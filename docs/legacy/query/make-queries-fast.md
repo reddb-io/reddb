@@ -121,6 +121,25 @@ field that you search often at the top level of the document.
 **Use the default search.** With 20,000 vectors of 128 numbers, it took 1.9 ms.
 `MODE APPROXIMATE` took 5.7 ms.
 
+## Keep transactions short
+
+**End each transaction with `COMMIT` or `ROLLBACK`.** While a transaction is open, even an idle
+or read-only one, queries on other connections can't use indexes and read the whole table. The
+results stay right. With 200,000 rows:
+
+| On another connection | Nothing open | One idle `BEGIN` |
+|---|--:|--:|
+| One row through an index | 0.15 ms | 588 ms |
+| `SELECT ... LIMIT 1` | 0.40 ms | 160 ms |
+| `UPDATE` of one value | 0.42 ms | 564 ms |
+
+Give a connection back to the pool only after `COMMIT` or `ROLLBACK`, also after an error.
+
+**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
+transaction only where several changes belong together. Check whether your framework or ORM opens
+a transaction for every request.
+
 ## Writes
 
 **Send many rows in one `INSERT`.** This made more difference than anything else on this page:
@@ -133,6 +152,8 @@ field that you search often at the top level of the document.
 | 1,000 rows per `INSERT` | more than 150,000 |
 
 We used the default durability, so each answer came after the write to disk.
+
+For a large import, [use at most 10,000 rows per `INSERT`](./insert.md#large-imports).
 
 **A `UNIQUE` column other than the primary key needs a `HASH` index.** Otherwise, inserts into a
 large table [get slow](../reference/limitations.md#known-issues):

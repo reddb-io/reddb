@@ -81,6 +81,49 @@ fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
         || path.ends_with("/query")
 }
 
+/// Route families and routes that answer without waiting for the replicas that the
+/// commit policy asks for. Every other route that is not a GET waits, so a new one
+/// that writes needs no mark.
+const ANSWERS_WITHOUT_REPLICAS: &[&str] = &[
+    // They change no data that replicas receive.
+    "cache.",
+    "geo.",
+    "ai.ask",
+    "ai.credentials",
+    "ai.models.",
+    "collections.verify_chain",
+    "collections.clear_integrity_flag",
+    "collections.trees.validate",
+    "collections.similar",
+    "kv.dynamic.kv", // only `watch`; writes go to `/kvs/`
+    "collections.ivf.search",
+    "vectors.cluster",
+    "indexes.action",
+    "serverless.",
+    "physical.",
+    // They wait in their own code.
+    "collections.rest",
+    "prometheus.",
+    "query.",
+    "streams.",
+    // They do not write to a collection, or are commands for the whole server.
+    "collections.drop",
+    "config.",
+    "graph.",
+    "auth.",
+    "admin.",
+    "mcp.",
+    "ops.replication.",
+    "ops.backup.",
+];
+
+fn follows_commit_policy(spec: &route_catalog::RouteSpec, method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+        && !ANSWERS_WITHOUT_REPLICAS
+            .iter()
+            .any(|name| spec.id == *name || (name.ends_with('.') && spec.id.starts_with(name)))
+}
+
 fn streaming_query_body_sql(body: &[u8]) -> Option<String> {
     let parsed: crate::serde_json::Value = crate::serde_json::from_slice(body).ok()?;
     parsed
@@ -647,7 +690,24 @@ impl RedDBServer {
         &self,
         request: &route_catalog::RouteRequest<'_>,
     ) -> Option<HttpResponse> {
-        (request.matched.spec.handler?)(self, request)
+        let handler = request.matched.spec.handler?;
+        if !follows_commit_policy(request.matched.spec, request.method) {
+            return handler(self, request);
+        }
+        self.runtime
+            .write_under_commit_policy(
+                || handler(self, request),
+                |response| {
+                    response
+                        .as_ref()
+                        .is_some_and(|response| response.status < 400)
+                },
+            )
+            .unwrap_or_else(|error| {
+                let (status, message) = map_runtime_error(&error);
+                let code = crate::server::handlers_query::ndjson_error_code(&error);
+                Some(json_error_code(status, code, message))
+            })
     }
 
     /// Routing 3/3 (#1643) — `/config/{key.path}` GET/PUT/DELETE. Re-runs the
@@ -4719,6 +4779,287 @@ mod tests {
     fn fresh_server() -> RedDBServer {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         RedDBServer::new(runtime)
+    }
+
+    /// A new route that writes makes this test fail until it has a request here or
+    /// a place in `ANSWERS_WITHOUT_REPLICAS`.
+    #[test]
+    fn every_writing_route_waits_for_the_commit_policy() {
+        // No replica is connected, so every write that waits ends with 504.
+        if crate::ran_with_test_env(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
+        ]) {
+            return;
+        }
+        // They call an AI provider before they write.
+        const NOT_RUN: &[&str] = &["ai.embeddings", "ai.prompt"];
+        let dir = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        for statement in [
+            "CREATE TABLE t (id INTEGER, name TEXT, total INTEGER)",
+            "INSERT INTO t (id, name, total) VALUES (1, 'a', 0)",
+            "INSERT INTO t (id, name, total) VALUES (2, 'b', 0)",
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"a":0})"#,
+            "CREATE GRAPH people",
+            "INSERT INTO people NODE (label, name) VALUES ('person', 'a')",
+            "INSERT INTO people NODE (label, name) VALUES ('person', 'b')",
+            "CREATE VECTOR vecs DIM 2 METRIC cosine",
+            "CREATE KV pairs",
+            "CREATE CONFIG settings",
+            "CREATE GRAPH forest",
+            "CREATE TREE org IN forest ROOT LABEL company MAX_CHILDREN 4",
+            "CREATE TREE old IN forest ROOT LABEL company MAX_CHILDREN 4",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        let ids = |collection: &str| -> Vec<u64> {
+            let page = runtime.scan_collection(collection, None, 10).expect("scan");
+            page.items.iter().map(|entity| entity.id.raw()).collect()
+        };
+        let (rows, people) = (ids("t"), ids("people"));
+        let (document, root) = (ids("docs")[0], ids("forest")[0]);
+        let (row, other) = (rows[0], rows[1]);
+        let edge = format!(
+            r#"{{"label":"knows","from":{},"to":{}}}"#,
+            people[0], people[1]
+        );
+        let amount = format!(r#"{{"id":{row},"value":1}}"#);
+        let child = format!(r#"{{"parent_id":{root},"node":{{"label":"team"}}}}"#);
+        let fields = r#"{"fields":{"id":3,"name":"c","total":0}}"#.to_string();
+        let text = str::to_string;
+
+        let server = RedDBServer::new(runtime.clone());
+        let send = |method: &str, path: &str, body: String| {
+            let response = server.route(request_with(method, path, body.into_bytes()));
+            let body = String::from_utf8_lossy(&response.body).into_owned();
+            (response.status, body)
+        };
+        let mut waiting: std::collections::BTreeSet<&str> = routes::discovered_route_catalog()
+            .routes()
+            .filter(|spec| spec.handler.is_some())
+            .filter(|spec| follows_commit_policy(spec, spec.method.as_str()))
+            .map(|spec| spec.id)
+            .filter(|id| !NOT_RUN.contains(id))
+            .collect();
+        for (id, method, path, body) in [
+            (
+                "collections.create",
+                "POST",
+                text("/collections"),
+                text(r#"{"name":"new"}"#),
+            ),
+            (
+                "collections.rows.create",
+                "POST",
+                text("/collections/t/rows"),
+                fields.clone(),
+            ),
+            (
+                "collections.bulk.rows",
+                "POST",
+                text("/collections/t/bulk/rows"),
+                format!(r#"{{"items":[{fields}]}}"#),
+            ),
+            (
+                "collections.batch.insert",
+                "POST",
+                text("/collections/t/batch"),
+                format!("[{fields}]"),
+            ),
+            (
+                "collections.entities.patch",
+                "PATCH",
+                format!("/collections/t/entities/{row}"),
+                text(r#"{"fields":{"name":"x"}}"#),
+            ),
+            (
+                "collections.entities.put",
+                "PUT",
+                format!("/collections/docs/entities/{document}"),
+                text(r#"{"body":{"a":3}}"#),
+            ),
+            (
+                "collections.entities.delete",
+                "DELETE",
+                format!("/collections/t/entities/{other}"),
+                text(""),
+            ),
+            (
+                "collections.documents.create",
+                "POST",
+                text("/collections/docs/documents"),
+                text(r#"{"body":{"a":1}}"#),
+            ),
+            (
+                "collections.bulk.documents",
+                "POST",
+                text("/collections/docs/bulk/documents"),
+                text(r#"{"items":[{"body":{"a":2}}]}"#),
+            ),
+            (
+                "collections.nodes.create",
+                "POST",
+                text("/collections/people/nodes"),
+                text(r#"{"label":"person"}"#),
+            ),
+            (
+                "collections.bulk.nodes",
+                "POST",
+                text("/collections/people/bulk/nodes"),
+                text(r#"{"items":[{"label":"person"}]}"#),
+            ),
+            (
+                "collections.edges.create",
+                "POST",
+                text("/collections/people/edges"),
+                edge.clone(),
+            ),
+            (
+                "collections.bulk.edges",
+                "POST",
+                text("/collections/people/bulk/edges"),
+                format!(r#"{{"items":[{edge}]}}"#),
+            ),
+            (
+                "collections.vectors.create",
+                "POST",
+                text("/collections/vecs/vectors"),
+                text(r#"{"dense":[1.0,0.0]}"#),
+            ),
+            (
+                "collections.bulk.vectors",
+                "POST",
+                text("/collections/vecs/bulk/vectors"),
+                text(r#"{"items":[{"dense":[0.0,1.0]}]}"#),
+            ),
+            (
+                "collections.trees.create",
+                "POST",
+                text("/collections/forest/trees"),
+                text(r#"{"name":"new","root":{"label":"r"},"default_max_children":2}"#),
+            ),
+            (
+                "collections.trees.nodes.insert",
+                "POST",
+                text("/collections/forest/trees/org/nodes"),
+                child.clone(),
+            ),
+            (
+                "collections.trees.rebalance",
+                "POST",
+                text("/collections/forest/trees/org/rebalance"),
+                text(""),
+            ),
+            (
+                "collections.trees.drop",
+                "DELETE",
+                text("/collections/forest/trees/old"),
+                text(""),
+            ),
+            (
+                "ops.ec.add",
+                "POST",
+                text("/ec/t/total/add"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.sub",
+                "POST",
+                text("/ec/t/total/sub"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.set",
+                "POST",
+                text("/ec/t/total/set"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.consolidate",
+                "POST",
+                text("/ec/t/total/consolidate"),
+                text(""),
+            ),
+            (
+                "keyed.v1.kv",
+                "PUT",
+                text("/v1/kv/pairs/a"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "keyed.v1.config",
+                "PUT",
+                text("/v1/config/settings/a"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "kv.dynamic.kvs",
+                "PUT",
+                text("/collections/pairs/kvs/b"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "logs.dynamic",
+                "POST",
+                text("/logs/events/append"),
+                text(r#"{"note":"n"}"#),
+            ),
+        ] {
+            assert!(waiting.remove(id), "{id} is no route that waits");
+            let (status, body) = send(method, &path, body);
+            assert_eq!(status, 504, "{id}: {body}");
+            assert!(
+                body.contains("commit_uncertain") && body.contains("is stored on this server"),
+                "{id}: {body}"
+            );
+        }
+        // Two more need the node that was made above, and the vault needs a key.
+        // They go through the same place as the others.
+        for id in [
+            "collections.trees.move",
+            "collections.trees.nodes.delete",
+            "keyed.v1.vault",
+        ] {
+            assert!(waiting.remove(id), "{id} is no route that waits");
+        }
+        assert!(
+            waiting.is_empty(),
+            "write a request for these routes: {waiting:?}"
+        );
+
+        // Everything above is stored.
+        let page = runtime.scan_collection("t", None, 100).expect("scan");
+        assert_eq!(page.items.len(), 4);
+        // A write that failed answers with its own error, and a read does not wait.
+        let (status, body) = send("POST", "/collections/t/rows", text("[]"));
+        assert!((400..500).contains(&status), "{status} {body}");
+        let (status, body) = send("GET", "/collections/t/scan", String::new());
+        assert_eq!(status, 200, "{body}");
+        for name in ANSWERS_WITHOUT_REPLICAS {
+            assert!(
+                routes::discovered_route_catalog()
+                    .routes()
+                    .any(|spec| spec.id == *name || spec.id.starts_with(name)),
+                "no route has the name {name}"
+            );
+        }
+
+        // The rows of an input stream and the statements of an output stream too.
+        let input = concat!(
+            "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n",
+            "{\"row\":{\"id\":9,\"name\":\"i\"}}\n"
+        );
+        let answer = dispatch_input_stream(&server, input);
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("commit_uncertain"), "{answer}");
     }
 
     #[test]

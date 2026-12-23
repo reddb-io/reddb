@@ -50,7 +50,7 @@ degraded and why.
 ## Production Checklist
 
 - [ ] Use `--path` for persistent storage
-- [ ] Enable `--vault` for authentication
+- [ ] Require a login: [create the first user](first-boot.md), then start with `--vault --require-auth`
 - [ ] Set appropriate `--bind` address
 - [ ] Configure health checks at `/health`
 - [ ] Set up monitoring at `/stats`

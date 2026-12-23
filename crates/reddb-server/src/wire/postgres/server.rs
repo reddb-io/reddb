@@ -2208,7 +2208,7 @@ fn execute_pg_query_result(
                         executor.execute_bound(bound)
                     } else {
                         runtime
-                            .execute_query(sql)
+                            .execute_client_query_under_commit_policy(sql)
                             .and_then(|result| runtime.own_query_result(result))
                     }
                 })
@@ -2983,7 +2983,9 @@ async fn handle_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
     let mut implicit = false;
     let control = |sql| {
         run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth_context, || runtime.execute_query(sql))
+            execute_with_pg_auth_context(auth_context, || {
+                runtime.execute_client_query_under_commit_policy(sql)
+            })
         })
     };
     for statement in statements {
@@ -3133,7 +3135,7 @@ where
         let query_result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
                 runtime
-                    .execute_query(sql)
+                    .execute_client_query_under_commit_policy(sql)
                     .and_then(|result| runtime.own_query_result(result))
             })
         });
@@ -3264,7 +3266,7 @@ where
             execute_with_pg_auth_context(auth_context, || {
                 crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
                 runtime
-                    .execute_query(sql)
+                    .execute_client_query_under_commit_policy(sql)
                     .and_then(|result| runtime.own_query_result(result))
             })
         }),
@@ -4134,7 +4136,7 @@ fn recover_failed_transaction(
     let result = run_runtime_blocking(|| {
         execute_with_pg_auth_context(auth_context, || {
             runtime
-                .execute_query(sql)
+                .execute_client_query(sql)
                 .and_then(|result| runtime.own_query_result(result))
         })
     });
@@ -4393,6 +4395,98 @@ mod tests {
     use crate::storage::query::unified::UnifiedResult;
     use reddb_rql::modes::QueryMode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn writes_wait_for_the_commit_policy_in_both_query_protocols() {
+        // No replica is connected, so every write that waits ends with an error.
+        if crate::ran_with_test_env(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("folder");
+        let runtime = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join("data.rdb"))
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("runtime"),
+        );
+        runtime
+            .execute_query("CREATE TABLE waits (id INTEGER)")
+            .expect("table");
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(handle_connection(
+            server_io,
+            Arc::clone(&runtime),
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        let waits = |sql: &str| {
+            sql.starts_with("COMMIT") || sql.starts_with("DELETE") || sql.contains("alone")
+        };
+        for extended in [false, true] {
+            for sql in [
+                "INSERT INTO waits (id) VALUES (1) /* alone */",
+                "BEGIN",
+                "INSERT INTO waits (id) VALUES (2)",
+                "SELECT id FROM waits",
+                "COMMIT",
+                "DELETE FROM waits WHERE id = 2",
+                "SELECT id FROM waits",
+            ] {
+                if extended {
+                    for (tag, body) in [
+                        (b'P', parse_body("", sql, &[])),
+                        (b'B', bind_body("", "", &[], &[], &[])),
+                        (b'E', execute_body("", 0)),
+                        (b'S', Vec::new()),
+                    ] {
+                        write_frontend_frame(&mut client, tag, body).await;
+                    }
+                } else {
+                    write_frontend_frame(&mut client, b'Q', cstring_body(sql)).await;
+                }
+                let frames = read_until_ready(&mut client).await;
+                let error = frames
+                    .iter()
+                    .find(|(tag, _)| *tag == b'E')
+                    .and_then(|(_, body)| error_response_field(body, b'M'));
+                assert_eq!(error.is_some(), waits(sql), "{extended} {sql}: {error:?}");
+                if let Some(error) = error {
+                    assert!(error.contains("is stored on this server"), "{sql}: {error}");
+                }
+                if sql == "COMMIT" {
+                    let (_, state) = frames.last().expect("ready");
+                    assert_eq!(state, b"I", "the transaction is over");
+                }
+            }
+        }
+
+        write_frontend_frame(&mut client, b'Q', cstring_body("COPY waits FROM STDIN")).await;
+        assert_eq!(read_backend_frame(&mut client).await.0, b'G');
+        write_frontend_frame(&mut client, b'd', b"7\n8\n".to_vec()).await;
+        write_frontend_frame(&mut client, b'c', Vec::new()).await;
+        let frames = read_until_ready(&mut client).await;
+        let (tag, body) = &frames[0];
+        assert_eq!(*tag, b'E');
+        let error = error_response_field(body, b'M').expect("message");
+        assert!(error.contains("is stored on this server"), "{error}");
+
+        let rows = runtime.execute_query("SELECT id FROM waits").expect("rows");
+        assert_eq!(
+            rows.result.records.len(),
+            4,
+            "two single rows and the copied ones"
+        );
+        write_frontend_frame(&mut client, b'X', Vec::new()).await;
+        connection.await.expect("task").expect("connection");
+    }
 
     #[tokio::test]
     async fn pg_temporary_tables_shadow_and_disappear_with_the_connection() {

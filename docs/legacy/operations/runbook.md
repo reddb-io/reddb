@@ -111,8 +111,12 @@ curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 `red doctor` exits with 0 (healthy), 1 (warning) or 2 (critical). **Without a successful online
 backup it exits with 1 at best,** also when you make your backups as stopped copies. A script
 should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
-replica is read-only. If the server has an administrator, set `RED_ADMIN_TOKEN` or use
-`--token` with the token of an administrator. Without it, `red doctor` exits with 2.
+replica is read-only.
+
+**If the server requires a login and uses policies,** leave `RED_ADMIN_TOKEN` unset. Use the login
+token or an API key of an administrator without a tenant in these three commands. For
+`red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
+[answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.
 
 ---
 

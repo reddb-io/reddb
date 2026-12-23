@@ -82,6 +82,23 @@ fn queue_error(error: impl std::fmt::Display) -> QueueStoreError {
     QueueStoreError::UnknownQueue(error.to_string())
 }
 
+/// The queue change itself is stored already. An error means that its record
+/// is not, so replicas never get it. A record that only waits for the
+/// replication log is not an error: a later write or a restart sends it.
+fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(crate::api::RedDBError::CommitUncertain { .. }) => {
+            tracing::warn!("a stored queue change is not in the replication log yet");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "the record of a stored queue change could not be stored, replicas do not get it");
+            Err(QueueStoreError::NotRecorded)
+        }
+    }
+}
+
 impl PrimaryQueueStore {
     pub(crate) fn new(runtime: RedDBRuntime) -> Self {
         Self { runtime }
@@ -138,23 +155,26 @@ impl PrimaryQueueStore {
 
     /// Emit batched `QUEUE_META_COLLECTION` CDC delete + insert records for
     /// primary-replica replication. Callers MUST NOT hold `vault_publication_lock`.
+    ///
+    /// The change is stored already, so the caller must finish its work before
+    /// it returns this error. A read must not return it at all: that would only
+    /// hide delivered messages from their consumer.
     fn emit_meta_cdc(&self, changes: &QueueMetaCdcChanges) -> Result<()> {
         if self.runtime.primary_replication().is_none() {
             return Ok(());
         }
+        let mut sent = Ok(());
         if !changes.deleted.is_empty() {
-            self.runtime
-                .cdc_emit_batch_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    QUEUE_META_COLLECTION,
-                    &changes.deleted,
-                    "queue_meta",
-                )
-                .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+            sent = recorded(self.runtime.cdc_emit_batch_no_cache_invalidate(
+                crate::replication::cdc::ChangeOperation::Delete,
+                QUEUE_META_COLLECTION,
+                &changes.deleted,
+                "queue_meta",
+            ));
         }
         if !changes.inserted.is_empty() {
-            self.runtime
-                .cdc_emit_prebuilt_batch(
+            sent = sent.and(recorded(
+                self.runtime.cdc_emit_prebuilt_batch(
                     crate::replication::cdc::ChangeOperation::Insert,
                     "queue_meta",
                     changes
@@ -162,10 +182,10 @@ impl PrimaryQueueStore {
                         .iter()
                         .map(|entity| (QUEUE_META_COLLECTION, entity, None)),
                     false,
-                )
-                .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+                ),
+            ));
         }
-        Ok(())
+        sent
     }
 
     fn emit_meta_delete_ids(&self, deleted: &[EntityId]) -> Result<()> {
@@ -267,7 +287,7 @@ impl PrimaryQueueStore {
                 return Err(QueueStoreError::UnknownQueue(error.to_string()));
             }
         };
-        self.emit_meta_cdc(&meta_cdc)?;
+        let mut sent = self.emit_meta_cdc(&meta_cdc);
         if !fanout {
             if super::vcs_queue::runtime(store.as_ref()).is_some() {
                 for (_, row) in &pending {
@@ -278,12 +298,12 @@ impl PrimaryQueueStore {
                 // and its meta rows in one WAL batch; only emit CDC + release
                 // per-message in-memory locks.
                 for (_, row) in &pending {
-                    let _ = self.runtime.cdc_emit(
+                    sent = sent.and(recorded(self.runtime.cdc_emit(
                         crate::replication::cdc::ChangeOperation::Delete,
                         &row.queue,
                         row.message_id,
                         "queue_message",
-                    );
+                    )));
                     super::impl_queue::forget_queue_message_lock(
                         &self.runtime,
                         &row.queue,
@@ -292,7 +312,7 @@ impl PrimaryQueueStore {
                 }
             }
         }
-        Ok(())
+        sent
     }
 
     /// Fast-path atomic batch ACK by `(queue, group, message_ids)`: resolves
@@ -358,15 +378,15 @@ impl PrimaryQueueStore {
                 return Err(QueueStoreError::UnknownQueue(error.to_string()));
             }
         };
-        self.emit_meta_cdc(&meta_cdc)?;
+        let mut sent = self.emit_meta_cdc(&meta_cdc);
         if !fanout {
             for message_id in acked {
-                let _ = self.runtime.cdc_emit(
+                sent = sent.and(recorded(self.runtime.cdc_emit(
                     crate::replication::cdc::ChangeOperation::Delete,
                     queue,
                     message_id,
                     "queue_message",
-                );
+                )));
                 super::impl_queue::forget_queue_message_lock(
                     &self.runtime,
                     queue,
@@ -374,7 +394,7 @@ impl PrimaryQueueStore {
                 );
             }
         }
-        Ok(())
+        sent
     }
 
     fn prepare_ack_rows_by_keys(
@@ -1117,16 +1137,17 @@ impl PrimaryQueueStore {
             })
             .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         volatile.commit_ack_by_keys(queue, message_ids);
+        let mut sent = Ok(());
         for &mid in message_ids {
-            let _ = self.runtime.cdc_emit(
+            sent = sent.and(recorded(self.runtime.cdc_emit(
                 crate::replication::cdc::ChangeOperation::Delete,
                 queue,
                 mid,
                 "queue_message",
-            );
+            )));
             super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(mid));
         }
-        Ok(())
+        sent
     }
 
     /// Durable single-message ACK for a live volatile delivery lease.
@@ -1154,18 +1175,18 @@ impl PrimaryQueueStore {
             })
             .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         volatile.commit_ack_by_keys(queue, &[lease.message_id]);
-        let _ = self.runtime.cdc_emit(
+        let sent = recorded(self.runtime.cdc_emit(
             crate::replication::cdc::ChangeOperation::Delete,
             queue,
             lease.message_id,
             "queue_message",
-        );
+        ));
         super::impl_queue::forget_queue_message_lock(
             &self.runtime,
             queue,
             EntityId::new(lease.message_id),
         );
-        Ok(Some(lease))
+        sent.map(|()| Some(lease))
     }
 
     /// Durable O(1) watermark ACK for a batch of live volatile Fanout leases:
@@ -1219,8 +1240,7 @@ impl PrimaryQueueStore {
         match published {
             Ok(Ok(meta_cdc)) => {
                 volatile.fanout_commit_ack_by_keys(queue, group, message_ids);
-                self.emit_meta_cdc(&meta_cdc)?;
-                Ok(())
+                self.emit_meta_cdc(&meta_cdc)
             }
             Ok(Err(error)) => Err(error),
             Err(error) => {
@@ -1385,13 +1405,9 @@ impl PrimaryQueueStore {
                 .record_queue_wake(&super::impl_queue::queue_wait_scope(), target);
         }
         if self.runtime.primary_replication().is_some() {
-            self.runtime
-                .recover_transactional_replication()
-                .map_err(|error| {
-                    queue_error(format!(
-                        "queue retirement committed, replication publication pending: {error}"
-                    ))
-                })?;
+            if let Err(error) = self.runtime.recover_transactional_replication() {
+                tracing::warn!(error = %error, "a stored queue change is not in the replication log yet");
+            }
         }
         Ok(())
     }
@@ -1787,7 +1803,8 @@ impl PrimaryQueueStore {
                 return Err(QueueStoreError::UnknownQueue(error.to_string()));
             }
         };
-        self.emit_meta_cdc(&meta_cdc)?;
+        // The messages are taken, so their consumer gets them in any case.
+        let _ = self.emit_meta_cdc(&meta_cdc);
         if let Some((mode, messages)) = delivered {
             if !messages.is_empty() {
                 self.runtime.queue_telemetry().record_delivered(
@@ -3310,7 +3327,8 @@ impl QueueStore for PrimaryQueueStore {
             }
         }
         drop(_publication);
-        self.emit_meta_cdc(&meta_cdc)?;
+        // The messages are taken, so their consumer gets them in any case.
+        let _ = self.emit_meta_cdc(&meta_cdc);
         Ok(deliveries)
     }
 
@@ -3451,8 +3469,7 @@ impl QueueStore for PrimaryQueueStore {
                 .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
             self.runtime.queue_hot_index().invalidate_all();
             let meta_cdc = res?;
-            self.emit_meta_cdc(&meta_cdc)?;
-            return Ok(());
+            return self.emit_meta_cdc(&meta_cdc);
         }
 
         let store = self.store();
@@ -4498,6 +4515,76 @@ mod tests {
         assert!(ps
             .find_pending_by_key("publication_queue", message, "workers")
             .is_none());
+    }
+
+    #[test]
+    fn a_queue_change_without_a_record_for_the_replicas_is_an_error() {
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::in_memory()
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let ps = PrimaryQueueStore::new(rt.clone());
+        // Records of a collection that doesn't exist are left out.
+        rt.db()
+            .store()
+            .get_or_create_collection(QUEUE_META_COLLECTION);
+        let changes = QueueMetaCdcChanges {
+            deleted: vec![EntityId::new(7)],
+            inserted: Vec::new(),
+        };
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            ps.emit_meta_cdc(&changes),
+            Err(QueueStoreError::NotRecorded)
+        ));
+        ps.emit_meta_cdc(&changes).expect("the record is stored");
+    }
+
+    #[test]
+    fn a_full_dead_letter_queue_does_not_keep_the_other_messages_from_the_reader() {
+        let rt = boot();
+        for sql in [
+            "CREATE QUEUE dead MAX_SIZE 1",
+            "CREATE QUEUE jobs WORK MAX_ATTEMPTS 1",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        push(&rt, "dead", "already there");
+        push(&rt, "jobs", "used up");
+        push(&rt, "jobs", "new");
+        let jobs = QueueLifecycle::new(
+            PrimaryQueueStore::new(rt.clone()),
+            LifecycleConfig {
+                dlq_target: Some("dead".into()),
+                ..LifecycleConfig::default()
+            },
+        );
+        let ps = PrimaryQueueStore::new(rt.clone());
+        let txn = ps.new_txn();
+        let first = jobs
+            .group_read(&txn, "jobs", "workers", "c", 1)
+            .expect("the only attempt of the first message");
+        ps.release_pending(&txn, &first[0].delivery_id)
+            .expect("back in the queue");
+        let second = jobs
+            .group_read(&txn, "jobs", "workers", "c", 2)
+            .expect("the dead letter queue is full, the second message is not affected");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].payload, Value::text("new"));
+        ps.release_pending(
+            &txn,
+            &ps.find_pending_by_key("jobs", first[0].message_id, "workers")
+                .expect("still in the queue"),
+        )
+        .expect("back in the queue");
+        assert!(
+            jobs.group_read(&txn, "jobs", "workers", "c", 2).is_err(),
+            "with nothing to hand over, the reader learns why"
+        );
     }
 
     #[test]
