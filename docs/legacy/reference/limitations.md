@@ -88,10 +88,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **If you already changed the mode, don't stop the server yet:**
 
-  1. Run `SET CONFIG durability.mode = 'strict'`. In our test, rows written after that were safe.
-  2. Export the rows that were written in between, with `SELECT`. They were all still there.
-     After a kill, they were missing.
-  3. Restart the server, compare the rows, and write the missing ones again.
+  1. Run `SET CONFIG durability.mode = 'strict'`. Without step 2, this protects only the rows
+     that you write from now on.
+  2. Run `POST /checkpoint` until it answers `200`. In our tests, the first call sometimes
+     answered `500` with `WAL queue offset differs from writer`, and the second one worked.
+     After that, a killed server kept all rows, changes and deletions.
+
+  If no checkpoint works, export the rows that were written in between with `SELECT`, before
+  you stop the server.
 - **With many vector collections, a primary can stop saving. After the next stop, it
   doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
   tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
