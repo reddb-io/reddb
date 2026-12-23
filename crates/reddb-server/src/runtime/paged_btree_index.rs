@@ -5,6 +5,10 @@ pub(crate) mod subtree_summary;
 
 pub use subtree_summary::{subtree_summary_stats, SubtreeSummaryStatsSnapshot};
 
+#[path = "paged_btree_ordered_end.rs"]
+mod ordered_end;
+pub(super) use ordered_end::OrderedEnd;
+
 use super::index_store::{
     index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
     IndexMethodKind, IndexStore, RegisteredIndex,
@@ -467,6 +471,8 @@ pub(super) struct RuntimeBtreeIndex {
     /// Strictly in-RAM opt-in adjunct subtree aggregation summary (`B-74a`).
     /// `None` by default (`0 B` overhead until explicitly attached). Never persisted.
     subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
+    /// Attempts so far to prove [`OverlayBtree::every_row_posted`].
+    proof_attempts: parking_lot::Mutex<u64>,
 }
 
 /// Attempts of a range read without the publication lock before it takes it.
@@ -504,6 +510,10 @@ struct OverlayBtree {
     /// column). Tracked strictly in memory so covering index scans fail closed
     /// instead of silently dropping rows lacking a column.
     omitted_rows: BTreeSet<EntityId>,
+    /// Whether every row of the collection has a posting here or on disk.
+    /// `None`: not known. A row without an indexed column has none and makes
+    /// this `false` for as long as the index is open.
+    every_row_posted: Option<bool>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
     /// Bounded circular delta ring (`1,024` entries, ~8 KiB lazily allocated on
@@ -608,6 +618,7 @@ impl OverlayBtree {
     }
 
     fn mark_omitted(&mut self, entity_id: EntityId) {
+        self.every_row_posted = Some(false);
         self.record_base_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
         self.remove_current(entity_id);
         if self.omitted_rows.insert(entity_id) {
@@ -697,6 +708,7 @@ impl OverlayBtree {
                     revision: cut,
                     delta_ring: subtree_summary::OverlayDeltaRing::at_revision(cut),
                     holds_every_row,
+                    every_row_posted: self.every_row_posted,
                     ..Default::default()
                 },
             ));
@@ -3799,6 +3811,7 @@ impl RuntimeBtreeIndex {
         snapshot_manager: &crate::storage::transaction::snapshot::SnapshotManager,
         data_root: u32,
         expected_base_rows: u64,
+        rows_max: u64,
         cancel: &crate::runtime::query_budget::QueryCancellationHandle,
     ) -> crate::RedDBResult<bool> {
         let index_root = index.root_page_id();
@@ -3807,7 +3820,7 @@ impl RuntimeBtreeIndex {
                 return Ok(complete);
             }
         }
-        if expected_base_rows > COVERING_CERTIFY_MAX_BASE_ROWS {
+        if expected_base_rows > rows_max {
             return Ok(false);
         }
         let mut postings = 0u64;
@@ -4057,6 +4070,7 @@ impl IndexStore {
             &snapshot_manager,
             data_root,
             base_rows,
+            COVERING_CERTIFY_MAX_BASE_ROWS,
             cancel,
         )? {
             record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
@@ -4662,6 +4676,7 @@ impl IndexStore {
             &snapshot_manager,
             data_root,
             base_rows,
+            COVERING_CERTIFY_MAX_BASE_ROWS,
             cancel,
         )? {
             return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
@@ -5359,6 +5374,9 @@ impl RedDBRuntime {
             });
             // Asked after the walk: rows that moved to disk during it count.
             overlay.holds_every_row = super::paged_hash_index::no_rows_on_disk(&manager);
+            if overlay.holds_every_row {
+                overlay.every_row_posted.get_or_insert(true);
+            }
         }
         prepared.paged_btrees.write().insert(
             (index.collection.clone(), index.name.clone()),
@@ -5372,6 +5390,7 @@ impl RedDBRuntime {
                 generation: AtomicU64::new(0),
                 certified_complete_root: parking_lot::RwLock::new(None),
                 subtree_summary: parking_lot::Mutex::new(None),
+                proof_attempts: parking_lot::Mutex::new(0),
             }),
         );
         prepared.has_paged_btrees.store(true, Ordering::Release);
