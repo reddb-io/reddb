@@ -569,9 +569,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
-  out. To leave them out, add `AND tag IS NOT NULL`. With `NOT enabled` and
-  `NOT ILIKE`, up to v1.62.23 a `SELECT` leaves these rows out, but a `DELETE` or an
-  `UPDATE` changes them. Later versions leave them out in all three.
+  out. To leave them out, add `AND tag IS NOT NULL`. A row policy follows the same
+  rule, so [add the condition there too](../security/rls.md#hide-some-values).
+  With `NOT enabled` and `NOT ILIKE`, up to v1.62.23 a `SELECT` leaves these rows
+  out, but a `DELETE` or an `UPDATE` changes them. Later versions leave them out in
+  all three.
 - **Don't name a column `c` plus a number, such as `c0` or `c1`** (up to
   v1.62.23). A statement can read another column instead: `c1` means the second
   value of the row, whatever that column is called. After
