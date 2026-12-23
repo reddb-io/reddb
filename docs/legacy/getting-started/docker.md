@@ -48,11 +48,11 @@ That's it. RedDB serves RedWire on port `5050`, gRPC on `55055` and
 HTTP/Web/health on `5000`, and starts an in-container ephemeral database. The
 `127.0.0.1:` prefix makes the ports reachable only from your machine.
 
-Open the admin health endpoint:
+Check that the server is up:
 
 ```bash
-curl http://127.0.0.1:5000/admin/health
-# {"ok":true,"version":"x.y.z"}
+curl http://127.0.0.1:5000/health/live
+# {"phase":"ready","status":"alive"}
 ```
 
 Run a query:

@@ -236,6 +236,11 @@ The exact public DDL/config syntax for declaring that intent belongs to the
 runtime integration work. Until then, code and docs should describe the model as
 a catalog contract, not as a finished user-facing cluster DDL surface.
 
+**Create tables and queues while all servers of the cluster are up.** A server that misses
+a `CREATE TABLE` accepts rows without rules such as `DEFAULT` and `UNIQUE`. The
+[known issues](../reference/limitations.md#known-issues) say what to do when a server was
+down or a `CREATE` was refused.
+
 ## Routing
 
 Routing starts by resolving `(collection, key)` to exactly one half-open range in

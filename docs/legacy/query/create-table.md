@@ -262,3 +262,4 @@ grpcurl -plaintext \
 
 > [!TIP]
 > Collections are also created implicitly when you insert the first entity. Explicit `CREATE TABLE` is only needed when you want to define a schema with type constraints upfront.
+> In a cluster, always create the table first: rows of the first `INSERT` can be lost otherwise.

@@ -6,7 +6,7 @@ fixed time interval; queries that filter by the time column see the
 partition pruner eliminate chunks that cannot match.
 
 > [!WARNING]
-> **Old rows aren't deleted automatically.** The `TTL` of a hypertable and
+> **Only `RETENTION` deletes old rows automatically.** The `TTL` of a hypertable and
 > `HYPERTABLE_DROP_CHUNKS_BEFORE` leave all rows stored. See
 > [how to delete old rows](./partition-ttl.md#delete-old-rows-from-a-hypertable).
 
@@ -51,7 +51,8 @@ CREATE HYPERTABLE metrics
 
 `TIME_COLUMN` names the column carrying the nanosecond timestamp
 axis. `CHUNK_INTERVAL` accepts any duration the retention grammar
-understands (`30s`, `5m`, `1h`, `1d`, …). An optional `TTL` removes
+understands (`30s`, `5m`, `1h`, `1d`, …). Add `RETENTION 90 d` to delete each row
+90 days after its insertion. An optional `TTL` removes
 expired chunks from the list of chunks, but
 [doesn't delete their rows](./partition-ttl.md#what-a-ttl-on-a-hypertable-does).
 

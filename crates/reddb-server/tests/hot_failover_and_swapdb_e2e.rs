@@ -188,6 +188,11 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     };
     assert!(b_applied >= 10);
 
+    assert!(
+        node_b.execute_query("CHECKPOINT 'on the replica'").is_err(),
+        "a replica must not write its own checkpoints"
+    );
+
     // 1) Hot-promote Replica B to Primary at term=2 WITHOUT restarting B or its gRPC server!
     let promoted = node_b
         .promote_to_primary_in_process("node-b", 2, b_applied)
@@ -207,6 +212,16 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             .execute_query("INSERT INTO failover_items (id, phase) VALUES (999, 'fenced')")
             .is_err(),
         "demoted ex-primary must reject writes immediately"
+    );
+
+    node_b
+        .execute_query("CHECKPOINT 'after the takeover'")
+        .expect("checkpoint on promoted primary B");
+    assert!(
+        node_a
+            .execute_query("CHECKPOINT 'on the old primary'")
+            .is_err(),
+        "a demoted ex-primary must not write its own checkpoints"
     );
 
     // 3) Write 10 new rows on promoted Primary B (term=2, timeline=2).

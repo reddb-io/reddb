@@ -32,6 +32,7 @@ drivers/python-asyncio/.venv/
 drivers/python-asyncio/src/reddb_asyncio/__pycache__/
 drivers/python-asyncio/tests/__pycache__/
 drivers/zig/.zig-cache/
+drivers/zig/zig-out/
 skills-lock.json
 # AI tool metadata (local/runtime)
 # Runtime WAL output dirs created by reddb-server / examples at runtime.

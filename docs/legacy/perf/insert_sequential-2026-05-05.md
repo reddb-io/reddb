@@ -16,7 +16,7 @@ versus PostgreSQL and MongoDB"*.
 - The 20%-slower-than-PostgreSQL claim in #76 came from a 1-row
   `--items 1 --runs 1` mini-duel and is **not reproducible** at the
   larger sizes called for in this investigation. On this host
-  (cyber-XPS-13-9300, 8 cores, Docker compose, RedDB built from
+  (a laptop with 8 cores, Docker compose, RedDB built from
   worktree HEAD `612b855`), `reddb_wire` is consistently 2.5×–3.5×
   **faster** than PostgreSQL on `insert_sequential`. The original
   failure is dominated by warm-up / container start cost, not steady
@@ -38,9 +38,9 @@ versus PostgreSQL and MongoDB"*.
 
 ## Reproducer & raw ops/sec
 
-Bench is at `/home/cyber/Work/reddb.io/rdb-benchmark`. Compose-driven;
+Bench is at `rdb-benchmark`. Compose-driven;
 RedDB binary is bind-mounted from
-`/home/cyber/Work/reddb.io/reddb/target/release/red` (built from
+`target/release/red` (built from
 this worktree's HEAD via the global `CARGO_TARGET_DIR` and copied
 into the in-repo path that `docker/compose.yml` expects).
 
@@ -48,7 +48,7 @@ into the in-repo path that `docker/compose.yml` expects).
 matches the prompt's three-run shape with `--warmup-runs 0`:
 
 ```bash
-cd /home/cyber/Work/reddb.io/rdb-benchmark
+cd rdb-benchmark
 cargo run -q -p bench-runner -- \
     --mini-duel --scenario insert_sequential \
     --database duel --profile standard \
@@ -362,7 +362,7 @@ Each is bounded so a single PR can land it without sprawling.
   [`perf-knobs.md`](perf-knobs.md); the target itself fails loudly
   with the exact `sysctl` invocation when they're not met. Drive
   load from the bench at
-  `/home/cyber/Work/reddb.io/rdb-benchmark` during the 30 s window.
+  `rdb-benchmark` during the 30 s window.
 - **Acceptance.** A re-run of this profile lists actual CPU
   percentages for the top 20 frames and updates the punch-list
   ranking accordingly.

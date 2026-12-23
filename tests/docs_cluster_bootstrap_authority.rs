@@ -20,7 +20,7 @@ fn cluster_bootstrap_authority_model_is_recorded() {
         "wait, forward or redirect",
         "roll partial state forward idempotently",
         "`--no-auth` / `--dev`",
-        "RedDB Cloud keeps policy-first bootstrap",
+        "An operator manifest keeps policy-first bootstrap",
     ] {
         assert_contains(ADR, required);
     }

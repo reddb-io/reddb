@@ -70,9 +70,9 @@ warning: unexpected `cfg` condition value: `ai-ner-network`
     = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
 
 warning: `reddb-server` (lib) generated 7 warnings
-   Compiling reddb-server v1.0.0 (/home/cyber/Work/reddb.io/reddb/crates/reddb-server)
+   Compiling reddb-server v1.0.0 (crates/reddb-server)
     Finished `bench` profile [optimized] target(s) in 2.96s
-     Running benches/blob_cache_bench.rs (/home/cyber/.cache/cargo-target/release/deps/blob_cache_bench-98d83be2052ab60c)
+     Running benches/blob_cache_bench.rs (/home/user/.cache/cargo-target/release/deps/blob_cache_bench-98d83be2052ab60c)
 Gnuplot not found, using plotters backend
 
 [w3 stats] synopsis skip-rate: 0.0% (l2_negative_skips=0, total_misses=0)

@@ -36,5 +36,5 @@ Reproduce each series with `scripts/qualify-maintenance-cost.py`; the JSON
 contains its numeric arguments. The checkpoint and recovery stages are outside
 the timed load interval. No explicit VACUUM or GC drain is used. Credentials,
 payloads, certificates, raw logs and absolute local paths are excluded here.
-These measurements do not qualify OCI I/O, all page states, arbitrary orphan
-repair, full-file rewriting or the historical STG databases.
+These measurements do not qualify network block storage, all page states,
+arbitrary orphan repair, full-file rewriting or large historical databases.

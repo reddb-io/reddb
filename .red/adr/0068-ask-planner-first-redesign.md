@@ -73,13 +73,13 @@ Every `ASK 'question'` runs a **planning step** before anything else:
 ### 4. Provider posture — the user chooses
 
 Two deployment scenarios, one rule: the user picks local (Ollama; HF Inference API)
-or SaaS. On reddb.io cloud, the platform injects an org-level **OpenRouter** token at
-the `default` credential alias; tenants use it transparently, may override with their
-own token under their own alias, and **can never read the platform value** — verified
+or SaaS. An operator can store a shared provider token at the `default` credential
+alias; tenants use it transparently, may override with their own token under their own
+alias, and **can never read the operator's value** — verified
 structural guarantees: role-independent `red.secret.*` hard-block in the `$secret`
 resolver, keys stored outside any collection, prompt-level secret redaction, audit
-carries paths never values. Cloud injection additionally ships non-admin tenant
-principals, an explicit Deny policy on the platform alias path, and `policy_only`
+carries paths never values. Such an operator should also use non-admin tenant
+principals, an explicit Deny policy on that alias path, and `policy_only`
 enforcement. ADR 0057's "no in-process model runtime" stance stands.
 
 ### 5. AI config/secret namespace (clean break)
