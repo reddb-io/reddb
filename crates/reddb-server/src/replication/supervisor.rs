@@ -58,6 +58,12 @@ use crate::runtime::RedDBRuntime;
 
 const MAX_RECEIVED_SIGNALS: usize = 512;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 1_000;
+const LEADERSHIP_CHANGED: &str = "leadership changed during control-plane proposal";
+
+/// A refused proposal that the next leader can accept.
+pub(crate) fn leader_changed(error: &str) -> bool {
+    error == LEADERSHIP_CHANGED || error.contains("not leader")
+}
 
 /// One voting peer known to the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -867,6 +873,11 @@ impl SupervisorNode {
 
     pub fn leader_id(&self) -> Option<String> {
         self.tracker.lock().leader_id.clone()
+    }
+
+    /// How long a statement waits for the end of an election before it fails.
+    pub(crate) fn leader_change_wait(&self) -> Duration {
+        Duration::from_millis((self.config.election_timeout_base_ms * 3).clamp(1_000, 5_000))
     }
 
     pub fn leader_addr(&self) -> Option<String> {
@@ -1915,14 +1926,15 @@ impl SupervisorNode {
         let mut acks = 0usize;
         for attempt in 0..3 {
             acks = self.broadcast_heartbeat(Some(&entry), false).await;
-            if acks >= needed {
+            if acks >= needed || self.current_term() != term || !self.is_control_leader() {
                 break;
             }
             if attempt < 2 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        if acks >= needed && self.current_term() == term && self.is_control_leader() {
+        let still_leads = self.current_term() == term && self.is_control_leader();
+        if acks >= needed && still_leads {
             let state = match self.control_log().commit_entry(&entry) {
                 Ok(state) => state,
                 Err(err) => {
@@ -1965,10 +1977,12 @@ impl SupervisorNode {
                 committed: false,
                 index: entry.index,
                 term,
-                error: if acks < needed {
+                // A former leader sends nothing and counts no acknowledgment,
+                // not even its own. That says nothing about the quorum.
+                error: if still_leads {
                     format!("quorum unavailable (acks={acks} needed={needed})")
                 } else {
-                    "leadership changed during control-plane proposal".into()
+                    LEADERSHIP_CHANGED.into()
                 },
                 leader_id: self.config.node_id.clone(),
                 leader_addr: self.config.advertise_addr.clone(),
@@ -4156,6 +4170,118 @@ mod tests {
         }
         assert!(proposal.await.committed);
         server.abort();
+    }
+
+    /// A leader with its coordinator, and a follower that doesn't answer yet.
+    async fn leader_with_silent_follower(
+        dir: &std::path::Path,
+    ) -> (
+        RedDBRuntime,
+        Arc<SupervisorNode>,
+        Arc<SupervisorNode>,
+        tokio::net::TcpListener,
+    ) {
+        use crate::cluster::live_coordinator::{ClusterConfig, LiveClusterCoordinator};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let node = |id: &str, peers| {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join(id))).unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                addr.clone(),
+                peers,
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            (rt.clone(), SupervisorNode::new_data(rt, cfg))
+        };
+        let (runtime, leader) = node("a", vec![SupervisorPeer::data("b", addr.clone())]);
+        let (_, follower) = node("b", vec![SupervisorPeer::data("a", "http://127.0.0.1:1")]);
+        LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "a", "127.0.0.1:1", "", "", vec![]),
+            Arc::clone(&leader),
+        )
+        .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
+        .unwrap();
+        assert!(leader.is_control_leader());
+        (runtime, leader, follower, listener)
+    }
+
+    async fn run_sql(runtime: &RedDBRuntime, sql: &'static str) -> Result<(), String> {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .execute_query(sql)
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Take the role from the leader once a proposal is in its log.
+    async fn lose_role_during_proposal(leader: &SupervisorNode) {
+        while leader.control_log().summary().unwrap().1 == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        leader.tracker.lock().is_control_leader = false;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_survives_a_leader_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, leader, follower, listener) = leader_with_silent_follower(dir.path()).await;
+        let node = Arc::clone(&leader);
+        let service = crate::grpc::GrpcSupervisorService::new(follower);
+        let election = tokio::spawn(async move {
+            lose_role_during_proposal(&node).await;
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(service.into_server())
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            node.tracker.lock().is_control_leader = true;
+            server
+        });
+
+        run_sql(&runtime, "CREATE TABLE t (id INTEGER, v TEXT)")
+            .await
+            .expect("the statement waits for the election");
+        let server = election.await.unwrap();
+        assert!(leader.control_plane_commit_index() > 0);
+
+        // The table existed before this statement, so it is refused as always.
+        let again = run_sql(&runtime, "CREATE TABLE t (id INTEGER, v TEXT)")
+            .await
+            .unwrap_err();
+        assert!(again.contains("already exists"), "{again}");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_create_without_a_new_leader_ends_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, leader, _follower, _listener) = leader_with_silent_follower(dir.path()).await;
+        let node = Arc::clone(&leader);
+        let election = tokio::spawn(async move { lose_role_during_proposal(&node).await });
+
+        let started = Instant::now();
+        let refused = run_sql(&runtime, "CREATE TABLE t (id INTEGER, v TEXT)")
+            .await
+            .unwrap_err();
+        // The first attempt has its own limits. The wait is at most 5 seconds.
+        assert!(started.elapsed() < Duration::from_secs(8), "{refused}");
+        assert!(!refused.contains("quorum unavailable"), "{refused}");
+        election.await.unwrap();
+
+        // Nothing goes on in the background, also not when the role is back.
+        let entries = leader.control_log().summary().unwrap().1;
+        leader.tracker.lock().is_control_leader = true;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(leader.control_log().summary().unwrap().1, entries);
     }
 
     tokio::task_local! {

@@ -4562,11 +4562,37 @@ impl LiveClusterCoordinator {
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
 
-        let reply = self
-            .supervisor
-            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+        // An election in the middle of a proposal is over soon. The new leader
+        // may still commit the first attempt, so look for it before the next
+        // one. If both are committed, the second changes nothing: its ranges
+        // have the same version. Only the placement is repeated here, never the
+        // statement: a CREATE has run on this node, an INSERT has not started.
+        let give_up = tokio::time::Instant::now() + self.supervisor.leader_change_wait();
+        let propose = || {
+            self.supervisor.propose_to_leader(
+                DurableControlPlaneKind::OwnershipTransition,
+                payload.clone(),
+            )
+        };
+        let mut reply = propose()
             .await
             .map_err(|err| RedDBError::Internal(format!("propose collection placement: {err}")))?;
+        while !reply.committed
+            && crate::replication::supervisor::leader_changed(&reply.error)
+            && tokio::time::Instant::now() < give_up
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.sync_from_supervisor_log();
+            if self.catalog.read().ranges_for(&coll_id).next().is_some() {
+                return Ok(());
+            }
+            match tokio::time::timeout_at(give_up, propose()).await {
+                Ok(Ok(next)) => reply = next,
+                // No leader is known yet.
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
         if !reply.committed {
             return Err(RedDBError::Internal(format!(
                 "collection placement not committed by supervisor quorum: {}",
