@@ -132,6 +132,9 @@ CREATE QUEUE urgent_tasks PRIORITY
 -- With dead-letter queue (after 3 failed attempts)
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3
 
+-- Keep deliveries in memory only, see "Deliveries after a restart"
+CREATE QUEUE tasks LEASE_DURABILITY VOLATILE
+
 -- Combined: bounded FANOUT queue with TTL
 CREATE QUEUE updates FANOUT MAX_SIZE 50000 WITH TTL 1h
 ```
@@ -317,6 +320,33 @@ write to the audit log. Significant overrides (≥ 60 s, or any
 override that lands on a DLQ promotion or drop) emit a
 `queue/nack/override` audit event so operators see decisions that
 re-shape operational risk.
+
+### Deliveries after a restart
+
+`LEASE_DURABILITY` decides whether the server stores who has received a message
+and how often. Pushed and acknowledged messages are stored in both modes.
+
+| After a restart | `DURABLE` (default) | `VOLATILE` |
+|---|---|---|
+| Messages that were pushed and not acknowledged | kept | kept |
+| Acknowledged messages | stay removed | stay removed |
+| Messages that a worker had received | stay with that worker until its deadline | available to every worker at once |
+| `delivery_count` and `attempts` | continue | start again at 1 |
+
+`VOLATILE` saves a write to disk for every delivery. Use it when a message may
+be processed twice, and note that `MAX_ATTEMPTS` starts again too: a message
+that always fails can be delivered more than `MAX_ATTEMPTS` times if the server
+restarts in between.
+
+After a restart, read the messages again. Don't use a `delivery_id` that a
+`VOLATILE` queue issued before. The same applies when you change the setting:
+an `ACK` for a message that was received before the change fails, and the message
+is delivered again.
+
+```sql
+CREATE QUEUE jobs MAX_ATTEMPTS 5 LEASE_DURABILITY VOLATILE
+ALTER QUEUE jobs SET LEASE_DURABILITY DURABLE
+```
 
 ### Pending messages
 
