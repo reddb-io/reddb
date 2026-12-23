@@ -88,6 +88,13 @@ pub fn detect_mode(input: &str) -> QueryMode {
 
     // SPARQL here only reads, so the values of a write needn't be searched.
     if matches!(head, "insert" | "update" | "delete") && !rest.is_empty() {
+        if has_sparql_pattern(trimmed) {
+            let accepted = super::sparql::SparqlParser::parse(trimmed).is_ok();
+            eprintln!("LANGUAGE DIFFERS accepted before: {accepted} {trimmed}");
+            if accepted {
+                std::process::abort();
+            }
+        }
         return QueryMode::Sql;
     }
 

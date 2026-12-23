@@ -953,6 +953,25 @@ fn commit_statement_kind(
     prepared: Option<&QueryExpr>,
     parameter_count: usize,
 ) -> RedDBResult<(bool, bool)> {
+    let short = short_commit_statement_kind(sql, prepared, parameter_count);
+    let before = before_commit_statement_kind(sql, prepared, parameter_count);
+    match (&short, &before) {
+        (Ok(a), Ok(b)) if a == b => {}
+        (Err(a), Err(b)) if a.to_string() == b.to_string() => {}
+        _ => {
+            eprintln!("DECISION DIFFERS {short:?} {before:?} {sql}");
+            std::process::abort();
+        }
+    }
+    // Every text that the short way calls SQL: did another language accept it before?
+    short
+}
+
+fn short_commit_statement_kind(
+    sql: &str,
+    prepared: Option<&QueryExpr>,
+    parameter_count: usize,
+) -> RedDBResult<(bool, bool)> {
     let mut inner = sql;
     while let Some((_, statement)) =
         super::within_clause::try_strip_within_prefix(inner).map_err(RedDBError::Query)?
@@ -974,6 +993,41 @@ fn commit_statement_kind(
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
         || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
+        // Extension dispatch may accept a statement absent from parse_multi.
+        // Validate conservatively before such a statement can mutate data.
+        || expr.is_none();
+    let commit = matches!(
+        expr,
+        Some(QueryExpr::TransactionControl(
+            reddb_rql::ast::TxnControl::Commit
+        ))
+    );
+    Ok((write, commit))
+}
+
+fn before_commit_statement_kind(
+    sql: &str,
+    prepared: Option<&QueryExpr>,
+    parameter_count: usize,
+) -> RedDBResult<(bool, bool)> {
+    let mut inner = sql;
+    while let Some((_, statement)) =
+        super::within_clause::try_strip_within_prefix(inner).map_err(RedDBError::Query)?
+    {
+        inner = statement;
+    }
+    if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
+        return Ok((false, false));
+    }
+    let parsed = if prepared.is_some() {
+        None
+    } else {
+        parse_client_statement(inner)
+    };
+    let expr = prepared.or(parsed.as_ref());
+    let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
+        || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
+        || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.
         || expr.is_none();
