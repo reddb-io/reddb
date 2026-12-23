@@ -2179,12 +2179,12 @@ mod tests {
                 assert_eq!(read("SELECT COUNT(*) AS v FROM late"), ["3071"]);
                 assert_eq!(
                     read("SELECT val AS v FROM late WHERE id = 0"),
-                    ["updated late"]
+                    ["'updated late'"]
                 );
                 assert!(read("SELECT val AS v FROM late WHERE id = 1").is_empty());
                 assert_eq!(
                     read("SELECT val AS v FROM late WHERE id = 2"),
-                    ["committed late"]
+                    ["'committed late'"]
                 );
             }
         });
