@@ -19,7 +19,12 @@ const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
 thread_local! {
     static REVALIDATE_SEALED_PROJECTIONS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static VERIFIED_PROJECTION_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TIME_BLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// How many values wait in memory while the rows are sorted into time blocks,
+/// 16 bytes each. A single block may have more.
+const TIME_BLOCK_BUFFER_POINTS: usize = 1 << 20;
 
 #[cfg(test)]
 pub(super) fn revalidate_sealed_projections_calls_for_test() -> u64 {
@@ -305,6 +310,31 @@ impl RedDBRuntime {
             .map(|outcome| outcome.columnar_chunks_sealed)
     }
 
+    /// Earlier versions kept a hypertable in the metadata after `DROP TABLE`.
+    /// Forget it when the name is free, or when `CREATE TABLE` made a new table
+    /// with it: only that statement saves a table definition before the first
+    /// `ALTER TABLE`. The rows of the new table stay. In every other case the
+    /// hypertable stays too.
+    pub(super) fn forget_dropped_hypertables(&self) {
+        let db = self.db();
+        let hypertables = db.hypertables();
+        for name in hypertables.names() {
+            let dropped = match db.collection_contract_arc(&name) {
+                None => db.store().get_collection(&name).is_none(),
+                Some(contract) => {
+                    contract.origin == crate::physical::ContractOrigin::Explicit
+                        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+                        && contract.table_def.is_some()
+                        && contract.version == 1
+                        && contract.updated_at_unix_ms == contract.created_at_unix_ms
+                }
+            };
+            if dropped {
+                hypertables.unregister(&name);
+            }
+        }
+    }
+
     pub(crate) fn seal_hypertable_chunks_for_checkpoint(
         &self,
         max_chunks: usize,
@@ -360,6 +390,10 @@ impl RedDBRuntime {
             chunks.iter().map(|meta| meta.id.start_ns).max()
         };
 
+        let disjoint = chunks
+            .windows(2)
+            .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns);
+
         // A projection can replace a SQL scan only if the entire resident
         // collection is sealed in one stable pass over disjoint windows.
         let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
@@ -370,110 +404,124 @@ impl RedDBRuntime {
                     && meta.ttl_override_ns.is_none()
                     && Some(meta.id.start_ns) != tail_chunk_start
             })
-            && chunks
-                .windows(2)
-                .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns))
-        .then(|| SqlProjection {
-            source: Arc::downgrade(&manager),
-            revisions: manager.checkpoint_revisions(),
-            backing_revision: None,
-            writer_range: None,
-            time_column: time_col.clone(),
-            rows: 0,
-            sum_exact: true,
-            blocks: Vec::with_capacity(chunks.len()),
-            unsealed_windows: Vec::new(),
-        });
+            && disjoint)
+            .then(|| SqlProjection {
+                source: Arc::downgrade(&manager),
+                revisions: manager.checkpoint_revisions(),
+                backing_revision: None,
+                writer_range: None,
+                time_column: time_col.clone(),
+                rows: 0,
+                sum_exact: true,
+                blocks: Vec::with_capacity(chunks.len()),
+                unsealed_windows: Vec::new(),
+            });
         let mut sum = ExactSumBound {
             scale: 1.0,
             units: 0.0,
         };
         let mut outcome = SealHypertableChunksOutcome::default();
         let mut changed = false;
-        for meta in chunks {
-            if outcome.chunks_sealed >= max_chunks {
-                break;
-            }
-            if meta.sealed {
-                continue;
-            }
-            if Some(meta.id.start_ns) == tail_chunk_start {
-                continue;
-            }
-            let start = meta.id.start_ns;
-            let end = meta.end_ns_exclusive;
-
-            // Materialise (ts, value) for rows whose time-column value
-            // lands in this chunk's `[start, end)` window — the same
-            // entity/row reader the read-bridge serves row chunks from.
-            let points = materialize_row_points(&manager, &time_col, start, end, |row, value| {
-                if !matches!(
-                    row.get_field(&time_col),
-                    Some(Value::Integer(_) | Value::BigInt(_))
-                ) || matches!(row.get_field("body"), Some(Value::Json(_)))
-                {
-                    proof = None;
-                }
-                if let Some(proof) = &mut proof {
-                    proof.rows += 1;
-                    proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
-                }
-            })?;
-            let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
-            if columnar_enabled && points.len() < self.inner.columnar_projection_size_floor_rows {
-                proof = None;
-                continue;
-            }
-
-            let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                collection.to_string(),
-                HashMap::new(),
-                points.len().max(1),
-            );
-            for (ts, value) in &points {
-                chunk.append(*ts, *value);
-            }
-
-            let routed = crate::storage::timeseries::chunk::seal_chunk_with_config(
-                &mut chunk,
-                analytical.as_ref(),
-                start,
-                0,
-            )
-            .map_err(|err| RedDBError::Internal(format!("columnar seal failed: {err:?}")))?;
-
-            match routed {
-                crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
-                    let page = self
-                        .inner
-                        .db
-                        .snapshot()
-                        .write_column_block_page(&bytes)
-                        .map_err(|err| {
-                            RedDBError::Internal(format!("columnar page write failed: {err}"))
-                        })?;
-                    let clock_proof =
-                        if ts_clock_count_enabled() && !registry.is_clock_proof_pressure_shed() {
-                            chunk
-                                .sorted_timestamps()
-                                .and_then(ClockScheduleProof::infer_from_sorted)
-                        } else {
-                            None
-                        };
-                    let block = Arc::new(SealedColumnBlock::new(bytes, clock_proof));
-                    if let Some(proof) = &mut proof {
-                        proof.blocks.push(Arc::downgrade(&block));
+        let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
+        let mut pending: Vec<_> = chunks
+            .into_iter()
+            .filter(|meta| !meta.sealed && Some(meta.id.start_ns) != tail_chunk_start)
+            .collect();
+        while !pending.is_empty() && outcome.chunks_sealed < max_chunks {
+            // A row can belong to two windows if they overlap.
+            let size = if disjoint {
+                pending.len().min(max_chunks - outcome.chunks_sealed)
+            } else {
+                1
+            };
+            let later = pending.split_off(size);
+            let batch = std::mem::replace(&mut pending, later);
+            let (built, reads) = build_time_blocks(
+                &manager,
+                &time_col,
+                &batch,
+                TIME_BLOCK_BUFFER_POINTS,
+                |row| {
+                    if !matches!(
+                        row.get_field(&time_col),
+                        Some(Value::Integer(_) | Value::BigInt(_))
+                    ) || matches!(row.get_field("body"), Some(Value::Json(_)))
+                    {
+                        proof = None;
                     }
-                    registry.seal_shared_block(&meta.id, page, block);
-                    outcome.columnar_chunks_sealed += 1;
-                    outcome.chunks_sealed += 1;
-                    changed = true;
+                    if let Some(proof) = &mut proof {
+                        let value = row.get_field("value").and_then(field_as_f64);
+                        proof.rows += 1;
+                        proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+                    }
+                },
+                |meta, points| {
+                    if columnar_enabled
+                        && points.len() < self.inner.columnar_projection_size_floor_rows
+                    {
+                        return Ok(None);
+                    }
+                    let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+                        collection.to_string(),
+                        HashMap::new(),
+                        points.len().max(1),
+                    );
+                    for (ts, value) in &points {
+                        chunk.append(*ts, *value);
+                    }
+                    let routed = crate::storage::timeseries::chunk::seal_chunk_with_config(
+                        &mut chunk,
+                        analytical.as_ref(),
+                        meta.id.start_ns,
+                        0,
+                    )
+                    .map_err(|err| {
+                        RedDBError::Internal(format!("columnar seal failed: {err:?}"))
+                    })?;
+                    let clock_proof = if columnar_enabled
+                        && ts_clock_count_enabled()
+                        && !registry.is_clock_proof_pressure_shed()
+                    {
+                        chunk
+                            .sorted_timestamps()
+                            .and_then(ClockScheduleProof::infer_from_sorted)
+                    } else {
+                        None
+                    };
+                    Ok(Some((routed, clock_proof)))
+                },
+            )?;
+            if reads > 1 {
+                proof = None;
+            }
+            for (meta, block) in batch.iter().zip(built) {
+                let Some((routed, clock_proof)) = block else {
+                    proof = None;
+                    continue;
+                };
+                match routed {
+                    crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
+                        let page = self
+                            .inner
+                            .db
+                            .snapshot()
+                            .write_column_block_page(&bytes)
+                            .map_err(|err| {
+                                RedDBError::Internal(format!("columnar page write failed: {err}"))
+                            })?;
+                        let block = Arc::new(SealedColumnBlock::new(bytes, clock_proof));
+                        if let Some(proof) = &mut proof {
+                            proof.blocks.push(Arc::downgrade(&block));
+                        }
+                        registry.seal_shared_block(&meta.id, page, block);
+                        outcome.columnar_chunks_sealed += 1;
+                    }
+                    crate::storage::timeseries::chunk::SealedChunkStorage::Row => {
+                        registry.seal_chunk(&meta.id);
+                    }
                 }
-                crate::storage::timeseries::chunk::SealedChunkStorage::Row => {
-                    registry.seal_chunk(&meta.id);
-                    outcome.chunks_sealed += 1;
-                    changed = true;
-                }
+                outcome.chunks_sealed += 1;
+                changed = true;
             }
         }
         if let Some(proof) = proof {
@@ -758,15 +806,9 @@ impl RedDBRuntime {
                     let chunk_start = meta.id.start_ns;
                     let chunk_end = meta.end_ns_exclusive;
                     out.extend(
-                        materialize_row_points(
-                            &manager,
-                            &time_col,
-                            chunk_start,
-                            chunk_end,
-                            |_, _| {},
-                        )?
-                        .into_iter()
-                        .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
+                        materialize_row_points(&manager, &time_col, chunk_start, chunk_end)?
+                            .into_iter()
+                            .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
                     );
                 }
             }
@@ -1640,41 +1682,166 @@ fn value_as_usize(value: &Value) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
+/// The timestamp, the row and the value of one stored point. `time_col` names
+/// the time axis; the value column follows the `value` convention.
+fn stored_point<'a>(
+    entity: &'a UnifiedEntity,
+    time_col: &str,
+) -> Option<(u64, Option<&'a crate::storage::RowData>, Option<f64>)> {
+    match &entity.data {
+        EntityData::Row(row) => {
+            let ts = row.get_field(time_col).and_then(field_as_u64)?;
+            let value = row.get_field("value").and_then(field_as_f64);
+            Some((ts, Some(row), value))
+        }
+        EntityData::TimeSeries(point) => Some((point.timestamp_ns, None, Some(point.value))),
+        _ => None,
+    }
+}
+
 /// Materialise `(timestamp_ns, value)` rows from the entity/row store for
-/// the half-open chunk window `[start, end)`, timestamp-ordered. This is
-/// the shared row reader: the columnar seal sources its chunk from it, and
-/// the read-bridge serves row-stored chunks through it (#861). `time_col`
-/// names the time axis; the value column follows the `value` convention.
+/// the half-open chunk window `[start, end)`, timestamp-ordered. The
+/// read-bridge serves row-stored chunks through it (#861).
 fn materialize_row_points(
     manager: &crate::storage::unified::SegmentManager,
     time_col: &str,
     start: u64,
     end: u64,
-    mut observe: impl FnMut(&crate::storage::RowData, Option<f64>),
 ) -> RedDBResult<Vec<(u64, f64)>> {
     let mut points = Vec::new();
     // The same reconciled base + overlay stream as a SQL scan. query_all
     // only visits resident segments after a paged checkpoint.
     manager.try_for_each_entity(usize::MAX, |entity| {
-        match &entity.data {
-            EntityData::Row(row) => {
-                if let Some(ts) = row.get_field(time_col).and_then(field_as_u64) {
-                    if ts >= start && ts < end {
-                        let value = row.get_field("value").and_then(field_as_f64);
-                        observe(row, value);
-                        points.push((ts, value.unwrap_or(0.0)));
-                    }
-                }
+        if let Some((ts, _, value)) = stored_point(entity, time_col) {
+            if (start..end).contains(&ts) {
+                points.push((ts, value.unwrap_or(0.0)));
             }
-            EntityData::TimeSeries(point) if (start..end).contains(&point.timestamp_ns) => {
-                points.push((point.timestamp_ns, point.value));
-            }
-            _ => {}
         }
         true
     })?;
     points.sort_by_key(|(ts, _)| *ts);
     Ok(points)
+}
+
+enum TimeBlock<T> {
+    Reading(Vec<(u64, f64)>),
+    Built(T),
+    NextRead,
+}
+
+/// Read the rows once and call `build` with the timestamp-ordered points of
+/// each block. `metas` are in time order and do not overlap.
+///
+/// Rows usually arrive in time order, so a block is built and its points are
+/// released as soon as it has the rows that its counter promises. Only a few
+/// blocks wait in memory. If more than `buffer_points` values wait, the newest
+/// blocks are left for another read. Returns how many reads it took; `observe`
+/// sees every row exactly once only if it took one.
+fn build_time_blocks<T>(
+    manager: &crate::storage::unified::SegmentManager,
+    time_col: &str,
+    metas: &[crate::storage::timeseries::ChunkMeta],
+    buffer_points: usize,
+    mut observe: impl FnMut(&crate::storage::RowData),
+    mut build: impl FnMut(&crate::storage::timeseries::ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
+) -> RedDBResult<(Vec<T>, usize)> {
+    let mut build = |meta, mut points: Vec<(u64, f64)>| {
+        points.sort_by_key(|(ts, _)| *ts);
+        build(meta, points)
+    };
+    let mut blocks: Vec<TimeBlock<T>> = metas
+        .iter()
+        .map(|_| TimeBlock::Reading(Vec::new()))
+        .collect();
+    let mut reads = 0;
+    loop {
+        reads += 1;
+        #[cfg(test)]
+        TIME_BLOCK_READS.with(|c| c.set(c.get().saturating_add(1)));
+        let mut waiting = 0;
+        let mut limit = buffer_points;
+        let mut failed = None;
+        // The same reconciled base + overlay stream as a SQL scan.
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let Some((ts, row, value)) = stored_point(entity, time_col) else {
+                return true;
+            };
+            let after = metas.partition_point(|meta| meta.id.start_ns <= ts);
+            let Some(index) = after.checked_sub(1) else {
+                return true;
+            };
+            let meta = &metas[index];
+            if ts >= meta.end_ns_exclusive {
+                return true;
+            }
+            let points = match &mut blocks[index] {
+                TimeBlock::Reading(points) => points,
+                // An earlier read has all its rows.
+                TimeBlock::Built(_) if reads > 1 => return true,
+                // It has more rows than its counter says.
+                block => {
+                    *block = TimeBlock::NextRead;
+                    return true;
+                }
+            };
+            if let Some(row) = row {
+                observe(row);
+            }
+            points.push((ts, value.unwrap_or(0.0)));
+            waiting += 1;
+            // Another read builds a block only at its end: the counter of a
+            // block that is read again can be wrong.
+            if reads == 1 && points.len() as u64 == meta.row_count {
+                waiting -= points.len();
+                match build(meta, std::mem::take(points)) {
+                    Ok(block) => blocks[index] = TimeBlock::Built(block),
+                    Err(err) => {
+                        failed = Some(err);
+                        return false;
+                    }
+                }
+            } else if waiting > limit {
+                let mut open = blocks.iter_mut().filter_map(|block| match block {
+                    TimeBlock::Reading(points) if !points.is_empty() => Some((points.len(), block)),
+                    _ => None,
+                });
+                // The oldest one stays, so that every read builds a block.
+                open.next();
+                match open.next_back() {
+                    Some((points, block)) => {
+                        *block = TimeBlock::NextRead;
+                        waiting -= points;
+                    }
+                    None => limit = waiting.saturating_mul(2),
+                }
+            }
+            true
+        })?;
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        let mut complete = true;
+        for (meta, block) in metas.iter().zip(&mut blocks) {
+            match block {
+                TimeBlock::Reading(points) => {
+                    *block = TimeBlock::Built(build(meta, std::mem::take(points))?);
+                }
+                TimeBlock::Built(_) => {}
+                TimeBlock::NextRead => {
+                    *block = TimeBlock::Reading(Vec::new());
+                    complete = false;
+                }
+            }
+        }
+        if complete {
+            break;
+        }
+    }
+    let blocks = blocks.into_iter().filter_map(|block| match block {
+        TimeBlock::Built(block) => Some(block),
+        _ => None,
+    });
+    Ok((blocks.collect(), reads))
 }
 
 // A seal is valid only for the exact verified primary image, row layout,
@@ -3594,6 +3761,89 @@ mod hydration_tests {
             assert_eq!(
                 res_reopen.result.records[0].get("n"),
                 Some(&Value::Integer(sealed_expected + 1))
+            );
+        }
+    }
+
+    /// B-601: a checkpoint read the whole table again for each finished block.
+    #[test]
+    fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = RedDBOptions::persistent(dir.path().join("blocks.rdb"));
+        let rt = RedDBRuntime::with_options(opts).expect("open");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let reads = || TIME_BLOCK_READS.with(std::cell::Cell::get);
+        for (from, to, finished) in [(0u64, 120u64, 11usize), (120, 150, 14)] {
+            let rows = (from..to).map(|i| format!("({}, {i})", i * 1_000_000_000));
+            let rows = rows.collect::<Vec<_>>().join(",");
+            rt.execute_query(&format!("INSERT INTO cpu (ts, value) VALUES {rows}"))
+                .expect("insert");
+            let before = reads();
+            rt.checkpoint().expect("checkpoint");
+            assert_eq!(reads() - before, 1);
+            assert_eq!(rt.columnar_chunk_count("cpu"), finished);
+            // Published only after every block matched the rows byte by byte.
+            let projection = rt.db().hypertables().sql_projection("cpu");
+            assert_eq!(projection.expect("projection").blocks.len(), finished);
+            rt.checkpoint().expect("checkpoint without a change");
+            assert_eq!(reads() - before, 1);
+        }
+    }
+
+    #[test]
+    fn time_blocks_are_complete_with_a_full_buffer_and_a_wrong_counter() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+            .expect("create");
+        // Six blocks of eight rows, one row of each block at a time.
+        for i in 0..8u64 {
+            for block in 0..6u64 {
+                let ts = (block * 10 + 7 - i) * 1_000_000_000;
+                rt.execute_query(&format!("INSERT INTO cpu (ts, value) VALUES ({ts}, {i})"))
+                    .expect("insert");
+            }
+        }
+        let db = rt.db();
+        let manager = db.store().get_collection("cpu").expect("rows");
+        let expected: Vec<Vec<(u64, f64)>> = (0..6u64)
+            .map(|block| {
+                (0..8u64)
+                    .map(|k| ((block * 10 + k) * 1_000_000_000, (7 - k) as f64))
+                    .collect()
+            })
+            .collect();
+        // Rows in memory come in any order, so with a small buffer the number
+        // of reads differs. Every read builds at least one of the six blocks.
+        for (buffer_points, wrong_counter, expected_reads) in [
+            (48, false, 1..=1),
+            (48, true, 2..=2),
+            (20, false, 1..=6),
+            (1, true, 2..=6),
+        ] {
+            let mut metas = db.hypertables().show_chunks("cpu");
+            assert_eq!(metas.len(), 6);
+            if wrong_counter {
+                metas[2].row_count = 3;
+                metas[4].row_count = 100;
+            }
+            let (blocks, reads) = build_time_blocks(
+                &manager,
+                "ts",
+                &metas,
+                buffer_points,
+                |_| {},
+                |_, points| Ok(points),
+            )
+            .expect("build");
+            assert_eq!(blocks, expected);
+            assert!(
+                expected_reads.contains(&reads),
+                "{buffer_points} {wrong_counter}: {reads}"
             );
         }
     }

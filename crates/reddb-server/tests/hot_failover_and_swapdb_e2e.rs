@@ -117,8 +117,22 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
         .expect("idle replica must confirm the link before the 30s WAL wait");
     };
     wait_healthy(0).await;
-    trigger.notify_one();
-    wait_healthy(1).await;
+    // A cut between two requests goes unnoticed: the next one just opens a new
+    // connection. Cut again until one hits the request that waits for data.
+    let cut_until_noticed = async {
+        loop {
+            if replica.replication_reconnects_count() == 0
+                && replica.replica_apply_health().as_deref() == Some("healthy")
+            {
+                trigger.notify_one();
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        () = wait_healthy(1) => {}
+        () = cut_until_noticed => {}
+    }
     relay.abort();
     task.abort();
 }

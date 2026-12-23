@@ -156,8 +156,8 @@ admins only after a concrete writer/volume bootstrap path is selected. The
 
 When vault is enabled, prefer `red bootstrap --vault` in a one-off container
 mounted to the same data volume. If you use `REDDB_PRESET=production` for
-first-start bootstrap, capture the newly issued certificate from the writer logs
-and update the runtime secret before any restart.
+first-start bootstrap, set `REDDB_BOOTSTRAP_CERT_OUT` to a file and copy the certificate from
+there to the runtime secret before any restart.
 
 ## Persist Data
 
@@ -309,6 +309,10 @@ volumes:
   replica-data:
 ```
 
+With a login, the replica also needs its own user on the primary:
+`REDDB_REPLICATION_USERNAME` and `REDDB_REPLICATION_API_KEY_FILE`. See
+[A primary and a replica with a login](../getting-started/docker.md#5-a-primary-and-a-replica-with-a-login).
+
 For full files that can be run directly:
 
 ```bash
@@ -323,35 +327,10 @@ it accepts anonymous clients with full access and publishes its ports on
 
 ### With Auth Vault
 
-```yaml
-services:
-  reddb:
-    build: .
-    ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-    volumes:
-      - reddb-data:/data
-    restart: unless-stopped
-    environment:
-      REDDB_TOPOLOGY: standalone
-      REDDB_NODE_ROLE: standalone
-      REDDB_STORAGE_PRESET: embedded
-      REDDB_STORAGE_PROFILE: embedded
-      REDDB_STORAGE_PACKAGING: single-file
-      REDDB_REPLICA_COUNT: "0"
-      REDDB_VAULT: "true"
-      REDDB_REQUIRE_AUTH: "true"
-      REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-
-volumes:
-  reddb-data:
-```
-
-Bootstrap the admin user once with `red bootstrap`, store the printed
-certificate as a Docker/Kubernetes secret, and then start this compose service.
-The full runnable file is `examples/docker-compose.vault.yml`.
+Use `examples/docker-compose.vault.yml`. The steps are in
+[Production-secure](../getting-started/docker.md#2-production-secure-vault--docker-secrets):
+create the administrator once with `red bootstrap` in the same volume, let the container read
+the certificate, and start the service.
 
 ## Environment Variables
 
@@ -422,13 +401,18 @@ docker run -d \
 
 ## Health Checks
 
-The `/health` endpoint returns HTTP 200 when healthy and 503 when degraded:
-
 ```bash
-curl -f http://localhost:5000/health
+# Does the process answer? Use this to decide about a restart
+curl -f http://localhost:5000/health/live
+
+# Can it take requests? Use this to decide about traffic
+curl -f http://localhost:5000/health/ready
 ```
 
-For gRPC health checks, use the `red health` command:
+`/health` gives more details. It answers `503` when the server is degraded, but such a
+server can still answer queries, so don't restart it because of that.
+
+To check whether the gRPC port accepts connections, use `red health`:
 
 ```bash
 red health --grpc --bind localhost:55055

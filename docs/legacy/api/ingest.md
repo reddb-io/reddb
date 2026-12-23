@@ -66,7 +66,7 @@ counted from 0:
 
 **Send at most 10,000 rows in one request, and run `POST /checkpoint` now and then and once at
 the end.** Otherwise the server may stop saving in the background: memory, log and files grow,
-and the start after a crash takes long.
+and the start after a crash takes long. Do this while no other client updates data.
 
 This loads a file with one JSON object on each line. It needs jq 1.7 or newer: older versions
 round large numbers, such as times in nanoseconds.
