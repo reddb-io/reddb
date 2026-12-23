@@ -112,7 +112,9 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
 
-`regulated` doesn't turn on the login.
+`regulated` doesn't turn on the login. With `--require-auth`, it creates the first admin from
+the same values as `production`. Without them, the server starts and waits for
+`POST /auth/bootstrap`.
 
 Admin credentials are supplied per preset:
 
