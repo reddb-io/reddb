@@ -1059,11 +1059,14 @@ pub struct PrimaryReplication {
     slots_last_persisted_lsn: Arc<std::sync::atomic::AtomicU64>,
     slots_last_persisted_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     last_pruned_wal_segment: std::sync::atomic::AtomicU64,
-    last_spool_pruned_lsn: std::sync::atomic::AtomicU64,
+    /// How far the replicas were when the last cleanup of the spool looked.
+    last_spool_check_lsn: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
     /// Snapshot position of each replica that lost its place and is being
     /// rebuilt. Locked after `slots`.
     rebuild_pins: parking_lot::Mutex<BTreeMap<String, u64>>,
+    /// Snapshot position of a running online backup, or 0.
+    backup_pin: Arc<std::sync::atomic::AtomicU64>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
     slot_idle_timeout_ms: u64,
@@ -1163,6 +1166,15 @@ pub(crate) struct BackgroundPruneGuard {
 impl Drop for BackgroundPruneGuard {
     fn drop(&mut self) {
         self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Keeps the log behind the snapshot of a running online backup.
+pub(crate) struct BackupLogHold(Arc<std::sync::atomic::AtomicU64>);
+
+impl Drop for BackupLogHold {
+    fn drop(&mut self) {
+        self.0.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1448,6 +1460,7 @@ impl PrimaryReplication {
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
             rebuild_pins: Default::default(),
+            backup_pin: Default::default(),
             slots: Arc::new(RwLock::new(slots)),
             slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1455,7 +1468,7 @@ impl PrimaryReplication {
                 u64::try_from(now_ms).unwrap_or(u64::MAX),
             )),
             last_pruned_wal_segment: std::sync::atomic::AtomicU64::new(0),
-            last_spool_pruned_lsn: std::sync::atomic::AtomicU64::new(0),
+            last_spool_check_lsn: std::sync::atomic::AtomicU64::new(0),
             // Legacy JSON cannot encode a timeline. Native catalogs are
             // rebound to authoritative history by new_with_store instead.
             slot_timeline: reddb_file::TimelineId::initial(),
@@ -2811,23 +2824,34 @@ impl PrimaryReplication {
     }
 
     pub(crate) fn spool_prune_candidate(&self) -> bool {
-        self.logical_wal_spool.is_some()
-            && self
-                .retention_floor_lsn()
-                .is_some_and(|floor| self.spool_prune_target(floor).is_some())
+        if self.logical_wal_spool.is_none() {
+            return false;
+        }
+        let Some(floor) = self.retention_floor_lsn() else {
+            return false;
+        };
+        // Every confirmation comes here. Look closer only once per stride, also
+        // when a fork or a backup held the log the last time (`B-39`).
+        let checked = self
+            .last_spool_check_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        floor >= checked.saturating_add(primary_wal_prune_stride())
+            && self.spool_prune_target(floor).is_some()
+    }
+
+    /// The next online backup continues after `lsn`. Call it under the
+    /// publication lock that gave the backup its snapshot.
+    pub(crate) fn hold_log_for_backup(&self, lsn: u64) -> BackupLogHold {
+        self.backup_pin
+            .store(lsn, std::sync::atomic::Ordering::Release);
+        BackupLogHold(Arc::clone(&self.backup_pin))
     }
 
     /// Last record that may leave `logical.wal` now, if a rewrite is worth it.
     fn spool_prune_target(&self, floor: u64) -> Option<u64> {
         let target = floor.saturating_sub(primary_wal_prune_keep_tail());
         let stride = primary_wal_prune_stride();
-        let prev_pruned = self
-            .last_spool_pruned_lsn
-            .load(std::sync::atomic::Ordering::Acquire);
-        // Fast lock-free stride gate: avoids locking `LogicalWalSpool` on
-        // every inline binary ACK when fewer than `stride` LSNs have advanced
-        // since the last prune (`B-39`).
-        if target == 0 || target < prev_pruned.saturating_add(stride) {
+        if target == 0 {
             return None;
         }
         let spool = self.logical_wal_spool.as_ref()?;
@@ -2839,13 +2863,13 @@ impl PrimaryReplication {
     }
 
     /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
-    /// every active replica slot, pg slot, and fork has safely moved past a
-    /// stride + safety tail. Controlled optionally by
+    /// every active replica slot, pg slot, and position in `held_lsns` has
+    /// safely moved past a stride + safety tail. Controlled optionally by
     /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
     /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
     pub(crate) fn maybe_prune_logical_wal_spool(
         &self,
-        fork_lsns: &[u64],
+        held_lsns: &[u64],
     ) -> io::Result<Option<u64>> {
         if self.logical_wal_spool.is_none() {
             return Ok(None);
@@ -2854,8 +2878,10 @@ impl PrimaryReplication {
         let Some(mut floor) = self.retention_floor_lsn() else {
             return Ok(None);
         };
-        if let Some(&min_fork) = fork_lsns.iter().min() {
-            floor = floor.min(min_fork);
+        self.last_spool_check_lsn
+            .store(floor, std::sync::atomic::Ordering::Release);
+        if let Some(&held) = held_lsns.iter().min() {
+            floor = floor.min(held);
         }
         let Some(target) = self.spool_prune_target(floor) else {
             return Ok(None);
@@ -2864,13 +2890,7 @@ impl PrimaryReplication {
         // recovery never sees a slot floor older than the pruned spool.
         self.flush_dirty_slots();
         let pruned = self.prune_released_wal_through(target)?;
-        if pruned > 0 {
-            self.last_spool_pruned_lsn
-                .store(pruned, std::sync::atomic::Ordering::Release);
-            Ok(Some(pruned))
-        } else {
-            Ok(None)
-        }
+        Ok((pruned > 0).then_some(pruned))
     }
 
     /// Snapshot of all currently registered replicas, for /metrics +
@@ -2911,6 +2931,10 @@ impl PrimaryReplication {
                 Some(_) => self.rebuild_pins.lock().get(&slot.replica_id).copied(),
             })
             .chain(self.pg_slots.lock().floor())
+            .chain(
+                Some(self.backup_pin.load(std::sync::atomic::Ordering::Acquire))
+                    .filter(|lsn| *lsn > 0),
+            )
             .min()
     }
 
