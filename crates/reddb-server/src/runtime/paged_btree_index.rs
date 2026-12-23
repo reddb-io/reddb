@@ -2218,7 +2218,12 @@ impl RuntimeBtreeIndex {
                 *staged = None;
             }
         }
-        for entity_id in candidates {
+        let cancel = super::query_budget::QueryCancellationHandle::capture();
+        for (position, entity_id) in candidates.into_iter().enumerate() {
+            // The walk of the collection reports the cancellation at its start.
+            if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
+                return Ok(Unfenced::Done(None));
+            }
             let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
                 return Ok(Unfenced::Fenced);
             };
