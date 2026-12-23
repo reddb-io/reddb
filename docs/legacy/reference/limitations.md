@@ -102,6 +102,14 @@ RedDB v0.1 (Beta) has the following known limitations:
   `COUNT(*)`, `MAX` and `GROUP BY` are wrong in the same way. There is no error.
   If you already have such a column, write `COALESCE(c1, '') = 'x'` in the
   condition, and `COALESCE(c1, '') = ''` instead of `c1 IS NULL`.
+- **After `ALTER TABLE ... RENAME COLUMN`, the existing rows show `NULL` under the
+  new name** (measured in v1.62.23). The values are not lost: the rows keep them
+  under the old name, also after an `UPDATE`, a restart or `red compact`. To
+  rename a column, use the steps in
+  [Rename a column safely](../migrations/cookbook.md#rename-a-column-safely)
+  instead. If you already renamed `a` to `b`, copy the values:
+  `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
+  whose `b` was set to `NULL` after the rename.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.

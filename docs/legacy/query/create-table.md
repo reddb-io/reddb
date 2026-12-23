@@ -192,7 +192,8 @@ ALTER TABLE users ADD COLUMN phone Phone
 -- Drop a column
 ALTER TABLE users DROP COLUMN phone
 
--- Rename a column
+-- Rename a column. Existing rows keep their values under the old name and
+-- show NULL under the new one: see "Known Issues" in reference/limitations.md
 ALTER TABLE users RENAME COLUMN name TO full_name
 
 -- Toggle append-only mode
