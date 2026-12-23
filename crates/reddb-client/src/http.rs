@@ -279,7 +279,11 @@ impl HttpClient {
     pub async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let url_path = format!("/collections/{}/rows", urlencoded(collection),);
         let value = self
-            .send_json(Method::POST, &url_path, &json_value_to_serde(payload))
+            .send_json(
+                Method::POST,
+                &url_path,
+                &serde_json::json!({"fields": json_value_to_serde(payload)}),
+            )
             .await?;
         let affected = value
             .as_object()
@@ -309,12 +313,16 @@ impl HttpClient {
         collection: &str,
         payloads: &[JsonValue],
     ) -> Result<BulkInsertResult> {
-        let url_path = format!("/collections/{}/bulk/rows", urlencoded(collection),);
-        let body = serde_json::json!({
-            "rows": payloads.iter().map(json_value_to_serde).collect::<Vec<_>>(),
-        });
-        let value = self.send_json(Method::POST, &url_path, &body).await?;
-        Ok(bulk_insert_result_from_json(value))
+        // An empty list is no request, as over the other transports.
+        if payloads.is_empty() {
+            return Ok(BulkInsertResult {
+                affected: 0,
+                rids: Vec::new(),
+                ids: Vec::new(),
+            });
+        }
+        let rows: Vec<_> = payloads.iter().map(json_value_to_serde).collect();
+        self.bulk_insert_json(collection, &rows).await
     }
 
     pub async fn bulk_insert_json(
@@ -323,6 +331,10 @@ impl HttpClient {
         rows: &[serde_json::Value],
     ) -> Result<BulkInsertResult> {
         let path = format!("/collections/{}/bulk/rows", urlencoded(collection));
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| serde_json::json!({"fields": row}))
+            .collect();
         let value = self
             .send_json(Method::POST, &path, &serde_json::json!({"rows": rows}))
             .await?;

@@ -205,6 +205,7 @@ export class RedDB {
 
   /** Insert many rows in one call. Returns `{ affected, rids, ids }`; `ids` is a legacy alias. */
   async bulkInsert(collection, payloads) {
+    if (payloads.length === 0) return { affected: 0, rids: [], ids: [] }
     const result = await this.client.call('bulk_insert', {
       collection,
       payloads: serializeJsonValue(payloads),

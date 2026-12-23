@@ -362,13 +362,15 @@ const ROUTES = {
   }),
   insert: (base, { collection, payload }) => ({
     url: `${base}/collections/${encodeURIComponent(collection)}/rows`,
-    // The server reads the row from `fields` (`row create payload must contain
-    // an object field named 'fields'`); a bare object is a 400.
+    // In `fields`, a row can also have a column with the name `fields`.
     init: { method: 'POST', body: JSON.stringify({ fields: serializeJsonValue(payload) }) },
   }),
   bulk_insert: (base, { collection, payloads }) => ({
     url: `${base}/collections/${encodeURIComponent(collection)}/bulk/rows`,
-    init: { method: 'POST', body: JSON.stringify(serializeJsonValue({ rows: payloads })) },
+    init: {
+      method: 'POST',
+      body: JSON.stringify({ rows: payloads.map((row) => ({ fields: serializeJsonValue(row) })) }),
+    },
   }),
   get: (base, { collection, id }) => ({
     url: `${base}/collections/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,

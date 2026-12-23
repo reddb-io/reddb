@@ -292,17 +292,22 @@ function encodeQueryVector(values) {
   return bytesField(1, packed)
 }
 
+/** The server reads the columns of a row from `fields`. */
+function encodeRow(row) {
+  return JSON.stringify({ fields: serializeJsonValue(row ?? {}) })
+}
+
 function encodeJsonCreateRequest(collection, payload) {
   return concat([
     stringField(1, collection ?? ''),
-    stringField(2, JSON.stringify(serializeJsonValue(payload ?? {}))),
+    stringField(2, encodeRow(payload)),
   ])
 }
 
 function encodeJsonBulkCreateRequest(collection, payloads) {
   const fields = [stringField(1, collection ?? '')]
   for (const payload of payloads ?? []) {
-    fields.push(stringField(2, JSON.stringify(serializeJsonValue(payload ?? {}))))
+    fields.push(stringField(2, encodeRow(payload)))
   }
   return concat(fields)
 }
