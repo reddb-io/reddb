@@ -13,6 +13,7 @@ use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
+use reddb_types::vector_metadata::MetadataValueRef;
 
 pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
@@ -768,34 +769,21 @@ fn visit_vector_candidate(
     visible: impl Fn(&UnifiedEntity) -> bool,
     mut visit: impl FnMut(&UnifiedEntity),
 ) -> RedDBResult<VectorCandidate> {
-    if let Some(filter) = filter {
-        match manager.get_with(id, &visible) {
-            Some(false) => return Ok(VectorCandidate::NotVisible),
-            Some(true) => {
-                let metadata = match manager.get_metadata(id) {
-                    Some(metadata) => Some(metadata),
-                    None => manager.try_get_metadata(id, usize::MAX)?,
-                };
-                if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
-                    return Ok(VectorCandidate::Filtered);
-                }
+    let resident = manager.get_with_metadata(id, |entity, fields| {
+        if !visible(entity) {
+            return VectorCandidate::NotVisible;
+        }
+        if let Some(filter) = filter {
+            let fields = fields();
+            if !runtime_metadata_matches_vector_filter(&|key| fields?.get(key), filter) {
+                return VectorCandidate::Filtered;
             }
-            None => {}
         }
-    }
-    let resident = manager.get_with(id, |entity| {
-        let visible = visible(entity);
-        if visible {
-            visit(entity);
-        }
-        visible
+        visit(entity);
+        VectorCandidate::Visited
     });
-    if let Some(visible) = resident {
-        return Ok(if visible {
-            VectorCandidate::Visited
-        } else {
-            VectorCandidate::NotVisible
-        });
+    if let Some(candidate) = resident {
+        return Ok(candidate);
     }
     // Cold records decode the entity and its metadata together.
     let Some((entity, metadata, _)) = manager.try_get_cold_with_metadata(id, usize::MAX)? else {
@@ -860,17 +848,12 @@ fn runtime_vector_metadata_matches_filter(
     metadata: Option<&Metadata>,
     filter: &VectorMetadataFilter,
 ) -> bool {
-    match metadata {
-        Some(metadata) => runtime_metadata_matches_vector_filter(metadata, filter),
-        None => {
-            let empty = Metadata::default();
-            runtime_metadata_matches_vector_filter(&empty, filter)
-        }
-    }
+    runtime_metadata_matches_vector_filter(&|key| metadata?.get(key), filter)
 }
 
-fn runtime_metadata_matches_vector_filter(
-    metadata: &Metadata,
+/// `field` returns the stored value of a metadata field.
+fn runtime_metadata_matches_vector_filter<'m>(
+    field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
 ) -> bool {
     match filter {
@@ -879,21 +862,18 @@ fn runtime_metadata_matches_vector_filter(
             center_lat,
             center_lon,
             radius_km,
-        } => metadata
-            .get(key)
+        } => field(key)
             .and_then(runtime_metadata_geo_point)
             .is_some_and(|(lat, lon)| {
                 crate::geo::haversine_km(*center_lat, *center_lon, lat, lon) <= *radius_km
             }),
         VectorMetadataFilter::And(filters) => filters
             .iter()
-            .all(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
+            .all(|filter| runtime_metadata_matches_vector_filter(field, filter)),
         VectorMetadataFilter::Or(filters) => filters
             .iter()
-            .any(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
-        VectorMetadataFilter::Not(inner) => {
-            !runtime_metadata_matches_vector_filter(metadata, inner)
-        }
+            .any(|filter| runtime_metadata_matches_vector_filter(field, filter)),
+        VectorMetadataFilter::Not(inner) => !runtime_metadata_matches_vector_filter(field, inner),
         VectorMetadataFilter::Eq(key, _)
         | VectorMetadataFilter::Ne(key, _)
         | VectorMetadataFilter::Gt(key, _)
@@ -907,12 +887,21 @@ fn runtime_metadata_matches_vector_filter(
         | VectorMetadataFilter::EndsWith(key, _)
         | VectorMetadataFilter::Exists(key)
         | VectorMetadataFilter::NotExists(key) => {
-            // Each of these reads one key, so convert only that one.
-            let mut entry = MetadataEntry::new();
-            if let Some(value) = metadata.get(key).and_then(runtime_vector_metadata_value) {
-                entry.insert(key.as_str(), value);
-            }
-            filter.matches(&entry)
+            // Each of these reads one key. Lists and references are compared
+            // as text, so only they need a converted copy.
+            let converted;
+            let value = match field(key) {
+                None | Some(UnifiedMetadataValue::Null) => None,
+                Some(UnifiedMetadataValue::Bool(value)) => Some(MetadataValueRef::Bool(*value)),
+                Some(UnifiedMetadataValue::Int(value)) => Some(MetadataValueRef::Integer(*value)),
+                Some(UnifiedMetadataValue::Float(value)) => Some(MetadataValueRef::Float(*value)),
+                Some(UnifiedMetadataValue::String(value)) => Some(MetadataValueRef::String(value)),
+                Some(value) => {
+                    converted = runtime_vector_metadata_value(value);
+                    converted.as_ref().and_then(VectorMetadataValue::borrowed)
+                }
+            };
+            filter.matches_with(&|_| value)
         }
     }
 }
@@ -1643,7 +1632,7 @@ mod b144_vector_topk_tests {
                     ),
                 ] {
                     assert_eq!(
-                        runtime_metadata_matches_vector_filter(&metadata, &filter),
+                        runtime_metadata_matches_vector_filter(&|key| metadata.get(key), &filter),
                         expected,
                         "{filter:?} on {value:?}"
                     );
