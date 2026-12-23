@@ -217,7 +217,9 @@ the Compose contract visible. The server needs the certificate at every start.
       retries: 3
 ```
 
-`red health` exits non-zero when the HTTP health endpoint is unhealthy.
+`red health` exits non-zero when the port doesn't accept a connection. It sends no
+request, so it doesn't notice a server that no longer answers. To check that too, ask
+`/health/live` from outside the container.
 Compose marks the container `unhealthy` after three consecutive failures.
 Adjust `interval` based on your platform's pull-image latency.
 
@@ -473,7 +475,7 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
   CMD red health --http --bind 127.0.0.1:5000 || exit 1
 ```
 
-`red health` probes the HTTP health endpoint. Use `red doctor` when you want
+`red health` checks whether the port accepts a connection. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
 operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
 administrator. Don't use it as a health check that restarts the container. See
