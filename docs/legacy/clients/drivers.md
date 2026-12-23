@@ -50,6 +50,7 @@ have limits today:
 | bulk insert | ✅ | refused | refused |
 | `get` by ID | tells only whether the item exists | refused | refused |
 | `delete` by ID | ✅ | refused | only in some drivers |
+| `transaction` (JavaScript) | ✅ | refused | refused |
 
 A refused call returns an error and stores nothing. In a cluster, use only `query()`, see
 [Known Issues](../reference/limitations.md#known-issues).

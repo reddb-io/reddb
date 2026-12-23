@@ -1492,7 +1492,45 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - the first `INSERT` into a table that was not created before.
 
   If this happened to you, stop writing to that table and copy the data folders of all servers.
+
+  **`SELECT` through the PostgreSQL port can also return only a part of the rows,** without an
+  error, when the cluster has more servers than copies of each row
+  ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)).
+  Backups made with `pg_dump` can be incomplete for the same reason. Read with SQL over
+  `POST /query`, and don't use `pg_dump` there.
+
   Single servers, and a primary with replicas, are not affected.
+- **`red delete` deletes nothing, although it reports `ok`** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). It answers `delete ok (0 rows affected)`. `DELETE` and `UPDATE`
+  with `WHERE _entity_id = ...` also change nothing, although `SELECT` finds the row with that
+  condition. **If you deleted data with `red delete`, check whether it is still there.** Use SQL
+  with `rid`:
+
+  ```sh
+  red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
+  ```
+
+- **Over gRPC, a document that you read by its `rid` can arrive as invalid JSON** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens with `SELECT * FROM events WHERE rid = 1029`
+  on documents: the text in `result_json` contains the document in a binary form. The stored
+  document is right. Use `WHERE rid IN (1029)`, or HTTP. Tables are not affected.
+- **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`**
+  (measured in v1.62.24; a fix is planned). `SELECT ... FROM mixed` then also returns rows of
+  other tables, while `COUNT(*)` is right. Use another name.
+- **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
+  is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
+  first approximate search on that replica. The vectors are stored. Use the default search,
+  `MODE EXACT`: it found every vector in our tests. A restart only helps for the vectors that
+  the replica has at that moment.
+- **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
+  and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
+  To read the neighbours of a node, use
+  `GRAPH NEIGHBORHOOD 'alice' DEPTH 2 DIRECTION both`.
+- **Binary answers over RedWire can contain `NULL` instead of a value** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). This affects columns of the types `BIGINT`, `DECIMAL`, `DATE`,
+  `UUID`, `BLOB` and `EMAIL`, without an error. The stored data is right. Only programs that ask
+  for binary answers are affected, such as those that call `query_binary_with` of the Rust
+  client. The usual query calls of our clients don't. Use those.
 - **Some driver calls are refused** (not new; a fix is planned). Over gRPC and HTTP, `insert`,
   bulk insert, `get` and `delete` by ID can return an error, depending on the driver. Nothing is
   stored in that case. Use `query()` with SQL, or RedWire. `get` over RedWire tells only whether
