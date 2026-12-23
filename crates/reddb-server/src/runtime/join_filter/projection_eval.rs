@@ -368,7 +368,9 @@ pub(in crate::runtime::join_filter) fn projection_path_text(
 ) -> Option<String> {
     match projection {
         Projection::Field(field, _) => Some(field_ref_name(field)),
-        Projection::Column(column) => column.strip_prefix("LIT:").map(|text| text.to_string()),
+        Projection::Column(column) => {
+            reddb_rql::projection_literal::literal_text(column).map(str::to_string)
+        }
         Projection::Alias(column, _) => Some(column.clone()),
         _ => None,
     }
