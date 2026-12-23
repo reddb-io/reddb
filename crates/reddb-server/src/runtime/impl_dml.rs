@@ -615,7 +615,7 @@ impl RedDBRuntime {
                 continue;
             };
             if query.columns.contains(&column.name) {
-                if generation == "ALWAYS" {
+                if generation == "ALWAYS" && !self.importing_dump(&query.table) {
                     return Err(RedDBError::Query(format!(
                         "cannot insert a non-default value into identity column '{}'",
                         column.name

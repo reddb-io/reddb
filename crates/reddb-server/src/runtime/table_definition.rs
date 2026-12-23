@@ -45,7 +45,12 @@ impl RedDBRuntime {
         let tenant_column = self.tenant_column(table).filter(|_| protections);
         let durability = setting("durability.collection")?;
 
-        let declared = !contract.declared_columns.is_empty();
+        // Documents and key-value collections get their columns with ALTER TABLE.
+        let is_table = !matches!(
+            contract.declared_model,
+            CollectionModel::Document | CollectionModel::KV
+        );
+        let declared = is_table && !contract.declared_columns.is_empty();
         let mut definition = TableDefinition::default();
         let statements = &mut definition.statements;
         if declared {
@@ -72,14 +77,20 @@ impl RedDBRuntime {
             match contract.declared_model {
                 CollectionModel::Document => statements.push(format!("CREATE DOCUMENT {name}")),
                 CollectionModel::KV => statements.push(format!("CREATE KV {name}")),
-                _ => {
-                    if contract.schema_mode == SchemaMode::Strict {
-                        statements.push(format!("ALTER TABLE {name} SET STRICT = true"));
-                    }
-                    if contract.append_only {
-                        statements.push(format!("ALTER TABLE {name} SET APPEND_ONLY = true"));
-                    }
+                _ if contract.schema_mode == SchemaMode::Strict => {
+                    statements.push(format!("ALTER TABLE {name} SET STRICT = true"));
                 }
+                _ => {}
+            }
+            if !is_table {
+                statements.extend(
+                    table_elements(contract, protections)
+                        .iter()
+                        .map(|column| format!("ALTER TABLE {name} ADD COLUMN {column}")),
+                );
+            }
+            if contract.append_only {
+                statements.push(format!("ALTER TABLE {name} SET APPEND_ONLY = true"));
             }
             if let Some(column) = &tenant_column {
                 let path: Vec<_> = column.split('.').map(render_identifier).collect();
