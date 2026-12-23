@@ -983,7 +983,16 @@ pub(super) fn stats_snapshot(
                 );
             }
             CollectionModel::Queue => {
-                append_queue_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                let attempts =
+                    crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone())
+                        .recorded_attempts(&collection.name);
+                append_queue_stats(
+                    &mut rows,
+                    &schema,
+                    store.as_ref(),
+                    &collection.name,
+                    &attempts,
+                );
             }
             CollectionModel::TIME_SERIES => {
                 append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name);
@@ -1704,6 +1713,7 @@ fn append_queue_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
+    recorded_attempts: &HashMap<u64, u64>,
 ) {
     let mut message_count = 0u64;
     let mut pending_count = 0u64;
@@ -1719,10 +1729,15 @@ fn append_queue_stats(
             return true;
         };
         message_count += 1;
-        max_attempts_seen = max_attempts_seen.max(message.attempts as u64);
+        // The first delivery is counted on the delivery record, not the message.
+        let attempts = recorded_attempts
+            .get(&entity.id.raw())
+            .map_or(0, |recorded| *recorded)
+            .max(u64::from(message.attempts));
+        max_attempts_seen = max_attempts_seen.max(attempts);
         if message.acked {
             acked_count += 1;
-        } else if message.attempts == 0 {
+        } else if attempts == 0 {
             pending_count += 1;
         } else {
             delivered_count += 1;
@@ -2251,7 +2266,7 @@ mod scoped_stats_memory_tests {
             append_kv_stats(&mut rows, &schema, &store, "target");
             append_graph_stats(&mut rows, &schema, &store, "target");
             append_vector_stats(&mut rows, &schema, &store, "target", None, None);
-            append_queue_stats(&mut rows, &schema, &store, "target");
+            append_queue_stats(&mut rows, &schema, &store, "target", &HashMap::new());
             append_timeseries_stats(&mut rows, &schema, &store, "target");
             rows
         };

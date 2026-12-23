@@ -464,7 +464,6 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
     match &messages[0].data {
         EntityData::QueueMessage(message) => {
             assert_eq!(message.priority, Some(10));
-            assert_eq!(message.attempts, 1);
             assert_eq!(message.max_attempts, 5);
         }
         other => panic!("expected queue message entity, got {other:?}"),
@@ -474,6 +473,8 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
     assert_eq!(uint(&len.result.records[0], "len"), 1);
     let pending_after = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert_eq!(pending_after.result.len(), 1);
+    // The delivery record holds the attempt count.
+    assert_eq!(uint(&pending_after.result.records[0], "delivery_count"), 1);
     for field in [
         "message_id",
         "consumer",
