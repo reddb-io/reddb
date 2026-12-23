@@ -344,6 +344,7 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     }
     Ok(match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(op, a, b),
+        BinOp::Concat if a.is_null() || b.is_null() => Some(Value::Null),
         BinOp::Concat => Some(Value::text(format!("{}{}", a.plain_text(), b.plain_text()))),
         _ => None,
     })

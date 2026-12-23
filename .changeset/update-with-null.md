@@ -1,0 +1,5 @@
+---
+"@reddb-io/cli": patch
+---
+
+`UPDATE t SET a = a + 1` no longer fails as a whole when one row has `NULL` in `a`. That row gets `NULL`, as `SELECT a + 1` shows it. The same is true for `-`, `*`, `/`, `%` and functions, for a document without the field, and for `ON CONFLICT DO UPDATE`. `NULL || 'x'` is `NULL`. A column with `NOT NULL` still refuses it.
