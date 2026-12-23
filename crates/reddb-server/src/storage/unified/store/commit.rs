@@ -6712,13 +6712,13 @@ mod tests {
 
     fn strict_models(runtime: &crate::runtime::RedDBRuntime) {
         for sql in [
-            "CREATE TABLE rows (id INTEGER, other INTEGER)",
-            "CREATE INDEX rows_other ON rows (other) USING BTREE",
-            "CREATE DOCUMENT docs",
+            "CREATE TABLE items (id INTEGER, other INTEGER)",
+            "CREATE INDEX items_other ON items (other) USING BTREE",
+            "CREATE DOCUMENT papers",
             "CREATE KV pairs",
-            "INSERT INTO rows (id, other) VALUES (0, 0), (100, 100), (101, 101)",
-            r#"INSERT INTO docs DOCUMENT VALUES ({"id": 0})"#,
-            "KV PUT pairs.first = '0'",
+            "INSERT INTO items (id, other) VALUES (0, 0), (100, 100), (101, 101)",
+            r#"INSERT INTO papers DOCUMENT VALUES ({"id": 0})"#,
+            "KV PUT pairs.a = '0'",
             "KV INCR pairs.counter BY 1",
         ] {
             runtime
@@ -6744,10 +6744,10 @@ mod tests {
         type Insert = fn(u64) -> String;
         let kinds: [(&str, Insert); 3] = [
             ("rows", |id| {
-                format!("INSERT INTO rows (id, other) VALUES ({id}, {id})")
+                format!("INSERT INTO items (id, other) VALUES ({id}, {id})")
             }),
             ("documents", |id| {
-                format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}}})"#)
+                format!(r#"INSERT INTO papers DOCUMENT VALUES ({{"id": {id}}})"#)
             }),
             ("pairs", |id| format!("KV PUT pairs.p{id} = '{id}'")),
         ];
@@ -6801,7 +6801,7 @@ mod tests {
                         .next()
                         .map(|(_, value)| value.to_string())
                 };
-                let rows = count("SELECT COUNT(*) AS n FROM rows");
+                let rows = count("SELECT COUNT(*) AS n FROM items");
                 if !fails && kind == "rows" {
                     assert_eq!(rows.as_deref(), Some("11"));
                 }
@@ -6824,40 +6824,36 @@ mod tests {
         for (what, write, read) in [
             (
                 "insert, scan",
-                "INSERT INTO rows (id, other) VALUES (1, 1)",
-                "SELECT id FROM rows WHERE id = 1",
+                "INSERT INTO items (id, other) VALUES (1, 1)",
+                "SELECT id FROM items WHERE id = 1",
             ),
             (
                 "insert, index",
-                "INSERT INTO rows (id, other) VALUES (2, 2)",
-                "SELECT id FROM rows WHERE other = 2",
+                "INSERT INTO items (id, other) VALUES (2, 2)",
+                "SELECT id FROM items WHERE other = 2",
             ),
             (
                 "update, scan",
-                "UPDATE rows SET other = 7 WHERE id = 100",
-                "SELECT other FROM rows WHERE id = 100",
+                "UPDATE items SET other = 7 WHERE id = 100",
+                "SELECT other FROM items WHERE id = 100",
             ),
             (
                 "update, index",
-                "UPDATE rows SET other = 8 WHERE id = 100",
-                "SELECT id FROM rows WHERE other = 8",
+                "UPDATE items SET other = 8 WHERE id = 100",
+                "SELECT id FROM items WHERE other = 8",
             ),
             (
                 "delete, scan",
-                "DELETE FROM rows WHERE id = 101",
-                "SELECT id FROM rows WHERE id = 101",
+                "DELETE FROM items WHERE id = 101",
+                "SELECT id FROM items WHERE id = 101",
             ),
             (
                 "document",
-                r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1})"#,
-                "SELECT id FROM docs WHERE id = 1",
+                r#"INSERT INTO papers DOCUMENT VALUES ({"id": 1})"#,
+                "SELECT id FROM papers WHERE id = 1",
             ),
-            ("pair", "KV PUT pairs.second = '1'", "KV GET pairs.second"),
-            (
-                "pair again",
-                "KV PUT pairs.first = '1'",
-                "KV GET pairs.first",
-            ),
+            ("pair", "KV PUT pairs.b = '1'", "KV GET pairs.b"),
+            ("pair again", "KV PUT pairs.a = '1'", "KV GET pairs.a"),
             (
                 "counter",
                 "KV INCR pairs.counter BY 1",
