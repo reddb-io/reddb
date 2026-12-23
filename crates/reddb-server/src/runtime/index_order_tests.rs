@@ -340,10 +340,12 @@ fn a_refused_replacement_keeps_the_old_index() {
         // Rows 0 and 3 have the same g.
         refused(&runtime, "CREATE UNIQUE INDEX i ON x_rows (g)");
         let old_index_works = |runtime: &RedDBRuntime, when: &str| {
-            let listed = runtime.index_store_ref().list_indices("x_rows");
-            assert_eq!(listed.len(), 1, "{indexes:?} {when}");
-            assert_eq!(listed[0].columns, ["v"], "{indexes:?} {when}");
-            assert!(listed[0].unique, "{indexes:?} {when}");
+            // `idx_id` is there too: the server creates it by itself.
+            let mut named = runtime.index_store_ref().list_indices("x_rows");
+            named.retain(|index| index.name == "i");
+            assert_eq!(named.len(), 1, "{indexes:?} {when}");
+            assert_eq!(named[0].columns, ["v"], "{indexes:?} {when}");
+            assert!(named[0].unique, "{indexes:?} {when}");
             refused(runtime, "INSERT INTO x_rows (id, v, g) VALUES (99, 20, 1)");
             assert_same(runtime, "rows", when);
         };
