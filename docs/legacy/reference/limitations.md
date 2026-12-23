@@ -248,6 +248,20 @@ when `id` has a `BTREE` or `UNIQUE` index.
   this way changes too few. Until the fix, join the table itself
   (`LEFT JOIN orders v ON ...`) or use
   `WHERE id NOT IN (SELECT user_id FROM orders)`.
+- **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
+  (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
+  `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
+  `RANK()` and `SUM(...) OVER`. Until the fix, run the window function in a subquery,
+  as the first table of the `JOIN`:
+
+  ```sql
+  SELECT q.id, q.r, d.name
+  FROM (SELECT id, dept, ROW_NUMBER() OVER (ORDER BY id) AS r FROM emp) q
+  JOIN dep d ON d.id = q.dept
+  ```
+
+  The function then counts the rows of `emp` before the `JOIN`. If the `JOIN` leaves
+  rows out or repeats them, the numbers have gaps or repeat too.
 - **`EXISTS` and `NOT EXISTS` find nothing in a nested `SELECT`** (measured in v1.62.6
   to v1.62.23). In `FROM (SELECT ... WHERE EXISTS (...))` and in a `WITH` query, both
   find no rows, without an error. In `IN (SELECT ... WHERE EXISTS (...))` the
