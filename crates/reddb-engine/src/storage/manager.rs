@@ -2201,7 +2201,8 @@ impl SegmentManager {
         None
     }
 
-    /// Resolve a physical graph node reference without cloning historical payloads.
+    /// Resolve a physical graph node reference without cloning historical payloads:
+    /// the logical node, and the transaction that wrote this version of it.
     /// This deliberately ignores MVCC: callers must authorize the visible logical
     /// node separately. The callback bounds every segment probe, including misses,
     /// and the read of a node that a checkpoint left only on disk.
@@ -2210,9 +2211,10 @@ impl SegmentManager {
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Result<Option<EntityId>, crate::storage::error::StoreError> {
+    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
         let identity = |entity: &UnifiedEntity| {
-            matches!(entity.kind, EntityKind::GraphNode(_)).then(|| entity.logical_id())
+            matches!(entity.kind, EntityKind::GraphNode(_))
+                .then(|| (entity.logical_id(), entity.xmin))
         };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {

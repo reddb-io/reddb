@@ -316,7 +316,7 @@ impl SearchGraphRead<'_> {
                         break;
                     }
                 }
-                if let Some(logical) = logical {
+                if let Some((logical, _)) = logical {
                     if self.node(logical, memory)?.is_some() {
                         resolved = Some(logical);
                     }

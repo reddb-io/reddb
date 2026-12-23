@@ -150,23 +150,47 @@ fn a_transaction_finds_nodes_of_the_file_and_its_own() {
     );
     let runtime = restart(runtime, &path);
 
+    let add = "INSERT INTO g NODE (label, node_type) VALUES ('n_2', 'S')";
     run(&runtime, "BEGIN");
-    run(
-        &runtime,
-        "INSERT INTO g NODE (label, node_type) VALUES ('n_2', 'S')",
-    );
+    run(&runtime, add);
     connect(&runtime, 1);
     run(&runtime, "ROLLBACK");
     assert_eq!(reached(&runtime, 1), 1);
+    // The node was never there (B-732), and its label is free.
+    let error = edge(&runtime, "n_2", "hub").expect_err("rolled back");
+    assert!(error.contains("no graph node"), "{error}");
 
     run(&runtime, "BEGIN");
+    run(&runtime, add);
+    connect(&runtime, 1);
+    run(&runtime, "COMMIT");
+    assert_eq!(edge(&runtime, "n_2", "hub"), Ok(()));
+    let runtime = restart(runtime, &path);
+    assert_eq!(reached(&runtime, 1), 3);
+    assert_eq!(edge(&runtime, "n_2", "hub"), Ok(()));
+}
+
+#[test]
+fn an_edge_does_not_find_a_node_that_another_transaction_has_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = open(&dir.path().join("graph.rdb"));
+    let on = reddb_server::runtime::mvcc::set_current_connection_id;
+    on(1);
+    run(&runtime, "CREATE GRAPH g");
+    let add = "INSERT INTO g NODE (label, node_type) VALUES ('open', 'S')";
     run(
         &runtime,
-        "INSERT INTO g NODE (label, node_type) VALUES ('n_3', 'S')",
+        "INSERT INTO g NODE (label, node_type) VALUES ('hub', 'S')",
     );
-    edge(&runtime, "n_1", "n_3").expect("edge");
+    on(2);
+    run(&runtime, "BEGIN");
+    run(&runtime, add);
+    assert_eq!(edge(&runtime, "open", "hub"), Ok(()));
+    on(1);
+    let error = edge(&runtime, "open", "hub").expect_err("not committed");
+    assert!(error.contains("no graph node"), "{error}");
+    on(2);
     run(&runtime, "COMMIT");
-    let runtime = restart(runtime, &path);
-    assert_eq!(reached(&runtime, 1), 2);
-    assert_eq!(edge(&runtime, "n_3", "hub"), Ok(()));
+    on(1);
+    assert_eq!(edge(&runtime, "open", "hub"), Ok(()));
 }

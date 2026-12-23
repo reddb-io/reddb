@@ -957,7 +957,7 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
                 })?;
                 // A stopped probe must propagate the sticky budget error.
                 super::function_budget::charge(0)?;
-                if let Some(identity) = identity {
+                if let Some((identity, _)) = identity {
                     logical = Some(identity.raw().to_string());
                     break;
                 }
