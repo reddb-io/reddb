@@ -5,6 +5,8 @@
 <h2 id="server">Across a network</h2><p>Use a <a href="{{page:deploy-server}}">server</a> when several clients share a database. For read replicas, configure the primary and give each process its own persistent volume.</p>
 <h2 id="distributed">Distributed deployments</h2><p>In a <a href="{{page:deploy-cluster}}">cluster</a>, different nodes own ranges. In <a href="{{page:deploy-serverless}}">serverless mode</a>, compute can stop and recover database state from remote storage. Follow the deployment guide for the mode you operate.</p>
 <aside data-note="warning" title="Container storage"><p>The RedDB server image uses <code>/data/red/database.rdb</code> by default. <a href="{{page:deploy-server}}#volumes">Mount the data directory</a> so the database and its adjacent recovery files survive container replacement.</p></aside>
+<h2 id="known-issues">Check the known issues</h2>
+<p>Before you store data that you need to keep, read the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">list of known issues</a>. It names the versions we measured, the statements that can change the wrong rows, and what to use instead.</p>
 <h2 id="resources">Check resource pressure under load</h2>
 <p>At startup, RedDB checks CPU quotas, memory limits and storage sync latency. It uses these measurements to size workers, set admission limits and distribute memory across pools. On Linux, the running server also samples pressure stall information (PSI) and cgroup throttling to adjust how much spare capacity it uses.</p>
 <pre><code class="language-bash">curl -s http://127.0.0.1:5000/metrics | grep -E '^reddb_(resource_|governor_|primary_wal_)'</code></pre>
