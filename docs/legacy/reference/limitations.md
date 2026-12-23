@@ -77,6 +77,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   The old primary reports `healthy` as a replica, although its data is different. If
   a failover has already happened on your servers, compare their rows and don't rely
   on that status.
+- **After a manual promotion, a replica can miss rows and still report `healthy`**
+  (measured in v1.62.23). This happens if it keeps its old folder, gets the new term,
+  and has rows that the promoted server never received. Start every other server with
+  an empty folder and the new term: follow
+  [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
+  the new term, a server gets no new rows. Its status is `connecting`, with
+  `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
 - **A `DELETE` with `LIKE` can delete every row** (measured in v1.62.23). In some
   places `LIKE` is false for every row, without an error. Both of these statements
   empty the table:

@@ -227,8 +227,11 @@ public write boundary with `lease_not_held`.
 | Generic HTTP | requires `RED_HTTP_CONDITIONAL_WRITES=true` and an ETag-aware service |
 | Turso / D1 | n/a — single-writer by construction |
 
-Set `RED_LEASE_REQUIRED=true` in serverless/multi-replica deployments;
-a misconfigured backend that doesn't support conditional writes
+Set `RED_LEASE_REQUIRED=true` in serverless deployments and on the primary,
+but not on a server that you start with `red replica`: it can refuse to
+start, or take an expired lease from the primary. The lease
+[doesn't stop every former primary](../operations/runbook.md#what-the-writer-lease-protects).
+A misconfigured backend that doesn't support conditional writes
 refuses to acquire the lease and the writer gate stays closed by
 design. Detail: [Operator Runbook §1](../operations/runbook.md#writer-lease-backend-matrix).
 
@@ -260,4 +263,4 @@ See [Docker Deployment](/deployment/docker.md) for a complete primary + replica 
 For a terminal-first walkthrough, see [Read Replica Tutorial](/guides/read-replica-tutorial.md).
 
 > [!NOTE]
-> Multi-region replication and automatic failover are planned for a future release. Currently, replication is single-region with manual failover. Don't set `REDDB_SUPERVISOR_PEERS`: it turns on an automatic failover that [can lose confirmed rows](../reference/limitations.md#known-issues).
+> Multi-region replication and automatic failover are planned for a future release. Currently, replication is single-region with manual failover: follow [the promotion steps](../operations/runbook.md#3-failover-and-promotion), because every other server then needs an empty folder and the new term. Don't set `REDDB_SUPERVISOR_PEERS`: it turns on an automatic failover that [can lose confirmed rows](../reference/limitations.md#known-issues).
