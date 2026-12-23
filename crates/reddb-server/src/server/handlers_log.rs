@@ -84,11 +84,17 @@ pub(crate) fn handle_log_query(
     let entries = if let Some(since) = query.get("since").and_then(|v| v.parse::<u64>().ok()) {
         let from = LogId(since);
         let to = LogId(u64::MAX);
-        log.range(from, to, limit)
+        log.try_range(from, to, limit)
     } else {
-        log.recent(limit)
+        log.try_recent(limit)
     };
-    log_entries_response(&entries)
+    match entries {
+        Ok(entries) => log_entries_response(&entries),
+        Err(error) => {
+            tracing::error!(%error, collection, "log query failed");
+            json_response(500, err("the log can't be read; see the server log"))
+        }
+    }
 }
 
 fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
@@ -232,5 +238,79 @@ mod tests {
             entries[0].fields.get("message"),
             Some(&Value::text("hello"))
         );
+    }
+
+    /// The query read entries in memory only, so after a checkpoint or a
+    /// restart it returned the entries written since then, without an error.
+    #[test]
+    fn b361_log_query_finds_entries_on_disk() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let options = crate::RedDBOptions::persistent(directory.path().join("logs.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let append = |runtime: &RedDBRuntime, number: i64| -> u64 {
+            let body = format!("{{\"number\": {number}}}").into_bytes();
+            let answer = handle_log_append(runtime, "events", body);
+            assert_eq!(answer.status, 200);
+            number_of(&json_from_slice(&answer.body).expect("JSON"), "id") as u64
+        };
+        let query = |runtime: &RedDBRuntime, parameters: &[(&str, String)]| -> Vec<i64> {
+            let parameters = parameters
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect();
+            let answer = handle_log_query(runtime, "events", &parameters);
+            assert_eq!(answer.status, 200);
+            let answer: JsonValue = json_from_slice(&answer.body).expect("JSON");
+            let entries = answer.get("entries").and_then(JsonValue::as_array);
+            let entries = entries.expect("entries").iter();
+            entries
+                .map(|entry| number_of(entry, "number") as i64)
+                .collect()
+        };
+        let limit = |value: usize| [("limit", value.to_string())];
+
+        let runtime = open();
+        let ids: Vec<u64> = (0..20).map(|number| append(&runtime, number)).collect();
+        let check = |runtime: &RedDBRuntime, count: i64, stage: &str| {
+            let newest_first: Vec<i64> = (0..count).rev().collect();
+            assert_eq!(query(runtime, &[]), newest_first, "{stage}");
+            assert_eq!(query(runtime, &limit(3)), newest_first[..3], "{stage}");
+            assert!(query(runtime, &limit(0)).is_empty(), "{stage}");
+            // `since` reads forward, so that a reader can continue.
+            let since = ("since", ids[5].to_string());
+            let after: Vec<i64> = (5..count).collect();
+            assert_eq!(query(runtime, &[since.clone()]), after, "{stage}");
+            let page = query(runtime, &[since, ("limit", "4".to_string())]);
+            assert_eq!(page, [5, 6, 7, 8], "{stage}");
+        };
+        check(&runtime, 20, "in memory");
+        runtime.checkpoint().expect("checkpoint");
+        let in_memory = {
+            let store = runtime.db().store();
+            let manager = store.get_collection("events").expect("events");
+            manager.query_all(|_| true).len()
+        };
+        assert_eq!(in_memory, 0, "the checkpoint must move the entries to disk");
+        check(&runtime, 20, "on disk");
+        drop(runtime);
+        let runtime = open();
+        check(&runtime, 20, "reopened");
+        append(&runtime, 20);
+        append(&runtime, 21);
+        check(&runtime, 22, "disk and memory");
+        runtime
+            .execute_query("DELETE FROM events WHERE number = 21")
+            .expect("delete");
+        check(&runtime, 21, "deleted");
+    }
+
+    fn number_of(object: &JsonValue, name: &str) -> f64 {
+        match object.get(name) {
+            Some(JsonValue::Number(number)) => *number,
+            Some(JsonValue::Integer(number)) => *number as f64,
+            other => panic!("{name}: {other:?}"),
+        }
     }
 }

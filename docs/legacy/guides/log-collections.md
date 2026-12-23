@@ -96,13 +96,15 @@ You can send any JSON object — all fields become columns on the entry.
 
 ### GET /logs/{name}/query
 
-Query log entries. Returns newest-first by default.
+Query log entries, newest first. With `since`, the oldest entries come first, so that a reader can continue where it stopped.
+
+The query reads the whole log to find the entries, so it takes longer on a large one.
 
 ```bash
 # Last 100 entries (newest first)
 curl "localhost:5000/logs/app_logs/query?limit=100"
 
-# Entries since a specific ID (for pagination / tailing)
+# Entries from a specific ID on (for pagination / tailing)
 curl "localhost:5000/logs/app_logs/query?since=7352947238912&limit=50"
 ```
 
@@ -136,9 +138,9 @@ curl "localhost:5000/logs/app_logs/query?since=7352947238912&limit=50"
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `limit` | integer | 100 | Maximum entries to return |
-| `since` | integer (log ID) | none | Return entries after this ID (exclusive) |
+| `since` | integer (log ID) | none | Return entries from this ID on, including the entry with this ID |
 
-The `since` parameter enables efficient log tailing: store the last `id` you received, then poll with `since=<last_id>` to get only new entries.
+To follow a log, store the last `id` you received, then poll with `since=<last_id>`. The first entry of the answer is the one you already have.
 
 ### POST /logs/{name}/retention
 
