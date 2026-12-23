@@ -353,6 +353,93 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
 mod tests {
     use super::*;
 
+    fn counters(rows: usize) -> RedDBRuntime {
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE counters (id INTEGER, n INTEGER)")
+            .expect("table");
+        let values: Vec<_> = (0..rows).map(|id| format!("({id}, 0)")).collect();
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO counters (id, n) VALUES {}",
+                values.join(",")
+            ))
+            .expect("rows");
+        runtime
+    }
+
+    fn values(runtime: &RedDBRuntime) -> Vec<i64> {
+        runtime
+            .execute_query("SELECT n FROM counters ORDER BY id")
+            .expect("read")
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("n") {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writers_of_the_same_rows_lose_no_update() {
+        for writers in [2_u64, 8] {
+            const STATEMENTS: usize = 20;
+            let runtime = counters(60);
+            let threads: Vec<_> = (0..writers)
+                .map(|writer| {
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || {
+                        use crate::runtime::mvcc::{
+                            clear_current_connection_id, set_current_connection_id,
+                        };
+                        set_current_connection_id(875_400 + writer);
+                        let mut done = 0;
+                        for statement in 0..STATEMENTS {
+                            // Every other one commits later than it writes.
+                            let transaction = statement % 2 == 0;
+                            let run = |sql: &str| runtime.execute_query(sql);
+                            if transaction {
+                                run("BEGIN").expect("begin");
+                            }
+                            let mut affected = 0;
+                            let mut result = run("UPDATE counters SET n = n + 1").map(|r| affected = r.affected_rows);
+                            if transaction {
+                                std::thread::yield_now();
+                                let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                                result = result.and(run(end).map(|_| ()));
+                            }
+                            match result {
+                                Ok(()) => {
+                                    done += 1;
+                                    if affected != 60 {
+                                        println!("SHORT writer {writer} statement {statement} transaction {transaction}: {affected} rows");
+                                    }
+                                }
+                                Err(error) => assert!(
+                                    error.to_string().contains("conflict"),
+                                    "unexpected error: {error}"
+                                ),
+                            }
+                        }
+                        clear_current_connection_id();
+                        done
+                    })
+                })
+                .collect();
+            let done: i64 = threads
+                .into_iter()
+                .map(|thread| thread.join().expect("writer"))
+                .sum();
+            assert!(done > 0, "no statement of {writers} writers succeeded");
+            assert_eq!(values(&runtime), vec![done; 60], "{writers} writers");
+        }
+    }
+
     #[test]
     fn ordered_targets_restore_missing_positional_names_before_extracting_keys() {
         let manager = Arc::new(crate::storage::SegmentManager::new("ordered_rows"));
