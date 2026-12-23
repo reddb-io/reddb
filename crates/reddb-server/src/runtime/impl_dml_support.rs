@@ -326,16 +326,17 @@ pub(super) fn resolve_edge_endpoint(
             if let Ok(n) = s.parse::<u64>() {
                 return Ok(n);
             }
-            let physical_ids = store.lookup_graph_nodes_by_label_in(collection, &s);
             let mut matches = Vec::new();
             if let Some(manager) = store.get_collection(collection) {
+                complete_graph_labels(store, &manager, collection)?;
+                let physical_ids = store.lookup_graph_nodes_by_label_in(collection, &s);
                 // Recovery may index several physical versions of one node.
                 // Only distinct logical nodes make a label ambiguous.
                 for physical in physical_ids {
                     super::function_budget::charge(1)?;
                     let logical = manager.graph_node_logical_id(physical, || {
                         super::function_budget::charge(1).is_ok()
-                    });
+                    })?;
                     super::function_budget::charge(0)?;
                     if let Some(logical) = logical {
                         matches.push(logical);
@@ -358,6 +359,38 @@ pub(super) fn resolve_edge_endpoint(
             "column '{name}' expected integer or node label, got {other:?}"
         ))),
     }
+}
+
+/// After a start, the label index misses the nodes that only the file has.
+/// The first edge that names a node by label reads them, once per graph: a
+/// label in memory doesn't tell that the file has no second node with it.
+fn complete_graph_labels(
+    store: &crate::storage::unified::UnifiedStore,
+    manager: &crate::storage::unified::manager::SegmentManager,
+    collection: &str,
+) -> RedDBResult<()> {
+    if store.graph_labels_complete(collection) {
+        return Ok(());
+    }
+    let cursor = {
+        let _publication = store.vault_publication_lock.lock();
+        manager.try_paged_physical_cursor()?
+    };
+    let mut stored = HashMap::<String, Vec<EntityId>>::new();
+    for record in cursor.into_iter().flatten() {
+        super::function_budget::charge(1)?;
+        let (entity, _) = record?;
+        if let EntityKind::GraphNode(node) = &entity.kind {
+            match stored.get_mut(&node.label) {
+                Some(ids) => ids.push(entity.id),
+                None => {
+                    stored.insert(node.label.clone(), vec![entity.id]);
+                }
+            }
+        }
+    }
+    store.complete_graph_labels(collection, stored);
+    Ok(())
 }
 
 pub(super) fn resolve_edge_endpoint_any(
