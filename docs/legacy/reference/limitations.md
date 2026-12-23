@@ -1227,6 +1227,16 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - A unique index on a graph does not reject a second node with the same value.
   `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
   existing one.
+- **Online backups with `RED_BACKEND=fs` or `nfs` can be in the wrong folder** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). With an absolute path, such as
+  `RED_FS_PATH=/mnt/backups/reddb`, only a copy of the newest backup arrives there. All
+  snapshots go to the folder where the server was started, followed by that path. They can
+  then be on the same disk as the database, and be lost together with it. The server still
+  answers `"uploaded": true`. Look for the `.snapshot` files in
+  `/mnt/backups/reddb/clusters/dev/snapshots`. If they aren't there, copy them from the start
+  folder to a safe place and set `REDDB_LOCAL_BACKEND_ROOT=/`. Windows paths with a drive
+  letter aren't affected. See
+  [Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
 - Use a [stopped copy of the whole data folder](../operations/backup.md) as your
   backup, never only the `.rdb` file: such a copy can open without an error and
   have fewer rows. Online backup works only for a single file without a vault,

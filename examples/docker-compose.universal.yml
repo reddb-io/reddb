@@ -32,6 +32,8 @@ services:
       REDDB_REPLICA_COUNT: "0"
       RED_BACKEND: "fs"
       RED_FS_PATH: "/backups"
+      # Without this, the snapshots go to /data/backups instead of /backups.
+      REDDB_LOCAL_BACKEND_ROOT: "/"
       RED_AUTO_RESTORE: "true"
       RED_BACKUP_ON_SHUTDOWN: "true"
       RED_BACKUP_INTERVAL_SECS: "300"

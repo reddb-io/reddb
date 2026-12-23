@@ -1086,8 +1086,9 @@ RedDB ID `rid`, source `collection`, and item `kind`. Use `next_lsn` as the
 | `POST` | `/backup/trigger` | Force an immediate backup outside the scheduled interval |
 
 These backups need a remote store and a database in a single file without a
-vault. Check that the answer has `"uploaded": true`. For all other setups, use a
-[stopped copy](../operations/backup.md).
+vault. Check that the answer has `"uploaded": true`. With a folder as the store, also
+[check where the backups are](../operations/backup.md#check-where-your-online-backups-are).
+For all other setups, use a [stopped copy](../operations/backup.md).
 
 Check backup status:
 

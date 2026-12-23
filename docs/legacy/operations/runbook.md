@@ -127,7 +127,8 @@ curl -X POST http://<host>:<port>/admin/backup \
   -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 ```
 
-Check that the answer has `"uploaded": true`.
+Check that the answer has `"uploaded": true`. With a folder as the store, also
+[check where your online backups are](backup.md#check-where-your-online-backups-are).
 
 ### Restore an online backup
 
