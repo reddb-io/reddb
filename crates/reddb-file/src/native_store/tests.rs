@@ -303,6 +303,37 @@ fn native_collection_roots_page_round_trips() {
 }
 
 #[test]
+fn native_collection_roots_page_holds_the_first_roots_that_fit() {
+    let roots: BTreeMap<_, _> = (0..2000)
+        .map(|number| (format!("collection_{number:05}"), number))
+        .collect();
+    let bytes = encode_native_collection_roots_page(&roots);
+    assert!(bytes.len() <= NATIVE_STORE_PAGE_CAPACITY);
+    assert!(bytes.len() + 28 > NATIVE_STORE_PAGE_CAPACITY, "page not used");
+    let entries = native_collection_roots_page_entries(&roots);
+    let listed = decode_native_collection_roots_page(&bytes).unwrap();
+    assert_eq!(listed.len(), entries);
+    assert!(listed.iter().eq(roots.iter().take(entries)));
+}
+
+#[test]
+fn native_vector_artifact_entry_bytes_is_what_an_entry_takes() {
+    let entry = NativeVectorArtifactPageSummary {
+        collection: "vectors".to_string(),
+        artifact_kind: "ivf".to_string(),
+        root_page: 4,
+        page_count: 5,
+        byte_len: 6,
+        checksum: 7,
+    };
+    let bytes = encode_native_vector_artifact_store_page(&[entry.clone(), entry]);
+    assert_eq!(
+        bytes.len(),
+        8 + 2 * native_vector_artifact_entry_bytes("vectors", "ivf")
+    );
+}
+
+#[test]
 fn native_manifest_summary_page_round_trips_sample() {
     let events: Vec<ManifestEvent> = (0..20)
         .map(|i| ManifestEvent {
