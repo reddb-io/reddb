@@ -633,7 +633,7 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
 
         let _ = writeln!(
             body,
-            "# HELP reddb_read_stream_io_uring_fallbacks_total Total read-stream batches executed via preadv/fadvise/portable fallback."
+            "# HELP reddb_read_stream_io_uring_fallbacks_total Total batched reads that io_uring could not serve (preadv or portable instead)."
         );
         let _ = writeln!(
             body,
@@ -2766,6 +2766,11 @@ mod tests {
             }
             seed.flush().expect("flush pages to disk");
         }
+        // Without the list of recently used pages, none is loaded at the start:
+        // only pages outside the page cache get a read-ahead.
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &db_path,
+        ));
 
         let runtime = RedDBRuntime::with_options(opts).expect("cold reopen");
         let store = runtime.db().store();
