@@ -668,9 +668,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   database file until the `VACUUM`. Two places still keep them:
   - **Backups** from before. Delete those yourself.
   - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
-    they stay in the file, also after `VACUUM FULL` and `red compact`. To remove
-    them, run `ALTER TABLE users SET VERSIONED = false` before the steps above.
-    **The table then loses its history.**
+    they stay in the file, also after `VACUUM FULL` and `red compact`. To hide them
+    from `AS OF`, run `ALTER TABLE users SET VERSIONED = false` before the steps above.
+    `AS OF` then gives an error for this table. **This doesn't delete the history: if
+    you turn `VERSIONED` on again, `AS OF` can show the old values again** (measured in
+    v1.62.23, not fixed in v1.62.24). We have no tested way to delete them.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
