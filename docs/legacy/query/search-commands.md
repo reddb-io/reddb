@@ -162,6 +162,11 @@ SEARCH CONTEXT '<query>' [FIELD <field>] [COLLECTION <col>] [DEPTH <n>] [LIMIT $
 | `DEPTH n` | No | Graph traversal depth (default 1, max 3) |
 | `LIMIT n` | No | Maximum results per structure type (default 25) |
 
+> [!WARNING]
+> After a checkpoint or a restart, `DEPTH` can leave out connected nodes. To read the
+> neighbours of a node, use `GRAPH NEIGHBORHOOD`. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 ### Examples
 
 Search across everything with a passport:
