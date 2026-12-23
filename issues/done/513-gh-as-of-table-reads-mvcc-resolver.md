@@ -51,4 +51,4 @@ Record focused test commands and known unrelated failures before moving this iss
 - `rtk cargo build --bin red` passes.
 - `rtk cargo clippy -p reddb-io-server --all-targets -- -D warnings` still fails on the pre-existing 92 warnings-as-errors backlog.
 - `rtk pnpm typecheck` still exits 1 while reporting `TypeScript: No errors found`.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.

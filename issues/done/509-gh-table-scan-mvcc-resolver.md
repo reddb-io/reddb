@@ -38,6 +38,6 @@ Known unrelated repo-level failures still present:
 
 - `rtk cargo clippy -p reddb-io-server --all-targets -- -D warnings` fails with 92 existing warnings-as-errors outside this slice.
 - `rtk pnpm typecheck` exits 1 while reporting `TypeScript: No errors found`.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` reports 19 passed and 2 known failures:
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` reports 19 passed and 2 known failures:
   - `db helpers exist list and from round trip over stdio`
   - `embedded stdio ASK returns the full citation envelope (#406)`

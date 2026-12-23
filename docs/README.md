@@ -16,7 +16,7 @@ Use the Base Kit's `Skeleton` for pending query results and lazy views. Let the 
 
 The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. Compact uses shorter labels for Intro, Models and Deploy so the rail keeps its native width. The kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
 
-The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/main/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
+The reader and playground share the Host Explorer preferences composition with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
@@ -58,7 +58,7 @@ The fare chart queries its local native time series and computes the three-quote
 
 ## Consent
 
-The landing site and docs use the Svelte component and consent store from rio-lair’s `packages/consent/src/`. To update both vendored files and their receipt, run `node scripts/vendor-docs-consent.mjs <rio-lair-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
+The landing site and docs use a vendored Svelte component and consent store. To update both vendored files and their receipt, run `node scripts/vendor-docs-consent.mjs <source-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
 
 ## Preview
 
