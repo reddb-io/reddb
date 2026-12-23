@@ -1585,6 +1585,11 @@ impl RedDBRuntime {
                                 }
                                 return Err(crate::RedDBError::Internal(error.to_string()));
                             }
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                collection,
+                                crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                            );
                             if let Some(update) = &item.autocommit_update {
                                 crate::runtime::mvcc_lifecycle::publish_autocommit_update(
                                     self, item, update,
