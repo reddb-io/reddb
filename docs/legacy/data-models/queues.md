@@ -619,6 +619,11 @@ LIMIT 50
 
 Queue projection columns are `id`, `payload`, `priority`, `attempts`, `last_error`, `enqueued_at`, `available_at`, `key`, `dlq`, and `tenant`.
 
+> [!WARNING]
+> Don't use `QUEUE MOVE` on a primary with replicas: the moved messages are missing on the
+> replicas, and are lost if one takes over. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 Use `QUEUE MOVE` to replay a bounded batch from one queue to another:
 
 ```sql
