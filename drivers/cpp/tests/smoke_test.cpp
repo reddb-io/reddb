@@ -22,6 +22,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <iostream>
 #include <memory>
 #include <vector>
 
@@ -177,5 +178,7 @@ TEST(Smoke, FullRoundTrip) {
         EXPECT_EQ(left.find("\"ann\""), std::string::npos) << left;
         EXPECT_NE(left.find("\"bob\""), std::string::npos) << left;
         db->close();
+        // Without libcurl there is no HTTP, and CI must see that it ran.
+        std::cout << "C++ client calls ran over " << scheme << std::endl;
     }
 }

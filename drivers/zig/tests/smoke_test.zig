@@ -90,8 +90,7 @@ test "live red server parameterized query smoke" {
     try t.expect(std.mem.indexOf(u8, left, "\"ann\"") == null);
     try t.expect(std.mem.indexOf(u8, left, "\"bob\"") != null);
     // `zig build test` names no tests, and CI must see that this one ran.
-    std.debug.print("Zig client calls ran
-", .{});
+    std.debug.print("Zig client calls ran\n", .{});
 }
 
 fn waitForConnect(allocator: std.mem.Allocator, port: u16) !*reddb.Conn {

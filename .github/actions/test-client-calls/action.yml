@@ -35,6 +35,9 @@ runs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
         python-version: '3.12'
+    - name: Install libcurl for the C++ client
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq libcurl4-openssl-dev
     # One step for all, so one failing client does not hide the others. Without
     # RED_SMOKE these tests skip themselves; this step fails if one did not run.
     - name: Client calls against a real server
@@ -73,8 +76,8 @@ runs:
           ./gradlew cleanTest test --tests dev.reddb.SmokeTest
         client .NET dotnet 'Passed! .*Passed: +2,' \
           dotnet test tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~SmokeTests
-        client C++ cpp 'tests passed' \
-          bash -c 'cmake -S . -B "$RUNNER_TEMP/cpp" -DCMAKE_BUILD_TYPE=Release && cmake --build "$RUNNER_TEMP/cpp" --target smoke_test -j4 && ctest --test-dir "$RUNNER_TEMP/cpp" -R "^smoke_test$" --no-tests=error --output-on-failure'
+        client C++ cpp 'C\+\+ client calls ran over http' \
+          bash -c 'cmake -S . -B "$RUNNER_TEMP/cpp" -DCMAKE_BUILD_TYPE=Release && cmake --build "$RUNNER_TEMP/cpp" --target smoke_test -j4 && ctest --test-dir "$RUNNER_TEMP/cpp" -R "^smoke_test$" --no-tests=error -V'
         if [ ${#failed[@]} -gt 0 ]; then
           echo "::error::Failed or did not run: ${failed[*]}"
           exit 1
