@@ -633,15 +633,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Some(prepared) => prepared,
         None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
-    // DDL ran between PREPARE and EXECUTE — the cached shape may bind columns
-    // that no longer exist. Force a re-PREPARE rather than executing a stale
-    // plan. Checked ahead of arity so a stale client learns to replan first.
-    match stmts.registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            return Ok(make_error(b"prepared_needs_replan").into());
-        }
-        Some(_) => {}
-        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
+    // The registry evicts its oldest entry when it is full.
+    if stmts.registry.ddl_epoch(prepared_id).is_none() {
+        return Ok(make_error(b"unknown prepared stmt_id").into());
     }
     if request.params.len() != parameter_count {
         return Ok(make_error(b"prepared param count mismatch").into());
@@ -667,7 +661,8 @@ pub(crate) fn handle_execute_prepared_or_moved(
     // emit the wire frame without ever materialising `UnifiedRecord`.
     // The scan declines every caller and table that needs a check.
     // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
-    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
+    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() && !bound.names_a_scope()
+    {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
             if let Some(resp) = super::query_direct::try_direct_scan(runtime, tq) {
                 return Ok(resp);
@@ -1142,12 +1137,32 @@ mod tests {
     }
 
     #[test]
-    fn execute_prepared_after_ddl_returns_needs_replan() {
-        // PREPARE captures runtime.ddl_epoch(); any subsequent
-        // invalidate_plan_cache (CREATE INDEX, DROP TABLE, ALTER TABLE…)
-        // bumps the epoch and EXECUTE must refuse with the
-        // `prepared_needs_replan` sentinel so the client can re-PREPARE
-        // against the new schema instead of running a stale plan.
+    fn execute_prepared_runs_in_the_tenant_that_it_names() {
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+            "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G')",
+            "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, tenant) in [(1, "acme"), (2, "globex"), (3, "none")] {
+            let sql = format!("WITHIN TENANT '{tenant}' SELECT id, val FROM ten WHERE id >= 1");
+            let prepared = handle_prepare(&runtime, &prepare_payload(id, &sql), &mut stmts);
+            assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+            // The tenant is no value that a client gives.
+            assert_eq!(stmts.wire_ids[&id].1, 1, "{sql}");
+            let params = [Value::Integer(1)];
+            let answer = handle_execute_prepared(&runtime, &execute_payload(id, &params), &stmts);
+            assert_eq!(answer, handle_query(&runtime, sql.as_bytes()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn execute_prepared_runs_after_a_definition_changed() {
+        // The answer carries its own columns, so the server can plan the
+        // statement again without the client.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1165,17 +1180,36 @@ mod tests {
         );
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
 
-        // CREATE INDEX bumps the epoch.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        assert!(!String::from_utf8_lossy(&ok[5..]).contains("extra"));
 
-        let stale = handle_execute_prepared(
+        runtime
+            .execute_query("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'")
+            .unwrap();
+        let wider = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
             &stmts,
         );
-        assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
+        assert_eq!(wider.get(4), Some(&MSG_RESULT));
+        assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
+
+        // CREATE INDEX changes a definition too.
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let again = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
+        assert_eq!(again.get(4), Some(&MSG_RESULT));
+
+        // The count of the values stays the one of PREPARE.
+        let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
+        assert_eq!(
+            decode_error_message(&short),
+            "prepared param count mismatch"
+        );
     }
 
     /// Runs `statement` as `user` over both frames that know the direct scan:

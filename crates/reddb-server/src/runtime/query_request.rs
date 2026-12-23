@@ -11,6 +11,10 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DEFAULT_PREPARED_CAPACITY: usize = 1_024;
+/// How often a prepared statement is planned again when definitions keep
+/// changing while it is planned.
+pub(crate) const MAX_REPLANS: usize = 3;
+pub(crate) const NEEDS_REPLAN: &str = "prepared_needs_replan";
 
 /// Transport-neutral parameter value vocabulary from ADR 0015.
 ///
@@ -187,6 +191,7 @@ pub struct QueryRequest {
     source: QuerySource,
     params: Vec<ParamValue>,
     commit_policy: Option<crate::replication::CommitPolicy>,
+    pinned: bool,
 }
 
 impl QueryRequest {
@@ -195,6 +200,7 @@ impl QueryRequest {
             source: QuerySource::Sql(sql.into()),
             params,
             commit_policy: None,
+            pinned: false,
         }
     }
 
@@ -203,7 +209,16 @@ impl QueryRequest {
             source: QuerySource::Prepared(prepared_id),
             params,
             commit_policy: None,
+            pinned: false,
         }
+    }
+
+    /// Refuse a prepared statement after a definition changed instead of
+    /// planning it again. For a caller that has told its client the columns
+    /// and compares them first.
+    pub(crate) fn pinned(mut self) -> Self {
+        self.pinned = true;
+        self
     }
 
     pub fn with_commit_policy(mut self, commit_policy: crate::replication::CommitPolicy) -> Self {
@@ -300,28 +315,7 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        let shape = super::impl_core::parse_for_binding(sql)?;
-        let indices = user_params::collect_indices(&shape);
-        self.prepare_placeholders(runtime, sql, shape, &indices)
-    }
-
-    fn prepare_placeholders(
-        &self,
-        runtime: &RedDBRuntime,
-        sql: &str,
-        shape: QueryExpr,
-        indices: &[usize],
-    ) -> RedDBResult<PreparedQuery> {
-        let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
-        user_params::validate(indices, parameter_count)
-            .map_err(|error| RedDBError::Query(error.to_string()))?;
-        Ok(self.insert(
-            runtime,
-            sql,
-            shape,
-            parameter_count,
-            ParamBinding::UserPlaceholders,
-        ))
+        self.insert(runtime, sql, ParamBinding::UserPlaceholders)
     }
 
     /// Honor explicit `$N` placeholders. For statements without placeholders,
@@ -337,10 +331,33 @@ impl PreparedRegistry {
         sql: &str,
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
-        let parsed = super::impl_core::parse_for_binding(sql)?;
+        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals)
+    }
+
+    /// Read `sql` into a shape with parameter slots.
+    fn plan(
+        runtime: &RedDBRuntime,
+        sql: &str,
+        binding: ParamBinding,
+    ) -> RedDBResult<PreparedStatement> {
+        // Read before the text: a definition that changes meanwhile makes the
+        // plan old, never new.
+        let ddl_epoch = runtime.ddl_epoch();
+        // Each run applies the scope of a `WITHIN` prefix from the text.
+        let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
+        let parsed = super::impl_core::parse_for_binding(statement)?;
         let indices = user_params::collect_indices(&parsed);
-        if !indices.is_empty() {
-            return self.prepare_placeholders(runtime, sql, parsed, &indices);
+        if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
+            let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
+            user_params::validate(&indices, parameter_count)
+                .map_err(|error| RedDBError::Query(error.to_string()))?;
+            return Ok(PreparedStatement {
+                sql: sql.to_string(),
+                shape: parsed,
+                parameter_count,
+                binding: ParamBinding::UserPlaceholders,
+                ddl_epoch,
+            });
         }
         // Runtime-side view rewrite runs at execute time, not prepare — view
         // bodies may change between the two on another thread, and rewriting
@@ -349,45 +366,58 @@ impl PreparedRegistry {
         // A statement whose values would land in the wrong places reports no
         // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
-            Some(form) if !mixes_up_values(sql, &form) => (form.shape, form.parameter_count),
+            Some(form) if !mixes_up_values(statement, &form) => (form.shape, form.parameter_count),
             _ => (parsed, 0),
         };
-        Ok(self.insert(
-            runtime,
-            sql,
+        Ok(PreparedStatement {
+            sql: sql.to_string(),
             shape,
             parameter_count,
-            ParamBinding::AutoParameterizedLiterals,
-        ))
+            binding,
+            ddl_epoch,
+        })
     }
 
     fn insert(
         &self,
         runtime: &RedDBRuntime,
         sql: &str,
-        shape: QueryExpr,
-        parameter_count: usize,
         binding: ParamBinding,
-    ) -> PreparedQuery {
+    ) -> RedDBResult<PreparedQuery> {
+        let statement = Self::plan(runtime, sql, binding)?;
+        let parameter_count = statement.parameter_count;
         let mut statements = self.statements.write();
         let id = PreparedId(self.next_id.fetch_add(1, Ordering::Relaxed));
         if statements.len() == self.capacity.get() {
             statements.pop_first();
         }
-        statements.insert(
-            id,
-            PreparedStatement {
-                sql: sql.to_string(),
-                shape,
-                parameter_count,
-                binding,
-                ddl_epoch: runtime.ddl_epoch(),
-            },
-        );
-        PreparedQuery {
+        statements.insert(id, statement);
+        Ok(PreparedQuery {
             id,
             parameter_count,
+        })
+    }
+
+    /// The statement as the definitions of now want it. After a change it is
+    /// planned again from its text, never from the shape of before. Rights,
+    /// policies and masks are not part of it: each run checks them.
+    fn current(&self, runtime: &RedDBRuntime, id: PreparedId) -> RedDBResult<PreparedStatement> {
+        let mut statement = self.get(id)?;
+        for _ in 0..MAX_REPLANS {
+            if statement.ddl_epoch == runtime.ddl_epoch() {
+                return Ok(statement);
+            }
+            #[cfg(test)]
+            self.parse_count.fetch_add(1, Ordering::Relaxed);
+            statement = Self::plan(runtime, &statement.sql, statement.binding)?;
+            if let Some(stored) = self.statements.write().get_mut(&id) {
+                *stored = statement.clone();
+            }
         }
+        if statement.ddl_epoch == runtime.ddl_epoch() {
+            return Ok(statement);
+        }
+        Err(RedDBError::Query(NEEDS_REPLAN.to_string()))
     }
 
     /// One-way emergency kill switch. Existing entries stay allocated but
@@ -410,9 +440,6 @@ impl PreparedRegistry {
         }
     }
 
-    /// DDL epoch captured when `id` was prepared, or `None` when the entry is
-    /// gone. Transports check it themselves to keep the wire's
-    /// `prepared_needs_replan` precedence ahead of their arity check.
     pub(crate) fn insert_on_conflict_do_select(
         &self,
         id: PreparedId,
@@ -430,6 +457,8 @@ impl PreparedRegistry {
         Some(insert.clone())
     }
 
+    /// DDL epoch that `id` was last planned at, or `None` when the entry is
+    /// gone.
     pub fn ddl_epoch(&self, id: PreparedId) -> Option<u64> {
         self.statements
             .read()
@@ -537,12 +566,21 @@ pub struct BoundRequest {
 
 impl BoundRequest {
     /// The bound expression of a prepared request, or `None` for text SQL,
-    /// which the runtime parses inside its own statement frame.
+    /// which the runtime parses inside its own statement frame. It doesn't
+    /// carry the scope of a `WITHIN` prefix; see [`Self::names_a_scope`].
     pub fn prepared_expr(&self) -> Option<&QueryExpr> {
         match &self.statement {
             BoundStatement::Prepared { expr, .. } => Some(expr.as_ref()),
             BoundStatement::Sql { .. } => None,
         }
+    }
+
+    /// Whether the statement has a `WITHIN` prefix. Only `execute_bound`
+    /// applies it, so nothing else may run such a statement.
+    pub(crate) fn names_a_scope(&self) -> bool {
+        let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
+            &self.statement;
+        !matches!(super::within_clause::try_strip_within_prefix(sql), Ok(None))
     }
 }
 
@@ -602,10 +640,15 @@ impl<'a> QueryRequestExecutor<'a> {
                 )
             }
             QuerySource::Prepared(id) => {
-                let prepared = self.prepared.get(id)?;
-                if prepared.ddl_epoch != self.runtime.ddl_epoch() {
-                    return Err(RedDBError::Query("prepared_needs_replan".to_string()));
-                }
+                let prepared = if request.pinned {
+                    let prepared = self.prepared.get(id)?;
+                    if prepared.ddl_epoch != self.runtime.ddl_epoch() {
+                        return Err(RedDBError::Query(NEEDS_REPLAN.to_string()));
+                    }
+                    prepared
+                } else {
+                    self.prepared.current(self.runtime, id)?
+                };
                 let expr = match prepared.binding {
                     ParamBinding::UserPlaceholders => {
                         user_params::bind(&prepared.shape, &params)
@@ -712,13 +755,17 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
+            // The router reads the text of a statement with `WITHIN`, as it
+            // does when it is sent unprepared.
+            let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
                     BoundStatement::Prepared { sql, expr, params } => {
-                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                        let expr = (!names_a_scope).then_some(expr.as_ref());
+                        (sql.as_str(), params.as_slice(), expr)
                     }
                 };
             if let Some(cluster_result) = cluster.intercept_query_with_expr(
@@ -1842,6 +1889,250 @@ mod fast_classify_tests {
             )),
             Err(RedDBError::ReadOnly(_))
         ));
+    }
+
+    #[test]
+    fn a_changed_definition_plans_a_statement_again_from_its_text() {
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in [
+            "CREATE TABLE planned (id INT, note TEXT)",
+            "INSERT INTO planned (id, note) VALUES (1, 'one')",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let sql = "SELECT * FROM planned WHERE id = $1";
+        let id = registry.prepare(&runtime, sql).unwrap().id;
+        let request = || QueryRequest::prepared(id, vec![ParamValue::Int64(1)]);
+        executor.execute(request()).unwrap();
+        assert_eq!(registry.parse_count(), 1);
+
+        runtime
+            .execute_query("ALTER TABLE planned ADD COLUMN extra TEXT DEFAULT 'new'")
+            .unwrap();
+        // A caller that must compare the columns first gets no answer.
+        let refused = executor.execute(request().pinned()).unwrap_err();
+        assert!(
+            matches!(&refused, RedDBError::Query(message) if message == NEEDS_REPLAN),
+            "{refused:?}"
+        );
+        for _ in 0..2 {
+            let result = executor.execute(request()).unwrap();
+            assert_eq!(result.result.records.len(), 1);
+            assert_eq!(
+                result.result.records[0].get("note"),
+                Some(&Value::text("one"))
+            );
+        }
+        // Once for each change, not once for each run.
+        assert_eq!(registry.parse_count(), 2);
+        executor.execute(request().pinned()).unwrap();
+    }
+
+    const TENANT_ROWS: [&str; 5] = [
+        "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+        "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G'), (3, 'acme', 'B')",
+        "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        "CREATE TABLE side (num INT)",
+        "INSERT INTO side (num) VALUES (1), (2)",
+    ];
+
+    fn values(result: &crate::runtime::RuntimeQueryResult, column: &str) -> Vec<String> {
+        let mut values: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| row.get(column).expect("column").display_string())
+            .collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let everyone = "SELECT val FROM ten";
+        let before = values(&runtime.execute_query(everyone).unwrap(), "val");
+        for (statement, column, acme, globex) in [
+            ("SELECT val FROM ten", "val", &["A", "B"][..], &["G"][..]),
+            (
+                "SELECT val FROM ten WHERE id IN (1, 2)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT val FROM ten WHERE id IN (SELECT num FROM side)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM ten WHERE id IN (1, 2, 3)",
+                "n",
+                &["2"],
+                &["1"],
+            ),
+            (
+                "WITH t AS (SELECT val FROM ten) SELECT val FROM t",
+                "val",
+                &["A", "B"],
+                &["G"],
+            ),
+        ] {
+            for (tenant, expected) in [("acme", acme), ("globex", globex)] {
+                let sql = format!("WITHIN TENANT '{tenant}' {statement}");
+                assert_eq!(
+                    values(&runtime.execute_query(&sql).unwrap(), column),
+                    expected
+                );
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                for _ in 0..2 {
+                    let result = executor
+                        .execute(QueryRequest::prepared(id, Vec::new()))
+                        .unwrap();
+                    assert_eq!(values(&result, column), expected, "{sql}");
+                    // The next statement of the connection is outside of it.
+                    let after = runtime.execute_query(everyone).unwrap();
+                    assert_eq!(values(&after, "val"), before, "after {sql}");
+                }
+            }
+        }
+
+        let by_id = "WITHIN TENANT 'acme' SELECT val FROM ten WHERE id = $1";
+        let id = registry.prepare(&runtime, by_id).unwrap().id;
+        for (row, expected) in [(1, &["A"][..]), (2, &[]), (3, &["B"])] {
+            let params = vec![ParamValue::Int64(row)];
+            let result = executor
+                .execute(QueryRequest::prepared(id, params.clone()))
+                .unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+            // The same text with values, not prepared.
+            let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+        }
+
+        // A failed run leaves no tenant behind either.
+        let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
+        let id = registry.prepare(&runtime, sql).unwrap().id;
+        assert!(executor
+            .execute(QueryRequest::prepared(id, vec![ParamValue::Int64(4)]))
+            .is_err());
+        assert_eq!(
+            values(&runtime.execute_query(everyone).unwrap(), "val"),
+            before
+        );
+        let params = vec![ParamValue::Int64(4), ParamValue::Text("C".to_string())];
+        executor
+            .execute(QueryRequest::prepared(id, params))
+            .unwrap();
+        for (tenant, expected) in [("acme", &["A", "B", "C"][..]), ("globex", &["G"])] {
+            let sql = format!("WITHIN TENANT '{tenant}' {everyone}");
+            assert_eq!(
+                values(&runtime.execute_query(&sql).unwrap(), "val"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepared_statement_cannot_name_the_tenant_of_others() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let clerk = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
+            tenant: Some("acme".to_string()),
+        };
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        with_snapshot_bundle(&clerk, || {
+            for (tenant, own) in [("acme", true), ("globex", false)] {
+                let sql =
+                    format!("WITHIN TENANT '{tenant}' SELECT val FROM ten WHERE id IN (1, 2)");
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                let prepared = executor.execute(QueryRequest::prepared(id, Vec::new()));
+                assert_eq!(prepared.is_ok(), own, "{sql}");
+                assert_eq!(runtime.execute_query(&sql).is_ok(), own, "{sql}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_prepared_statement_follows_its_table_as_it_is_now() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let reader = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("reader".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::platform("reader")),
+            tenant: None,
+        };
+        // Each change alters what a reader gets from row 2.
+        for (changes, rows) in [
+            (
+                &["ALTER TABLE notes ALTER COLUMN note SET MASKED WITH REDACT"][..],
+                2,
+            ),
+            (
+                &[
+                    "CREATE POLICY first_row ON notes FOR SELECT USING (id = 1)",
+                    "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+                ][..],
+                1,
+            ),
+        ] {
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+            for sql in [
+                "CREATE TABLE notes (id INT, note TEXT)",
+                "INSERT INTO notes (id, note) VALUES (1, 'shown'), (2, 'hidden')",
+            ] {
+                runtime.execute_query(sql).unwrap();
+            }
+            let registry = PreparedRegistry::new();
+            let executor = QueryRequestExecutor::new(&runtime, &registry);
+            let sql = "SELECT id, note FROM notes";
+            let ids = [
+                registry.prepare(&runtime, sql).unwrap().id,
+                registry
+                    .prepare_auto_parameterized(&runtime, sql)
+                    .unwrap()
+                    .id,
+            ];
+            let read = |id| {
+                with_snapshot_bundle(&reader, || {
+                    executor
+                        .execute(QueryRequest::prepared(id, Vec::new()))
+                        .unwrap()
+                })
+            };
+            for id in ids {
+                assert_eq!(read(id).result.records.len(), 2);
+            }
+            for change in changes {
+                runtime.execute_query(change).unwrap();
+            }
+            for id in ids {
+                let seen = read(id);
+                assert_eq!(seen.result.records.len(), rows, "{changes:?}");
+                for row in &seen.result.records {
+                    assert_ne!(row.get("note"), Some(&Value::text("hidden")), "{changes:?}");
+                }
+            }
+        }
     }
 
     #[test]
