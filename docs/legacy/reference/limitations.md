@@ -715,25 +715,51 @@ when `id` has a `BTREE` or `UNIQUE` index.
   also those of `globex` and `umbra`:
 
   ```sql
-  DELETE FROM docs WHERE deep.org NOT IN ('globex', 'umbra');
+  DELETE FROM docs WHERE deep.org NOT IN ('globex', 'umbra')
   ```
 
   `NOT (deep.org = 'globex')`, `NOT LIKE` and `IS NULL` do the same, and an `UPDATE` with
   these conditions changes every document. With `=`, `<>`, `IN`, `LIKE` and `IS NOT NULL`,
   nothing is deleted or changed, and there is no error.
 
-  **Write `body.` in front of the field:**
+  **Write the table name and `body.` in front of the field:**
 
   ```sql
-  DELETE FROM docs WHERE body.deep.org NOT IN ('globex', 'umbra');
+  DELETE FROM docs WHERE docs.body.deep.org NOT IN ('globex', 'umbra')
   ```
 
-  Use this form only if your documents don't have their own field called `body`.
+  In a `SELECT` that gives the table an alias, write the alias instead, such as
+  `d.body.deep.org`. Use this form only if your documents don't have their own field
+  called `body`.
 
   In our tests, `SELECT`, `UPDATE` and `DELETE` then used the right documents with all of
   these conditions. **Running a `SELECT` with `deep.org` first is not a safe check:** it
   shows the right documents, and the `DELETE` still removes all of them. Fields at the
   top level of a document aren't affected, and neither are JSON columns in tables.
+- **In a `JOIN`, a field inside an object is empty if you leave out the table name. A
+  `DELETE` can then remove every document** (not new: measured in v1.52.0 to v1.62.23; a fix
+  is planned). `body.` alone isn't enough here. In a `SELECT` with a `JOIN`, `deep.org` and
+  `body.deep.org` have no value in the `WHERE`: `=` finds nothing, and `NOT IN` and
+  `IS NULL` match every document. There is no error. This statement deletes **all**
+  documents that have a row in `sales`, also those of `globex` and `umbra`:
+
+  ```sql
+  DELETE FROM docs WHERE id IN (
+    SELECT docs.id FROM docs JOIN sales s ON s.doc_id = docs.id
+    WHERE body.deep.org NOT IN ('globex', 'umbra'))
+  ```
+
+  **Write the table name or its alias first,** then `body.`:
+
+  ```sql
+  DELETE FROM docs WHERE id IN (
+    SELECT docs.id FROM docs JOIN sales s ON s.doc_id = docs.id
+    WHERE docs.body.deep.org NOT IN ('globex', 'umbra'))
+  ```
+
+  Use the same form in `ORDER BY`, with and without a `JOIN`. `ORDER BY deep.n` can sort
+  documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
+  then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
 - **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
   `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
   subquery never runs, and there is no error. This statement deletes every user with
