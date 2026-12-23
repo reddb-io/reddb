@@ -104,6 +104,69 @@ fn the_outer_select_reads_the_grouped_rows() {
     assert_eq!(rows(&runtime, &distinct).len(), 2, "{distinct}");
 }
 
+/// The outer aggregate reads the query in `FROM`, not a table with its name.
+#[test]
+fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
+    let runtime = runtime();
+    let inner = "SELECT note, n AS c FROM o WHERE n > 1";
+    for (outer, own) in [
+        ("SELECT COUNT(*) AS s FROM q", "SELECT COUNT(*) AS s FROM o WHERE n > 1"),
+        (
+            "SELECT SUM(q.c) AS s, MIN(note) AS m FROM q",
+            "SELECT SUM(n) AS s, MIN(note) AS m FROM o WHERE n > 1",
+        ),
+        (
+            "SELECT note, SUM(c) AS s FROM q GROUP BY note",
+            "SELECT note, SUM(n) AS s FROM o WHERE n > 1 GROUP BY note",
+        ),
+        (
+            "SELECT q.note AS m, COUNT(*) AS s FROM q WHERE q.c < 4 GROUP BY q.note HAVING COUNT(*) > 1",
+            "SELECT note AS m, COUNT(*) AS s FROM o WHERE n > 1 AND n < 4 GROUP BY note HAVING COUNT(*) > 1",
+        ),
+        (
+            "SELECT UPPER(note) AS m, COUNT(*) AS s FROM q WHERE note = 'b' GROUP BY UPPER(note)",
+            "SELECT UPPER(note) AS m, COUNT(*) AS s FROM o WHERE note = 'b' GROUP BY UPPER(note)",
+        ),
+        (
+            "SELECT note FROM q GROUP BY note ORDER BY note LIMIT 1",
+            "SELECT note FROM o WHERE n > 1 GROUP BY note ORDER BY note LIMIT 1",
+        ),
+        (
+            "SELECT COUNT(DISTINCT note) AS s FROM q",
+            "SELECT COUNT(DISTINCT note) AS s FROM o WHERE n > 1",
+        ),
+        (
+            "SELECT COUNT(*) AS s FROM q WHERE note = 'none'",
+            "SELECT COUNT(*) AS s FROM o WHERE note = 'none'",
+        ),
+        (
+            "SELECT note, COUNT(*) AS s FROM q WHERE note = 'none' GROUP BY note",
+            "SELECT note, COUNT(*) AS s FROM o WHERE note = 'none' GROUP BY note",
+        ),
+    ] {
+        let own = sorted(rows(&runtime, own));
+        let cte = format!("WITH q AS ({inner}) {outer}");
+        assert_eq!(sorted(rows(&runtime, &cte)), own, "{cte}");
+        for inner in [
+            inner.to_string(),
+            "SELECT p.note AS note, p.c AS c FROM (SELECT note, n AS c FROM o) p WHERE p.c > 1".into(),
+            "SELECT note, n AS c FROM o WHERE n = 2 UNION ALL SELECT note, n AS c FROM o WHERE n > 2".into(),
+        ] {
+            let subquery = outer.replacen("FROM q", &format!("FROM ({inner}) q"), 1);
+            assert_eq!(sorted(rows(&runtime, &subquery)), own, "{subquery}");
+        }
+    }
+    for (sql, count) in [
+        (format!("SELECT COUNT(*) AS s FROM ({COUNTED}) q"), 3),
+        ("SELECT COUNT(*) AS s FROM (SELECT DISTINCT note FROM o) q".into(), 3),
+        ("SELECT COUNT(*) AS s FROM (SELECT * FROM o LIMIT 2) q".into(), 2),
+        ("SELECT COUNT(*) AS s FROM UNNEST([1, 2, 3]) AS u(x)".into(), 3),
+        ("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5) SELECT SUM(x) AS s FROM r".into(), 15),
+    ] {
+        assert_eq!(rows(&runtime, &sql), [format!("s=Integer({count})")], "{sql}");
+    }
+}
+
 #[test]
 fn a_write_stores_and_changes_the_grouped_rows() {
     let runtime = runtime();
