@@ -491,6 +491,54 @@ fn a_view_and_a_prepared_statement_with_such_a_join_run_the_subquery() {
 }
 
 #[test]
+fn a_joined_view_or_cte_runs_its_own_subqueries() {
+    let runtime = runtime();
+    // MAX(did) is 30. The employees 1 and 3 are in `pick`.
+    let top = "SELECT eid, (SELECT MAX(did) FROM dep) AS top FROM ev";
+    let picked = "SELECT eid FROM ev WHERE eid IN (SELECT pid FROM pick)";
+    rows(&runtime, &format!("CREATE VIEW v_top AS {top}"));
+    rows(&runtime, &format!("CREATE VIEW v_picked AS {picked}"));
+
+    let everyone = ["1", "1", "2", "3"];
+    let cases: [(&str, &[&str]); 10] = [
+        ("SELECT e.id FROM emp e JOIN v_top y ON e.id = y.eid", &everyone),
+        ("SELECT e.id FROM v_top y JOIN emp e ON y.eid = e.id", &everyone),
+        (
+            "SELECT e.id FROM emp e LEFT JOIN v_top y ON e.id = y.eid",
+            &["1", "1", "2", "3", "4"],
+        ),
+        ("SELECT e.id FROM emp e JOIN v_top y ON e.dept = y.top", &["4"; 5]),
+        (
+            "SELECT e.id FROM emp e JOIN v_top y ON e.id = y.eid JOIN dep d ON d.did = e.dept",
+            &everyone,
+        ),
+        (
+            "SELECT e.id FROM emp e JOIN v_picked y ON e.id = y.eid",
+            &["1", "1", "3"],
+        ),
+        (
+            "SELECT e.id FROM v_picked y JOIN emp e ON y.eid = e.id",
+            &["1", "1", "3"],
+        ),
+        (
+            "SELECT e.id FROM emp e JOIN v_picked y ON e.id = y.eid WHERE e.id > 1",
+            &["3"],
+        ),
+        (
+            "WITH c AS (SELECT eid, (SELECT MAX(did) FROM dep) AS top FROM ev)              SELECT e.id FROM emp e JOIN c ON e.id = c.eid",
+            &everyone,
+        ),
+        (
+            "WITH c AS (SELECT eid FROM ev WHERE eid IN (SELECT pid FROM pick))              SELECT e.id FROM emp e JOIN c ON e.id = c.eid",
+            &["1", "1", "3"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(sorted(rows(&runtime, sql)), expected, "{sql}");
+    }
+}
+
+#[test]
 fn an_update_does_not_store_a_value_without_its_subquery() {
     let runtime = runtime();
     rows(

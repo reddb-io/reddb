@@ -25,6 +25,12 @@ pub(super) fn contains_subquery(expr: &Expr) -> bool {
     any_part(expr, |part| matches!(part, Expr::Subquery { .. }))
 }
 
+/// Whether a SELECT, or one in its FROM, has a subquery in an expression.
+fn has_subquery(query: &QueryExpr) -> bool {
+    !SelectReads::of(query).subqueries.is_empty()
+        || selects_in_from(query).into_iter().any(has_subquery)
+}
+
 fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     Expr::BinaryOp {
         op,
@@ -157,17 +163,20 @@ impl RedDBRuntime {
         }
     }
 
-    /// Replace the subqueries in the clauses of a JOIN with their results. The
-    /// conditions in the `ON` of an inner join are part of its filter. HAVING
-    /// refuses a subquery, and a table or SELECT that is joined runs its own.
+    /// Replace the subqueries of a JOIN and of the SELECTs it joins with their
+    /// results. The conditions in the `ON` of an inner join are part of its
+    /// filter. HAVING refuses a subquery, and a LATERAL SELECT runs per row.
     pub(super) fn resolve_join_subqueries(
         &self,
         join: &mut JoinQuery,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
-        for side in [&mut join.left, &mut join.right] {
+        let lateral = join.lateral;
+        for (side, per_row) in [(&mut join.left, false), (&mut join.right, lateral)] {
             if let QueryExpr::Join(inner) = side.as_mut() {
                 self.resolve_join_subqueries(inner, frame)?;
+            } else if !per_row && has_subquery(side) {
+                **side = self.resolve_select_expr_subqueries((**side).clone(), frame)?;
             }
         }
         let outer_scopes = OuterScope::of([join.left.as_ref(), join.right.as_ref()]);
