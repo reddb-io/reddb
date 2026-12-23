@@ -81,6 +81,13 @@ filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests:
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# Several threads write to a large table, then the whole file is checked. It
+# needs about 98 s on a normal public runner and passed the 120 s ceiling on
+# the slower ones.
+[[profile.default.overrides]]
+filter = 'test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # CI profile: fail on the first execution so intermittent regressions stay
 # visible. Keep the hard per-test timeout and the runner's JUnit report.
 [profile.ci]
@@ -126,6 +133,11 @@ retries = 0
 filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests::)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
+retries = 0
+
+[[profile.ci.overrides]]
+filter = 'test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 
 [profile.ci.junit]
