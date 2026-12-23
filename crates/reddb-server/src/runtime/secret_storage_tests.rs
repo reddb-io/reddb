@@ -305,19 +305,25 @@ fn the_result_cache_never_writes_a_typed_secret() {
         let mut found = Vec::new();
         for (index, (query, parameter)) in queries.into_iter().enumerate() {
             let typed = format!("zq{index:03}typed");
-            let result = if parameter {
-                runtime.execute_query_with_params(query, &[Value::text(typed.clone())])
-            } else {
-                runtime.execute_query(&query.replace('#', &typed))
-            };
-            if let Err(error) = result {
-                panic!("paged {paged}: {query}: {error}");
-            }
-            flush_result_cache(&runtime);
-            let mut files = Vec::new();
-            files_with(dir.path(), &typed, &mut files);
-            if !files.is_empty() {
-                found.push(query);
+            // A result isn't cached while a background write runs. One try could
+            // miss the first query, and also a secret that reaches the files.
+            for _ in 0..5 {
+                let result = if parameter {
+                    runtime.execute_query_with_params(query, &[Value::text(typed.clone())])
+                } else {
+                    runtime.execute_query(&query.replace('#', &typed))
+                };
+                if let Err(error) = result {
+                    panic!("paged {paged}: {query}: {error}");
+                }
+                flush_result_cache(&runtime);
+                let mut files = Vec::new();
+                files_with(dir.path(), &typed, &mut files);
+                if !files.is_empty() {
+                    found.push(query);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
         // The first query shows that the test sees what the cache writes.
