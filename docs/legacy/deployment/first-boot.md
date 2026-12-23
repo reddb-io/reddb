@@ -113,12 +113,15 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
 
-`regulated` doesn't turn on the login. Add `--vault --require-auth`, then create the first
-administrator with `POST /auth/bootstrap` before you open the port to others. Keep the
-`certificate` from the answer: you need it at every later start.
-**Create the administrator before you stop the server for the first time.** If you
-stopped a new server too early and its next start is refused, start it with a new, empty data folder.
-`REDDB_USERNAME` and `REDDB_PASSWORD` have no effect with this preset.
+`regulated` doesn't turn on the login. Add `--vault --require-auth`. There are two ways to
+create the first administrator:
+
+- Give the same values as for `production` at the first start, and
+  `--bootstrap-cert-out <file>` for the certificate.
+- Without these values, call `POST /auth/bootstrap` before you open the port to others. The
+  server waits for this call, also after a restart. The answer contains the `certificate`.
+
+Keep the certificate: you need it at every later start.
 
 ```bash
 red server --path ./data.rdb --http-bind 127.0.0.1:5000 \

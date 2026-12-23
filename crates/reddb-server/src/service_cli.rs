@@ -2354,7 +2354,13 @@ fn apply_named_preset(
         return Ok(());
     }
 
-    let mut certificate_output = if matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD)
+    // `regulated` creates no administrator by itself. With required auth it
+    // creates the one that the operator names, because nobody could log in.
+    let regulated_needs_admin = preset == PRESET_REGULATED && auth_store.config().require_auth;
+    let regulated_admin = regulated_needs_admin
+        && (bootstrap.production_username().is_some() || bootstrap.production_password().is_some());
+    let mut certificate_output = if (matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD)
+        || regulated_admin)
         && auth_store.bootstrap_requires_certificate_delivery()
     {
         require_bootstrap_certificate_output(bootstrap, &preset)?;
@@ -2381,8 +2387,17 @@ fn apply_named_preset(
             &mut certificate_output,
         )?),
         PRESET_REGULATED => {
+            let admin = if regulated_admin {
+                Some(apply_production_preset_from_config(
+                    auth_store,
+                    bootstrap,
+                    &mut certificate_output,
+                )?)
+            } else {
+                None
+            };
             apply_regulated_preset(runtime, auth_store)?;
-            None
+            admin
         }
         other => {
             return Err(format!(
@@ -2396,6 +2411,14 @@ fn apply_named_preset(
     auth_store
         .persist_to_vault_result()
         .map_err(|err| format!("persist bootstrap auth state: {err}"))?;
+    if regulated_needs_admin && first_admin_id.is_none() {
+        // As for `simple`: with the marker, the next start would refuse to open a
+        // database that requires a login and has no user.
+        tracing::warn!(
+            "required-auth regulated preset is awaiting first-admin bootstrap; set REDDB_USERNAME and REDDB_PASSWORD, or use POST /auth/bootstrap"
+        );
+        return Ok(());
+    }
     persist_bootstrap_state(runtime, &preset, first_admin_id.as_deref())?;
     tracing::info!(preset = %preset, "bootstrap preset applied");
     Ok(())
@@ -2587,11 +2610,11 @@ fn apply_production_preset_from_config(
     use crate::auth::UserId;
 
     let username = bootstrap.production_username().ok_or_else(|| {
-        "production preset requires --bootstrap-admin or REDDB_USERNAME (or REDDB_USERNAME_FILE)"
+        "the first administrator requires --bootstrap-admin or REDDB_USERNAME (or REDDB_USERNAME_FILE)"
             .to_string()
     })?;
     let password = bootstrap.production_password().ok_or_else(|| {
-        "production preset requires --bootstrap-admin-password or REDDB_PASSWORD (or REDDB_PASSWORD_FILE)"
+        "the first administrator requires --bootstrap-admin-password or REDDB_PASSWORD (or REDDB_PASSWORD_FILE)"
             .to_string()
     })?;
 
@@ -2602,7 +2625,7 @@ fn apply_production_preset_from_config(
         bootstrap_with_certificate_output(auth_store, &username, &password, certificate_output)?;
     if result.certificate.is_some() {
         tracing::warn!(
-            "vault certificate issued by REDDB_PRESET=production and written to the configured certificate output"
+            "vault certificate issued at the first start and written to the configured certificate output"
         );
     }
     let first_admin = UserId::platform(result.user.username.clone());
@@ -5118,6 +5141,70 @@ mod tests {
             assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
             assert!(cert_out.exists(), "{name}");
         }
+        clear_preset_env();
+    }
+
+    /// B-709: nobody could log in, and the second start was refused.
+    #[test]
+    fn regulated_preset_with_required_auth_gets_an_administrator() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let required_auth_store = || {
+            Arc::new(AuthStore::new(crate::auth::AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..crate::auth::AuthConfig::default()
+            }))
+        };
+        let completed = |runtime: &RedDBRuntime| {
+            runtime
+                .db()
+                .store()
+                .get_config(BOOTSTRAP_COMPLETED_KEY)
+                .is_some()
+        };
+        clear_preset_env();
+        // SAFETY: env serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::set_var(PRESET_ENV, PRESET_REGULATED);
+        }
+
+        // Nobody is named: every start waits for the first administrator.
+        let (runtime, _) = fresh_runtime_and_store();
+        for boot in ["first", "restart"] {
+            let auth_store = required_auth_store();
+            apply_preset(&runtime, &auth_store).expect(boot);
+            assert!(auth_store.needs_bootstrap(), "{boot}");
+            assert!(!completed(&runtime), "{boot}");
+            assert!(
+                auth_store
+                    .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
+                    .is_some(),
+                "{boot}"
+            );
+        }
+
+        // SAFETY: env serialised by `no_auth_env_lock`.
+        unsafe {
+            std::env::set_var("REDDB_USERNAME", "ops");
+        }
+        let error = apply_preset(&runtime, &required_auth_store()).expect_err("no password");
+        assert!(error.contains("REDDB_PASSWORD"), "{error}");
+        unsafe {
+            std::env::set_var("REDDB_PASSWORD", "hunter2");
+        }
+        let auth_store = required_auth_store();
+        apply_preset(&runtime, &auth_store).expect("administrator");
+        assert!(auth_store.authenticate("ops", "hunter2").is_ok());
+        assert!(completed(&runtime));
+        assert!(auth_store
+            .get_policy(REGULATED_PROTECT_MANAGED_POLICY)
+            .is_some());
+
+        // Without required auth the preset still creates nobody.
+        let (runtime, auth_store) = fresh_runtime_and_store();
+        apply_preset(&runtime, &auth_store).expect("without login");
+        assert!(auth_store.needs_bootstrap());
+        assert!(completed(&runtime));
         clear_preset_env();
     }
 
