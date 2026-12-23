@@ -310,7 +310,7 @@ impl SearchGraphRead<'_> {
                         continue;
                     };
                     logical =
-                        manager.graph_node_logical_id(id, || function_budget::charge(1).is_ok());
+                        manager.graph_node_logical_id(id, || function_budget::charge(1).is_ok())?;
                     function_budget::charge(0)?;
                     if logical.is_some() {
                         break;
