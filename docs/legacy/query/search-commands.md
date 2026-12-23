@@ -327,7 +327,9 @@ bounded tool loop. It can inspect the visible catalog, describe a collection,
 find an exact field name, or execute a bounded parameterized exploratory query
 with `reddb_query` before producing one final read-only RQL query with
 `reddb_final_query`. Every tool call consumes one
-`STEPS` unit, and the loop reserves its last unit for the final query. SQL uses
+`STEPS` unit, and the loop reserves its last unit for the final query. If the
+parser rejects the final query, the planner gets the parser's error and one new
+try, which consumes no `STEPS` unit. SQL uses
 `$N` placeholders with typed `params`; observations are bounded and treated as
 untrusted data. Every call is re-validated through the production parser and
 executes with the tenant, structured principal, role, visible collections,
