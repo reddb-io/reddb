@@ -1158,6 +1158,10 @@ jobs:
           MINOR_TAG="${VERSION%.*}"
           MAJOR_TAG="${VERSION%%.*}"
           CHANGELOG="$(cat release-changelog.md)"
+          MACOS_ROW=""
+          if [[ "$ENABLE_MACOS_ARM64" == true ]]; then
+            MACOS_ROW=$'| macOS Apple Silicon | `red-macos-aarch64` | `red_client-macos-aarch64` |\n'
+          fi
           UPGRADE_NOTES="Review the changelog above before upgrading. Storage-format, wire-protocol, or API breaking changes must appear in the changelog as breaking changes; if none are listed, this release is intended to be a standard same-major upgrade."
           if [[ -f "docs/release/${TAG}.md" ]]; then
             UPGRADE_NOTES="$(cat "docs/release/${TAG}.md")"
@@ -1199,8 +1203,7 @@ jobs:
           | Linux x86_64 (static musl) | \`red-linux-x86_64-static\` | \`red_client-linux-x86_64-static\` |
           | Linux aarch64 (glibc) | \`red-linux-aarch64\` | \`red_client-linux-aarch64\` |
           | Linux aarch64 (static musl) | \`red-linux-aarch64-static\` | \`red_client-linux-aarch64-static\` |
-          | macOS Apple Silicon | \`red-macos-aarch64\` | \`red_client-macos-aarch64\` |
-          | Windows x86_64 | \`red-windows-x86_64.exe\` | \`red_client-windows-x86_64.exe\` |
+          ${MACOS_ROW}| Windows x86_64 | \`red-windows-x86_64.exe\` | \`red_client-windows-x86_64.exe\` |
 
           Example for Linux x86_64:
           \`\`\`bash
