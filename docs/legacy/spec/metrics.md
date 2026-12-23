@@ -15,6 +15,9 @@ External tooling, dashboards, and alert rules can rely on the metric names + lab
 | `reddb_replication_role` | gauge (label-only) | `role` | `standalone|primary|replica`, value always `1`. |
 | `reddb_writer_lease_state` | gauge (label-only) | `state` | `not_required|held|not_held`. PLAN.md Phase 5.2 / W6. |
 | `reddb_db_size_bytes` | gauge | — | On-disk size of the primary database file. |
+| `reddb_disk_used_bytes` | gauge | `kind` | Bytes on disk by kind of file: `data`, `wal`, `replication_log`, `exports`. |
+| `reddb_volume_total_bytes` | gauge | — | Size of the volume with the database file. |
+| `reddb_volume_available_bytes` | gauge | — | Free bytes on that volume. Other programs can use it too. **Alert when low**. |
 | `reddb_cold_start_duration_seconds` | gauge | — | Seconds from process start to `/health/ready` 200. |
 | `reddb_cold_start_phase_seconds` | gauge | `phase` | Per-phase breakdown (`restore|wal_replay|index_warmup|total`). PLAN.md Phase 9.1. |
 

@@ -22,8 +22,8 @@ for you.
 Default: emit `OperatorEvent::DiskSpaceCritical` when used% ≥ **90%**.  
 Debounce: will not re-emit within 30 seconds of the previous emission.
 
-The threshold is currently hardcoded at 90%. A `runtime.disk_space.critical_pct`
-config knob is planned.
+Change the threshold with `disk_space.critical_pct` (1 to 99) in the server's
+config file. A change applies to the next check, without a restart.
 
 ### Event
 
