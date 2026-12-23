@@ -413,6 +413,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   (measured in v1.62.23). In standard SQL it matches no row. So
   `DELETE FROM t WHERE n = $1` deletes the rows without an `n` when `$1` is
   `NULL`. Use `n IS NULL` when you want those rows.
+  A list does the same: `n IN (10, NULL)` matches the rows with 10 and the rows
+  without an `n`. Up to v1.62.23, some statements miss the rows without an `n`,
+  for example with a `BTREE` or `UNIQUE` index on `n`, or with a negative number
+  in the list. In later versions,
+  **`DELETE FROM t WHERE n IN (10, NULL)` always deletes them too.** Leave `NULL`
+  out of the list, and check each parameter before a `DELETE` or an `UPDATE`.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
