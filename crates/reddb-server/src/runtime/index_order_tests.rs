@@ -319,6 +319,48 @@ fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
 }
 
 #[test]
+fn a_refused_replacement_keeps_the_old_index() {
+    for indexes in PLACES {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("refused.rdb");
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(&runtime, "CREATE TABLE wanted (v INTEGER)");
+        run(&runtime, "INSERT INTO wanted (v) VALUES (0), (50), (5000)");
+        both(
+            &runtime,
+            "rows",
+            "CREATE TABLE {t} (id INTEGER, v INTEGER, g INTEGER)",
+        );
+        insert(&runtime, "rows", 0..5);
+        run(&runtime, "CREATE UNIQUE INDEX i ON x_rows (v)");
+        let refused = |runtime: &RedDBRuntime, sql: &str| {
+            assert!(runtime.execute_query(sql).is_err(), "{indexes:?}: {sql}");
+        };
+        // Rows 0 and 3 have the same g.
+        refused(&runtime, "CREATE UNIQUE INDEX i ON x_rows (g)");
+        let old_index_works = |runtime: &RedDBRuntime, when: &str| {
+            let listed = runtime.index_store_ref().list_indices("x_rows");
+            assert_eq!(listed.len(), 1, "{indexes:?} {when}");
+            assert_eq!(listed[0].columns, ["v"], "{indexes:?} {when}");
+            assert!(listed[0].unique, "{indexes:?} {when}");
+            refused(runtime, "INSERT INTO x_rows (id, v, g) VALUES (99, 20, 1)");
+            assert_same(runtime, "rows", when);
+        };
+        old_index_works(&runtime, "after the refused index");
+        insert(&runtime, "rows", 5..8);
+        both(&runtime, "rows", "UPDATE {t} SET v = 5000 WHERE id = 1");
+        both(&runtime, "rows", "DELETE FROM {t} WHERE id = 0");
+        old_index_works(&runtime, "after the writes");
+        runtime.checkpoint().expect("checkpoint");
+        drop(runtime);
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        old_index_works(&runtime, "after a restart");
+    }
+}
+
+#[test]
 fn an_index_answers_right_after_a_commit_and_a_rollback() {
     for indexes in PLACES {
         let directory = tempfile::tempdir().expect("directory");

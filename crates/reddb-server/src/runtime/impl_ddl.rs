@@ -2718,6 +2718,10 @@ impl RedDBRuntime {
             self.inner
                 .index_store
                 .drop_index(&index.name, &index.collection);
+            // Its description may be on disk already, and a restart would build it.
+            if let Err(error) = self.persist_runtime_index_drop(&index.collection, &index.name) {
+                tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
+            }
         }
         persisted
     }
