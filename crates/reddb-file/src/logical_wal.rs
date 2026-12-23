@@ -42,7 +42,7 @@
 //! record is returned to the replication subsystem.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::primary_replica::{crash_inject, fsync_parent_dir};
@@ -57,6 +57,7 @@ pub const LOGICAL_WAL_CRC_LEN: u64 = 4;
 pub const LOGICAL_WAL_SEEK_INDEX_INTERVAL: u64 = 64;
 
 const MAX_PLAUSIBLE_PAYLOAD: usize = 256 * 1024 * 1024;
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalWalEntry {
@@ -66,6 +67,18 @@ pub struct LogicalWalEntry {
     pub timestamp_ms: u64,
     pub data: Vec<u8>,
     pub version: u8,
+}
+
+impl LogicalWalEntry {
+    /// Bytes that this record takes in the file.
+    fn framed_len(&self) -> u64 {
+        let around_the_payload = match self.version {
+            LOGICAL_WAL_SPOOL_VERSION_V1 => 4 + 1 + 8 + 8,
+            LOGICAL_WAL_SPOOL_VERSION_V2 => 4 + 1 + 8 + 8 + 4 + LOGICAL_WAL_CRC_LEN,
+            _ => LOGICAL_WAL_V3_HEADER_LEN + LOGICAL_WAL_CRC_LEN,
+        };
+        around_the_payload + self.data.len() as u64
+    }
 }
 
 pub fn encode_logical_wal_v3(
@@ -132,57 +145,57 @@ pub fn encode_logical_wal_v2_for_compat(
     Ok(frame)
 }
 
-pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<LogicalWalEntry>> {
+/// Where the records of a logical WAL spool are, without their contents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogicalWalIndex {
+    /// `(lsn, offset)` of one in every [`LOGICAL_WAL_SEEK_INDEX_INTERVAL`]
+    /// records, ascending.
+    pub checkpoints: Vec<(u64, u64)>,
+    /// Offset behind the last record.
+    pub end_offset: u64,
+    pub record_count: u64,
+    pub last_lsn: u64,
+}
+
+impl LogicalWalIndex {
+    fn push(&mut self, lsn: u64, framed_len: u64) {
+        if self
+            .record_count
+            .is_multiple_of(LOGICAL_WAL_SEEK_INDEX_INTERVAL)
+            && self.checkpoints.last().map(|(l, _)| *l) != Some(lsn)
+        {
+            self.checkpoints.push((lsn, self.end_offset));
+        }
+        self.record_count += 1;
+        self.end_offset += framed_len;
+        self.last_lsn = lsn;
+    }
+}
+
+/// Index the spool and cut off what follows its last whole record. Only one
+/// record at a time is in memory, so a large log needs no more than a small one.
+pub fn repair_and_index_logical_wal(path: &Path) -> io::Result<LogicalWalIndex> {
+    let mut index = LogicalWalIndex::default();
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(index);
     }
-
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut entries = Vec::new();
-    let mut last_good_offset: u64 = 0;
-    loop {
-        let record_start = file.stream_position()?;
-        let mut magic = [0u8; 4];
-        match file.read_exact(&mut magic) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(err),
-        }
-        if &magic != LOGICAL_WAL_SPOOL_MAGIC {
-            break;
-        }
-
-        let mut version = [0u8; 1];
-        if let Err(err) = file.read_exact(&mut version) {
-            if err.kind() == io::ErrorKind::UnexpectedEof {
-                break;
-            }
-            return Err(err);
-        }
-
-        let entry = match version[0] {
-            LOGICAL_WAL_SPOOL_VERSION_V3 => read_one_v3(&mut file, record_start),
-            LOGICAL_WAL_SPOOL_VERSION_V2 => read_one_v2(&mut file, record_start),
-            LOGICAL_WAL_SPOOL_VERSION_V1 => read_one_v1(&mut file, record_start),
-            _ => break,
-        };
-
-        match entry {
-            Ok(entry) => {
-                entries.push(entry);
-                last_good_offset = file.stream_position()?;
-            }
-            Err(_) => break,
-        }
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, &file);
+    while let Some(entry) = read_logical_wal_frame(&mut reader)? {
+        index.push(entry.lsn, entry.framed_len());
     }
-
     // Also when only one to three bytes of the next record are there.
-    if last_good_offset < file.metadata()?.len() {
-        file.set_len(last_good_offset)?;
+    if index.end_offset < file.metadata()?.len() {
+        file.set_len(index.end_offset)?;
         file.sync_all()?;
     }
+    Ok(index)
+}
 
-    Ok(entries)
+fn open_at(path: &Path, offset: u64) -> io::Result<BufReader<File>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    Ok(BufReader::with_capacity(READ_BUFFER_BYTES, file))
 }
 
 pub fn read_logical_wal_entries_from(
@@ -192,15 +205,10 @@ pub fn read_logical_wal_entries_from(
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = open_at(path, start_offset)?;
     let mut entries = Vec::new();
-    loop {
-        let record_start = file.stream_position()?;
-        match read_logical_wal_frame(&mut file, record_start)? {
-            Some(entry) => entries.push(entry),
-            None => break,
-        }
+    while let Some(entry) = read_logical_wal_frame(&mut reader)? {
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -222,13 +230,11 @@ pub fn read_logical_wal_entries_from_bounded(
     if !path.exists() || max_count == 0 {
         return Ok(Vec::new());
     }
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = open_at(path, start_offset)?;
     let mut entries = Vec::new();
     let mut payload_bytes = 0usize;
     while entries.len() < max_count {
-        let record_start = file.stream_position()?;
-        let Some(entry) = read_logical_wal_frame(&mut file, record_start)? else {
+        let Some(entry) = read_logical_wal_frame(&mut reader)? else {
             break;
         };
         if entry.lsn <= since_lsn {
@@ -245,33 +251,6 @@ pub fn read_logical_wal_entries_from_bounded(
         }
     }
     Ok(entries)
-}
-
-#[allow(clippy::type_complexity)]
-pub fn build_logical_wal_seek_index(path: &Path) -> io::Result<(Vec<(u64, u64)>, u64, u64)> {
-    if !path.exists() {
-        return Ok((Vec::new(), 0, 0));
-    }
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    let mut index = Vec::new();
-    let mut ordinal: u64 = 0;
-    let mut write_offset: u64 = 0;
-    loop {
-        let record_start = file.stream_position()?;
-        match read_logical_wal_frame(&mut file, record_start)? {
-            Some(entry) => {
-                if ordinal.is_multiple_of(LOGICAL_WAL_SEEK_INDEX_INTERVAL)
-                    && index.last().map(|(l, _)| *l) != Some(entry.lsn)
-                {
-                    index.push((entry.lsn, record_start));
-                }
-                ordinal += 1;
-                write_offset = file.stream_position()?;
-            }
-            None => break,
-        }
-    }
-    Ok((index, write_offset, ordinal))
 }
 
 pub fn rewrite_logical_wal_entries(
@@ -302,134 +281,119 @@ pub fn rewrite_logical_wal_entries(
     Ok(current_lsn)
 }
 
-fn read_logical_wal_frame(
-    file: &mut File,
-    record_start: u64,
-) -> io::Result<Option<LogicalWalEntry>> {
-    let mut magic = [0u8; 4];
-    match file.read_exact(&mut magic) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
+/// The next whole record, or `None` at the end or where the file is damaged.
+/// A read error is neither: the records behind it are still there.
+fn read_logical_wal_frame(reader: &mut impl Read) -> io::Result<Option<LogicalWalEntry>> {
+    match read_record(reader) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
-    if &magic != LOGICAL_WAL_SPOOL_MAGIC {
-        return Ok(None);
-    }
-    let mut version = [0u8; 1];
-    match file.read_exact(&mut version) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    let entry = match version[0] {
-        LOGICAL_WAL_SPOOL_VERSION_V3 => read_one_v3(file, record_start),
-        LOGICAL_WAL_SPOOL_VERSION_V2 => read_one_v2(file, record_start),
-        LOGICAL_WAL_SPOOL_VERSION_V1 => read_one_v1(file, record_start),
-        _ => return Ok(None),
-    };
-    Ok(entry.ok())
 }
 
-fn read_one_v3(file: &mut File, record_start: u64) -> Result<LogicalWalEntry, String> {
-    let term = read_u64(file, "term", record_start)?;
-    let ownership_epoch = read_u64(file, "ownership epoch", record_start)?;
-    let lsn = read_u64(file, "lsn", record_start)?;
-    let timestamp_ms = read_u64(file, "timestamp", record_start)?;
-    let payload_len = read_u32(file, "payload length", record_start)? as usize;
-    let payload = read_payload(file, payload_len, record_start)?;
-    let stored_crc = read_u32(file, "crc", record_start)?;
+fn read_record(reader: &mut impl Read) -> io::Result<LogicalWalEntry> {
+    let magic: [u8; 4] = read_bytes(reader)?;
+    if &magic != LOGICAL_WAL_SPOOL_MAGIC {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let [version] = read_bytes(reader)?;
+    match version {
+        LOGICAL_WAL_SPOOL_VERSION_V3 => read_one_v3(reader),
+        LOGICAL_WAL_SPOOL_VERSION_V2 => read_one_v2(reader),
+        LOGICAL_WAL_SPOOL_VERSION_V1 => read_one_v1(reader),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+fn read_one_v3(reader: &mut impl Read) -> io::Result<LogicalWalEntry> {
+    let term = read_u64(reader)?;
+    let ownership_epoch = Some(read_u64(reader)?).filter(|epoch| *epoch != 0);
+    let lsn = read_u64(reader)?;
+    let timestamp_ms = read_u64(reader)?;
+    let payload_len = read_u32(reader)?;
+    let data = read_payload(reader, payload_len.into())?;
     let expected_crc = compute_logical_v3_crc(
         LOGICAL_WAL_SPOOL_VERSION_V3,
         term,
-        if ownership_epoch == 0 {
-            None
-        } else {
-            Some(ownership_epoch)
-        },
+        ownership_epoch,
         lsn,
         timestamp_ms,
-        &payload,
+        &data,
     );
-    if stored_crc != expected_crc {
-        return Err(format!(
-            "crc mismatch at offset {record_start}: stored {stored_crc:#010x}, expected {expected_crc:#010x}"
-        ));
+    if read_u32(reader)? != expected_crc {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(LogicalWalEntry {
         term,
-        ownership_epoch: if ownership_epoch == 0 {
-            None
-        } else {
-            Some(ownership_epoch)
-        },
+        ownership_epoch,
         lsn,
         timestamp_ms,
-        data: payload,
+        data,
         version: LOGICAL_WAL_SPOOL_VERSION_V3,
     })
 }
 
-fn read_one_v2(file: &mut File, record_start: u64) -> Result<LogicalWalEntry, String> {
-    let lsn = read_u64(file, "lsn", record_start)?;
-    let timestamp_ms = read_u64(file, "timestamp", record_start)?;
-    let payload_len = read_u32(file, "payload length", record_start)? as usize;
-    let payload = read_payload(file, payload_len, record_start)?;
-    let stored_crc = read_u32(file, "crc", record_start)?;
+fn read_one_v2(reader: &mut impl Read) -> io::Result<LogicalWalEntry> {
+    let lsn = read_u64(reader)?;
+    let timestamp_ms = read_u64(reader)?;
+    let payload_len = read_u32(reader)?;
+    let data = read_payload(reader, payload_len.into())?;
     let expected_crc =
-        compute_logical_v2_crc(LOGICAL_WAL_SPOOL_VERSION_V2, lsn, timestamp_ms, &payload);
-    if stored_crc != expected_crc {
-        return Err(format!(
-            "crc mismatch at offset {record_start}: stored {stored_crc:#010x}, expected {expected_crc:#010x}"
-        ));
+        compute_logical_v2_crc(LOGICAL_WAL_SPOOL_VERSION_V2, lsn, timestamp_ms, &data);
+    if read_u32(reader)? != expected_crc {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(LogicalWalEntry {
         term: 0,
         ownership_epoch: None,
         lsn,
         timestamp_ms,
-        data: payload,
+        data,
         version: LOGICAL_WAL_SPOOL_VERSION_V2,
     })
 }
 
-fn read_one_v1(file: &mut File, record_start: u64) -> Result<LogicalWalEntry, String> {
-    let lsn = read_u64(file, "v1 lsn", record_start)?;
-    let payload_len = read_u64(file, "v1 payload length", record_start)? as usize;
-    let payload = read_payload(file, payload_len, record_start)?;
+fn read_one_v1(reader: &mut impl Read) -> io::Result<LogicalWalEntry> {
+    let lsn = read_u64(reader)?;
+    let payload_len = read_u64(reader)?;
+    let data = read_payload(reader, payload_len)?;
     Ok(LogicalWalEntry {
         term: 0,
         ownership_epoch: None,
         lsn,
         timestamp_ms: 0,
-        data: payload,
+        data,
         version: LOGICAL_WAL_SPOOL_VERSION_V1,
     })
 }
 
-fn read_u64(file: &mut File, field: &'static str, record_start: u64) -> Result<u64, String> {
-    let mut bytes = [0u8; 8];
-    file.read_exact(&mut bytes)
-        .map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
-    Ok(u64::from_le_bytes(bytes))
+fn read_bytes<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
-fn read_u32(file: &mut File, field: &'static str, record_start: u64) -> Result<u32, String> {
-    let mut bytes = [0u8; 4];
-    file.read_exact(&mut bytes)
-        .map_err(|err| format!("torn {field} at offset {record_start}: {err}"))?;
-    Ok(u32::from_le_bytes(bytes))
+fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    read_bytes(reader).map(u64::from_le_bytes)
 }
 
-fn read_payload(file: &mut File, payload_len: usize, record_start: u64) -> Result<Vec<u8>, String> {
-    if payload_len > MAX_PLAUSIBLE_PAYLOAD {
-        return Err(format!(
-            "implausible payload_len {payload_len} at offset {record_start}"
-        ));
+fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+    read_bytes(reader).map(u32::from_le_bytes)
+}
+
+fn read_payload(reader: &mut impl Read, payload_len: u64) -> io::Result<Vec<u8>> {
+    if payload_len > MAX_PLAUSIBLE_PAYLOAD as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut payload = vec![0u8; payload_len];
-    file.read_exact(&mut payload).map_err(|err| {
-        format!("torn payload at offset {record_start} (expected {payload_len} bytes): {err}")
-    })?;
+    let mut payload = vec![0u8; payload_len as usize];
+    reader.read_exact(&mut payload)?;
     Ok(payload)
 }
 
@@ -475,13 +439,25 @@ mod tests {
         std::env::temp_dir().join(format!("reddb-file-logical-wal-{name}-{suffix}.wal"))
     }
 
+    fn repair_and_read(path: &Path) -> io::Result<Vec<LogicalWalEntry>> {
+        let index = repair_and_index_logical_wal(path)?;
+        let entries = read_logical_wal_entries_from(path, 0)?;
+        assert_eq!(index.record_count, entries.len() as u64);
+        assert_eq!(index.last_lsn, entries.last().map_or(0, |entry| entry.lsn));
+        assert_eq!(
+            index.end_offset,
+            fs::metadata(path).map_or(0, |metadata| metadata.len())
+        );
+        Ok(entries)
+    }
+
     #[test]
     fn v3_roundtrip_preserves_framing_term_and_timestamp() {
         let path = temp_path("v3");
         let frame = encode_logical_wal_v3(7, None, 42, 99, b"payload").expect("encode");
         std::fs::write(&path, frame).expect("write");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = repair_and_read(&path).expect("read");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 7);
         assert_eq!(entries[0].lsn, 42);
@@ -533,7 +509,7 @@ mod tests {
         );
         std::fs::write(&path, bytes).expect("write");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("repair");
+        let entries = repair_and_read(&path).expect("repair");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].lsn, 1);
         assert_eq!(
@@ -550,7 +526,7 @@ mod tests {
         let frame = encode_logical_wal_v2_for_compat(3, 44, b"legacy").expect("encode");
         std::fs::write(&path, frame).expect("write");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = repair_and_read(&path).expect("read");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].lsn, 3);
@@ -569,7 +545,7 @@ mod tests {
         );
         std::fs::write(&path, frames).expect("write");
 
-        let entries = read_and_repair_logical_wal_entries(&path).expect("read");
+        let entries = repair_and_read(&path).expect("read");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].ownership_epoch, None);
@@ -586,14 +562,9 @@ mod tests {
     #[test]
     fn missing_paths_read_as_empty_wal() {
         let path = temp_path("missing");
-        assert!(read_and_repair_logical_wal_entries(&path)
-            .unwrap()
-            .is_empty());
+        assert!(repair_and_read(&path).unwrap().is_empty());
         assert!(read_logical_wal_entries_from(&path, 0).unwrap().is_empty());
-        assert_eq!(
-            build_logical_wal_seek_index(&path).unwrap(),
-            (Vec::new(), 0, 0)
-        );
+        assert!(!path.exists());
     }
 
     #[test]
@@ -612,10 +583,11 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
 
-        let (index, write_offset, ordinal) = build_logical_wal_seek_index(&path).unwrap();
-        assert_eq!(ordinal, 70);
-        assert_eq!(write_offset, std::fs::metadata(&path).unwrap().len());
-        assert_eq!(index, vec![(1, 0), (65, offset_64)]);
+        let index = repair_and_index_logical_wal(&path).unwrap();
+        assert_eq!(index.record_count, 70);
+        assert_eq!(index.last_lsn, 70);
+        assert_eq!(index.end_offset, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(index.checkpoints, vec![(1, 0), (65, offset_64)]);
 
         let tail = read_logical_wal_entries_from(&path, offset_64).unwrap();
         assert_eq!(tail.first().unwrap().lsn, 65);
@@ -625,7 +597,7 @@ mod tests {
         let max_lsn = rewrite_logical_wal_entries(&path, &rewritten, &tail).unwrap();
         assert_eq!(max_lsn, 70);
         assert!(!rewritten.exists());
-        assert_eq!(read_and_repair_logical_wal_entries(&path).unwrap(), tail);
+        assert_eq!(repair_and_read(&path).unwrap(), tail);
 
         let _ = std::fs::remove_file(path);
     }
@@ -641,7 +613,7 @@ mod tests {
         frame.extend_from_slice(b"old");
         std::fs::write(&path, frame).unwrap();
 
-        let entries = read_and_repair_logical_wal_entries(&path).unwrap();
+        let entries = repair_and_read(&path).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].term, 0);
         assert_eq!(entries[0].timestamp_ms, 0);
@@ -669,7 +641,7 @@ mod tests {
             let mut bytes = valid.clone();
             bytes.extend_from_slice(&tail);
             std::fs::write(&path, bytes).unwrap();
-            let entries = read_and_repair_logical_wal_entries(&path).unwrap();
+            let entries = repair_and_read(&path).unwrap();
             assert_eq!(entries.len(), 1, "{name}");
             assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
             let _ = std::fs::remove_file(path);
@@ -687,7 +659,7 @@ mod tests {
         corrupt[last] ^= 0xff;
         bad_crc.extend_from_slice(&corrupt);
         std::fs::write(&path, bad_crc).unwrap();
-        let entries = read_and_repair_logical_wal_entries(&path).unwrap();
+        let entries = repair_and_read(&path).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
         let _ = std::fs::remove_file(&path);
@@ -702,7 +674,7 @@ mod tests {
         implausible.extend_from_slice(&3u64.to_le_bytes());
         implausible.extend_from_slice(&(MAX_PLAUSIBLE_PAYLOAD as u32 + 1).to_le_bytes());
         std::fs::write(&path, implausible).unwrap();
-        let entries = read_and_repair_logical_wal_entries(&path).unwrap();
+        let entries = repair_and_read(&path).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
         let _ = std::fs::remove_file(path);
