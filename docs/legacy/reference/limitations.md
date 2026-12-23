@@ -235,6 +235,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   and `$1 / n` is 0 instead of 0.4. JavaScript sends `2.0` as `2`, so the same happens
   there. A parameter like `2.5` is right.
 
+  JSON documents have the same problem: `2.0` in a document is stored as 2, so with
+  `n` = 5, `n / two` is 2 instead of 2.5.
+
   `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
   `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
   v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
@@ -330,6 +333,67 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
   the new term, a server gets no new rows. Its status is `connecting`, with
   `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
+- **After a crash of the primary, a replica can keep old or deleted rows** (measured in
+  v1.62.23, not fixed in v1.62.24). If the primary stops suddenly while it runs a single
+  `UPDATE` or `DELETE`, the replica can miss that change for good. Later confirmed
+  changes to the same rows can be missing there too. The replication status doesn't show
+  it, and a restart of the replica doesn't repair it. If the crash came during the
+  `INSERT` of a single document, the replica can also have a document that the primary
+  doesn't have.
+
+  **After a crash of the primary, build each replica again, before you promote one.** Stop
+  all writes while you do it, or send them from one client only:
+  1. Check that the primary has at most 700 MB of rows and free memory of about 11 times
+     that size. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the
+     replica, and restart the primary once. See
+     [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+  2. Stop the replica and move its data folder away. Don't delete it yet.
+  3. Start the replica with an empty folder and its other settings unchanged. It copies
+     everything from the primary. Never start it with a copy of the primary's folder.
+  4. Compare the number of rows in your tables with the primary. Then delete the old
+     folder.
+
+  A replica can also be far behind after a large `UPDATE`, and nothing is lost then. In a
+  table with 100,000 rows, an `UPDATE` of 8,000 rows took about 40 seconds to arrive.
+  During that time the replica's own status says `healthy`, with a lag of 0. To see how
+  far it is behind, look at `replication_lag_lsn` in `/replication/status` on the primary.
+
+  **A replica that misses a row can also stop later.** If the primary deletes a row that
+  the replica doesn't have, the replica process can end, and then it can end again at
+  every start. Build it again with the same steps.
+
+  **If the primary doesn't come back,** you can't do this first. The replica that you
+  promote can then have old or deleted rows, so check your important data.
+
+  Changes inside a transaction aren't affected. Use one for an `UPDATE` or `DELETE` that
+  a replica must not miss:
+
+  ```sql
+  BEGIN;
+  DELETE FROM users WHERE id = 5;
+  COMMIT;
+  ```
+
+  We tested this only over RedWire, with all three statements on the
+  [same connection](../query/transactions.md).
+
+  Keep these transactions small. The next entry says why.
+- **A row or a transaction (`BEGIN` to `COMMIT`) with more than about 1 MiB of changes
+  stops the replicas** (measured in v1.62.23). The primary confirms the change, but the
+  replicas get neither this change nor any later one, also after a restart. In our test, an `UPDATE`
+  of 3,000 small rows in a transaction worked, and one of 4,000 rows stopped the replica.
+
+  Without `BEGIN`, large statements with small rows reached the replica: an `UPDATE` of
+  8,000 rows, and an `INSERT` and a `DELETE` of 30,000 rows.
+
+  `/replication/status` on the replica then shows `connecting` and
+  `logical record at LSN … exceeds WAL stream chunk limit`, but `/health/ready` still
+  answers `200`. To repair it, build the replica again with the four steps of the entry
+  above.
+
+  **On a primary, a transaction with more than about 4 MiB of changes fails** with
+  `transaction replication buffer limit exceeded`, and changes nothing. Run `ROLLBACK`,
+  and split the change into smaller transactions.
 - **Up to v1.62.23, a `DELETE` with `LIKE` can delete every row.** In some places
   `LIKE` is false for every row, without an error. Both of these statements empty
   the table:
