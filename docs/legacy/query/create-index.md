@@ -23,6 +23,10 @@ CREATE INDEX idx_price ON products (price) USING BTREE
 **Best for:** Range scans, sorting, ordered iteration.
 **Complexity:** O(log n) lookup, insert, delete.
 
+> **v1.60.6 to v1.62.23:** restart the server after you create a `BTREE` or
+> `UNIQUE` index on one column. Until then, conditions on that column can miss
+> rows. See [Known Issues](/reference/limitations.md#known-issues).
+
 ### HASH
 
 Hash table index. O(1) exact-match lookups, significantly faster than B-tree for equality queries.
