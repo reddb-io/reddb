@@ -516,6 +516,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Create the tables and indexes before the import.** If you already imported without
   them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
   it.
+- **After `red restore` into a new file, the first start with a login fails** (measured in
+  v1.62.23, not fixed in v1.62.24). The server stops with `persistent database is marked
+  bootstrapped but its authentication state is empty`. The rows are in the file, but you
+  can't create an administrator for it.
+
+  Start the new server and create the administrator **before** the import, and import only
+  your own rows. [These steps](../operations/cli-logical-export.md#if-the-new-database-uses-a-login)
+  also help if you already have the error.
 - **After `red restore`, `SERIAL` and identity columns start at 1 again** (measured in
   v1.62.23, not fixed in v1.62.24). This also happens when you create the tables first,
   and there is no error. In a table without a primary key, a new row can get an `id` that

@@ -13,9 +13,17 @@ database, use a [stopped copy of the whole data folder](backup.md).
 ## Export and import rows
 
 ```sh
-red dump --path source.rdb -o rows.jsonl
+red dump --path source.rdb -o all.jsonl
+grep -v -e '^{"blob"' -e '^{"collection":"red\.' all.jsonl > rows.jsonl
 red restore --path scratch.rdb -i rows.jsonl
 ```
+
+**Import only your own rows.** The dump also has internal records of the old database: its
+settings and its vault. They can break the login and the `SECRET` columns of the new
+one. The `grep` line leaves them out. An export with `--collection NAME` has them too.
+
+**Does the new database use a login?** Then
+[create its administrator before the import](#if-the-new-database-uses-a-login).
 
 **Create the tables before the import,** with the same columns, constraints and
 indexes as the source. Without them, `red restore` reports success, but the new
@@ -57,6 +65,34 @@ refuse it.
 3. Import the file. **Rows that break a constraint, such as duplicates, are listed but not
    imported.** Correct them and insert them again.
 
+### If the new database uses a login
+
+Start the new server before you import anything:
+
+1. Start it with an empty folder, and create the administrator and the vault, as in
+   [the first start](../security/vault.md#option-a--cli-red-bootstrap). Save the new
+   certificate.
+2. Create the tables and indexes, and then tenancy, masks and row policies. The dump
+   doesn't contain them. See [the details](#move-tables-to-a-new-database).
+3. Stop the server. Import [your own rows](#export-and-import-rows), with the certificate
+   or passphrase of the **new** database. Then start the server again:
+
+   ```sh
+   REDDB_CERTIFICATE_FILE=new-cert.txt red restore --path new/data.rdb -i rows.jsonl
+   ```
+
+4. Set your changed settings again. Then create the users and their rights.
+5. Check with one ordinary user, before others connect: one who may read a table, and one
+   who may not.
+
+**Did you import first, and the server doesn't start?** It then stops with
+`persistent database is marked bootstrapped but its authentication state is empty`. Your
+rows are still in the exported file. Move the new folder away and follow these steps
+with another empty folder. Use the same exported file, but only
+[your own rows](#export-and-import-rows) from it.
+
+### If the export fails
+
 If a collection holds rows that the format can't store, `red dump` fails, names
 the collections and writes nothing. Use `--collection NAME` to export the others
 one at a time. A dump that fails or is interrupted doesn't replace an earlier
@@ -84,13 +120,16 @@ unambiguously repaired: regenerate them from the original database.
    | Tables and indexes | `SHOW CREATE TABLE users`, for each table |
    | Tenancy | `SHOW CONFIG tenant_tables` |
    | Row policies | `SHOW POLICIES` |
+   | Settings | `SHOW CONFIG` |
    | Users | `GET /auth/users` |
    | Rights of a user | `SHOW POLICIES FOR USER ann` |
    | Masks and views | No command shows them. Check your own setup scripts. |
 
    **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies either.**
    `SHOW POLICIES` also lists policies named `__tenant_iso`. Tenancy creates them itself.
-2. In the new database, create the tables and indexes, with
+2. If the new database uses a login,
+   [create its administrator first](#if-the-new-database-uses-a-login). Create the tables
+   and indexes, with
    [these changes](#change-the-table-definitions). Create a `HASH` index for each `UNIQUE`
    column. Then
    [move the numbers of `SERIAL` and identity columns forward](#move-serial-and-identity-numbers-forward).
@@ -103,13 +142,15 @@ unambiguously repaired: regenerate them from the original database.
    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
    ```
 
-4. Stop both servers. Export the rows and import them, as shown above. `red restore` must
-   end with `0 errors`, or list only rows with a value in a `PASSWORD` column.
+4. Stop both servers. Export the rows and import only your own, as shown above.
+   `red restore` must end with `0 errors`, or list only rows with a value in a `SECRET` or
+   `PASSWORD` column.
 5. Compare the number of rows. **In a table with tenancy or a row policy, the
    administrator can see 0 rows, although they are all there.** So export the new
    database again, and count the lines of each table in both files:
    `grep -c '^{"collection":"users"' rows.jsonl`.
-6. Start the new server. Create the users and their rights, and then the views. Views
+6. Start the new server. Set your changed settings again. Then create the users and
+   their rights, and then the views. Views
    must be created again [after each restart](../query/views.md). If you used
    `WITH EVENTS` or `EMBED`, set them again now. Then
    [set secrets and passwords again](#set-secrets-and-passwords-again).
@@ -185,8 +226,7 @@ Set the real values before an application uses the new database.
    ```
 
 2. Import the file. `red restore` refuses each row with a value in a `PASSWORD` column.
-   It also refuses rows with a `SECRET` value if it can't open the vault. Set
-   `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` for it, as for the new server.
+   It can refuse rows with a value in a `SECRET` column too.
 3. In the new database, set each value again. Insert the refused rows again too:
 
    ```sql
@@ -222,10 +262,11 @@ Set the real values before an application uses the new database.
   a default `TTL`, the time of every row starts again at the import.
 
 Virtual `red`, `red.*` and `__red_schema_*` collections are excluded because
-they are rebuilt by the runtime and cannot be inserted into. The exporter also selects
-`red.config` when `--collection` selects another collection. An unfiltered export
-can include a separate encrypted vault-KV record. Its existing certificate
-requirements still apply. Collection overrides do not rename `red.config`.
+they are rebuilt by the runtime and cannot be inserted into. Two kinds of internal records
+are in the file, also with `--collection`: the settings in `red.config` and, if the
+database has a vault, an encrypted copy of it. [Leave both out](#export-and-import-rows)
+when you import into another database, and set the settings and vault secrets that you
+need again.
 
 ## Check the import
 
