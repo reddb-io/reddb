@@ -382,6 +382,23 @@ when `id` has a `BTREE` or `UNIQUE` index.
   the primary. If one of these commands ran on a replica, build that replica again from an
   empty folder before a takeover. Reading a branch with `CHECKOUT` and reading an old
   checkpoint with `AS OF` are safe on a replica.
+- **Messages moved with `QUEUE MOVE` are missing on replicas** (not new: measured in v1.62.23
+  and v1.62.24; a fix is planned). A replica removes the messages from the source queue but
+  doesn't add them to the target queue. There is no error, and the primary is right. If this
+  replica takes over, the moved messages are lost.
+
+  **Don't use `QUEUE MOVE` on a primary with replicas.** Read the messages, push them to the
+  target queue, and then acknowledge them in the source queue. If the work stops between the
+  last two steps, a message can be in both queues.
+
+  If you have already used `QUEUE MOVE`, build each replica again from an empty folder while
+  the primary is running, before you promote one. See
+  [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+- **After a takeover, a queue can accept a second message with the same `DEDUP` key** (not
+  new: measured in v1.62.23 and v1.62.24; a fix is planned). A replica gets the message, but
+  not its key. A replica that you build again from an empty folder has the keys used until
+  then, but not the later ones. Make sure that your consumers can handle the same message
+  twice after a takeover.
 - **After a manual promotion, a replica can miss rows and still report `healthy`**
   (measured in v1.62.23). This happens if it keeps its old folder, gets the new term,
   and has rows that the promoted server never received. Start every other server with
