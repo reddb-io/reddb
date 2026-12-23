@@ -54,6 +54,7 @@ pub mod modes;
 pub mod optimizer;
 pub mod parser;
 pub mod planner;
+pub mod projection_literal;
 pub mod renderer;
 pub mod schema_expression;
 pub mod sql;

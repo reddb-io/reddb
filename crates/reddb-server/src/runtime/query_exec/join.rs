@@ -1685,7 +1685,7 @@ pub(crate) fn project_runtime_join_record_with_db(
             Projection::Column(column) | Projection::Alias(column, _)
                 if column.starts_with("LIT:") =>
             {
-                reddb_engine::query::runtime::projection_value::decode_projection_literal(column)
+                reddb_rql::projection_literal::decode_projection_literal(column)
             }
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
