@@ -195,7 +195,7 @@ SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 
 ## Hybrid Search
 
-Combine structured filters with vector similarity:
+Combine a text search with vector similarity:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/hybrid/search \
@@ -204,10 +204,7 @@ curl -X POST http://127.0.0.1:5000/hybrid/search \
     "collections": ["docs"],
     "vector": [0.15, 0.89, 0.40, 0.30, 0.70, 0.85, 0.25, 0.50],
     "query": "neural networks",
-    "k": 10,
-    "filters": {
-      "topic": "ml-basics"
-    }
+    "k": 10
   }'
 ```
 
