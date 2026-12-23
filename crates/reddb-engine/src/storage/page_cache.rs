@@ -1909,7 +1909,7 @@ impl PageCacheShard {
         let index = cache_read(&self.index);
         let entries = cache_read(&self.entries);
         let mut count = 0;
-        for (_, &slot) in index.iter() {
+        for &slot in index.values() {
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
                     count += 1;

@@ -414,11 +414,11 @@ impl NumericPlanes {
             return 0;
         }
         let mut eq = self.valid;
-        for i in 0..8 {
+        for (i, bits) in self.bits.iter().enumerate() {
             if (target & (1i64 << i)) != 0 {
-                eq &= self.bits[i];
+                eq &= bits;
             } else {
-                eq &= !self.bits[i];
+                eq &= !bits;
             }
         }
         eq
@@ -2247,12 +2247,8 @@ fn extract_rdoc_row_fields(
         // Reopened schema-restored rows may have `field_bloom == 0`; derive
         // exact RDOC field-name bloom directly from the container keys table.
         let mut bloom = 0u64;
-        if let Some(names) = crate::document_body::container_field_names(body) {
-            for name in names {
-                bloom |= field_name_bloom(&name);
-            }
-        } else {
-            return None;
+        for name in crate::document_body::container_field_names(body)? {
+            bloom |= field_name_bloom(&name);
         }
         if let Some(named) = &row.named {
             for name in named.keys() {

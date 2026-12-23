@@ -473,7 +473,8 @@ fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Opt
             .iter()
             .map(|expr| parameterize_expr(expr, next_index))
             .collect()
-    } else if let Some(val_row) = query.values.first() {
+    } else {
+        let val_row = query.values.first()?;
         if val_row.is_empty() {
             return None;
         }
@@ -489,8 +490,6 @@ fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Opt
                 )
             })
             .collect()
-    } else {
-        return None;
     };
     Some(InsertQuery {
         table: query.table.clone(),

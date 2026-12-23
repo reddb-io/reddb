@@ -178,7 +178,7 @@ impl CdcEnrichmentConsumer {
     /// Ops re-drive: move every dead-letter back into the pending set with a
     /// fresh retry budget. Returns the number of items re-driven.
     pub fn redrive(&mut self) -> usize {
-        let drained: Vec<DeadLetter> = self.dead_letters.drain(..).collect();
+        let drained = std::mem::take(&mut self.dead_letters);
         let count = drained.len();
         for dl in drained {
             self.enqueue(dl.collection, dl.entity_id, dl.kind);

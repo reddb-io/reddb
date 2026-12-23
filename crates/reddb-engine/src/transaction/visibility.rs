@@ -83,15 +83,10 @@ pub fn is_visible(
     // Rules 5/6/7: deletion only counts when the deleter actually
     // committed before the snapshot opened. An in-progress or aborted
     // deleter leaves the row alive.
-    if xmax != XID_NONE
-        && xmax <= snapshot_xid
-        && !in_progress.contains(&xmax)
-        && !aborted.contains(&xmax)
-    {
-        return false;
-    }
-
-    true
+    xmax == XID_NONE
+        || xmax > snapshot_xid
+        || in_progress.contains(&xmax)
+        || aborted.contains(&xmax)
 }
 
 #[cfg(test)]

@@ -56,6 +56,9 @@ too_many_lines = "warn"
 # `#![allow(clippy::cast_possible_truncation)]` so the gate bites on
 # new/changed code, not the pre-existing truncating casts.
 cast_possible_truncation = "warn"
+# New in Rust 1.100. About 40 places use `chunks_exact` with a constant size, many
+# of them in codecs. It is only a matter of style, so the upgrade leaves them as they are.
+chunks_exact_to_as_chunks = "allow"
 
 [package]
 name = "reddb-io"

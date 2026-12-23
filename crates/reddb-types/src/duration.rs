@@ -47,10 +47,8 @@ pub fn parse_duration_ns(s: &str) -> Option<u64> {
         (stripped, "m")
     } else if let Some(stripped) = s.strip_suffix('h') {
         (stripped, "h")
-    } else if let Some(stripped) = s.strip_suffix('d') {
-        (stripped, "d")
     } else {
-        return None;
+        (s.strip_suffix('d')?, "d")
     };
 
     let num: u64 = num_str.parse().ok()?;

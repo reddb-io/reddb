@@ -741,11 +741,14 @@ mod redwire {
         }
 
         let test_binary = std::env::current_exe().expect("resolve conformance test binary");
-        let profile_dir = test_binary
-            .parent()
-            .and_then(|deps| deps.parent())
-            .expect("conformance test binary must live under target/<profile>/deps");
-        profile_dir.join(format!("red{}", std::env::consts::EXE_SUFFIX))
+        // How deep the test is below `target/<profile>` depends on the Cargo version.
+        let name = format!("red{}", std::env::consts::EXE_SUFFIX);
+        test_binary
+            .ancestors()
+            .skip(1)
+            .map(|folder| folder.join(&name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from(name))
     }
 
     async fn wait_for_connection(
