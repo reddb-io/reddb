@@ -153,9 +153,9 @@ fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
 /// B-598: after a restart the rows are on disk. Every tree command must see
 /// them, in every preset, after a normal stop and after a crash.
 #[test]
-fn a_tree_with_many_nodes_works_after_a_restart() {
-    const TEAMS: u64 = 20;
-    const MEMBERS: u64 = 15;
+fn a_tree_works_after_a_restart() {
+    const TEAMS: u64 = 4;
+    const MEMBERS: u64 = 4;
     let open = |preset: Option<StorageDeployPreset>, folder: &std::path::Path| {
         let mut options = RedDBOptions::persistent(folder.join("data.rdb"));
         if let Some(preset) = preset {

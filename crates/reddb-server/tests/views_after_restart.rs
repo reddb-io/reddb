@@ -1,6 +1,7 @@
 //! B-600: after a restart the rows are on disk and not in memory. The `red.*`
 //! views, the catalog and `ANALYZE` must show the same as before.
 
+use reddb_server::storage::schema::Value;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 fn open(folder: &tempfile::TempDir) -> RedDBRuntime {
@@ -11,6 +12,14 @@ fn open(folder: &tempfile::TempDir) -> RedDBRuntime {
 fn exec(rt: &RedDBRuntime, sql: &str) {
     rt.execute_query(sql)
         .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+}
+
+/// The value without the quotes that `display_string` puts around a text.
+fn text(value: &Value) -> String {
+    match value {
+        Value::Text(text) => text.to_string(),
+        value => value.display_string(),
+    }
 }
 
 /// The rows as sorted text, because a view promises no order.
@@ -26,11 +35,7 @@ fn rows(rt: &RedDBRuntime, columns: &str, from: &str) -> Vec<String> {
         .map(|record| {
             columns
                 .split(", ")
-                .map(|column| {
-                    record
-                        .get(column)
-                        .map_or("missing".to_string(), |value| value.display_string())
-                })
+                .map(|column| record.get(column).map_or("missing".to_string(), text))
                 .collect::<Vec<_>>()
                 .join(" | ")
         })
@@ -236,9 +241,9 @@ fn analyze_counts_the_rows_on_disk_and_keeps_one_entry() {
         .expect("statistics")
         .try_for_each_entity(usize::MAX, |entity| {
             let row = entity.data.as_row().expect("row");
-            let text = |name: &str| row.get_field(name).map(|value| value.display_string());
-            if text("table").as_deref() == Some("people") {
-                entries.push((text("kind"), text("column"), text("row_count")));
+            let field = |name: &str| row.get_field(name).map(text);
+            if field("table").as_deref() == Some("people") {
+                entries.push((field("kind"), field("column"), field("row_count")));
             }
             true
         })
