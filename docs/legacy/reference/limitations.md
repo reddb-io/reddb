@@ -656,6 +656,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - restart the server after every `CREATE INDEX`;
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
+- **While a transaction is open, queries don't use indexes** (measured in v1.62.24). The results
+  are right, but on large tables the queries are much slower:
+  - **Inside `BEGIN ... COMMIT`,** every `SELECT` and every `UPDATE` with a `WHERE` reads the
+    whole table. Run single statements without `BEGIN`, and use a transaction only where several
+    changes belong together. Check whether your framework or ORM opens a transaction for every
+    request.
+  - **On all other connections,** queries read the whole table too, as long as the transaction is
+    open, even if it is idle. End each one soon with `COMMIT` or `ROLLBACK`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
   v1.62.23, not fixed in v1.62.24). This query returns `1` if your database is affected,
   and `0` if not:

@@ -98,6 +98,11 @@ CREATE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH
 DROP INDEX IF EXISTS idx_email ON users
 ```
 
+## Indexes and transactions
+
+**While a transaction is open, queries don't use indexes.** Run single statements without
+`BEGIN`. [Keep transactions short](./make-queries-fast.md#keep-transactions-short)
+
 ## See Also
 
 - [CREATE TABLE](/query/create-table.md) -- Creating collections
