@@ -268,7 +268,8 @@ For first boot, select presets with `REDDB_BOOTSTRAP_PRESET` (`simple`,
 `production`, `regulated`, or `cloud`). The legacy `REDDB_PRESET` name is
 still accepted when `REDDB_BOOTSTRAP_PRESET` is unset. `production` and
 `cloud` enable auth, require-auth, and vault unless `REDDB_NO_AUTH=true`
-or `--no-auth` is present. `regulated` doesn't turn on the login.
+or `--no-auth` is present. `regulated` doesn't turn on the login: add
+`--vault --require-auth` and [create the first administrator](../deployment/first-boot.md#bootstrap-presets).
 
 Start an existing database with the same login options every time:
 `--vault --require-auth`.

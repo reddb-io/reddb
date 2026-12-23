@@ -95,6 +95,15 @@ test(
       assert.equal(await limits.incr(key, { by: Number.MAX_SAFE_INTEGER }), Number.MAX_SAFE_INTEGER)
       assert.equal(await limits.incr(key, { by: 2, expireMs: 60_000 }), 9007199254740993n)
 
+      await db.insert('js_grpc_calls', { id: 1, name: 'Ada' })
+      // The form that earlier versions of the client needed.
+      await db.insert('js_grpc_calls', { fields: { id: 2, name: 'Grace' } })
+      const more = await db.bulkInsert('js_grpc_calls', [{ id: 3, name: 'Linus' }, { id: 4, name: 'Joan' }])
+      assert.equal(more.affected, 2)
+      assert.equal((await db.delete('js_grpc_calls', more.ids[1])).affected, 1)
+      const stored = await db.query('SELECT id, name FROM js_grpc_calls ORDER BY id')
+      assert.deepEqual(stored.rows.map((row) => `${row.id} ${row.name}`), ['1 Ada', '2 Grace', '3 Linus'])
+
       await db.close()
     } finally {
       server.kill()

@@ -1689,6 +1689,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   restart. A normal restart doesn't help. The vectors are stored, and the default search and
   `MODE EXACT` find them. **Call `POST /checkpoint` once:** after that, the search found all
   vectors in our tests.
+- **Approximate vector search finds too little after deletes** (measured in v1.62.23 and v1.62.24;
+  a fix is planned). After vectors were deleted, `VECTOR SEARCH ... MODE APPROXIMATE` can return
+  fewer results than `LIMIT` asks for, or none, although matching vectors exist. A search with a
+  `WHERE` is affected most, even with `LIMIT 1`. For collections where you delete vectors, use
+  the default search, `MODE EXACT`. Its results are right.
 - **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
   and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
   To read the neighbours of a node, use
@@ -1855,8 +1860,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The stored data is right. Use HTTP or `QueryWithParams` requests, as the current
   JavaScript client does. Rebuilding the index or restarting the server doesn't help.
-- After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
-  IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
+- After RedDB has saved a node to disk (at a checkpoint or a restart), `INSERT INTO g EDGE`
+  doesn't find it by its label (measured in v1.62.23 and v1.62.24; a fix is planned). Use the
+  IDs of the nodes, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
   that reverses the change. Up to v1.62.23, the command could also remove rows
   that others had written to versioned tables. If you used it, compare those
