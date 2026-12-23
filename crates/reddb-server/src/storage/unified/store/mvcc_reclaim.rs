@@ -34,6 +34,11 @@ impl MvccReclaimCursor {
             || (self.scan.finished() && self.cold_finished)
     }
 
+    /// Whether the pass ended because the collection used up its share.
+    pub(crate) fn waits_for_checkpoint(&self) -> bool {
+        self.waits_for_checkpoint
+    }
+
     /// Whether the pass ended because nothing was left to visit.
     pub(crate) fn visited_every_position(&self) -> bool {
         !self.invalidated && self.scan.finished() && self.cold_finished
