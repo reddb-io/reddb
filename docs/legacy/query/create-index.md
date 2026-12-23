@@ -1,6 +1,6 @@
 # CREATE INDEX
 
-Create secondary indexes on collections for faster queries. RedDB supports four index types, each optimized for different workloads.
+Create secondary indexes on collections for faster queries. RedDB supports three index types, each optimized for different workloads.
 
 ## Syntax
 
@@ -45,16 +45,11 @@ Put names like `key` in quotes. Without them, the `UNIQUE` index
 
 ### BITMAP
 
-Roaring bitmap index. Extremely efficient for columns with few distinct values (low cardinality).
+`USING BITMAP` is accepted and creates a [`HASH`](#hash) index.
 
 ```sql
 CREATE INDEX idx_status ON orders (status) USING BITMAP
-CREATE INDEX idx_role ON users (role) USING BITMAP
 ```
-
-**Best for:** `WHERE status = 'active'`, `GROUP BY status`, `COUNT(*)` on categorical columns.
-**Complexity:** O(1) for count, sub-millisecond AND/OR/NOT across millions of rows.
-**Trade-off:** Memory-efficient only for low-cardinality columns (< 1000 distinct values).
 
 ### H3
 

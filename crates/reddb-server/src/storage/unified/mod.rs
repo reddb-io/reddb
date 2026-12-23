@@ -36,7 +36,6 @@
 //! - GraphNode → Vector (node has embeddings)
 //! - Vector → TableRow (embedding source)
 
-pub mod bitmap_index;
 pub mod column_block;
 pub mod context_index;
 pub mod devx;
@@ -55,7 +54,6 @@ pub mod tokenization;
 pub mod ts_block_summary;
 pub(super) mod visibility_map;
 
-pub use bitmap_index::{BitmapColumnIndex, BitmapIndexManager, BitmapIndexStats};
 pub use column_block::{
     read_column_block, read_column_block_projected, write_column_block, ColumnBlockError,
     ColumnInput, DecodedColumn, DecodedColumnBlock, GranuleBloom, GranuleIndex, GranuleStats,

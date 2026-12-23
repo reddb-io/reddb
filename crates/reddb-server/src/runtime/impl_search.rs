@@ -210,7 +210,7 @@ fn filter_is_hash_equality(filter: &Filter, column: &str, table: &TableQuery) ->
         filter,
         Filter::Compare { field, op: CompareOp::Eq, value }
             if filter_field_matches_index_column(field, column, table)
-                && matches!(value, Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_))
+                && super::query_exec::hash_lookup_key(value).is_some()
     )
 }
 
@@ -220,20 +220,18 @@ fn filter_has_hash_equality(filter: &Filter, column: &str, table: &TableQuery) -
             filter_has_hash_equality(left, column, table)
                 || filter_has_hash_equality(right, column, table)
         }
+        Filter::In { field, values } => {
+            filter_field_matches_index_column(field, column, table)
+                && values
+                    .iter()
+                    .all(|value| super::query_exec::hash_lookup_key(value).is_some())
+        }
         other => filter_is_hash_equality(other, column, table),
     }
 }
 
 fn sorted_range_family(value: &Value) -> Option<reddb_types::CanonicalKeyFamily> {
-    let family = reddb_types::value_to_canonical_key(value)?.family();
-    matches!(
-        family,
-        reddb_types::CanonicalKeyFamily::Integer
-            | reddb_types::CanonicalKeyFamily::BigInt
-            | reddb_types::CanonicalKeyFamily::UnsignedInteger
-            | reddb_types::CanonicalKeyFamily::Text
-    )
-    .then_some(family)
+    super::index_store::value_to_sorted_key(value).map(|key| key.family())
 }
 
 fn filter_is_sorted_range(filter: &Filter, column: &str, table: &TableQuery) -> bool {

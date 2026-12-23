@@ -189,9 +189,6 @@ Beyond B-tree. Pick the right index for your access pattern.
 -- Hash: O(1) exact-match lookups
 CREATE INDEX idx_email ON users (email) USING HASH
 
--- Bitmap: analytical queries on low-cardinality columns
-CREATE INDEX idx_status ON orders (status) USING BITMAP
-
 -- H3: spatial & geographic queries
 CREATE INDEX idx_loc ON sites (location) USING H3
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50

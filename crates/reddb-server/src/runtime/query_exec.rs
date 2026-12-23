@@ -38,7 +38,7 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter,
     evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
     extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
-    hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
+    hash_lookup_key, hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};

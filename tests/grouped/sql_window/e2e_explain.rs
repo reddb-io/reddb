@@ -373,3 +373,58 @@ fn explain_unindexed_predicate_keeps_table_scan_when_other_index_exists() {
     assert!(plan_ops.contains(&"table_scan"), "got {plan_ops:?}");
     assert!(!plan_ops.contains(&"index_seek"), "got {plan_ops:?}");
 }
+
+/// That a table has an index says nothing about a read that no index answers.
+#[test]
+fn explain_names_an_index_only_for_the_condition_that_uses_it() {
+    let dir = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(dir.path().join("explain.rdb"));
+    let rt = RedDBRuntime::with_options(options).expect("runtime");
+    for sql in [
+        "CREATE TABLE orders (id INT PRIMARY KEY, status TEXT, customer BIGINT, total INT, day TIMESTAMP)",
+        "INSERT INTO orders (id, status, customer, total) VALUES (1, 'paid', 7, 10), (2, 'open', 8, 20)",
+        "CREATE INDEX by_status ON orders (status) USING BITMAP",
+        "CREATE INDEX by_customer ON orders (customer) USING HASH",
+        "CREATE INDEX by_day ON orders (day)",
+    ] {
+        exec(&rt, sql);
+    }
+    for (sql, wanted) in [
+        ("SELECT * FROM orders", None),
+        ("SELECT id FROM orders WHERE total = 10", None),
+        ("SELECT id FROM orders WHERE total > 10", None),
+        ("SELECT id FROM orders WHERE status <> 'paid'", None),
+        ("SELECT id FROM orders WHERE status > 'a'", None),
+        (
+            "SELECT id FROM orders WHERE status = 'paid'",
+            Some("by_status"),
+        ),
+        (
+            "SELECT id FROM orders WHERE status IN ('paid', 'open')",
+            Some("by_status"),
+        ),
+        (
+            "SELECT id FROM orders WHERE customer = 7",
+            Some("by_customer"),
+        ),
+        (
+            "SELECT id FROM orders WHERE customer = 7 AND total = 10",
+            Some("by_customer"),
+        ),
+        (
+            "SELECT id FROM orders WHERE day > '2026-01-01'",
+            Some("by_day"),
+        ),
+    ] {
+        let explain = rt.explain_query(sql).expect(sql);
+        let mut nodes = vec![&explain.logical_plan.root];
+        let mut found = None;
+        while let Some(node) = nodes.pop() {
+            if node.operator == "index_seek" {
+                found = Some(node.details.get("index").map_or("?", String::as_str));
+            }
+            nodes.extend(&node.children);
+        }
+        assert_eq!(found, wanted, "{sql}");
+    }
+}

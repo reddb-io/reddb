@@ -132,7 +132,6 @@ fn named_i64(
 fn index_method_kind_as_str(method: super::index_store::IndexMethodKind) -> &'static str {
     match method {
         super::index_store::IndexMethodKind::Hash => "hash",
-        super::index_store::IndexMethodKind::Bitmap => "bitmap",
         super::index_store::IndexMethodKind::BTree => "btree",
         super::index_store::IndexMethodKind::Cron => "cron",
         // The H3 resolution rides in a sibling `resolution` column of the
@@ -155,8 +154,8 @@ fn index_method_kind_from_str(
     resolution: u8,
 ) -> Option<super::index_store::IndexMethodKind> {
     match raw {
-        "hash" => Some(super::index_store::IndexMethodKind::Hash),
-        "bitmap" => Some(super::index_store::IndexMethodKind::Bitmap),
+        // Older versions stored "bitmap" and never read such an index (B-693).
+        "hash" | "bitmap" => Some(super::index_store::IndexMethodKind::Hash),
         "btree" => Some(super::index_store::IndexMethodKind::BTree),
         "cron" => Some(super::index_store::IndexMethodKind::Cron),
         "h3" => Some(super::index_store::IndexMethodKind::H3 { resolution }),
@@ -770,6 +769,13 @@ mod tests {
     use super::*;
     use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
+
+    #[test]
+    fn a_stored_bitmap_index_opens_as_a_hash_index() {
+        let hash = crate::runtime::index_store::IndexMethodKind::Hash;
+        assert_eq!(index_method_kind_from_str("bitmap", 0), Some(hash));
+        assert_eq!(index_method_kind_as_str(hash), "hash");
+    }
 
     #[test]
     fn runtime_index_registry_uses_canonical_control_collection_name() {

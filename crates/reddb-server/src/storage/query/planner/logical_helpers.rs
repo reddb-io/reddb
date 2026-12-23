@@ -115,18 +115,8 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         }
     }
 
-    if let Some(index) = indexes
-        .iter()
-        .find(|status| status.kind == "btree" || status.kind == "text.fulltext")
-    {
-        return AccessPathDecision {
-            path: "index_seek",
-            index_hint: Some(index.name.clone()),
-            reason: "structured or lexical index is declared, operational, and enabled".to_string(),
-            warning: None,
-        };
-    }
-
+    // That a table has an index says nothing about this condition. The runtime
+    // knows the columns of its indexes and names the one that a condition uses.
     let warning = all_indexes
         .into_iter()
         .find(|status| status.collection.as_deref() == Some(collection))
@@ -135,7 +125,7 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
     AccessPathDecision {
         path: "table_scan",
         index_hint: None,
-        reason: "no usable declared operational index was available".to_string(),
+        reason: "no index answers a condition of this read".to_string(),
         warning,
     }
 }

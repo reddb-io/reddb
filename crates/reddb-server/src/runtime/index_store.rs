@@ -1,6 +1,6 @@
 //! Unified Index Store
 //!
-//! Holds all user-created secondary indices (Hash, Bitmap, BTree, H3) and
+//! Holds all user-created secondary indices (Hash, BTree, H3) and
 //! provides a single point of access for the query executor.
 //!
 //! The executor calls `lookup()` with a collection, column, and value —
@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::storage::unified::bitmap_index::BitmapIndexManager;
 use crate::storage::unified::entity::EntityId;
 use crate::storage::unified::hash_index::{CompactPostings, HashIndexConfig, HashIndexManager};
 use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
@@ -36,7 +35,7 @@ fn write_unpoisoned<'a, T>(lock: &'a RwLock<T>) -> RwLockWriteGuard<'a, T> {
 
 /// Per-entry constant charged to a `BTreeMap` entry: node slot, the `Vec`
 /// header of its posting list, and allocator overhead. Matches the constant
-/// the hash and bitmap estimators already use so the `index_memory` pool sums
+/// the hash estimator already uses so the `index_memory` pool sums
 /// comparable numbers across families (ADR 0073 §2).
 const BTREE_ENTRY_OVERHEAD_BYTES: usize = 48;
 
@@ -186,8 +185,8 @@ impl SortedColumnIndex {
         self.entries.values().map(|v| v.len()).sum()
     }
 
-    /// Approximate resident bytes (ADR 0073 §2). Same shape as the hash and
-    /// bitmap estimators: keys plus posting lists plus a per-node constant.
+    /// Approximate resident bytes (ADR 0073 §2). Same shape as the hash
+    /// estimator: keys plus posting lists plus a per-node constant.
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entry_memory_bytes
     }
@@ -2563,7 +2562,7 @@ impl RegisteredIndex {
         match self.method {
             IndexMethodKind::Hash => std::borrow::Cow::Borrowed(self.name.as_str()),
             IndexMethodKind::BTree => std::borrow::Cow::Owned(format!("{}_hash", self.name)),
-            IndexMethodKind::Cron | IndexMethodKind::Bitmap | IndexMethodKind::H3 { .. } => {
+            IndexMethodKind::Cron | IndexMethodKind::H3 { .. } => {
                 std::borrow::Cow::Borrowed(self.name.as_str())
             }
         }
@@ -2576,7 +2575,7 @@ impl RegisteredIndex {
         let has_pocket = match self.method {
             IndexMethodKind::Hash => true,
             IndexMethodKind::BTree => self.unique,
-            IndexMethodKind::Cron | IndexMethodKind::Bitmap | IndexMethodKind::H3 { .. } => false,
+            IndexMethodKind::Cron | IndexMethodKind::H3 { .. } => false,
         };
         (has_pocket && self.columns.len() > 1).then(|| self.hash_lookup_name())
     }
@@ -2586,7 +2585,6 @@ impl RegisteredIndex {
 pub enum IndexMethodKind {
     Cron,
     Hash,
-    Bitmap,
     BTree,
     /// H3 spatial index: the geo column's `(lat, lon)` is encoded to a
     /// single H3 cell-id and stored in the sorted (disk-paged B-tree)
@@ -2659,7 +2657,6 @@ pub struct IndexStore {
     /// the `RwLock::read()` entirely on hot write/index paths.
     document_collections_count: AtomicUsize,
     pub hash: HashIndexManager,
-    pub bitmap: BitmapIndexManager,
     cron: RwLock<HashMap<(String, String), CronIndex>>,
     pub sorted: SortedIndexManager,
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
@@ -2897,7 +2894,6 @@ impl IndexStore {
             document_collections: RwLock::new(HashSet::new()),
             document_collections_count: AtomicUsize::new(0),
             hash: HashIndexManager::new(),
-            bitmap: BitmapIndexManager::new(),
             cron: RwLock::default(),
             sorted: SortedIndexManager::new(),
             paged_btrees: RwLock::new(HashMap::new()),
@@ -2924,7 +2920,6 @@ impl IndexStore {
         self.document_collections.write().clear();
         self.document_collections_count.store(0, Ordering::Release);
         self.hash.clear();
-        self.bitmap.clear();
         self.cron.write().clear();
         self.sorted.clear();
         self.paged_btrees.write().clear();
@@ -3236,8 +3231,6 @@ impl IndexStore {
         self.hash.replace_collection_from(collection, prepared.hash);
         #[cfg(test)]
         self.mutation_test_hook(collection, MutationTestPhase::IndexTopologyPublishing);
-        self.bitmap
-            .replace_collection_from(collection, prepared.bitmap);
         {
             let mut cron = self.cron.write();
             cron.retain(|(table, _), _| table != collection);
@@ -3331,7 +3324,6 @@ impl IndexStore {
     pub fn memory_bytes(&self) -> u64 {
         self.hash
             .memory_bytes()
-            .saturating_add(self.bitmap.memory_bytes())
             .saturating_add(
                 self.cron
                     .read()
@@ -3518,7 +3510,7 @@ impl IndexStore {
                     IndexMethodKind::H3 { .. } => INDEX_GROWTH_ENTRY_BYTES
                         .saturating_add(canonical_bytes)
                         .saturating_add(16),
-                    IndexMethodKind::Hash | IndexMethodKind::Bitmap => {
+                    IndexMethodKind::Hash => {
                         estimate_index_entry_bytes(val)
                     }
                     IndexMethodKind::BTree => {
@@ -3565,7 +3557,7 @@ impl IndexStore {
                 return false;
             }
             match idx.method {
-                IndexMethodKind::Hash | IndexMethodKind::Bitmap => idx.columns.len() == 1,
+                IndexMethodKind::Hash => idx.columns.len() == 1,
                 IndexMethodKind::BTree => {
                     idx.columns.len() == 1 || (idx.columns.len() == 2 && !idx.unique)
                 }
@@ -3829,48 +3821,6 @@ impl IndexStore {
                         return Err(err);
                     }
                 }
-                IndexMethodKind::Bitmap => {
-                    let col = idx.columns[0].as_str();
-                    let slot = primary_schema
-                        .as_ref()
-                        .and_then(|s| s.iter().position(|c| c == col));
-                    let mut failure: Option<crate::api::RedDBError> = None;
-                    let mut stack = [0u8; 16];
-                    manager.try_for_each_entity(read_bytes_max, |entity| {
-                        if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
-                            return true;
-                        }
-                        if check_row_bytes {
-                            let required_bytes =
-                                crate::storage::unified::memory_size::entity_bytes(entity);
-                            if required_bytes > read_bytes_max {
-                                failure = Some(crate::api::RedDBError::InvalidOperation(format!(
-                                    "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
-                                )));
-                                return false;
-                            }
-                        }
-                        let crate::storage::EntityData::Row(row) = &entity.data else {
-                            return true;
-                        };
-                        let Some(raw_val) =
-                            resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
-                        else {
-                            return true;
-                        };
-                        let coerced = coerce_if_uuid(col, raw_val);
-                        let value = coerced.as_ref().unwrap_or(raw_val);
-                        let key = value_to_bytes_cow(value, &mut stack);
-                        if let Err(err) = self.bitmap.insert(collection, col, entity.id, &key) {
-                            failure = Some(crate::api::RedDBError::Internal(err.to_string()));
-                            return false;
-                        }
-                        true
-                    })?;
-                    if let Some(err) = failure {
-                        return Err(err);
-                    }
-                }
                 _ => return Ok(false),
             }
         }
@@ -4045,23 +3995,6 @@ impl IndexStore {
                     if let Some(key) = key {
                         self.hash
                             .insert(collection, name, key, *entity_id)
-                            .map_err(|err| err.to_string())?;
-                        count += 1;
-                    }
-                }
-                Ok(count)
-            }
-            IndexMethodKind::Bitmap => {
-                self.bitmap.create_index(collection, col);
-
-                let mut count = 0;
-                for (entity_id, fields) in entities {
-                    if let Some(value) =
-                        index_field_value_for_entity(fields, col, is_document, *entity_id)
-                    {
-                        let key = value_to_bytes(value.as_ref());
-                        self.bitmap
-                            .insert(collection, col, *entity_id, &key)
                             .map_err(|err| err.to_string())?;
                         count += 1;
                     }
@@ -4279,10 +4212,6 @@ impl IndexStore {
             match info.method {
                 IndexMethodKind::Cron => self.cron.write().remove(&key).is_some(),
                 IndexMethodKind::Hash => self.hash.drop_index(collection, name),
-                IndexMethodKind::Bitmap => {
-                    let col = info.columns.first().map(|s| s.as_str()).unwrap_or("");
-                    self.bitmap.drop_index(collection, col)
-                }
                 IndexMethodKind::BTree => {
                     self.drop_unused_sorted(&registry, collection, &info.columns);
                     self.hash.drop_index(collection, &format!("{name}_hash"))
@@ -4335,30 +4264,6 @@ impl IndexStore {
     ) -> Result<crate::storage::unified::hash_index::HashCandidates, String> {
         self.hash
             .lookup_owned(collection, index_name, key)
-            .map_err(|err| err.to_string())
-    }
-
-    /// Lookup entity IDs via bitmap index for a collection.column = value
-    pub fn bitmap_lookup(
-        &self,
-        collection: &str,
-        column: &str,
-        value: &[u8],
-    ) -> Result<Vec<EntityId>, String> {
-        self.bitmap
-            .lookup(collection, column, value)
-            .map_err(|err| err.to_string())
-    }
-
-    /// Count via bitmap (O(1))
-    pub fn bitmap_count(
-        &self,
-        collection: &str,
-        column: &str,
-        value: &[u8],
-    ) -> Result<u64, String> {
-        self.bitmap
-            .count(collection, column, value)
             .map_err(|err| err.to_string())
     }
 
@@ -4421,8 +4326,8 @@ impl IndexStore {
             .cloned()
     }
 
-    /// Equality paths need a physical hash pocket. BITMAP and H3 remain
-    /// discoverable by their own planners but cannot serve these lookups.
+    /// Equality paths need a physical hash pocket. H3 remains
+    /// discoverable by its own planner but cannot serve these lookups.
     pub(crate) fn find_hash_index_for_column(
         &self,
         collection: &str,
@@ -4520,12 +4425,6 @@ impl IndexStore {
                     .entry_count(&index.collection, &index.columns)
                     .unwrap_or(0) as u64
             }
-            IndexMethodKind::Bitmap => index
-                .columns
-                .first()
-                .and_then(|column| self.bitmap.index_stats(&index.collection, column).ok())
-                .map(|stats| stats.entity_count as u64)
-                .unwrap_or(0),
         })
     }
 
@@ -4746,19 +4645,6 @@ impl IndexStore {
                             index_field_value_for_entity(fields, col, is_document, *entity_id)
                         {
                             self.update_cron_postings(idx, *entity_id, value.as_ref(), true)?;
-                        }
-                    }
-                }
-                IndexMethodKind::Bitmap => {
-                    let mut stack = [0u8; 16];
-                    for (entity_id, fields) in rows {
-                        if let Some(value) =
-                            index_field_value_for_entity(fields, col, is_document, *entity_id)
-                        {
-                            let key = value_to_bytes_cow(value.as_ref(), &mut stack);
-                            self.bitmap
-                                .insert(collection, col, *entity_id, &key)
-                                .map_err(|err| err.to_string())?;
                         }
                     }
                 }
@@ -4991,17 +4877,6 @@ impl IndexStore {
                         }
                     }
                 }
-                IndexMethodKind::Bitmap => {
-                    let mut stack = [0u8; 16];
-                    for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
-                        if let Some(value) = vals.get(col_idx) {
-                            let key = value_to_bytes_cow(value, &mut stack);
-                            self.bitmap
-                                .insert(collection, col, entity_id, &key)
-                                .map_err(|err| err.to_string())?;
-                        }
-                    }
-                }
                 IndexMethodKind::H3 { resolution } => {
                     self.sorted.with_index_mut(collection, col, |sorted_index| {
                         for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
@@ -5205,13 +5080,6 @@ impl IndexStore {
                     for entity in entities {
                         if let Some(value) = entity_col_value(entity, col, &mut cached_schema) {
                             self.update_cron_postings(idx, entity.id, value, false)?;
-                        }
-                    }
-                }
-                IndexMethodKind::Bitmap => {
-                    for entity in entities {
-                        if entity_col_value(entity, col, &mut cached_schema).is_some() {
-                            let _ = self.bitmap.remove(collection, col, entity.id);
                         }
                     }
                 }
@@ -5421,15 +5289,6 @@ impl IndexStore {
                                 }
                             }
                         }
-                        IndexMethodKind::Bitmap => {
-                            for &id in ids {
-                                if let Some(entity) = growing.get_ref(id) {
-                                    if entity_col_value(entity, col, &mut cached_schema).is_some() {
-                                        let _ = self.bitmap.remove(collection, col, id);
-                                    }
-                                }
-                            }
-                        }
                         IndexMethodKind::H3 { resolution } => {
                             self.sorted.with_index_mut(collection, col, |sorted_index| {
                                 for &id in ids {
@@ -5530,12 +5389,6 @@ impl IndexStore {
                         let key = value_to_bytes_cow(value.as_ref(), &mut stack);
                         self.hash
                             .insert_slice(collection, &idx.name, &key, entity_id)
-                            .map_err(|err| err.to_string())?;
-                    }
-                    IndexMethodKind::Bitmap => {
-                        let key = value_to_bytes_cow(value.as_ref(), &mut stack);
-                        self.bitmap
-                            .insert(collection, col, entity_id, &key)
                             .map_err(|err| err.to_string())?;
                     }
                     IndexMethodKind::BTree => {
@@ -5658,9 +5511,6 @@ impl IndexStore {
                         // Missing index on delete is non-fatal.
                         let key = value_to_bytes_cow(value.as_ref(), &mut stack);
                         let _ = self.hash.remove(collection, &idx.name, &key, entity_id);
-                    }
-                    IndexMethodKind::Bitmap => {
-                        let _ = self.bitmap.remove(collection, col, entity_id);
                     }
                     IndexMethodKind::BTree => {
                         self.sorted
@@ -5820,17 +5670,6 @@ impl IndexStore {
                                     .map_err(|err| err.to_string())?;
                             }
                         }
-                    }
-                }
-                IndexMethodKind::Bitmap => {
-                    if old_val.is_some() {
-                        let _ = self.bitmap.remove(collection, col, old_id);
-                    }
-                    if let Some(v) = new_val {
-                        let key = value_to_bytes_cow(v.as_ref(), &mut new_stack);
-                        self.bitmap
-                            .insert(collection, col, new_id, &key)
-                            .map_err(|err| err.to_string())?;
                     }
                 }
                 IndexMethodKind::BTree => {
@@ -6410,8 +6249,7 @@ fn resolve_direct_row_field<'a>(
     row.get_field(col_name)
 }
 
-// Conservative per-key allowance for hash/bitmap map slots, postings and
-// bitmap forward/reverse IDs. Canonical sorted keys are added separately.
+// Conservative per-key allowance for hash map slots and postings. Canonical sorted keys are added separately.
 const INDEX_GROWTH_ENTRY_BYTES: u64 = 96;
 
 fn estimate_index_entry_bytes(value: &Value) -> u64 {
@@ -6454,9 +6292,7 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
         IndexMethodKind::H3 { .. } => INDEX_GROWTH_ENTRY_BYTES
             .saturating_add(canonical_bytes)
             .saturating_add(16),
-        IndexMethodKind::Hash | IndexMethodKind::Bitmap => {
-            estimate_index_entry_bytes(value.as_ref())
-        }
+        IndexMethodKind::Hash => estimate_index_entry_bytes(value.as_ref()),
         IndexMethodKind::BTree => {
             // Single-column BTree maintains both a sorted key and equality hash.
             let key_bytes = value_to_bytes_len(value.as_ref());
@@ -6998,7 +6834,6 @@ mod tests {
         for batch_size in [1, 16] {
             for (method, columns) in [
                 (IndexMethodKind::Hash, vec!["a".to_string()]),
-                (IndexMethodKind::Bitmap, vec!["a".to_string()]),
                 (IndexMethodKind::BTree, vec!["a".to_string()]),
                 (
                     IndexMethodKind::BTree,
@@ -7069,7 +6904,6 @@ mod tests {
         for (collection, method) in [
             ("hash", IndexMethodKind::Hash),
             ("btree", IndexMethodKind::BTree),
-            ("bitmap", IndexMethodKind::Bitmap),
             ("h3", IndexMethodKind::H3 { resolution: 9 }),
         ] {
             store
@@ -7099,7 +6933,7 @@ mod tests {
         store
             .create_index(
                 "other_hash",
-                "bitmap",
+                "h3",
                 &columns,
                 IndexMethodKind::Hash,
                 false,
@@ -7108,14 +6942,14 @@ mod tests {
             .expect("same column hash backing");
         store.register(RegisteredIndex {
             name: "other_hash".into(),
-            collection: "bitmap".into(),
+            collection: "h3".into(),
             columns,
             method: IndexMethodKind::Hash,
             unique: false,
         });
         assert_eq!(
             store
-                .find_hash_index_for_column("bitmap", "value")
+                .find_hash_index_for_column("h3", "value")
                 .expect("select actual hash pocket")
                 .name,
             "other_hash"

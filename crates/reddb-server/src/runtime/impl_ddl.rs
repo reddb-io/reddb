@@ -2384,9 +2384,9 @@ impl RedDBRuntime {
                     count,
                 );
             }
-            IndexMethod::Hash => super::index_store::IndexMethodKind::Hash,
+            // `BITMAP` is stored as `HASH`: no query ever read a bitmap (B-693).
+            IndexMethod::Hash | IndexMethod::Bitmap => super::index_store::IndexMethodKind::Hash,
             IndexMethod::BTree => super::index_store::IndexMethodKind::BTree,
-            IndexMethod::Bitmap => super::index_store::IndexMethodKind::Bitmap,
             // Generic spatial request → engine default spatial backend
             // (disk-resident H3 as of PRD #1574 slice 4, #1578).
             IndexMethod::Spatial => super::index_store::IndexMethodKind::default_spatial(),
@@ -2481,7 +2481,7 @@ impl RedDBRuntime {
         // cold rows on demand without hydrating postings into RAM. They get no
         // keys in memory here: a reader could use those before the provider
         // takes over, and they would lack every cold row. Every other
-        // index kind (`Bitmap`, `H3`, and resident `Hash`/`BTree` on unbounded
+        // index kind (`H3` and resident `Hash`/`BTree` on unbounded
         // paged stores) stays strictly in-memory, so post-checkpoint `CREATE INDEX`
         // must walk both paged-disk base rows and the resident overlay.
         let uses_paged_provider = store.config().resident_memory_bytes_max.is_some()
@@ -2791,13 +2791,11 @@ impl RedDBRuntime {
                 method_kind,
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
-                    | super::index_store::IndexMethodKind::Bitmap
             )
         {
             let method_str = match method_kind {
                 super::index_store::IndexMethodKind::Hash => "hash",
                 super::index_store::IndexMethodKind::BTree => "btree",
-                super::index_store::IndexMethodKind::Bitmap => "bitmap",
                 _ => unreachable!(),
             };
             self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
@@ -2810,7 +2808,10 @@ impl RedDBRuntime {
             })?;
         }
 
-        let method_str = format!("{}", query.method);
+        let method_str = match query.method {
+            IndexMethod::Bitmap => "BITMAP, stored as HASH".to_string(),
+            ref method => method.to_string(),
+        };
         let unique_str = if query.unique { "unique " } else { "" };
         let cols = query.columns.join(", ");
         let coverage_detail =
@@ -2846,9 +2847,9 @@ impl RedDBRuntime {
         spec: &crate::replication::logical::ReplicatedIndexSpec,
     ) -> RedDBResult<()> {
         let method_kind = match spec.method.to_ascii_lowercase().as_str() {
-            "hash" => super::index_store::IndexMethodKind::Hash,
+            // An older primary still sends "bitmap".
+            "hash" | "bitmap" => super::index_store::IndexMethodKind::Hash,
             "btree" => super::index_store::IndexMethodKind::BTree,
-            "bitmap" => super::index_store::IndexMethodKind::Bitmap,
             _ => return Ok(()),
         };
         let topology_lock = self.inner.index_store.collection_topology_lock(&spec.table);
@@ -6229,6 +6230,21 @@ mod tests {
             15,
             "expected all 15 cold 'open' rows via replicated bitmap index"
         );
+        // Both are HASH indexes, and the queries use them.
+        for (table, name) in [
+            ("orders", "idx_orders_status"),
+            ("rep_orders", "idx_rep_orders_status"),
+        ] {
+            let index = runtime
+                .index_store_ref()
+                .find_hash_index_for_column(table, "status")
+                .expect("an index that queries read");
+            assert_eq!(index.name, name);
+            assert_eq!(
+                index.method,
+                crate::runtime::index_store::IndexMethodKind::Hash
+            );
+        }
     }
 
     #[test]
