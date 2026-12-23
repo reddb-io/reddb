@@ -1,5 +1,12 @@
-# Backup-to-S3 demo via Floci. For the canonical secure deploy (vault on,
-# cert via Docker secrets), see examples/docker-compose.vault.yml.
+# Online backup to S3, with Floci as the S3 server. It builds the image with
+# `backend-s3`, because the official image has no S3. An online backup doesn't
+# work with a vault: for the secure setup in examples/docker-compose.vault.yml,
+# see docs/legacy/operations/backup.md.
+#
+#   curl -X POST http://127.0.0.1:5010/admin/backup
+#
+# To get the newest backup back, start with an empty volume and
+# RED_AUTO_RESTORE=true.
 
 services:
   floci:
@@ -47,14 +54,16 @@ services:
       - backup-server-data:/data
     environment:
       RUST_LOG: info
-      REDDB_TOPOLOGY: primary-replica
-      REDDB_NODE_ROLE: primary
-      REDDB_STORAGE_PRESET: primary-replica-backup
-      REDDB_STORAGE_PROFILE: primary-replica
-      REDDB_STORAGE_PACKAGING: operational-directory
+      REDDB_TOPOLOGY: standalone
+      REDDB_NODE_ROLE: standalone
+      # An online backup needs a single file and no vault.
+      REDDB_STORAGE_PRESET: embedded
+      REDDB_STORAGE_PROFILE: embedded
+      REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       RED_BACKEND: s3
       RED_REMOTE_KEY: backups/demo/data.rdb
+      RED_AUTO_RESTORE: "${RED_AUTO_RESTORE:-false}"
       RED_S3_ENDPOINT: http://floci:4566
       RED_S3_BUCKET: reddb-backup
       RED_S3_REGION: us-east-1
