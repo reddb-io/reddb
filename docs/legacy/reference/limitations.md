@@ -1558,13 +1558,20 @@ when `id` has a `BTREE` or `UNIQUE` index.
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
 
-- **Hypertables never delete old rows by themselves** (not new: measured in v1.62.23, not
+- **The `TTL` of a hypertable never deletes old rows** (not new: measured in v1.62.23, not
   fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
   all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
   the time column can leave them out. There is no error. The functions `drop_chunks` and
   `add_retention_policy`, which earlier versions of this documentation named, don't exist.
 
-  **Delete the rows yourself:**
+  **For a new hypertable, use `RETENTION` instead.** It deletes each row 90 days after its
+  insertion, not by its time column (tested in v1.62.24):
+
+  ```sql
+  CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
+  ```
+
+  **In an existing hypertable, delete the rows yourself:**
 
   ```sql
   ALTER TABLE access_log SET APPEND_ONLY = false;
@@ -1572,7 +1579,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ALTER TABLE access_log SET APPEND_ONLY = true;
   ```
 
-  `CREATE TIMESERIES … RETENTION` does delete rows, counted from their insertion.
+  `CREATE TIMESERIES … RETENTION` also deletes rows, counted from their insertion.
+  **Never use `RETENTION 0` or a negative value:** every new row disappears at once, without an
+  error. To keep all rows, leave `RETENTION` out.
   `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
   `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
   succeed without an error, but delete nothing.
