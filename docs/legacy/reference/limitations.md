@@ -1345,6 +1345,19 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
   marks it as `failed` (measured in v1.62.23). Searches still work. The next
   write followed by a checkpoint clears the mark.
+- **The SQL function `EMBED()` stores `NULL` without an error when it can't get an
+  embedding** (measured in v1.62.23, not fixed in v1.62.24), for example when the provider
+  refuses the request or can't be reached. It also doesn't use a key from the vault, only
+  the environment variable, such as `REDDB_OPENAI_API_KEY`. `ASK` and `AUTO EMBED` do use
+  the vault.
+
+  Set the variable and restart the server. Then find the rows without an embedding and
+  fill them in:
+
+  ```sql
+  SELECT id FROM kb WHERE embedding IS NULL;
+  UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
+  ```
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
