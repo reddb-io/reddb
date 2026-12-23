@@ -34,6 +34,9 @@ impl RedDBRuntime {
     /// Each tick holds the publication fence once, for about two
     /// milliseconds. Several in a row held a statement for all of them; the
     /// pause lets it through after one (B-516).
+    ///
+    /// On a busy machine it does little, but goes on: a server busy with its
+    /// own updates stayed busy, reclaimed nothing and only got slower.
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
         const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
@@ -41,7 +44,15 @@ impl RedDBRuntime {
         const PAUSE: Duration = Duration::from_millis(10);
         // A tick shorter than this found next to nothing to read or remove.
         const PAUSE_AFTER: Duration = Duration::from_millis(1);
+        const BUSY_TICKS: usize = 4;
+        const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
+        let busy = self.hardware_governor().should_shed_background();
+        let (ticks_max, pause) = if busy {
+            (BUSY_TICKS, BUSY_PAUSE)
+        } else {
+            (MAX_PRODUCTIVE_TICKS, PAUSE)
+        };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
@@ -59,9 +70,10 @@ impl RedDBRuntime {
                 break;
             };
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
-            if reclaimed > 0 {
+            let worked = tick_started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
+            if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
-                if productive_ticks >= MAX_PRODUCTIVE_TICKS {
+                if productive_ticks >= ticks_max {
                     break;
                 }
             } else {
@@ -70,13 +82,13 @@ impl RedDBRuntime {
                     break;
                 }
             }
-            if started.elapsed() >= MAX_BURST_WALL
-                || self.hardware_governor().should_shed_background()
+            if (!busy && started.elapsed() >= MAX_BURST_WALL)
+                || self.hardware_governor().should_shed_background() != busy
             {
                 break;
             }
-            if tick_started.elapsed() >= PAUSE_AFTER {
-                std::thread::sleep(PAUSE);
+            if worked {
+                std::thread::sleep(pause);
             }
         }
         total_reclaimed
@@ -291,6 +303,68 @@ mod tests {
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "0"
+        );
+    }
+
+    /// Reclaim stopped for as long as the machine was busy. A server busy with
+    /// its own updates kept every old version (B-516).
+    #[test]
+    fn reclaim_goes_on_while_the_machine_stays_busy() {
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 2_000;
+        const PER_STATEMENT: usize = 500;
+        const STATEMENTS: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        // With its background worker, which is what stopped.
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("busy.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.hardware_governor().stay_busy_for_test();
+        runtime
+            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO busy (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        let store = runtime.db().store();
+        let manager = store.get_collection("busy").unwrap();
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % ROWS;
+            runtime
+                .execute_query(&format!(
+                    "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + PER_STATEMENT
+                ))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while manager.count() - ROWS > PER_STATEMENT {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} old versions left after {} updates",
+                    manager.count() - ROWS,
+                    (statement + 1) * PER_STATEMENT
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(runtime.hardware_governor().should_shed_background());
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM busy")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), ROWS.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (STATEMENTS * PER_STATEMENT).to_string()
         );
     }
 

@@ -1537,9 +1537,7 @@ impl RedDBRuntime {
                                     );
                                 }
                             }
-                            if !rt.hardware_governor().should_shed_background() {
-                                rt.try_reclaim_history_burst();
-                            }
+                            rt.try_reclaim_history_burst();
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
