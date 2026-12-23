@@ -384,6 +384,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- **A `LEFT`, `RIGHT` or `FULL JOIN` can leave out rows when a table has a row
+  policy** (measured in v1.62.23). The rows without a match are missing, and there
+  is no error. The same happens when only one of the tables is a `TENANT BY` table.
+  Two `TENANT BY` tables with the same tenant column gave the right rows in our
+  test. No hidden row is shown. To get the missing rows, run a second statement:
+
+  ```sql
+  SELECT o.id FROM orders o
+  WHERE o.customer_id NOT IN (SELECT id FROM customers WHERE id IS NOT NULL)
+  ```
+
+  We didn't test this statement with orders whose `customer_id` is empty.
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
