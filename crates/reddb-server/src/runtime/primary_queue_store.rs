@@ -2631,6 +2631,22 @@ impl PrimaryQueueStore {
         from_attempts.max(from_pending)
     }
 
+    /// Attempts per message of `queue`, for every message delivered at least once.
+    pub(crate) fn recorded_attempts(&self, queue: &str) -> HashMap<MessageId, u64> {
+        let mut recorded = HashMap::new();
+        for kind in [KIND_ATTEMPTS_LC, KIND_PENDING_LC] {
+            for (_, row) in self.subject_rows(kind, queue, None, None) {
+                if let (Some(message_id), Some(attempts)) =
+                    (row_u64(&row, "message_id"), row_u64(&row, "attempts"))
+                {
+                    let highest = recorded.entry(message_id).or_insert(0);
+                    *highest = attempts.max(*highest);
+                }
+            }
+        }
+        recorded
+    }
+
     fn write_attempts(
         &self,
         queue: &str,
