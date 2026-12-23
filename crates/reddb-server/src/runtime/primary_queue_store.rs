@@ -188,15 +188,15 @@ impl PrimaryQueueStore {
         sent
     }
 
+    /// Rows of an operation on a versioned queue go out with the rest of it, see
+    /// `vcs_queue::record_change`.
+    fn sends_meta_rows(&self) -> bool {
+        self.runtime.primary_replication().is_some()
+            && super::vcs_queue::runtime(self.store().as_ref()).is_none()
+    }
+
     fn emit_meta_delete_ids(&self, deleted: &[EntityId]) -> Result<()> {
-        if self.runtime.primary_replication().is_none() || deleted.is_empty() {
-            return Ok(());
-        }
-        if self
-            .store()
-            .vault_publication_lock
-            .is_owned_by_current_thread()
-        {
+        if deleted.is_empty() || !self.sends_meta_rows() {
             return Ok(());
         }
         self.runtime
@@ -1510,7 +1510,7 @@ impl PrimaryQueueStore {
             drop(_publication);
             self.emit_meta_delete_ids(&deleted_eids)?;
             if let Some(eid) = inserted_wm_eid {
-                if self.runtime.primary_replication().is_some() {
+                if self.sends_meta_rows() {
                     self.runtime
                         .cdc_emit_no_cache_invalidate(
                             crate::replication::cdc::ChangeOperation::Insert,
@@ -2511,22 +2511,9 @@ impl PrimaryQueueStore {
 
     fn insert_meta_row(&self, fields: HashMap<String, Value>) -> Result<()> {
         let eid = self.insert_meta_row_raw(fields)?;
-        if self.runtime.primary_replication().is_some()
-            && !self
-                .store()
-                .vault_publication_lock
-                .is_owned_by_current_thread()
-        {
-            self.runtime
-                .cdc_emit_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    QUEUE_META_COLLECTION,
-                    eid.raw(),
-                    "queue_meta",
-                )
-                .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
-        }
-        Ok(())
+        self.runtime
+            .send_queue_meta(crate::replication::cdc::ChangeOperation::Insert, &[eid])
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))
     }
 
     fn find_pending_by_delivery(&self, delivery_id: &str) -> Option<(EntityId, PendingRow)> {
@@ -2952,10 +2939,7 @@ fn delete_message_with_state(
         .delete(queue, entity_id)
         .map_err(|_| QueueStoreError::UnknownQueue(queue.to_string()))?;
     if let Some(runtime) = runtime {
-        if runtime.primary_replication().is_some()
-            && !deleted_meta.is_empty()
-            && !store.vault_publication_lock.is_owned_by_current_thread()
-        {
+        if runtime.primary_replication().is_some() && !deleted_meta.is_empty() {
             let _ = runtime.cdc_emit_batch_no_cache_invalidate(
                 crate::replication::cdc::ChangeOperation::Delete,
                 QUEUE_META_COLLECTION,
@@ -3362,6 +3346,7 @@ impl QueueStore for PrimaryQueueStore {
         // attempts): these are lifecycle meta-state, not the durable
         // message.
         super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id).map_err(queue_error)?;
+        let _ = self.emit_meta_delete_ids(&[entity_id]);
         self.clear_attempts(&row.queue, row.message_id, &row.group);
         // Retire the underlying message through the runtime MVCC path
         // (current_xid → set_xmax → record_pending_tombstone) rather than
@@ -3387,7 +3372,9 @@ impl QueueStore for PrimaryQueueStore {
         let (entity_id, row) = self
             .find_pending_by_delivery(delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
-        let _ = super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id);
+        if super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id).is_ok() {
+            let _ = self.emit_meta_delete_ids(&[entity_id]);
+        }
         self.clear_attempts(&row.queue, row.message_id, &row.group);
 
         let mut fields = HashMap::new();
@@ -3487,7 +3474,7 @@ impl QueueStore for PrimaryQueueStore {
             .invalidate_pending(&queue_name);
         drop(_publication);
         self.emit_meta_delete_ids(&[entity_id])?;
-        if self.runtime.primary_replication().is_some() {
+        if self.sends_meta_rows() {
             self.runtime
                 .cdc_emit_no_cache_invalidate(
                     crate::replication::cdc::ChangeOperation::Insert,
@@ -3946,13 +3933,18 @@ impl QueueStore for PrimaryQueueStore {
         }
         self.runtime.queue_hot_index().invalidate_queue(source);
         self.runtime.queue_hot_index().invalidate_queue(dest);
+        self.runtime
+            .send_stored_messages(dest, &inserted)
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         Ok(popped.len())
     }
 
     fn reclaim_expired_dedup(&self, _txn: &QueueTxn, queue: &str, now_ns: u64) -> Result<usize> {
         let store = self.runtime.db().store();
-        super::impl_queue::reclaim_expired_queue_dedup(store.as_ref(), queue, now_ns)
-            .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))
+        let expired = super::impl_queue::reclaim_expired_queue_dedup(store.as_ref(), queue, now_ns)
+            .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
+        let _ = self.emit_meta_delete_ids(&expired);
+        Ok(expired.len())
     }
 
     fn find_dedup(&self, queue: &str, dedup_key: &str, now_ns: u64) -> Result<Option<MessageId>> {
@@ -3991,7 +3983,12 @@ impl QueueStore for PrimaryQueueStore {
                 metadata_id,
             );
         }
-        Ok(())
+        self.runtime
+            .send_queue_meta(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &[metadata_id],
+            )
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))
     }
 }
 

@@ -21,6 +21,7 @@ use super::*;
 
 use super::primary_queue_store::PrimaryQueueStore;
 use super::queue_lifecycle::{QueueLifecycle, RetirementOutcome};
+use super::vcs_queue::Access;
 use crate::storage::queue::lifecycle::{
     QueueSide as LcQueueSide, QueueStore as _, QueueStoreError, QueueTxn,
 };
@@ -560,7 +561,7 @@ impl RedDBRuntime {
         let runtime = self;
         let _row_policies =
             self.prepare_entity_policies(queue, &[reddb_rql::ast::PolicyAction::Select])?;
-        super::vcs_queue::with_operation(runtime, &[queue], true, || {
+        super::vcs_queue::with_operation(runtime, &[queue], Access::Deliver, || {
             // WAIT is an autocommit live subscription: each retry must see
             // commits since the previous probe. Keep identity/tenant fixed
             // and restore the enclosing statement snapshot after the read.
@@ -1049,7 +1050,7 @@ impl RedDBRuntime {
         payload: Value,
     ) -> RedDBResult<EntityId> {
         if super::delete_publication::event_writer(self).is_none() {
-            return super::vcs_queue::with_operation(self, &[queue], true, || {
+            return super::vcs_queue::with_operation(self, &[queue], Access::Write, || {
                 self.enqueue_event_payload_inner(queue, payload)
             });
         }
@@ -1130,6 +1131,39 @@ impl RedDBRuntime {
         Ok(id)
     }
 
+    /// Sends stored messages to the replicas. All of them are tried, also when an
+    /// earlier one could not be sent: each is stored and needs its record.
+    pub(super) fn send_stored_messages(&self, queue: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let operation = crate::replication::cdc::ChangeOperation::Insert;
+        let store = self.inner.db.snapshot().store();
+        let mut sent = Ok(());
+        for &id in ids {
+            if super::vcs_queue::record_change(store.as_ref(), operation, queue, id) {
+                continue;
+            }
+            let result = self.cdc_emit(operation, queue, id.raw(), "queue_message");
+            sent = sent.and(result.map(|_| ()));
+        }
+        sent
+    }
+
+    /// Sends stored or removed rows of `red.queue.meta` to the replicas. Those of
+    /// an operation on a versioned queue go out with the rest of it.
+    pub(super) fn send_queue_meta(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        ids: &[EntityId],
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        if self.primary_replication().is_none()
+            || super::vcs_queue::runtime(store.as_ref()).is_some()
+        {
+            return Ok(());
+        }
+        self.cdc_emit_batch_no_cache_invalidate(operation, QUEUE_META_COLLECTION, ids, "queue_meta")
+            .map(|_| ())
+    }
+
     /// Low-level event message insert — no size checks, no DLQ routing.
     fn enqueue_event_payload_raw(
         &self,
@@ -1178,12 +1212,7 @@ impl RedDBRuntime {
                 .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            queue,
-            id.raw(),
-            "queue_message",
-        )?;
+        self.send_stored_messages(queue, &[id])?;
         self.queue_hot_index().invalidate_messages(queue);
         self.invalidate_result_cache_for_table(queue);
         Ok(id)
@@ -1746,11 +1775,14 @@ impl RedDBRuntime {
         let _row_policies = self.prepare_queue_policies(cmd)?;
         let filled = self.fill_message_tenant(cmd);
         let cmd = filled.as_ref().unwrap_or(cmd);
-        let write = !matches!(
-            cmd,
-            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
-        );
-        super::vcs_queue::with_operation(self, &queues, write, || {
+        let access = match cmd {
+            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. } => {
+                Access::Read
+            }
+            QueueCommand::Pop { .. } | QueueCommand::Claim { .. } => Access::Deliver,
+            _ => Access::Write,
+        };
+        super::vcs_queue::with_operation(self, &queues, access, || {
             self.execute_queue_command_inner(raw_query, cmd)
         })
     }
@@ -1815,7 +1847,12 @@ impl RedDBRuntime {
                 self.check_queue_push(queue, [(value, *priority)], config.max_attempts)?;
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let now = now_ns();
-                    reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
+                    let expired = reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
+                    // Replicas check the expiry too, so a key may stay longer there.
+                    let _ = self.send_queue_meta(
+                        crate::replication::cdc::ChangeOperation::Delete,
+                        &expired,
+                    );
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
@@ -1886,6 +1923,7 @@ impl RedDBRuntime {
                         .insert_auto(queue, entity)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?
                 };
+                let mut remembered = None;
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let window_ms = config
                         .dedup_window_ms
@@ -1900,6 +1938,7 @@ impl RedDBRuntime {
                         expires_at_ns,
                         self.queue_dedup_tenant(queue).as_deref(),
                     )?;
+                    remembered = Some(metadata_id);
                     self.stamp_xmin_if_in_txn(QUEUE_META_COLLECTION, metadata_id);
                     if self.current_xid().is_some() {
                         self.record_pending_queue_dedup(
@@ -1940,12 +1979,12 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                let sent = self.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    queue,
-                    id.raw(),
-                    "queue_message",
-                );
+                let sent = self
+                    .send_stored_messages(queue, &[id])
+                    .and(self.send_queue_meta(
+                        crate::replication::cdc::ChangeOperation::Insert,
+                        remembered.as_slice(),
+                    ));
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
@@ -2141,18 +2180,7 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                // All messages are stored, so each needs its record for the
-                // replicas, also when an earlier one could not be sent yet.
-                let mut sent = Ok(());
-                for &id in &pushed_ids {
-                    let result = self.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Insert,
-                        queue,
-                        id.raw(),
-                        "queue_message",
-                    );
-                    sent = sent.and(result.map(|_| ()));
-                }
+                let sent = self.send_stored_messages(queue, &pushed_ids);
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
                 sent?;
@@ -3365,7 +3393,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &QueueSelectQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        super::vcs_queue::with_operation(self, &[&query.queue], false, || {
+        super::vcs_queue::with_operation(self, &[&query.queue], Access::Read, || {
             self.execute_queue_select_inner(raw_query, query)
         })
     }
@@ -3529,6 +3557,10 @@ impl RedDBRuntime {
                 }
             }
         }
+
+        // The replicas get the messages before they lose them in the source
+        // queue: after an error they can be in both queues, but not in none.
+        self.send_stored_messages(destination, &inserted)?;
 
         let (move_lifecycle, _move_ps, move_txn) = runtime_lifecycle(self, source);
         for message in &selected {
@@ -5049,8 +5081,21 @@ pub(super) fn insert_meta_row(
     );
     super::queue_transactions::stamp(store, &mut entity);
     super::vcs_queue::stamp_entity(store, QUEUE_META_COLLECTION, &mut entity)?;
+    // The commands that change settings and groups send those rows themselves.
+    let operational = entity
+        .data
+        .as_row()
+        .is_some_and(super::vcs_queue::operational);
     let id = store.insert_auto(QUEUE_META_COLLECTION, entity)?;
     super::queue_transactions::added(store, id);
+    if operational {
+        super::vcs_queue::record_change(
+            store,
+            crate::replication::cdc::ChangeOperation::Insert,
+            QUEUE_META_COLLECTION,
+            id,
+        );
+    }
     Ok(id)
 }
 
@@ -5078,14 +5123,15 @@ pub(super) fn reclaim_expired_queue_dedup(
     store: &UnifiedStore,
     queue: &str,
     now_ns: u64,
-) -> RedDBResult<usize> {
+) -> RedDBResult<Vec<EntityId>> {
     // Expiry is authoritative at lookup even while cleanup has a backlog.
     let rows = super::queue_storage_index::dedup_rows(store, queue, None, now_ns, 64)?;
-    let count = rows.len();
+    let mut removed = Vec::with_capacity(rows.len());
     for (id, _) in rows {
         super::vcs_queue::delete_metadata(store, id)?;
+        removed.push(id);
     }
-    Ok(count)
+    Ok(removed)
 }
 
 pub(super) fn find_queue_dedup(
