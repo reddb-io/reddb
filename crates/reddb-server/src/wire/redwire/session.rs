@@ -973,19 +973,14 @@ where
     W: AsyncWrite + Unpin,
 {
     use crate::wire::adaptive_buf::ZERO_COPY_BYPASS_THRESHOLD;
-    use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
+    use reddb_wire::redwire::Flags;
     frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
-    let capacity = frame
-        .payload
-        .len()
-        .checked_add(FRAME_HEADER_SIZE)
-        .filter(|size| *size <= MAX_FRAME_SIZE as usize)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "redwire: response exceeds frame limit",
-            )
-        })?;
+    let capacity = frame.encoded_len_within_limit().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "redwire: response exceeds frame limit",
+        )
+    })?;
     if capacity <= ZERO_COPY_BYPASS_THRESHOLD {
         // Fast path: encode directly into the reused per-session adaptive send
         // buffer (zero per-frame heap allocation; trims back to FRAME_KEEP=16 KiB
@@ -1289,7 +1284,11 @@ where
             match frame.kind {
                 MessageKind::Bye => return Ok(()),
                 MessageKind::Ping => {
-                    let pong = Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new());
+                    let pong = build_dispatch_reply_frame(
+                        frame.correlation_id,
+                        MessageKind::Pong,
+                        Vec::new(),
+                    );
                     write_frame_direct(
                         direct_stream.get_mut(),
                         &mut direct_send_buf,
@@ -3823,7 +3822,7 @@ mod tests {
     use super::*;
 
     use crate::runtime::RedDBRuntime;
-    use reddb_wire::redwire::FrameBuilder;
+    use reddb_wire::redwire::{build_request_frame, build_stream_frame};
     use std::cell::Cell;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5238,7 +5237,7 @@ mod tests {
                 (5, MessageKind::Get, get),
                 (6, MessageKind::Query, sql),
             ] {
-                let frame = Frame::new(kind, cid, payload);
+                let frame = build_request_frame(cid, kind, payload).unwrap();
                 client.write_all(&encode_frame(&frame)).await.unwrap();
                 let reply = read_frame_async(&mut client).await.unwrap();
                 let body = String::from_utf8_lossy(&reply.payload);
@@ -5295,7 +5294,7 @@ mod tests {
             (4, MessageKind::Get, get),
             (5, MessageKind::QueryBinary, sql.as_bytes().to_vec()),
         ] {
-            let frame = Frame::new(kind, cid, payload);
+            let frame = build_request_frame(cid, kind, payload).unwrap();
             client.write_all(&encode_frame(&frame)).await.unwrap();
             let reply = read_frame_async(&mut client).await.unwrap();
             if kind == MessageKind::QueryBinary {
@@ -5477,12 +5476,12 @@ mod tests {
             assert_eq!(accepted.kind, MessageKind::AuthOk);
             if split {
                 let get = br#"{"collection":"missing","id":"1"}"#.to_vec();
-                let get = Frame::new(MessageKind::Get, 3, get);
+                let get = build_request_frame(3, MessageKind::Get, get).unwrap();
                 client.write_all(&encode_frame(&get)).await.unwrap();
                 read_frame_async(&mut client).await.unwrap();
             }
             for sql in ["BEGIN", "INSERT INTO kept (id) VALUES (1)"] {
-                let query = Frame::new(MessageKind::Query, 4, sql.into());
+                let query = build_request_frame(4, MessageKind::Query, sql.into()).unwrap();
                 client.write_all(&encode_frame(&query)).await.unwrap();
                 let reply = read_frame_async(&mut client).await.unwrap();
                 assert_eq!(reply.kind, MessageKind::Result, "{sql}");
@@ -5622,39 +5621,43 @@ mod tests {
             );
         }
 
-        let fast_q = Frame::new(
-            MessageKind::Query,
+        let fast_q = build_request_frame(
             1,
+            MessageKind::Query,
             b"SELECT id, title FROM items WHERE id = 42".to_vec(),
-        );
+        )
+        .unwrap();
         assert!(redwire_is_fast_point_select(&fast_q));
 
         let mut qwp_payload = Vec::new();
         let sql = b"SELECT id, score FROM items WHERE id = $1";
         qwp_payload.extend_from_slice(&(sql.len() as u32).to_le_bytes());
         qwp_payload.extend_from_slice(sql);
-        let fast_qwp = Frame::new(MessageKind::QueryWithParams, 2, qwp_payload);
+        let fast_qwp = build_request_frame(2, MessageKind::QueryWithParams, qwp_payload).unwrap();
         assert!(redwire_is_fast_point_select(&fast_qwp));
 
-        let join_q = Frame::new(
-            MessageKind::Query,
+        let join_q = build_request_frame(
             3,
+            MessageKind::Query,
             b"SELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 1".to_vec(),
-        );
+        )
+        .unwrap();
         assert!(!redwire_is_fast_point_select(&join_q));
 
-        let group_q = Frame::new(
-            MessageKind::Query,
+        let group_q = build_request_frame(
             4,
+            MessageKind::Query,
             b"SELECT org_id, COUNT(*) FROM items WHERE active = true GROUP BY org_id".to_vec(),
-        );
+        )
+        .unwrap();
         assert!(!redwire_is_fast_point_select(&group_q));
 
-        let insert_q = Frame::new(
-            MessageKind::Query,
+        let insert_q = build_request_frame(
             5,
+            MessageKind::Query,
             b"INSERT INTO items (id) VALUES (1)".to_vec(),
-        );
+        )
+        .unwrap();
         assert!(!redwire_is_fast_point_select(&insert_q));
     }
 
@@ -5755,11 +5758,9 @@ mod tests {
 
         // 3. Autocommit Query acquires and immediately releases TransactionPermit.
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                10,
-                b"SELECT 1 AS ok".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(10, MessageKind::Query, b"SELECT 1 AS ok".to_vec()).unwrap(),
+            ))
             .await
             .expect("select 1");
         let q1 = read_frame_async(&mut client).await.expect("q1");
@@ -5771,11 +5772,9 @@ mod tests {
         // 4. Explicit BEGIN -> SELECT -> COMMIT reuses single permit under
         //    active_max=1, queued_max=0 without deadlock and drops on COMMIT.
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                11,
-                b"BEGIN".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(11, MessageKind::Query, b"BEGIN".to_vec()).unwrap(),
+            ))
             .await
             .expect("begin");
         assert_eq!(
@@ -5792,11 +5791,10 @@ mod tests {
         );
 
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                12,
-                b"SELECT 2 AS in_tx".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(12, MessageKind::Query, b"SELECT 2 AS in_tx".to_vec())
+                    .unwrap(),
+            ))
             .await
             .expect("select 2");
         assert_eq!(
@@ -5805,11 +5803,9 @@ mod tests {
         );
 
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                13,
-                b"COMMIT".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(13, MessageKind::Query, b"COMMIT".to_vec()).unwrap(),
+            ))
             .await
             .expect("commit");
         assert_eq!(
@@ -5831,11 +5827,9 @@ mod tests {
             .await
             .expect("saturate txn gate");
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                14,
-                b"SELECT 3 AS sat".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(14, MessageKind::Query, b"SELECT 3 AS sat".to_vec()).unwrap(),
+            ))
             .await
             .expect("select 3");
         let sat = read_frame_async(&mut client).await.expect("sat err");
@@ -5856,11 +5850,10 @@ mod tests {
 
         runtime.set_execution_admission_gate_disabled(true);
         client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                15,
-                b"SELECT 4 AS bypassed".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(15, MessageKind::Query, b"SELECT 4 AS bypassed".to_vec())
+                    .unwrap(),
+            ))
             .await
             .expect("select 4");
         assert_eq!(
@@ -5870,7 +5863,9 @@ mod tests {
 
         drop(held_txn);
         client
-            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 16, Vec::new())))
+            .write_all(&encode_frame(
+                &build_request_frame(16, MessageKind::Bye, Vec::new()).unwrap(),
+            ))
             .await
             .expect("bye");
         let _ = read_frame_async(&mut client).await;
@@ -5998,7 +5993,9 @@ mod tests {
             ),
         ] {
             client
-                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .write_all(&encode_frame(
+                    &build_request_frame(cid, kind, payload).unwrap(),
+                ))
                 .await
                 .expect("write oltp frame");
             let reply = tokio::time::timeout(
@@ -6047,7 +6044,9 @@ mod tests {
             ),
         ] {
             client
-                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .write_all(&encode_frame(
+                    &build_request_frame(cid, kind, payload).unwrap(),
+                ))
                 .await
                 .expect("write agg frame");
             let reply = read_frame_async(&mut client).await.expect("read agg reply");
@@ -6071,7 +6070,9 @@ mod tests {
         );
 
         client
-            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 99, Vec::new())))
+            .write_all(&encode_frame(
+                &build_request_frame(99, MessageKind::Bye, Vec::new()).unwrap(),
+            ))
             .await
             .expect("bye");
         let _ = read_frame_async(&mut client).await;
@@ -6147,11 +6148,9 @@ mod tests {
 
         // Read operations succeed on the read-only session.
         ro_client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Ping,
-                10,
-                Vec::new(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(10, MessageKind::Ping, Vec::new()).unwrap(),
+            ))
             .await
             .expect("ping");
         assert_eq!(
@@ -6160,11 +6159,14 @@ mod tests {
         );
 
         ro_client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                11,
-                b"SELECT id, note FROM rw_b118a WHERE id = 1".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(
+                    11,
+                    MessageKind::Query,
+                    b"SELECT id, note FROM rw_b118a WHERE id = 1".to_vec(),
+                )
+                .unwrap(),
+            ))
             .await
             .expect("select");
         assert_eq!(
@@ -6177,11 +6179,9 @@ mod tests {
 
         let qwp_select = build_qwp_payload("SELECT id, note FROM rw_b118a WHERE id = 1");
         ro_client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::QueryWithParams,
-                12,
-                qwp_select,
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(12, MessageKind::QueryWithParams, qwp_select).unwrap(),
+            ))
             .await
             .expect("qwp select");
         assert_eq!(
@@ -6253,7 +6253,9 @@ mod tests {
             (29, MessageKind::OpenStream, input_stream_open),
         ] {
             ro_client
-                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .write_all(&encode_frame(
+                    &build_request_frame(cid, kind, payload).unwrap(),
+                ))
                 .await
                 .expect("write blocked frame");
             let reply = read_frame_async(&mut ro_client)
@@ -6307,11 +6309,14 @@ mod tests {
             MessageKind::AuthOk
         );
         rw_client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                3,
-                b"INSERT INTO rw_b118a (id, note) VALUES (2, 'from-rw-sibling')".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(
+                    3,
+                    MessageKind::Query,
+                    b"INSERT INTO rw_b118a (id, note) VALUES (2, 'from-rw-sibling')".to_vec(),
+                )
+                .unwrap(),
+            ))
             .await
             .expect("rw insert");
         assert_eq!(
@@ -6321,11 +6326,14 @@ mod tests {
 
         // Read-only session still sees the sibling write and still blocks writes.
         ro_client
-            .write_all(&encode_frame(&Frame::new(
-                MessageKind::Query,
-                30,
-                b"SELECT COUNT(*) AS n FROM rw_b118a".to_vec(),
-            )))
+            .write_all(&encode_frame(
+                &build_request_frame(
+                    30,
+                    MessageKind::Query,
+                    b"SELECT COUNT(*) AS n FROM rw_b118a".to_vec(),
+                )
+                .unwrap(),
+            ))
             .await
             .expect("ro count");
         assert_eq!(
@@ -6343,7 +6351,9 @@ mod tests {
 
         for client in [&mut ro_client, &mut rw_client] {
             client
-                .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 99, Vec::new())))
+                .write_all(&encode_frame(
+                    &build_request_frame(99, MessageKind::Bye, Vec::new()).unwrap(),
+                ))
                 .await
                 .expect("bye");
             let _ = read_frame_async(client).await;
@@ -6412,12 +6422,7 @@ mod tests {
             .expect("encode subscribe"),
             _ => panic!("unexpected test opcode"),
         };
-        let request = FrameBuilder::request(3)
-            .kind(kind)
-            .stream_id(7)
-            .payload(payload)
-            .build()
-            .expect("request");
+        let request = build_stream_frame(3, 7, kind, payload).expect("request");
         client
             .write_all(&encode_frame(&request))
             .await
@@ -6458,7 +6463,9 @@ mod tests {
         assert_eq!(available.result.records.len(), 1);
 
         client
-            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 4, Vec::new())))
+            .write_all(&encode_frame(
+                &build_request_frame(4, MessageKind::Bye, Vec::new()).unwrap(),
+            ))
             .await
             .expect("bye");
         let _ = read_frame_async(&mut client).await;
