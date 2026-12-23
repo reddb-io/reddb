@@ -14,6 +14,9 @@ This is the quickest way to answer questions like:
 
 ## HTTP
 
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
 ```bash
 curl -X POST http://127.0.0.1:5000/graph/analytics/properties \
   -H 'content-type: application/json' \

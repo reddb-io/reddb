@@ -71,6 +71,11 @@ pub enum StoreError {
         required_bytes: usize,
         limit_bytes: usize,
     },
+    /// The entity cannot be sent to a replica in one message.
+    TooLargeToReplicate {
+        entity_bytes: usize,
+        limit_bytes: usize,
+    },
     /// Internal error (lock poisoning, invariant violation)
     Internal(String),
 }
@@ -93,6 +98,13 @@ impl std::fmt::Display for StoreError {
             } => write!(
                 f,
                 "read needs {required_bytes} bytes over read memory limit {limit_bytes}"
+            ),
+            Self::TooLargeToReplicate {
+                entity_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "this item needs {entity_bytes} bytes, but this primary can send replicas at most {limit_bytes} bytes per item; to allow more, raise REDDB_GRPC_MAX_MESSAGE_BYTES on the primary and its replicas"
             ),
             Self::Internal(msg) => write!(f, "Internal error: {}", msg),
         }

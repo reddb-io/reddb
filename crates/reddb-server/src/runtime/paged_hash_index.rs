@@ -1253,7 +1253,7 @@ enum UnfencedEntities {
 /// empty one the catalog records for a table when it is created. A table that
 /// crashes before its first checkpoint reopens with that empty base and every
 /// row replayed into memory, exactly like a table with no base at all.
-fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
+pub(super) fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
     manager.backing_root_page().unwrap_or(0) == 0
 }
 
@@ -4722,7 +4722,9 @@ mod tests {
                 ))
                 .expect("insert v1");
         }
-        runtime.flush().expect("checkpoint 1 publishes secondary tree");
+        runtime
+            .flush()
+            .expect("checkpoint 1 publishes secondary tree");
 
         // 1. 8 concurrent threads run published point reads through the reader-sharded weak cache.
         let bar = Arc::new(std::sync::Barrier::new(8));
@@ -4816,7 +4818,9 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
             .expect("recreate index on label");
-        runtime.flush().expect("checkpoint 3 builds recreated index");
+        runtime
+            .flush()
+            .expect("checkpoint 3 builds recreated index");
         let recreated = runtime
             .execute_query("SELECT id FROM items WHERE label = 'v2_250'")
             .expect("read via recreated index");

@@ -167,7 +167,7 @@ fn cors_allow_origin() -> Option<String> {
     #[cfg(not(test))]
     {
         static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        return CACHED.get_or_init(resolve_cors_allow_origin).clone();
+        CACHED.get_or_init(resolve_cors_allow_origin).clone()
     }
     #[cfg(test)]
     {
@@ -349,6 +349,12 @@ mod transport_tests {
             "permission denied: principal=`alice` action=`kv:write` resource=`kv:private.key` denied by IAM policy".into()
         ));
         assert_eq!(policy_deny, (403, "forbidden".to_string()));
+        let column = format!("{}column `email` of `docs`", crate::runtime::DENIED_COLUMN);
+        assert_eq!(
+            map_runtime_error(&RedDBError::Query(column.clone())),
+            (403, column),
+            "a refused column is named, so the caller can leave it out"
+        );
         assert_eq!(
             map_runtime_error(&RedDBError::Query(
                 "parser input says denied by IAM policy".into()

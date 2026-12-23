@@ -24,6 +24,18 @@ Ada 100
 Ada 50
 Linus 75
 
+# Every condition in ON applies, also one that compares a column with a value.
+query TI rowsort
+SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id AND o.total = 50
+----
+Ada 50
+
+query TI rowsort
+SELECT u.name, o.total FROM users u JOIN orders o ON o.total > 60 AND u.id = o.user_id
+----
+Ada 100
+Linus 75
+
 # LEFT JOIN keeps every left row; the unmatched right side is NULL.
 query TI rowsort
 SELECT u.name, o.total FROM users u LEFT JOIN orders o ON u.id = o.user_id

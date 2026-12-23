@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Experimental only. Stage red-linux-{x86_64,aarch64}-static from the release
-# as docker-bin/{amd64,arm64}/red-static before building from the repo root.
-# Keep runtime settings identical to Dockerfile.release for paired benchmarks.
+# The published server image. Stage red-linux-{x86_64,aarch64}-static from the
+# release as docker-bin/{amd64,arm64}/red-static before building from the repo
+# root. The base has no libc or OpenSSL packages. Keep runtime settings
+# identical to Dockerfile.release for paired benchmarks.
 
 FROM busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS layout
 

@@ -56,8 +56,9 @@ CREATE METRICS sre RETENTION 1 h DOWNSAMPLE 60s:raw:avg
 The v0 rollup policy syntax is `target:raw:aggregation`. Supported
 aggregations are `avg`, `sum`, `min`, `max`, and `count`. `remote_write`
 materializes rollup samples into internal collections while preserving the
-original label set. `apply_retention_policy` removes expired raw samples from
+original label set. `POST /retention/apply` removes expired raw samples from
 the metrics collection according to `RETENTION` and leaves rollup data in place.
+The server doesn't do this by itself, so call it regularly.
 `query_range` reads the coarsest rollup tier whose target resolution is less
 than or equal to the requested `step`; otherwise it reads raw samples.
 

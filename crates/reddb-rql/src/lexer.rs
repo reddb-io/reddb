@@ -854,7 +854,7 @@ impl<'a> Lexer<'a> {
     // Let each entry point write directly to its own result layout.
     #[inline(always)]
     fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
-        self.skip_whitespace_simple();
+        self.skip_whitespace_simple()?;
 
         let start = self.position();
         let token = match self.peek() {
@@ -1011,19 +1011,26 @@ impl<'a> Lexer<'a> {
         Ok(token)
     }
 
-    /// Use the lexer's comment rules when inspecting a statement before parsing.
+    /// Mode detection has no error channel. An unfinished comment has no
+    /// command word; the parser reports the error against the original input.
     pub(crate) fn after_trivia(input: &'a str) -> &'a str {
-        let input = input.trim_start();
-        if !input.starts_with("--") && !input.starts_with("/*") {
-            return input;
+        Self::try_after_trivia(input).unwrap_or_default()
+    }
+
+    /// Borrow the statement after leading whitespace and SQL comments.
+    /// Pre-dispatch recognizers must leave literals and the remaining SQL intact.
+    pub fn try_after_trivia(input: &'a str) -> Result<&'a str, LexerError> {
+        let trimmed = input.trim_start();
+        if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
+            return Ok(trimmed);
         }
         let mut lexer = Self::new(input);
-        lexer.skip_whitespace_simple();
-        &input[lexer.offset as usize..]
+        lexer.skip_whitespace_simple()?;
+        Ok(&input[lexer.offset as usize..])
     }
 
     /// Skip whitespace, line comments and block comments.
-    fn skip_whitespace_simple(&mut self) {
+    fn skip_whitespace_simple(&mut self) -> Result<(), LexerError> {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
                 self.advance();
@@ -1037,19 +1044,29 @@ impl<'a> Lexer<'a> {
                     self.advance();
                 }
             } else if ch == '/' && self.input[self.offset as usize..].starts_with("/*") {
+                let start = self.position();
                 self.advance();
                 self.advance();
-                while let Some(c) = self.peek() {
-                    self.advance();
-                    if c == '*' && self.peek() == Some('/') {
-                        self.advance();
-                        break;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match self.advance() {
+                        Some('/') if self.peek() == Some('*') => {
+                            self.advance();
+                            depth += 1;
+                        }
+                        Some('*') if self.peek() == Some('/') => {
+                            self.advance();
+                            depth -= 1;
+                        }
+                        None => return Err(LexerError::new("Unterminated block comment", start)),
+                        _ => {}
                     }
                 }
             } else {
                 break;
             }
         }
+        Ok(())
     }
 
     /// Scan a string literal
@@ -1265,7 +1282,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                 }
                 // Recursively get next token
-                self.skip_whitespace_simple();
+                self.skip_whitespace_simple()?;
                 if self.peek().is_none() {
                     Ok(Token::Eof)
                 } else {
@@ -2108,6 +2125,33 @@ mod tests {
                 Token::Eof
             ]
         );
+    }
+
+    #[test]
+    fn b184_nested_comments_preserve_literals_and_token_positions() {
+        let prefix = "-- note\r\n/* outer /* café */ tail */";
+        let sql = format!("{prefix}SELECT '/* not a comment */ -- still text'");
+        let mut lexer = Lexer::new(&sql);
+        let select = lexer.next_token().unwrap();
+        assert_eq!(select.token, Token::Select);
+        assert_eq!(select.start.offset as usize, prefix.len());
+        assert_eq!(select.start.line, 2);
+        assert_eq!(
+            lexer.next_token().unwrap().token,
+            Token::String("/* not a comment */ -- still text".into())
+        );
+        assert_eq!(tokenize("-- note at EOF"), vec![Token::Eof]);
+        assert_eq!(tokenize("/* a *//* b */--"), vec![Token::Eof]);
+    }
+
+    #[test]
+    fn b184_unterminated_blocks_report_the_opening_position() {
+        for sql in [" \n/*", " \n/* outer /* inner */ SELECT 1"] {
+            let err = Lexer::new(sql).next_token().unwrap_err();
+            assert_eq!(err.message, "Unterminated block comment");
+            assert_eq!(err.position, Position::new(2, 1, 2));
+        }
+        assert!(crate::parse_frontend("CREATE TABLE visits (id INT) /*").is_err());
     }
 
     #[test]

@@ -205,9 +205,16 @@ fn assert_case(idx: usize, case: &Case) {
 fn assert_error_names_resource(case: &Case, resource: &str, err: RedDBError) {
     let msg = err.to_string();
     let names_resource = msg.contains(resource)
-        || resource
-            .strip_prefix("column:")
-            .is_some_and(|column_name| msg.contains(column_name));
+        || resource.strip_prefix("column:").is_some_and(|name| {
+            // A refused read says: column `secret` of `docs`. If it asks for
+            // whole rows, it says only: a column of `docs`.
+            let (collection, column) = name.split_once('.').expect("column resource");
+            let column = column.strip_prefix("body.").unwrap_or(column);
+            let whole = case.sql.contains('*') || case.sql.contains("SELECT body FROM");
+            msg.contains(name)
+                || msg.contains(&format!("column `{column}` of `{collection}`"))
+                || (whole && msg.contains(&format!("a column of `{collection}`")))
+        });
     assert!(
         names_resource,
         "case `{}` expected denial for {resource}; got {msg}",

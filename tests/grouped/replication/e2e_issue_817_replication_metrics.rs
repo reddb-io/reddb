@@ -148,10 +148,14 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
-    client
+    // The log already holds the access rules of this server.
+    let first = client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await
-        .expect("replica_b registers");
+        .expect("replica_b registers")
+        .into_inner();
+    let first: serde_json::Value = serde_json::from_str(&first.payload).expect("pull JSON");
+    let received = first["current_lsn"].as_u64().expect("current_lsn");
 
     runtime
         .execute_query("CREATE TABLE issue_817_replication_metrics (id INTEGER, name TEXT)")
@@ -171,6 +175,10 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .into_inner();
     let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("pull JSON");
     let current_lsn = pull_body["current_lsn"].as_u64().expect("current_lsn");
+    assert!(
+        received < current_lsn,
+        "the inserts must be new to replica_b"
+    );
     assert!(current_lsn >= 2, "test needs nonzero lag; pull={pull_body}");
     let applied_lsn = current_lsn - 1;
     let durable_lsn = current_lsn - 2;
@@ -200,8 +208,8 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
             &metrics,
             "reddb_replica_lag_records{replica_id=\"replica_b\"} "
         ),
-        0,
-        "registered replicas that have not pulled the new LSNs should not use current_lsn lag"
+        received,
+        "a replica that has not pulled the new LSNs only lags by what it was sent"
     );
     assert_eq!(
         metric_value(

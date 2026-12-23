@@ -227,6 +227,48 @@ test('fare transactions expose the staged and final table reads and each timed S
   } finally { await page.close() }
 })
 
+test('the explorer fills the open drawer, announces the graph once and clears a failed editor', async () => {
+  const page = await browser.newPage({ viewport: { width: 360, height: 740 }, reducedMotion: 'reduce' })
+  const worker = Promise.withResolvers(), graph = Promise.withResolvers(), editor = Promise.withResolvers()
+  try {
+    await page.route('**/GraphExplorer-*.js', async route => { await graph.promise; await route.continue() })
+    await page.route('**/CodeField-*.js', async route => { await editor.promise; await route.abort() })
+    await page.goto(url + 'lab/route-selection/')
+    await page.context().route('**/worker-*.js', async route => { await worker.promise; await route.continue() })
+    await page.getByRole('button', { name: 'Run path query' }).click()
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const initial = drawer.locator('[data-skeleton][aria-hidden=true]')
+    await initial.waitFor()
+    assert.equal(await drawer.getByRole('status').count(), 1)
+    const body = drawer.locator('[data-dialog-body]')
+    assert.ok((await initial.boundingBox()).height > (await body.boundingBox()).height / 2)
+    assert.ok(await body.evaluate(el => el.scrollHeight <= el.clientHeight + 1))
+    worker.resolve()
+
+    const pending = drawer.getByRole('status', { name: 'Loading graph' })
+    await pending.waitFor()
+    assert.equal(await pending.getAttribute('data-shape'), 'graph')
+    assert.equal(await pending.getAttribute('aria-busy'), 'true')
+    assert.equal(await pending.evaluate(el => getComputedStyle(el).animationName), 'none')
+    assert.ok(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth))
+    graph.resolve()
+    await drawer.locator('[data-graph-explorer]').waitFor()
+    assert.equal(await drawer.locator('[data-skeleton]').count(), 0)
+
+    await drawer.getByRole('button', { name: 'Edit SQL', exact: true }).click()
+    const placeholder = page.getByRole('status', { name: 'Loading SQL editor' })
+    await placeholder.waitFor()
+    editor.resolve()
+    await page.getByRole('alert').filter({ hasText: 'Could not load the SQL editor' }).waitFor()
+    assert.equal(await placeholder.count(), 0)
+  } finally {
+    worker.resolve()
+    graph.resolve()
+    editor.resolve()
+    await page.close()
+  }
+})
+
 test('directed path reference opens a shareable private graph experiment', async () => {
   const page = await browser.newPage()
   try {
@@ -1296,8 +1338,25 @@ test('collection picker opens graph, document, key–value, table, map and time 
     assert.equal(await group('my_pairs'), 'Model · table')
     await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
+    // Hold a query against the open database after setup progress has ended.
+    const resume = await page.evaluateHandle(() => {
+      const post = Worker.prototype.postMessage
+      let send
+      Worker.prototype.postMessage = function (message, ...args) {
+        if (message.params?.method !== 'query') return post.call(this, message, ...args)
+        Worker.prototype.postMessage = post
+        send = () => post.call(this, message, ...args)
+      }
+      return () => send()
+    })
     await picker.selectOption('stations')
+    const pending = page.locator('dialog [data-skeleton][data-shape=table]')
+    await pending.waitFor()
+    assert.equal(await page.getByText('Running your query…', { exact: true }).count(), 1)
+    assert.equal(await pending.getAttribute('aria-hidden'), 'true')
+    await resume.evaluate(send => send())
     await page.locator('[data-table-explorer]').waitFor()
+    assert.equal(await pending.count(), 0)
     assert.ok((await cells(page)).includes('Harbor'))
   } finally { await page.close() }
 })

@@ -168,25 +168,25 @@ collisions.
 
 ## Identifier vs. data case rule
 
-RQL folds the case of **identifiers** — collection names, column names, and
-keywords — but never touches **your JSON body keys**. Body keys are user data
-and are matched **exactly**, byte for byte, everywhere they are written or read
-([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
+At the moment, upper and lower case count in all **names**: collection names, column names
+and the keys of your JSON documents. Body keys are matched **exactly**, byte for byte, everywhere they are
+written or read ([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
+Only keywords can be written either way, such as `SELECT` and `select`.
 
 ```sql
--- Identifier folding: these three name the same collection.
-INSERT INTO events   DOCUMENT VALUES ({"UserId": 7});
-INSERT INTO Events   DOCUMENT VALUES ({"UserId": 8});
-INSERT INTO EVENTS   DOCUMENT VALUES ({"UserId": 9});
+-- These are two different collections. The second INSERT creates `Events`.
+INSERT INTO events DOCUMENT VALUES ({"UserId": 7})
+INSERT INTO Events DOCUMENT VALUES ({"UserId": 8})
 
--- Body-key exactness: `UserId` and `userid` are DIFFERENT fields.
-SELECT UserId FROM events;   -- reads the body key `UserId`
-SELECT userid FROM events;   -- reads the (absent) body key `userid` → empty
+-- `UserId` and `userid` are different fields.
+SELECT UserId FROM events   -- returns 7
+SELECT userid FROM events   -- returns NULL
 ```
 
-The practical hazard is a typo'd projection (`userid` vs `UserId`) silently
-returning nothing rather than erroring — the schemaless model cannot know which
-spelling you meant. Keep body-key casing consistent in your writes and reads.
+A wrong case gives no error in these statements. An `INSERT` goes into a new collection, and
+a field comes back empty. Write every name the same way everywhere. This is also important
+for a table name in front of a field, see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ## Querying Documents
 
@@ -228,6 +228,36 @@ LIMIT 20
 
 This works best when the fields you need are at the top level of the document body.
 
+### Fields inside an object
+
+Write the full name of such a field everywhere: the table name or its alias, then `body.`,
+then the path.
+
+```sql
+SELECT id, events.body.address.city AS city
+FROM events
+WHERE events.body.address.city = 'Rome'
+ORDER BY id
+```
+
+`<>`, `NOT IN`, `NOT (...)` and `NOT LIKE` also match documents without this field. In an
+`UPDATE` or `DELETE`, leave those documents out with `IS NOT NULL`:
+
+```sql
+DELETE FROM events
+WHERE events.body.address.city NOT IN ('Rome')
+  AND events.body.address.city IS NOT NULL
+```
+
+- Use the form with `body.` only if your documents don't have their own field called `body`.
+- In a `JOIN`, this form isn't enough for `GROUP BY` and `SUM`, or with three or more tables.
+  Take the field out in a subquery first, as shown in
+  [Known Issues](../reference/limitations.md#known-issues).
+- For a `JSON` column in a table, leave out `body.`: `orders.info.city`. A function around
+  such a field in `WHERE` gives an error if `info` is `NULL` in a row, and nothing changes.
+  Leave those rows out first:
+  `WHERE orders.info IS NOT NULL AND UPPER(orders.info.city) = 'ROME'`.
+
 Via HTTP:
 
 ```bash
@@ -244,7 +274,7 @@ H3 indexes, and diagnostics:
 
 | Shape | Example | Indexed by H3 |
 |:------|:--------|:--------------|
-| `GeoPoint` value | A typed `GEOPOINT` value such as `POINT(38.76, -77.15)` | Yes |
+| `GeoPoint` value | A typed `GEOPOINT` value such as `'38.76,-77.15'` | Yes |
 | `{lat, lon}` JSON object | `{"gpsLocation":{"lat":38.76,"lon":-77.15}}` | Yes |
 | Alias object | `{"gpsLocation":{"latitude":38.76,"longitude":-77.15}}` or `{"gpsLocation":{"latitude":38.76,"lng":-77.15}}` | Yes |
 | GeoJSON `Point` | `{"gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}}` | Yes — coordinates are longitude-first (RFC 7946); other GeoJSON shapes are not recognized |
@@ -351,9 +381,8 @@ LIMIT 100
 RETURNING rid
 ```
 
-`WHERE` and `SET` see top-level body fields plus the public envelope. Nested
-paths (e.g. `body.details.x`) are not part of the first multi-model update
-version — use the JSON-patch endpoint above for those. Compound assignment
+`WHERE` and `SET` see top-level body fields plus the public envelope. In `WHERE`, write
+the [full name](#fields-inside-an-object) of a field inside an object. Compound assignment
 requires an existing, non-null numeric field; missing, null, non-numeric, or
 arithmetic errors abort the whole statement.
 

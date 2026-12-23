@@ -20,9 +20,46 @@ condition or the implicit `current_tenant` prefix on resources — see
 
 ## Session tenant handle
 
-Every connection carries a thread-local tenant id. Set it via SQL or
-from a transport middleware after resolving the tenant from auth
-claims (JWT `tenant` claim, HTTP header, subdomain, mTLS cert OID…).
+Every statement runs with a tenant or with none. Where the tenant comes from
+depends on how you use RedDB:
+
+| You use | The tenant comes from |
+|---------|-----------------------|
+| A server with login | The user. [Create the user in the tenant](#users-of-a-tenant); every statement of that user then has it. |
+| A server without login | `WITHIN TENANT 'acme' <statement>`, in front of each statement. |
+| RedDB inside your own program | `SET TENANT 'acme'`. It stays set for the thread. |
+
+> [!WARNING]
+> **`SET TENANT` does not last over a network connection yet.** Over HTTP,
+> RedWire and the PostgreSQL port the server answers with success, but the next
+> statement has no tenant again. It finds no rows in a table with `TENANT BY`,
+> and an `INSERT` without the tenant column fails. No rows of another tenant
+> are shown. On a server, use one of the first two ways instead of the
+> `SET TENANT` in the examples on this page.
+
+### Users of a tenant
+
+Give the user a `tenant_id` when you create it, and name the tenant again at
+login:
+
+```sh
+curl -X POST http://127.0.0.1:5000/auth/users \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"username": "ana", "password": "<password>", "role": "write", "tenant_id": "acme"}'
+
+curl -X POST http://127.0.0.1:5000/auth/login -H "Content-Type: application/json" \
+  -d '{"username": "ana", "password": "<password>", "tenant_id": "acme"}'
+```
+
+- **HTTP and RedWire:** use the token from the login.
+- **PostgreSQL port:** send `tenant` as a startup parameter next to `user`.
+  `psql` and other clients built on `libpq` can't send it, so use HTTP or
+  RedWire there.
+- In a `GRANT`, write the user as `acme.ana`.
+
+Such a user always works in its own tenant and can't switch to another one.
+
+### The statements
 
 ```sql
 SET TENANT 'acme';
@@ -73,10 +110,10 @@ CREATE TABLE events (id INT, meta TEXT)
   TENANT BY (meta.tenant);
 
 -- same pattern works on any non-table kind via RLS policies
-CREATE POLICY tenant_vecs ON VECTORS OF articles
+CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_jobs ON MESSAGES OF jobs
+CREATE POLICY tenant_jobs ON jobs
   USING (payload.tenant = CURRENT_TENANT());
 ```
 
@@ -110,9 +147,12 @@ SET TENANT 'acme';
 INSERT INTO users (id, email) VALUES (1, 'a@b');
 -- stored as (1, 'a@b', 'acme')
 
--- admin can target another tenant by naming the column explicitly
+-- on a server without login: name the column to target another tenant
 INSERT INTO users (id, email, tenant_id) VALUES (2, 'x@y', 'globex');
 ```
+
+With login, an administrator without a tenant can't insert this way: row-level
+security refuses the row. Insert it as a user of that tenant.
 
 If the user omits the tenant column and no `SET TENANT` is active,
 the INSERT fails loud:
@@ -143,7 +183,8 @@ SELECT * FROM users;                      -- zero rows (policy hides all)
 ```sql
 -- day 1 — table exists without tenancy
 CREATE TABLE orders (id INT, amount DECIMAL, org TEXT);
-INSERT INTO orders VALUES (1, 100, 'acme'), (2, 200, 'globex');
+INSERT INTO orders (id, amount, org)
+  VALUES (1, 100, 'acme'), (2, 200, 'globex');
 
 -- day 2 — enable tenancy without dropping data
 ALTER TABLE orders ENABLE TENANCY ON (org);
@@ -156,6 +197,27 @@ SELECT * FROM orders;     -- only (1, 100, 'acme')
 ALTER TABLE orders DISABLE TENANCY;
 ```
 
+### Tenancy with your own policies
+
+`TENANT BY` or `ENABLE TENANCY` is enough: each user sees only the rows of their
+tenant. You don't need `ENABLE ROW LEVEL SECURITY`.
+
+If you run it anyway, or create a policy of your own on the table, the table
+needs one of your policies from then on. Without one, the users of a tenant see
+no rows. This also happens after `DROP POLICY` on your last policy, because
+**`DROP POLICY` leaves row level security on**. Turning tenancy off and on again
+doesn't change that.
+
+- To replace a policy, create the new one first, then drop the old one.
+- If you need no extra rule any more, keep a policy that allows the rows of the
+  tenant:
+
+```sql
+CREATE POLICY own_tenant ON orders USING (org = CURRENT_TENANT());
+```
+
+Your own policies can't show rows of another tenant while tenancy is on.
+
 ## Persistence across restart
 
 Tenant-table markers are persisted to the internal `red.config`
@@ -164,10 +226,10 @@ every marker and re-installs the auto-policy + in-memory registry.
 
 ## Integration patterns
 
-### HTTP / REST
+### Your own server around RedDB
 
-Bind the tenant from a header in your middleware, then every downstream
-SQL sees the scope automatically:
+If your program runs RedDB inside its own HTTP server, bind the tenant from a
+header in your middleware. Every SQL statement after it then has the tenant:
 
 ```rust
 let tenant = headers
@@ -179,19 +241,18 @@ reddb::runtime::impl_core::set_current_tenant(tenant.to_string());
 reddb::runtime::impl_core::clear_current_tenant();
 ```
 
-### gRPC
-
-Extract from metadata in the interceptor; same thread-local API.
+In a gRPC server, take it from the metadata in the interceptor and use the same
+functions.
 
 ### PostgreSQL wire
 
-Clients can issue `SET TENANT 'acme'` as the first statement after
-authenticating — no driver changes needed.
+`SET TENANT` as the first statement has [no lasting effect](#session-tenant-handle)
+yet. Log in as a [user of the tenant](#users-of-a-tenant) instead.
 
 ### Connection pool
 
-Configure the pool to run `SET TENANT '$tenant'` on connection checkout
-based on the requesting user's context, and `RESET TENANT` on return.
+Use one pool for each tenant, and let it log in as a user of that tenant. Don't
+rely on `SET TENANT` when a connection is taken from the pool.
 
 ## Manual RLS (advanced)
 
@@ -200,10 +261,10 @@ custom predicates, shared-with-role rows), write the policy yourself:
 
 ```sql
 CREATE POLICY tenant_iso_plus_shared
-  ON documents
+  ON "documents"
   USING (org = CURRENT_TENANT() OR visibility = 'public');
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
 See [Row Level Security](rls.md) for the full policy grammar.
@@ -267,30 +328,23 @@ When a connection has no `SET TENANT`, no `SET LOCAL TENANT`, and no
 
 | Operation                             | Result                                    |
 |---------------------------------------|-------------------------------------------|
-| `SELECT` on a `TENANT BY` table       | 0 rows (RLS deny-default)                 |
-| `UPDATE` / `DELETE` on a `TENANT BY` table | Affects 0 rows (RLS gate)            |
+| `SELECT` on a `TENANT BY` table       | No rows that belong to a tenant           |
+| `UPDATE` / `DELETE` on a `TENANT BY` table | Changes no rows that belong to a tenant |
 | `INSERT` into a `TENANT BY` table without naming the tenant column | **Error** — loud failure |
-| `INSERT` into a `TENANT BY` table naming the tenant column explicitly | Succeeds — uses the named value |
+| `INSERT` into a `TENANT BY` table naming the tenant column explicitly | Without login: succeeds with the named value. With login: refused by row-level security |
 | Any operation on a non-tenant table   | Works normally                            |
 
-Why deny-default: `current_tenant()` returns `NULL`, so the auto-policy
-predicate becomes `tenant_id = NULL`. Per SQL three-valued logic that
-evaluates to `UNKNOWN`, never `TRUE`, so no row passes the filter. The
-behaviour matches every other RLS policy gated on a missing identity.
+The error on `INSERT` is intentional: the caller must name a tenant.
 
-The loud INSERT error is intentional — silently writing rows with
-`NULL` tenant ids would leak into a "global" bucket no other session
-could see. Better to fail and force the caller to pick a tenant.
-
-To bootstrap the first tenant from an unscoped admin session:
+To write the first rows of a tenant on a server with login, use a
+[user of the tenant](#users-of-a-tenant). Without login:
 
 ```sql
 -- Either: name the column explicitly (no SET TENANT needed)
 INSERT INTO orders (id, amount, tenant_id) VALUES (1, 100, 'acme');
 
--- Or: bind the tenant first
-SET TENANT 'acme';
-INSERT INTO orders (id, amount) VALUES (2, 200);
+-- Or: name the tenant in front of the statement
+WITHIN TENANT 'acme' INSERT INTO orders (id, amount) VALUES (2, 200);
 ```
 
 The catalog table is the natural seed point — it has no `TENANT BY`,
@@ -321,7 +375,13 @@ Three layers can carry a tenant binding, in order of precedence
 2. **`SET LOCAL TENANT '<id>'`** — transaction-local override. Only
    valid inside an active transaction; auto-evicted on `COMMIT` or
    `ROLLBACK`. Useful when several statements in a transaction must
-   share a tenant binding without repeating `WITHIN` on each:
+   share a tenant binding without repeating `WITHIN` on each.
+
+   > [!WARNING]
+   > **`SET LOCAL TENANT` has no effect over the PostgreSQL port.** The server
+   > answers `SET`, but the following statements run **without** a tenant. Put
+   > `WITHIN TENANT 'acme'` in front of each statement, or use a
+   > [login with its own tenant](#users-of-a-tenant).
 
    ```sql
    BEGIN;
@@ -332,9 +392,8 @@ Three layers can carry a tenant binding, in order of precedence
    ```
 
 3. **`SET TENANT '<id>'` / `RESET TENANT` / `SET TENANT NULL`** —
-   session-level binding via thread-local. Persists for the
-   connection's lifetime. Best when one connection serves one tenant
-   for its whole lifecycle (worker per tenant, dedicated pool).
+   binding for the thread, when RedDB runs inside your program. Over a
+   network connection it does [not last](#session-tenant-handle) yet.
 
 `USER` and `AS ROLE` overrides only affect the values returned by
 `CURRENT_USER` / `CURRENT_ROLE()` inside SQL — they do **not** elevate
@@ -348,18 +407,15 @@ vault access, and other admin operations.
 |-----------------|--------------------------------------|---------------------------|
 | Tables (SELECT/UPDATE/DELETE/INSERT) | ✓                              | ✓                         |
 | JOINs of tenant-scoped tables        | ✓                              | ✓                         |
-| Queue MESSAGES (LEN / POP / PEEK)    | ✓                              | ✓                         |
+| Queue MESSAGES ([every command](../data-models/queues.md#tenancy-and-row-policies)) | ✓ | ✓ |
 | Timeseries POINTS (SELECT)           | ✓ (`ON <ts>` form)             | ✓                         |
-| Graph NODES / EDGES (MATCH)          | ✗ (executor does not gate)     | ✗                         |
+| Graph NODES / EDGES (MATCH)          | ✓                              | ✗                         |
 | Vectors (SIMILAR / SEARCH)           | ✓ (post-filter)                | ✓                         |
 
-The `CREATE POLICY ON NODES OF / ON POINTS OF / ON MESSAGES OF / ON
-VECTORS OF` *kind-targeted* form is parsed and stored for every
-collection kind, but only the queue MESSAGES read path queries the
-kind-targeted policy registry today. Tables, timeseries, and vectors
-read the *basic* `ON <coll>` (kind=Table) form — use that form for
-SaaS-style tenant isolation. Graph MATCH currently ignores both forms
-(tracked as a gap).
+Write tenant policies as `ON <coll>`, which covers every kind of data in
+the collection. A policy for one kind, such as `ON POINTS OF` or `ON NODES
+OF`, can also hide rows that it allows; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ## Auto-index on the tenant column
 
@@ -387,7 +443,9 @@ filter degrades to a full scan. The index is skipped when:
 
 When a query unexpectedly returns zero rows on a `TENANT BY` table,
 check `SHOW TENANT` first — an unbound session is the most common
-cause and the deny-default explains the silent empty result.
+cause and the deny-default explains the silent empty result. If a tenant
+is bound, check whether the table needs a policy of your own: see
+[Tenancy with your own policies](#tenancy-with-your-own-policies).
 
 ## See also
 

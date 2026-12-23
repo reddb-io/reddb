@@ -140,13 +140,13 @@ pointers say which provider serves each modality:
 
 ```sql
 -- Task pointers: who generates, who embeds
-SET CONFIG ai.inference.provider  = 'groq'
-SET CONFIG ai.embeddings.provider = 'openai'
+SET CONFIG ai.inference.provider  = 'groq';
+SET CONFIG ai.embeddings.provider = 'openai';
 
 -- Per-provider model + base URL live in the provider block
-SET CONFIG ai.providers.groq.models.inference     = 'llama-3.3-70b-versatile'
-SET CONFIG ai.providers.openai.models.embeddings  = 'text-embedding-3-small'
-SET CONFIG ai.providers.groq.base_url             = 'https://api.groq.com/openai/v1'
+SET CONFIG ai.providers.groq.models.inference     = 'llama-3.3-70b-versatile';
+SET CONFIG ai.providers.openai.models.embeddings  = 'text-embedding-3-small';
+SET CONFIG ai.providers.groq.base_url             = 'https://api.groq.com/openai/v1';
 ```
 
 Posting a credential with `"default": true` sets these pointers for you
@@ -264,12 +264,12 @@ red.secret.ai.providers.<provider>.tokens.<alias>
 - `<alias>` is the credential alias. `default` is implicit when a
   request omits `"credential"`.
 
-**Stage a key** (after `CREATE VAULT secrets` + `VAULT UNSEAL`):
+**Store a key** (the server must run with a vault):
 
-```bash
-reddb-cli vault set red.secret.ai.providers.openai.tokens.default "sk-..."
-reddb-cli vault set red.secret.ai.providers.huggingface.tokens.default "hf_..."
-reddb-cli vault set red.secret.ai.providers.openai.tokens.prod "sk-prod-..."
+```sql
+SET SECRET red.secret.ai.providers.openai.tokens.default = 'sk-...';
+SET SECRET red.secret.ai.providers.huggingface.tokens.default = 'hf_...';
+SET SECRET red.secret.ai.providers.openai.tokens.prod = 'sk-prod-...';
 ```
 
 Vault setup itself is covered in [Security → Vault](/security/vault.md).

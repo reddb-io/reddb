@@ -358,6 +358,14 @@ impl QueueHotIndex {
         }
     }
 
+    /// Load the stored deliveries of `queue` again at the next use. Deliveries
+    /// that are only in memory stay valid.
+    pub(crate) fn reload_pending(&self, queue: &str) {
+        if let Some(slot) = self.queues.read().get(queue).cloned() {
+            slot.lock().pending = None;
+        }
+    }
+
     /// Drop cached ready order + positions for `queue` (e.g. after POP/MOVE/PURGE).
     pub(crate) fn invalidate_messages(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
@@ -861,12 +869,7 @@ impl QueueHotIndex {
             return Some(None);
         };
         // Authoritative O(1) presence validation against store.
-        if store
-            .get(super::queue_storage_index::META_COLLECTION, entry.entity_id)
-            .is_none()
-        {
-            return None;
-        }
+        store.get(super::queue_storage_index::META_COLLECTION, entry.entity_id)?;
         let work_meta_deletes = pending.collect_work_ack_meta_deletes(message_id);
         let fanout_attempts_deletes = pending
             .attempts_by_key
@@ -896,12 +899,7 @@ impl QueueHotIndex {
             let Some(entry) = pending.by_delivery.get(delivery_id) else {
                 continue;
             };
-            if store
-                .get(super::queue_storage_index::META_COLLECTION, entry.entity_id)
-                .is_none()
-            {
-                return None;
-            }
+            store.get(super::queue_storage_index::META_COLLECTION, entry.entity_id)?;
             let work_meta_deletes = pending.collect_work_ack_meta_deletes(entry.message_id);
             let fanout_attempts_deletes = pending
                 .attempts_by_key

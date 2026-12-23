@@ -1122,10 +1122,12 @@ impl RedDBRuntime {
         }
 
         // Mutate the live enforcement mode only on the non-dry-run
-        // path with an empty delta. `set_enforcement_mode` also
-        // persists to vault_kv so the new mode survives restart.
+        // path with an empty delta. It is also saved, so the new mode
+        // survives restart.
         if !dry_run {
-            auth_store.set_enforcement_mode(parsed);
+            auth_store
+                .try_set_enforcement_mode(parsed)
+                .map_err(|error| RedDBError::Query(error.to_string()))?;
         }
 
         const COLUMNS: [&str; 5] = [
@@ -1402,6 +1404,82 @@ mod b178_tests {
             &format!("SELECT id FROM {table}"),
         )
         .is_ok()
+    }
+
+    /// The first `GRANT UNMASK` used to end the role's rights of every user
+    /// who had no grant of their own.
+    #[test]
+    fn b393_a_first_unmask_grant_changes_nobody_elses_rights() {
+        use crate::storage::engine::pager::{Pager, PagerConfig};
+
+        const USERS: [(&str, Role); 3] = [
+            ("ann", Role::Write),
+            ("ben", Role::Write),
+            ("cat", Role::Read),
+        ];
+
+        let directory = tempfile::tempdir().expect("directory");
+        let pager = Arc::new(
+            Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect("pager"),
+        );
+        let open = || {
+            let config = AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..AuthConfig::default()
+            };
+            AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("vault")
+        };
+
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE b393_people (id INTEGER, email TEXT MASKED WITH EMAIL)",
+            "INSERT INTO b393_people (id, email) VALUES (1, 'one@example.com')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = Arc::new(open());
+        for (name, role) in USERS {
+            store.create_user(name, "pw", role).expect("user");
+        }
+        rt.set_auth_store(Arc::clone(&store));
+
+        let check = |when: &str| {
+            for (name, role) in USERS {
+                let run = |sql: &str| run(&rt, (user(name), None), role, sql);
+                let seen = run("SELECT id, email FROM b393_people");
+                assert_eq!(seen, Ok(1), "{when}: {name}");
+                for sql in [
+                    "INSERT INTO b393_people (id, email) VALUES (2, 'two@example.com')",
+                    "UPDATE b393_people SET email = 'new@example.com' WHERE id = 2",
+                    "DELETE FROM b393_people WHERE id = 2",
+                ] {
+                    let done = run(sql);
+                    assert_eq!(
+                        done.is_ok(),
+                        role == Role::Write,
+                        "{when}: {name}: {sql}: {done:?}"
+                    );
+                }
+            }
+        };
+        check("before");
+        for sql in [
+            "GRANT UNMASK (email) ON TABLE b393_people TO ann",
+            "GRANT UNMASK ON TABLE b393_people TO ann",
+        ] {
+            run(&rt, (user("root"), None), Role::Admin, sql).expect(sql);
+            check(sql);
+        }
+
+        let reopened = Arc::new(open());
+        rt.set_auth_store(Arc::clone(&reopened));
+        check("after a restart");
+        let unmasks = |name: &str, role| {
+            reopened.can_unmask_column(&user(name), role, "b393_people", "email")
+        };
+        assert!(unmasks("ann", Role::Write));
+        assert!(!unmasks("ben", Role::Write) && !unmasks("cat", Role::Read));
     }
 
     /// A column list used to be stored and then ignored: the grant opened the

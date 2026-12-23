@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::runtime::RedDBRuntime;
 use crate::storage::engine::{DistanceMetric, HnswConfig, HnswIndex};
 use crate::storage::query::unified::ExecutionError;
 
@@ -445,13 +446,12 @@ pub(crate) fn execute_text_query_filtered(
 
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
-            let entities = manager.scan(snapshot, |_| true);
-            for entity in entities {
+            RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;
 
                 // Evaluate policy outside segment locks and before scoring/limiting.
                 if !allowed(&entity) {
-                    continue;
+                    return true;
                 }
 
                 // Extract searchable text from entity
@@ -476,8 +476,17 @@ pub(crate) fn execute_text_query_filtered(
                         },
                         path: None,
                     });
+                    // Keep only what can be returned: disk may hold far more
+                    // matches than fit in memory.
+                    if let Some(limit) = query.limit {
+                        if matches.len() >= limit.saturating_mul(2).max(1024) {
+                            normalize_query_matches(&mut matches, Some(limit));
+                        }
+                    }
                 }
-            }
+                true
+            })
+            .map_err(|error| ExecutionError::new(error.to_string()))?;
         }
     }
 

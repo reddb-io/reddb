@@ -13,7 +13,10 @@ mod entity;
 pub(crate) use crate::application::collection_contract_enforcer::build_row_update_contract_plan;
 pub(crate) use crate::application::collection_contract_enforcer::normalize_row_update_assignment_with_plan;
 pub(crate) use crate::application::collection_contract_enforcer::normalize_row_update_value_for_rule;
-pub(crate) use entity::entity_row_fields_snapshot;
+pub(crate) use entity::{
+    ensure_insert_edge_rls, ensure_insert_entity_rls, ensure_insert_node_rls,
+    entity_row_fields_snapshot,
+};
 #[path = "ports_impls_graph.rs"]
 mod graph;
 #[path = "ports_impls_native.rs"]

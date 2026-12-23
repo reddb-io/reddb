@@ -66,8 +66,13 @@ found the DML surface accreted rather than designed:
 7. **Array literals parse lossless.** Vector-vs-JSON is resolved by
    the analyzer/runtime from the target's type; the parse-time f32
    commitment is removed.
-8. **Identifiers fold case; body keys never do.** JSON body keys are
-   user data, matched exactly everywhere. The schemaless typo hazard
+8. **Names are matched exactly.** Collection, column, alias and index names,
+   and JSON body keys, are used as written: `events` and `Events` are two
+   collections. Only keywords, functions and column types work in any case.
+   (Corrected 2026-12-23, B-535: this point said that identifiers fold case,
+   but the server never did that.) Folding names is a separate decision for a
+   later minor version. It needs a check for names that differ only in case,
+   because a database can already have both. JSON body keys are user data. The schemaless typo hazard
    (`userid` vs `UserId` → empty result) is a documentation concern,
    not a semantics lever.
 9. **No runtime string→JSON coercion (follow-up [#1721]).** Point 1

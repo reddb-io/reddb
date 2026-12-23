@@ -90,11 +90,14 @@ is the RedDB ID and `kind` is the item kind such as `row`, `document`, `kv`,
 
 | Tool | Description |
 |:-----|:------------|
-| `reddb_auth_bootstrap` | Bootstrap the first admin user |
+| `reddb_auth_bootstrap` | Bootstrap the first admin user (local mode only; over HTTP use `POST /auth/bootstrap`) |
 | `reddb_auth_create_user` | Create a new user with role |
 | `reddb_auth_login` | Login and get session token |
 | `reddb_auth_create_api_key` | Create a persistent API key |
-| `reddb_auth_list_users` | List all users and roles |
+| `reddb_auth_list_users` | List users and roles |
+
+Over `POST /mcp`, these tools follow the same rules as the `/auth` routes. A
+tenant's admin only reaches users of their own tenant.
 
 ### Health
 

@@ -69,11 +69,11 @@ test("only the release workflow can tolerate the Java embedded smoke failing", (
   const drivers = read(".github/actions/driver-release-tests/action.yml");
   const native = read(".github/actions/test-native-drivers/action.yml");
   assert.doesNotMatch(ci, /java-optional:/);
-  assert.match(drivers, /uses: \.\/\.github\/actions\/test-native-drivers\s+with:\s+java-optional: 'true'/);
+  assert.match(drivers, /uses: \.\/\.github\/actions\/test-native-drivers\s+(?:if: .+\s+)?with:\s+java-optional: 'true'/);
   assert.match(native, /java-optional:\s+description: .+\s+default: 'false'/);
   const java = native.split("- name: Java embedded single-file journey")[1].split("- name:")[0];
   assert.match(java, /continue-on-error: \$\{\{ inputs\.java-optional == 'true' \}\}/);
-  assert.match(java, /gradlew test --tests dev\.reddb\.EmbeddedTest/);
+  assert.match(java, /gradlew .*\btest --tests dev\.reddb\.EmbeddedTest/);
   assert.equal(native.match(/continue-on-error:/g)?.length, 1);
   assert.match(native, /steps\.java\.outcome == 'failure'[\s\S]*::warning::/);
 });

@@ -28,17 +28,38 @@ Compared with what you already know:
 
 ## 5-minute quickstart
 
-Bootstrap an admin, write a policy that lets `alice` read `public.orders`,
+Create an admin, write a policy that lets `alice` read `public.orders`,
 attach it, then simulate both the table allow and a PII column deny.
 
+Start a new, empty server with the preset `production`. It creates the admin and
+gives it a policy that allows everything:
+
 ```bash
-# 1. bootstrap
-curl -sX POST http://127.0.0.1:5000/auth/bootstrap \
+REDDB_USERNAME=admin REDDB_PASSWORD=changeme \
+  red server --bootstrap-preset production --path ./policy-demo/data.rdb \
+  --http-bind 127.0.0.1:5000 --bootstrap-cert-out ./policy-demo-certificate
+```
+
+Keep the file `policy-demo-certificate` private, and don't lose it. The preset uses
+a vault, and the vault can't be opened without this certificate.
+
+> [!WARNING]
+> Don't create the first access policy before the admin has one. The first access
+> policy ends the rights that users have from their role, and this locks the admin
+> out. An admin has no policy if you created it with `POST /auth/bootstrap`, or with
+> `REDDB_USERNAME` and `REDDB_PASSWORD` but without the preset `production`.
+> We saw this in v1.62.23.
+
+Then run these commands in a second terminal:
+
+```bash
+# 1. log in
+curl -sX POST http://127.0.0.1:5000/auth/login \
   -H 'content-type: application/json' \
   -d '{"username":"admin","password":"changeme"}'
-# => {"user":"admin","api_key":"red_ak_..."}
+# => {"ok":true,"token":"...",...}
 
-export ADMIN_TOKEN=red_ak_...
+export ADMIN_TOKEN='<the token>'
 
 # 2. create alice (no role flags needed — policies will gate her)
 curl -sX POST http://127.0.0.1:5000/auth/users \
@@ -82,7 +103,7 @@ curl -sX POST http://127.0.0.1:5000/admin/policies/simulate \
   -H 'content-type: application/json' \
   -d '{"principal":"alice","action":"select","resource":"column:users.email"}'
 # => {"decision":"deny","matched_policy_id":"analyst","matched_sid":"block-pii",
-#     "reason":"explicit deny"}
+#     "reason":"deny at analyst.statement[1] (sid=block-pii)",...}
 ```
 
 Runtime note: table-level `select`/`insert`/`update`/`delete` policy checks
@@ -169,7 +190,7 @@ Field rules:
 | `user:create` | User | Create an auth user. |
 | `user:update` | User | Update non-credential user metadata. |
 | `user:disable` | User | Disable an auth user. |
-| `user:delete` | User | Delete an auth user and revoke sessions/API keys. |
+| `user:delete` | User | Delete an auth user with its grants, attached policies and groups, and revoke sessions/API keys. |
 | `user:password:change` | User | Change another auth user's password. |
 | `user:role:update` | User | Change an auth user's role. |
 | `user:*` | Wildcard | Every user lifecycle verb. |
@@ -413,18 +434,16 @@ Notes:
 
 ```sql
 -- create or replace
-CREATE POLICY 'analyst' AS $$
+CREATE POLICY 'analyst' AS '
 {
+  "id": "analyst",
   "version": 1,
   "statements": [
     { "effect":"allow", "actions":["select"], "resources":["table:public.*"] },
     { "effect":"deny",  "actions":["select"], "resources":["column:users.email"] }
   ]
 }
-$$;
-
--- drop
-DROP POLICY 'analyst';
+';
 
 -- attach / detach
 ATTACH POLICY 'analyst' TO USER alice;
@@ -440,11 +459,14 @@ ALTER USER alice DROP GROUP analysts;
 SHOW POLICIES;
 SHOW POLICIES FOR USER alice;
 SHOW EFFECTIVE PERMISSIONS FOR alice;
-SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE public.orders;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:public.orders;
 
 -- simulate (no side effects)
 SIMULATE alice ACTION select ON table:public.orders;
 SIMULATE alice ACTION delete ON table:audit_logs;
+
+-- drop
+DROP POLICY 'analyst';
 ```
 
 ### Back-compat sugars (still fully supported)
@@ -1088,9 +1110,8 @@ For application-level versioning, embed the version in the id:
 `analyst-v3`.
 
 **Q. Can I export to AWS IAM?**
-A. Not exactly — RedDB resources don't have ARNs and condition keys differ.
-But the structure maps well; we ship `red admin export-policies --format=iam`
-that emits a best-effort translation suitable for human review.
+A. No, there is no export command. RedDB resources don't have ARNs, and the condition
+keys differ. The structure is similar, so you can translate a policy by hand.
 
 **Q. How does this play with RLS?**
 A. RLS evaluates *after* policy authorization. Policy says "can alice run

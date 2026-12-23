@@ -144,7 +144,7 @@ impl LiveClusterCoordinator {
 
     pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {
         while !self.ready_to_route() {
-            if self.supervisor.is_stopped() || !deadline.is_some_and(|t| Instant::now() < t) {
+            if self.supervisor.is_stopped() || deadline.is_none_or(|t| Instant::now() >= t) {
                 return Err(RedDBError::ReadOnly(CLUSTER_NOT_READY.into()));
             }
             std::thread::sleep(Duration::from_millis(25));

@@ -290,6 +290,12 @@ impl<'a> DmlTargetScan<'a> {
                     }
                     candidates => candidates,
                 };
+                let candidates = match candidates {
+                    None if self.limit.is_none() => {
+                        index_store.paged_btree_wide_lookup(self.table, filter)?
+                    }
+                    candidates => candidates,
+                };
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
@@ -779,10 +785,13 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         } else {
-            // Retain the resident batched-fetch fast path.
-            for entity in manager.get_many(entity_ids).into_iter().flatten() {
-                if !visit(entity)? {
-                    break;
+            // Retain the resident batched-fetch fast path, with a bounded
+            // number of row copies at a time.
+            'batches: for batch in entity_ids.chunks(1024) {
+                for entity in manager.get_many(batch).into_iter().flatten() {
+                    if !visit(entity)? {
+                        break 'batches;
+                    }
                 }
             }
         }
@@ -984,7 +993,7 @@ fn document_hash_key_is_exact(filter: &Filter) -> bool {
     }
 }
 
-fn extract_document_numeric_eq<'a>(filter: &'a Filter) -> Option<(&'a str, &'a Value)> {
+fn extract_document_numeric_eq(filter: &Filter) -> Option<(&str, &Value)> {
     match filter {
         Filter::Compare {
             field: FieldRef::TableColumn { column, .. },
@@ -1011,7 +1020,12 @@ fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(St
             if snapshot.is_empty() {
                 return None;
             }
-            let tenant = row.get_field("tenant_id").cloned().unwrap_or(Value::Null);
+            // A column of that name keeps its own value.
+            let tenant = match row.get_field("tenant") {
+                Some(own) => own,
+                None => row.get_field("tenant_id").unwrap_or(&Value::Null),
+            }
+            .clone();
             let kind = match row_item_kind(entity) {
                 Some(RowItemKind::Kv) => "kv",
                 Some(RowItemKind::Document) => "document",

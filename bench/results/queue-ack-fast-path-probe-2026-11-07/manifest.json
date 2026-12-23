@@ -125,7 +125,7 @@
     "mounts": [
       {
         "Type": "bind",
-        "Source": "C:\\Users\\filip\\.codex\\worktrees\\system-collection-domains\\RedDB",
+        "Source": "C:\\Users\\user\\.codex\\worktrees\\system-collection-domains\\RedDB",
         "Destination": "/source",
         "Mode": "ro",
         "RW": false,

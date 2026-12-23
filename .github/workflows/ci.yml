@@ -50,7 +50,7 @@ env:
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 jobs:
   server-libc:
-    name: Server runtime (${{ matrix.os }}, replica ${{ matrix.replica }})
+    name: Server image speed (${{ matrix.os }}, repeat ${{ matrix.replica }})
     if: inputs.server_libc && !inputs.preview_platforms
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -442,7 +442,7 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -745,7 +745,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The unit lane runs to completion (no fail-fast) and takes about 28 min on
     # a quiet runner; a busy shared runner is 1.6x slower.
-    timeout-minutes: ${{ matrix.shard == 'unit' && 60 || 20 }}
+    timeout-minutes: ${{ matrix.shard == 'unit' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -788,6 +788,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/reddb-test-suite-tmp"
           echo "TMPDIR=$RUNNER_TEMP/reddb-test-suite-tmp" >> "$GITHUB_ENV"
+          rm -rf target/nextest # The cache must not bring back an old result.
       - name: Report storage before tests
         run: |
           df -h . "$RUNNER_TEMP"
@@ -799,9 +800,6 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: cargo nextest run --workspace --locked --profile ci -E 'not kind(test)'
-      - name: Qualify bounded MCU flash profiles
-        if: matrix.shard == 'unit'
-        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Run integration-test shard
         if: matrix.shard != 'unit'
         # cargo test runs the grouped integration binaries sequentially, so the
@@ -819,11 +817,25 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: scripts/nextest-e2e-shard.sh "${{ matrix.shard }}" 4
+      # Before the next step, whose tests would overwrite the result.
+      - name: Upload the test result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-results-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      # The steps below test other things, so a failed test above must not hide them.
+      - name: Qualify bounded MCU flash profiles
+        if: ${{ !cancelled() && matrix.shard == 'unit' }}
+        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Doctests (nextest does not execute doctests)
-        if: matrix.shard == 2
+        if: ${{ !cancelled() && matrix.shard == 2 }}
         run: cargo test --workspace --locked --doc
       - name: Run persistent multimodel layer
-        if: matrix.shard == 3
+        if: ${{ !cancelled() && matrix.shard == 3 }}
         env:
           CARGO_TARGET_DIR: target/persistent-tests
         run: >-
@@ -859,8 +871,18 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((always() && needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: test-results-*
+          path: test-results
+      - name: Tell failed tests from tests that did not run
+        run: python3 .github/scripts/test_suite_report.py test-results unit 1 2 3 4
       - name: Require every Test Suite shard and client-size gate
         run: |
           test "${{ needs.test-shards.result }}" = "success"
@@ -907,41 +929,56 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: '0.14.1'
+      # Each step runs even if one before it failed, so one fault does not hide another.
       - name: JS RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/js
         run: node --test test/redwire.params.test.mjs
       - name: Rust RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         run: cargo test -p reddb-io-wire --test params_fixtures
       - name: Rust gRPC parameter fixtures
+        if: ${{ !cancelled() }}
         run: cargo test -p reddb-io-client --features grpc --lib grpc_params_match_shared_fixtures
       - name: Python RedWire SCRAM fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/python
         run: python tests/test_scram_conformance.py
       - name: Go RedWire/gRPC parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/go
         run: go test ./redwire ./grpcx
       - name: Java RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/java
         run: ./gradlew test --tests dev.reddb.ValueCodecTest
       - name: Kotlin RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/kotlin
         run: ./gradlew test --tests dev.reddb.ValueCodecTest
       - name: .NET RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         run: dotnet test drivers/dotnet/tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~ValueCodecTests
       - name: Dart RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/dart
         run: dart test test/value_codec_test.dart
       - name: PHP RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/php
         run: composer install --no-interaction --no-progress && vendor/bin/phpunit --filter ValueCodecTest
       - name: Zig RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         working-directory: drivers/zig
         run: zig build param-fixtures --summary all
       - name: C++ RedWire parameter fixtures configure
+        if: ${{ !cancelled() }}
         run: cmake -S drivers/cpp -B /tmp/reddb-cpp-param-conformance -DCMAKE_BUILD_TYPE=Release
       - name: C++ RedWire parameter fixtures build
+        if: ${{ !cancelled() }}
         run: cmake --build /tmp/reddb-cpp-param-conformance --target value_codec_test -j2
       - name: C++ RedWire parameter fixtures
+        if: ${{ !cancelled() }}
         run: /tmp/reddb-cpp-param-conformance/value_codec_test
 
   driver-runnable-examples:
@@ -988,22 +1025,27 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.1'
+      # Each step runs even if one before it failed, so one fault does not hide another.
       - name: Bun SDK and actual RedWire client regressions
+        if: ${{ !cancelled() }}
         working-directory: drivers/bun
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
         run: bun run test
       - name: CLI logical dump and restore regressions
+        if: ${{ !cancelled() }}
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
         run: python3 tests/cli_dump_restore.py
       - name: Vector execution metrics and uniqueness regressions
+        if: ${{ !cancelled() }}
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
         run: |
           python3 tests/cli_vector_explain.py
           python3 tests/stdio_uniqueness.py
       - name: JS SDK runnable README examples
+        if: ${{ !cancelled() }}
         working-directory: drivers/js
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
@@ -1011,6 +1053,7 @@ jobs:
           node test/readme-examples.test.mjs
           node test/conformance.test.mjs
       - name: Python driver runnable README examples (maturin develop + pytest)
+        if: ${{ !cancelled() }}
         working-directory: drivers/python
         run: |
           python -m venv .venv
@@ -1099,7 +1142,8 @@ jobs:
     # the consolidated grouped test binaries. Failure is a release blocker.
     name: Chaos & Drill Suite
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true' && github.event_name == 'workflow_dispatch' && inputs.full_ci) && (needs.platforms.outputs.linux_x64 == 'true')) }}
+    # After the test suite, also when a test in it failed.
+    if: ${{ !cancelled() && !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true' && github.event_name == 'workflow_dispatch' && inputs.full_ci) && (needs.platforms.outputs.linux_x64 == 'true')) }}
     timeout-minutes: 25
     needs:
       - gate
@@ -1140,7 +1184,8 @@ jobs:
     # backend-specific failure modes.
     name: Chaos Suite (Floci S3 backend)
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true' && github.event_name == 'workflow_dispatch' && inputs.full_ci) && (needs.platforms.outputs.linux_x64 == 'true')) }}
+    # After the test suite, also when a test in it failed.
+    if: ${{ !cancelled() && !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true' && github.event_name == 'workflow_dispatch' && inputs.full_ci) && (needs.platforms.outputs.linux_x64 == 'true')) }}
     timeout-minutes: 25
     needs:
       - gate

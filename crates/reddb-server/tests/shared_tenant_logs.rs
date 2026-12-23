@@ -413,7 +413,10 @@ fn query(server: &RedDBServer, token: &str, sql: &str) -> (u16, Value) {
             .http_status_as_error(false)
             .build()
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {token}"))
+            .header(
+                "authorization",
+                reddb_wire::auth::bearer_authorization_value(token),
+            )
             .header("connection", "close")
             .send(json!({"query": sql}).to_string())
             .unwrap();

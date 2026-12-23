@@ -206,8 +206,6 @@ When any of those triggers, the cluster-mode run should:
 ## Reproducing locally
 
 ```bash
-cd /home/cyber/Work/reddb.io/reddb/.claude/worktrees/agent-a84b4606331ae0701
-
 # Headline tests (300 reads + write-pinning + deregister + baseline).
 cargo test -p reddb-io-client --features grpc --test topology_e2e
 

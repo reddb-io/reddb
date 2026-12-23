@@ -21,17 +21,13 @@ Pair this with:
 | `REDDB_CERTIFICATE` / `_FILE` | Cloud secret manager + offline copy  | RedDB process at boot (derives `vault_key`)  | High (re-bootstrap)      | Full read of vault: users, SCRAM, API keys, `red.secret.*`, `Value::Secret` columns |
 | `REDDB_USERNAME` / `_PASSWORD` | Cloud secret manager (bootstrap only) | Auto-bootstrap path on a fresh DB            | Low — bootstrap is one-time | Initial admin account  |
 | `RED_ADMIN_TOKEN`            | Cloud secret manager                  | Operators + automation calling `/admin/*`    | Low (revoke + re-issue)  | Full admin access to one DB |
-| API keys (`rdb_k_*`)         | Application secret stores             | Application code calling RedDB               | Low (revoke + re-issue)  | Scoped to the user/role on the key |
-| Session tokens (`rdb_s_*`)   | Browser / app memory                  | Interactive logins                            | Trivial (logout)         | Until expiration       |
+| API keys (`rk_*`) | Application secret stores | Application code calling RedDB | Issue a replacement before expiry | Scoped to the user and key role |
+| Session tokens (`rs_*`)   | Browser / app memory                  | Interactive logins                            | Trivial (logout)         | Until expiration       |
 | SCRAM verifiers              | Inside the vault                      | RedWire + PG wire SCRAM auth                 | Set new password         | Same as user password  |
-| OAuth/OIDC issuer keys       | Your IdP (Auth0, Cognito, Keycloak, …) | RedDB's `JwtVerifier`                       | IdP-managed              | All federated logins   |
-| mTLS server cert + key       | Cert manager / cloud KMS              | TLS listener (HTTPS, RedWire-TLS, gRPC-TLS)  | Medium (cert-manager auto-rotates) | Server identity     |
-| mTLS client CA               | Same                                  | Server validates incoming client certs       | Medium                   | Authentication bypass for that mesh |
-| HMAC shared secret           | Inside the vault (per API key)        | HMAC-signed request validation               | Low (revoke API key)     | Replay-protected forgery for that key |
+| TLS server cert + key        | Cert manager / cloud KMS              | TLS listener (HTTPS, RedWire-TLS, gRPC-TLS)  | Medium (cert-manager auto-rotates) | Server identity     |
+| Client CA                    | Same                                  | Server validates incoming client certs       | Medium                   | Others can open connections. They still need a login |
 | `RED_S3_ACCESS_KEY` / `_SECRET_KEY` | Cloud secret manager           | S3 / R2 / DO Spaces / GCS backend            | Low (rotate IAM)         | Full read/write on the backup bucket |
-| `RED_TURSO_TOKEN`            | Cloud secret manager                  | Turso backend                                | Low (rotate token)       | Backup tier integrity  |
-| `RED_D1_TOKEN`               | Cloud secret manager                  | Cloudflare D1 backend                        | Low (rotate token)       | Backup tier integrity  |
-| `RED_BACKEND_HTTP_AUTH`      | Cloud secret manager                  | Generic HTTP backend                         | Low                      | Same — backup tier     |
+| `RED_HTTP_BACKEND_AUTH_HEADER` | Cloud secret manager                  | Generic HTTP backend                         | Low                      | Same — backup tier     |
 | Pager / data-volume encryption keys (LUKS, KMS, EBS, EFS) | Cloud KMS / LUKS keystore | Filesystem layer below RedDB | KMS-managed              | Full read of `.rdb` file (vault still encrypted within it) |
 | AI provider settings (`ai.*`) and credentials (`red.secret.ai.*`) | Settings in `red.config`; credentials in the vault | AI providers via `EMBED`, `ASK` | Low | Provider quota theft |
 
@@ -70,46 +66,62 @@ type from [section 1](#1-inventory).
 
 | Secret                      | Recommended cadence | Procedure                                                             | Rollback                                              |
 |:----------------------------|:--------------------|:----------------------------------------------------------------------|:------------------------------------------------------|
-| `REDDB_CERTIFICATE`         | Quarterly + on suspected leak | See [vault.md §12](../security/vault.md#rotation-procedure): bootstrap fresh DB, restore from logical backup, cut over | Restore old volume; the old cert still works on it    |
-| Bootstrap admin password    | Once (you set a strong one) + on personnel change | `red auth set-password admin --password <new>` then update secret manager | Re-set previous password from your password vault    |
-| `RED_ADMIN_TOKEN`           | Monthly             | Mint new key → update secret manager → `kill -HUP <pid>` → revoke old via `/auth/api-keys/<id>` | Re-fetch old key from secret manager history (if your store retains versions) |
-| API keys                    | Per app's policy (90 days typical) | `red auth create-api-key <user>` → update app config → revoke old key | Re-mint and update the app                            |
-| SCRAM password (per user)   | Per identity policy | `red auth set-scram <user> --password <new>`                          | Re-set old password — but old SCRAM verifier is gone after a new one is set |
-| mTLS server cert            | 90 days (Let's Encrypt-style) | cert-manager auto-renew + reload via SIGHUP (mTLS files are `*_FILE`) | Restore previous cert from cert-manager history       |
-| mTLS client CA              | Annually + on private-key compromise | Generate new CA → bridge period serving both → cut over | Keep old CA in trust bundle for the bridge window     |
-| OAuth/OIDC keys             | IdP-managed         | IdP rotates JWKS → RedDB picks up via JWKS URL refresh                 | IdP rolls back to previous key                         |
-| `RED_S3_ACCESS_KEY` / `_SECRET_KEY` | 90 days     | Create new IAM key → update secret manager → SIGHUP → delete old IAM key | Recreate the previous IAM key                          |
-| `RED_TURSO_TOKEN`           | 90 days             | `turso db tokens create` → update secret manager → SIGHUP → revoke old | `turso db tokens create` for old DB                    |
-| `RED_D1_TOKEN`              | 90 days             | Cloudflare API → rotate → update → SIGHUP                              | Same                                                   |
+| `REDDB_CERTIFICATE`         | Quarterly + on suspected leak | See [vault.md §12](../security/vault.md#rotation-procedure): create a new database, move the rows, switch over | Restore old volume; the old cert still works on it    |
+| Administrator password | On personnel change or suspected exposure | [Change the account password](#change-a-password), then update the secret manager | Use an authorized administrator to reset the password if needed |
+| `RED_ADMIN_TOKEN` | Per operator policy | Replace the credential in the secret manager and verify the operator identity | Keep the previous credential only while valid and uncompromised |
+| API keys | Before expiry | [Issue a replacement](../security/tokens.md#create-an-api-key), switch the application and check its identity | A replacement does not invalidate an existing key. [Check expiration and revocation](../security/tokens.md#revoking-an-api-key). |
+| SCRAM | With the account password | [Change the password](#change-a-password) and update clients using SCRAM | Test a new connection with the updated password |
+| TLS server cert             | 90 days (Let's Encrypt-style) | cert-manager auto-renew + restart | Restore previous cert from cert-manager history       |
+| Client CA                   | Annually + on private-key compromise | Generate new CA → bridge period serving both → cut over | Keep old CA in trust bundle for the bridge window     |
+| `RED_S3_ACCESS_KEY` / `_SECRET_KEY` | 90 days     | Create new IAM key → update secret manager → restart → delete old IAM key | Recreate the previous IAM key                          |
 | LUKS / KMS data-volume keys | KMS-managed         | KMS rotates underlying key automatically; no app action required       | KMS rolls back to previous version                     |
-| AI provider keys            | Per provider policy | Provider portal → rotate → update via `/ai/credentials` POST → SIGHUP optional | Provider re-issue old key                          |
+| AI provider keys            | Per provider policy | Provider portal → rotate → update via `/ai/credentials` POST | Provider re-issue old key                          |
 
-### What "SIGHUP" buys you
+### Change a password
 
-For every `*_FILE` companion variable (see
-[vault.md §5](../security/vault.md#5-restart--unseal-precedence-and-_file-vars)),
-sending `SIGHUP` to the process re-reads the file in place. This means:
+For a platform user with the `write` or `admin` role, [log in](../security/tokens.md#login)
+as that user. Prepare `session.headers` as described there and put the
+following fields in a private `change.json`. Replace the sample values
+with the account name and its current and new passwords.
 
-- Update the secret in your store (cloud SM, K8s Secret, file).
-- Wait for the orchestrator to refresh the mounted file (kubelet:
-  ~60s; Vault Agent: change-mode signal; Docker secrets: file is
-  always live since it's a tmpfs mount).
-- `kill -HUP $(pgrep red)` (or use a sidecar that signals on file
-  change).
-- The new value is live without a process restart, no connections
-  dropped.
+```json
+{"username":"alice","old_password":"<current-password>","new_password":"<new-password>"}
+```
 
-The certificate is an exception: it sealed the vault at boot and
-cannot be hot-swapped. Cert rotation always requires a restart and
-is rare by design.
+```bash
+curl --fail-with-body -sS -H @session.headers --json @change.json \
+  http://127.0.0.1:5000/auth/change-password
+```
+
+A `read` user cannot change their own password over HTTP. An administrator
+can reset a user's password without the old password. Send this statement
+through an authenticated SQL connection, replacing the placeholder.
+When using `POST /query`, omit the trailing semicolon. Keep the statement
+and response out of query history and logs.
+
+```sql
+ALTER USER bob PASSWORD '<new-password>'
+```
+
+Verify a fresh login with the new password. The server also replaces the
+[SCRAM verifier](../security/tokens.md#scram-sha-256), so update any SCRAM
+clients that share the account. Remove temporary password files after use.
+
+### Which secrets need a restart
+
+- **No restart:** the admin token, when it comes from `RED_ADMIN_TOKEN_FILE`. The new
+  token works as soon as the file has it.
+- **Restart:** the admin token in `RED_ADMIN_TOKEN`, storage credentials and TLS
+  certificates. `SIGHUP` doesn't load them.
+- **Neither:** the vault certificate. See
+  [Rotation procedure](../security/vault.md#rotation-procedure).
 
 ### What if rotation fails?
 
 | Failure mode                    | Detection                              | Mitigation                                                  |
 |:--------------------------------|:---------------------------------------|:------------------------------------------------------------|
-| New API key not propagated to all clients | App returns 401 after rotation | Keep both keys live during a bridge window (24-72h); revoke old after observation |
-| SIGHUP picked up partial / corrupt secret file | Process logs `secret_file_read_error` | Restore the previous file, SIGHUP again; investigate the writer |
-| New mTLS cert wrong CN          | TLS handshake fails                    | Roll back the cert in cert-manager; investigate the issuance |
+| New API key not propagated to all clients | App returns 401 after rotation | Verify the replacement on each client before the old key expires |
+| New TLS cert with a wrong name  | TLS handshake fails                    | Roll back the cert in cert-manager; investigate the issuance |
 | Cert rotation mid-restart, replicas can't reconnect | Replicas log `vault_open_error` | Push the new cert to replicas first; restart primary last  |
 
 ---
@@ -126,32 +138,18 @@ as a P1 incident.
    replica.
 2. **Notify.** Alert on-call security + the data owner. Document the
    leak vector and time of detection.
-3. **Verify backups.** Confirm a logical backup exists less than 24h
-   old:
-
-   ```bash
-   curl http://primary:5000/admin/backups \
-     -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.[] | {id, taken_at}'
-   ```
-
-   If none exists, **take one now** — the leaked cert is still valid
-   on the running instance, so a backup is recoverable.
+3. **Make a backup.** Stop the server and
+   [copy its whole data folder](backup.md#make-a-backup). This copy opens
+   with the leaked certificate, so store it as carefully as the original.
 
 ### Plan and execute the rotation (T+30 min to T+4 hours)
 
 4. **Bootstrap a fresh DB** with a new certificate
    ([vault.md §4](../security/vault.md#4-bootstrap-cli--http)). Ship
    the new cert to the secret manager.
-5. **Restore user data** from the logical backup:
-
-   ```bash
-   curl -X POST http://new:5000/admin/restore \
-     -H "Authorization: Bearer $NEW_ADMIN_TOKEN" \
-     -d '{"snapshot_id":"<latest>","skip_vault":true}'
-   ```
-
-   `skip_vault: true` is critical — restoring vault state would bring
-   back the leaked credentials.
+5. **Move the rows** into the new database. See
+   [vault.md §12](../security/vault.md#rotation-procedure). Don't restore
+   the backup itself: it brings back the old vault and its certificate.
 6. **Re-issue admin and API keys.** None of the old keys carry over.
 7. **Re-set every `red.secret.*` value** from your application's
    secret store.
@@ -188,8 +186,7 @@ for a clean restore.
 
 | Artifact                       | Recommended cadence                          | Storage                                              |
 |:-------------------------------|:---------------------------------------------|:-----------------------------------------------------|
-| `.rdb` logical backup (`/admin/backup`) | Every 6h for prod, every 24h for staging | S3 + cross-region replica + lifecycle to Glacier  |
-| WAL archive                    | Continuous (configured by `RED_WAL_ARCHIVE_*`) | Same                                              |
+| [Stopped copy of the whole data folder](backup.md) | As often as the data you can afford to lose | Another machine and another region |
 | `REDDB_CERTIFICATE` (offline)  | Once + on every rotation                     | Tamper-evident envelope in physical safe + cloud SM   |
 | `REDDB_CERTIFICATE` (cloud SM) | Always live                                  | AWS SM / GCP SM / Azure Key Vault, multi-region replicated |
 | TLS cert + key                 | Per-rotation                                 | cert-manager + KMS                                   |
@@ -201,13 +198,10 @@ Test restore in staging every quarter. The drill validates:
 
 1. The cert backup is readable (you can decode the hex).
 2. The data backup is restorable into a fresh instance.
-3. The application reconnects with a new admin token.
-4. CDC consumers resume from the correct LSN after restore.
+3. The row counts are the same as in the original.
+4. The application can log in and work with the restored database.
 
-```bash
-# Simplified drill script — full version in scripts/dr-drill.sh
-make dr-drill PROFILE=staging
-```
+[Back up and restore](backup.md) has the commands.
 
 If the drill fails, that's a P2 finding — fix the gap, re-run the
 drill, document the result.
@@ -216,9 +210,9 @@ drill, document the result.
 
 | Scenario                          | Outcome                                                         |
 |:----------------------------------|:----------------------------------------------------------------|
-| Live primary lost, cert in cloud SM | Restore data backup into fresh instance + apply old cert → full recovery |
-| Live primary lost, cert lost       | Restore data backup into fresh instance with NEW cert + `skip_vault: true` → user data only, lose every credential and `red.secret.*` value |
-| Live primary running, cert lost    | DB still works (running process holds derived `vault_key`); next restart fails. Take a logical backup, bootstrap fresh, swap.  |
+| Live primary lost, cert in cloud SM | Restore the data folder and start the server with the same cert → full recovery up to the backup |
+| Live primary lost, cert lost       | **No recovery.** Neither the server nor `red dump` opens the database or its backups without the cert |
+| Live primary running, cert lost    | DB still works (running process holds derived `vault_key`); next restart fails. Don't stop it. [Read your rows out first](../security/vault.md#lost-cert-no-offline-backup) |
 
 ---
 
@@ -243,7 +237,7 @@ drill, document the result.
 | SOC 2 — CC6.6 (Encryption in transit) | TLS for all customer data | TLS available on all transports                       |
 | SOC 2 — CC6.7 (Encryption at rest) | Encrypt sensitive data at rest | Vault encrypts auth state + `red.secret.*`; infra encrypts pages |
 | ISO 27001 — A.9 (Access control) | Privileged access management | Segregation of duties pattern in [vault.md §12](../security/vault.md#segregation-of-duties) |
-| GDPR — Art. 32 (Security of processing) | State of the art                 | AES-256-GCM, Argon2id, RFC 5802 SCRAM, mTLS, OIDC      |
+| GDPR — Art. 32 (Security of processing) | State of the art                 | AES-256-GCM, Argon2id, RFC 5802 SCRAM, TLS            |
 | PCI-DSS — Req. 3 (Stored cardholder data) | Render PAN unreadable          | `Value::Secret` columns + RLS + audit log              |
 
 ### Segregation of duties — concrete pattern
@@ -281,7 +275,7 @@ These are common mistakes. Audit your stack against this list.
 | Operator who restarts the pod can also read the cert             | Single compromise = full data exfil                   | Segregation of duties (see section 6)                     |
 | `chmod 644 cert.pem`                                             | World-readable; any local process reads the cert      | `chmod 400 cert.pem`; tmpfs mount with mode `0400`        |
 | Logging successful auth payloads with the bearer token           | Tokens leak through log aggregation                   | Log the user identity, not the token; redact `Authorization` header |
-| Long-lived bearer token used as if it were a password            | One compromise = persistent access                    | Short-lived OAuth tokens + refresh; or rotate API keys monthly |
+| Long-lived bearer token used as if it were a password            | One compromise = persistent access                    | Session tokens, or API keys that expire and are replaced monthly |
 
 ---
 
@@ -289,7 +283,7 @@ These are common mistakes. Audit your stack against this list.
 
 - [`docs/security/vault.md`](../security/vault.md) — vault internals, bootstrap, key hierarchy, recovery.
 - [`docs/security/encryption.md`](../security/encryption.md) — at-rest posture, infrastructure encryption.
-- [`docs/security/tokens.md`](../security/tokens.md) — auth method reference (API keys, SCRAM, OAuth, HMAC, mTLS).
+- [`docs/security/tokens.md`](../security/tokens.md) — auth method reference (API keys, session tokens, SCRAM).
 - [`docs/security/overview.md`](../security/overview.md) — RBAC, RLS, multi-tenancy.
 - [`docs/getting-started/docker.md`](../getting-started/docker.md) — production-secure Docker patterns.
 - [`docs/operations/runbook.md`](runbook.md) — day-2 operations.

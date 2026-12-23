@@ -39,6 +39,11 @@ the named fields from the final statement and validates their declared types.
 There is no VOID result in this slice. Invalid results fail before committing
 writes performed by the call.
 
+A function runs with the rights of whoever calls it. Changing one needs a login,
+but RedDB doesn't record who created a function, so every user with a write role
+can replace or drop a function that somebody else calls, an admin included. Look
+at a function with `SHOW FUNCTION` before you call it as an admin.
+
 ## Effects and transactions
 
 - `PURE`: source-free scalar SELECT expressions using admitted built-ins.

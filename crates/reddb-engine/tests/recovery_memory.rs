@@ -1,6 +1,7 @@
 use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_engine::storage::entity_codec::{read_entity_binary, write_entity_binary};
 use reddb_engine::storage::manager::SegmentManager;
+use reddb_engine::storage::segment::ZoneColPred;
 use reddb_file::native_store::STORE_VERSION_V11;
 use reddb_types::Value;
 
@@ -412,4 +413,100 @@ fn recovered_documents_keep_promoted_fields_in_lean_reads() {
             assert_eq!(record.get("score"), Some(&Value::Integer(42)));
         }
     }
+}
+
+/// A row as v1.26.7 stores it for a multi-row `INSERT`: no column names.
+fn positional_row(id: u64, values: Vec<Value>) -> UnifiedEntity {
+    let row = UnifiedEntity::table_row(EntityId::new(id), "accounts", id, values);
+    read_entity_binary(&encoded(&row), &mut 0, STORE_VERSION_V11).expect("positional fixture")
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+/// What a scan reads from the resident rows, without the names owned reads add.
+fn resident_field(manager: &SegmentManager, name: &str) -> Vec<Option<Value>> {
+    let mut values = Vec::new();
+    manager.for_each_entity(|entity| {
+        let row = entity.data.as_row().expect("table row");
+        values.push((entity.id.raw(), row.get_field(name).cloned()));
+        true
+    });
+    values.sort_by_key(|(id, _)| *id);
+    values.into_iter().map(|(_, value)| value).collect()
+}
+
+#[test]
+fn positional_rows_get_the_names_of_the_definition() {
+    let declared = names(&["key", "tenant_id", "later"]);
+    let manager = SegmentManager::new("accounts");
+    // The last column was added after these rows, so they hold two values.
+    for id in 1..=4u64 {
+        let values = vec![Value::text(format!("k{id}")), Value::text("acme")];
+        manager
+            .restore_snapshot_entity(positional_row(id, values))
+            .expect("restored row");
+    }
+    // A named row with a larger key: the segment summaries know only this one.
+    let mut named = UnifiedEntity::table_row(EntityId::new(5), "accounts", 5, vec![]);
+    named.data = EntityData::Row(RowData::with_names(
+        vec![Value::text("z"), Value::text("acme"), Value::Integer(1)],
+        declared.clone(),
+    ));
+    manager
+        .restore_snapshot_entity(named)
+        .expect("restored row");
+    assert_eq!(resident_field(&manager, "tenant_id")[0], None);
+
+    manager.set_column_schema_if_empty(declared.clone());
+    assert_eq!(manager.name_positional_rows(&declared), 0);
+
+    assert!(resident_field(&manager, "tenant_id")
+        .iter()
+        .all(|value| *value == Some(Value::text("acme"))));
+    assert_eq!(resident_field(&manager, "later")[0], None);
+    let found = manager
+        .try_project_key_entity("k2", None, false, 4096, |entity| entity.id)
+        .expect("key lookup");
+    assert_eq!(found, Some(EntityId::new(2)));
+    let first = Value::text("k1");
+    let mut visited = 0;
+    manager.for_each_entity_zoned(&[("key", ZoneColPred::Eq(&first))], |_| {
+        visited += 1;
+        true
+    });
+    assert!(
+        visited > 0,
+        "the zone of the named row must not hide the rest"
+    );
+}
+
+#[test]
+fn positional_rows_stay_unnamed_when_the_definition_does_not_fit() {
+    let declared = names(&["id", "tenant_id"]);
+    let row = |id: u64| positional_row(id, vec![Value::Integer(7), Value::text("acme")]);
+    let check = |manager: &SegmentManager, rows: usize, why: &str| {
+        assert_eq!(manager.name_positional_rows(&declared), rows, "{why}");
+        let seen = resident_field(manager, "tenant_id");
+        assert!(seen.iter().all(Option::is_none), "{why}: {seen:?}");
+    };
+
+    let manager = SegmentManager::new("accounts");
+    manager.restore_snapshot_entity(row(1)).expect("row");
+    check(&manager, 1, "no column list");
+
+    let manager = SegmentManager::new("accounts");
+    manager.restore_snapshot_entity(row(1)).expect("row");
+    manager.set_column_schema_if_empty(names(&["tenant_id", "id"]));
+    check(&manager, 1, "the list of an INSERT in another order");
+
+    let manager = SegmentManager::new("accounts");
+    manager.restore_snapshot_entity(row(1)).expect("row");
+    let dropped = vec![Value::Integer(8), Value::text("old"), Value::text("acme")];
+    manager
+        .restore_snapshot_entity(positional_row(2, dropped))
+        .expect("row");
+    manager.set_column_schema_if_empty(declared.clone());
+    check(&manager, 2, "a dropped column: one row holds more values");
 }

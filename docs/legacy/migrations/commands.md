@@ -24,7 +24,7 @@ create_migration :=
 
 apply_migration :=
     APPLY MIGRATION ( <name> | * )
-    [ FOR TENANT ( <id> | * ) ]
+    [ FOR TENANT ( <id> | '*' ) ]
 
 rollback_migration :=
     ROLLBACK MIGRATION <name>
@@ -36,7 +36,7 @@ name   := identifier | quoted_identifier
 dep    := identifier | quoted_identifier
 n      := positive_integer
 body   := sql_statement [ ; sql_statement ... ]
-id     := literal_string | integer
+id     := literal_string | identifier
 ```
 
 ---
@@ -105,19 +105,8 @@ AS
 
 #### `NO ROLLBACK`
 
-Marks this migration as irreversible. `ROLLBACK MIGRATION <name>` on this
-migration returns an error:
-
-```
-ERROR: migration 'drop_legacy_column' is marked NO ROLLBACK and cannot be reverted
-```
-
-Use `NO ROLLBACK` for:
-- `DROP COLUMN` / `DROP TABLE` statements where the data is intentionally
-  discarded.
-- Destructive backfills that overwrite source data.
-- Any migration where a VCS revert would restore rows that are no longer
-  semantically valid.
+Records that this migration must never be rolled back. It has no effect today,
+because [`ROLLBACK MIGRATION`](#rollback-migration) is always refused.
 
 ```sql
 CREATE MIGRATION drop_legacy_token_column NO ROLLBACK
@@ -240,7 +229,7 @@ The migration sees only rows belonging to `<id>`.
 APPLY MIGRATION backfill_scores FOR TENANT 'tenant-42';
 ```
 
-`<id>` may be a string or integer, matching the type of your RLS tenant key.
+Use a quoted string or identifier. Quote numeric IDs as strings, for example `FOR TENANT '42'`.
 
 Current limitation: migration status is still global in `red_migrations`.
 After a tenant-scoped apply succeeds, the migration is `status = 'applied'`
@@ -248,7 +237,7 @@ for the whole database and later attempts for other tenants are treated as
 already applied. There is no `red_migration_tenants` per-tenant status table
 yet.
 
-### `FOR TENANT *`
+### `FOR TENANT '*'`
 
 Iterates known tenants and sets the RLS context for each tenant in turn.
 Because migration status is global today, this is not an independent
@@ -257,7 +246,7 @@ migration, subsequent tenants may see the migration as already applied.
 Use this form carefully until per-tenant migration state is implemented.
 
 ```sql
-APPLY MIGRATION backfill_scores FOR TENANT *;
+APPLY MIGRATION backfill_scores FOR TENANT '*';
 ```
 
 The result is a textual per-tenant summary, not a durable per-tenant progress
@@ -265,7 +254,9 @@ table.
 
 ### Permissions
 
-`APPLY MIGRATION` requires the `Admin` role on the database.
+`APPLY MIGRATION` requires the `Admin` role and a user without a tenant, also
+for `FOR TENANT`. A migration runs with the rights of the user who applies it,
+and any user with a write role can create one. Read it before you apply it.
 
 ### What happens on success
 
@@ -281,6 +272,13 @@ If the body succeeds but the VCS commit fails, the command returns an error,
 records the migration as `failed`, and stores the commit error in
 `red_migrations.error`.
 
+### After a crash
+
+Once `APPLY MIGRATION` has answered, the new status survives a crash. If the
+server stops while a migration is still running, the changes made so far can
+remain although the migration isn't marked as applied. Check what it changed
+before you apply it again.
+
 ### Examples
 
 ```sql
@@ -295,60 +293,46 @@ APPLY MIGRATION *;
 APPLY MIGRATION backfill_display_name FOR TENANT 'acme-corp';
 
 -- Iterate known tenants with the same global migration status limitation.
-APPLY MIGRATION backfill_display_name FOR TENANT *;
+APPLY MIGRATION backfill_display_name FOR TENANT '*';
 ```
 
 ---
 
 ## `ROLLBACK MIGRATION`
 
-Reverts an applied migration by calling `vcs_revert` on the commit recorded
-in `vcs_commit_hash`. This restores the exact data state that existed
-immediately before the migration was applied — no compensating SQL is written
-or required.
+**This command is always refused and changes nothing.** The migration stays
+`applied`. To undo a migration, write a new one that reverses the change:
 
 ```sql
-ROLLBACK MIGRATION add_archived_at;
+CREATE MIGRATION add_archived_at AS
+  ALTER TABLE documents ADD COLUMN archived_at TIMESTAMP;
+APPLY MIGRATION add_archived_at;
+
+-- To undo it
+CREATE MIGRATION remove_archived_at DEPENDS ON add_archived_at AS
+  ALTER TABLE documents DROP COLUMN archived_at;
+APPLY MIGRATION remove_archived_at;
 ```
 
-After a successful rollback:
-- `status` returns to `'pending'`.
-- `applied_at` and `vcs_commit_hash` are cleared.
-- The VCS commit is marked reverted in the commit graph.
+If the migration changed or deleted rows, read the old values from a commit made
+before it with [`AS OF COMMIT`](./vcs-integration.md#time-travel-to-a-pre-migration-state),
+or from a backup.
 
-### Blocked by `NO ROLLBACK`
+### Why it is refused
 
-If the target migration was created with `NO ROLLBACK`, the command returns:
+The commit of a migration also holds every other change to versioned tables
+since the commit before it. Until v1.62.23, `ROLLBACK MIGRATION` reverted the
+whole commit, so it also removed rows that others had written in that time.
 
-```
-ERROR: migration 'remove_pii_from_logs' is marked NO ROLLBACK and cannot be reverted
-```
+If you used it on a database with versioned tables, compare those tables with a
+backup.
 
-### Blocked by dependents
-
-If another migration depends on the target and is currently `applied`, the
-command returns:
-
-```
-ERROR: cannot rollback 'add_score_column' - applied migration 'add_score_index' depends on it
-```
-
-You must roll back dependents first, in reverse dependency order.
-
-### Permissions
-
-`ROLLBACK MIGRATION` requires the `Admin` role on the database.
-
-### Examples
-
-```sql
--- Roll back a single migration
-ROLLBACK MIGRATION add_archived_at;
-
--- Roll back a chain manually (dependents first)
-ROLLBACK MIGRATION add_archived_index;
-ROLLBACK MIGRATION add_archived_at;
-```
+> [!WARNING]
+> `REVERT`, `RESET` and the `red vcs` commands do the same if you use them on the
+> commit of a migration. They also remove the other rows in that commit. Compare
+> each table with versions first: stop the server and run
+> [`red vcs impact`](../vcs/commands.md#red-vcs-impact-base-head-select---path-file)
+> with the commit before, the commit, and a `SELECT`.
 
 ---
 
@@ -375,8 +359,8 @@ EXPLAIN MIGRATION backfill_scores;
 
 ### Permissions
 
-`EXPLAIN MIGRATION` is available to any authenticated principal regardless
-of role. It does not modify any state.
+`EXPLAIN MIGRATION` needs an administrator without a tenant. It does not modify
+any state.
 
 ### Examples
 
@@ -401,8 +385,7 @@ migrations using the same output fields.
 | `unknown migration '<name>' referenced in DEPENDS ON` | Named dependency does not exist |
 | `cycle detected: <a> → <b> → ... → <a>` | New edges would create a DAG cycle |
 | `migration '<name>' has unresolved dependency '<dep>'` | Dependency is `pending` or `failed` |
-| `migration '<name>' is marked NO ROLLBACK` | `ROLLBACK MIGRATION` on a `NO ROLLBACK` migration |
-| `cannot rollback '<name>' - applied migration '<dep>' depends on it` | Dependent migration is still applied |
+| `migration '<name>' was not rolled back` | [`ROLLBACK MIGRATION`](#rollback-migration) is always refused |
 | `migration '<name>' not found` | Any command referencing a non-existent migration name |
 | `insufficient privileges — Admin role required` | `APPLY` or `ROLLBACK` without Admin role |
 | `insufficient privileges — Write role required` | `CREATE MIGRATION` without Write role |

@@ -14,6 +14,7 @@ errors instead of process panics or OOM.
 | `max_input_bytes`      | 1 MiB   | `ParserLimits::max_input_bytes` |
 | `max_identifier_chars` | 256     | `ParserLimits::max_identifier_chars` |
 | `max_tokens`           | 8192    | `ParserLimits::max_tokens`  |
+| `max_chained_joins`    | 256     | not configurable            |
 
 Source: `crates/reddb-rql/src/limits.rs`.
 
@@ -38,6 +39,14 @@ Source: `crates/reddb-rql/src/limits.rs`.
   byte, identifier, and recursion-depth limits while still forcing
   long token streams and large expression/projection trees. Capping
   consumed tokens keeps parser work bounded for those cases.
+
+- **`max_chained_joins = 256`**. Each join makes every step that
+  walks a query one call deeper. The limit counts the joins that
+  lie on one path: those of a `SELECT` and of its subqueries, with
+  `UNION`, `INTERSECT` and `EXCEPT` as two each. The operands of a
+  set operation and the parts of a `WITH` are counted separately.
+  The server applies the same limit after it fills in views and
+  `WITH` parts.
 
 ## Expression Tree Invariants
 

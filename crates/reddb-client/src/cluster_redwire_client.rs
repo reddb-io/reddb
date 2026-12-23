@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::auth::bearer_authorization_value;
 use reddb_wire::sql_routing::{sql_route, SqlRoute};
 use serde_json::Value as SerdeValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -113,7 +114,7 @@ impl ClusterRedWireClient {
                 let url = format!("{seed}/cluster/topology");
                 let mut req = agent.get(&url);
                 if let Some(tok) = &token {
-                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                    req = req.header("Authorization", &bearer_authorization_value(tok));
                 }
                 match req.call() {
                     Ok(mut resp) if resp.status().as_u16() == 200 => {
@@ -570,7 +571,8 @@ mod tests {
     ) -> (String, Arc<AtomicUsize>) {
         use reddb_wire::redwire::{
             build_auth_ok_frame_from_payload, build_auth_ok_payload, build_hello_ack_frame,
-            read_frame_async, supported_client_preface, write_frame_async, Frame, MessageKind,
+            build_reply_frame, read_frame_async, supported_client_preface, write_frame_async,
+            MessageKind,
         };
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -607,17 +609,14 @@ mod tests {
                                     catalog_version: 2,
                                     reason: reason.clone(),
                                 };
-                                Frame::new(
-                                    MessageKind::MovedRedirect,
-                                    id,
-                                    reddb_wire::encode_moved_redirect(&moved),
-                                )
+                                reddb_wire::build_moved_redirect_frame(id, &moved)
                             } else {
-                                Frame::new(
-                                    MessageKind::Result,
+                                build_reply_frame(
                                     id,
+                                    MessageKind::Result,
                                     br#"{"ok":true,"rows":[]}"#.to_vec(),
                                 )
+                                .unwrap()
                             }
                         }
                         _ => break,

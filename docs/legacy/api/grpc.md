@@ -167,8 +167,9 @@ The response returns the total inserted count and the ID of the first inserted e
 | RPC | Request | Description |
 |:----|:--------|:------------|
 | `Query` | `QueryRequest` | Execute SQL/universal query |
+| `BatchQuery` | `BatchQueryRequest` | Execute several statements in order on one connection |
 | `QueryCausal` | `CausalQueryRequest` | Verify a commit bookmark and execute a fresh SQL read in one call |
-| `ExplainQuery` | `QueryRequest` | Get execution plan |
+| `ExplainQuery` | `QueryRequest` | Get the execution plan; needs the rights of the statement |
 | `Scan` | `ScanRequest` | Paginate through a collection |
 | `Search` | `JsonPayloadRequest` | Unified search (`mode=auto|index|multimodal|hybrid`) |
 | `TextSearch` | `JsonPayloadRequest` | Full-text search |
@@ -177,6 +178,11 @@ The response returns the total inserted count and the ID of the first inserted e
 | `Similar` | `JsonCreateRequest` | Vector similarity search |
 | `IvfSearch` | `JsonCreateRequest` | IVF approximate search |
 | `ContextSearch` | `JsonPayloadRequest` | Context search across all data structures |
+
+Every call has its own connection to the database, so a transaction cannot
+continue in the next call. Send `BEGIN`, the statements and `COMMIT` in one
+`BatchQuery`. A call that ends with an open transaction is rolled back and
+answers `FAILED_PRECONDITION`. An advisory lock is released when its call ends.
 
 `QueryCausal` accepts a SQL `SELECT` or `WITH ... SELECT` together with
 a commit bookmark. It checks the bookmark before acquiring the statement

@@ -15,7 +15,7 @@ use super::json_writers::timeseries_tags_json_value;
 use super::*;
 
 /// A sealed SQL bound describes the physical row column. A runtime field
-/// that resolves to a system field, positional slot, or path can differ.
+/// that resolves to a system field or path can differ.
 pub(super) fn sealed_time_filter<'a>(
     spec: &'a crate::storage::timeseries::HypertableSpec,
     query: &TableQuery,
@@ -138,64 +138,46 @@ pub(crate) fn extract_entity_ids_in_from_filter(
 
 /// Bind literals to the declared column type before selecting an index. Integer
 /// and BigInt compare numerically but need not have the same physical hash key.
+/// Text next to a date or a decimal is read as one here, once per statement.
 pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+    use crate::runtime::text_comparison::ColumnTypes;
     use reddb_types::DataType;
-    let contract = std::cell::OnceCell::new();
-    let column_type = |field: &FieldRef| {
-        let FieldRef::TableColumn {
-            table: qualifier,
-            column,
-        } = field
-        else {
-            return None;
-        };
-        if !qualifier.is_empty() && qualifier != table && qualifier != alias {
-            return None;
+    let columns = ColumnTypes::new(db, table, alias);
+    fn bind(value: &mut Value, field: &FieldRef, columns: &ColumnTypes<'_>) {
+        if let Some(bound) = columns.literal(field, value) {
+            *value = bound;
         }
-        contract
-            .get_or_init(|| db.collection_contract_arc(table))
-            .as_ref()
-            .and_then(|contract| contract.declared_columns.iter().find(|c| c.name == *column))
-            .and_then(|c| {
-                DataType::from_sql_name(&c.data_type)
-                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
-            })
-    };
-    fn bind(value: &mut Value, ty: Option<DataType>) {
-        match (ty, &*value) {
-            (Some(DataType::Uuid), Value::Text(text)) => {
-                if let Ok(uuid) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
-                    *value = uuid;
+    }
+    // An expression keeps its lists: `NOT IN (SELECT ...)` after its subquery ran.
+    fn visit_lists(expr: &mut Expr, columns: &ColumnTypes<'_>) {
+        match expr {
+            Expr::InList { target, values, .. } => {
+                if let Expr::Column { field, .. } = target.as_ref() {
+                    for value in values {
+                        if let Expr::Literal { value, .. } = value {
+                            bind(value, field, columns);
+                        }
+                    }
                 }
             }
-            (Some(DataType::BigInt), Value::Integer(n)) => *value = Value::BigInt(*n),
-            (Some(DataType::BigInt), Value::UnsignedInteger(n)) => {
-                if let Ok(n) = i64::try_from(*n) {
-                    *value = Value::BigInt(n);
-                }
+            Expr::UnaryOp { operand, .. } => visit_lists(operand, columns),
+            Expr::BinaryOp { lhs, rhs, .. } => {
+                visit_lists(lhs, columns);
+                visit_lists(rhs, columns);
             }
             _ => {}
         }
     }
-    fn visit(filter: &mut Filter, column_type: &impl Fn(&FieldRef) -> Option<DataType>) {
+    fn visit(filter: &mut Filter, columns: &ColumnTypes<'_>) {
         match filter {
-            Filter::Compare { field, value, .. }
-                if matches!(
-                    value,
-                    Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_)
-                ) =>
-            {
-                bind(value, column_type(field));
-            }
+            Filter::Compare { field, value, .. } => bind(value, field, columns),
             Filter::Between { field, low, high } => {
-                let ty = column_type(field);
-                bind(low, ty);
-                bind(high, ty);
+                bind(low, field, columns);
+                bind(high, field, columns);
             }
             Filter::In { field, values } => {
-                let ty = column_type(field);
                 for value in values {
-                    bind(value, ty);
+                    bind(value, field, columns);
                 }
             }
             Filter::CompareExpr {
@@ -207,7 +189,7 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                         target: DataType::Uuid,
                         ..
                     },
-            } if column_type(field) == Some(DataType::Uuid) => {
+            } if columns.get(field) == Some(DataType::Uuid) => {
                 if let Expr::Literal {
                     value: Value::Text(text),
                     ..
@@ -222,25 +204,102 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                     }
                 }
             }
+            // The literal may come first: `'2025-06-01' < created`.
+            Filter::CompareExpr { lhs, rhs, .. } => match (lhs, rhs) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    bind(value, field, columns);
+                }
+                (lhs, rhs) => {
+                    visit_lists(lhs, columns);
+                    visit_lists(rhs, columns);
+                }
+            },
             Filter::And(left, right) | Filter::Or(left, right) => {
-                visit(left, column_type);
-                visit(right, column_type);
+                visit(left, columns);
+                visit(right, columns);
             }
-            Filter::Not(inner) => visit(inner, column_type),
+            Filter::Not(inner) => visit(inner, columns),
             _ => {}
         }
     }
-    visit(filter, &column_type);
+    visit(filter, &columns);
+}
+
+/// Whether `field` is a field inside an object: `deep.org` arrives as the
+/// column `org` of a table `deep`. A name before the dot that stands for the
+/// row itself is none, so `body.org` of a document is its field `org`. The
+/// internal number of the row is never one of those fields.
+pub(crate) fn names_nested_field(db: &RedDB, table: &str, alias: &str, field: &FieldRef) -> bool {
+    use crate::catalog::CollectionModel;
+    let FieldRef::TableColumn {
+        table: before_dot,
+        column,
+    } = field
+    else {
+        return false;
+    };
+    if before_dot.is_empty() || runtime_table_context_matches(before_dot, Some(table), Some(alias))
+    {
+        return false;
+    }
+    let whole_row = match db
+        .collection_contract_arc(table)
+        .map(|contract| contract.declared_model)
+    {
+        Some(CollectionModel::Document) => "body",
+        Some(CollectionModel::TimeSeries(_)) => "tags",
+        Some(CollectionModel::Graph(_)) => "properties",
+        // `FROM any` reads every collection and has no index.
+        None if is_universal_query_source(table) => return false,
+        _ => return true,
+    };
+    before_dot != whole_row || matches!(column.as_str(), "rid" | "entity_id")
+}
+
+/// Keep every shortcut away from the conditions on a field inside an object.
+///
+/// An index, the bounds of a segment and the lookup by `rid` go by the name
+/// after the dot. They would take a top-level `org` for `deep.org`, and rows
+/// would be missing. No shortcut looks inside a `NOT`, and two of them leave a
+/// condition as it is. The other conditions of an `AND` keep their index.
+pub(crate) fn hide_nested_fields(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+    let nested = |field: &FieldRef| names_nested_field(db, table, alias, field);
+    let nested_place = |expr: &Expr| {
+        matches!(expr, Expr::FunctionCall { name, args, .. }
+            if (name.eq_ignore_ascii_case("HAVERSINE")
+                || name.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("GEO_")))
+                && matches!(args.first(), Some(Expr::Column { field, .. }) if nested(field)))
+    };
+    let hide = match &*filter {
+        Filter::Compare { field, .. }
+        | Filter::In { field, .. }
+        | Filter::Between { field, .. }
+        | Filter::IsNull(field)
+        | Filter::IsNotNull(field)
+        | Filter::Like { field, .. }
+        | Filter::StartsWith { field, .. }
+        | Filter::EndsWith { field, .. }
+        | Filter::Contains { field, .. } => nested(field),
+        Filter::CompareFields { left, right, .. } => nested(left) || nested(right),
+        // `GEO_DISTANCE(deep.place, ...)` has an index of its own kind.
+        Filter::CompareExpr { lhs, rhs, .. } => nested_place(lhs) || nested_place(rhs),
+        Filter::And(..) | Filter::Or(..) | Filter::Not(_) => false,
+    };
+    if hide {
+        let condition = std::mem::replace(filter, Filter::IsNull(FieldRef::column("", "")));
+        *filter = Filter::Not(Box::new(Filter::Not(Box::new(condition))));
+    } else if let Filter::And(left, right) | Filter::Or(left, right) = filter {
+        hide_nested_fields(db, table, alias, left);
+        hide_nested_fields(db, table, alias, right);
+    }
 }
 
 pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {
     let mut filter = effective_table_filter(query)?;
-    bind_typed_filter(
-        db,
-        &query.table,
-        query.alias.as_deref().unwrap_or(&query.table),
-        &mut filter,
-    );
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    bind_typed_filter(db, &query.table, alias, &mut filter);
+    hide_nested_fields(db, &query.table, alias, &mut filter);
     Some(filter)
 }
 
@@ -622,15 +681,6 @@ pub(crate) fn resolve_entity_field<'a>(
         if let Some(value) = row.get_field(column) {
             return Some(Cow::Borrowed(value));
         }
-        // Positional column fallback (c0, c1, ...)
-        if let Some(index) = column
-            .strip_prefix('c')
-            .and_then(|index| index.parse::<usize>().ok())
-        {
-            if let Some(value) = row.columns.get(index) {
-                return Some(Cow::Borrowed(value));
-            }
-        }
     }
 
     // Node properties
@@ -735,6 +785,16 @@ pub(crate) fn resolve_entity_document_path(
     let (root, tail) = segments.split_first()?;
 
     if let Some(row) = entity.data.as_row() {
+        // A document keeps its fields in `body`. Read them in the order SELECT
+        // does: a name that contains the dots, then the path below its root.
+        if let Some(Value::Json(bytes)) = row.get_field("body").filter(|_| root != "body") {
+            if let Some(value) = crate::document_body::read_body_field(bytes, path) {
+                return Some(value);
+            }
+            if let Some(value) = crate::document_body::read_body_field(bytes, root) {
+                return resolve_runtime_document_path_from_value(&value, tail);
+            }
+        }
         if let Some(value) = row.get_field(root) {
             if tail.is_empty() {
                 return Some(value.clone());
@@ -773,6 +833,16 @@ pub(crate) fn resolve_entity_document_path(
             return Some(root_value);
         }
         return resolve_runtime_document_path_from_value(&root_value, tail);
+    }
+
+    if let EntityData::QueueMessage(ref message) = entity.data {
+        if root != "payload" {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(message.payload.clone());
+        }
+        return resolve_runtime_document_path_from_value(&message.payload, tail);
     }
 
     None
@@ -910,6 +980,17 @@ fn try_resolve_entity_filter_field<'a>(
     }
 }
 
+/// Whether a leaf is a function condition such as `ILIKE`, which can be unknown.
+fn has_function_condition(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            has_function_condition(left) || has_function_condition(right)
+        }
+        Filter::Not(inner) => has_function_condition(inner),
+        leaf => reddb_rql::sql_lowering::boolean_column_test(leaf).is_some(),
+    }
+}
+
 pub(crate) fn evaluate_entity_filter_result_with_db(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -934,7 +1015,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                 _ => false,
             }
         }
-        Filter::CompareExpr { .. } => {
+        // NOT needs the unknown value: a write would change every row otherwise.
+        // Without a database there is no expression evaluator to ask.
+        Filter::Not(inner) if db.is_none() || !has_function_condition(inner) => {
+            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
+        }
+        Filter::CompareExpr { .. } | Filter::Not(_) => {
             // Entity-level evaluator can only resolve FieldRef-based
             // operands. For expression-shaped predicates we return
             // `true` so the row is NOT pre-filtered — downstream
@@ -985,9 +1071,6 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                     table_name,
                     table_alias,
                 )?
-        }
-        Filter::Not(inner) => {
-            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
         }
         Filter::IsNull(field) => {
             try_resolve_entity_filter_field(entity, field, table_name, table_alias)?

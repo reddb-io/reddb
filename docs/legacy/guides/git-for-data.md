@@ -1,286 +1,179 @@
 # Git for Data — End-to-End Tutorial
 
-This guide walks through the full lifecycle of a feature branch
-that mutates real user data: commit → branch → diverge →
-non-fast-forward merge → conflict resolution → time-travel audit
-query. Everything runs against RedDB's in-memory mode with the
-`red` CLI + `curl`, so you can paste straight into a terminal.
+This guide takes one table through commits, a branch, a merge, and a look at an
+older state. Everything is SQL, so it works the same over HTTP, in
+`red connect` and in the drivers.
 
-Prerequisite: `cargo build --release --bin red` and the server
-started with HTTP enabled:
+Start a server with an empty database:
 
 ```bash
-./target/release/red server --http --http-bind 127.0.0.1:5000 \
-  --path /tmp/git-for-data.rdb
+red server --http --http-bind 127.0.0.1:5000 --path ./git-for-data.rdb
 ```
 
-All subsequent commands assume `alias red=./target/release/red`
-and `alias reddb='curl -s http://127.0.0.1:5000'`.
+Send each statement with `POST /query`:
+
+```bash
+curl -s http://127.0.0.1:5000/query \
+  -d '{"query": "SELECT name, target FROM red.branches"}'
+```
+
+> [!WARNING]
+> `CHECKOUT` over HTTP or gRPC changes the branch for all HTTP and gRPC clients
+> of the server. Use a server of your own for this guide.
+>
+> Other users of the server can read checkpoint messages, branch names and tag names.
+> Don't write secrets into them.
 
 ---
 
-## 1. Opt the `users` collection into VCS
+## 1. Turn on versions for the table
 
-Every user collection is non-versioned by default. Flip `users`
-in before the first commit (or later — it works retroactively):
+Tables keep no history by default. Turn it on before you write the data:
+
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT, age INTEGER);
+ALTER TABLE users SET VERSIONED = true;
+```
+
+Check which collections have versions turned on:
+
+```sql
+SELECT collection, versioned FROM red.versioned;
+```
+
+Without this step, the queries with `AS OF` in this guide give an error.
+
+## 2. Make the first commit
+
+```sql
+INSERT INTO users (id, name, role, age) VALUES (1, 'Alice', 'viewer', 33), (2, 'Bob', 'viewer', 41);
+CHECKPOINT 'seed users' AUTHOR 'Alice <alice@example.com>';
+```
+
+`CHECKPOINT` with a message makes a commit and answers with its hash. The first
+commit also creates the branch `main`.
+
+## 3. Work on a branch
+
+```sql
+CREATE BRANCH promote_admins FROM main;
+CHECKOUT promote_admins;
+UPDATE users SET role = 'admin' WHERE id = 1;
+CHECKPOINT 'promote alice to admin';
+```
+
+## 4. Change something else on `main`
+
+```sql
+CHECKOUT main;
+SELECT id, role, age FROM users ORDER BY id;
+```
+
+Alice is still a `viewer` here. The change is only on the branch.
+
+```sql
+UPDATE users SET age = 42 WHERE id = 2;
+CHECKPOINT 'correct the age of bob';
+```
+
+## 5. Compare the two branches
+
+Read the same rows from both branches:
+
+```sql
+SELECT id, role, age FROM users AS OF BRANCH 'main' ORDER BY id;
+SELECT id, role, age FROM users AS OF BRANCH 'promote_admins' ORDER BY id;
+```
+
+The CLI prints only the rows that differ. It opens the file itself, so stop the
+server first:
 
 ```bash
-reddb -X POST /query \
-  -H 'content-type: application/json' \
-  -d '{"sql":"ALTER TABLE users SET VERSIONED = true"}'
+red vcs impact main promote_admins \
+  "SELECT id, role, age FROM users ORDER BY id" --path ./git-for-data.rdb
 ```
 
-Equivalent REST / CLI:
+## 6. Merge the branch
 
-```bash
-reddb -X PUT /collections/users/vcs \
-  -H 'content-type: application/json' \
-  -d '{"versioned": true}'
-
-red vcs versioned on users --path /tmp/git-for-data.rdb
+```sql
+MERGE promote_admins;
+SELECT id, role, age FROM users ORDER BY id;
 ```
 
-Confirm:
+`MERGE` answers `merge complete; conflicts=0`. The two branches changed different
+rows, so both changes are now on `main`: Alice is an `admin`, and Bob is 42.
 
-```bash
-reddb /collections/users/vcs
-# -> {"ok":true,"result":{"collection":"users","versioned":true}}
+You don't need the branch any more:
+
+```sql
+DROP BRANCH promote_admins;
 ```
 
-If you skip this step, the `SELECT ... AS OF` queries in §11
-will fail with a clear opt-in error — intentional, so you
-don't accidentally rely on VCS semantics for a collection that
-isn't participating.
+## 7. Both branches changed the same field
 
-## 2. Seed the database
+This is a conflict:
 
-Two users go in first — on an implicit initial commit:
+```sql
+CREATE BRANCH editors FROM main;
+CHECKOUT editors;
+UPDATE users SET role = 'editor' WHERE id = 1;
+CHECKPOINT 'alice becomes editor';
 
-```bash
-reddb -X POST /entities/users \
-  -H 'content-type: application/json' \
-  -d '{"name":"Alice","role":"viewer","age":33}'
-
-reddb -X POST /entities/users \
-  -H 'content-type: application/json' \
-  -d '{"name":"Bob","role":"viewer","age":41}'
-
-red vcs commit "seed users" --author alice --email alice@example.com --path /tmp/git-for-data.rdb
+CHECKOUT main;
+UPDATE users SET role = 'owner' WHERE id = 1;
+CHECKPOINT 'alice becomes owner';
 ```
 
-```
-commit 7a1ab1bb5cbab92faedc9673b48d330d93fc6ea8dc42164cc9328ac942cd825d
-Height 0
-Message: seed users
-```
+**Compare the branches before you merge,** as in step 5. If you merge now,
+`MERGE` answers `conflicts=1`, changes no data, and the branch takes no further
+commits until the conflict is resolved.
 
-Grab that hash — we'll reference it as `$INIT`:
+Decide on one value first, and write it on both branches:
 
-```bash
-INIT=$(red vcs resolve main --path /tmp/git-for-data.rdb --json | jq -r .data.hash)
-```
+```sql
+CHECKOUT editors;
+UPDATE users SET role = 'owner' WHERE id = 1;
+CHECKPOINT 'agree on owner';
 
-## 3. Open a feature branch
-
-```bash
-red vcs branch promote-admins --path /tmp/git-for-data.rdb
-red vcs checkout promote-admins --path /tmp/git-for-data.rdb
+CHECKOUT main;
+MERGE editors;
 ```
 
-On this branch, promote Alice to admin:
+Now `MERGE` answers `conflicts=0`.
 
-```bash
-reddb -X PATCH /entities/users/1 \
-  -H 'content-type: application/json' \
-  -d '{"role":"admin"}'
+## 8. Mark a release and read it later
 
-red vcs commit "promote alice to admin" \
-  --author alice --email alice@example.com \
-  --path /tmp/git-for-data.rdb
+```sql
+CREATE TAG 'v1.0';
+UPDATE users SET role = 'viewer' WHERE id = 1;
+CHECKPOINT 'alice is a viewer again';
+
+SELECT role FROM users WHERE id = 1;
+SELECT role FROM users AS OF TAG 'v1.0' WHERE id = 1;
 ```
 
-## 4. Diverge on main
+The first query returns `viewer`, the second one `owner`.
 
-Back on main, an unrelated change:
+## 9. Undo a commit
 
-```bash
-red vcs checkout main --path /tmp/git-for-data.rdb
+Find the hash of the commit, then revert it:
 
-reddb -X PATCH /entities/users/2 \
-  -H 'content-type: application/json' \
-  -d '{"age":42}'
-
-red vcs commit "correct Bob's age" \
-  --author alice --email alice@example.com \
-  --path /tmp/git-for-data.rdb
+```sql
+SELECT hash, message FROM red.commits ORDER BY height DESC LIMIT 1;
+REVERT '<hash>';
+SELECT role FROM users WHERE id = 1;
 ```
 
-## 5. Lowest common ancestor
+Alice is an `owner` again. `REVERT` makes a new commit and keeps the old one in
+the history.
 
-```bash
-red vcs lca main promote-admins --path /tmp/git-for-data.rdb
-# -> $INIT
-```
+> [!WARNING]
+> `REVERT` undoes everything in that commit, for every table with versions, also
+> rows that other users wrote before the `CHECKPOINT`.
 
-Both branches share the seed commit — exactly what you'd expect.
+## Next steps
 
-## 6. Fast-forward path (when branches have not diverged)
-
-Demonstrate FF separately. Create a no-op branch first:
-
-```bash
-red vcs branch trivial --path /tmp/git-for-data.rdb
-red vcs checkout trivial --path /tmp/git-for-data.rdb
-red vcs commit "trivial bump" \
-  --author alice --email alice@example.com \
-  --path /tmp/git-for-data.rdb
-
-red vcs checkout main --path /tmp/git-for-data.rdb
-red vcs merge trivial --path /tmp/git-for-data.rdb
-# -> fast-forward
-```
-
-## 7. Non-fast-forward merge
-
-Now merge the divergent branch:
-
-```bash
-red vcs merge promote-admins --path /tmp/git-for-data.rdb
-```
-
-```
-merged (non-ff)
-commit <merge-hash>
-merge_state ms:<16hex>
-```
-
-Because `main` and `promote-admins` touched *different* rows
-(Bob's age vs Alice's role), the recursive JSON merger finds no
-conflict. `red_conflicts` stays empty.
-
-## 8. Introduce a conflict, then merge again
-
-Rewind and set up a real conflict:
-
-```bash
-# undo the merge (soft reset back to init)
-red vcs reset $INIT --mode soft --path /tmp/git-for-data.rdb
-```
-
-Mutate Alice's `role` on *both* sides:
-
-```bash
-# branch
-red vcs checkout promote-admins --path /tmp/git-for-data.rdb
-reddb -X PATCH /entities/users/1 \
-  -H 'content-type: application/json' \
-  -d '{"role":"admin"}'
-red vcs commit "promote alice to admin" \
-  --author alice --email alice@example.com \
-  --path /tmp/git-for-data.rdb
-
-# main
-red vcs checkout main --path /tmp/git-for-data.rdb
-reddb -X PATCH /entities/users/1 \
-  -H 'content-type: application/json' \
-  -d '{"role":"editor"}'
-red vcs commit "promote alice to editor" \
-  --author alice --email alice@example.com \
-  --path /tmp/git-for-data.rdb
-
-# now merge — the same field moved on both sides
-OUTCOME=$(red vcs merge promote-admins --json --path /tmp/git-for-data.rdb)
-echo "$OUTCOME" | jq
-```
-
-`OUTCOME.data.conflicts` now has one entry, and
-`OUTCOME.data.merge_state_id` points at a `ms:<hex>` row.
-
-## 9. Inspect the conflict
-
-```bash
-MSID=$(echo "$OUTCOME" | jq -r .data.merge_state_id)
-
-reddb /repo/merges/$MSID/conflicts | jq
-```
-
-```json
-[
-  {
-    "id": "ms:<id>:users/1",
-    "collection": "users",
-    "entity_id": "1",
-    "base":   { "name": "Alice", "role": "viewer", "age": 33 },
-    "ours":   { "name": "Alice", "role": "editor", "age": 33 },
-    "theirs": { "name": "Alice", "role": "admin", "age": 33 },
-    "conflicting_paths": ["role"],
-    "merge_state_id": "ms:<id>"
-  }
-]
-```
-
-The base/ours/theirs JSON comes straight from the three MVCC
-snapshots the resolver pinned for the merge. `conflicting_paths`
-is emitted by `three_way_merge` in
-`src/application/merge_json.rs`.
-
-## 10. Resolve the conflict
-
-Decide the final value (say, `admin`), apply it as a normal PATCH,
-then clear the marker:
-
-```bash
-reddb -X PATCH /entities/users/1 \
-  -H 'content-type: application/json' \
-  -d '{"role":"admin"}'
-
-# delete the conflict row via the resolve endpoint
-reddb -X POST "/repo/merges/$MSID/conflicts/$MSID:users/1/resolve" \
-  -H 'content-type: application/json' \
-  -d '{"value":{"role":"admin"}}'
-```
-
-> Phase 6.2 will fold the resolve call into an automatic apply
-> so you won't need the extra PATCH. Today the runtime records
-> the decision; a tiny glue PR ships the apply step.
-
-## 11. Time-travel audit
-
-Six months later, an auditor asks: *"what was Alice's role at
-the time of tag `v1.0`?"*
-
-```bash
-red vcs tag v1.0 main --path /tmp/git-for-data.rdb
-
-# … many months pass …
-
-# the exact row at that moment:
-reddb -X POST /query \
-  -H 'content-type: application/json' \
-  -d "{\"sql\":\"SELECT role FROM users AS OF TAG 'v1.0' WHERE rid = 1\"}" | jq
-```
-
-The scanner installs the MVCC snapshot pinned by the `v1.0` tag
-and resolves the row from that snapshot's perspective — even if
-Alice's role has changed ten times since.
-
-## 12. What you just exercised
-
-- **Commits as MVCC snapshots** — every `red vcs commit` allocates
-  a fresh xid, pins it so VACUUM can't reclaim the row versions,
-  and writes a deterministic SHA-256 into `red_commits`.
-- **Refs as plain rows** — `refs/heads/main`, `refs/heads/promote-admins`,
-  `refs/tags/v1.0`, and `HEAD:<conn>` are all single rows in
-  `red_refs`.
-- **3-way merge** — on non-fast-forward, the resolver walks every
-  user collection at `lca_xid`, `ours_xid`, `theirs_xid`; groups
-  entities by id; runs recursive JSON 3-way; emits `red_conflicts`
-  rows with full base/ours/theirs bodies for truly conflicting
-  paths.
-- **Time travel** — the parser captures `AS OF COMMIT/BRANCH/TAG/
-  TIMESTAMP/SNAPSHOT`; the runtime resolves it to an xid and
-  installs a snapshot guard for the whole statement.
-
-See the [VCS reference](/vcs/commands.md) for the full command
-surface and the [architecture doc](/vcs/architecture.md) for the
-mechanics.
+- [Command reference](/vcs/commands.md): all SQL statements and CLI commands
+- [Architecture](/vcs/architecture.md): how commits and branches are stored
+- [Known issues](../reference/limitations.md#known-issues): what branches don't
+  do yet, for example on replicas

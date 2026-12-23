@@ -22,41 +22,10 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn stored_rls_definitions(&self, table: &str) -> RedDBResult<BTreeMap<String, String>> {
-        match self
-            .db()
-            .store()
-            .try_get_storage_metadata(&definitions_key(table))?
-        {
-            None | Some(Value::Null) => Ok(BTreeMap::new()),
-            Some(Value::Text(encoded)) => ::serde_json::from_str(&encoded).map_err(|_| {
-                RedDBError::Internal(format!("invalid row policy catalog for {table}"))
-            }),
-            _ => Err(RedDBError::Internal(format!(
-                "invalid row policy catalog for {table}"
-            ))),
-        }
-    }
-
-    fn save_rls_definitions(
-        &self,
-        table: &str,
-        definitions: &BTreeMap<String, String>,
-    ) -> RedDBResult<()> {
-        let encoded = ::serde_json::to_string(definitions)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        let store = self.inner.db.snapshot().store();
-        store.try_set_storage_metadata(
-            &definitions_key(table),
-            &crate::serde_json::Value::String(encoded),
-        )?;
-        store.sync_control_metadata()?;
-        Ok(())
-    }
-
     pub(super) fn restore_rls_definitions(&self, table: &str) -> RedDBResult<()> {
-        for (name, sql) in self.stored_rls_definitions(table)? {
+        for (name, sql) in stored_definitions(&self.db().store(), table)? {
             let policy = decode_definition(table, &name, &sql)?;
+            self.note_subquery_policy(&policy);
             self.inner
                 .rls_policies
                 .write()
@@ -84,30 +53,32 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        let mut definitions = self.stored_rls_definitions(&policy.table)?;
+        let mut definitions = stored_definitions(&store, &policy.table)?;
         definitions.insert(policy.name.clone(), sql.to_owned());
         self.require_application_rls_policy(&policy.table)?;
-        self.save_rls_definitions(&policy.table, &definitions)?;
+        save_definitions(&store, &policy.table, &definitions)?;
+        self.note_subquery_policy(&decoded);
         self.inner.rls_policies.write().insert(
             (policy.table.clone(), policy.name.clone()),
             Arc::new(decoded),
         );
-        Ok(())
+        self.publish_definition(&policy.table)
     }
 
     pub(super) fn remove_rls_policy(&self, table: &str, name: &str) -> RedDBResult<bool> {
         self.check_rls_ddl()?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        let mut definitions = self.stored_rls_definitions(table)?;
+        let mut definitions = stored_definitions(&store, table)?;
         if definitions.remove(name).is_none() {
             return Ok(false);
         }
-        self.save_rls_definitions(table, &definitions)?;
+        save_definitions(&store, table, &definitions)?;
         self.inner
             .rls_policies
             .write()
             .remove(&(table.to_owned(), name.to_owned()));
+        self.publish_definition(table)?;
         Ok(true)
     }
 
@@ -128,6 +99,35 @@ impl RedDBRuntime {
         self.invalidate_result_cache();
         Ok(())
     }
+}
+
+pub(super) fn stored_definitions(
+    store: &crate::storage::UnifiedStore,
+    table: &str,
+) -> RedDBResult<BTreeMap<String, String>> {
+    match store.try_get_storage_metadata(&definitions_key(table))? {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Text(encoded)) => ::serde_json::from_str(&encoded)
+            .map_err(|_| RedDBError::Internal(format!("invalid row policy catalog for {table}"))),
+        _ => Err(RedDBError::Internal(format!(
+            "invalid row policy catalog for {table}"
+        ))),
+    }
+}
+
+pub(super) fn save_definitions(
+    store: &crate::storage::UnifiedStore,
+    table: &str,
+    definitions: &BTreeMap<String, String>,
+) -> RedDBResult<()> {
+    let encoded = ::serde_json::to_string(definitions)
+        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    store.try_set_storage_metadata(
+        &definitions_key(table),
+        &crate::serde_json::Value::String(encoded),
+    )?;
+    store.sync_control_metadata()?;
+    Ok(())
 }
 
 fn decode_definition(table: &str, name: &str, source: &str) -> RedDBResult<CreatePolicyQuery> {

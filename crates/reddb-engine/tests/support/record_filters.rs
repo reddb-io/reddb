@@ -365,14 +365,17 @@ fn exact_values_and_metadata() {
         ("alphabet", "%pha%", true),
         ("abc", "a%d", false),
         ("", "%", true),
-        ("é", "__", true),
-        ("é", "_", false),
+        // `_` is one character, not one byte.
+        ("é", "__", false),
+        ("é", "_", true),
+        ("joão", "jo_o", true),
+        ("aéb", "%_b", true),
+        // A `%` in the value doesn't use up the `%` of the pattern.
+        ("50%off", "50%", true),
+        ("50%_off", "50%off", true),
+        ("a%", "a%b", false),
     ] {
-        assert_eq!(
-            like_matches(value, pattern),
-            expected,
-            "existing byte-oriented LIKE semantics"
-        );
+        assert_eq!(like_matches(value, pattern), expected, "{value} {pattern}");
     }
 }
 

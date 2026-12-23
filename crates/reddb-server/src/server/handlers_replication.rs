@@ -492,12 +492,14 @@ mod tests {
         )
         .expect("runtime");
         let primary = runtime.primary_replication().expect("primary replication");
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
         primary.register_replica("slow".to_string());
         let spool = primary
             .logical_wal_spool
             .as_ref()
             .expect("logical WAL spool");
-        for lsn in 1..=4 {
+        for lsn in opened + 1..=opened + 4 {
             spool
                 .append_with_term_and_timestamp(1, lsn, lsn, &[lsn as u8])
                 .expect("append logical WAL");

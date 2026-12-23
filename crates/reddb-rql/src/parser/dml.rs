@@ -1227,9 +1227,10 @@ impl<'a> Parser<'a> {
     // Double quotes remain string delimiters inside JSON arrays and objects.
     // At a SQL expression boundary the same token denotes a column identifier.
     fn parse_nested_json_value(&mut self) -> Result<Value, ParseError> {
-        if let Token::QuotedIdent(value) = self.peek().clone() {
+        if let Token::QuotedIdent(value) = self.peek() {
+            let text = Value::text_str(value);
             self.advance()?;
-            return Ok(Value::text(value));
+            return Ok(text);
         }
         self.parse_literal_value()
     }
@@ -1239,6 +1240,38 @@ impl<'a> Parser<'a> {
             let value = Value::text_str(text);
             self.advance()?;
             return Ok(value);
+        }
+
+        // Consume the owned payload before any token clones. Advance first
+        // so syntax and depth errors still point at the following token.
+        if matches!(self.peek(), Token::JsonLiteral(_)) {
+            let Token::JsonLiteral(raw) = self.advance()? else {
+                unreachable!("peeked a JSON literal");
+            };
+            let json_value = reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
+                ParseError::new(
+                    // F-05: render the underlying parse-error string
+                    // via `{:?}` so any user fragment serde echoed
+                    // back (unexpected character, key text, …) is
+                    // Debug-escaped before reaching the downstream
+                    // JSON / audit / log / gRPC sinks.
+                    format!("invalid JSON object literal: {:?}", err.to_string()),
+                    self.position(),
+                )
+            })?;
+            json_literal_depth_check(&json_value)
+                .map_err(|err| ParseError::new(err, self.position()))?;
+            let canonical = reddb_types::serde_json::Value::from(json_value);
+            let bytes = reddb_types::json::to_vec(&canonical).map_err(|err| {
+                ParseError::new(
+                    // F-05: escape the encoder error via `{:?}` so any
+                    // user fragment it carries cannot smuggle control
+                    // bytes through downstream serialization sinks.
+                    format!("failed to encode JSON literal: {:?}", err.to_string()),
+                    self.position(),
+                )
+            })?;
+            return Ok(Value::Json(bytes));
         }
 
         // Recognize PASSWORD('plaintext') and SECRET('plaintext') as
@@ -1280,38 +1313,6 @@ impl<'a> Parser<'a> {
         }
 
         match self.peek().clone() {
-            Token::JsonLiteral(raw) => {
-                // The lexer already validated brace balance and the
-                // 16 MiB payload ceiling. Parse the raw text into a
-                // canonical JsonValue then re-encode via `to_vec` so
-                // the on-disk bytes match the quoted form.
-                self.advance()?;
-                let json_value =
-                    reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
-                        ParseError::new(
-                            // F-05: render the underlying parse-error string
-                            // via `{:?}` so any user fragment serde echoed
-                            // back (unexpected character, key text, …) is
-                            // Debug-escaped before reaching the downstream
-                            // JSON / audit / log / gRPC sinks.
-                            format!("invalid JSON object literal: {:?}", err.to_string()),
-                            self.position(),
-                        )
-                    })?;
-                json_literal_depth_check(&json_value)
-                    .map_err(|err| ParseError::new(err, self.position()))?;
-                let canonical = reddb_types::serde_json::Value::from(json_value);
-                let bytes = reddb_types::json::to_vec(&canonical).map_err(|err| {
-                    ParseError::new(
-                        // F-05: escape the encoder error via `{:?}` so any
-                        // user fragment it carries cannot smuggle control
-                        // bytes through downstream serialization sinks.
-                        format!("failed to encode JSON literal: {:?}", err.to_string()),
-                        self.position(),
-                    )
-                })?;
-                Ok(Value::Json(bytes))
-            }
             Token::Minus | Token::Dash | Token::Plus => {
                 let negative = !matches!(self.peek(), Token::Plus);
                 self.advance()?;
@@ -2298,6 +2299,101 @@ mod tests {
             .parse_literal_value()
             .expect_err("non literal should fail");
         assert!(err.to_string().contains("expected"));
+    }
+
+    #[test]
+    fn b147h_json_literals_preserve_values_expressions_and_offsets() {
+        let inputs = [
+            (r#"{ }"#, r#"{}"#),
+            (r#"{"x":1,"x":2}"#, r#"{"x":2}"#),
+            (
+                r#"{ "café" : [true, null, {"x":"λ"}] }"#,
+                r#"{"café":[true,null,{"x":"λ"}]}"#,
+            ),
+            (r#"{"n":9007199254740993}"#, r#"{"n":9007199254740993}"#),
+        ];
+        let rows = inputs.map(|(raw, _)| format!("({raw})")).join(",\n");
+        let sql = format!("INSERT INTO docs DOCUMENT VALUES {rows} RETURNING *");
+        let query = insert(&sql);
+        assert_eq!(query.values.len(), inputs.len());
+        assert_eq!(query.value_exprs.len(), inputs.len());
+        for (i, (raw, canonical)) in inputs.iter().enumerate() {
+            let expected = Value::Json(canonical.as_bytes().to_vec());
+            assert_eq!(query.values[i], [expected.clone()]);
+            let [Expr::Literal { value, span }] = query.value_exprs[i].as_slice() else {
+                panic!("missing document expression");
+            };
+            assert_eq!(value, &expected);
+            assert_eq!(
+                &sql[span.start.offset as usize..span.end.offset as usize],
+                *raw
+            );
+        }
+    }
+
+    #[test]
+    fn b147h_json_errors_keep_next_token_position_and_message() {
+        let nested = format!(r#"{{"x":{}0{}}}"#, "[".repeat(128), "]".repeat(128));
+        for raw in [r#"{"é":?}"#, r#"{"x":1e}"#, &nested] {
+            let sql = format!("INSERT INTO docs DOCUMENT VALUES ({raw}\n  )");
+            let mut parser = make_parser(&sql);
+            let err = parser.parse_insert_query().unwrap_err();
+            let cause = reddb_types::utils::json::parse_rql_literal(raw).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("invalid JSON object literal: {cause:?}")
+            );
+            assert_eq!(
+                err.position,
+                crate::lexer::Position::new(2, 3, (sql.len() - 1) as u32)
+            );
+            assert_eq!(parser.peek(), &Token::RParen);
+        }
+    }
+
+    #[test]
+    fn b147h_nested_object_and_failed_lookahead_preserve_the_cursor() {
+        let mut parser = make_parser(r#"["label", {"id": 1}], 2"#);
+        assert_eq!(
+            parser.parse_literal_value().unwrap(),
+            Value::Array(vec![
+                Value::text("label"),
+                Value::Json(br#"{"id":1}"#.to_vec())
+            ])
+        );
+        assert_eq!(parser.peek(), &Token::Comma);
+
+        // A lexer error in the following token wins even if the current
+        // object would also fail JSON validation.
+        let sql = r#"{"id":?} 'unfinished"#;
+        let mut parser = make_parser(sql);
+        let expected = make_parser(sql).advance().unwrap_err();
+        let err = parser.parse_literal_value().unwrap_err();
+        assert_eq!(err.message, expected.message);
+        assert_eq!(err.position, expected.position);
+        assert_eq!(parser.peek(), &Token::JsonLiteral(r#"{"id":?}"#.into()));
+    }
+
+    #[test]
+    fn b147h_json_limit_errors_leave_literal_at_cursor() {
+        let raw = r#"{"id":1}"#;
+        let start = crate::lexer::Position::new(1, 1, 0);
+        for (max_depth, max_tokens, expected) in [
+            (0, 1, ParseError::depth_limit("max_depth", 0, start)),
+            (1, 0, ParseError::token_limit("max_tokens", 0, start)),
+        ] {
+            let limits = crate::ParserLimits {
+                max_depth,
+                max_tokens,
+                ..Default::default()
+            };
+            let mut parser = Parser::with_limits(raw, limits).unwrap();
+            let err = parser.parse_literal_value().unwrap_err();
+            assert_eq!(err.kind, expected.kind);
+            assert_eq!(err.message, expected.message);
+            assert_eq!(err.position, start);
+            assert_eq!(parser.peek(), &Token::JsonLiteral(raw.into()));
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@
   - [DDL](/query/ddl.md)
   - [CREATE TABLE](/query/create-table.md)
   - [CREATE INDEX](/query/create-index.md)
+  - [Make Queries Fast](/query/make-queries-fast.md)
   - [Transactions & MVCC](/query/transactions.md)
   - [Views & Materialized Views](/query/views.md)
   - [Partitioning](/query/partitioning.md)
@@ -65,7 +66,7 @@
   - [Time-Series](/data-models/timeseries.md)
   - [Hypertables](/data-models/hypertables.md)
   - [Continuous Aggregates](/data-models/continuous-aggregates.md)
-  - [Partition TTL](/data-models/partition-ttl.md)
+  - [Expiry and Retention](/data-models/partition-ttl.md)
   - [Queues & Deques](/data-models/queues.md)
   - [Events](/data-models/events.md)
   - [Event Workflow](/data-models/event-workflow.md)
@@ -77,7 +78,7 @@
   - [gRPC API](/api/grpc.md)
   - [HTTP API](/api/http.md)
   - [Query Streaming Contract](/api/query-streaming.md)
-  - [Ingest API (JSON / NDJSON / WS)](/api/ingest.md)
+  - [Ingest over HTTP](/api/ingest.md)
   - [PostgreSQL Wire](/api/postgres-wire.md)
   - [MCP (AI Agents)](/api/mcp.md)
   - [ACP (ASK Sessions)](/api/acp.md)
@@ -129,9 +130,9 @@
   - [MVCC Read Resolver](/prd/mvcc-read-resolver-table-row-visibility.md)
 
 - **ADRs**
-  - [0001 — RedWire TCP Protocol](/adr/0001-redwire-tcp-protocol.md)
-  - [0006 — Tiered Blob Cache](/adr/0006-tiered-blob-cache.md)
-  - [0019 — Rid and Multi-Model Update Surface](/adr/0019-rid-and-multimodel-update-surface.md)
+  - [0001 — RedWire TCP Protocol](../../.red/adr/0001-redwire-tcp-protocol.md)
+  - [0006 — Tiered Blob Cache](../../.red/adr/0006-tiered-blob-cache.md)
+  - [0019 — Rid and Multi-Model Update Surface](../../.red/adr/0019-rid-and-multimodel-update-surface.md)
 
 - **Vector Engine**
   - [HNSW Index](/vectors/hnsw.md)
@@ -169,9 +170,10 @@
   - [Control Evidence Matrix](/compliance/control-evidence-matrix.md)
 
 - **Backup & Recovery**
-  - [CDC (Change Data Capture)](/api/http.md#cdc--change-data-capture)
+  - [Back Up and Restore](/operations/backup.md)
+  - [CDC (Change Data Capture)](/api/http.md#cdc----change-data-capture)
   - [Scheduled Backups](/api/http.md#backups)
-  - [WAL Archiving](/getting-started/configuration.md#backup--recovery-redbackup)
+  - [WAL Archiving](/getting-started/configuration.md#backup--recovery-backup-wal-cdc)
   - [Remote Backends](/deployment/backends.md)
   - [Metrics Compatibility](/operations/metrics-compatibility.md)
 
@@ -216,7 +218,7 @@
   - [Docker](/deployment/docker.md)
   - [Kubernetes and Helm](/deployment/kubernetes.md)
   - [Replication](/deployment/replication.md)
-  - [Remote Backends (S3, R2, Turso, D1)](/deployment/backends.md)
+  - [Remote Backends](/deployment/backends.md)
 
 - **Guides**
   - [Monorepo Structure](/dev/monorepo-structure.md)

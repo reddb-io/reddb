@@ -286,6 +286,12 @@ impl RowData {
         self.schema = Some(std::sync::Arc::clone(schema));
     }
 
+    /// A row of an old file: values in column order, but no column names.
+    #[cfg(feature = "full")]
+    pub(crate) fn is_positional(&self) -> bool {
+        self.named.is_none() && self.schema.is_none() && !self.columns.is_empty()
+    }
+
     /// Structural fallback for rows without a declared model. A table
     /// contract takes precedence even when its columns are key and value.
     pub fn has_kv_shape(&self) -> bool {

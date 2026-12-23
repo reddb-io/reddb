@@ -48,11 +48,11 @@ That's it. RedDB serves RedWire on port `5050`, gRPC on `55055` and
 HTTP/Web/health on `5000`, and starts an in-container ephemeral database. The
 `127.0.0.1:` prefix makes the ports reachable only from your machine.
 
-Open the admin health endpoint:
+Check that the server is up:
 
 ```bash
-curl http://127.0.0.1:5000/admin/health
-# {"ok":true,"version":"x.y.z"}
+curl http://127.0.0.1:5000/health/live
+# {"phase":"ready","status":"alive"}
 ```
 
 Run a query:
@@ -159,6 +159,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets:
       - reddb_certificate
@@ -187,13 +188,15 @@ The compose file mounts `./secrets/reddb_certificate.txt` at
 mode `0400`). The cert never lands on disk inside the container, never
 appears in `docker inspect`, and never gets baked into the image.
 
-Verify the vault is unsealed:
+Check that the vault is open. Log in with the administrator that you created:
 
 ```bash
-curl -s http://127.0.0.1:5000/admin/status \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.vault'
-# {"state":"unsealed","backend":"page-2-3","cipher":"aes-256-gcm"}
+curl -s http://127.0.0.1:5000/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username": "admin", "password": "<password>"}'
 ```
+
+If the answer has a `token`, the vault is open.
 
 ---
 
@@ -217,9 +220,10 @@ production rather than `:latest`.
       - "55055:55055"     # gRPC API / replica control plane
 ```
 
-Three standard container transports. PG wire (`--pg-bind`) and a separate
+Three standard container transports. PG wire (`--pg-bind`) and an additional
 admin port (via `RED_ADMIN_BIND`) are off by default; turn them on if you need
-them.
+them. `/admin/*` and `/metrics` also stay reachable on port 5000, so block them
+in your proxy.
 
 ```yaml
     volumes:
@@ -227,11 +231,12 @@ them.
 ```
 
 Named volume — the `.rdb` file lives at `/data/red/database.rdb`. Loss of this
-volume = total data loss unless you have backups configured.
+volume = total data loss unless you have a [backup](../operations/backup.md).
 
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -251,6 +256,7 @@ Names the secret bindings. Each named secret in this list is mounted at
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -286,8 +292,8 @@ volumes:
   reddb-data:
 ```
 
-A named volume. For backups, mount a host path or a cloud-volume CSI
-driver instead.
+A named volume. To back it up, stop the server and copy the whole volume. See
+[Back up and restore](../operations/backup.md#with-docker).
 
 ---
 
@@ -320,12 +326,17 @@ http: listening on 0.0.0.0:5000
    docker compose -f examples/docker-compose.vault.yml pull
    ```
 
-2. (Optional) take a backup first:
+2. Make a backup. Stop the server and copy the whole volume:
 
    ```bash
-   curl -X POST http://127.0.0.1:5000/admin/backup \
-     -H "Authorization: Bearer $RED_ADMIN_TOKEN"
+   docker stop -t 60 reddb-vault
+   docker run --rm --volumes-from reddb-vault:ro -v "$PWD:/backup" alpine \
+     tar -C /data -czf /backup/reddb-before-upgrade.tar.gz .
    ```
+
+   `POST /admin/backup` doesn't work here, because this database has a vault.
+   [Check the backup](../operations/backup.md#check-the-backup) before you
+   continue.
 
 3. Recreate the container:
 
@@ -337,12 +348,13 @@ http: listening on 0.0.0.0:5000
 
    ```bash
    docker compose -f examples/docker-compose.vault.yml exec reddb \
-     red doctor --bind 127.0.0.1:5000
+     red health --http --bind 127.0.0.1:5000
    ```
 
-The data file format is forward- and backward-compatible across patch
-and minor releases. Major release bumps (e.g. v1 → v2) include a
-migration note in the release notes.
+   Then log in and compare the number of rows of a few tables.
+
+Keep the copy from step 2: an older version may not open a data folder that a newer one has
+used.
 
 ### Rotate the admin token without a restart
 
@@ -356,10 +368,10 @@ NEW_TOKEN=$(curl -X POST http://127.0.0.1:5000/auth/api-keys \
 
 # Update the secret file (the tmpfs mount picks up the change)
 echo "$NEW_TOKEN" > ./secrets/reddb_admin_token.txt
-
-# Reload secrets in the running process
-docker compose -f examples/docker-compose.vault.yml kill -s SIGHUP reddb
 ```
+
+With `RED_ADMIN_TOKEN_FILE`, the new token works at once and the old one stops working,
+without a signal.
 
 ---
 
@@ -383,6 +395,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
 
@@ -399,6 +412,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
     depends_on:
@@ -484,7 +498,8 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
 
 `red health` probes the HTTP health endpoint. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds and exits `0|1|2`. See
+operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 
 ### Signal handling
@@ -493,9 +508,11 @@ operator-tunable thresholds and exits `0|1|2`. See
 |:-----------|:-----------------------------------------------------------------|
 | `SIGTERM`  | Graceful drain: stop accepting new connections, flush WAL, optionally take a final backup if `RED_BACKUP_ON_SHUTDOWN=true`, exit. Container orchestrators send this on stop. |
 | `SIGINT`   | Same as `SIGTERM`.                                               |
-| `SIGHUP`   | Reload every `*_FILE` companion env var in place. Used for token rotation. |
-| `SIGUSR1`  | Trigger a checkpoint immediately. Useful for forcing a stable state before a snapshot. |
+| `SIGHUP`   | The server keeps running and writes an audit event. New certificates and storage credentials need a restart. |
 | `SIGKILL`  | Process dies immediately. WAL replay on next start recovers any in-flight commits. |
+
+Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
+the process. For a checkpoint, call `POST /checkpoint`.
 
 The default termination grace period in the example compose file is
 30 seconds. For workloads with large WAL queues, bump it via

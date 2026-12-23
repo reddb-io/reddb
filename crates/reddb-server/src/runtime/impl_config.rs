@@ -86,14 +86,17 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::ConfigCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::ConfigCommand;
-        let is_mutation = matches!(
-            cmd,
-            ConfigCommand::Put { .. } | ConfigCommand::Rotate { .. } | ConfigCommand::Delete { .. }
-        );
-        if is_mutation && self.current_xid().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "CONFIG mutations are not supported inside an explicit transaction".to_string(),
-            ));
+        if let ConfigCommand::Put { collection, .. }
+        | ConfigCommand::Rotate { collection, .. }
+        | ConfigCommand::Delete { collection, .. } = cmd
+        {
+            if self.current_xid().is_some() && !self.vcs_is_versioned(collection)? {
+                return Err(RedDBError::InvalidOperation(
+                    "CONFIG mutations are not supported inside an explicit transaction unless \
+                     the collection is VERSIONED"
+                        .to_string(),
+                ));
+            }
         }
         // `red.config` written through the keyed CONFIG surface (`PUT
         // CONFIG red.config …`, `/v1/config/red.config/…`, the MCP config
@@ -112,6 +115,14 @@ impl RedDBRuntime {
                 value,
                 ..
             } if is_red_config_collection(collection) => {
+                // The parser keeps the single quotes of `'app.color'`, so that
+                // key would be a new one that no setting reads.
+                if key.contains('\'') {
+                    let name = key.trim_matches('\'');
+                    return Err(RedDBError::Query(format!(
+                        "invalid config key {key}: write it without single quotes, for example `SET CONFIG {name} = ...`"
+                    )));
+                }
                 self.authorize_keyed_red_config_write(key)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 Some(key.as_str())
@@ -614,7 +625,9 @@ impl RedDBRuntime {
                     if let Some(mode) =
                         crate::auth::enforcement_mode::PolicyEnforcementMode::parse(text)
                     {
-                        auth_store.set_enforcement_mode(mode);
+                        auth_store
+                            .try_set_enforcement_mode(mode)
+                            .map_err(|error| RedDBError::Query(error.to_string()))?;
                     }
                 }
             }
@@ -1571,10 +1584,12 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since(collection, key, since_lsn, max_count)
-            .into_iter()
-            .map(|event| self.policy_filter_config_watch_event(event))
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since(collection, key, since_lsn, max_count),
+        )
+        .into_iter()
+        .map(|event| self.policy_filter_config_watch_event(event))
+        .collect()
     }
 
     pub fn config_watch_events_since_prefix(
@@ -1584,10 +1599,12 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count)
-            .into_iter()
-            .map(|event| self.policy_filter_config_watch_event(event))
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
+        )
+        .into_iter()
+        .map(|event| self.policy_filter_config_watch_event(event))
+        .collect()
     }
 
     fn policy_filter_config_watch_event(

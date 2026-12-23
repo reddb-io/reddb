@@ -60,7 +60,14 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
                 assert_eq!(stats.mode_executed, "exact");
                 assert!(!stats.index_used);
                 assert_eq!(stats.approximate_distance_evaluations, 0);
-                assert_eq!(stats.exact_distance_evaluations, oracle.len() as u64);
+                // The first search reads every eligible vector and stores a
+                // compact copy. Later ones skip vectors it rules out.
+                assert!(
+                    (3..=oracle.len() as u64).contains(&stats.exact_distance_evaluations),
+                    "{query}: {} of {}",
+                    stats.exact_distance_evaluations,
+                    oracle.len()
+                );
                 assert_eq!(stats.peak_topk_entries, 3);
             }
         }

@@ -922,9 +922,7 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                partial_top_k(&mut hits, *limit, |a, b| {
-                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                partial_top_k(&mut hits, *limit, compare_spatial_hits);
 
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
@@ -995,7 +993,7 @@ impl RedDBRuntime {
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
                 let mut geo_values_seen = 0usize;
-                for entity in &entities {
+                for entity in entities_by_id(&entities) {
                     if count >= *limit {
                         break;
                     }
@@ -1061,7 +1059,7 @@ impl RedDBRuntime {
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
-                for entity in &entities {
+                for entity in entities_by_id(&entities) {
                     if count >= *limit {
                         break;
                     }
@@ -1125,9 +1123,7 @@ impl RedDBRuntime {
                         hits.push((entity.id.raw(), dist));
                     }
                 }
-                partial_top_k(&mut hits, *k, |a, b| {
-                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                partial_top_k(&mut hits, *k, compare_spatial_hits);
 
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
@@ -1158,6 +1154,29 @@ impl RedDBRuntime {
             }
         }
     }
+}
+
+/// Ascending distance, with an incomputable (NaN) distance after every real one.
+fn compare_distance_km(left: f64, right: f64) -> Ordering {
+    left.is_nan()
+        .cmp(&right.is_nan())
+        .then_with(|| left.total_cmp(&right))
+}
+
+/// Order of `(entity_id, distance_km)` hits: distance, then entity id. The id
+/// decides ties because the full scan and the H3 route read rows in different
+/// orders, and a tie at the `K` or `LIMIT` edge decides which row is returned.
+fn compare_spatial_hits(left: &(u64, f64), right: &(u64, f64)) -> Ordering {
+    compare_distance_km(left.1, right.1).then_with(|| left.0.cmp(&right.0))
+}
+
+/// Entities in ascending id order, for spatial commands without a distance.
+/// Scan order is not usable: a writable segment iterates a hash map, so a
+/// `LIMIT` over it would keep a different set of rows on each route.
+fn entities_by_id(entities: &[UnifiedEntity]) -> Vec<&UnifiedEntity> {
+    let mut ordered: Vec<&UnifiedEntity> = entities.iter().collect();
+    ordered.sort_by_cached_key(|entity| entity.id.raw());
+    ordered
 }
 
 /// Keep the top `k` items under `cmp` without a full sort when it pays off.
@@ -1491,6 +1510,18 @@ fn scan_collection_with_candidates(
     out
 }
 
+/// Current postings and page envelopes cannot prove the absence of an
+/// older visible version. Also check for writes since an autocommit frame
+/// captured its snapshot, including those racing candidate collection.
+fn spatial_snapshot_requires_scan(collection: &str) -> bool {
+    super::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+        super::dml_target_scan::snapshot_requires_index_fallback_for(&ctx, collection)
+            || ctx
+                .manager
+                .real_writer_of_began_after(&ctx.snapshot, collection)
+    })
+}
+
 /// Like [`scan_collection_with_candidates`], falling back to the Lazy 32-Byte
 /// 8-Sided Convex Geo Page-Envelope cache on paged `CollectionModel::Document`
 /// collections when no H3 secondary index is registered (`candidates.is_none()`).
@@ -1502,7 +1533,7 @@ fn scan_collection_with_geo_fallback(
     candidates: &Option<std::collections::HashSet<u64>>,
     region: Option<crate::storage::geo_envelope::GeoQueryRegion>,
 ) -> Vec<UnifiedEntity> {
-    if candidates.is_none() {
+    if candidates.is_none() && !spatial_snapshot_requires_scan(collection) {
         if let (Some(region), Some(manager)) = (region, store.get_collection(collection)) {
             let snapshot = crate::runtime::impl_core::capture_current_snapshot();
             let mut out = Vec::new();
@@ -1522,7 +1553,9 @@ fn scan_collection_with_geo_fallback(
                     },
                 )
             {
-                return out;
+                if !spatial_snapshot_requires_scan(collection) {
+                    return out;
+                }
             }
         }
     }
@@ -1623,6 +1656,14 @@ impl RedDBRuntime {
     /// Resolution of the H3 index registered on `(collection, column)`, if
     /// the column is covered by one. `None` for any other (or no) index.
     fn h3_index_resolution(&self, collection: &str, column: &str) -> Option<u8> {
+        if spatial_snapshot_requires_scan(collection)
+            || !self
+                .inner
+                .index_store
+                .collection_indexes_queryable(collection)
+        {
+            return None;
+        }
         match self
             .inner
             .index_store
@@ -1646,14 +1687,6 @@ impl RedDBRuntime {
         filter: &reddb_rql::ast::Filter,
     ) -> Option<Vec<EntityId>> {
         use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
-
-        if !self
-            .inner
-            .index_store
-            .collection_indexes_queryable(table_name)
-        {
-            return None;
-        }
 
         fn literal_f64(expr: &Expr) -> Option<f64> {
             match expr {
@@ -1754,22 +1787,7 @@ impl RedDBRuntime {
                 );
                 (column.as_str(), cells)
             };
-            if cells.is_empty() {
-                return None;
-            }
-            let keys: Vec<_> = cells
-                .iter()
-                .filter_map(|c| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*c)))
-                .collect();
-            if keys.is_empty() {
-                return None;
-            }
-            let mut ids = rt.inner.index_store.sorted.in_lookup_limited(
-                table_name,
-                column,
-                &keys,
-                usize::MAX,
-            )?;
+            let mut ids = rt.h3_postings(table_name, column, &cells)?;
             ids.sort_unstable();
             ids.dedup();
             Some(ids)
@@ -1801,25 +1819,41 @@ impl RedDBRuntime {
     /// Map a set of H3 cell ids to the entity ids stored under them in the
     /// disk B-tree (sorted) index via per-cell point lookups. `None` when no
     /// cells were supplied or the column has no sorted index entry.
-    fn h3_cell_candidate_ids(
-        &self,
-        collection: &str,
-        column: &str,
-        cells: &[u64],
-    ) -> Option<std::collections::HashSet<u64>> {
-        if cells.is_empty() {
+    fn h3_postings(&self, collection: &str, column: &str, cells: &[u64]) -> Option<Vec<EntityId>> {
+        let indexes = &self.inner.index_store;
+        let generation = indexes.indexed_mutation_generation_for(collection);
+        if cells.is_empty()
+            || indexes.indexed_mutation_active_for(collection)
+            || indexes.has_pending_insert_publications(collection)
+        {
             return None;
         }
         let keys: Vec<_> = cells
             .iter()
             .filter_map(|c| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*c)))
             .collect();
-        let ids = self.inner.index_store.sorted.in_lookup_limited(
-            collection,
-            column,
-            &keys,
-            usize::MAX,
-        )?;
+        if keys.is_empty() {
+            return None;
+        }
+        let ids = indexes
+            .sorted
+            .in_lookup_limited(collection, column, &keys, usize::MAX)?;
+        if indexes.indexed_mutation_active_for(collection)
+            || generation != indexes.indexed_mutation_generation_for(collection)
+            || spatial_snapshot_requires_scan(collection)
+        {
+            return None;
+        }
+        Some(ids)
+    }
+
+    fn h3_cell_candidate_ids(
+        &self,
+        collection: &str,
+        column: &str,
+        cells: &[u64],
+    ) -> Option<std::collections::HashSet<u64>> {
+        let ids = self.h3_postings(collection, column, cells)?;
         Some(ids.into_iter().map(|id| id.raw()).collect())
     }
 
@@ -1886,11 +1920,12 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Ring-expansion candidate ids for a NEAREST-K query. Expands the cover
-    /// outward until the K-th nearest candidate is provably closer than any
-    /// point in an unscanned cell, returning that superset. `None` (→ full
-    /// scan) when the column has no H3 index, the centre is un-encodable, or
-    /// the proof is not reached within the ring cap (e.g. fewer than K rows).
+    /// Candidate ids for a NEAREST-K query: a superset of every row at most as
+    /// far as the K-th nearest one, ties at that distance included. Expands
+    /// rings until K rows are found, then covers their K-th distance exactly as
+    /// a RADIUS query would. `None` (→ full scan) when the column has no H3
+    /// index, the centre is un-encodable, or the cover exceeds the ring cap
+    /// (e.g. fewer than K rows).
     fn h3_nearest_candidate_ids(
         &self,
         collection: &str,
@@ -1907,17 +1942,16 @@ impl RedDBRuntime {
         if center == 0 {
             return None;
         }
-        let edge_km = crate::geo::h3::edge_length_km(resolution).max(f64::MIN_POSITIVE);
         // Bound the expansion so an index holding fewer than K points cannot
         // loop forever; past the cap the exact full scan takes over.
         const MAX_RING: u32 = 64;
         let store = self.inner.db.snapshot().store();
-        for r in 0..=MAX_RING {
-            let cells = crate::geo::h3::grid_disk(center, r);
-            let Some(ids) = self.h3_cell_candidate_ids(collection, column, &cells) else {
-                continue;
-            };
+        let mut ring = 0;
+        while ring <= MAX_RING {
+            let cells = crate::geo::h3::grid_disk(center, ring);
+            let ids = self.h3_cell_candidate_ids(collection, column, &cells)?;
             if ids.len() < k {
+                ring += 1;
                 continue;
             }
             let candidates = Some(ids);
@@ -1930,21 +1964,18 @@ impl RedDBRuntime {
                     })
                     .collect();
             if dists.len() < k {
+                ring += 1;
                 continue;
             }
-            dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let d_k = dists[k - 1];
-            // A point in any unscanned cell (grid distance > r) lies at least
-            // `edge_km * (√3·r − 1)` from the centre, since one grid step spans
-            // the hexagon short diagonal `√3 · edge`. `r * edge_km` is well
-            // below that, so it is a conservative lower bound — and the ~1.73×
-            // slack is also what covers `edge_km` being the resolution's
-            // *average* edge rather than its smallest. Once the bound meets or
-            // exceeds the current K-th distance, the cover is a proven superset
-            // of the true nearest-K.
-            if f64::from(r) * edge_km >= d_k {
+            let (_, d_k, _) =
+                dists.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
+            // The K-th distance can only shrink as the ring grows, so the ring
+            // that covers it now also covers the final answer.
+            let cover = crate::geo::h3::radius_cover_ring(*d_k, resolution)?;
+            if ring >= cover {
                 return candidates;
             }
+            ring = cover;
         }
         None
     }
@@ -1953,6 +1984,173 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod spatial_cold_reopen_tests {
     use super::*;
+
+    const BBOX: &str =
+        "SEARCH SPATIAL BBOX -23.44 -46.49 -23.40 -46.45 COLLECTION places COLUMN loc";
+    const RADIUS: &str = "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places COLUMN loc";
+    const NEAREST: &str = "SEARCH SPATIAL NEAREST -23.42 -46.47 K 3 COLLECTION places COLUMN loc";
+    const POLYGON: &str = "SEARCH SPATIAL WITHIN POLYGON ((-23.44 -46.49), (-23.40 -46.49), (-23.40 -46.45), (-23.44 -46.45)) COLLECTION places COLUMN loc";
+    const SQL: &str =
+        "SELECT doc_id FROM places WHERE GEO_DISTANCE(loc, -23.42, -46.47) < 2.0 ORDER BY doc_id";
+
+    fn spatial_ids(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
+        let column = if sql == SQL { "doc_id" } else { "entity_id" };
+        let mut ids = rt
+            .execute_query(sql)
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|row| row.get(column).unwrap().to_string())
+            .collect::<Vec<_>>();
+        if sql != NEAREST {
+            ids.sort_unstable();
+        }
+        ids
+    }
+
+    fn seed_places(rt: &RedDBRuntime) {
+        rt.execute_query("CREATE DOCUMENT places").unwrap();
+        let docs = (0..14)
+            .map(|i| {
+                let lat = if i < 7 {
+                    -23.42 + i as f64 * 0.001
+                } else {
+                    35.68
+                };
+                format!(r#"({{"doc_id":{i},"loc":{{"lat":{lat},"lon":-46.47}}}})"#)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES {docs}"))
+            .unwrap();
+        rt.execute_query("CREATE INDEX places_loc ON places (loc) USING H3 (7)")
+            .unwrap();
+    }
+
+    fn b168a_check_snapshot(paged: bool) {
+        use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = if paged {
+            let opts = RedDBOptions::persistent(dir.path().join("spatial.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0);
+            {
+                let seed = RedDBRuntime::with_options(opts.clone()).unwrap();
+                seed_places(&seed);
+                seed.checkpoint().unwrap();
+            }
+            RedDBRuntime::with_options(opts).unwrap()
+        } else {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            seed_places(&rt);
+            rt
+        };
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        let manager = rt.db().store().get_collection("places").unwrap();
+        assert_eq!(manager.has_backing(), paged);
+        if paged {
+            assert!(manager.scan(None, |_| true).is_empty());
+        }
+        let queries = [BBOX, RADIUS, NEAREST, POLYGON, SQL];
+        let read = || queries.map(|sql| spatial_ids(&rt, sql));
+        let previous = current_connection_id();
+        set_current_connection_id(20);
+        // A normal statement can still prune all seven out-of-window points.
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(BBOX)).unwrap();
+        {
+            let _guards = frame.install(&rt);
+            assert_eq!(
+                rt.h3_bbox_candidate_ids("places", "loc", -23.44, -46.49, -23.40, -46.45)
+                    .unwrap()
+                    .len(),
+                7
+            );
+            assert!(rt
+                .h3_radius_candidate_ids("places", "loc", -23.42, -46.47, 2.0)
+                .is_some());
+            assert!(rt
+                .h3_nearest_candidate_ids("places", "loc", -23.42, -46.47, 3)
+                .is_some());
+        }
+        rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        let before = read();
+        assert_eq!(before.each_ref().map(Vec::len), [7, 7, 3, 7, 7]);
+
+        set_current_connection_id(10);
+        rt.execute_query("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0")
+            .unwrap();
+        rt.execute_query("DELETE FROM places WHERE doc_id = 1")
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#).unwrap();
+        if paged {
+            assert!(
+                !manager.scan(None, |_| true).is_empty(),
+                "expected a resident overlay"
+            );
+        }
+        let current = read();
+        assert_eq!(current.each_ref().map(Vec::len), [6, 6, 3, 6, 6]);
+        assert_ne!(current[2], before[2]);
+
+        set_current_connection_id(20);
+        assert_eq!(read(), before, "repeatable read, paged={paged}");
+        rt.execute_query("COMMIT").unwrap();
+        assert_eq!(read(), current, "fresh snapshot, paged={paged}");
+        // An autocommit reader may also race a publication after snapshot capture.
+        {
+            let _guards = frame.install(&rt);
+            assert!(rt
+                .h3_bbox_candidate_ids("places", "loc", -23.44, -46.49, -23.40, -46.45)
+                .is_none());
+            let reddb_rql::ast::QueryExpr::Table(query) =
+                reddb_rql::modes::parse_multi(SQL).unwrap()
+            else {
+                panic!("expected a table query");
+            };
+            assert!(rt
+                .existing_h3_filter_candidate_ids(
+                    "places",
+                    "places",
+                    query.filter.as_ref().unwrap()
+                )
+                .is_none());
+        }
+        set_current_connection_id(previous);
+    }
+
+    #[test]
+    fn spatial_hits_order_by_distance_then_id_with_nan_last() {
+        // An antipodal pair can round to a NaN distance, of either sign.
+        let mut hits = vec![
+            (1, -f64::NAN),
+            (9, 2.0),
+            (2, f64::NAN),
+            (8, 0.5),
+            (3, 2.0),
+            (4, 0.0),
+        ];
+        partial_top_k(&mut hits, 6, compare_spatial_hits);
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.0).collect();
+        assert_eq!(ids[..4], [4, 8, 3, 9]);
+        assert!(hits[4].1.is_nan() && hits[5].1.is_nan());
+    }
+
+    #[test]
+    fn b168a_h3_repeatable_read_resident() {
+        b168a_check_snapshot(false);
+    }
+
+    #[test]
+    fn b168a_h3_repeatable_read_paged_overlay() {
+        b168a_check_snapshot(true);
+    }
 
     #[test]
     fn spatial_bbox_nearest_and_h3_cover_all_paged_rows_after_cold_reopen() {

@@ -181,7 +181,7 @@ reuses the vector pipeline for image similarity.
 (#1275), so you can filter rows by detected label:
 
 ```sql
-SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person')
+SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person') = true;
 ```
 
 ---

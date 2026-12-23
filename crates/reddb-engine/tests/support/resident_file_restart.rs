@@ -26,10 +26,16 @@ fn collection(entity: &UnifiedEntity) -> String {
     format!("model_{}", entity.id.raw())
 }
 
-fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>) -> Result<u32, StoreError> {
+fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>, dropped: usize) -> Result<u32, StoreError> {
     let expected = entities();
-    assert_eq!(store.collection_names()?.len(), expected.len() + 1);
-    for entity in &expected {
+    let names = store.collection_names()?;
+    assert_eq!(names.len(), expected.len() + 1 - dropped);
+    assert!(names.iter().any(|name| name == "empty"));
+    for entity in &expected[..dropped] {
+        assert!(!names.contains(&collection(entity)));
+        assert!(store.get(&collection(entity), entity.id)?.is_none());
+    }
+    for entity in &expected[dropped..] {
         let (found, found_metadata) = store
             .get(&collection(entity), entity.id)?
             .expect("fixture model");
@@ -38,7 +44,7 @@ fn verify<F: VfsFile>(store: &EmbeddedResidentStore<F>) -> Result<u32, StoreErro
             serialize_entity_record(entity, Some(&metadata()), 12),
         );
     }
-    Ok(u32::try_from(expected.len()).expect("fixture count fits u32"))
+    Ok(u32::try_from(expected.len() - dropped).expect("fixture count fits u32"))
 }
 
 pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
@@ -72,7 +78,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
             store.checkpoint()?;
         }
         1 => {
-            verify(&store)?;
+            verify(&store, 0)?;
             let actions: Vec<_> = entities()
                 .into_iter()
                 .take(2)
@@ -89,7 +95,23 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
             result?;
         }
         2 => {
-            verify(&store)?;
+            // The host flushed the V3 frame before reporting the error.
+            // Both drops must have replayed. Restore the fixtures for the
+            // subsequent delete/reinsert and checkpoint round trip.
+            verify(&store, 2)?;
+            let restore: Vec<_> = entities()
+                .iter()
+                .take(2)
+                .map(|entity| {
+                    StoreWalAction::upsert_entity(
+                        &collection(entity),
+                        entity,
+                        Some(&metadata()),
+                        12,
+                    )
+                })
+                .collect();
+            store.publish_actions(&restore)?;
             let entity = entities().into_iter().next().expect("fixture entity");
             store.publish_actions(&[
                 StoreWalAction::DeleteEntityRecord {
@@ -107,5 +129,5 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
             ))
         }
     }
-    verify(&store)
+    verify(&store, 0)
 }

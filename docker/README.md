@@ -1,10 +1,30 @@
 # RedDB container builds
 
-The default server stays on glibc. GHCR packages the GNU server and the static
-musl client from the same release matrix. The client retains its command path
-and arguments. The musl server is experimental. See the
-[paired v1.61.1 benchmarks](../bench/results/server-libc-1.61.1/README.md)
-for results and manual rerun instructions.
+The published server and client images package static musl binaries from the
+release matrix on `distroless/static`. That base has no libc or OpenSSL
+packages, so vulnerabilities in the Debian ones do not reach these images.
+`Dockerfile.release` builds the same server on glibc for comparisons.
+
+## Static and glibc servers
+
+On the v1.62.23 release binaries, static musl changed these results relative to
+glibc (median of 12 paired blocks per architecture):
+
+| Measurement | AMD64 | ARM64 |
+| --- | ---: | ---: |
+| Inserts/s, 1 connection | -2.8% | +0.5% |
+| Point reads/s, 1 connection | -4.1% | +1.6% |
+| Point reads/s, 4 connections | -1.4% | +0.7% |
+| 90% reads, 10% inserts, 4 connections | -1.7% | +0.6% |
+| Server CPU time | +10.9% | -3.9% |
+| Peak memory | -3.2% | -5.0% |
+
+All 72 restarts kept the expected rows. TLS, authentication, replication and
+large datasets were not measured. [This run](https://github.com/reddb-io/reddb/actions/runs/51144503614)
+used the method described in the
+[v1.61.1 comparison](../bench/results/server-libc-1.61.1/README.md), which
+favored glibc by a wider margin. Repeat it with
+`gh workflow run ci.yml -f server_libc=true`.
 
 ## Compare release builds
 
@@ -40,10 +60,26 @@ python3 scripts/check_images.py ghcr.io/reddb-io/reddb:1.61.0 ghcr.io/reddb-io/r
 
 Without arguments, the command checks both stable `latest` tags. The manual
 **Published image sizes and vulnerabilities** workflow runs the same check.
-There is no schedule. After publication, Actions checks the exact signed index
-digest. A failing scan does not roll back published tags.
+There is no schedule.
 
-The release also measures the actual x86_64 static server artifact in `artifact-sizes.md`.\nThe summary lists the sum of compressed layer sizes for a cold pull and the
+A release pushes each image as `candidate-<commit>` and scans that exact digest
+on every platform. The server candidate must also boot and keep its data across
+a restart. Only then does Actions sign the digest and point the version and
+`latest` tags to it. A failed check leaves those tags where they were. The
+candidate tag stays in GHCR for investigation and is not a supported release.
+
+A `build_only=true` release run does the same boot test and scans before the
+release is tagged, on images built and kept on the runner. To scan local images
+yourself, name the platform each file must contain:
+
+```sh
+docker buildx build --platform linux/amd64 --provenance=false \
+  -f docker/Dockerfile.musl --output type=docker,dest=server.tar .
+python3 scripts/check_images.py linux/amd64=server.tar
+```
+
+The release also measures the actual x86_64 static server artifact in `artifact-sizes.md`.
+The summary lists the sum of compressed layer sizes for a cold pull and the
 local Docker Engine size for each Linux manifest. Neither measures incremental
 bandwidth when layers are shared. The local size warning defaults to 100 MiB
 and honors `IMAGE_LIMIT_MIB`. The local `make image-size` target measures a

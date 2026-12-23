@@ -31,8 +31,7 @@ use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Projection};
 use reddb_rql::sql_lowering::{
-    effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-    effective_table_projections,
+    effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
 use reddb_types::Value;
 use std::sync::Arc;
@@ -116,7 +115,7 @@ pub(super) fn try_execute_pushdown_aggregate(
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
 
-    let compiled_filter = effective_table_filter(query)
+    let compiled_filter = super::bound_table_filter(db, query)
         .as_ref()
         .map(|f| CompiledEntityFilter::compile(f, table_name, table_alias));
     if compiled_filter

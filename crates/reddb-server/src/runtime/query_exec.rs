@@ -38,10 +38,10 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter,
     evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
     extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
-    try_hash_eq_lookup,
+    hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
-pub(crate) use indexed_scan::try_sorted_index_lookup;
+pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
 pub(super) use json_writers::execute_runtime_serialize_single_entity;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
@@ -234,18 +234,35 @@ fn execute_runtime_table_query_materialized_with_exists(
         })
         && !is_universal_query_source(&query.table)
     {
-        if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
+        // `deep.rid = N` is a condition on a field of the document.
+        if let Some(entity_id) = extract_point_entity_id(&effective_filter)
+            .and_then(|_| extract_point_entity_id(&bound_table_filter(db, query)))
+        {
             if let Some(entity) =
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
                     .filter(|entity| db.entity_visible_at_read(&query.table, entity))
             {
-                let json = execute_runtime_serialize_single_entity(&entity);
+                // Before either form of the row exists. Neither is built by
+                // the scan, which masks its own rows.
+                let schema = db
+                    .store()
+                    .get_collection(&query.table)
+                    .and_then(|manager| manager.column_schema());
+                let entity = super::masking::mask_entity_owned(
+                    &query.table,
+                    entity,
+                    schema.as_deref().map(Vec::as_slice),
+                );
                 // Honor explicit column projections on the fast
                 // entity-id path; the bare-`from_entity` materialiser
                 // only emits the lean envelope, so an explicitly named
                 // column would otherwise come back missing.
                 let explicit_cols = extract_select_column_names(&effective_projections);
-                let records: Vec<UnifiedRecord> = if explicit_cols.is_empty() {
+                let whole_row = selects_whole_row(&effective_projections);
+                // This text has every column of the row, so it answers only
+                // `SELECT *`. gRPC sends it instead of the records.
+                let json = whole_row.then(|| execute_runtime_serialize_single_entity(&entity));
+                let mut records: Vec<UnifiedRecord> = if explicit_cols.is_empty() {
                     runtime_table_record_from_entity(entity)
                         .into_iter()
                         .collect()
@@ -257,7 +274,34 @@ fn execute_runtime_table_query_materialized_with_exists(
                     .into_iter()
                     .collect()
                 };
+                // A new name or a path inside a value is not in the row itself.
+                let document_path =
+                    table::runtime_projections_use_document_path(&effective_projections, query);
+                if document_path
+                    || (explicit_cols.is_empty() && !whole_row)
+                    || effective_projections.iter().any(|projection| {
+                        matches!(
+                            projection,
+                            Projection::Alias(..) | Projection::Field(_, Some(_))
+                        )
+                    })
+                {
+                    for record in &mut records {
+                        *record = super::join_filter::project_runtime_record_with_db(
+                            Some(db),
+                            record,
+                            &effective_projections,
+                            Some(query.table.as_str()),
+                            Some(query.alias.as_deref().unwrap_or(&query.table)),
+                            document_path,
+                            false,
+                        )?;
+                    }
+                }
                 let columns = projected_columns(&records, &effective_projections);
+                if !whole_row {
+                    keep_named_columns(query, &mut records, &columns);
+                }
                 return Ok(UnifiedResult {
                     columns,
                     records,
@@ -265,7 +309,7 @@ fn execute_runtime_table_query_materialized_with_exists(
                         rows_scanned: 1,
                         ..Default::default()
                     },
-                    pre_serialized_json: Some(json),
+                    pre_serialized_json: json,
                 });
             }
             return Ok(UnifiedResult::default());
@@ -309,6 +353,16 @@ fn execute_runtime_table_query_materialized_with_exists(
         crate::runtime::sessionize::apply(&mut records, contract.as_deref(), clause)?;
     }
     let columns = projected_columns(&records, &effective_projections);
+    if !selects_whole_row(&effective_projections) {
+        if query.sessionize.is_some() {
+            // Added to every row, named or not.
+            let mut kept = columns.clone();
+            kept.push(crate::runtime::sessionize::SESSION_ID_COLUMN.to_string());
+            keep_named_columns(query, &mut records, &kept);
+        } else {
+            keep_named_columns(query, &mut records, &columns);
+        }
+    }
 
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
@@ -334,6 +388,113 @@ fn execute_runtime_table_query_materialized_with_exists(
         },
         pre_serialized_json: None,
     })
+}
+
+fn selects_whole_row(projections: &[Projection]) -> bool {
+    projections.is_empty()
+        || projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::All))
+}
+
+/// Leaves in each record only what the statement names, and what the server
+/// itself says about the row.
+///
+/// Some reads build the whole row, also for a statement that names columns.
+/// The rights were checked for those columns alone, and what is left in a
+/// record can reach the caller: gRPC sends every field, HTTP the ones that
+/// look like the server's, and `SELECT *` from a CTE makes columns of them.
+fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns: &[String]) {
+    // The server's own value can also be found under these names, unless the
+    // row has a field of that name.
+    const ALIASES: [(&str, &str); 5] = [
+        ("collection", "rcollection"),
+        ("kind", "rkind"),
+        ("tenant", "rtenant"),
+        ("created_at", "rcreated_at"),
+        ("updated_at", "rupdated_at"),
+    ];
+    let named = |name: &str| columns.iter().any(|column| column == name);
+    // `rtenant` repeats a field of the row, which can be a denied one.
+    let hides_tenant = super::authz::denied_columns::hides_tenant;
+    let universal = is_universal_query_source(&query.table);
+    let mut hide_tenant = !universal && hides_tenant(&query.table);
+    let mut hidden_tenants: HashMap<String, bool> = HashMap::new();
+    // The rows of a scan mostly share one list of names: look at it once.
+    let mut checked: Option<(Arc<Vec<Arc<str>>>, Vec<(usize, usize)>)> = None;
+    for record in records {
+        if universal {
+            hide_tenant = match record.get("rcollection") {
+                Some(Value::Text(collection)) => *hidden_tenants
+                    .entry(collection.to_string())
+                    .or_insert_with_key(|collection| hides_tenant(collection)),
+                _ => true,
+            };
+        }
+        let shared = record
+            .overflow()
+            .is_none_or(HashMap::is_empty)
+            .then(|| record.columnar_schema().cloned())
+            .flatten();
+        if let (Some(names), Some((known, aliases)), false) = (&shared, &checked, hide_tenant) {
+            let values = record.schema_values();
+            if Arc::ptr_eq(names, known)
+                && aliases
+                    .iter()
+                    .all(|(alias, own)| values.get(*alias) == values.get(*own))
+            {
+                continue;
+            }
+        }
+
+        let kind = match record.get("rkind") {
+            Some(Value::Text(kind)) => Some(kind.to_string()),
+            _ => None,
+        };
+        let graph = matches!(kind.as_deref(), Some("node" | "edge"));
+        // Removed after the loop: an alias needs the server's own value, and
+        // the names come in any order.
+        let mut unnamed = Vec::new();
+        for name in record.column_names() {
+            if named(&name) {
+                continue;
+            }
+            let own = ALIASES.iter().find(|(alias, _)| *alias == &*name);
+            let keep = match &*name {
+                "rid" => true,
+                "rtenant" | "tenant" if hide_tenant => false,
+                "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at" => {
+                    kind.is_some()
+                }
+                "red_entity_type" | "red_capabilities" => graph || kind.is_none(),
+                "red_collection" | "red_kind" | "red_sequence_id" => kind.is_none(),
+                _ => match own.and_then(|(_, own)| record.get(own)).cloned() {
+                    Some(value) => {
+                        if record.get(&name) != Some(&value) {
+                            record.set(&name, value);
+                        }
+                        true
+                    }
+                    None => false,
+                },
+            };
+            if !keep {
+                unnamed.push(name);
+            }
+        }
+        for name in &unnamed {
+            record.remove_column(name);
+        }
+        if let (Some(names), true) = (shared, unnamed.is_empty()) {
+            let place = |name: &str| names.iter().rposition(|known| &**known == name);
+            let aliases = ALIASES
+                .iter()
+                .filter(|(alias, _)| !named(alias))
+                .filter_map(|(alias, own)| Some((place(alias)?, place(own)?)))
+                .collect();
+            checked = Some((names, aliases));
+        }
+    }
 }
 
 fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
@@ -397,7 +558,7 @@ fn is_projection_function(name: &str) -> bool {
             name.as_str(),
             "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
                 | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
-                | "__COLLATE_C" | "ILIKE"
+                | "__COLLATE_C" | "LIKE" | "ILIKE" | "ENDS_WITH"
                 | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
                 | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
                 | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"

@@ -18,7 +18,8 @@ Response:
 }
 ```
 
-Returns HTTP 200 when healthy, 503 when degraded.
+Returns HTTP 200 when healthy, 503 when degraded. A degraded server can still answer
+queries, so don't use `/health` to decide on a restart. Use `/health/live` for that.
 
 When RedDB is started with HTTP enabled, health responses include transport
 listener readiness:
@@ -140,14 +141,14 @@ Use health and readiness probes in Kubernetes:
 ```yaml
 livenessProbe:
   httpGet:
-    path: /health
+    path: /health/live
     port: 5000
   initialDelaySeconds: 5
   periodSeconds: 10
 
 readinessProbe:
   httpGet:
-    path: /ready
+    path: /health/ready
     port: 5000
   initialDelaySeconds: 5
   periodSeconds: 5

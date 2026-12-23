@@ -46,11 +46,7 @@ mod tests {
         let table = include_str!("../../runtime/query_exec/table.rs");
         let aggregate = include_str!("../../runtime/query_exec/aggregate.rs");
 
-        assert_eq!(
-            table.matches(".for_each_entity(|entity|").count(),
-            1,
-            "only the visibility-independent schema inspection may use the raw table iterator"
-        );
+        assert!(!table.contains(".for_each_entity("));
         assert!(!table.contains(".query_all_zoned_with_stats("));
         assert!(!table.contains(".for_each_entity_zoned_with_stats("));
         assert!(!table.contains("TableRowMvccReadResolver::captured"));
@@ -152,6 +148,7 @@ mod tests {
             + src.matches(".try_for_each_key_entity(").count()
             + src.matches(".try_paged_physical_cursor(").count()
             + src.matches(".try_paged_key_physical_cursor(").count()
+            + src.matches(".scan_physical_batches(").count()
     }
 
     #[test]
@@ -161,6 +158,7 @@ mod tests {
             "manager.try_for_each_key_entity(key, visit)",
             "manager.try_paged_physical_cursor()",
             "manager.try_paged_key_physical_cursor(key)",
+            "manager.scan_physical_batches(before_work, consume)",
         ] {
             assert_eq!(raw_iteration_sites(source), 1, "{source}");
         }
@@ -187,9 +185,8 @@ mod tests {
             (
                 "runtime/query_exec/table.rs",
                 include_str!("../../runtime/query_exec/table.rs"),
-                1,
-                "documented exception: schema inspection (does the collection ever \
-                 observe these fields?) is visibility-independent",
+                0,
+                "fully migrated: #3745 removed the scan for observed fields",
             ),
             (
                 "runtime/query_exec/aggregate.rs",
@@ -206,8 +203,11 @@ mod tests {
             (
                 "runtime/query_exec/vector.rs",
                 include_str!("../../runtime/query_exec/vector.rs"),
-                0,
-                "fully migrated by batch 2",
+                2,
+                "documented exception: the SQ8 cache outlives the snapshot that \
+                 builds it, so its cold and resident builds index every stored \
+                 vector. `consider` checks visibility before a row is ranked and \
+                 cached searches check it again when they rerank",
             ),
             (
                 "runtime/ask_pipeline.rs",
@@ -245,8 +245,10 @@ mod tests {
             (
                 "runtime/impl_graph_commands.rs",
                 include_str!("../../runtime/impl_graph_commands.rs"),
-                0,
-                "native node properties resolve one snapshot-visible, RLS-admitted version",
+                2,
+                "documented exception: since #3620 a spatial search also reads the rows \
+                 on disk. Both scans keep a row only if scan_entity_visible admits it; \
+                 native node properties resolve one snapshot-visible, RLS-admitted version",
             ),
             (
                 "runtime/graph_dsl.rs",
@@ -286,9 +288,10 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                8,
+                10,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
-                 pending, gauge counts) — queue message bodies are \
+                 pending, gauge counts, also on disk since #3628, and the old \
+                 entries that a replica replaces) — queue message bodies are \
                  read through scan. \
                  TODO(#2138 follow-up): QUEUE PENDING projects meta rows to clients",
             ),

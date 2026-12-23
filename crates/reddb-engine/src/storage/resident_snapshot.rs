@@ -231,39 +231,10 @@ impl ResidentStore {
                 &mut self,
                 cross_ref: reddb_file::NativeDumpCrossRef,
             ) -> Result<(), String> {
-                let source = EntityId::new(cross_ref.source_id);
-                let target = EntityId::new(cross_ref.target_id);
-                let kind = RefType::from_byte(cross_ref.ref_type);
-                let target_collection =
-                    super::system_collection_names::canonical_or_self(&cross_ref.target_collection);
-                // The dump also lists references stored on individual entities. Only skip
-                // replay when restoring that same source has already indexed this link.
-                let source_collection = match self.store.get_any(source) {
-                    Some((name, entity)) => {
-                        if self.auto_index_refs
-                            && !target_collection.is_empty()
-                            && entity.cross_refs().iter().any(|link| {
-                                link.source == source
-                                    && link.target == target
-                                    && link.ref_type == kind
-                                    && link.target_collection == target_collection
-                            })
-                        {
-                            return Ok(());
-                        }
-                        name
-                    }
-                    None => target_collection.to_owned(),
-                };
-                let _ = self.store.add_cross_ref_in_memory(
-                    &source_collection,
-                    source,
-                    target_collection,
-                    target,
-                    kind,
-                    1.0,
+                self.store.restore_snapshot_cross_ref(
+                    cross_ref,
+                    self.auto_index_refs,
                     self.max_cross_refs,
-                    |_| Ok(()),
                 );
                 Ok(())
             }
@@ -298,6 +269,48 @@ impl ResidentStore {
             std::sync::atomic::Ordering::Release,
         );
         Ok((store, version))
+    }
+
+    fn restore_snapshot_cross_ref(
+        &self,
+        cross_ref: reddb_file::NativeDumpCrossRef,
+        auto_index_refs: bool,
+        max_cross_refs: usize,
+    ) {
+        let source = EntityId::new(cross_ref.source_id);
+        let target = EntityId::new(cross_ref.target_id);
+        let kind = RefType::from_byte(cross_ref.ref_type);
+        let target_collection =
+            super::system_collection_names::canonical_or_self(&cross_ref.target_collection);
+        // The dump also lists references stored on individual entities. Only skip
+        // replay when restoring that same source has already indexed this link.
+        let source_collection = match self.get_any(source) {
+            Some((name, entity)) => {
+                if auto_index_refs
+                    && !target_collection.is_empty()
+                    && entity.cross_refs().iter().any(|link| {
+                        link.source == source
+                            && link.target == target
+                            && link.ref_type == kind
+                            && link.target_collection == target_collection
+                    })
+                {
+                    return;
+                }
+                name
+            }
+            None => target_collection.to_owned(),
+        };
+        let _ = self.add_cross_ref_in_memory(
+            &source_collection,
+            source,
+            target_collection,
+            target,
+            kind,
+            1.0,
+            max_cross_refs,
+            |_| Ok(()),
+        );
     }
 }
 

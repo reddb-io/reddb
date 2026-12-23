@@ -1695,13 +1695,13 @@ impl<'a> Parser<'a> {
 
     /// Try to consume a postfix operator on top of the already-parsed
     /// `left` expression: `IS [NOT] NULL`, `[NOT] BETWEEN … AND …`,
-    /// `[NOT] IN (…)`, or `LIKE …`. Returns whether a postfix was consumed.
+    /// `[NOT] IN (…)`, or `[NOT] LIKE …`. Returns whether a postfix was consumed.
     ///
     /// NOT at this position is unambiguous — prefix `NOT` is always
     /// consumed at `parse_expr_unary` level before reaching postfix.
     /// So seeing `NOT` here means the user wrote `x NOT BETWEEN …`
-    /// or `x NOT IN …`; we consume it eagerly and require BETWEEN
-    /// or IN to follow.
+    /// or `x NOT IN …`; we consume it eagerly and require BETWEEN,
+    /// IN, LIKE or ILIKE to follow.
     fn try_parse_postfix(&mut self, left: Expr) -> Result<(Expr, bool), ParseError> {
         let start = self.span_start_of(&left);
 
@@ -1709,27 +1709,23 @@ impl<'a> Parser<'a> {
             return self.parse_is_predicate(left).map(|expr| (expr, true));
         }
 
-        if self.consume(&Token::Like)? {
-            let pattern = self.parse_expr_prec(35)?;
-            let span = Span::new(start, self.span_end_of(&pattern));
-            return Ok((
-                Expr::FunctionCall {
-                    name: "LIKE".into(),
-                    args: vec![left, pattern],
-                    span,
-                },
-                true,
-            ));
-        }
-
-        let not_ilike = self.check(&Token::Not)
-            && matches!(self.peek_next()?, Token::Ident(name) if name.eq_ignore_ascii_case("ILIKE"));
-        if not_ilike {
+        let not_like = self.check(&Token::Not)
+            && match self.peek_next()? {
+                Token::Like => true,
+                Token::Ident(name) => name.eq_ignore_ascii_case("ILIKE"),
+                _ => false,
+            };
+        if not_like {
             self.advance()?;
+        }
+        if self.consume(&Token::Like)? {
+            return self
+                .parse_like_predicate("LIKE", left, not_like)
+                .map(|expr| (expr, true));
         }
         if self.consume_ident_ci("ILIKE")? {
             return self
-                .parse_ilike_predicate(left, not_ilike)
+                .parse_like_predicate("ILIKE", left, not_like)
                 .map(|expr| (expr, true));
         }
 
@@ -1747,15 +1743,16 @@ impl<'a> Parser<'a> {
         self.parse_between_or_in_postfix(left, start, false)
     }
 
-    pub(super) fn parse_ilike_predicate(
+    pub(super) fn parse_like_predicate(
         &mut self,
+        name: &str,
         left: Expr,
         negated: bool,
     ) -> Result<Expr, ParseError> {
         let pattern = self.parse_expr_prec(35)?;
         let span = Span::new(self.span_start_of(&left), self.span_end_of(&pattern));
         let predicate = Expr::FunctionCall {
-            name: "ILIKE".into(),
+            name: name.into(),
             args: vec![left, pattern],
             span,
         };

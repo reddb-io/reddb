@@ -336,6 +336,7 @@ fn plan_contexts(
     state: &str,
     authorize_changes: bool,
 ) -> RedDBResult<Plan> {
+    let _row_policies = runtime.row_policy_scope();
     let store = runtime.db().store();
     let mut plan = Plan {
         changes: Vec::new(),

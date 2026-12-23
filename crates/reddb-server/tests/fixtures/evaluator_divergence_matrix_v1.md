@@ -38,7 +38,7 @@ The table covers the known LIKE case/byte, NULL equality and 3VL, overflow, divi
 | decimal / DecimalText(2) < DecimalText(10) | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `unsupported` |
 | unicode text / combining e-acute = precomposed | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
 | LIKE case / byte / AbC LIKE a% | `unsupported` | `unsupported` | `false` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |
-| LIKE case / byte / café LIKE caf_ | `unsupported` | `unsupported` | `false` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |
+| LIKE case / byte / café LIKE caf_ | `unsupported` | `unsupported` | `true` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |
 | LIKE case / byte / combining e-acute LIKE _ | `unsupported` | `unsupported` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |
 | LIKE case / byte / Turkish dotted İ LIKE i | `unsupported` | `unsupported` | `false` | `true` | `true` | `unsupported` | `unsupported` | `unsupported` |
 | LIKE case / byte / Turkish dotless ı LIKE I | `unsupported` | `unsupported` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |

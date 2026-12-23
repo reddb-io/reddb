@@ -1,5 +1,5 @@
 //! Runtime value comparison and coercion helpers.
-use reddb_rql::ast::{CompareOp, FieldRef};
+use reddb_rql::ast::{CompareOp, Expr, FieldRef};
 use reddb_types::Value;
 use std::cmp::Ordering;
 
@@ -31,6 +31,31 @@ pub fn compare_runtime_values(
         CompareOp::Ge => runtime_partial_cmp(left, right, secret_input)
             .is_some_and(|ord| matches!(ord, Ordering::Greater | Ordering::Equal)),
     }
+}
+
+/// A quoted number next to the result of an expression, as a number:
+/// `n + 1 > '9'`. Text that is no number has no order next to one.
+///
+/// A column alone keeps the comparison of its own type, and a document can hold
+/// text and numbers in one field.
+pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value)) -> Value {
+    let (expression, number) = other;
+    let is_number = matches!(
+        number,
+        Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) | Value::Float(_)
+    );
+    let read = match (literal, &value) {
+        (Expr::Literal { .. }, Value::Text(text))
+            if is_number && !matches!(expression, Expr::Column { .. }) =>
+        {
+            Some(
+                reddb_types::value_compare::text_as_type(text, number.data_type())
+                    .unwrap_or(Value::Null),
+            )
+        }
+        _ => None,
+    };
+    read.unwrap_or(value)
 }
 
 /// Evaluate SQL equality against a one-dimensional array, including NULL elements.
@@ -95,6 +120,9 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
             return reddb_types::coerce::coerce(literal, native.data_type(), None)
                 .is_ok_and(|parsed| parsed == *native);
         }
+    }
+    if let Some(ordering) = reddb_types::value_compare::compare_by_type(left, right) {
+        return ordering == Some(Ordering::Equal);
     }
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return left == right;
@@ -163,6 +191,9 @@ pub fn runtime_partial_cmp(
             other => other,
         });
     }
+    if let Some(ordering) = reddb_types::value_compare::compare_by_type(left, right) {
+        return ordering;
+    }
     // Slower path for non-String text variants (RowRef, VectorRef, formatted values).
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return Some(left.as_str().cmp(right.as_str()));
@@ -172,6 +203,21 @@ pub fn runtime_partial_cmp(
         (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
         _ => None,
     }
+}
+
+/// Order for a sort, a MIN or a MAX, where every pair needs one. Values without
+/// a common order, such as two currencies, follow their text.
+pub fn runtime_sort_cmp(
+    left: &Value,
+    right: &Value,
+    secret_input: &impl Fn(Value) -> Option<Value>,
+) -> Option<Ordering> {
+    runtime_partial_cmp(left, right, secret_input).or_else(|| {
+        if matches!(left, Value::Secret(_)) || matches!(right, Value::Secret(_)) {
+            return None;
+        }
+        Some(runtime_value_text(left)?.cmp(&runtime_value_text(right)?))
+    })
 }
 
 pub fn runtime_exact_numeric_cmp(left: &Value, right: &Value) -> Option<Ordering> {

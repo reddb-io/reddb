@@ -381,6 +381,10 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
         &mut self,
         applied: &crate::application::entity::AppliedEntityMutation,
     ) -> RedDBResult<()> {
+        self.runtime
+            .db()
+            .store()
+            .ensure_entity_replicable(&applied.entity)?;
         let growth = self.runtime.estimate_entity_mutation_growth(applied);
         self.admit_growth(growth, "update")
     }
@@ -486,6 +490,9 @@ impl crate::RedDBRuntime {
         &self,
         applied: &crate::application::entity::AppliedEntityMutation,
     ) -> RedDBResult<MemoryReservation<'_>> {
+        self.db()
+            .store()
+            .ensure_entity_replicable(&applied.entity)?;
         self.admit_non_evictable_growth(
             MemoryPool::SegmentArena,
             "update",
@@ -658,7 +665,7 @@ impl crate::RedDBRuntime {
     /// about to outgrow a delta.
     /// Before an autocommit statement: a checkpoint may be due by memory or
     /// by write volume.
-    pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
+    pub(crate) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
 
@@ -980,7 +987,10 @@ impl crate::RedDBRuntime {
         self.checkpoint_local_with(deferral, None)
     }
 
-    fn checkpoint_for_volume_delta(&self, on_cut_complete: impl FnOnce()) -> RedDBResult<()> {
+    pub(super) fn checkpoint_for_volume_delta(
+        &self,
+        on_cut_complete: impl FnOnce(),
+    ) -> RedDBResult<()> {
         let deferral = if self.reader_deferral_available()
             && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
         {
@@ -3347,7 +3357,25 @@ mod tests {
 
         let store = runtime.db().store();
         store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
-        let vd = store.volume_delta_telemetry();
+        let mut vd = store.volume_delta_telemetry();
+        // A prepared delta is dropped when the writers change what it was built
+        // on. A slow machine prepares only one here, so go on without them.
+        let concurrent_rows = base_rows + 26_000;
+        let mut rows = concurrent_rows;
+        while vd.off_lock_consumed == 0 && rows < concurrent_rows + 60_000 {
+            let values = (rows..rows + 1000)
+                .map(|id| format!("({id}, {}, {id}, 'more-{id}')", id % 16))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, grp, val, note) VALUES {values}"
+                ))
+                .expect("insert without other writers");
+            rows += 1000;
+            store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
+            vd = store.volume_delta_telemetry();
+        }
         assert!(
             vd.off_lock_prepared >= 1 && vd.off_lock_consumed >= 1,
             "edge 256 MiB budget must still run bounded off-lock sparse delta cleanly: {vd:?}"
@@ -3373,7 +3401,7 @@ mod tests {
             .expect("count items");
         assert_eq!(
             total.result.records[0].get("c"),
-            Some(&Value::Integer(base_rows + 26_000 - 100))
+            Some(&Value::Integer(rows - 100))
         );
         let updated = reopened
             .execute_query("SELECT COUNT(*) AS c FROM items WHERE grp = 99")

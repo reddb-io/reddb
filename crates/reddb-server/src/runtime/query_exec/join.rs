@@ -12,9 +12,12 @@
 use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
+use crate::runtime::join_filter::refuse_unnamed_variant;
+use crate::runtime::join_own_columns;
 use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
+use crate::runtime::text_comparison::bind_join_filter;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -26,7 +29,7 @@ use reddb_engine::query::runtime::text::RegexCache;
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
     aggregate_filter_projection, case_condition_projection, effective_join_filter,
-    effective_join_projections, projection_to_expr, select_item_to_projection,
+    effective_join_projections, filter_to_expr, projection_to_expr, select_item_to_projection,
 };
 use std::cell::Cell;
 
@@ -161,11 +164,14 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
-    if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
-        return Ok(fast);
-    }
-    if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
-        return Ok(fast);
+    let _own = join_own_columns::enter(runtime, query);
+    if join_own_columns::current().is_empty() {
+        if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
+            return Ok(fast);
+        }
+        if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
+            return Ok(fast);
+        }
     }
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
@@ -233,7 +239,14 @@ pub(crate) fn execute_runtime_canonical_join_node(
     match node.operator.as_str() {
         "filter" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
-            if let Some(filter) = effective_join_filter(query).as_ref() {
+            if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
+                // The row test reads a subquery as "no value", and NOT would
+                // then accept every row.
+                if super::super::where_subquery::contains_subquery(&filter_to_expr(filter)) {
+                    return Err(RedDBError::Query(
+                        "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
+                    ));
+                }
                 let mut result = Ok(());
                 records.retain(|record| {
                     if result.is_err() {
@@ -327,15 +340,19 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 })
                 .collect()
         }
-        "join" => execute_runtime_canonical_join_base(
-            runtime,
-            node,
-            query,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        ),
+        "join" => {
+            let mut records = execute_runtime_canonical_join_base(
+                runtime,
+                node,
+                query,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            )?;
+            join_own_columns::fill_absent(query, &mut records);
+            Ok(records)
+        }
         other => Err(RedDBError::Query(format!(
             "unsupported canonical join operator {other}"
         ))),
@@ -687,15 +704,36 @@ impl Row for JoinAggregateRow<'_> {
             .find(|value| !value.is_null())
             .cloned()
             .unwrap_or(Value::Null);
-        if matches!(&value, Value::Secret(_)) {
-            self.sensitive.set(true);
-        }
-        super::super::execution_context::try_secret_query_input(value)
-            .map(|value| Some(value.unwrap_or(Value::Null)))
-            .map_err(|limit| EvalError::ReadLimitExceeded {
-                required_bytes: limit.required_bytes,
-                limit_bytes: limit.limit_bytes,
-            })
+        decode_join_value(value, &self.sensitive).map(Some)
+    }
+}
+
+fn decode_join_value(value: Value, sensitive: &Cell<bool>) -> Result<Value, EvalError> {
+    if matches!(&value, Value::Secret(_)) {
+        sensitive.set(true);
+    }
+    super::super::execution_context::try_secret_query_input(value)
+        .map(|value| value.unwrap_or(Value::Null))
+        .map_err(|limit| EvalError::ReadLimitExceeded {
+            required_bytes: limit.required_bytes,
+            limit_bytes: limit.limit_bytes,
+        })
+}
+
+/// A joined row for the evaluator that a single table uses for its conditions.
+struct JoinConditionRow<F> {
+    field: F,
+    sensitive: Cell<bool>,
+}
+
+impl<F: Fn(&FieldRef) -> Option<Value>> Row for JoinConditionRow<F> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.try_get(field).ok().flatten()
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        let value = (self.field)(field).unwrap_or(Value::Null);
+        decode_join_value(value, &self.sensitive).map(Some)
     }
 }
 
@@ -1296,8 +1334,28 @@ pub(crate) fn execute_runtime_canonical_join_base(
             }
         }
     }
+    // The keys of the other strategies differ between types, where `7` has to
+    // find `7.0`. The nested loop makes its own keys for them.
+    let join_strategy = if !matches!(join_strategy, CanonicalJoinStrategy::GraphLookupJoin)
+        && typed_join_target(
+            (
+                &left_records,
+                &left_join_field,
+                left_table_name,
+                left_table_alias,
+            ),
+            (
+                &right_records,
+                &right_join_field,
+                right_table_name,
+                right_table_alias,
+            ),
+        )?
+        .is_some()
+    {
+        CanonicalJoinStrategy::NestedLoop
     // Auto-upgrade to hash join for large datasets
-    let join_strategy = if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
+    } else if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000
     {
         CanonicalJoinStrategy::HashJoin
@@ -1623,18 +1681,16 @@ pub(crate) fn project_runtime_join_record_with_db(
                 .get(&label)
                 .cloned()
             }
+            // A constant can look like a path: `'x.email'` is not `email`.
+            Projection::Column(column) | Projection::Alias(column, _)
+                if column.starts_with("LIT:") =>
+            {
+                reddb_rql::projection_literal::decode_projection_literal(column)
+            }
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
                 .cloned()
-                .or_else(|| resolve_runtime_document_path(source, column))
-                .or_else(|| match projection {
-                    Projection::Alias(_, _) if !sensitive => {
-                        reddb_engine::query::runtime::projection_value::decode_projection_literal(
-                            column,
-                        )
-                    }
-                    _ => None,
-                }),
+                .or_else(|| resolve_runtime_document_path(source, column)),
             Projection::Field(field, _) => resolve_runtime_join_field(
                 source,
                 field,
@@ -1655,7 +1711,9 @@ pub(crate) fn project_runtime_join_record_with_db(
                 )))
             }
             Projection::Function(name, args) => {
-                super::super::join_filter::evaluate_scalar_function_with_db(db, name, args, source)
+                super::super::join_filter::try_evaluate_scalar_function_with_db(
+                    db, name, args, source,
+                )?
             }
             Projection::All => None,
             Projection::Window { .. } => None,
@@ -2456,7 +2514,7 @@ fn try_execute_direct_table_join_aggregate(
 
     let mut left_preds = Vec::new();
     let mut right_preds = Vec::new();
-    if let Some(filter) = effective_join_filter(query).as_ref() {
+    if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
         if !collect_direct_preds(filter, &resolve_side_col, &mut left_preds, &mut right_preds) {
             return Ok(None);
         }
@@ -2568,8 +2626,8 @@ fn try_execute_direct_table_join_aggregate(
                 }) = item
                 {
                     if let Some(first_expr) = expr_args.first() {
-                        if !matches!(first_expr, Expr::Column { .. })
-                            && !(func == "COUNT" && matches!(args.as_slice(), [Projection::All]))
+                        if !(matches!(first_expr, Expr::Column { .. })
+                            || (func == "COUNT" && matches!(args.as_slice(), [Projection::All])))
                         {
                             return Ok(None);
                         }
@@ -3277,6 +3335,35 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
     .unwrap_or(false)
 }
 
+/// Test a condition as a single table does.
+fn evaluate_join_condition(
+    condition: &Expr,
+    field: &impl Fn(&FieldRef) -> Option<Value>,
+) -> RedDBResult<Value> {
+    let row = JoinConditionRow {
+        field,
+        sensitive: Cell::new(false),
+    };
+    match super::super::expr_eval::evaluate_typed_expr_with_secret_literals(condition, &row) {
+        Ok(value) => Ok(value),
+        // The leaf test may know it, but there NOT and `<>` accept a NULL.
+        Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
+            "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
+        ))),
+        Err(error) => {
+            let secret = row.sensitive.get()
+                || super::super::expr_eval::expression_contains_secret_literal(condition);
+            Err(RedDBError::Query(
+                if secret && !matches!(error, EvalError::ReadLimitExceeded { .. }) {
+                    "secret comparison evaluation failed".into()
+                } else {
+                    error.to_string()
+                },
+            ))
+        }
+    }
+}
+
 fn try_evaluate_runtime_join_filter_with_db(
     db: Option<&RedDB>,
     record: &UnifiedRecord,
@@ -3286,20 +3373,46 @@ fn try_evaluate_runtime_join_filter_with_db(
     right_table_name: Option<&str>,
     right_table_alias: Option<&str>,
 ) -> RedDBResult<bool> {
+    let field_value = |field: &FieldRef| {
+        resolve_runtime_join_field(
+            record,
+            field,
+            left_table_name,
+            left_table_alias,
+            right_table_name,
+            right_table_alias,
+        )
+    };
+    let truth = |value: Option<Value>| match value {
+        Some(Value::Boolean(value)) => Ok(Some(value)),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(RedDBError::Query(
+            "WHERE requires a boolean expression".into(),
+        )),
+    };
     reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+        // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
+        // row there.
+        if let Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs:
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    ..
+                },
+        } = filter
+        {
+            if super::super::where_subquery::needs_null_logic(lhs) {
+                return truth(Some(evaluate_join_condition(lhs, &field_value)?));
+            }
+        }
         if let Some((operand, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
             let value = match operand {
-                Expr::Column { field, .. } => resolve_runtime_join_field(
-                    record,
-                    field,
-                    left_table_name,
-                    left_table_alias,
-                    right_table_name,
-                    right_table_alias,
-                )
-                .map(super::super::join_filter::try_secret_runtime_input)
-                .transpose()?
-                .flatten(),
+                Expr::Column { field, .. } => field_value(field)
+                    .map(super::super::join_filter::try_secret_runtime_input)
+                    .transpose()?
+                    .flatten(),
                 expression => super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                     db,
                     expression,
@@ -3308,15 +3421,9 @@ fn try_evaluate_runtime_join_filter_with_db(
                     left_table_alias,
                 )?,
             };
-            return match value {
-                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
-                Some(Value::Null) | None => Ok(None),
-                Some(_) => Err(RedDBError::Query(
-                    "WHERE requires a boolean expression".into(),
-                )),
-            };
+            return truth(value).map(|value| value.map(|value| value == expected));
         }
-        Ok(Some(evaluate_runtime_join_filter_leaf(
+        evaluate_runtime_join_filter_leaf(
             db,
             record,
             filter,
@@ -3324,7 +3431,8 @@ fn try_evaluate_runtime_join_filter_with_db(
             left_table_alias,
             right_table_name,
             right_table_alias,
-        )))
+        )
+        .map(Some)
     })
     .map(|truth| truth == Some(true))
 }
@@ -3337,31 +3445,31 @@ fn evaluate_runtime_join_filter_leaf(
     left_table_alias: Option<&str>,
     right_table_name: Option<&str>,
     right_table_alias: Option<&str>,
-) -> bool {
-    match filter {
-        Filter::Compare { field, op, value } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(|candidate| evaluate_metadata_field_compare(field, candidate, *op, value))
-        .or_else(|| {
-            resolve_runtime_join_field(
+) -> RedDBResult<bool> {
+    let compare = |left: &Value, right: &Value, op: CompareOp| -> RedDBResult<bool> {
+        refuse_unnamed_variant(left, right)?;
+        Ok(compare_runtime_values(left, right, op))
+    };
+    Ok(match filter {
+        Filter::Compare { field, op, value } => {
+            let candidate = resolve_runtime_join_field(
                 record,
                 field,
                 left_table_name,
                 left_table_alias,
                 right_table_name,
                 right_table_alias,
-            )
-            .as_ref()
-            .map(|candidate| compare_runtime_values(candidate, value, *op))
-        })
-        .unwrap_or(false),
+            );
+            match candidate {
+                Some(candidate) => {
+                    match evaluate_metadata_field_compare(field, &candidate, *op, value) {
+                        Some(verdict) => verdict,
+                        None => compare(&candidate, value, *op)?,
+                    }
+                }
+                None => false,
+            }
+        }
         Filter::CompareFields { left, op, right } => {
             let left_val = resolve_runtime_join_field(
                 record,
@@ -3380,7 +3488,7 @@ fn evaluate_runtime_join_filter_leaf(
                 right_table_alias,
             );
             match (left_val, right_val) {
-                (Some(l), Some(r)) => compare_runtime_values(&l, &r, *op),
+                (Some(l), Some(r)) => compare(&l, &r, *op)?,
                 _ => false,
             }
         }
@@ -3405,7 +3513,11 @@ fn evaluate_runtime_join_filter_leaf(
                 left_table_alias,
             );
             match (l, r) {
-                (Some(lv), Some(rv)) => compare_runtime_values(&lv, &rv, *op),
+                (Some(lv), Some(rv)) => {
+                    let lv = literal_beside_number(lhs, lv, (rhs, &rv));
+                    let rv = literal_beside_number(rhs, rv, (lhs, &lv));
+                    compare(&lv, &rv, *op)?
+                }
                 _ => false,
             }
         }
@@ -3432,35 +3544,45 @@ fn evaluate_runtime_join_filter_leaf(
         )
         .map(|value| value != Value::Null)
         .unwrap_or(false),
-        Filter::In { field, values } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .is_some_and(|candidate| {
-            evaluate_metadata_field_in(field, candidate, values).unwrap_or_else(|| {
-                values
-                    .iter()
-                    .any(|value| compare_runtime_values(candidate, value, CompareOp::Eq))
-            })
-        }),
-        Filter::Between { field, low, high } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .is_some_and(|candidate| {
-            compare_runtime_values(candidate, low, CompareOp::Ge)
-                && compare_runtime_values(candidate, high, CompareOp::Le)
-        }),
+        Filter::In { field, values } => {
+            let candidate = resolve_runtime_join_field(
+                record,
+                field,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            );
+            let Some(candidate) = candidate else {
+                return Ok(false);
+            };
+            if let Some(verdict) = evaluate_metadata_field_in(field, &candidate, values) {
+                return Ok(verdict);
+            }
+            for value in values {
+                if compare(&candidate, value, CompareOp::Eq)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        Filter::Between { field, low, high } => {
+            let candidate = resolve_runtime_join_field(
+                record,
+                field,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            );
+            match candidate {
+                Some(candidate) => {
+                    compare(&candidate, low, CompareOp::Ge)?
+                        && compare(&candidate, high, CompareOp::Le)?
+                }
+                None => false,
+            }
+        }
         Filter::Like { field, pattern } => resolve_runtime_join_field(
             record,
             field,
@@ -3505,7 +3627,7 @@ fn evaluate_runtime_join_filter_leaf(
         .as_ref()
         .and_then(runtime_value_text)
         .is_some_and(|value| value.contains(substring)),
-    }
+    })
 }
 
 pub(crate) fn compare_runtime_join_order(

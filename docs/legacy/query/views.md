@@ -13,14 +13,23 @@ CREATE VIEW active_users AS
   FROM users
   WHERE status = 'active';
 
--- use as any table
-SELECT count(*) FROM active_users;
-SELECT * FROM active_users WHERE last_seen > '2026-01-01';
+SELECT * FROM active_users;
+-- last_seen is a TIMESTAMP: 1767225600 is 2026-01-01 00:00 UTC, in seconds
+SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
 
+> [!WARNING]
+> **Don't use `COUNT(*)`, `GROUP BY`, `ORDER BY`, `DISTINCT` or a shorter column list
+> on a view yet.** The answer can be the rows of the view instead, without an error.
+> Run such a statement on the tables, or on a
+> [materialized view](#materialized-views), whose rows are as old as the last refresh.
+> **Don't join a view either:** the rows are wrong, and a `DELETE` that uses such a
+> `JOIN` can delete every row. Join the table itself or a materialized view. See the
+> [known issues](../reference/limitations.md#known-issues).
+
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
-body — a `SELECT * FROM active_users WHERE last_seen > '2026-01-01'`
-evaluates `status = 'active' AND last_seen > '2026-01-01'` against
+body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
+evaluates `status = 'active' AND last_seen > 1767225600` against
 the base table, not a two-pass scan.
 
 `CREATE OR REPLACE VIEW` updates an existing definition and flushes
@@ -36,7 +45,7 @@ CREATE OR REPLACE VIEW active_users AS
 Drop (also clears caches):
 
 ```sql
-DROP VIEW [IF EXISTS] active_users;
+DROP VIEW IF EXISTS active_users;
 ```
 
 ### Stacked views
@@ -64,8 +73,8 @@ that reference other views work:
 CREATE VIEW acme_users AS
   SELECT * FROM active_users WHERE tenant_id = 'acme';
 
-SELECT count(*) FROM acme_users;
--- rewrites to: SELECT count(*) FROM (SELECT ... FROM (SELECT ... FROM users ...))
+SELECT * FROM acme_users;
+-- rewrites to: SELECT * FROM (SELECT ... FROM (SELECT ... FROM users ...))
 ```
 
 ## Materialized views
@@ -89,30 +98,23 @@ SELECT * FROM user_stats;
 REFRESH MATERIALIZED VIEW user_stats;
 ```
 
-### Refresh policies
+### Schedule a refresh
 
-Materialized views track a refresh policy in the cache layer
-(`MaterializedViewCache`). Three modes:
-
-| Policy | Trigger |
-|--------|---------|
-| **Manual** (default) | Only `REFRESH MATERIALIZED VIEW` |
-| **On-write** | Auto-refresh when any source table is written |
-| **Interval** | Auto-refresh every N seconds |
+By default the stored rows change when you run `REFRESH MATERIALIZED VIEW`.
+To refresh on a schedule, put `REFRESH EVERY` after the defining query.
+This view counts all events per service and refreshes once an hour.
 
 ```sql
-CREATE MATERIALIZED VIEW user_stats
-  WITH REFRESH POLICY on_write
-  AS
-  SELECT tenant_id, count(*) FROM users GROUP BY tenant_id;
-
-CREATE MATERIALIZED VIEW hourly_activity
-  WITH REFRESH POLICY every 3600 seconds
-  AS
-  SELECT date_trunc('hour', ts) AS bucket, count(*)
-  FROM events
-  GROUP BY bucket;
+CREATE MATERIALIZED VIEW service_activity AS
+SELECT service, COUNT(*) AS hits
+FROM events
+GROUP BY service
+REFRESH EVERY 1 h;
 ```
+
+The interval controls when the query runs. It does not filter the rows
+to the last hour. For a dashboard that must reflect each write immediately,
+use a regular view.
 
 ### Whose rights a refresh uses
 
@@ -148,7 +150,7 @@ time. A view over a tenant-scoped table is automatically
 tenant-scoped:
 
 ```sql
-CREATE TABLE orders (...) TENANT BY (org);
+CREATE TABLE orders (id INT, org TEXT, placed_at TIMESTAMP) TENANT BY (org);
 
 CREATE VIEW recent_orders AS
   SELECT * FROM orders WHERE placed_at > now() - interval '7 days';
@@ -157,16 +159,21 @@ SET TENANT 'acme';
 SELECT * FROM recent_orders;   -- only 'acme' orders
 ```
 
+A regular view gives no rights of its own. To read it, a user needs the right to
+read its tables, and can then read those tables directly too. So a view does not
+hide a column. Use a [column policy or a mask](../security/permissions.md) for
+that.
+
 ## When to use which
 
 | Need | Choose |
 |------|--------|
 | Logical rename / projection of columns | Regular view |
-| Hide columns from clients | Regular view |
+| Hide columns from clients | A [column policy or a mask](../security/permissions.md) |
 | Precompute an expensive aggregate | Materialized view |
-| Refresh cached dashboards at fixed intervals | Materialized view + interval policy |
+| Refresh cached dashboards at fixed intervals | Materialized view with `REFRESH EVERY` |
 | Always-fresh reads | Regular view |
-| Results must survive source-table deletes | Materialized view |
+| Keep results after the source rows expire | Write the summary to a separate table |
 
 ## Limitations
 

@@ -979,9 +979,9 @@ impl UnifiedStore {
         let mut proofs = reddb_file::page_proof::CatalogProofs::new();
         if publishes_proofs {
             let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
-            ordered_live.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_live.sort_unstable_by_key(|(a, _)| *a);
             let mut ordered_keys: Vec<(&String, &PublishedKeyIndex)> = keys.iter().collect();
-            ordered_keys.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_keys.sort_unstable_by_key(|(a, _)| *a);
             for tree in ordered_live
                 .into_iter()
                 .map(|(_, tree)| tree)
@@ -1842,6 +1842,7 @@ impl UnifiedStore {
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
+            replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         }
     }
@@ -1958,7 +1959,10 @@ impl UnifiedStore {
         for &(retired, canonical, last_release) in
             reddb_engine::storage::system_collection_names::RETIRED_NAMES
         {
-            if self.get_collection(retired).is_some() {
+            if self
+                .get_collection(retired)
+                .is_some_and(|rows| rows.count() > 0)
+            {
                 tracing::error!(
                     collection = retired,
                     canonical,
@@ -2115,6 +2119,7 @@ impl UnifiedStore {
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
+            replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         };
 
@@ -3776,7 +3781,7 @@ impl UnifiedStore {
                     .then_with(|| a_name.cmp(b_name))
             });
         } else {
-            ordered_collections.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            ordered_collections.sort_unstable_by_key(|(a, _)| *a);
         }
         let existing_keys = matches!(repack_scope, RepackScope::HighPagesAtOrAbove(_))
             .then(|| self.key_indices.read());

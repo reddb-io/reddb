@@ -206,7 +206,7 @@
     "replication": {
       "type": "object",
       "properties": {
-        "commitPolicy": { "type": "string" },
+        "commitPolicy": { "type": "string", "pattern": "^(local|quorum|ack_n(=[0-9]+)?)?$" },
         "commitAckN": { "type": ["integer", "string"] },
         "commitDeadlineMs": { "type": ["integer", "string"] },
         "credentials": {

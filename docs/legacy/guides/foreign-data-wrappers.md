@@ -45,9 +45,10 @@ CRLF line endings).
 | `base_path` | — (required) | Directory containing CSV files |
 
 A server opens a directory of the host, so while authentication is enabled only
-a platform administrator can create or drop one. Everyone who may create a
-foreign table can then read every file in that directory and below it. Put only
-files there that all of them may see.
+a platform administrator can create or drop one. **Every user with a write role
+can then read every CSV file in that directory and below it**, because they can
+create a foreign table for any of them. Put only files there that all of them
+may see.
 
 A table never reads a file outside `base_path`: an absolute `path`, a `path`
 with `..`, and a link that leads outside are refused, both when the table is
@@ -141,5 +142,5 @@ registry.register_wrapper("mywrapper", Arc::new(MyWrapper { ... }));
 
 ## See also
 
-- [CSV Import / COPY](../query/maintenance.md#csv-import--copy)
+- [CSV import](../query/maintenance.md#csv-import--copy)
 - [CREATE TABLE](../query/create-table.md)

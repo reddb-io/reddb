@@ -154,6 +154,10 @@ impl SharedError {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The in-flight slot already lives in an Arc. Keep the completed result inline."
+)]
 enum InFlightOutcome {
     Running,
     Completed(UnifiedResult),
@@ -417,7 +421,7 @@ pub(crate) fn enter_runtime_scope(
 ) -> DashboardDedupeScopeGuard {
     let store = runtime.inner.db.snapshot().store();
     let coordinator = coordinator_for_store(&store);
-    if coordinator.mode() == DashboardDedupeMode::Off {
+    if coordinator.mode() == DashboardDedupeMode::Off || runtime.has_subquery_policies() {
         // Ensure nested scopes never accidentally observe a stale outer scope.
         let had_outer = ACTIVE_DEDUPE_SCOPE.with(|cell| cell.borrow().is_some());
         if !had_outer {
@@ -442,7 +446,7 @@ pub(crate) fn enter_runtime_scope(
     let rls_policy_hash = if rls_enabled {
         let mut h = blake3::Hasher::new();
         h.update(b"rls:v1:");
-        if let Some(filter) =
+        if let Ok(Some(filter)) =
             rls_policy_filter(runtime, table_name, reddb_rql::ast::PolicyAction::Select)
         {
             h.update(b"some:");
@@ -663,9 +667,7 @@ where
                         match &*state {
                             InFlightOutcome::Running => {
                                 if cancel.is_active() {
-                                    if let Err(err) = cancel.check() {
-                                        return Err(err);
-                                    }
+                                    cancel.check()?;
                                     let _ =
                                         slot.ready.wait_for(&mut state, Duration::from_millis(5));
                                 } else {

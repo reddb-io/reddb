@@ -31,8 +31,12 @@ DEPENDS ON add_display_name
 AS
   UPDATE users
   SET display_name = user_name
-  WHERE display_name IS NULL;
+  WHERE display_name IS NULL
+    AND user_name IS NOT NULL;
 ```
+
+Keep the second condition. Without it, the migration fails if a row was inserted without
+`user_name`.
 
 **Phase 3: Apply phases 1 and 2**
 
@@ -55,9 +59,13 @@ AS
 APPLY MIGRATION drop_user_name;
 ```
 
-`NO ROLLBACK` because dropping the column destroys data that cannot be
-reconstructed from `display_name` alone (users who wrote to `user_name`
-after the backfill would be lost on revert).
+`NO ROLLBACK` because values that users wrote to `user_name` after the backfill
+cannot be reconstructed from `display_name` alone.
+
+`DROP COLUMN` alone does not remove the old values from the rows, and queries can
+still show them. The steps in
+[Known Issues](../reference/limitations.md#known-issues) hide them from queries, but
+old values can stay in the database file.
 
 ---
 
@@ -236,12 +244,15 @@ the dependency on the fly after the merge.
 
 ---
 
-## Emergency rollback procedure
+## Undo a migration that caused a problem
 
-**Problem:** A migration was applied to production and caused a regression.
-You need to roll back immediately.
+**Problem:** A migration was applied to production and broke something. You need
+to undo it quickly.
 
-**Step 1: Identify the problematic migration**
+[`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is always refused, so
+undo it with a new migration.
+
+**Step 1: Find the migration and what it did**
 
 ```sql
 SELECT name, status, applied_at, vcs_commit_hash
@@ -249,55 +260,29 @@ FROM red_migrations
 WHERE status = 'applied'
 ORDER BY applied_at DESC
 LIMIT 5;
-```
 
-**Step 2: Check if rollback is possible**
-
-```sql
 EXPLAIN MIGRATION <name>;
 ```
 
-Look for:
-- `no_rollback: false` — rollback is available.
-- `no_rollback: true` — you cannot use `ROLLBACK MIGRATION`. Use a manual
-  compensating migration or restore from backup.
-
-**Step 3: Check for dependents**
-
-If later migrations depend on the one you want to roll back, you must roll
-back the dependents first:
+**Step 2: Apply a migration that reverses it**
 
 ```sql
--- Find applied migrations that depend on the target
-SELECT migration_id, depends_on_id
-FROM red_migration_deps
-WHERE depends_on_id = '<target_migration>'
-AND migration_id IN (
-  SELECT name FROM red_migrations WHERE status = 'applied'
-);
+CREATE MIGRATION undo_<name> DEPENDS ON <name> AS
+  <statements that reverse the change>;
+APPLY MIGRATION undo_<name>;
 ```
 
-**Step 4: Roll back in reverse dependency order**
+If the migration changed or deleted rows, take the old values from a commit made
+before it, or from a backup:
 
 ```sql
--- Roll back dependents first
-ROLLBACK MIGRATION <dependent_migration>;
-
--- Then roll back the target
-ROLLBACK MIGRATION <target_migration>;
+SELECT <affected columns> FROM <affected table>
+AS OF COMMIT '<hash of the commit before the migration>';
 ```
 
-**Step 5: Verify**
+**Step 3: Check the data**
 
 ```sql
-SELECT name, status FROM red_migrations
-WHERE name IN ('<target_migration>', '<dependent_migration>');
-```
-
-Both should show `status = 'pending'`.
-
-```sql
--- Verify the data state
 SELECT <affected columns> FROM <affected table> LIMIT 10;
 ```
 
@@ -373,7 +358,11 @@ For details about coordination with writers, see
 ## Backfill from an external source via a temporary staging table
 
 **Problem:** You need to import a CSV of new data into an existing table.
-The import is large and should be batched.
+Some people in the file may already be in the table.
+
+**Solution:** Load the file into a staging table, copy only the new people, check who
+was left out, and then drop the staging table. The example needs a `users` table with
+`email`, `name` and `external_id`.
 
 ```sql
 -- Step 1: Create a staging table
@@ -381,35 +370,57 @@ CREATE MIGRATION create_import_staging
 AS
   CREATE TABLE import_users_staging (
     external_id TEXT PRIMARY KEY,
-    email TEXT,
+    email TEXT UNIQUE,
     name TEXT,
     imported_at TIMESTAMP DEFAULT now()
   );
 
 -- Step 2: (Load the CSV into staging — done outside migrations)
--- COPY import_users_staging FROM '/tmp/users_import.csv' CSV HEADER;
+-- See https://github.com/reddb-io/reddb/blob/main/docs/legacy/api/ingest.md#a-csv-file
 
--- Step 3: Merge staging into users in batches
-CREATE MIGRATION import_users_from_staging BATCH 2000 ROWS
+-- Step 3: Copy the people whose external_id and email are both new
+CREATE MIGRATION import_users_from_staging
 DEPENDS ON create_import_staging
 AS
-  INSERT INTO users (email, name)
-  SELECT email, name FROM import_users_staging
-  WHERE external_id NOT IN (SELECT external_id FROM users)
-  ON CONFLICT (email) DO NOTHING;
+  INSERT INTO users (email, name, external_id)
+  SELECT s.email, s.name, s.external_id
+  FROM import_users_staging s
+  LEFT JOIN users same_id ON same_id.external_id = s.external_id
+  LEFT JOIN users same_email ON same_email.email = s.email
+  WHERE same_id.external_id IS NULL
+    AND same_email.email IS NULL;
 
--- Step 4: Drop staging table (irreversible — data is now in users)
+-- Step 4: Drop the staging table (irreversible)
 CREATE MIGRATION drop_import_staging NO ROLLBACK
 DEPENDS ON import_users_from_staging
 AS
   DROP TABLE import_users_staging;
 ```
 
-Apply after loading the CSV:
+Apply the first two migrations, and load the CSV between them:
 
 ```sql
 APPLY MIGRATION create_import_staging;
 -- (load CSV here)
 APPLY MIGRATION import_users_from_staging;
+```
+
+Before you drop the staging table, look for people who were left out. This query
+returns everyone whose `external_id` isn't in `users`, because a user with the same
+email already exists:
+
+```sql
+SELECT s.external_id, s.email
+FROM import_users_staging s
+LEFT JOIN users u ON u.external_id = s.external_id
+WHERE u.external_id IS NULL;
+```
+
+When you no longer need those rows, drop the table:
+
+```sql
 APPLY MIGRATION drop_import_staging;
 ```
+
+The import has no `BATCH`, because
+[a batched body must be a single `UPDATE`](./data-migrations.md#the-loop-body-requirement).

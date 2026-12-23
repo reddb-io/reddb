@@ -17,6 +17,12 @@ impl RedDBRuntime {
         name: &str,
         default_ttl_ms: Option<u64>,
     ) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return Err(RedDBError::InvalidOperation(
+                "this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query".to_string(),
+            ));
+        }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
             description: None,
@@ -30,6 +36,7 @@ impl RedDBRuntime {
         if crate::runtime::is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.refuse_name_of_a_view(name)?;
         self.db()
             .store()
             .create_collection(name)
@@ -40,7 +47,8 @@ impl RedDBRuntime {
         }
         self.db()
             .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.publish_definition(name)
     }
 
     /// Run `DROP COLLECTION` for a collection of any model, so authorization,
@@ -58,7 +66,7 @@ impl RedDBRuntime {
                 "collection name cannot be used in DROP COLLECTION".to_string(),
             ));
         }
-        self.execute_query(&statement)?;
+        self.execute_client_query(&statement)?;
         self.db().clear_collection_default_ttl_ms(name);
         self.db()
             .persist_metadata()

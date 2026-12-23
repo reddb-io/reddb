@@ -2,7 +2,9 @@
 
 Only `quick-checks.yml` runs on PRs, merge groups and pushes to
 main or develop. It checks manifests, workflow policy, version consistency and
-small fixtures on one Ubuntu runner with a three-minute limit. Core CI runs once per night on the default branch at 05:23 UTC
+small fixtures on one Ubuntu runner with a three-minute limit. When those pass
+and code changed, a second job compiles the tests of every crate, without
+running them. Core CI runs once per night on the default branch at 05:23 UTC
 (02:23 in São Paulo). It runs the standard unit and integration shards outside
 the publication workflow. A nightly failure does not hold up a release.
 
@@ -124,7 +126,9 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
 checksums, driver tests, the Browser package, the site with its playground
-and the non-blocking binary size report still execute. Normal tag/manual releases
+and the non-blocking binary size report still execute. The run also builds the
+server and client images locally and fails if either has a HIGH or CRITICAL
+vulnerability or the server does not boot. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 

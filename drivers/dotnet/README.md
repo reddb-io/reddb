@@ -3,25 +3,29 @@
 For local Rust/WASM execution in a browser, see the [Blazor WebAssembly runtime](src/Reddb.Browser/README.md).
 That separate adapter currently supports validation and scalar SELECTs only.
 
-Official .NET driver for [RedDB](https://github.com/reddb/reddb). Speaks
+Official .NET driver for [RedDB](https://github.com/reddb-io/reddb). Speaks
 the **RedWire** binary protocol (TCP + TLS) and the JSON HTTP API.
 
 * Target framework: `net8.0`
-* NuGet package id: `Reddb`
+* Project: `drivers/dotnet/src/Reddb/Reddb.csproj` (not published as a package yet)
 * License: MIT
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-dotnet add package Reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+dotnet add reference ../reddb/drivers/dotnet/src/Reddb/Reddb.csproj
 ```
 
 ## Quick start
 
 ```csharp
+using System.Text.Json.Nodes;
 using Reddb;
 
-await using IConn conn = await Reddb.ConnectAsync("red://localhost:5050");
+await using IConn conn = await Reddb.Reddb.ConnectAsync("red://localhost:5050");
 
 await conn.InsertAsync("users", new { name = "alice", age = 30 });
 
@@ -38,7 +42,7 @@ JsonNode? envelope = await conn.QueryAsync<JsonNode>(
     30);
 
 ReadOnlyMemory<byte> nearest = await conn.QueryAsync(
-    "SELECT * FROM docs ORDER BY embedding <-> $1 LIMIT 3",
+    "SEARCH SIMILAR $1 COLLECTION docs LIMIT 3",
     new float[] { 0.12f, 0.34f, 0.56f });
 ```
 

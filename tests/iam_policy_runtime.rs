@@ -208,7 +208,10 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         rt.execute_query("SELECT id, email FROM users")
     });
     let err = err_string(denied);
-    assert!(err.contains("users.email"), "SQL path got {err}");
+    assert!(
+        err.contains("column `email` of `users`"),
+        "SQL path got {err}"
+    );
 
     // Policy simulator: same principal, same allow-all-plus-deny shape,
     // same Deny decision on the denied column.
@@ -390,7 +393,7 @@ fn select_column_policy_denies_explicit_column() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id, email FROM users")
     }));
-    assert!(err.contains("users.email"), "got {err}");
+    assert!(err.contains("column `email` of `users`"), "got {err}");
 }
 
 #[test]
@@ -427,7 +430,11 @@ fn select_column_policy_denies_wildcard_when_any_declared_column_denied() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM users")
     }));
-    assert!(err.contains("users.email"), "got {err}");
+    // The statement does not name the column, so the refusal does not either.
+    assert!(
+        err.contains("a column of `users`") && !err.contains("email"),
+        "got {err}"
+    );
 }
 
 #[test]
@@ -463,7 +470,7 @@ fn select_column_policy_resolves_aliases_across_table_joins() {
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("FROM users u JOIN orders o ON u.id = o.user_id RETURN u.email, o.total")
     }));
-    assert!(err.contains("users.email"), "got {err}");
+    assert!(err.contains("column `email` of `users`"), "got {err}");
 }
 
 #[test]
@@ -746,7 +753,7 @@ fn graph_match_blocks_denied_node_property_projection() {
     });
     let err = denied.expect_err("graph property projection should be denied");
     assert!(
-        err.to_string().contains("column:graph.secret"),
+        err.to_string().contains("column `secret` of `graph`"),
         "unexpected error: {err:?}"
     );
 }
@@ -779,7 +786,7 @@ fn timeseries_select_blocks_denied_tags_projection() {
     });
     let err = denied.expect_err("timeseries tags projection should be denied");
     assert!(
-        err.to_string().contains("column:metrics.tags"),
+        err.to_string().contains("column `tags` of `metrics`"),
         "unexpected error: {err:?}"
     );
 }

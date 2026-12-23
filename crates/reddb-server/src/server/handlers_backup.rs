@@ -98,6 +98,9 @@ impl RedDBServer {
                 JsonValue::Number(last.snapshot_id as f64),
             );
             lb.insert("uploaded".to_string(), JsonValue::Bool(last.uploaded));
+            if let Some(place) = &last.uploaded_to {
+                lb.insert("uploaded_to".to_string(), JsonValue::String(place.clone()));
+            }
             lb.insert(
                 "duration_ms".to_string(),
                 JsonValue::Number(last.duration_ms as f64),
@@ -123,13 +126,29 @@ impl RedDBServer {
                     JsonValue::Number(result.snapshot_id as f64),
                 );
                 object.insert("uploaded".to_string(), JsonValue::Bool(result.uploaded));
+                if let Some(place) = &result.uploaded_to {
+                    object.insert("uploaded_to".to_string(), JsonValue::String(place.clone()));
+                }
+                self.warn_about_misplaced_backups(&mut object);
                 object.insert(
                     "duration_ms".to_string(),
                     JsonValue::Number(result.duration_ms as f64),
                 );
+                if !result.uploaded {
+                    object.insert(
+                        "message".to_string(),
+                        JsonValue::String(crate::replication::scheduler::NOT_UPLOADED.to_string()),
+                    );
+                }
                 JsonValue::Object(object)
             },
         )
+    }
+
+    pub(super) fn warn_about_misplaced_backups(&self, object: &mut Map<String, JsonValue>) {
+        if let Some(warning) = self.runtime.db().options().misplaced_backups() {
+            object.insert("warning".to_string(), JsonValue::String(warning));
+        }
     }
 
     /// GET /recovery/restore-points — list available restore points.
@@ -143,6 +162,8 @@ impl RedDBServer {
             object.insert("restore_points".to_string(), JsonValue::Array(Vec::new()));
             return json_response(200, JsonValue::Object(object));
         };
+
+        self.warn_about_misplaced_backups(&mut object);
 
         let head_key = options.default_backup_head_key();
         let backup_head = match crate::storage::wal::load_backup_head(backend.as_ref(), &head_key) {

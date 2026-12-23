@@ -95,6 +95,19 @@ A resource such as `"reports":{"cache_namespace":"daily_reports"}` exposes `PUT`
 
 The HTTP listener handles connections asynchronously. It admits requests up to its configured limits and dispatches synchronous database work to a worker pool. Collection REST shares this listener and the database runtime.
 
+### Long statements
+
+A request that takes longer than 30 seconds gets `503` with
+`"error_code": "handler_deadline_exceeded"`. **A write can still finish after that.** In our
+tests, `INSERT` and `DELETE` finished and an `UPDATE` changed nothing.
+
+1. **Don't repeat the write.** Otherwise rows can be stored twice.
+2. Read the affected rows until the result no longer changes.
+3. Repeat only what is missing.
+
+Better, avoid it: write [at most 10,000 rows at once](../query/insert.md#large-imports), or start
+the server with a longer limit, for example `--http-handler-timeout-ms 600000`.
+
 ## Result Caching
 
 The engine's result cache defaults to a 30-second TTL and 1,000 entries, configured through `runtime.result_cache.ttl_seconds` and `runtime.result_cache.capacity_entries`. Collection GETs can reuse eligible reads when `rest.cache.enabled` is true. Writes to a participating table invalidate its cached reads. Collection responses carry `Cache-Control: no-store` for browsers and proxies, including when the server reports an internal cache hit.
@@ -197,6 +210,10 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 | `POST` | `/physical/metadata/rebuild` | Rebuild physical metadata |
 
 ## Entity CRUD
+
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
 
 | Method | Path | Description |
 |:-------|:-----|:------------|
@@ -429,6 +446,15 @@ curl -X POST http://127.0.0.1:5000/query \
     "params": [[0.12, 0.91, 0.44], 5]
   }'
 ```
+
+### Transactions
+
+Every HTTP request has its own connection to the database, so a transaction
+cannot continue in the next request. `POST /query` runs one statement and
+answers `BEGIN` with status 400 and the code `transaction_left_open`. Send
+`BEGIN`, the statements and `COMMIT` in one JSON-RPC batch to `POST /mcp` or in
+one gRPC `BatchQuery` call, or use RedWire or the PostgreSQL port. An advisory
+lock is released when its request ends.
 
 ### Exact numeric body representation
 
@@ -1076,6 +1102,11 @@ RedDB ID `rid`, source `collection`, and item `kind`. Use `next_lsn` as the
 | `GET` | `/backup/status` | Scheduler status, last backup timestamp, backup history |
 | `POST` | `/backup/trigger` | Force an immediate backup outside the scheduled interval |
 
+These backups need a remote store and a database in a single file without a
+vault. Check that the answer has `"uploaded": true`. With a folder as the store, also
+[check where the backups are](../operations/backup.md#check-where-your-online-backups-are).
+For all other setups, use a [stopped copy](../operations/backup.md).
+
 Check backup status:
 
 ```bash
@@ -1102,21 +1133,24 @@ curl http://127.0.0.1:5000/recovery/restore-points
 
 ### Backup & Recovery Configuration
 
-You can enable and tune backup, WAL archiving, and CDC through the runtime configuration endpoint:
+You can enable and tune backups and CDC through the runtime configuration endpoint:
 
 ```bash
-# Enable scheduled backups
+# Enable one online backup a day. Restart the server after this.
 curl -X PUT localhost:5000/config/backup.enabled -d '{"value": true}'
-curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 3600}'
-
-# Enable WAL archiving
-curl -X PUT localhost:5000/config/wal.archive.enabled -d '{"value": true}'
+curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 
 # CDC is enabled by default
 curl localhost:5000/config/cdc
 ```
 
-See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-redbackup) for the full list of keys.
+The server never removes old backups, and each one is a full copy. See
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
+
+The log archive doesn't let you restore to a chosen time yet. You can only go
+back to the moment of a backup.
+
+See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 
 ## Graph Analytics
 
@@ -1133,8 +1167,32 @@ See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backu
 | `POST` | `/graph/analytics/hits` | HITS algorithm |
 | `POST` | `/graph/analytics/cycles` | Cycle detection |
 | `POST` | `/graph/analytics/topological-sort` | Topological ordering |
+| `POST` | `/graph/analytics/properties` | Graph properties |
 | `GET` | `/graph/projections` | List projections |
 | `GET` | `/graph/jobs` | List analytics jobs |
+| `POST` | `/graph/jobs` | Declare an analytics job |
+
+**Declare an analysis before you call its `/graph/analytics/` path.** Without it, the answer is `409`
+with `is not declared in physical metadata`. The SQL commands, such as
+`GRAPH CENTRALITY ALGORITHM pagerank`, don't need this.
+
+```bash
+curl -X POST http://127.0.0.1:5000/graph/jobs \
+  -H 'content-type: application/json' \
+  -d '{"kind": "graph.centrality.pagerank"}'
+```
+
+| Analysis | `kind` |
+|:---------|:-------|
+| Centrality | `graph.centrality.<algorithm>`, such as `graph.centrality.pagerank` |
+| Community | `graph.community.<algorithm>`, such as `graph.community.louvain` |
+| Components | `graph.components` |
+| Clustering coefficient | `graph.clustering` |
+| Cycles | `graph.cycles` |
+| HITS | `graph.hits` |
+| Personalized PageRank | `graph.pagerank.personalized` |
+| Properties | `graph.properties` |
+| Topological sort | `graph.topological_sort` |
 
 ## Snapshots & Operations
 
@@ -1171,44 +1229,16 @@ See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backu
 
 ## Git for Data (VCS)
 
-Full reference: [/vcs/commands.md](/vcs/commands.md). Surface is
-RESTful and collection-centric — resources live under `/repo/*`
-(refs, commits, sessions, merges) and `/collections/{name}/vcs`
-(opt-in toggle).
+Branches, commits and tags have no endpoints of their own. Send the SQL
+statements to `POST /query`:
 
-| Method | Path | Description |
-|:-------|:-----|:------------|
-| `GET`    | `/repo` | Repo summary (branches, tags, versioned collections) |
-| `GET`    | `/repo/refs[?prefix=refs/heads/]` | Unified ref listing |
-| `GET`    | `/repo/refs/heads` | List branches |
-| `POST`   | `/repo/refs/heads` | Create branch `{name, from?, connection_id?}` |
-| `GET`    | `/repo/refs/heads/{name}` | Show branch |
-| `PUT`    | `/repo/refs/heads/{name}` | Move branch `{commit}` |
-| `DELETE` | `/repo/refs/heads/{name}` | Delete branch |
-| `GET`    | `/repo/refs/tags` / `POST` / `GET {name}` / `DELETE {name}` | Tag CRUD |
-| `GET`    | `/repo/commits?branch=&limit=&skip=&from=&to=&no_merges=` | Commit log |
-| `POST`   | `/repo/commits` | Create commit from session workset |
-| `GET`    | `/repo/commits/{hash}` | Show commit |
-| `GET`    | `/repo/commits/{a}/diff/{b}[?collection=&summary=true]` | Diff |
-| `GET`    | `/repo/commits/{a}/lca/{b}` | Lowest common ancestor |
-| `GET`    | `/repo/sessions/{conn}` | Workset status |
-| `POST`   | `/repo/sessions/{conn}/checkout` | Switch HEAD |
-| `POST`   | `/repo/sessions/{conn}/merge` | Merge into HEAD |
-| `POST`   | `/repo/sessions/{conn}/reset` | Reset HEAD |
-| `POST`   | `/repo/sessions/{conn}/cherry-pick` | Apply one commit |
-| `POST`   | `/repo/sessions/{conn}/revert` | Reverse one commit |
-| `GET`    | `/repo/merges/{msid}` | Merge-state summary |
-| `GET`    | `/repo/merges/{msid}/conflicts` | List unresolved conflicts |
-| `POST`   | `/repo/merges/{msid}/conflicts/{cid}/resolve` | Resolve one |
-| `GET`    | `/collections/{name}/vcs` | Is this collection opted in? |
-| `PUT`    | `/collections/{name}/vcs` | Opt in / out `{versioned}` |
+```bash
+curl -s http://127.0.0.1:5000/query \
+  -d '{"query": "SELECT name, target FROM red.branches"}'
+```
 
-Status codes: 201 Created (commit/branch/tag), 204 No Content
-(delete, resolve), 400 invalid body, 404 unknown ref / commit,
-409 protected branch / conflict, 405 method not allowed.
-
-Time-travel queries use the SQL `AS OF` clause (not a separate
-endpoint):
+See [SQL statements](../vcs/commands.md#sql-statements) for the full list. To
+read an older state, use `AS OF`:
 
 ```sql
 SELECT * FROM users AS OF COMMIT '7a1a...' WHERE age > 21;

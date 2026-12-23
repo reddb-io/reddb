@@ -9,11 +9,14 @@ them.
 
 ```bash
 docker run --rm \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -e REDDB_NO_AUTH=true \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   ghcr.io/reddb-io/reddb:latest
 ```
+
+This server has no login. Keep `127.0.0.1:`, so that only your computer can reach it.
 
 Connect with `red connect 127.0.0.1:55055` (or POST to
 `http://127.0.0.1:5000/query`).
@@ -36,6 +39,12 @@ INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway'
 INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'app', 'db', 1.0);
 INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway', 'db', 5.0);
 ```
+
+> [!NOTE]
+> After a restart, node labels don't work in `INSERT ... EDGE`. The error is
+> `no graph node with label 'app'`, although the node is there. Read the IDs with
+> `SELECT rid, label FROM network` and use them:
+> `INSERT INTO network EDGE (label, from_rid, to_rid, weight) VALUES ('connects', 1030, 1031, 1.0);`
 
 ## 4. Your first meaningful result
 

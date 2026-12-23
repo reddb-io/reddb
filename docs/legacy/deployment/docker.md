@@ -68,7 +68,8 @@ default, pin `REDDB_DATA_PATH=/data/data.rdb` to keep opening its current data.
 The new default does not discover or migrate an existing database: an absent
 target can initialize a new database.
 
-To adopt the new path, first verify a complete native backup and record data,
+To adopt the new path, first make and check a
+[stopped copy](../operations/backup.md) of the whole volume, and record data,
 indexes and authentication checks. Stop every writer, inventory the complete
 native file family (including WAL, metadata and support directories), then
 relocate it on the same volume using the engine's filename/layout contract.
@@ -118,7 +119,8 @@ runtime still applies the file after storage opens so write-if-absent
 - `primary-replica` declares `REDDB_NODE_ROLE=primary|replica`; the rendered
   command selects the process role.
 - `cluster` runs the standalone process role today with cluster storage and
-  cluster discovery env. The range ownership and sharding contract is documented
+  cluster discovery env. **It has no login yet, so run it only in a private
+  network.** The range ownership and sharding contract is documented
   in [Cluster Sharding](../architecture/cluster-sharding.md); the container
   profile should not be treated as full production multi-writer serving yet.
 
@@ -235,6 +237,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -266,6 +269,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -293,6 +297,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -337,6 +342,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 
 volumes:
@@ -369,8 +375,9 @@ The binary consumes these environment variables directly:
   `RED_FS_PATH`, or `RED_HTTP_BACKEND_*`
 - `RED_AUTO_RESTORE`, `RED_BACKUP_ON_SHUTDOWN`, `RED_LEASE_REQUIRED`,
   `RED_LEASE_TTL_SECS`, and `RED_LEASE_PREFIX` for serverless writers
-- `RED_PRIMARY_COMMIT_POLICY`, `RED_PRIMARY_COMMIT_ACK_N`, and
-  `RED_PRIMARY_COMMIT_DEADLINE_MS` for primary-replica durability policy
+- `RED_PRIMARY_COMMIT_POLICY` (for example `ack_n=2`) and
+  `RED_REPLICATION_ACK_TIMEOUT_MS`: which writes wait for replicas, and how long. See
+  [Commit Policy](replication.md#commit-policy)
 
 Secrets should come from orchestrator-native secret stores. For Kubernetes and
 Docker secrets, either inject them with `valueFrom`/secret env vars or use the
@@ -389,13 +396,16 @@ Separate boot/topology config from runtime config:
   path, and secret material.
 - Runtime config is stored in `red.config` after boot.
 
-For runtime config, env overrides for matrix keys such as
-`REDDB_DURABILITY_MODE` win for the current boot and are not persisted. The
-mounted config file writes missing keys into `red.config` with write-if-absent
-semantics. Existing rows from a prior boot, `SET CONFIG`, or boot defaults are
-not overwritten.
+Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
+`REDDB_DURABILITY_MODE` and `durability.mode` in the config file have no effect; see
+[Known Issues](../reference/limitations.md#known-issues).
 
-Use `SET CONFIG` or an explicit migration when a stored value must change.
+For runtime config, env overrides for matrix keys such as
+`REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
+mounted config file only writes settings that are not stored yet. A new database
+stores its own default for most settings, so **the file doesn't set most of
+them**. Don't use it for backups, the log or the durability:
+[see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:
 
@@ -404,6 +414,7 @@ docker run -d \
   reddb server \
     --path /data/red/database.rdb \
     --vault \
+    --require-auth \
     --wire-bind 0.0.0.0:5050 \
     --grpc-bind 0.0.0.0:55055 \
     --http-bind 0.0.0.0:5000
@@ -431,8 +442,7 @@ The repository ships several compose topologies under `examples/`:
 - `examples/docker-compose.replica.yml`: primary + one read replica
 - `examples/docker-compose.full.yml`: primary + two read replicas
 - `examples/docker-compose.remote.yml`: primary + replica + Floci for remote snapshot/WAL archive testing
-- `examples/docker-compose.backup.yml`: single server + Floci for remote backup flows
-- `examples/docker-compose.pitr.yml`: single primary + Floci for PITR and restore-point flows
+- `examples/docker-compose.backup.yml`: single server + Floci for [online backups](../operations/backup.md#online-backup)
 - `examples/docker-compose.serverless.yml`: single remote-backed serverless-style node + Floci
 - `examples/docker-compose.cluster.yml`: three symmetric cluster-shape members
 

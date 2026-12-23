@@ -27,11 +27,11 @@ Required env minimum:
 
 | Variable | Purpose |
 |----------|---------|
-| `RED_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000` |
-| `RED_BACKEND` | `s3`, `fs`, `http`, or `none` |
+| `REDDB_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000` |
+| `RED_BACKEND` | `fs`, `nfs`, `http` or `none`; `s3` only in your own build with `backend-s3` |
 | `RED_BACKEND` keys | `RED_S3_*` / `RED_FS_PATH` / `RED_HTTP_BACKEND_URL` per backend |
-| `RED_AUTO_RESTORE` | `true` to rebuild from remote on empty volume |
-| `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final backup on SIGTERM |
+| `RED_AUTO_RESTORE` | `true` to fetch the newest [online backup](backup.md#online-backup) into an empty volume |
+| `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final online backup on SIGTERM, where the setup supports it |
 
 Sensitive values use the `_FILE` companion convention (Kubernetes Secret, Docker secrets, systemd `LoadCredential`):
 
@@ -43,7 +43,8 @@ env:
     value: /run/secrets/admin-token
 ```
 
-The `_FILE` companion wins over the inline value when both are set.
+Set either the variable or its `_FILE` companion. For the admin token, the certificate and
+the first administrator's login, the server doesn't start with both.
 
 ### Server capacity on small nodes
 
@@ -107,73 +108,153 @@ curl -s http://<host>:<port>/admin/status -H "Authorization: Bearer $RED_ADMIN_T
 curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN" | head
 ```
 
-`red doctor` exits 0 healthy / 1 warn / 2 critical and is safe to run from CI gates and on-call playbooks.
+`red doctor` exits with 0 (healthy), 1 (warning) or 2 (critical). **Without a successful online
+backup it exits with 1 at best,** also when you make your backups as stopped copies. A script
+should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
+replica is read-only.
+
+**If the server requires a login and uses policies,** leave `RED_ADMIN_TOKEN` unset. Use the login
+token or an API key of an administrator without a tenant in these three commands. For
+`red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
+[answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.
 
 ---
 
 ## 2. Backup and Restore
 
-### Trigger a backup
+**Stop the server and copy its whole data folder.** See
+[Back up and restore](backup.md) for the commands, how to check a backup, and
+which setups support an online backup.
+
+### Trigger an online backup
+
+This only works for a database in a single file, without a vault, and with a
+remote store. The official builds have no S3.
 
 ```bash
 curl -X POST http://<host>:<port>/admin/backup \
   -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 ```
 
-Returns `{ok, snapshot_id, uploaded, duration_ms}`. The unified `MANIFEST.json` at the configured `<prefix>/` is refreshed atomically; per-segment sidecars are published before the catalog updates.
+Check that the answer has `"uploaded": true`. With a folder as the store, also
+[check where your online backups are](backup.md#check-where-your-online-backups-are).
 
-### Restore from remote (cold start)
+### Restore an online backup
 
-Empty `/data` + `RED_AUTO_RESTORE=true` triggers an automatic restore on boot. To force a restore manually:
+Start the server with an empty data folder, `RED_AUTO_RESTORE=true` and the same
+store settings. It fetches the newest backup.
 
-```bash
-# Put the runtime in read-only first so writes can't race the swap
-curl -X POST http://<host>:<port>/admin/readonly \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"enabled": true}'
-
-curl -X POST http://<host>:<port>/admin/restore \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"to_timestamp_ms": 1730000000000}'  # 0 = latest
-```
-
-Restore validates the snapshot SHA-256 and the WAL hash chain end-to-end. **A break aborts restore** with a typed error — the destination file is left in place for forensics.
-
-### Verify a restore drill in CI
-
-```bash
-cargo test --test drill_backup_restore_round_trip
-cargo test --test drill_pitr_target_time
-cargo test --test drill_pitr_chain_break_within_window
-```
+Don't use `POST /admin/restore` on a server that is in use. It writes to the
+database file that this server has open.
 
 ---
 
 ## 3. Failover and Promotion
 
-RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release after the safety contract has been chaos-tested at scale.
+You promote a replica by hand.
 
-### Choose the freshest replica
+> [!WARNING]
+> **Rows that only the old primary had are not on the promoted server.** Copy the
+> folder of the old primary before you empty it (step 4).
+>
+> **After a crash of the primary, a replica can also have old or deleted rows,** and its
+> status doesn't show it. If the primary can start again, build the replicas again before
+> you promote one. See the [known issue](../reference/limitations.md#known-issues).
 
-```bash
-for HOST in replica-1 replica-2 replica-3; do
-  echo -n "$HOST: "
-  curl -sf "http://$HOST:5000/admin/status" \
-    -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-    | jq '.wal.current_lsn // 0'
-done
-```
+### Promote a replica
 
-Pick the host with the highest `current_lsn`.
+**Not tested: servers with a login or a vault, Kubernetes, a lease on S3, and choosing
+between several replicas (step 2).** We tested the other steps with v1.62.23, on servers
+without a login and with the lease on a local folder (`RED_BACKEND=fs`). We tested the
+comparison in step 1 only twice: with an open connection and with a cut one.
 
-### Promote
+1. **Stop all writes, and wait until the replicas have caught up.** Then compare two
+   numbers from `GET /replication/status`: `last_applied_lsn` on the replica and
+   `wal_lsn` on the primary. The replica has caught up when they are the same. If the
+   primary has failed, skip this step.
 
-```bash
-PROMOTION=$(curl -fsS -X POST http://<chosen>:5000/admin/failover/promote \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"holder_id": "promoter-runbook", "ttl_ms": 60000}')
-echo "$PROMOTION" | jq .
-```
+   Don't use `last_seen_primary_lsn` on the replica or `replication_lag_lsn` on the
+   primary for this. When the connection was cut in our test, both looked fine while
+   20 rows were missing.
+
+2. **Choose the replica with the highest `last_applied_lsn`:**
+
+   ```bash
+   for HOST in replica-1 replica-2 replica-3; do
+     echo -n "$HOST: "
+     curl -sf "http://$HOST:5000/replication/status" \
+       -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+       | jq '.last_applied_lsn'
+   done
+   ```
+
+3. **Stop the old primary.** It must not accept writes any more. Make sure that
+   nothing starts it again, such as a service manager.
+
+4. **Copy the folder of the old primary to a safe place.** See
+   [Make a backup](backup.md#make-a-backup).
+
+5. **Promote the chosen replica:**
+
+   ```bash
+   PROMOTION=$(curl -fsS -X POST http://<chosen>:5000/admin/failover/promote \
+     -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+     -d '{"holder_id": "promoter-runbook", "ttl_ms": 60000}')
+   echo "$PROMOTION" | jq .
+   ```
+
+   **It accepts writes at once**, without a restart, although `next_step` in the
+   answer says to restart it first. Note the `term` in the answer, for example `2`.
+   You need it in the next two steps.
+
+6. **Restart the promoted server now, before you allow writes again.** Until this
+   restart it doesn't renew its writer lease, but it still accepts writes after the
+   lease has expired. The new start settings also keep it the primary after later
+   restarts. Use the `term` and the `holder_id` from step 5:
+
+   ```bash
+   RED_REPLICATION_TERM=2 \
+   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
+   RED_LEASE_REQUIRED=true \
+   RED_LEASE_HOLDER_ID=promoter-runbook \
+   red server --role primary --path /data/reddb.rdb
+   ```
+
+   Keep the same backend, remote key and lease prefix, and your other usual options.
+   `REDDB_GRPC_MAX_MESSAGE_BYTES` is for step 7: without it, a server with an empty
+   folder can't start when there are about 10 MB of rows or more. See
+   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
+7. **Start every other server with an empty folder and the new term.** This means
+   the old primary and all other replicas. Stop the server, move its old folder
+   away, and start it without `RED_LEASE_REQUIRED`. Keep your other options, such as
+   the bind addresses.
+
+   **Start one server at a time, and only with up to 700 MB of rows.** For each one, the
+   new primary needs free memory of about 11 times the size of the rows. See
+   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
+   **With more than 700 MB of rows,** the promoted server runs alone until this is fixed.
+   We have no tested way to add a replica.
+
+   ```bash
+   RED_REPLICATION_TERM=2 \
+   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
+   red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
+   ```
+
+   - With its old folder, a server can miss rows and still report `healthy`. See the
+     [known issue](../reference/limitations.md#known-issues).
+   - Without the new term, it gets no new rows. Its status is `connecting`, but
+     `/health/ready` still answers `200`.
+   - With `RED_LEASE_REQUIRED`, a replica can refuse to start with
+     `acquire writer lease: … held by`. It can also take an expired lease, and then
+     the promoted server can't start in step 6. Check the old primary for this setting.
+
+8. **Compare the number of rows** in your tables on each server with the new primary.
+   Don't rely on `healthy` alone. Delete the old folders only after that.
+
+### If the promotion is refused
 
 The handler refuses (409) when:
 
@@ -182,50 +263,44 @@ The handler refuses (409) when:
   behind the latest primary LSN it observed. A previously synchronized replica
   may be in `connecting` after the primary disappears; its retained frontier is
   still checked before promotion.
-- Another holder owns a fresh lease.
+- Another holder owns a fresh lease. If the old primary crashed or was killed, wait
+  until its lease expires: 60 seconds, unless you set `RED_LEASE_TTL_SECS`. After a
+  normal stop, you don't have to wait.
 
 A 412 means no remote backend is configured (lease has nowhere to live).
 
-### Finish the promotion
+### What the writer lease protects
 
-The endpoint **does not auto-flip the role**. It acquires a lease in the next
-replication term, records the timeline, and returns that term. Stop the replica
-process and reopen the same database file as primary:
+**Don't rely on `RED_LEASE_REQUIRED` to stop an old primary after a manual promotion
+yet. Stop the old primary and make sure it can't start again.** The lease stops it only
+if it also has that setting and both servers use the same lease. In v1.62.23, this isn't
+always the case. In our test without the setting, the old primary started, and both
+servers accepted writes.
 
-```bash
-PROMOTION_TERM=$(echo "$PROMOTION" | jq -r .term)
-REDDB_NODE_ROLE=primary \
-RED_REPLICATION_TERM="$PROMOTION_TERM" \
-RED_LEASE_REQUIRED=true \
-red server --path /data/reddb.rdb
-```
-
-Keep the same CAS backend, remote key, lease prefix, and promotion
-`holder_id` on the restarted process. A former primary that still has the old
-term is fenced at startup, even after its old lease expires. Do not disable
-`RED_LEASE_REQUIRED` on either writer: doing so removes this split-brain guard.
-The CAS object is control-plane lease state; the promoted database itself
-remains the same single `.rdb` file.
+The lease holds no data. The promoted database is still the same `.rdb` file.
 
 ---
 
 ## 4. Secret Rotation
 
-All sensitive env vars accept a `_FILE` companion. The runtime reads
-each file at boot **and** re-reads on `SIGHUP`, so secret rotation
-does not require a pod roll.
+| Secret | How the new value takes effect |
+|--------|--------------------------------|
+| Admin token in `RED_ADMIN_TOKEN_FILE` | At once |
+| Admin token in `RED_ADMIN_TOKEN` | After a restart |
+| S3 and HTTP backend credentials | After a restart |
+| TLS certificates and keys | After a restart |
+| `REDDB_CERTIFICATE` | It can't be replaced. See [Rotation procedure](../security/vault.md#rotation-procedure). |
 
-1. Update the secret in your KMS / Kubernetes Secret / Docker secret. The path bound to `*_FILE` should now point at the new value.
-2. Send `SIGHUP` to the RedDB process (`kubectl exec ... -- kill -HUP 1`, `systemctl kill --signal=SIGHUP reddb`, `docker kill --signal=SIGHUP <container>`). RedDB reloads the file in place; the previous value is invalidated immediately.
-3. If you prefer a roll, set `RED_BACKUP_ON_SHUTDOWN=true` so the graceful-shutdown path takes a final backup before exit.
+`SIGHUP` doesn't replace the restart: the server keeps the values that it loaded at the start.
 
 ### Admin token rotation
 
 ```bash
 # Generate a new token
 NEW=$(openssl rand -hex 32)
-echo -n "$NEW" > /run/secrets/admin-token
-# Restart with the new file. Old token immediately invalid.
+printf '%s' "$NEW" > /run/secrets/admin-token.new
+mv /run/secrets/admin-token.new /run/secrets/admin-token
+# No restart with RED_ADMIN_TOKEN_FILE. The old token is invalid at once.
 ```
 
 ---
@@ -282,7 +357,8 @@ Standard Prometheus scrape; metrics exposition format `text/plain; version=0.0.4
 
 ### Patch versions (engine 0.x.y → 0.x.z)
 
-Drop-in. Stop the old pod / restart the systemd unit. WAL format and manifest format are stable across patches.
+[Make a backup](backup.md#make-a-backup), replace the program, and start the server again. Keep
+the backup: an older version may not open a folder that a newer one has used.
 
 ### Minor versions
 
@@ -290,9 +366,11 @@ Read the release notes for any spec major bumps. The unified `MANIFEST.json` car
 
 ### Coordinated upgrade with replicas
 
-1. Upgrade replicas first, one at a time. Wait for `replica.apply_health == ok` after each.
-2. Promote a known-good replica (Section 3).
-3. Upgrade the old primary; bring it back as a replica.
+1. Upgrade replicas first, one at a time. Wait for `replica.apply_health == healthy` after each.
+2. Promote a known-good replica with all the steps in
+   [Section 3](#3-failover-and-promotion). It accepts writes at once.
+3. Upgrade the old primary before you start it again in step 7 of that section. Like
+   every other replica, it needs an empty folder and the new term.
 
 ### Panic policy
 
@@ -309,10 +387,10 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 | `restore failed: chain` | A WAL segment was deleted, replaced, or reordered. | Inspect bucket history; restore to a target_time before the break. |
 | `restore failed: integrity` | sha256 mismatch on a snapshot or segment. | Check object-store-side replication / versioning; pick a different snapshot_id. |
 | `lease not held — DML rejected` | Heartbeat lost contact with backend (S3 down, lease prefix wrong). | Check `RED_LEASE_PREFIX`, confirm backend reachable, restart. The instance correctly stopped writing — no data loss. |
-| Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Re-bootstrap the replica from the freshest snapshot. Investigate primary integrity. |
-| Replica `apply_health == stalled_gap` | Replica is behind the primary's oldest available WAL. | Re-bootstrap from a snapshot covering the gap. |
+| Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). Investigate primary integrity. |
+| Replica `apply_health == stalled_gap` | The replica has stopped and can miss confirmed changes. The primary keeps them all. | **Don't promote this replica.** Make sure that the primary has free disk space, restart the primary, then build every replica again from an empty folder, in this order. See [the steps](../deployment/replication.md#a-replica-reports-stalled_gap). |
 | `429 rate limited` from `/admin/*` | Per-caller quota exhausted. | Inspect `reddb_quota_rejected_total{principal=…}`; raise `RED_MAX_QPS_PER_CALLER` or shed load. |
-| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Increase `RED_BACKUP_INTERVAL_SECS` so snapshots are fresher → fewer WAL segments to replay. |
+| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Make [online backups](backup.md#make-online-backups-regularly) more often, so that fewer WAL segments are replayed. `RED_BACKUP_INTERVAL_SECS` has no effect. |
 
 ---
 
@@ -321,11 +399,9 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 Run quarterly:
 
 1. Pick a non-prod cluster.
-2. Snapshot current state (record current_lsn, last backup timestamp).
-3. Stop the primary (`docker stop`, `kubectl delete pod`, or `systemctl stop`).
-4. Wipe `/data`.
-5. Bring the pod back up with `RED_AUTO_RESTORE=true`.
-6. Verify post-restore: `red doctor` exits 0, `current_lsn` matches what was archived, sample row reads return expected payloads.
+2. Count the rows of a few tables.
+3. Stop the server and [copy its data folder](backup.md#make-a-backup).
+4. Restore the copy on another machine or volume, with the same certificate.
+5. Start a server on it.
+6. Check that `red doctor` doesn't exit with 2, the counts are the same, and sample rows have the expected values.
 7. Document the drill outcome (duration, any warns, any data loss).
-
-The chaos test suite (`tests/chaos_*` and `tests/drill_*`) covers the unhappy paths automatically; the manual drill covers the operator workflow + integration with your environment.

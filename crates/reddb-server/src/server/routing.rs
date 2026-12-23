@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::request_connection::RequestConnection;
 use std::sync::{Mutex, OnceLock};
 
 /// Issue #767 / S8 — context handed to streaming handlers so they can
@@ -221,6 +222,7 @@ impl RedDBServer {
                 .as_ref()
                 .is_some_and(|store| store.is_enabled()),
         );
+        let _connection = RequestConnection::enter(&self.runtime);
         let session_read_only = request_is_read_only(&request.headers);
         let _session_read_only =
             crate::runtime::execution_context::SessionReadOnlyGuard::install(session_read_only);
@@ -458,7 +460,15 @@ impl RedDBServer {
     pub(crate) fn route(&self, request: HttpRequest) -> HttpResponse {
         let method_label = http_request_metrics::method_label(&request.method);
         let route_label = self.http_metric_route_label(&request.method, &request.path);
-        let response = self.dispatch_route(request);
+        let connection = RequestConnection::enter(&self.runtime);
+        let mut response = self.dispatch_route(request);
+        if response.status < 400 {
+            if let Err(error) = self.runtime.refuse_open_transaction() {
+                let (status, message) = map_runtime_error(&error);
+                response = json_error_code(status, "transaction_left_open", message);
+            }
+        }
+        drop(connection);
         self.http_request_metrics()
             .record(method_label, route_label, response.status);
         response
@@ -572,7 +582,8 @@ impl RedDBServer {
             return deny;
         }
 
-        if let Some(deny) = red_config_collection_guard(&method, &path) {
+        let reads_config = self.runtime.may_read_engine_config();
+        if let Some(deny) = red_config_collection_guard(&method, &path, reads_config) {
             return deny;
         }
 
@@ -886,6 +897,7 @@ impl RedDBServer {
         let mut admin_role_required = false;
         let mut platform_admin_required = false;
         let mut bearer_required = false;
+        let mut beyond_a_tenant = false;
         if let Some(matched) = Self::discovered_route(method, path) {
             if matches!(
                 matched.spec.auth,
@@ -895,10 +907,17 @@ impl RedDBServer {
                     self, headers,
                 ));
             }
-            if matches!(
-                matched.spec.auth,
-                route_catalog::RouteAuth::OpsCapability(_)
-            ) {
+            // Repair, retention, backups and the like work on the files of the
+            // server, with the rows of every tenant.
+            beyond_a_tenant = method != "GET"
+                && (matched.spec.id.starts_with("physical.")
+                    || matched.spec.id == "ops.backup.trigger");
+            if beyond_a_tenant
+                || matches!(
+                    matched.spec.auth,
+                    route_catalog::RouteAuth::OpsCapability(_)
+                )
+            {
                 bearer_required = true;
             }
             if matches!(
@@ -1035,6 +1054,11 @@ impl RedDBServer {
                 if allowed {
                     if platform_admin_required && caller.id.tenant.is_some() {
                         Err(json_error(403, "platform admin required"))
+                    } else if beyond_a_tenant && caller.id.tenant.is_some() {
+                        Err(json_error(
+                            403,
+                            "this reaches beyond one tenant; only a user without a tenant can do it",
+                        ))
                     } else {
                         Ok(Some(caller))
                     }
@@ -1678,17 +1702,27 @@ mod tests {
         let allowed = b108_http(&server, Some(&reader), "GET", &status_path, "");
         assert_eq!(allowed.0, 200);
         assert!(allowed.1.contains("87654"), "{allowed:?}");
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&writer),
-                "POST",
-                "/ec/b108_secret_rows/balance/add",
-                &format!(r#"{{"id":{id},"value":1}}"#),
-            )
-            .0,
-            200
-        );
+        // Counters change rows of the embedded API. They refuse the row created
+        // over HTTP, because its amounts would be lost (B-359).
+        let counter_row = |runtime: &RedDBRuntime, collection: &str| {
+            let fields = vec![("balance", reddb_types::Value::Integer(1))];
+            let row = runtime.db().row(collection, fields).save();
+            row.expect("counter row").raw()
+        };
+        let counter_id = counter_row(&runtime, "b108_secret_rows");
+        for (id, status) in [(counter_id, 200), (id, 400)] {
+            assert_eq!(
+                b108_http(
+                    &server,
+                    Some(&writer),
+                    "POST",
+                    "/ec/b108_secret_rows/balance/add",
+                    &format!(r#"{{"id":{id},"value":1}}"#),
+                )
+                .0,
+                status
+            );
+        }
 
         auth.put_policy(
             Policy::from_json_str(
@@ -1720,13 +1754,15 @@ mod tests {
             403
         );
         for action in ["add", "sub", "set", "consolidate"] {
-            let path = format!("/ec/b108_secret_rows/balance/{action}");
-            let body = format!(r#"{{"id":{id},"value":999}}"#);
-            assert_eq!(
-                b108_http(&server, Some(&writer), "POST", &path, &body).0,
-                403,
-                "{action} must honor IAM deny"
-            );
+            for id in [counter_id, id] {
+                let path = format!("/ec/b108_secret_rows/balance/{action}");
+                let body = format!(r#"{{"id":{id},"value":999}}"#);
+                assert_eq!(
+                    b108_http(&server, Some(&writer), "POST", &path, &body).0,
+                    403,
+                    "{action} must honor IAM deny"
+                );
+            }
         }
 
         let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
@@ -1762,17 +1798,20 @@ mod tests {
         );
         assert_eq!(open_status.0, 200);
         assert!(open_status.1.contains("11"), "{open_status:?}");
-        assert_eq!(
-            b108_http(
-                &open_server,
-                None,
-                "POST",
-                "/ec/b108_open_rows/balance/set",
-                &format!(r#"{{"id":{open_id},"value":13}}"#),
-            )
-            .0,
-            200
-        );
+        let open_counter_id = counter_row(&open_runtime, "b108_open_rows");
+        for (id, status) in [(open_counter_id, 200), (open_id, 400)] {
+            assert_eq!(
+                b108_http(
+                    &open_server,
+                    None,
+                    "POST",
+                    "/ec/b108_open_rows/balance/set",
+                    &format!(r#"{{"id":{id},"value":13}}"#),
+                )
+                .0,
+                status
+            );
+        }
         assert_eq!(
             b108_http(
                 &open_server,
@@ -2356,17 +2395,13 @@ mod tests {
             call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
             403
         );
-        // Ordinary keys stay writable by a write role.
-        assert_eq!(
-            call(
-                "PUT",
-                "/config/durability.mode",
-                r#"{"value":"sync"}"#,
-                &writer
-            )
-            .0,
-            200
-        );
+        // Ordinary keys stay writable by a write role. How safe the saved rows
+        // of everyone are is up to an administrator.
+        for (key, status) in [("app.flag", 200), ("durability.mode", 403)] {
+            let path = format!("/config/{key}");
+            let response = call("PUT", &path, r#"{"value":"sync"}"#, &writer);
+            assert_eq!(response.0, status, "PUT {path} as writer: {response:?}");
+        }
 
         // An admin passes every gate, on every path.
         for key in &sensitive[..7] {
@@ -3222,12 +3257,133 @@ mod tests {
         );
     }
 
+    /// The stored config names the collections of every tenant. An
+    /// administrator of one tenant gets it from no read, with policies or
+    /// without, and keeps the config commands.
+    #[test]
+    fn a_tenant_administrator_does_not_read_the_stored_config() {
+        // The parser needs the 8 MiB stack that request threads have.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for policies in [false, true] {
+                    tenant_administrator_and_the_stored_config(policies);
+                }
+            })
+            .expect("probe thread")
+            .join()
+            .expect("probe passed");
+    }
+
+    fn tenant_administrator_and_the_stored_config(policies: bool) {
+        let (server, store) = server_with_open_store();
+        for (user, tenant) in [("boss", None), ("chief", Some("acme"))] {
+            store
+                .create_user_in_tenant(tenant, user, "pw", crate::auth::Role::Admin)
+                .unwrap();
+            if policies {
+                let policy = format!(
+                    r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}]}}"#
+                );
+                store
+                    .put_policy(crate::auth::policies::Policy::from_json_str(&policy).unwrap())
+                    .unwrap();
+                store
+                    .attach_policy(
+                        crate::auth::store::PrincipalRef::User(crate::auth::UserId::from_parts(
+                            tenant, user,
+                        )),
+                        &format!("p_{user}"),
+                    )
+                    .unwrap();
+            }
+        }
+        let login = |tenant, user| {
+            let session = store.authenticate_in_tenant(tenant, user, "pw");
+            session.unwrap().token
+        };
+        let (boss, chief) = (login(None, "boss"), login(Some("acme"), "chief"));
+        let send = |method: &str, path: &str, body: String, token: &str| {
+            let mut request = request_with_bearer(method, path, body.into_bytes(), token);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            request.query.insert("limit".into(), "1000".into());
+            let response = server.route(request);
+            (response.status, without_query_echo(&response.body))
+        };
+        let sql = |query: &str, token: &str| {
+            send(
+                "POST",
+                "/query",
+                crate::json!({"query": query}).to_string_compact(),
+                token,
+            )
+        };
+        for statement in [
+            "CREATE TABLE zzhid_bills (id BIGINT PRIMARY KEY, org TEXT) TENANT BY (org)",
+            "CREATE TABLE things (id INTEGER)",
+            "INSERT INTO things (id) VALUES (1)",
+            "CREATE VIEW stored_config AS SELECT key AS found FROM red.config",
+            "SET CONFIG app.flag = 'MARKSETTING'",
+        ] {
+            let (status, text) = sql(statement, &boss);
+            assert_eq!(status, 200, "{statement}: {text}");
+        }
+        let queries = [
+            "SELECT * FROM red.config",
+            "SELECT key, value FROM red.config",
+            "SELECT UPPER(key) AS found FROM red.config",
+            "SELECT * FROM (SELECT key AS found FROM red.config) t",
+            "WITH c AS (SELECT key AS found FROM red.config) SELECT found FROM c",
+            "SELECT id, (SELECT MAX(key) FROM red.config WHERE key LIKE 'tenant_tables%') AS found FROM things",
+            "SELECT * FROM stored_config",
+            "SELECT * FROM any LIMIT 100000",
+        ];
+        for query in queries {
+            let (_, text) = sql(query, &boss);
+            // The control: the platform administrator sees the names.
+            assert!(
+                text.to_lowercase().contains("zzhid"),
+                "{policies} boss {query}: {text}"
+            );
+            let (status, text) = sql(query, &chief);
+            assert!(
+                !text.to_lowercase().contains("zzhid"),
+                "{policies} chief {query}: {status} {text}"
+            );
+        }
+        for path in [
+            "/collections/red.config/scan",
+            "/v1/collections/red.config/scan",
+        ] {
+            let (status, text) = send("GET", path, String::new(), &boss);
+            assert!(status == 200 && text.contains("zzhid"), "{path}: {text}");
+            let (status, text) = send("GET", path, String::new(), &chief);
+            assert!(status == 403 && !text.contains("zzhid"), "{path}: {text}");
+        }
+        let settings = [
+            sql("SHOW CONFIG", &chief),
+            send("GET", "/config", String::new(), &chief),
+        ];
+        for (status, text) in settings {
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains("MARKSETTING"), "{policies}: {text}");
+            assert!(!text.contains("zzhid"), "{policies}: {text}");
+        }
+    }
+
     /// Every route that names a collection refuses red.config (and the
-    /// retired `red_config`) to non-admins, so a route added later cannot
-    /// reopen the gap.
+    /// retired `red_config`) to everyone but a platform administrator, so a
+    /// route added later needs the same check.
     #[test]
     fn every_collection_route_refuses_red_config_to_non_admins() {
         let (server, store) = server_with_open_store();
+        store
+            .create_user_in_tenant(Some("acme"), "chief", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let chief = store.authenticate_in_tenant(Some("acme"), "chief", "pw");
+        let chief = chief.unwrap().token;
         store
             .create_user("writer", "pw", crate::auth::Role::Write)
             .unwrap();
@@ -3293,6 +3449,7 @@ mod tests {
                     for (who, token) in [
                         ("writer", &writer),
                         ("reader", &reader),
+                        ("tenant admin", &chief),
                         ("anonymous", &String::new()),
                     ] {
                         let mut request =
@@ -3545,13 +3702,7 @@ mod tests {
         };
         let key = "/config/auth.login.ban.max_retry";
         assert_eq!(
-            call(
-                "PUT",
-                "/config/durability.mode",
-                br#"{"value": "sync"}"#,
-                &writer
-            )
-            .status,
+            call("PUT", "/config/app.flag", br#"{"value": "x"}"#, &writer).status,
             200,
             "ordinary config is still writable by a write role"
         );
@@ -4195,6 +4346,12 @@ mod tests {
 
     #[test]
     fn metrics_route_dispatches_from_catalog() {
+        // Exercise the route without the operator token set by other tests.
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
 
@@ -4861,6 +5018,12 @@ mod tests {
 
     #[test]
     fn iam_policy_delete_honors_policy_deny() {
+        // Exercise the route without the operator token set by other tests.
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let (server, auth) = auth_server(true);
         let customer_token = issue_token(&auth, None, "customer-admin", crate::auth::Role::Admin);
         attach_policy_json(
@@ -5430,52 +5593,69 @@ mod tests {
     }
 
     #[test]
-    fn ndjson_refuses_when_session_has_active_begin() {
-        // Acceptance criterion #4 — OpenStream against a session
-        // with an active `BEGIN` is rejected with
-        // `stream_in_transaction_unsupported`. We set a non-zero
-        // connection id on this thread, execute `BEGIN` to populate
-        // runtime's Transaction State registry, then invoke the
-        // streaming dispatch and expect a structured 409 refusal.
-        use crate::runtime::impl_core::{clear_current_connection_id, set_current_connection_id};
-
+    fn streams_run_outside_the_transaction_of_another_connection() {
+        // A stream has its own connection, so a `BEGIN` elsewhere neither
+        // blocks it nor shows it unsaved rows, and cannot undo what it writes.
         let server = fresh_server();
-        set_current_connection_id(760_001);
-        // Open a transaction on this synthetic connection. The
-        // runtime stamps a `TxnContext` keyed by the current id.
-        let _ = server
+        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        run("CREATE TABLE streamed (id INTEGER)");
+        run("BEGIN");
+        run("INSERT INTO streamed (id) VALUES (760001760)");
+
+        let text = String::from_utf8(dispatch_streaming(
+            &server,
+            &ndjson_request_with_bearer("SELECT id FROM streamed", None),
+        ))
+        .expect("utf8");
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(!text.contains("760001760"), "unsaved row: {text}");
+
+        let input = dispatch_input_stream(
+            &server,
+            "{\"open\":{\"target\":\"streamed\",\"columns\":[\"id\"]}}\n{\"row\":{\"id\":42}}\n",
+        );
+        let text = String::from_utf8_lossy(&input);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        run("ROLLBACK");
+        let rows = run("SELECT id FROM streamed").result.records;
+        assert_eq!(rows.len(), 1, "the streamed row stays: {rows:?}");
+    }
+
+    #[test]
+    fn ndjson_begin_is_an_error() {
+        let server = fresh_server();
+        let text = String::from_utf8(dispatch_streaming(
+            &server,
+            &ndjson_request_with_bearer("BEGIN", None),
+        ))
+        .expect("utf8");
+        assert!(text.contains("open transaction"), "{text}");
+    }
+
+    #[test]
+    fn http_begin_is_refused_and_keeps_the_rows_of_others() {
+        let server = fresh_server();
+        let query = |sql: &str| {
+            let body = format!(r#"{{"query":"{sql}"}}"#).into_bytes();
+            server.route(request_with("POST", "/query", body))
+        };
+        assert_eq!(query("CREATE TABLE orders (id INTEGER)").status, 200);
+
+        let begin = query("BEGIN");
+        let text = String::from_utf8_lossy(&begin.body);
+        assert_eq!(begin.status, 400, "{text}");
+        assert!(text.contains("transaction_left_open"), "{text}");
+
+        assert_eq!(query("INSERT INTO orders (id) VALUES (1)").status, 200);
+        query("ROLLBACK");
+        let rows = server
             .runtime
-            .execute_query("BEGIN")
-            .expect("BEGIN should succeed on a fresh runtime");
-        // Sanity check — the accessor sees the open transaction.
-        assert!(server.runtime.connection_in_transaction(760_001));
-
-        let mut request = request_with("POST", "/query", br#"{"query":"SELECT 1"}"#.to_vec());
-        request
-            .headers
-            .insert("accept".to_string(), "application/x-ndjson".to_string());
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(&request, &mut buf)
-            .expect("dispatch");
-        assert!(handled, "should still be streaming-dispatched");
-
-        // The refusal is a regular HTTP response, not an NDJSON body
-        // — headers have not been sent yet at this gate.
-        let text = String::from_utf8_lossy(&buf);
-        assert!(
-            text.starts_with("HTTP/1.1 409"),
-            "expected 409 refusal, got: {text}"
-        );
-        assert!(
-            text.contains("stream_in_transaction_unsupported"),
-            "structured code missing: {text}"
-        );
-
-        // Clean up — rollback so the test does not leak transaction
-        // state into other tests run on this thread.
-        let _ = server.runtime.execute_query("ROLLBACK");
-        clear_current_connection_id();
+            .execute_query("SELECT id FROM orders")
+            .expect("orders")
+            .result
+            .records;
+        assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
     // ───────────────── Issue #761 / S2 — capacity guard ─────────────────
@@ -5760,41 +5940,6 @@ mod tests {
             !body_text.contains("carol"),
             "carol after the failure must not be committed: {body_text}"
         );
-    }
-
-    #[test]
-    fn ndjson_input_refuses_when_session_has_active_begin() {
-        // Acceptance criterion #5 — opening an input stream inside
-        // `BEGIN` refuses with `stream_in_transaction_unsupported`.
-        use crate::runtime::impl_core::{clear_current_connection_id, set_current_connection_id};
-
-        let server = fresh_server();
-        set_current_connection_id(763_001);
-        let _ = server
-            .runtime
-            .execute_query("BEGIN")
-            .expect("BEGIN should succeed");
-        assert!(server.runtime.connection_in_transaction(763_001));
-
-        let body = "{\"open\":{\"target\":\"any\",\"columns\":[\"id\"]}}\n";
-        let request = input_stream_request(body);
-        let mut buf: Vec<u8> = Vec::new();
-        let handled = server
-            .try_route_streaming(&request, &mut buf)
-            .expect("dispatch");
-        assert!(handled);
-        let text = String::from_utf8_lossy(&buf);
-        assert!(
-            text.starts_with("HTTP/1.1 409"),
-            "expected 409 refusal, got: {text}"
-        );
-        assert!(
-            text.contains("stream_in_transaction_unsupported"),
-            "structured code missing: {text}"
-        );
-
-        let _ = server.runtime.execute_query("ROLLBACK");
-        clear_current_connection_id();
     }
 
     #[test]
@@ -6903,6 +7048,50 @@ mod tests {
     }
 
     #[test]
+    fn a_new_user_gets_no_result_cached_for_a_deleted_one_with_its_name() {
+        use crate::auth::{policies::Policy, store::PrincipalRef, Role, UserId};
+        let (server, store, admin_key, writer_key) = server_with_users();
+        for sql in [
+            "CREATE TABLE pay (id INT, secret TEXT)",
+            "INSERT INTO pay (id, secret) VALUES (1, 'CANARY')",
+        ] {
+            server.runtime.execute_query(sql).expect(sql);
+        }
+        for (user, action) in [("bob", "select"), ("root", "user:delete")] {
+            let policy = format!(
+                r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["*"]}}]}}"#
+            );
+            store
+                .put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("store policy");
+            store
+                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let read = |key: &str| {
+            let body = r#"{"query":"SELECT secret FROM pay"}"#;
+            let response = server.route(authed_request("POST", "/query", body, Some(key)));
+            String::from_utf8_lossy(&response.body).into_owned()
+        };
+        for _ in 0..3 {
+            let seen = read(&writer_key);
+            assert!(seen.contains("CANARY"), "{seen}");
+        }
+
+        let request = authed_request("DELETE", "/auth/users/bob", "", Some(&admin_key));
+        assert_eq!(server.route(request).status, 200);
+        store.create_user("bob", "pw", Role::Write).expect("user");
+        let new_key = store
+            .create_api_key("bob", "new-key", Role::Write)
+            .expect("key")
+            .key;
+        let seen = read(&new_key);
+        assert!(!seen.contains("CANARY"), "{seen}");
+    }
+
+    #[test]
     fn unauthenticated_callers_cannot_create_or_delete_principals() {
         let (server, store, _admin_key, _writer_key) = server_with_users();
 
@@ -7326,11 +7515,12 @@ fn generic_collection_names(method: &str, path: &str) -> Vec<String> {
 
 /// red.config is a system collection: the generic collection surfaces
 /// (rows, entities, scan, KV, bulk, watch, REST publication, …) never
-/// write it, and serve it only to an admin. The retired `red_config` name
-/// is refused outright. One check here covers every route, present and
+/// write it, and serve it only to a platform administrator (`reader`), because
+/// it names the collections of every tenant. The retired `red_config` name is
+/// refused outright. One check here covers every route, present and
 /// future, that names a collection; the runtime applies the same policy
 /// behind SQL, gRPC and MCP.
-fn red_config_collection_guard(method: &str, path: &str) -> Option<HttpResponse> {
+fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option<HttpResponse> {
     let names = generic_collection_names(method, path);
     if names
         .iter()
@@ -7348,8 +7538,7 @@ fn red_config_collection_guard(method: &str, path: &str) -> Option<HttpResponse>
         return None;
     }
     let read = matches!(method, "GET" | "HEAD");
-    let admin = crate::runtime::execution_context::current_caller_is_privileged();
-    if read && admin {
+    if read && reader {
         return None;
     }
     Some(json_error(

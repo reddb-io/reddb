@@ -903,24 +903,27 @@ fn bulk_update_wal_child() {
             ))
             .expect("seed");
     }
-    let generation_before = crate::storage::EmbeddedRdbArtifact::try_open(&path)
-        .expect("read initial durable boundary")
-        .selected_superblock
-        .generation;
+    let log_frames = || {
+        let open = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("read the log");
+        crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open)
+            .expect("read the log")
+            .len()
+    };
+    let checkpoints = || {
+        let store = runtime.inner.db.snapshot().store();
+        store.embedded_wal_overflow_checkpoint_count()
+    };
+    let (frames_before, checkpoints_before) = (log_frames(), checkpoints());
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")
         .expect("durable bulk update");
-    let generation_after = crate::storage::EmbeddedRdbArtifact::try_open(&path)
-        .expect("read committed durable boundary")
-        .selected_superblock
-        .generation;
-    // Each embedded WAL append advances the durable superblock generation.
-    // Two chunks require two appends; either chunk may additionally grow the
-    // WAL region with a checkpoint. Per-row appends advanced it 2057 times.
-    let publications = generation_after - generation_before;
+    // A checkpoint empties the log, and then the frames no longer add up.
+    assert_eq!(checkpoints(), checkpoints_before);
+    // The rows are logged in chunks. Per-row appends would add 2050 frames.
+    let appended = log_frames() - frames_before;
     assert!(
-        (2..=4).contains(&publications),
-        "expected two chunk appends plus at most two growth checkpoints, got {publications}"
+        (1..=2).contains(&appended),
+        "expected at most two chunk appends, got {appended}"
     );
     // Lose the process without a checkpoint or runtime/storage destructors.
     std::process::exit(0);
@@ -1407,6 +1410,71 @@ fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
         )
         .expect("artifact read")
         .is_some());
+}
+
+#[test]
+fn document_fulltext_index_is_listed_and_managed_by_name() {
+    let directory = tempfile::tempdir().expect("directory");
+    for bounded in [false, true] {
+        let path = directory.path().join(format!("documents-{bounded}.rdb"));
+        let open = || {
+            let options =
+                RedDBOptions::persistent(&path).with_capability(crate::api::Capability::FullText);
+            let options = if bounded {
+                options.with_bounded_disk_residency(true)
+            } else {
+                options
+                    .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+                    .expect("paged profile")
+            };
+            RedDBRuntime::with_options(options).expect("runtime")
+        };
+        let listed = |runtime: &RedDBRuntime| {
+            let metadata = runtime.db().physical_metadata().expect("metadata");
+            let mut listed: Vec<_> = metadata
+                .indexes
+                .into_iter()
+                .filter(|index| {
+                    matches!(index.collection.as_deref(), Some("docs" | "plain"))
+                        && index.kind != crate::index::IndexKind::BTree
+                })
+                .map(|index| (index.name, index.enabled, index.build_state))
+                .collect();
+            listed.sort();
+            listed
+        };
+        let name = "docs::text-fulltext";
+        let published = [(name.to_string(), true, "artifact-published".to_string())];
+        {
+            let runtime = open();
+            for sql in [
+                "CREATE DOCUMENT docs",
+                "CREATE TABLE plain (id INT, note TEXT)",
+                r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "alpha beta"})"#,
+                "INSERT INTO plain (id, note) VALUES (1, 'alpha beta')",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            runtime.checkpoint().expect("publish");
+            assert_eq!(listed(&runtime), published);
+        }
+        let runtime = open();
+        assert_eq!(listed(&runtime), published);
+        let disabled = runtime.set_index_enabled(name, false).expect("disable");
+        assert!(!disabled.enabled);
+        runtime.checkpoint().expect("publish the disabled index");
+        drop(runtime);
+        let runtime = open();
+        let disabled = listed(&runtime);
+        assert_eq!(disabled.len(), 1, "{disabled:?}");
+        assert!(
+            !disabled[0].1,
+            "still disabled after a reopen: {disabled:?}"
+        );
+        runtime.execute_query("DROP DOCUMENT docs").expect("drop");
+        runtime.checkpoint().expect("publish the drop");
+        assert_eq!(listed(&runtime), []);
+    }
 }
 
 #[test]

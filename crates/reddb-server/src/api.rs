@@ -44,6 +44,10 @@ pub const DEFAULT_ASYNC_RING_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on an opt-in `ASYNC_WINDOW(ms)` flush interval (60 seconds).
 pub const MAX_ASYNC_WINDOW_MS: u64 = 60_000;
 pub(crate) const EPHEMERAL_RUNTIME_METADATA_KEY: &str = "__reddb_ephemeral_runtime";
+/// Set by `red server`. Offline tools leave it out.
+pub(crate) const SERVER_METADATA_KEY: &str = "__reddb_server";
+/// Data file with confirmed rows that this start could not use.
+pub(crate) const UNUSED_LOCAL_DATA_METADATA_KEY: &str = "__reddb_unused_local_data";
 
 pub type RedDBResult<T> = Result<T, RedDBError>;
 
@@ -281,6 +285,10 @@ pub struct RedDBOptions {
     pub replication: ReplicationConfig,
     /// Whether replica runtimes start the background replication loop.
     pub replica_loop_enabled: bool,
+    /// Whether the runtime may change data on its own: remove expired rows and
+    /// old row versions, refresh views, run backups or replicate. An offline
+    /// command that must not lose anything turns this off.
+    pub background_work: bool,
     /// Authentication & authorization configuration.
     pub auth: AuthConfig,
     /// Control Event Ledger configuration (issue #652). Read from
@@ -377,6 +385,7 @@ impl fmt::Debug for RedDBOptions {
             .field("remote_bootstrap_key", &self.remote_bootstrap_key)
             .field("replication", &self.replication)
             .field("replica_loop_enabled", &self.replica_loop_enabled)
+            .field("background_work", &self.background_work)
             .field("auth", &self.auth)
             .field("control_events", &self.control_events)
             .field("query_audit", &self.query_audit)
@@ -421,6 +430,7 @@ impl Clone for RedDBOptions {
             remote_bootstrap_key: self.remote_bootstrap_key.clone(),
             replication: self.replication.clone(),
             replica_loop_enabled: self.replica_loop_enabled,
+            background_work: self.background_work,
             auth: self.auth.clone(),
             control_events: self.control_events,
             query_audit: self.query_audit.clone(),
@@ -474,6 +484,7 @@ impl Default for RedDBOptions {
             remote_bootstrap_key: None,
             replication: ReplicationConfig::standalone(),
             replica_loop_enabled: true,
+            background_work: true,
             auth: AuthConfig::default(),
             control_events: crate::runtime::control_events::ControlEventConfig::default(),
             query_audit: crate::runtime::query_audit::QueryAuditConfig::default(),
@@ -502,6 +513,10 @@ impl Default for RedDBOptions {
 /// — rather than a public `RedDBOptions` field — to keep the flag a
 /// CLI/boot concern with no meaning for library consumers.
 pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
+
+/// Why the remote store named in the environment can't be used. A backup
+/// must fail with it instead of reporting success without a copy.
+pub(crate) const REMOTE_BACKEND_PROBLEM_META: &str = "red.boot.remote_backend_problem";
 
 impl RedDBOptions {
     /// Whether the process opted into anonymous access at boot.
@@ -779,6 +794,11 @@ impl RedDBOptions {
         self
     }
 
+    pub fn with_background_work(mut self, enabled: bool) -> Self {
+        self.background_work = enabled;
+        self
+    }
+
     pub fn with_auth(mut self, config: AuthConfig) -> Self {
         self.auth = config;
         self
@@ -794,14 +814,47 @@ impl RedDBOptions {
         let Some(remote_key) = &self.remote_key else {
             return String::new();
         };
-        let normalized = remote_key.trim_matches('/');
-        if normalized.is_empty() {
-            return String::new();
+        let keys_are_paths = self
+            .remote_backend
+            .as_ref()
+            .is_some_and(|backend| backend.local_path(remote_key).is_some());
+        reddb_file::remote_key_folder(remote_key, keys_are_paths).to_string()
+    }
+
+    /// Says where older versions left online backups, if some are there.
+    ///
+    /// They dropped the first `/` of a file store's path, so the backups are
+    /// below the folder where the server was started. The server neither uses
+    /// nor moves them.
+    pub(crate) fn misplaced_backups(&self) -> Option<String> {
+        let backend = self.remote_backend.as_ref()?;
+        let remote_key = self.remote_key.as_ref()?;
+        let folder = reddb_file::remote_key_folder(remote_key, true);
+        let old_folder = reddb_file::remote_key_folder(remote_key, false);
+        if folder == old_folder || old_folder.is_empty() {
+            return None;
         }
-        match normalized.rsplit_once('/') {
-            Some((parent, _)) if !parent.is_empty() => format!("{parent}/"),
-            _ => String::new(),
+        let place = backend.local_path(&reddb_file::backup_snapshot_prefix(folder))?;
+        let old_prefix = reddb_file::backup_snapshot_prefix(old_folder);
+        let old_place = backend.local_path(&old_prefix)?;
+        let has_backups = backend
+            .list(&old_prefix)
+            .ok()?
+            .iter()
+            .any(|key| reddb_file::is_archived_snapshot_key(key));
+        // Started from `/`, both names are the same folder.
+        if !has_backups
+            || std::fs::canonicalize(&old_place).ok() == std::fs::canonicalize(&place).ok()
+        {
+            return None;
         }
+        Some(format!(
+            "an earlier version stored online backups of this database in `{}` instead of `{}`. \
+             The server doesn't use or move them. To keep them, copy the files of the first \
+             folder into the second",
+            old_place.display(),
+            place.display()
+        ))
     }
 
     pub fn default_backup_head_key(&self) -> String {
@@ -1147,7 +1200,7 @@ impl fmt::Display for RedDBError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
             Self::CommitUncertain { lsn, detail } => write!(f,
-                "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
+                "commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: {detail}; do not simply repeat it"),
             Self::MovedRedirect(moved) => write!(
                 f,
                 "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
@@ -1223,6 +1276,9 @@ impl From<crate::storage::StoreError> for RedDBError {
     fn from(err: crate::storage::StoreError) -> Self {
         match err {
             crate::storage::StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
+            err @ crate::storage::StoreError::TooLargeToReplicate { .. } => {
+                Self::InvalidOperation(err.to_string())
+            }
             other => Self::Catalog(other.to_string()),
         }
     }
@@ -1261,6 +1317,9 @@ pub mod prelude {
 }
 
 #[cfg(test)]
+mod remote_folder_tests;
+
+#[cfg(test)]
 mod client_facing_message_tests {
     use super::{client_facing_message, RedDBError};
 
@@ -1273,6 +1332,14 @@ mod client_facing_message_tests {
         assert_eq!(client_facing_message(&io), "io error: NotFound");
         let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".to_string());
         assert!(!client_facing_message(&internal).contains("/srv"));
+        let stored = RedDBError::CommitUncertain {
+            lsn: 7,
+            detail: "observed=0 required=1".to_string(),
+        };
+        assert_eq!(
+            client_facing_message(&stored),
+            "commit_uncertain: the write at lsn 7 is stored on this server, but not confirmed for replicas: observed=0 required=1; do not simply repeat it"
+        );
         let query = RedDBError::Query("unknown column `x`".to_string());
         assert_eq!(client_facing_message(&query), query.to_string());
     }

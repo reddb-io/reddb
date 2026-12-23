@@ -278,6 +278,12 @@ impl<'a> KvAtomicOps<'a> {
         )?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::VAULT;
+        // A vault seals the whole value.
+        let value = if vault_model {
+            value
+        } else {
+            self.runtime.resolve_crypto_sentinel(value)?
+        };
         if vault_model {
             self.runtime
                 .check_vault_capability("vault:write", collection, key)
@@ -360,6 +366,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok((!was_present, entry.id));
         }
 
+        self.check_key_write(model, collection, key, !if_not_exists)?;
         let existing = self.get_entry(model, collection, key)?;
         let was_present = existing.is_some();
 
@@ -534,6 +541,9 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
+        let _row_policies = self
+            .runtime
+            .prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Delete])?;
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -553,7 +563,7 @@ impl<'a> KvAtomicOps<'a> {
                 collection,
                 reddb_rql::ast::PolicyAction::Delete,
                 &entity,
-            ) {
+            )? {
                 return Ok(false);
             }
         }
@@ -765,8 +775,9 @@ impl<'a> KvAtomicOps<'a> {
         Ok(kv_stored_ttl_ms(&metadata))
     }
 
-    // The resident tag index is authoritative for ordinary in-memory KV. Under
-    // the key lock its selected RID also identifies the TTL for this mutation.
+    // The resident tag index is authoritative for ordinary in-memory KV without
+    // row policies. Under the key lock its selected RID also identifies the TTL
+    // for this mutation.
     fn resident_counter_metadata(
         &self,
         collection: &str,
@@ -863,6 +874,7 @@ impl<'a> KvAtomicOps<'a> {
         let _publication =
             (versioned || in_txn).then(|| history_store.vault_publication_lock.lock());
         self.ensure_kv_collection(collection)?;
+        self.check_key_write(model, collection, key, true)?;
         let existing = self.runtime.get_kv(collection, key)?;
         let current: i64 = match existing.as_ref() {
             None => 0,
@@ -897,6 +909,7 @@ impl<'a> KvAtomicOps<'a> {
                 .is_persistent()
                 && !versioned
                 && !in_txn
+                && !super::rls_injection::rls_is_enabled(self.runtime, collection)
                 && !history_store
                     .get_collection(collection)
                     .is_some_and(|manager| manager.has_backing())
@@ -1151,6 +1164,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
+        let new_value = self.runtime.resolve_crypto_sentinel(new_value)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
@@ -1175,6 +1189,7 @@ impl<'a> KvAtomicOps<'a> {
             self.runtime.inner.kv_stats.incr_cas_conflict();
             return Ok((false, current));
         }
+        self.check_key_write(model, collection, key, true)?;
 
         // `KV CAS key EXPECT <v> SET <v> [EXPIRE dur]` has no TAGS clause and
         // an optional EXPIRE, so — exactly as with INCR — the delete-then-
@@ -1345,12 +1360,17 @@ impl<'a> KvAtomicOps<'a> {
             else {
                 continue;
             };
-            if !crate::runtime::rls_injection::entity_passes_rls_action(
-                self.runtime,
-                collection,
-                reddb_rql::ast::PolicyAction::Delete,
-                &entity,
-            ) {
+            let admits = |action| {
+                crate::runtime::rls_injection::entity_passes_rls_action(
+                    self.runtime,
+                    collection,
+                    action,
+                    &entity,
+                )
+            };
+            if !(admits(reddb_rql::ast::PolicyAction::Select)?
+                && admits(reddb_rql::ast::PolicyAction::Delete)?)
+            {
                 continue;
             }
             let before = kv_value_from_entity(&entity);
@@ -1394,7 +1414,9 @@ impl<'a> KvAtomicOps<'a> {
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
         reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.snapshot().store();
-        if !self.is_versioned_collection(CollectionModel::KV, collection)?
+        // The tag index holds one row per key, which another tenant may own.
+        if !super::rls_injection::rls_is_enabled(self.runtime, collection)
+            && !self.is_versioned_collection(CollectionModel::KV, collection)?
             && self.runtime.current_xid().is_none()
             && !self
                 .runtime
@@ -1510,6 +1532,18 @@ impl<'a> KvAtomicOps<'a> {
         super::kv_read::is_versioned(self.runtime, model, collection)
     }
 
+    /// See [`super::kv_read::KvReadResolver::check_write`].
+    fn check_key_write(
+        &self,
+        model: crate::catalog::CollectionModel,
+        collection: &str,
+        key: &str,
+        replaces: bool,
+    ) -> RedDBResult<()> {
+        super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?
+            .check_write(key, replaces)
+    }
+
     fn get_entity(
         &self,
         model: crate::catalog::CollectionModel,
@@ -1527,6 +1561,17 @@ impl<'a> KvAtomicOps<'a> {
         entries_max: usize,
     ) -> RedDBResult<Vec<(String, crate::storage::UnifiedEntity)>> {
         self.ensure_declared_model(crate::catalog::CollectionModel::KV, collection)?;
+        let _row_policies = self
+            .runtime
+            .prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
+        let visible = |entity: &crate::storage::UnifiedEntity| {
+            super::rls_injection::admitted(super::rls_injection::entity_passes_rls_action(
+                self.runtime,
+                collection,
+                reddb_rql::ast::PolicyAction::Select,
+                entity,
+            ))
+        };
         let store = self.runtime.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(Vec::new());
@@ -1587,7 +1632,7 @@ impl<'a> KvAtomicOps<'a> {
                         }
                         None => true,
                     };
-                    if should_replace {
+                    if should_replace && visible(entity) {
                         entries.insert(key.to_string(), entity.clone());
                         if entries.len() > entries_max {
                             entries.pop_last();
@@ -1666,7 +1711,7 @@ impl<'a> KvAtomicOps<'a> {
                         }
                         None => true,
                     };
-                    if should_replace {
+                    if should_replace && visible(entity) {
                         let expired = metadata
                             .as_ref()
                             .and_then(|meta| {
@@ -2024,17 +2069,12 @@ impl<'a> KvAtomicOps<'a> {
         );
         self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let versions = self.vault_versions(collection, key)?;
-        let store = self.runtime.inner.db.snapshot().store();
-        let mut purged = 0usize;
-        for entry in versions {
-            if store
-                .delete(collection, entry.id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
-            {
-                store.context_index().remove_entity(entry.id);
-                purged += 1;
-            }
+        let ids: Vec<_> = versions.iter().map(|entry| entry.id).collect();
+        let deleted = self.runtime.delete_vault_versions(collection, &ids)?;
+        for id in &deleted {
+            vault_store.context_index().remove_entity(*id);
         }
+        let mut purged = deleted.len();
         if collection == "red.vault" && self.tenant.is_none() && show_secrets_allows_key(key) {
             if let Some(auth) = self.runtime.inner.auth_store.read().clone() {
                 if auth
@@ -2647,6 +2687,9 @@ impl RedDBRuntime {
             return Ok(());
         };
         let Some((principal, role)) = current_auth_identity() else {
+            if super::execution_context::anonymous_request_active() {
+                return Err("a request without a login cannot use the vault; log in first".into());
+            }
             if !auth_store.iam_authorization_enabled() {
                 return Ok(());
             }
@@ -4256,20 +4299,18 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since(collection, key, since_lsn, max_count)
-            .into_iter()
-            .filter(|event| {
-                vault_watch_in_scope(event, current_tenant().as_deref())
-                    && self
-                        .check_vault_capability(
-                            "vault:read_metadata",
-                            &event.collection,
-                            &event.key,
-                        )
-                        .is_ok()
-            })
-            .map(vault_filter_watch_event)
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since(collection, key, since_lsn, max_count),
+        )
+        .into_iter()
+        .filter(|event| {
+            vault_watch_in_scope(event, current_tenant().as_deref())
+                && self
+                    .check_vault_capability("vault:read_metadata", &event.collection, &event.key)
+                    .is_ok()
+        })
+        .map(vault_filter_watch_event)
+        .collect()
     }
 
     pub fn vault_watch_events_since_prefix(
@@ -4279,20 +4320,18 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count)
-            .into_iter()
-            .filter(|event| {
-                vault_watch_in_scope(event, current_tenant().as_deref())
-                    && self
-                        .check_vault_capability(
-                            "vault:read_metadata",
-                            &event.collection,
-                            &event.key,
-                        )
-                        .is_ok()
-            })
-            .map(vault_filter_watch_event)
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
+        )
+        .into_iter()
+        .filter(|event| {
+            vault_watch_in_scope(event, current_tenant().as_deref())
+                && self
+                    .check_vault_capability("vault:read_metadata", &event.collection, &event.key)
+                    .is_ok()
+        })
+        .map(vault_filter_watch_event)
+        .collect()
     }
 
     fn check_kv_invalidate_policy(&self, collection: &str) -> RedDBResult<()> {
@@ -5438,7 +5477,9 @@ mod tests {
             tenant: None,
         };
         with_snapshot_bundle(&bundle, || {
-            let events = runtime.kv_watch_events_since_prefix("guarded_cache", "", 0, 100);
+            let events = runtime
+                .kv_watch_events_since_prefix("guarded_cache", "", 0, 100)
+                .expect("watch events");
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| event.key == "visible"));
 
@@ -6156,6 +6197,7 @@ mod tests {
 
         let expected_lsns: Vec<u64> = r
             .kv_watch_events_since("kv_default", "resume", last_seen_lsn, 200)
+            .expect("watch events")
             .into_iter()
             .map(|event| event.lsn)
             .collect();

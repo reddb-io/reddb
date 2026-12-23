@@ -1,10 +1,10 @@
 # RedDB Logging Operator Guide
 
-Practical reference for the four telemetry channels that RedDB writes to in
+Practical reference for the telemetry channels that RedDB writes to in
 production. Pairs with:
 
 - [`docs/operations/runbook.md`](runbook.md) — deployment playbook.
-- [`docs/operations/replication.md`](replication.md) — replica bootstrap and resumability.
+- [`docs/deployment/replication.md`](../deployment/replication.md) — how to set up a replica.
 - [`docs/operations/blob-cache-dashboards.md`](blob-cache-dashboards.md) — Grafana dashboard reference.
 - [`docs/operations/blob-cache-backup-restore.md`](blob-cache-backup-restore.md) — backup and restore procedures.
 - [`.red/adr/0006-tiered-blob-cache.md`](../../../.red/adr/0006-tiered-blob-cache.md) — tiered cache design rationale.
@@ -12,19 +12,19 @@ production. Pairs with:
 
 ---
 
-## 1. Three Telemetry Channels
+## 1. Telemetry channels
 
-RedDB splits observability output into three deliberately separate channels,
+RedDB splits observability output into separate channels,
 each with a different audience, volume profile, and durability requirement.
 
 | Channel | Audience | Volume | Sink | Purpose |
 |---------|----------|--------|------|---------|
-| **Operator-grade events** | On-call, SRE, incident commander | Very low (tens/day) | Tamper-evident audit log + `red.log` | High-severity conditions that require human action. Never silent. |
-| **Slow-query log** | DBA, performance engineer | Low-medium (sampled) | `red-slow.log` | Queries that exceeded the configured threshold; drives index and schema tuning. |
-| **Admin intent journal** | DBA, incident commander, replication ops | Very low (~50 KB/day) | `red-admin-intent.log` | Control-plane recovery trail for long-running admin operations (e.g. replica bootstrap). |
-| **Developer signal** | Developer, debugger | High (can be noisy) | `red.log` / stderr | `DEBUG`/`INFO`/`TRACE` spans from `tracing`; useful in development, filtered down in production. |
+| **Operator-grade events** | On-call, SRE, incident commander | Very low (tens/day) | Tamper-evident audit log + developer log | High-severity conditions that require human action. Never silent. |
+| **Slow-query log** | DBA, performance engineer | Low-medium (sampled) | stderr | Queries that exceeded the configured threshold; drives index and schema tuning. |
+| **Admin intent journal** | DBA, incident commander, replication ops | Very low (~50 KB/day) | `<name>.rebootstrap.intent.jsonl` | Recovery trail when a replica copies the whole database from its primary again. |
+| **Developer signal** | Developer, debugger | High (can be noisy) | Log file and stderr | `DEBUG`/`INFO`/`TRACE` spans from `tracing`; useful in development, filtered down in production. |
 
-### Why three channels, not one
+### Why more than one channel
 
 A single log stream forces the operator to filter signal from noise under
 pressure. During an incident the operator needs operator-grade events to surface
@@ -49,35 +49,43 @@ PostgreSQL makes the same distinction: `log_min_messages` governs `postgresql.lo
 
 | Attribute | Value |
 |-----------|-------|
-| **Location** | `<data_dir>/.audit.log` (configurable via `RED_AUDIT_LOG_PATH`) |
+| **Location** | `<data>.red/logs/audit.log`, for example `/data/data.rdb.red/logs/audit.log`. On a primary or a replica: `.audit.log` in the folder of the data file. The place can't be changed. |
 | **Format** | NDJSON — one JSON object per line, UTF-8, no embedded newlines |
-| **Rotation** | None by default. Operators should rotate with `logrotate` or equivalent and send `SIGHUP` to reopen. |
-| **Retention** | Keep indefinitely or per compliance policy; audit lines are tamper-evident and should not be auto-purged. |
-| **Durability** | Synchronous write — each `emit()` call blocks until the line is on disk before returning. The background writer thread uses `O_APPEND` semantics. |
+| **Rotation** | By the server, at 64 MiB (`RED_AUDIT_MAX_BYTES`). The old file is compressed to `audit.log.<time>.zst`. Don't use `logrotate`. |
+| **Retention** | The server keeps the newest 16 archives and removes older ones. `RED_AUDIT_MAX_ARCHIVES=0` keeps all of them. |
+| **Durability** | A background thread writes the lines and flushes them about every 250 ms. With `RED_AUDIT_FSYNC=every`, it does so after each line. |
+| **Copy to another system** | `RED_AUDIT_STREAM_URL=<url>` sends each line with `POST` to this address too. The server doesn't repeat a failed request. |
 
 Each audit line contains:
 
 ```json
 {
-  "ts_ms":   1746614400000,
-  "action":  "operator/replication_broken",
-  "source":  "system",
-  "outcome": "error",
-  "detail":  { "peer": "replica-1", "reason": "TCP reset" }
+  "ts":        1746614400000,
+  "ts_iso":    "2025-05-07T10:40:00.000Z",
+  "event_id":  "01MAJ3GTP734JQCD5ZXQPNZRWC",
+  "action":    "admin/readonly",
+  "resource":  "instance",
+  "principal": "operator",
+  "source":    "password",
+  "outcome":   "success",
+  "detail":    { "enabled": true, "previous": false },
+  "prev_hash":"0d62b779b06d6f39b3f22f005e0c9b6875d6eced69709df11ea5d9f3b02e1fd2"
 }
 ```
+
+`prev_hash` is the SHA-256 of the line before, so a changed or missing line shows.
 
 Adversarial bytes (CRLF, NUL, `"`, `\`) in caller-controlled fields are
 JSON-escaped at the serialization boundary (ADR 0010). A log-injection attack
 cannot splice a fake audit line.
 
-### 2.2 Slow-query log (`red-slow.log`)
+### 2.2 Slow-query log
 
 | Attribute | Value |
 |-----------|-------|
-| **Location** | `<RED_LOG_DIR>/red-slow.log` |
+| **Location** | The error output (stderr) of `red server`, next to the developer log. `--log-dir` doesn't change that. With systemd, read it with `journalctl -u reddb`, with Docker with `docker logs`. |
 | **Format** | NDJSON — one JSON object per line |
-| **Rotation** | File is opened in append mode; rotate externally with `logrotate` + `copytruncate`. |
+| **Rotation** | None by the server. Your service manager or container runtime rotates its log. |
 | **Retention** | Typically 30–90 days; can be shorter in high-traffic deployments. |
 | **Durability** | Non-blocking — lines are queued to a background writer thread (65 536-entry buffer, lossy on overflow). A handful of slow-query lines may be dropped during extreme log bursts. |
 
@@ -97,13 +105,13 @@ Each slow-query line contains:
 `sql` contains the statement text passed by the caller. Ensure secrets are
 redacted by your application layer before passing SQL to RedDB.
 
-### 2.3 Admin intent journal (`red-admin-intent.log`)
+### 2.3 Admin intent journal
 
 **Linux-first:** atomicity of concurrent writers relies on `O_APPEND` with POSIX-guaranteed atomic writes up to `PIPE_BUF`. On Linux this is 4096 bytes for regular files. On macOS `PIPE_BUF` is 512 bytes; multi-process concurrent writes are safe only if you run a single RedDB process per node (which is the standard deployment). All records are capped at 3 KiB to stay under the Linux limit.
 
 | Attribute | Value |
 |-----------|-------|
-| **Location** | `<data_dir>/red-admin-intent.log` (same directory as `.audit.log`) |
+| **Location** | `<name>.rebootstrap.intent.jsonl` in the folder of the data file, for example `/data/data.rebootstrap.intent.jsonl`. Only a replica that copies the whole database from its primary again writes it. |
 | **Format** | NDJSON — one JSON object per line, UTF-8, no embedded newlines |
 | **Rotation** | None by default. Rotate externally with `logrotate` + `copytruncate`. |
 | **Retention** | Keep for at least 30 days; forensic value after incidents. |
@@ -149,7 +157,7 @@ Example — intent that was never completed (crash between `begin` and `complete
 
 ```sh
 # List all begin records (phase=running)
-jq 'select(.phase == "running") | {id, op, ts, actor}' red-admin-intent.log
+jq 'select(.phase == "running") | {id, op, ts, actor}' data.rebootstrap.intent.jsonl
 
 # List all intents that never reached a terminal phase (dangling)
 jq -s '
@@ -160,24 +168,24 @@ jq -s '
     last_phase: (map(.phase) | last)
   }) |
   map(select(.last_phase | test("running|checkpoint_")))[]
-' red-admin-intent.log
+' data.rebootstrap.intent.jsonl
 
 # Count completed intents by operation type
-jq 'select(.phase == "completed") | .op' red-admin-intent.log | sort | uniq -c | sort -rn
+jq 'select(.phase == "completed") | .op' data.rebootstrap.intent.jsonl | sort | uniq -c | sort -rn
 
 # Show all checkpoints for a specific intent id
 jq --arg id "018f1a2b-3c4d-7e8f-9a0b-1c2d3e4f5a6b" \
-  'select(.id == $id)' red-admin-intent.log
+  'select(.id == $id)' data.rebootstrap.intent.jsonl
 ```
 
-### 2.4 Developer log (`red.log` / stderr)
+### 2.4 Developer log
 
 | Attribute | Value |
 |-----------|-------|
-| **Location** | stderr (always) + `<RED_LOG_DIR>/red.log` (optional, when `RED_LOG_DIR` is set) |
-| **Format** | `pretty` (TTY, coloured) or `json` (NDJSON) — controlled by `RED_LOG_FORMAT` |
-| **Rotation** | Daily rotation via `tracing-appender`; old files are named `red.log.YYYY-MM-DD`. |
-| **Retention** | Configurable via `RED_LOG_ROTATION_KEEP_DAYS` (default: 14). A background janitor thread removes files older than the threshold every hour. |
+| **Location** | stderr (always) + `reddb.log.YYYY-MM-DD` in the folder `logs` next to the data file. `--log-dir` sets another folder, `--no-log-file` turns the file off. |
+| **Format** | `pretty` (the default) or `json` (NDJSON), with `--log-format` |
+| **Rotation** | A new file each day, with the date (UTC) in its name. |
+| **Retention** | `--log-keep-days` (default: 14). A background janitor thread removes files older than the threshold every hour. |
 | **Durability** | Non-blocking — 1 000 000-entry buffer, lossy on overflow. Prefer the audit log for anything that must survive. |
 
 For an embedded single-file database, enable
@@ -194,28 +202,35 @@ the same targets in its filter.
 
 ## 3. Configuration Knobs
 
-| Variable / Config Key | Default | Description |
+| Option or variable | Default | Description |
 |-----------------------|---------|-------------|
-| `RUST_LOG` | `info` | `tracing`-style filter for the developer log. Example: `info,reddb::wire=debug`. Overrides `logging.level` in `red.config`. |
-| `RED_LOG_FORMAT` | `pretty` | `pretty` (human-readable) or `json` (NDJSON for aggregators). |
-| `RED_LOG_DIR` | *(none)* | Directory for rotating file sinks. Omit for stderr-only (CLI / embedded). |
-| `RED_LOG_FILE_PREFIX` | `reddb.log` | Prefix for rotating log files. |
-| `RED_LOG_ROTATION_KEEP_DAYS` | `14` | Days of rotated files to retain. Set `0` to disable auto-purge. |
-| `RED_AUDIT_LOG_PATH` | `<data_dir>/.audit.log` | Override audit log path. |
-| `slow_query_threshold_ms` | *(disabled)* | Emit a slow-query line for any query at or above this duration (ms). Set to `0` to log every query (not recommended in production). |
-| `slow_query_sample_pct` | `100` | Percentage of above-threshold queries to emit, 0–100. Deterministic counter-based sampler; `100` = emit all. |
+| `RUST_LOG` | `info` | `tracing`-style filter for the developer log. Example: `info,reddb::wire=debug`. Wins over `--log-level`. |
+| `--log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error` or a `RUST_LOG` filter. |
+| `--log-format` | `pretty` | `pretty` (human-readable) or `json` (NDJSON for aggregators). |
+| `--log-dir` | `logs` next to the data file | Folder for the log files. |
+| `--log-keep-days` | `14` | Days of log files to keep. |
+| `--no-log-file` | off | Write only to stderr. |
+| `RED_AUDIT_MAX_BYTES` | `67108864` | Size at which the audit log rotates. |
+| `RED_AUDIT_MAX_ARCHIVES` | `16` | Audit archives to keep. `0` keeps all. |
+| `RED_AUDIT_FSYNC` | `periodic` | `every` flushes after each audit line, `off` leaves it to the operating system. |
+| `RED_AUDIT_STREAM_URL` | *(none)* | Also send each audit line to this address. |
+| `RED_SLOW_QUERY_THRESHOLD_MS` | `1000` | Environment variable, read at the start. Emit a slow-query line for any query at or above this duration (ms). Set to `0` to log every query (not recommended in production). |
+| `RED_SLOW_QUERY_SAMPLE_PCT` | `100` | Environment variable, read at the start. Percentage of above-threshold queries to emit, 0–100. Deterministic counter-based sampler; `100` = emit all. |
 
 The `pretty` / `json` selector also applies to the rotating file sink — both
 sinks use the same format so log-shipping agents do not need to handle mixed
 formats from the same process.
 
+`SET CONFIG logging.dir = '…'` and `logging.file_prefix` also work, from the next start.
+`logging.level`, `logging.format` and `logging.keep_days` have no effect at the moment: use
+the options.
+
 ---
 
 ## 4. OperatorEvent Variants
 
-`OperatorEvent::emit()` is the only path that writes to the audit log from
-inside RedDB. All 12 variants are listed below with their audit `action` string
-and a description of when they fire.
+Search the audit log for an `action` that starts with `operator/`. These events need your
+attention:
 
 | Variant | Audit action | When it fires |
 |---------|-------------|---------------|
@@ -226,7 +241,7 @@ and a description of when they fire.
 | `AuthBypass` | `operator/auth_bypass` | The auth gate returned `allow` for a request that should have been rejected — a security invariant violation. |
 | `AdminCapabilityGranted` | `operator/admin_capability_granted` | An admin capability was granted to a principal at runtime. Audit trail for privilege escalation. |
 | `SecretRotationFailed` | `operator/secret_rotation_failed` | A secret rotation attempt failed; the running instance may be holding a stale credential. |
-| `ConfigChanged` | `operator/config_changed` | A runtime configuration key was changed on a live instance (e.g. slow-query threshold, readonly flag). |
+| `ConfigChanged` | `operator/config_changed` | A runtime configuration key was changed on a live instance (e.g. readonly flag). |
 | `StartupFailed` | `operator/startup_failed` | The server process failed to complete a startup phase (WAL recovery, schema load, etc.). |
 | `ShutdownForced` | `operator/shutdown_forced` | The process was forcibly shut down (OOM killer, SIGKILL, unrecoverable internal error). |
 | `SchemaCorruption` | `operator/schema_corruption` | On-disk schema metadata for a collection is corrupt or internally inconsistent. |
@@ -237,93 +252,19 @@ and a description of when they fire.
 Every variant sets `"source": "system"` and `"outcome": "error"` in the audit
 line. These cannot be overridden by caller input.
 
-### 4.1 Config-Driven Routing (`OperatorEventRouter`)
+There are more events, which also start with `operator/`: `failover_profile_changed`,
+`subscription_schema_change`, `outbox_dlq_activated`, `queue_dlq_promoted`,
+`ownership_fenced`, `cooperative_lease_handoff` and `replica_authority_divergence`.
 
-By default every variant is dispatched to two handlers: `audit_log` (durable,
-tamper-evident) and `tracing` (breadcrumb in `red.log`). An empty config is
-equivalent to the historical hard-coded behaviour — zero upgrade burden.
+### 4.1 Get an alert
 
-Operators can opt in to webhook delivery for any subset of variants:
+The server writes each event to the audit log and to the developer log. It can't send them
+to PagerDuty or another alert service by itself, and there is no setting for that. Two ways
+to get an alert:
 
-```toml
-# config.toml (telemetry block)
-
-# Define a PagerDuty handler — bearer token read from env at boot.
-[telemetry.operator_event.routes.pagerduty]
-url      = "https://events.pagerduty.com/v2/enqueue"
-auth_env = "PAGERDUTY_INTEGRATION_KEY"
-rate_limit = { requests = 60, window_sec = 60 }   # 1/sec sustained
-
-# Route security-critical variants to audit + tracing + PagerDuty.
-[telemetry.operator_event.routes.AuthBypass]
-handlers = ["audit_log", "tracing", "pagerduty"]
-
-[telemetry.operator_event.routes.WalFsyncFailed]
-handlers = ["audit_log", "tracing", "pagerduty"]
-
-# All other variants use the code default (audit_log + tracing).
-```
-
-#### Routing resolution order
-
-1. Per-variant block (`routes.<VariantName>`) — most specific.
-2. `routes.default` block — user-supplied default for all other variants.
-3. Code default `["audit_log", "tracing"]` — applied when neither 1 nor 2 match.
-
-#### Handler reference
-
-| Handler name (config) | Description |
-|-----------------------|-------------|
-| `audit_log` | Writes to `<data_dir>/.audit.log`. Foundational — always available. |
-| `tracing` | Emits a `tracing::warn!` breadcrumb to `red.log` / stderr. Foundational. |
-| `stderr` | `eprintln!` fallback — useful as an additional sink in containerised environments. |
-| `pagerduty` | HTTP POST to a PagerDuty Events API v2 endpoint. Requires `url` + `auth_env`. |
-| `generic_webhook` | HTTP POST to any endpoint. Requires `url` + `auth_env`. |
-
-#### Auth: bearer token via env var
-
-```toml
-[telemetry.operator_event.routes.pagerduty]
-url      = "https://events.pagerduty.com/v2/enqueue"
-auth_env = "PAGERDUTY_INTEGRATION_KEY"   # env var name, not the token itself
-```
-
-RedDB reads `auth_env` at boot and fails fast if the variable is not set.
-The token is never written to logs or config files (12-factor compliance).
-
-#### Rate limiting (per-handler token bucket)
-
-```toml
-rate_limit = { requests = 60, window_sec = 60 }
-```
-
-The token bucket refills at `requests / window_sec` tokens per second with burst
-capacity equal to the sustained rate. When the bucket is empty the event is
-dropped for that handler; other handlers on the same route continue to fire.
-Metrics: `operator_event_dropped{handler="pagerduty",reason="rate_limit"}`.
-
-#### Webhook failure mode
-
-Each webhook handler runs a dedicated background thread with a bounded queue
-(1 000 slots). Overflow drops the **oldest** entry
-(`operator_event_dropped{reason="queue_full"}`). Each delivery attempt retries
-up to 3 times with exponential backoff (200 ms → 400 ms). After 3 failures the
-event is dropped (`operator_event_dropped{reason="max_retries"}`).
-`emit()` never blocks — the push onto the in-process queue is O(1) and
-synchronous.
-
-#### Config validation at boot
-
-The router validates every key in `routes` against the closed set of
-`OperatorEvent` variant names. An unknown key causes a boot-time error with a
-Levenshtein-based suggestion:
-
-```
-ERROR: unknown OperatorEvent variant 'AuthBypas'; did you mean 'AuthBypass'?
-```
-
-Handler names are also validated against the closed set:
-`audit_log`, `tracing`, `stderr`, `pagerduty`, `generic_webhook`.
+- Let your log collector follow the audit log and alert on `"action":"operator/`.
+- Set `RED_AUDIT_STREAM_URL` to a small service of your own. It gets **every** audit line,
+  one per request, and passes on the ones that you want.
 
 ---
 
@@ -353,17 +294,17 @@ telemetry mechanism.
 
 | PostgreSQL | RedDB equivalent | Notes |
 |------------|-----------------|-------|
-| `logging_collector = on` + `log_directory` | `RED_LOG_DIR` + `tracing-appender` daily rotation | Both use a background writer thread to avoid blocking query execution. |
-| `log_filename` | `RED_LOG_FILE_PREFIX` | Prefix only; RedDB appends the date automatically. |
+| `logging_collector = on` + `log_directory` | `--log-dir`, a new file each day | Both use a background writer thread to avoid blocking query execution. |
+| `log_filename` | `logging.file_prefix` in `red.config` | Prefix only; RedDB appends the date automatically. |
 | `log_rotation_age` / `log_rotation_size` | Daily rotation (age only; no size trigger today) | PG supports both age and size; RedDB rotates daily. |
 | `log_min_messages` | `RUST_LOG` | Same semantics: controls the minimum severity emitted to the developer log. |
-| `log_min_duration_statement` | `slow_query_threshold_ms` | PG emits at or above; RedDB uses the same `>=` semantics. |
-| `log_min_duration_sample` + `log_statement_sample_rate` | `slow_query_sample_pct` | PG uses a float rate (0.0–1.0); RedDB uses an integer percentage. |
+| `log_min_duration_statement` | `RED_SLOW_QUERY_THRESHOLD_MS` | PG emits at or above; RedDB uses the same `>=` semantics. |
+| `log_min_duration_sample` + `log_statement_sample_rate` | `RED_SLOW_QUERY_SAMPLE_PCT` | PG uses a float rate (0.0–1.0); RedDB uses an integer percentage. |
 | `pg_audit` extension | `OperatorEvent::emit` → audit log | Both produce tamper-evident structured records of high-severity events. |
 | `log_autovacuum_min_duration` | `OperatorEvent::CheckpointFailed` | Both surface background-maintenance failures to the operator. |
 
 Key difference: PG concentrates everything in one `postgresql.log` stream and
-relies on `log_min_messages` to filter. RedDB uses three separate sinks so that
+relies on `log_min_messages` to filter. RedDB uses separate sinks so that
 operator-grade events are never co-mingled with developer `DEBUG` output,
 regardless of the level setting.
 
@@ -371,7 +312,7 @@ regardless of the level setting.
 
 ## 7. Cross-References
 
-- **Backup and restore** — the audit log at `<data_dir>/.audit.log` is *not*
+- **Backup and restore** — the [audit log](#21-audit-log-operator-grade-events) is *not*
   included in the default backup archive (it is an append-only side-channel,
   not part of the database state). If compliance requires audit-log archival,
   copy it separately before taking a backup snapshot. See
@@ -379,8 +320,7 @@ regardless of the level setting.
   procedure details.
 - **Dashboards** — the Grafana dashboards documented in
   [`blob-cache-dashboards.md`](blob-cache-dashboards.md) expose slow-query
-  rate and p99 duration as panel metrics derived from the structured NDJSON in
-  `red-slow.log`. The `slow_query_sample_pct` knob affects those panel values —
+  rate and p99 duration as panel metrics derived from the slow-query lines. The `RED_SLOW_QUERY_SAMPLE_PCT` variable affects those panel values —
   lower sampling rates reduce dashboard fidelity.
 - **Security model** — `OperatorEvent::AuthBypass` and
   `OperatorEvent::AdminCapabilityGranted` are the audit hooks for the
@@ -391,8 +331,5 @@ regardless of the level setting.
   the blob cache is derived state: it is not included in backups by default,
   and operator-grade cache events (e.g. namespace corruption) map to
   `SchemaCorruption` in the audit log.
-- **Replication** — [`docs/operations/replication.md`](replication.md) covers
-  replica bootstrap resumability and how the admin intent journal is used to
-  detect and recover from interrupted bootstrap operations. A
-  `DanglingAdminIntent` event with `op=replica_bootstrap` is the signal to
-  consult that guide.
+- **Replication** — [Replication](../deployment/replication.md) explains how to set up a
+  replica and when it copies the whole database again.

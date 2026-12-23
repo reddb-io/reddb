@@ -154,6 +154,15 @@ pub fn all_commands() -> Vec<CommandDef> {
       ],
     },
     CommandDef {
+      name: "repair-secrets",
+      summary: "Check how secrets and passwords are stored and write a repaired copy",
+      usage: "red repair-secrets --source data.rdb [--destination-dir repaired] [--json]",
+      flags: vec![
+        FlagSchema::new("source").with_description("Closed source .rdb; preserved unchanged"),
+        FlagSchema::new("destination-dir").with_description("New output directory; must not exist. Leave out to only count the affected rows"),
+      ],
+    },
+    CommandDef {
       name: "scrub-paged-trees",
       summary: "Check tree structure in a closed checkpointed paged database",
       usage: "red scrub-paged-trees --source data.rdb [--json]",
@@ -1163,6 +1172,7 @@ pub fn completion_domains() -> Vec<(String, Vec<String>)> {
         ("salvage".to_string(), vec![]),
         ("compact".to_string(), vec![]),
         ("recover-paged-wal".to_string(), vec![]),
+        ("repair-secrets".to_string(), vec![]),
         ("scrub-paged-trees".to_string(), vec![]),
         ("scrub-paged".to_string(), vec![]),
         ("salvage-paged-indexes".to_string(), vec![]),

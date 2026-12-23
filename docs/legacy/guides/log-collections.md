@@ -1,6 +1,6 @@
 # Log Collections
 
-RedDB provides high-performance append-only log collections optimized for sequential writes, time-ordered queries, and automatic retention. Log entries use timestamp-based IDs that carry temporal information, eliminating the need for separate timestamp columns.
+RedDB provides high-performance append-only log collections optimized for sequential writes, and time-ordered queries. Log entries use timestamp-based IDs that carry temporal information, eliminating the need for separate timestamp columns.
 
 ---
 
@@ -96,13 +96,15 @@ You can send any JSON object — all fields become columns on the entry.
 
 ### GET /logs/{name}/query
 
-Query log entries. Returns newest-first by default.
+Query log entries, newest first. With `since`, the oldest entries come first, so that a reader can continue where it stopped.
+
+The query reads the whole log to find the entries, so it takes longer on a large one.
 
 ```bash
 # Last 100 entries (newest first)
 curl "localhost:5000/logs/app_logs/query?limit=100"
 
-# Entries since a specific ID (for pagination / tailing)
+# Entries from a specific ID on (for pagination / tailing)
 curl "localhost:5000/logs/app_logs/query?since=7352947238912&limit=50"
 ```
 
@@ -136,13 +138,15 @@ curl "localhost:5000/logs/app_logs/query?since=7352947238912&limit=50"
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `limit` | integer | 100 | Maximum entries to return |
-| `since` | integer (log ID) | none | Return entries after this ID (exclusive) |
+| `since` | integer (log ID) | none | Return entries from this ID on, including the entry with this ID |
 
-The `since` parameter enables efficient log tailing: store the last `id` you received, then poll with `since=<last_id>` to get only new entries.
+To follow a log, store the last `id` you received, then poll with `since=<last_id>`. The first entry of the answer is the one you already have.
 
 ### POST /logs/{name}/retention
 
-Manually trigger retention cleanup for a log collection.
+Applies the retention policy of a log collection. Over HTTP, no policy can be set, so every
+log collection keeps all entries and this call deletes nothing. Policies exist only in the
+Rust API.
 
 ```bash
 curl -X POST localhost:5000/logs/app_logs/retention
@@ -152,8 +156,8 @@ curl -X POST localhost:5000/logs/app_logs/retention
 ```json
 {
   "ok": true,
-  "deleted": 1500,
-  "remaining": 8500
+  "deleted": 0,
+  "remaining": 10000
 }
 ```
 
@@ -161,7 +165,7 @@ curl -X POST localhost:5000/logs/app_logs/retention
 
 ## Retention Policies
 
-Log collections support three retention strategies:
+In the Rust API, a log collection has one of these policies:
 
 | Policy | Behavior | Example |
 |:-------|:---------|:--------|
@@ -169,9 +173,8 @@ Log collections support three retention strategies:
 | **MaxEntries** | Keep at most N entries, evict oldest | `LogRetention::MaxEntries(100000)` — cap at 100K |
 | **Forever** | Never auto-delete (default) | Manual cleanup only |
 
-Retention is applied:
-- Manually via `POST /logs/{name}/retention`
-- Automatically in the background maintenance thread (if configured)
+The server doesn't apply these policies by itself. Call `apply_retention()` in your
+program, on the `LogCollection` that has the policy.
 
 ---
 
@@ -284,7 +287,7 @@ This pattern is efficient because `since` uses the ID's natural ordering — the
 | Write pattern | Random insert/update/delete | Append-only (no update/delete by user) |
 | Write buffering | Immediate | Batched (configurable) |
 | Primary use case | CRUD entities | Event streams, audit trails, metrics |
-| Retention | Manual or TTL metadata | Built-in (Days, MaxEntries, Forever) |
+| Retention | `WITH TTL` or `SET RETENTION`, in the background | Rust API only (Days, MaxEntries, Forever) |
 | Time queries | Requires timestamp column + index | Native (ORDER BY id = ORDER BY time) |
 | Schema | User-defined | User-defined + system `id` column |
 
@@ -294,7 +297,9 @@ Log collections are built on top of the same UnifiedStore as regular tables. The
 
 ## Example: Application Logging
 
-RedDB's native types make log schemas more expressive and type-safe than plain text fields:
+RedDB's native types make log schemas more expressive and type-safe than plain text fields.
+`CREATE LOG` and its `RETENTION` are planned and don't work yet, here and in the next
+examples. The `POST` requests work without it:
 
 ```sql
 -- Schema (planned CREATE LOG syntax)

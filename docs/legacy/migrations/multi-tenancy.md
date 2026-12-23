@@ -21,8 +21,8 @@ single execution, but it is not a safe per-tenant rollout tracker. After one
 tenant-scoped apply succeeds, later attempts for other tenants will usually see
 the migration as already applied.
 
-There is currently no `red_migration_tenants` collection, no per-tenant
-`vcs_commit_hash`, and no `ROLLBACK MIGRATION ... FOR TENANT` syntax.
+There is currently no `red_migration_tenants` collection and no per-tenant
+`vcs_commit_hash`.
 
 ---
 
@@ -35,7 +35,7 @@ executes:
 APPLY MIGRATION backfill_scores FOR TENANT 'acme-corp';
 ```
 
-`<id>` may be a string or integer, matching your RLS tenant key.
+Use a quoted string or identifier. Quote numeric IDs as strings, for example `FOR TENANT '42'`.
 
 Use this form only when it is acceptable for the migration to become globally
 applied after the execution. For canary-style tenant rollouts, track progress
@@ -43,12 +43,12 @@ outside the native migration registry until per-tenant state is implemented.
 
 ---
 
-## `FOR TENANT *`
+## `FOR TENANT '*'`
 
-`FOR TENANT *` iterates known tenants and sets the RLS context for each one:
+`FOR TENANT '*'` iterates known tenants and sets the RLS context for each one:
 
 ```sql
-APPLY MIGRATION backfill_scores FOR TENANT *;
+APPLY MIGRATION backfill_scores FOR TENANT '*';
 ```
 
 Because status is global, this is not a durable per-tenant fanout contract.
@@ -104,13 +104,6 @@ rollout unit.
 
 ## Rollback
 
-Rollback is global:
-
-```sql
-ROLLBACK MIGRATION backfill_scores_acme;
-```
-
-The engine reverts the VCS commit stored in `red_migrations.vcs_commit_hash`
-and then returns the migration row to `pending`. Tenant-specific rollback is
-not implemented; `ROLLBACK MIGRATION <name> FOR TENANT <id>` is not valid
-syntax today.
+To undo a migration, write a new one that reverses the change, and apply it for
+the same tenant. [`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is
+always refused.

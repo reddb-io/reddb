@@ -12,7 +12,7 @@ Every `red server` boot follows this order:
 2. Seed built-in `red.config` defaults and apply `REDDB_CONFIG_FILE` with
    write-if-absent semantics.
 3. Build the auth store. If `--vault` is active, open the encrypted vault from
-   `REDDB_CERTIFICATE` or `REDDB_VAULT_KEY` and their `_FILE` companions.
+   `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` and their `_FILE` companions.
 4. If `--no-auth` or `--dev` is active, skip every auth bootstrap path.
 5. Otherwise apply `REDDB_BOOTSTRAP_MANIFEST` when set, or the configured
    bootstrap preset.
@@ -59,8 +59,12 @@ restricted to the service account. Before the next restart, import that file
 into your secret store and mount the secret as `REDDB_CERTIFICATE_FILE`.
 
 ```bash
-REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate
+REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate \
+  red server --path /data/reddb.rdb --http --http-bind 0.0.0.0:5000 --vault --require-auth
 ```
+
+**Start an existing database with the same login options every time:
+`--vault --require-auth`.**
 
 Re-booting the same database is idempotent. When `system.bootstrap.completed`
 is present, the server skips the preset or manifest, does not create another
@@ -72,12 +76,14 @@ For manifest-driven first boot, replace the preset credentials with a mounted
 manifest:
 
 ```bash
+export REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate
 red server \
   --path /data/reddb.rdb \
   --vault true \
-  --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json \
-  --bootstrap-cert-out /run/reddb/bootstrap/certificate
+  --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json
 ```
+
+With a manifest, set the path of the certificate with the variable, as shown here.
 
 The manifest path is read only while applying the first boot. After the
 completion marker is durable, a restart can run with the same manifest still
@@ -104,7 +110,9 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `simple` (default) | None | — | No (auth knobs stay as configured) | None |
 | `production` | One first admin from `--bootstrap-admin` / `REDDB_USERNAME` (+ password) | Yes, attached to the admin | Yes | `system.bootstrap.first-admin-allow-all` |
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
-| `regulated` | None | — | Yes | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
+| `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
+
+`regulated` doesn't turn on the login.
 
 Admin credentials are supplied per preset:
 
@@ -157,14 +165,14 @@ Cluster auth/vault/config/policy first boot uses the reserved global system rang
 
 Only the current lease/term owner of that reserved range may run the first
 preset, create initial admins, initialize vault material, apply the first
-operator/cloud policy manifest, or publish the bootstrap-complete marker. Those
+operator policy manifest, or publish the bootstrap-complete marker. Those
 writes must be compare-and-set guarded and idempotent: a restart retries from
 durable reserved-range state, rolls matching partial state forward, or rejects a
 conflict rather than creating a second global auth state.
 
 Non-owner members must not run presets, create initial admins, or initialize vault material. When bootstrap credentials or a manifest are present, they wait, forward/redirect to the current reserved-range owner, or observe `system.bootstrap.completed` after it commits.
 
-Anonymous `--no-auth` / `--dev` cluster-shaped boot remains an explicit development carveout, not a production bootstrap path. RedDB Cloud keeps the policy-first manifest model: the reserved range owner applies the cloud/operator manifest as the initial global policy source.
+Anonymous `--no-auth` / `--dev` cluster-shaped boot remains an explicit development carveout, not a production bootstrap path. An operator can start the server with a policy manifest: the reserved range owner applies it as the initial global policy source.
 
 ### Helm and Compose Cluster Delivery
 
@@ -203,8 +211,8 @@ Initial config comes from three layers:
 - Optional `REDDB_CONFIG_FILE`, mounted by Compose/Helm at
   `/etc/reddb/config.json`, written only when a key is absent.
 
-This means an operator can ship initial config with the container without
-overwriting later `SET CONFIG` changes.
+The built-in defaults are written first, so **the file doesn't set most settings**. Don't use it
+for backups, the log or the durability: [see what to use instead](../reference/limitations.md#known-issues).
 
 ## Policy-First Bootstrap
 
@@ -224,13 +232,13 @@ no special operator-owned class:
   always wins. The `production`, `cloud`, and `regulated` presets install their
   guardrails as managed policies governed this way.
 
-## RedDB Cloud Admin Model
+## Separate Operator and Customer Administrators
 
-RedDB Cloud should use a bootstrap manifest instead of a special
-`system_owned` flag. The cloud/head admin and the customer admin are ordinary
-platform users. Protection is policy-derived:
+An operator that runs the server for someone else can start it with a bootstrap
+manifest. There is no special `system_owned` flag: the operator's admin and the
+customer admin are ordinary platform users. Protection is policy-derived:
 
-- `red_admin` (or the configured cloud/head admin username) receives an
+- `red_admin` (or the configured head admin username) receives an
   allow-all policy.
 - `customer-admin` receives an allow-all policy.
 - `customer-admin` also receives an explicit deny policy on
@@ -307,12 +315,12 @@ not contain plaintext secrets:
 }
 ```
 
-Render password files from the Cloud secret manager into mounted files at
-deploy time. Do not commit production passwords or password-bearing manifests.
+Render password files from your secret manager into mounted files at deploy
+time. Do not commit production passwords or password-bearing manifests.
 
 The engine rejects `users[].system_owned` in bootstrap manifests and rejects
-`condition.system_owned` in policies. Cloud ownership must remain explicit in
-user and policy resources.
+`condition.system_owned` in policies. Ownership must remain explicit in user
+and policy resources.
 
 ## Evidence Pointers
 

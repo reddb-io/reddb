@@ -104,7 +104,7 @@ CREATE TABLE network_scan (
   response_time Duration,
   scan_date Date NOT NULL,
   score Float,
-  metadata Json
+  "metadata" Json
 )
 ```
 
@@ -189,10 +189,12 @@ Modify an existing table schema:
 -- Add a column
 ALTER TABLE users ADD COLUMN phone Phone
 
--- Drop a column
+-- Drop a column. Existing rows keep its values, and queries can still read
+-- them: see "Known Issues" in reference/limitations.md
 ALTER TABLE users DROP COLUMN phone
 
--- Rename a column
+-- Rename a column. Existing rows keep their values under the old name and
+-- show NULL under the new one: see "Known Issues" in reference/limitations.md
 ALTER TABLE users RENAME COLUMN name TO full_name
 
 -- Toggle append-only mode
@@ -235,3 +237,4 @@ grpcurl -plaintext \
 
 > [!TIP]
 > Collections are also created implicitly when you insert the first entity. Explicit `CREATE TABLE` is only needed when you want to define a schema with type constraints upfront.
+> In a cluster, create the table first and write only with SQL over `POST /query`.
