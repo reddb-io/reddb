@@ -767,6 +767,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   DELETE FROM docs WHERE docs.body.deep.org NOT IN ('globex', 'umbra')
   ```
 
+  This still deletes documents without the field. To keep them, add
+  `AND docs.body.deep.org IS NOT NULL`. The same is true for the examples in the next two
+  entries.
+
   In a `SELECT` that gives the table an alias, write the alias instead, such as
   `d.body.deep.org`. Use this form only if your documents don't have their own field
   called `body`.
