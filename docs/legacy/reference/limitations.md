@@ -41,6 +41,30 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
+- **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
+  The first run is right. A later run with the same text, or with other values,
+  can read, change or delete the wrong rows, and there is no error. Another
+  user's identical statement counts as the first run too. Known cases:
+  - `IN (SELECT ...)` and `NOT IN (SELECT ...)`, also in `UPDATE` and `DELETE`;
+  - `IS NULL` and `IS NOT NULL` after an expression, such as
+    `LOWER(name) IS NULL` or `(n = 10) IS NOT NULL`;
+  - `DISTINCT ON` with a value in its expression;
+  - a value in the select list together with `FROM (SELECT ... WHERE ...)`;
+  - `MATCH ... WHERE a.name STARTS WITH`, `ENDS WITH` or `CONTAINS`.
+
+  HTTP, RedWire, gRPC, MCP and simple queries on the PostgreSQL port are
+  affected. Until the fix, end these statements with a comment, such as
+  `DELETE FROM sessions WHERE user_id IN (SELECT ...) -- job`. A statement with
+  such a comment always uses its own values.
+- **A filter on a view can be ignored** (measured in v1.62.6 to v1.62.23). A query
+  on a view can return rows that its `WHERE` should leave out, without an error:
+  always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when
+  the statement runs again with another value. **An application that separates
+  tenants with such a filter shows the rows of other tenants.** The filter inside
+  the view, row policies, `TENANT BY`, masks and permissions still apply. Until
+  the fix, query the table instead, or put the view in a subquery:
+  `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
+  at the end of the statement also works.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
