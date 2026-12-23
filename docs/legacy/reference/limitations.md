@@ -376,6 +376,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   its own, even the new replica is only right at its start:** rows that you update or delete
   later stay there in their old form. Don't read these collections from a replica then, and
   start it again with an empty folder right before a planned takeover.
+- **Run branch commands only on the primary** (measured in v1.62.23 and v1.62.24; a fix is
+  planned). A replica accepts `CHECKPOINT`, `MERGE`, `RESET` and `REVERT` and changes its own
+  copy. Later changes from the primary can stay hidden there, also after the replica becomes
+  the primary. If one of these commands ran on a replica, build that replica again from an
+  empty folder before a takeover. Reading a branch with `CHECKOUT` and reading an old
+  checkpoint with `AS OF` are safe on a replica.
 - **After a manual promotion, a replica can miss rows and still report `healthy`**
   (measured in v1.62.23). This happens if it keeps its old folder, gets the new term,
   and has rows that the promoted server never received. Start every other server with
