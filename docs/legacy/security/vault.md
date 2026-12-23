@@ -291,38 +291,25 @@ new cert with the same salt cannot exist by construction).
 
 ---
 
-## 6. Secret KV (`red.secret.*`)
+## 6. Secrets
 
-The vault exposes a key-value store for arbitrary application secrets.
-Keys must use the `red.secret.*` prefix; the parser routes them to the
-encrypted store rather than the plaintext `red.config` collection.
-
-```bash
-# Set a secret (over HTTP — same auth rules as any admin call)
-curl -X POST http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx' \
-  -H 'content-type: application/json' \
-  -d '{"value": "sk_live_..."}'
-
-# Read it back
-curl http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-
-# Delete it
-curl -X DELETE http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-```
+The vault stores secrets under a path. Choose your own path for the secrets of your
+application:
 
 ```sql
--- Or from SQL
-SET SECRET red.secret.stripe.api_key = 'sk_live_...';
-SHOW SECRETS red.secret.stripe;
+SET SECRET stripe.api_key = 'sk_live_...';
+SHOW SECRETS stripe;               -- shows the path, and *** as the value
+DELETE SECRET stripe.api_key;
 ```
+
+Paths that start with `red.secret.` belong to RedDB, for example the keys of AI providers.
+`SHOW SECRETS` doesn't list them.
 
 | Key prefix              | Purpose                                              | Access in sealed mode |
 |:------------------------|:-----------------------------------------------------|:----------------------|
 | `red.secret.aes_key`    | 32-byte AES-256 key used by `Value::Secret` columns; auto-generated on first boot | unreadable |
-| `red.secret.<your.app>.*` | Application-defined secrets (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
+| `red.secret.ai.providers.*` | Keys of AI providers | unreadable |
+| your own path, such as `stripe.api_key` | Secrets of your application (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
 | `red.config` collection with bare content keys such as `ai.*` | Plaintext, non-sensitive configuration | always readable |
 
 ### Locking down secrets by path with policies
@@ -395,21 +382,22 @@ CREATE TABLE accounts (
   password   Password           -- argon2id hash, never decrypted
 );
 
-INSERT INTO accounts VALUES (1, 'a@b.com', 'sk_live_xxx', 'hunter2');
+INSERT INTO accounts (id, email, api_token, password)
+VALUES (1, 'a@b.com', SECRET('sk_live_xxx'), PASSWORD('hunter2'));
 
--- Sealed vault: column rendered as ***
+-- Both columns are always masked
 SELECT api_token, password FROM accounts;
 -- => ('***', '***')
 
--- Unsealed vault: api_token decrypts on the fly; password stays masked
-SELECT api_token, VERIFY_PASSWORD(password, 'hunter2') AS ok
+-- Check a password
+SELECT VERIFY_PASSWORD(password, 'hunter2') AS ok
 FROM accounts WHERE id = 1;
--- => ('sk_live_xxx', true)
+-- => true
 ```
 
 | Column type | At-rest representation       | SELECT (sealed) | SELECT (unsealed) |
 |:------------|:-----------------------------|:----------------|:------------------|
-| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | plaintext         |
+| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | `***`             |
 | `Password`  | Argon2id(plaintext) hash     | `***`           | `***` — use `VERIFY_PASSWORD()` to compare |
 
 ### Behaviour when the vault is sealed

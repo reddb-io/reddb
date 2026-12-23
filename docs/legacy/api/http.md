@@ -198,6 +198,10 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 
 ## Entity CRUD
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `POST` | `/collections/{name}/rows` | Create a row |

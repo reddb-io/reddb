@@ -46,15 +46,15 @@ on RedWire. On gRPC the same typed values are sent in `QueryRequest.params`;
 empty params keep that field unset.
 
 ```go
-// int + text + null
+// int + text
 body, err := c.Query(ctx,
-  "SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS $3",
-  int64(18), "alice", nil)
+  "SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS NULL",
+  int64(18), "alice")
 
 // vector similarity ([]float32 → Vector)
 embedding := []float32{0.12, -0.45, 0.88 /* … 1536 dims */}
 hits, err := c.Query(ctx,
-  "SELECT id FROM docs SEARCH SIMILAR embedding TO $1 LIMIT 10",
+  "SEARCH SIMILAR $1 COLLECTION docs LIMIT 10",
   embedding)
 
 // bytes + timestamp + uuid

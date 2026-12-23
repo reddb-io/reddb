@@ -315,7 +315,7 @@ Bulk insert:
 
 > [!TIP]
 > Collections are created automatically on first insert for generic row-style data. In a cluster,
-> create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise. Model-specific
+> create the table first and write only with SQL over `POST /query`. Model-specific
 > collections such as `CREATE TIMESERIES` and `CREATE QUEUE` should still be declared explicitly so
 > RedDB can enforce the correct native semantics.
 

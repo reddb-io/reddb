@@ -54,13 +54,13 @@ codec.
 import 'dart:typed_data';
 
 final rows = await db.query(
-  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS $3',
-  params: [18, 'alice', null],
+  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS NULL',
+  params: [18, 'alice'],
 );
 
 final embedding = Float32List.fromList([0.12, -0.45, 0.88]);
 final hits = await db.query(
-  r'SELECT id FROM docs SEARCH SIMILAR embedding TO $1 LIMIT 10',
+  r'SEARCH SIMILAR $1 COLLECTION docs LIMIT 10',
   params: [embedding],
 );
 ```

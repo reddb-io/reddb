@@ -45,13 +45,13 @@ interpolating values into SQL strings. The parameterized-query design is tracked
 import 'dart:typed_data';
 
 final rows = await db.query(
-  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS $3',
-  params: [18, 'alice', null],
+  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS NULL',
+  params: [18, 'alice'],
 );
 
 final embedding = Float32List.fromList([0.12, -0.45, 0.88]);
 final hits = await db.query(
-  r'SEARCH SIMILAR $1 IN embeddings K 5',
+  r'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
   params: [embedding],
 );
 ```

@@ -4,6 +4,10 @@ RedDB speaks PostgreSQL's v3 wire protocol so existing tools — psql,
 pgAdmin, DBeaver, the JDBC driver, `pgx`, `asyncpg` — can connect
 without any RedDB-specific client.
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 ## Starting the PG listener
 
 ```bash

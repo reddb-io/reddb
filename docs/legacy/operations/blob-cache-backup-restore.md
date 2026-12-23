@@ -282,8 +282,8 @@ curl http://<host>:<port>/admin/blob_cache/stats \
 CLI equivalent:
 
 ```bash
-red admin cache stats --bind <host>:<port>
-red admin cache stats --bind <host>:<port> --pretty   # table format
+red admin cache stats --bind <host>:<port>            # table
+red admin cache stats --bind <host>:<port> --json
 ```
 
 Key fields: `hits`, `misses`, `entries`, `bytes_in_use`, `l2_bytes_in_use`,
