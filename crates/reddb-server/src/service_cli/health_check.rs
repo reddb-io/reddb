@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 
 /// Docker gives its check 3 seconds in our image.
 const LIMIT: Duration = Duration::from_secs(2);
+const LIVE: &str = "/health/live";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthCheck {
     /// `GET /health/live`.
     Http,
+    /// `GET /health/ready`: also unhealthy while the server starts, or while
+    /// it can't serve requests for another reason.
+    HttpReady,
     /// The gRPC call `Health`.
     Grpc,
     /// A port of any kind, also RedWire or PostgreSQL. One that doesn't speak
@@ -22,18 +26,18 @@ pub enum HealthCheck {
 /// `Err` says why the server counts as unhealthy.
 pub fn check_health(target: &str, check: HealthCheck) -> Result<(), String> {
     match check {
-        HealthCheck::Http | HealthCheck::AnyPort => {
-            ask_live(target, LIMIT, check == HealthCheck::AnyPort)
-        }
+        HealthCheck::Http => ask_http(target, LIVE, LIMIT, false),
+        HealthCheck::HttpReady => ask_http(target, "/health/ready", LIMIT, false),
+        HealthCheck::AnyPort => ask_http(target, LIVE, LIMIT, true),
         // A server that is still starting, or whose port wants TLS, can't
         // answer the call, but it answers the plain question.
         HealthCheck::Grpc => {
-            ask_grpc(target, LIMIT / 2).or_else(|_| ask_live(target, LIMIT / 2, false))
+            ask_grpc(target, LIMIT / 2).or_else(|_| ask_http(target, LIVE, LIMIT / 2, false))
         }
     }
 }
 
-fn ask_live(target: &str, limit: Duration, may_close: bool) -> Result<(), String> {
+fn ask_http(target: &str, path: &str, limit: Duration, may_close: bool) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     let addresses = target
         .to_socket_addrs()
@@ -42,7 +46,7 @@ fn ask_live(target: &str, limit: Duration, may_close: bool) -> Result<(), String
     for address in addresses {
         let answer = TcpStream::connect_timeout(&address, left(deadline))
             .map_err(|error| format!("no connection: {error}"))
-            .and_then(|stream| ask_live_on(stream, target, deadline, may_close));
+            .and_then(|stream| ask_http_on(stream, target, path, deadline, may_close));
         match answer {
             Ok(()) => return Ok(()),
             Err(reason) => last = reason,
@@ -58,14 +62,14 @@ fn left(deadline: Instant) -> Duration {
         .max(Duration::from_millis(1))
 }
 
-fn ask_live_on(
+fn ask_http_on(
     mut stream: TcpStream,
     target: &str,
+    path: &str,
     deadline: Instant,
     may_close: bool,
 ) -> Result<(), String> {
-    let question =
-        format!("GET /health/live HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+    let question = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
     let closed = || {
         may_close
             .then_some(())
@@ -136,7 +140,12 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    const ALL: [HealthCheck; 3] = [HealthCheck::Http, HealthCheck::Grpc, HealthCheck::AnyPort];
+    const ALL: [HealthCheck; 4] = [
+        HealthCheck::Http,
+        HealthCheck::HttpReady,
+        HealthCheck::Grpc,
+        HealthCheck::AnyPort,
+    ];
 
     /// A port that reacts to every connection with `reply` and closes it.
     fn port_that_says(reply: &'static [u8]) -> String {
@@ -175,7 +184,11 @@ mod tests {
         let unknown = port_that_says(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
         let stopped =
             port_that_says(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
-        for check in [HealthCheck::Http, HealthCheck::AnyPort] {
+        for check in [
+            HealthCheck::Http,
+            HealthCheck::HttpReady,
+            HealthCheck::AnyPort,
+        ] {
             assert_eq!(check_health(&ok, check), Ok(()));
             assert_eq!(check_health(&unknown, check), Ok(()));
             let reason = check_health(&stopped, check).expect_err("stopped");
@@ -222,6 +235,7 @@ mod tests {
             }
         };
         healthy("starting");
+        assert!(check_health(&addresses[0], HealthCheck::HttpReady).is_err());
 
         // A client that connected in the meantime is served afterwards.
         let mut early = TcpStream::connect(&addresses[0]).expect("connect");
@@ -257,6 +271,7 @@ mod tests {
         early.read_to_string(&mut answer).expect("answer");
         assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
         healthy("running");
+        assert_eq!(check_health(&addresses[0], HealthCheck::HttpReady), Ok(()));
         tasks.shutdown_background();
     }
 }

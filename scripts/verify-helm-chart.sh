@@ -133,6 +133,14 @@ for mode_yaml in standalone serverless primary-replica cluster; do
   assert_grep 'kind: NetworkPolicy' "${TMP}/${mode_yaml}.yaml"
 done
 
+# The older probe type asks the same questions.
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}"   --set probes.type=exec >"${TMP}/exec-probes.yaml"
+for question in 'readinessProbe:"health", "ready", "--http"' 'livenessProbe:"health", "--http"'; do
+  grep -A2 "${question%%:*}:" "${TMP}/exec-probes.yaml" >"${TMP}/exec-probe.txt"
+  assert_grep "${question#*:}" "${TMP}/exec-probe.txt"
+done
+assert_not_grep 'path: /health/' "${TMP}/exec-probes.yaml"
+
 # Required pod anti-affinity & PDB in cluster and primary-replica modes
 assert_grep 'requiredDuringSchedulingIgnoredDuringExecution' "${TMP}/cluster.yaml"
 assert_grep 'kind: PodDisruptionBudget' "${TMP}/cluster.yaml"

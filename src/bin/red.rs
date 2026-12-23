@@ -2226,6 +2226,11 @@ fn run_cli() {
                 "router"
             };
             let check = match transport {
+                // A word, not an option: older programs ignore it, so the Helm
+                // chart can use it with their images too.
+                _ if remaining.first().is_some_and(|word| word == "ready") => {
+                    reddb::service_cli::HealthCheck::HttpReady
+                }
                 _ if !explicit_transport => reddb::service_cli::HealthCheck::AnyPort,
                 ServerTransport::Http => reddb::service_cli::HealthCheck::Http,
                 _ => reddb::service_cli::HealthCheck::Grpc,

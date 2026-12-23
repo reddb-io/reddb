@@ -113,7 +113,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "health",
       summary: "Run a health check against the server",
-      usage: "red health [--bind 127.0.0.1:5050] [--grpc|--http]",
+      usage: "red health [ready] [--bind 127.0.0.1:5050] [--grpc|--http]",
       flags: health_flags(),
     },
     CommandDef {
