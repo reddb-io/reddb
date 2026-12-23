@@ -1347,6 +1347,19 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **A crash can bring back queue messages that a transaction had already removed** (not new:
+  measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
+  `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
+  after the `COMMIT`. This also applies to a `QUEUE NACK` that uses up the last attempt. After
+  the restart, the messages are delivered again. Other changes in the same transaction, such as
+  an `INSERT`, are kept, so the same work can be done twice.
+
+  On a single server, this happens when it stops right after the `COMMIT`. On a primary, it
+  can still happen much later. A normal stop is safe.
+
+  **Store the result first, then run `QUEUE ACK` outside a transaction.** If the server stops
+  between the two steps, the message is delivered again. So save its ID with the result, and
+  skip messages that you have already handled.
 - **On a primary with replicas, a queue read can fail and still use up a delivery** (not
   new: measured in v1.62.23; a fix is planned). This happens when the primary can't write its
   replication log, for example because the disk is full. `QUEUE READ` then answers `404` with

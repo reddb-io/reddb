@@ -54,6 +54,9 @@ success waits for durability; other modes retain their configured guarantees.
 WORK retires messages and their metadata; FANOUT retires only that group's state.
 Inside an explicit transaction, the existing queue transaction behavior applies:
 rollback restores message availability for redelivery, not the old reservation.
+**For now, run `QUEUE ACK` outside a transaction:** after a crash, messages that a transaction
+acknowledged can be delivered again. See the
+[known issue](../reference/limitations.md#known-issues).
 Single-message ACK syntax remains supported.
 
 ## Joining queued messages with business data
