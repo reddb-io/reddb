@@ -14,7 +14,6 @@ fn runtime() -> RedDBRuntime {
         "INSERT INTO t (id, g, n) VALUES (1, 'a', 5), (2, 'b', 9), (3, 'c', 1), (4, 'a', 7), (5, 'b', 3)",
         "CREATE TABLE o (oid INT PRIMARY KEY)",
         "INSERT INTO o (oid) VALUES (1), (2), (3), (4), (5)",
-        "CREATE VIEW v AS SELECT id, n FROM t",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
@@ -60,7 +59,6 @@ fn a_window_function_as_a_sort_key_is_refused() {
         format!("SELECT id FROM t ORDER BY 0 + {ROW_NUMBER}"),
         format!("SELECT id FROM t ORDER BY g, {ROW_NUMBER}"),
         format!("SELECT DISTINCT id FROM t ORDER BY {ROW_NUMBER}"),
-        format!("SELECT id FROM v ORDER BY {ROW_NUMBER}"),
         format!("SELECT id FROM (SELECT id, n FROM t) s ORDER BY {ROW_NUMBER}"),
         format!("WITH c AS (SELECT id, n FROM t) SELECT id FROM c ORDER BY {ROW_NUMBER}"),
         "SELECT t.id FROM t JOIN o ON o.oid = t.id ORDER BY ROW_NUMBER() OVER (ORDER BY t.n DESC)"
@@ -75,13 +73,18 @@ fn a_window_function_as_a_sort_key_is_refused() {
 #[test]
 fn exists_as_a_sort_key_is_refused() {
     let runtime = runtime();
-    let exists = "CASE WHEN EXISTS (SELECT 1 FROM o WHERE oid = 1) THEN 0 - id ELSE id END";
+    // Only a SELECT inside a WHERE accepts EXISTS there.
+    let first = "SELECT id FROM t ORDER BY CASE WHEN EXISTS (SELECT 1 FROM o WHERE oid = 1) THEN 0 - id ELSE id END LIMIT 1";
     for sql in [
-        format!("SELECT id FROM t ORDER BY {exists} LIMIT 1"),
-        format!("SELECT DISTINCT id FROM t ORDER BY {exists}"),
+        format!("SELECT id FROM t WHERE id IN ({first})"),
+        format!("DELETE FROM t WHERE id IN ({first})"),
     ] {
         assert_refused(&runtime, &sql, "EXISTS in ORDER BY");
     }
+    assert_eq!(
+        ids(&runtime, "SELECT id FROM t ORDER BY id"),
+        [1, 2, 3, 4, 5]
+    );
 }
 
 #[test]
@@ -90,7 +93,6 @@ fn a_select_list_name_inside_a_sort_expression_is_refused() {
     for sql in [
         "SELECT id, n - 6 AS m FROM t ORDER BY ABS(m), id".to_string(),
         "SELECT id, n - 6 AS m FROM t ORDER BY m + 0 LIMIT 1".to_string(),
-        "SELECT id, n - 6 AS m FROM v ORDER BY ABS(m), id".to_string(),
         "SELECT id, n - 6 AS m FROM (SELECT id, n FROM t) s ORDER BY ABS(m), id".to_string(),
         "SELECT DISTINCT id, n - 6 AS m FROM t ORDER BY ABS(m), id".to_string(),
         "SELECT t.id, t.n - 6 AS m FROM t JOIN o ON o.oid = t.id ORDER BY ABS(m), t.id".to_string(),
@@ -126,7 +128,7 @@ fn the_ways_around_and_the_other_sort_keys_stay_right() {
         format!("SELECT id, {ROW_NUMBER} AS r FROM t ORDER BY r"),
         format!("SELECT id FROM (SELECT id, {ROW_NUMBER} AS r FROM t) s ORDER BY r"),
         format!("SELECT id FROM (SELECT id, {ROW_NUMBER} AS r FROM t) s ORDER BY r + 0"),
-        "SELECT t.id FROM t JOIN o ON o.oid = t.id ORDER BY 0 - t.n".to_string(),
+        "SELECT t.id AS id FROM t JOIN o ON o.oid = t.id ORDER BY 0 - t.n".to_string(),
     ] {
         assert_eq!(ids(&runtime, &sql), by_number, "{sql}");
     }

@@ -1214,8 +1214,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   The name alone, `ORDER BY diff`, is right. **Later versions refuse such an expression**
   when the table can't have a column of that name. In a collection that accepts any
   field, such as documents, it is still ignored.
-- **`EXISTS` in `ORDER BY` is ignored** (measured in v1.62.23, not fixed in v1.62.24),
-  without an error, so `LIMIT` can return the wrong rows. Later versions refuse it.
+- **`EXISTS` in the `ORDER BY` of a subquery is ignored** (measured in v1.62.23, not
+  fixed in v1.62.24), without an error. With `LIMIT`, a `DELETE` can then remove the
+  wrong row. Later versions refuse it.
   Sort by a column or a value instead.
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
