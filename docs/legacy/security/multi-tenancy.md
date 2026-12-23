@@ -110,7 +110,7 @@ CREATE TABLE events (id INT, meta TEXT)
   TENANT BY (meta.tenant);
 
 -- same pattern works on any non-table kind via RLS policies
-CREATE POLICY tenant_vecs ON VECTORS OF articles
+CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
 CREATE POLICY tenant_jobs ON MESSAGES OF jobs
@@ -411,16 +411,13 @@ vault access, and other admin operations.
 | JOINs of tenant-scoped tables        | ✓                              | ✓                         |
 | Queue MESSAGES (LEN / POP / PEEK)    | ✓                              | ✓                         |
 | Timeseries POINTS (SELECT)           | ✓ (`ON <ts>` form)             | ✓                         |
-| Graph NODES / EDGES (MATCH)          | ✗ (executor does not gate)     | ✗                         |
+| Graph NODES / EDGES (MATCH)          | ✓                              | ✗                         |
 | Vectors (SIMILAR / SEARCH)           | ✓ (post-filter)                | ✓                         |
 
-The `CREATE POLICY ON NODES OF / ON POINTS OF / ON MESSAGES OF / ON
-VECTORS OF` *kind-targeted* form is parsed and stored for every
-collection kind, but only the queue MESSAGES read path queries the
-kind-targeted policy registry today. Tables, timeseries, and vectors
-read the *basic* `ON <coll>` (kind=Table) form — use that form for
-SaaS-style tenant isolation. Graph MATCH currently ignores both forms
-(tracked as a gap).
+Write tenant policies as `ON <coll>`, which covers every kind of data in
+the collection. A policy for one kind, such as `ON POINTS OF` or `ON NODES
+OF`, can also hide rows that it allows; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ## Auto-index on the tenant column
 

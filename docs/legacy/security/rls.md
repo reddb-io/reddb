@@ -20,9 +20,10 @@ ALTER TABLE collection_name DISABLE ROW LEVEL SECURITY;
 ```
 
 `<kind>` is one of `NODES`, `EDGES`, `VECTORS`, `MESSAGES`, `POINTS`,
-`DOCUMENTS`, or `TABLE` (default). Kind-scoped policies only gate
-the matching entity kind — a `NODES` policy never filters a table
-SELECT on the same collection.
+`DOCUMENTS`, or `TABLE` (default). Leave it out: a policy `ON <name>`
+covers every kind of data in the collection. With a kind, the policy can
+also hide rows that it allows; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 Use `ENABLE ROW LEVEL SECURITY` to activate policies on a table.
 `TENANT BY` activates row-level security automatically.
@@ -115,22 +116,18 @@ CREATE POLICY cancel_own_pending
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ```
 
-### Per-entity-kind policies
+### Policies for other kinds of data
 
-RLS works across every data model, not just tables. Target the kind
-explicitly with `ON <kind> OF <collection>`:
+RLS works across every data model, not just tables. Write
+`ON <collection>`, which covers every kind of data in the collection:
 
 ```sql
--- graph nodes
-CREATE POLICY own_nodes ON NODES OF social
-  USING (properties.owner = CURRENT_USER());
-
--- graph edges
-CREATE POLICY my_relations ON EDGES OF social
-  USING (properties.visibility = 'public');
+-- graph nodes and edges
+CREATE POLICY own_or_public ON social
+  USING (owner = CURRENT_USER() OR visibility = 'public');
 
 -- vector collections (metadata-scoped)
-CREATE POLICY tenant_vecs ON VECTORS OF articles
+CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
 -- queue messages (payload-scoped)
@@ -141,21 +138,29 @@ CREATE POLICY my_jobs ON MESSAGES OF jobs
 CREATE POLICY my_hosts ON metrics
   USING (tags.host IN ('web-1', 'web-3'));
 
+ALTER TABLE social ENABLE ROW LEVEL SECURITY;
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
 ```
 
-The last policy says `ON metrics`, because `ON POINTS OF metrics` also hides the points
+Don't write `ON POINTS OF metrics` in the last policy: that form also hides the points
 that it allows. [Known Issues](../reference/limitations.md#known-issues) lists the other
 kinds with this problem.
+
+Separate policies `ON <collection>` combine with `OR`, and each one applies to nodes
+and edges alike. So write one policy for a graph.
 
 At the moment, a policy with `IN (SELECT ...)` doesn't work on a table or a time series:
 it hides every row, or the statement fails. List the values, or compare a column with
 `CURRENT_TENANT()` or `CURRENT_USER()`.
 
 The predicate evaluates against the entity's native fields —
-`properties` for nodes/edges, `metadata` for vectors, `payload`
-JSON for queue messages, `tags` for timeseries points. Dotted
+`metadata` for vectors, `payload` JSON for queue messages, `tags`
+for timeseries points. For nodes and edges, name the property
+directly, such as `owner`: with `properties.owner`, `MATCH` works but
+`SELECT` returns no rows. For vectors, a policy on `metadata` works with
+`VECTOR SEARCH`, but `SELECT * FROM articles` returns no rows. Dotted
 paths work on any of them (same resolver as
 [Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths—json-native-tenancy)).
 

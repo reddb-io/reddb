@@ -422,7 +422,7 @@ IAM policy:
 RLS:
 
 ```sql
-CREATE POLICY docs_visibility ON DOCUMENTS OF docs
+CREATE POLICY docs_visibility ON docs
   USING (
     body.owner_id = CURRENT_USER()
     OR body.visibility = 'public'
@@ -480,16 +480,11 @@ Policy:
 RLS:
 
 ```sql
-CREATE POLICY visible_nodes ON NODES OF social
+-- covers the nodes and the edges
+CREATE POLICY visible_graph ON social
   USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
-  );
-
-CREATE POLICY visible_edges ON EDGES OF social
-  USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
+    tenant = CURRENT_TENANT()
+    OR visibility = 'public'
   );
 
 ALTER TABLE social ENABLE ROW LEVEL SECURITY;
@@ -607,7 +602,7 @@ Policy:
 RLS:
 
 ```sql
-CREATE POLICY rag_visible_vectors ON VECTORS OF docs
+CREATE POLICY rag_visible_vectors ON docs
   USING (
     metadata.tenant = CURRENT_TENANT()
     AND metadata.classification != 'restricted'
@@ -752,7 +747,7 @@ Dashboard policy:
 RLS:
 
 ```sql
-CREATE POLICY tenant_points ON POINTS OF cpu_metrics
+CREATE POLICY tenant_points ON cpu_metrics
   USING (tags.tenant = CURRENT_TENANT());
 
 ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
