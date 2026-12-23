@@ -327,20 +327,25 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
-  v1.62.23, not fixed in v1.62.24). Once the table is on disk, each new row reads the
-  whole table. With about 39,000 rows, an `INSERT` of 500 rows took more than 20 seconds.
-  In a table with a million rows, an `INSERT` of one row takes about 1.5 seconds, so
-  smaller `INSERT`s don't solve it. A `PRIMARY KEY` isn't affected.
-
-  **Only standalone databases that v1.60.6 or later created are affected,** and older ones
-  that were opened with `--bounded-disk-residency`. Folders from v1.52.0 and v1.60.4 stayed
-  fast after an upgrade to v1.62.23, and so did a primary. This query returns `1` for
-  an affected database and `0` for the others:
+  v1.62.23, not fixed in v1.62.24). This query returns `1` if your database is affected,
+  and `0` if not:
 
   ```sql
   SELECT value FROM red.stats
   WHERE collection = 'red.memory_budget' AND metric = 'bounded_disk_residency';
   ```
+
+  It works over HTTP and the PostgreSQL port. If your server requires a login, run it as
+  the first administrator; in our test, other users got an error.
+
+  **Affected are standalone databases that v1.60.6 or later created,** and older ones that
+  were opened with `--bounded-disk-residency`. Folders from v1.52.0 and v1.60.4 stayed
+  fast after an upgrade to v1.62.23, and so did a primary.
+
+  Once the table is on disk, each new row reads the whole table. With about 39,000 rows,
+  an `INSERT` of 500 rows took more than 20 seconds. In a table with a million rows, an
+  `INSERT` of one row takes about 1.5 seconds, so smaller `INSERT`s don't solve it. A
+  `PRIMARY KEY` column isn't affected, but other `UNIQUE` columns in the same table are.
 
   After 30 seconds, an HTTP client gets `request deadline expired during engine execution`.
   **The server continues, and all rows can still be saved.** Check whether they are there
