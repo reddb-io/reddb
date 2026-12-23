@@ -109,8 +109,10 @@ key to the Secret. Use `replication.credentials.existingSecret` for another Secr
 **Automatic failover:** in `cluster` mode the chart sets `REDDB_SUPERVISOR_PEERS`.
 For a primary with replicas, that variable
 [can lose confirmed rows](../../docs/legacy/reference/limitations.md#known-issues) in
-a failover. We have not tested `cluster` mode for this problem. The chart doesn't set
-the variable in `primary-replica` mode, so don't add it there.
+a failover. In a short test of `cluster` mode with one member cut off (v1.62.23), no
+confirmed row was lost. We ran the servers directly, not on Kubernetes, and didn't
+test several failures at once. The chart doesn't set the variable in
+`primary-replica` mode, so don't add it there.
 
 ## Stateless cluster router
 
