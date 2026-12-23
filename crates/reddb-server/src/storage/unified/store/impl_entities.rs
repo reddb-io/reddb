@@ -2631,6 +2631,37 @@ impl UnifiedStore {
         self.delete_batch_waiting(collection, ids, None)
     }
 
+    /// Log the removal of a row that stays in memory until its transaction ends.
+    pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
+        self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+        }])
+    }
+
+    /// Take rows out of memory without a log record: COMMIT has written their
+    /// removal already, or ROLLBACK means that the log never had them.
+    pub(crate) fn forget_rows(&self, collection: &str, ids: &[EntityId]) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let capture =
+            (!Self::deferred_store_wal_capture_active()).then(|| StoreWalCaptureGuard::begin(None));
+        let removed = self.delete_batch(collection, ids);
+        if let Some(capture) = capture {
+            let _ = capture.finish();
+        }
+        let removed = removed?;
+        // Otherwise the next checkpoint writes the whole collection again.
+        if self.config.resident_memory_bytes_max.is_some()
+            && self.commit.is_some()
+            && self.config.embedded_wal_path.is_none()
+        {
+            if let Some(manager) = self.get_collection(collection) {
+                manager.confirm_logged_removals(&removed);
+            }
+        }
+        Ok(())
+    }
+
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a
     /// collection that is being walked are left for a later pass instead of
     /// waiting for the walk under the publication fence.

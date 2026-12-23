@@ -3135,7 +3135,9 @@ impl RedDBRuntime {
             // As for a table, TRUNCATE has a permission of its own and removes
             // every message, whatever the row policies say.
             return super::queue_policies::as_server(|| {
-                self.execute_queue_command(raw_query, &purge)
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_queue_command(raw_query, &purge)
+                })
             });
         }
 
