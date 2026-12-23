@@ -7,12 +7,11 @@ use super::statement_frame::ReadFrame;
 use super::{RedDB, RedDBRuntime};
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
-use reddb_engine::query::runtime::projection_value::decode_projection_literal;
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, Projection, QueryExpr, SelectItem, Span,
-    TableSource, UnaryOp, EXISTS_EXPR,
+    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableSource,
+    UnaryOp, EXISTS_EXPR,
 };
-use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr, projection_from_literal};
+use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
 
@@ -39,51 +38,6 @@ fn sort_keys(query: &QueryExpr) -> impl Iterator<Item = &Expr> {
         _ => &[],
     };
     order_by.iter().filter_map(|key| key.expr.as_ref())
-}
-
-/// Visit what one SELECT evaluates as a select list: the list itself, GROUP BY,
-/// and the function arguments in HAVING and ORDER BY.
-fn visit_projected(query: &QueryExpr, visit: &mut impl FnMut(&Expr)) {
-    let having = match query {
-        QueryExpr::Table(table) => {
-            let groups = table.group_by_exprs.iter();
-            for expr in groups.chain(table.grouping_sets.iter().flatten()) {
-                visit_expr(expr, visit);
-            }
-            let having = table.having.as_ref().map(filter_to_expr);
-            table.having_expr.clone().or(having)
-        }
-        QueryExpr::Join(join) => join.having.clone(),
-        _ => None,
-    };
-    for item in output_columns(query) {
-        if let SelectItem::Expr { expr, .. } = item {
-            visit_expr(expr, visit);
-        }
-    }
-    for expr in having.iter().chain(sort_keys(query)) {
-        visit_expr(expr, &mut |part| {
-            if let Expr::FunctionCall { args, .. } = part {
-                args.iter().for_each(|arg| visit_expr(arg, visit));
-            }
-        });
-    }
-}
-
-/// A select list writes a constant as text and reads it back by its looks:
-/// `'007'` becomes 7, `''` becomes NULL and `2.0` becomes 2 (B-460). The value
-/// of a subquery is written the same way, and it isn't known yet.
-fn may_change_when_projected(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery { .. } => true,
-        Expr::Literal { value, .. } => match projection_from_literal(value) {
-            Some(Projection::Column(text)) => {
-                decode_projection_literal(&text).as_ref() != Some(value)
-            }
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
@@ -211,15 +165,6 @@ impl RedDBRuntime {
                     table.table
                 )));
             }
-        }
-        let mut changed = false;
-        visit_projected(query, &mut |part| {
-            changed |= may_change_when_projected(part)
-        });
-        if changed {
-            return Err(RedDBError::Query(
-                "NOT_YET_SUPPORTED: a value in this subquery could change; write '007' as TRIM('007 '), 2.0 as CAST(2 AS FLOAT), and a subquery in a select list as a statement of its own".to_string(),
-            ));
         }
         // The sort ignores a window function (B-464).
         let is_window = |part: &Expr| matches!(part, Expr::WindowFunctionCall { .. });
