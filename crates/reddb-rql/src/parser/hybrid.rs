@@ -50,7 +50,7 @@ impl<'a> Parser<'a> {
 
         // Parse vector filter
         let filter = if self.consume(&Token::Where)? {
-            Some(self.parse_metadata_filter()?)
+            Some(self.parse_vector_where()?)
         } else {
             None
         };
@@ -78,6 +78,7 @@ impl<'a> Parser<'a> {
             include_vectors: false,
             include_metadata: true,
             threshold: None,
+            params: std::mem::take(&mut self.vector_params),
         };
 
         // Parse fusion strategy
