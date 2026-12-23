@@ -5089,11 +5089,16 @@ impl RedDBRuntime {
                 None,
                 cold_old_hint,
             ) {
-                Ok(Some((mut pending, actions))) => {
+                Ok(logged) => {
+                    snap_mgr.note_logged(xid);
                     drop(publication);
-                    store.complete_grouped_actions(&mut pending, &actions)
+                    match logged {
+                        Some((mut pending, actions)) => {
+                            store.complete_grouped_actions(&mut pending, &actions)
+                        }
+                        None => Ok(()),
+                    }
                 }
-                Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }
         };
