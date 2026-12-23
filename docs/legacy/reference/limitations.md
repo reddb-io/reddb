@@ -94,6 +94,36 @@ when `id` has a `BTREE` or `UNIQUE` index.
   REFRESH MATERIALIZED VIEW paid_orders_now;
   ```
 
+- **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
+  remove the wrong rows, until you restart the server** (measured in v1.62.23, fixed in
+  the next version). There is no error. v1.52.0 doesn't have this problem. This should remove
+  the user with the lowest phone number. **It removed another one in 23 of our 24
+  tests:**
+
+  ```sql
+  ALTER TABLE users ADD COLUMN phone TEXT;
+  INSERT INTO users (id, name, phone) VALUES
+    (5, 'Ana', '555-0109'), (6, 'Bia', '555-0101'), (7, 'Caio', '555-0105');
+  DELETE FROM users WHERE id IN (
+    SELECT id FROM users WHERE id > 4 ORDER BY phone LIMIT 1);
+  ```
+
+  **The safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
+  first, all 24 tests were right, and so were the queries below. Restart again after
+  every new `ADD COLUMN`.
+
+  Without the restart, queries also read the new column as `NULL` in rows that you
+  inserted after `ADD COLUMN`. The rows themselves are stored right:
+
+  - `SELECT id, phone FROM users WHERE id > 4` shows `NULL`. It happens when the
+    `SELECT` names its columns and has a `WHERE`. `SELECT *`, a `SELECT` without
+    `WHERE`, and `WHERE id = 5` show the value.
+  - **`INSERT ... SELECT` with such a query stores the `NULL` for good.** If you already
+    copied rows this way, compare them with the source.
+
+  If you already wrote rows, restart now. That corrects the answers for them too. For up
+  to 30 seconds after the restart, an identical query can still repeat its old answer.
+
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
@@ -625,6 +655,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   in the list. In later versions,
   **`DELETE FROM t WHERE n IN (10, NULL)` always deletes them too.** Leave `NULL`
   out of the list, and check each parameter before a `DELETE` or an `UPDATE`.
+- **`SELECT *` can leave out a column that only some rows have** (measured in v1.52.0
+  and v1.62.23, not fixed in v1.62.24). There is no error. RedDB takes the list of columns from a few rows of
+  the answer. If none of them has a value for a column, the whole answer leaves it out.
+  This happens with documents that have different fields, and with tables after
+  `ADD COLUMN`, because older rows have no value there. Name the columns instead:
+  `SELECT id, phone FROM users`. For documents, the complete document is still in the
+  `body` field of the answer. Up to v1.62.23, restart the server first after
+  `ADD COLUMN`, because of the problem near the top of this list.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
