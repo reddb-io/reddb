@@ -253,6 +253,59 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         Ok(false)
     }
 
+    /// Up to `postings_max` postings between the bounds, the highest first,
+    /// and whether these are all of them. The bounds are those of
+    /// [`Self::ordered_range`], with the same demand on the projected keys.
+    pub fn highest_postings(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        postings_max: usize,
+    ) -> Result<(Vec<(Vec<u8>, EntityId)>, bool), StoreError> {
+        // A posting is a key and eight bytes of identity: the last one of an
+        // included key ends with eight times 0xFF.
+        let last = match upper {
+            Bound::Unbounded => None,
+            Bound::Excluded(key) => Some(key.to_vec()),
+            Bound::Included(key) => Some([key, &[u8::MAX; 8]].concat()),
+        };
+        let mut postings = Vec::new();
+        let mut all = true;
+        self.tree
+            .visit_keys_descending(last.as_deref(), |posting| {
+                if !(8..=SECONDARY_KEY_BYTES_MAX + 8).contains(&posting.len()) {
+                    return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
+                        "secondary-index",
+                        "posting",
+                        None,
+                        "invalid projected key length",
+                    )));
+                }
+                let (key, identity) = posting.split_at(posting.len() - 8);
+                let below = match lower {
+                    Bound::Included(low) => key < low,
+                    Bound::Excluded(low) => key <= low,
+                    Bound::Unbounded => false,
+                };
+                if below {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                if postings.len() == postings_max {
+                    all = false;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                postings.try_reserve(1).map_err(|error| {
+                    StoreError::Internal(format!("secondary index postings: {error}"))
+                })?;
+                let identity: [u8; 8] =
+                    identity.try_into().expect("invariant: eight-byte identity");
+                postings.push((key.to_vec(), EntityId::new(u64::from_be_bytes(identity))));
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .map_err(read_error)??;
+        Ok((postings, all))
+    }
+
     /// Seek a range over prefix-free, order-preserving projected keys (see
     /// `ordered_secondary_key`). Arbitrary variable-width raw keys are NOT
     /// valid here: appending IDs to those can interleave their key order.
@@ -494,6 +547,51 @@ mod tests {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    #[test]
+    fn highest_postings_are_the_ascending_range_from_its_end() {
+        let (_guard, pager) = open_test_pager("highest");
+        let empty = SecondaryIndexRead::new(Arc::new(
+            BTree::new_verified(Arc::clone(&pager)).expect("empty tree"),
+        ));
+        let none = empty.highest_postings(Bound::Unbounded, Bound::Unbounded, 5);
+        assert_eq!(none.expect("read"), (Vec::new(), true));
+
+        // Keys of one length, each with several identities, over many leaves.
+        let tree = Arc::new(BTree::new_verified(Arc::clone(&pager)).expect("tree"));
+        let key = |value: u32| [&value.to_be_bytes()[..], &[7; 60]].concat();
+        for id in 0..6_000u64 {
+            let value = u32::try_from(id * 7919 % 1_500).expect("small") * 2;
+            tree.insert(&make_posting(&key(value), id), &[])
+                .expect("insert");
+        }
+        let index = SecondaryIndexRead::new(tree);
+        let bounds = [0, 1, 2, 777, 1_000, 1_001, 2_998, 2_999, 5_000].map(key);
+        let mut ends = vec![Bound::Unbounded];
+        for bound in &bounds {
+            ends.push(Bound::Included(bound.as_slice()));
+            ends.push(Bound::Excluded(bound.as_slice()));
+        }
+        for &lower in &ends {
+            for &upper in &ends {
+                let mut ascending = Vec::new();
+                let mut cursor = index.ordered_range(lower, upper).expect("range");
+                let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+                while let Some((length, id)) = cursor.next_posting(&mut posting).expect("read") {
+                    ascending.push((posting[..length].to_vec(), id));
+                }
+                ascending.reverse();
+                for postings_max in [0, 1, 50, 1_000, 10_000] {
+                    let (postings, all) = index
+                        .highest_postings(lower, upper, postings_max)
+                        .expect("read");
+                    assert_eq!(all, ascending.len() <= postings_max, "{lower:?} {upper:?}");
+                    let expected = &ascending[..ascending.len().min(postings_max)];
+                    assert_eq!(postings, expected, "{lower:?} {upper:?} {postings_max}");
+                }
+            }
+        }
     }
 
     #[test]
