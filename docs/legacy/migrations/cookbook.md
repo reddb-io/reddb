@@ -236,12 +236,15 @@ the dependency on the fly after the merge.
 
 ---
 
-## Emergency rollback procedure
+## Undo a migration that caused a problem
 
-**Problem:** A migration was applied to production and caused a regression.
-You need to roll back immediately.
+**Problem:** A migration was applied to production and broke something. You need
+to undo it quickly.
 
-**Step 1: Identify the problematic migration**
+[`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is always refused, so
+undo it with a new migration.
+
+**Step 1: Find the migration and what it did**
 
 ```sql
 SELECT name, status, applied_at, vcs_commit_hash
@@ -249,55 +252,29 @@ FROM red_migrations
 WHERE status = 'applied'
 ORDER BY applied_at DESC
 LIMIT 5;
-```
 
-**Step 2: Check if rollback is possible**
-
-```sql
 EXPLAIN MIGRATION <name>;
 ```
 
-Look for:
-- `no_rollback: false` — rollback is available.
-- `no_rollback: true` — you cannot use `ROLLBACK MIGRATION`. Use a manual
-  compensating migration or restore from backup.
-
-**Step 3: Check for dependents**
-
-If later migrations depend on the one you want to roll back, you must roll
-back the dependents first:
+**Step 2: Apply a migration that reverses it**
 
 ```sql
--- Find applied migrations that depend on the target
-SELECT migration_id, depends_on_id
-FROM red_migration_deps
-WHERE depends_on_id = '<target_migration>'
-AND migration_id IN (
-  SELECT name FROM red_migrations WHERE status = 'applied'
-);
+CREATE MIGRATION undo_<name> DEPENDS ON <name> AS
+  <statements that reverse the change>;
+APPLY MIGRATION undo_<name>;
 ```
 
-**Step 4: Roll back in reverse dependency order**
+If the migration changed or deleted rows, take the old values from a commit made
+before it, or from a backup:
 
 ```sql
--- Roll back dependents first
-ROLLBACK MIGRATION <dependent_migration>;
-
--- Then roll back the target
-ROLLBACK MIGRATION <target_migration>;
+SELECT <affected columns> FROM <affected table>
+AS OF COMMIT '<hash of the commit before the migration>';
 ```
 
-**Step 5: Verify**
+**Step 3: Check the data**
 
 ```sql
-SELECT name, status FROM red_migrations
-WHERE name IN ('<target_migration>', '<dependent_migration>');
-```
-
-Both should show `status = 'pending'`.
-
-```sql
--- Verify the data state
 SELECT <affected columns> FROM <affected table> LIMIT 10;
 ```
 

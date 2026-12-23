@@ -260,14 +260,11 @@ APPLY MIGRATION *
 CREATE MIGRATION backfill_display_names BATCH 5000 ROWS AS
   UPDATE users SET display_name = email WHERE display_name IS NULL;
 
--- Undo an applied migration (VCS revert under the hood)
-ROLLBACK MIGRATION add_users_index
-
 -- Inspect what a migration will do
 EXPLAIN MIGRATION backfill_display_names
 ```
 
-Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). Rollback reverts that commit automatically — no rollback scripts to maintain. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
+Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). To undo a migration, write a new one that reverses the change. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
 
 → [Native Migrations docs](./docs/legacy/migrations/overview.md)
 

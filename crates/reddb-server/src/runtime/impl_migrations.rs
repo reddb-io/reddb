@@ -700,82 +700,21 @@ impl RedDBRuntime {
     }
 
     /// ROLLBACK MIGRATION name
+    ///
+    /// Always refused. The migration's commit also holds every other change
+    /// made to versioned tables since the commit before it, so reverting it
+    /// removed rows that others wrote (B-347).
     pub fn execute_rollback_migration(
         &self,
-        raw_query: &str,
+        _raw_query: &str,
         q: &RollbackMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let store_arc = self.inner.db.snapshot().store();
-        let store: &UnifiedStore = &store_arc;
-
-        let (_, fields) = find_migration(store, &q.name)
-            .ok_or_else(|| RedDBError::NotFound(format!("migration '{}' not found", q.name)))?;
-
-        if fields
-            .get("no_rollback")
-            .and_then(val_bool)
-            .unwrap_or(false)
-        {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' was declared NO ROLLBACK and cannot be rolled back",
-                q.name
-            )));
-        }
-
-        let status = fields.get("status").and_then(|v| val_text(v)).unwrap_or("");
-
-        if status != "applied" {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' has status '{status}' — only applied migrations can be rolled back",
-                q.name
-            )));
-        }
-
-        for (migration, dep) in load_all_edges(store) {
-            if dep != q.name {
-                continue;
-            }
-            let Some((_, dependent_fields)) = find_migration(store, &migration) else {
-                continue;
-            };
-            if dependent_fields.get("status").and_then(|v| val_text(v)) == Some("applied") {
-                return Err(RedDBError::Query(format!(
-                    "cannot rollback '{}' - applied migration '{}' depends on it",
-                    q.name, migration
-                )));
-            }
-        }
-
-        let commit_hash = fields
-            .get("vcs_commit_hash")
-            .and_then(|v| val_text(v))
-            .unwrap_or("")
-            .to_string();
-
-        if commit_hash.is_empty() {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' has no VCS commit hash to revert",
-                q.name
-            )));
-        }
-
-        let author = migration_author(self);
-        self.vcs_revert(0, &commit_hash, author).map_err(|e| {
-            RedDBError::Query(format!(
-                "rollback of migration '{}' failed: VCS revert failed: {e}",
-                q.name
-            ))
-        })?;
-
-        let _ = update_migration_field(store, &q.name, "status", Value::text("pending"));
-        let _ = update_migration_field(store, &q.name, "applied_at", Value::Null);
-        let _ = update_migration_field(store, &q.name, "vcs_commit_hash", Value::Null);
-
-        Ok(RuntimeQueryResult::ok_message(
-            raw_query.to_string(),
-            &format!("migration '{}' rolled back (status: pending)", q.name),
-            "rollback_migration",
-        ))
+        Err(RedDBError::Query(format!(
+            "migration '{}' was not rolled back and nothing changed: ROLLBACK MIGRATION is \
+             turned off, because it could also remove rows that others wrote. To undo the \
+             migration, write a new one that reverses the change",
+            q.name
+        )))
     }
 
     /// EXPLAIN MIGRATION name
@@ -843,4 +782,56 @@ fn explain_migration_row(name: &str, fields: &HashMap<String, Value>) -> Vec<(St
         ("estimated_rows".to_string(), Value::Null),
         ("lock_duration_ms".to_string(), Value::UnsignedInteger(0)),
     ]
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
+        let answer = runtime
+            .execute_query("SELECT id, n FROM accounts ORDER BY id")
+            .expect("accounts");
+        let field = |record: &crate::storage::query::unified::UnifiedRecord, name: &str| {
+            record.get(name).and_then(Value::as_integer).expect("value")
+        };
+        let records = &answer.result.records;
+        records
+            .iter()
+            .map(|r| (field(r, "id"), field(r, "n")))
+            .collect()
+    }
+
+    /// The rollback reverted the migration's commit, which also holds the rows
+    /// that others wrote between two migrations.
+    #[test]
+    fn b347_rollback_migration_changes_nothing() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE accounts (id INTEGER, n INTEGER)",
+            "ALTER TABLE accounts SET VERSIONED = true",
+            "INSERT INTO accounts (id, n) VALUES (1, 100)",
+            "CREATE MIGRATION add_ten AS UPDATE accounts SET n = n + 10 WHERE id = 1",
+            "APPLY MIGRATION add_ten",
+            "INSERT INTO accounts (id, n) VALUES (2, 500)",
+            "CREATE MIGRATION add_one AS UPDATE accounts SET n = n + 1 WHERE id = 1",
+            "APPLY MIGRATION add_one",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+
+        let error = runtime
+            .execute_query("ROLLBACK MIGRATION add_one")
+            .expect_err("a rollback must be refused")
+            .to_string();
+        assert!(error.contains("was not rolled back"), "{error}");
+        assert_eq!(rows(&runtime), [(1, 111), (2, 500)]);
+        let plan = runtime
+            .execute_query("EXPLAIN MIGRATION add_one")
+            .expect("EXPLAIN still works");
+        let status = plan.result.records[0].get("status").and_then(val_text);
+        assert_eq!(status, Some("applied"));
+    }
 }

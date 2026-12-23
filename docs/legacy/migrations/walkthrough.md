@@ -211,105 +211,21 @@ ORDER BY applied_at;
 
 ---
 
-## Step 7: Try to roll back out of order (and see the error)
+## Step 7: Undo a migration
 
-If you try to roll back `add_verified_at` while `backfill_verified_at` is
-still applied, the engine blocks it:
+`ROLLBACK MIGRATION` is [always refused](./commands.md#rollback-migration). To
+undo a migration, write a new one that reverses the change:
 
 ```sql
-ROLLBACK MIGRATION add_verified_at;
-```
+CREATE MIGRATION clear_verified_at DEPENDS ON backfill_verified_at AS
+  UPDATE users SET verified_at = NULL;
 
-```
-ERROR: cannot rollback 'add_verified_at' - applied migration 'backfill_verified_at' depends on it
+APPLY MIGRATION clear_verified_at;
 ```
 
 ---
 
-## Step 8: Roll back in correct order
-
-Roll back the dependent migration first:
-
-```sql
-ROLLBACK MIGRATION backfill_verified_at;
-```
-
-```
-rolling back backfill_verified_at (vcs_revert b72e4401...)
-  ok — migration reset to pending
-```
-
-Now roll back the schema migration:
-
-```sql
-ROLLBACK MIGRATION add_verified_at;
-```
-
-```
-rolling back add_verified_at (vcs_revert a3f91c2d...)
-  ok — migration reset to pending
-```
-
-Verify the schema was restored:
-
-```sql
-SELECT column_name FROM information_schema.columns
-WHERE table_name = 'users';
-```
-
-```
- column_name
--------------
- id
- email
- name
- status
- created_at
-```
-
-`verified_at` is gone. The rows are back to their original state. No
-compensating SQL was needed.
-
-Check migration status:
-
-```sql
-SELECT name, status, applied_at, vcs_commit_hash
-FROM red_migrations;
-```
-
-```
- name                  | status  | applied_at | vcs_commit_hash
------------------------+---------+------------+-----------------
- add_verified_at       | pending | null       | null
- backfill_verified_at  | pending | null       | null
-```
-
-Both migrations are pending again, ready to be re-applied.
-
----
-
-## Step 9: Re-apply
-
-```sql
-APPLY MIGRATION *;
-```
-
-```
-applying add_verified_at...
-  ok — vcs commit: c90d5512...
-applying backfill_verified_at...
-  batch 1/1 — 3 rows processed
-  ok — vcs commit: d481aa73...
-
-2 migrations applied.
-```
-
-Note that the VCS commit hashes are new — each application creates a new
-commit, so you have a full history of every application and rollback.
-
----
-
-## Step 10: Inspect VCS history
+## Step 8: Inspect VCS history
 
 ```sql
 SELECT hash, message, committed_at
@@ -321,8 +237,7 @@ LIMIT 6;
 ```
  hash         | message                              | committed_at
 --------------+--------------------------------------+---------------------
- d481aa73...  | migration: apply backfill_verified_at | 2026-05-01 10:05:01
- c90d5512...  | migration: apply add_verified_at      | 2026-05-01 10:05:00
+ c90d5512...  | migration: apply clear_verified_at    | 2026-05-01 10:05:00
  b72e4401...  | migration: apply backfill_verified_at | 2026-05-01 10:01:03
  a3f91c2d...  | migration: apply add_verified_at      | 2026-05-01 10:01:03
 ```
@@ -355,12 +270,12 @@ This is the state immediately after `add_verified_at` was applied but before
 - `DEPENDS ON` — how auto-inference works and when it fires
 - `EXPLAIN MIGRATION` — inspecting the plan before applying
 - `APPLY MIGRATION *` — topological application of all pending migrations
-- `ROLLBACK MIGRATION` — VCS-backed rollback and the dependent-first ordering
+- Undoing a migration with a new one
 - `red_migrations` and `red_migration_deps` — querying system state directly
 - VCS time-travel — `AS OF COMMIT` on a specific migration commit
 
 **Next steps:**
 
-- [Data Migrations](./data-migrations.md) — batching, checkpoints, `NO ROLLBACK`
+- [Data Migrations](./data-migrations.md) — batching and checkpoints
 - [Dependency Graph](./dependency-graph.md) — manual vs inferred deps, cycle detection
 - [Cookbook](./cookbook.md) — recipes for renaming columns, NOT NULL backfills, and more
