@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
           components: rustfmt, clippy
@@ -47,6 +49,7 @@ jobs:
           t -p reddb-io-server --lib -- evaluator_diver runtime::expr_eval runtime::join_filter query_exec::table query_exec::join sorted_rows runtime::impl_kv storage::import storage::unified::devx wire::postgres runtime::window patch_operations create_kv patch_support handlers_entity a_clean_up_that_meets paced_primary checkpoint_hidden_rows impl_timeseries
           t -p reddb-io-server --test runtime_query_behavior
           echo "WITHOUT THE CLEAN-UP FIX"
+          git config user.name ci; git config user.email ci@example.com; git checkout -q -- .
           git revert --no-edit 66673a6bfc4b7bebcdc7cc39664211bb9afbeb40 || echo "REVERT FAILED"
           cargo test --locked -p reddb-io-server --lib -- a_clean_up_that_meets && echo "PASSES WITHOUT THE FIX: BAD"
           git status --short | head -5
