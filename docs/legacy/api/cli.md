@@ -103,7 +103,7 @@ red server --path ./data/primary.rdb --role primary --vault --require-auth --grp
 
 # First boot from mounted files, with no secrets on argv
 REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
-red server --path /data/reddb.rdb --vault \
+red server --path /data/reddb.rdb --vault --require-auth \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -138,7 +138,7 @@ The reason after the path is one of: `the data file does not exist`, `the data p
 Install or inspect a systemd unit.
 
 ```bash
-red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.0.0:55055] [--http-bind 0.0.0.0:5000] [--path /var/lib/reddb/data.rdb]
+red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb]
 ```
 
 | Flag | Short | Default | Description |
@@ -153,6 +153,14 @@ red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.
 | `--http` | | | Enable HTTP API in the service |
 | `--grpc-bind` | | | Explicit gRPC bind address |
 | `--http-bind` | | | Explicit HTTP bind address |
+| `--vault` | | | Keep users in the encrypted vault |
+| `--require-auth` | | | Require a login |
+| `--certificate-file` | | | Full path of the file with the vault certificate. The unit contains only the path |
+
+A service with a login needs `--vault`, `--require-auth` and `--certificate-file` together. If the
+certificate file is missing or empty, the service is installed but not started, and the command prints
+how to create the first administrator and the file. The service can't read a file below `/home`,
+`/root`, `/run/user`, `/tmp` or `/var/tmp`.
 
 Examples:
 
@@ -160,12 +168,12 @@ Examples:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:5050
+  --bind 127.0.0.1:5050
 
 red service print-unit \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## red query

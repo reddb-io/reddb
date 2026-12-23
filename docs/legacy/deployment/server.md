@@ -108,8 +108,8 @@ Install as a system service:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## Health Monitoring

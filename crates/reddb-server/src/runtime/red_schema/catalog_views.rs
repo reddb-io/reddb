@@ -114,7 +114,7 @@ pub(super) fn show_indexes_snapshot(
                         .map(|value| Value::text(value.as_str()))
                         .collect(),
                 ),
-                Value::text(render_index_method_for_ddl(index.method)),
+                Value::text(super::table_definition::index_method_name(index.method)),
                 Value::Boolean(index.unique),
                 entries_indexed
                     .map(Value::UnsignedInteger)
@@ -291,16 +291,16 @@ pub(super) fn show_create_snapshot(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));
     };
-    if contract.declared_columns.is_empty() {
+    if contract.declared_columns.is_empty() && db.hypertables().get(&collection).is_none() {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));
     }
 
-    let ddl = render_show_create_table_ddl(
-        contract,
-        runtime.index_store_ref().list_indices(&collection),
-    );
+    // An ordinary user sees neither masks nor tenancy anywhere else.
+    let ddl = runtime
+        .table_definition(contract, runtime.caller_is_platform_admin())?
+        .to_script();
     let schema = Arc::new(
         SHOW_CREATE_COLUMNS
             .iter()
@@ -323,216 +323,6 @@ fn show_create_target_collection(query: &TableQuery) -> RedDBResult<String> {
         _ => Err(RedDBError::Query(
             "SHOW CREATE TABLE requires a table name".to_string(),
         )),
-    }
-}
-
-fn render_show_create_table_ddl(
-    contract: &crate::physical::CollectionContract,
-    mut indices: Vec<super::index_store::RegisteredIndex>,
-) -> String {
-    let mut elements = contract
-        .declared_columns
-        .iter()
-        .map(|column| {
-            let expr = contract
-                .table_def
-                .as_ref()
-                .and_then(|table| table.get_column(&column.name))
-                .and_then(|col| col.metadata.get("default_expression"))
-                .is_some_and(|v| v == "CURRENT_TIMESTAMP");
-            render_show_create_column(column, expr)
-        })
-        .collect::<Vec<_>>();
-    if let Some(table) = &contract.table_def {
-        for constraint in &table.constraints {
-            let columns = |names: &[String]| {
-                names
-                    .iter()
-                    .map(|name| render_sql_identifier(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            if constraint.constraint_type.is_foreign_key() {
-                if let (Some(parent), Some(remote)) =
-                    (&constraint.ref_table, &constraint.ref_columns)
-                {
-                    elements.push(format!(
-                        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
-                        render_sql_identifier(&constraint.name),
-                        columns(&constraint.columns),
-                        render_sql_identifier(parent),
-                        columns(remote),
-                        if constraint.constraint_type
-                            == reddb_types::ConstraintType::ForeignKeyOnDeleteCascade
-                        {
-                            " ON DELETE CASCADE"
-                        } else {
-                            ""
-                        }
-                    ));
-                }
-                continue;
-            }
-            if constraint.constraint_type == reddb_types::ConstraintType::PrimaryKey
-                && !contract.declared_columns.iter().any(|c| c.primary_key)
-            {
-                elements.push(format!(
-                    "CONSTRAINT {} PRIMARY KEY ({})",
-                    render_sql_identifier(&constraint.name),
-                    columns(&constraint.columns)
-                ));
-                continue;
-            }
-            if constraint.constraint_type != reddb_types::ConstraintType::Unique {
-                continue;
-            }
-            let inline = constraint.columns.len() == 1
-                && contract.declared_columns.iter().any(|column| {
-                    column.unique
-                        && constraint.columns[0] == column.name
-                        && constraint.name == format!("uniq_{}", column.name)
-                });
-            if inline {
-                continue;
-            }
-            elements.push(format!(
-                "CONSTRAINT {} UNIQUE ({})",
-                render_sql_identifier(&constraint.name),
-                constraint
-                    .columns
-                    .iter()
-                    .map(|column| render_sql_identifier(column))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ));
-        }
-    }
-    let columns = elements.join(", ");
-    let mut create = format!(
-        "CREATE TABLE {} ({columns})",
-        render_sql_identifier(&contract.name)
-    );
-    let mut with_opts = Vec::new();
-    if let Some(description) = &contract.description {
-        with_opts.push(format!(
-            "DESCRIPTION = '{}'",
-            description.replace('\'', "''")
-        ));
-    }
-    if contract.schema_mode == crate::catalog::SchemaMode::Dynamic {
-        with_opts.push("SCHEMA_MODE = 'dynamic'".to_string());
-    }
-    if !with_opts.is_empty() {
-        create.push_str(&format!(" WITH ({})", with_opts.join(", ")));
-    }
-    if contract.schema_mode == crate::catalog::SchemaMode::Strict {
-        create.push_str(" STRICT");
-    }
-    let mut statements = vec![create];
-
-    indices.sort_by(|left, right| left.name.cmp(&right.name));
-    for index in indices {
-        let unique = if index.unique { "UNIQUE " } else { "" };
-        let columns = index
-            .columns
-            .iter()
-            .map(|column| render_sql_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
-        statements.push(format!(
-            "CREATE {unique}INDEX {} ON {} ({columns}) USING {}",
-            render_sql_identifier(&index.name),
-            render_sql_identifier(&contract.name),
-            render_index_method_for_ddl(index.method)
-        ));
-    }
-
-    format!("{};", statements.join(";\n"))
-}
-
-fn render_show_create_column(
-    column: &crate::physical::DeclaredColumnContract,
-    default_current_timestamp: bool,
-) -> String {
-    let mut parts = vec![
-        render_sql_identifier(&column.name),
-        column
-            .sql_type
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| column.data_type.clone()),
-    ];
-
-    if column.not_null && !column.primary_key {
-        parts.push("NOT NULL".to_string());
-    }
-    if let Some(default) = column.default.as_deref() {
-        parts.push(format!(
-            "DEFAULT = {}",
-            if default_current_timestamp {
-                "CURRENT_TIMESTAMP".into()
-            } else {
-                render_show_create_default(column, default)
-            }
-        ));
-    }
-    if let Some(compress) = column.compress {
-        parts.push(format!("COMPRESS:{compress}"));
-    }
-    if let Some(expression) = &column.generated {
-        parts.push(format!(
-            "GENERATED ALWAYS AS ({}) STORED",
-            expression.source()
-        ));
-    }
-    if let Some(expression) = &column.check {
-        parts.push(format!("CHECK ({})", expression.source()));
-    }
-    if column.unique {
-        parts.push("UNIQUE".to_string());
-    }
-    if column.primary_key {
-        parts.push("PRIMARY KEY".to_string());
-    }
-    if let Some(description) = &column.description {
-        parts.push(format!("DESCRIPTION '{}'", description.replace('\'', "''")));
-    }
-
-    parts.join(" ")
-}
-
-fn render_show_create_default(
-    column: &crate::physical::DeclaredColumnContract,
-    default: &str,
-) -> String {
-    if default.eq_ignore_ascii_case("null") {
-        return "NULL".to_string();
-    }
-    if show_create_default_needs_quotes(column) {
-        return format!("'{}'", default.replace('\'', "''"));
-    }
-    default.to_string()
-}
-
-fn show_create_default_needs_quotes(column: &crate::physical::DeclaredColumnContract) -> bool {
-    let base = column
-        .sql_type
-        .as_ref()
-        .map(|sql_type| sql_type.base_name())
-        .unwrap_or_else(|| column.data_type.to_ascii_uppercase());
-    matches!(
-        base.as_str(),
-        "TEXT" | "STRING" | "EMAIL" | "UUID" | "IPADDR" | "MACADDR" | "ENUM"
-    )
-}
-
-fn render_index_method_for_ddl(method: super::index_store::IndexMethodKind) -> &'static str {
-    match method {
-        super::index_store::IndexMethodKind::Hash => "HASH",
-        super::index_store::IndexMethodKind::BTree => "BTREE",
-        super::index_store::IndexMethodKind::Bitmap => "BITMAP",
-        super::index_store::IndexMethodKind::Cron => "CRON",
-        super::index_store::IndexMethodKind::H3 { .. } => "H3",
     }
 }
 
