@@ -124,7 +124,7 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
     Ok(())
 }
 
-fn fsync_parent_dir(_path: &Path) {
+pub(crate) fn fsync_parent_dir(_path: &Path) {
     // POSIX-only: see `Vfs::sync_dir`. Already best-effort, but on
     // Windows it can only ever fail, so do not pretend to try.
     #[cfg(not(windows))]
