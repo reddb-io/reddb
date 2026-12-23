@@ -3446,8 +3446,14 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
     })
     .await
     .expect("join drop_chunks");
+    // The background deletes the rows, and then the chunk leaves each list.
+    let deadline = Instant::now() + Duration::from_secs(60);
     for n in &nodes {
-        let remaining = n.runtime.db().hypertables().show_chunks("metrics");
+        let chunks = || n.runtime.db().hypertables().show_chunks("metrics");
+        while chunks().len() > 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let remaining = chunks();
         assert_eq!(
             remaining.len(),
             2,
@@ -3456,6 +3462,15 @@ async fn distributed_2d_hypertable_and_timeseries_multi_writer_chunk_pruning_sea
             remaining
         );
     }
+    let rt0 = nodes[0].runtime.clone();
+    let left = tokio::task::spawn_blocking(move || {
+        let all = exec_sql(&rt0, "SELECT COUNT(*) FROM metrics").expect("rows left");
+        let first = all.result.records.first();
+        first.and_then(|row| val_as_i64(row.iter_fields().next().map(|(_, value)| value)))
+    })
+    .await
+    .expect("join rows left");
+    assert_eq!(left, Some(72), "only the rows of Hours 1 and 2 are left");
 
     // 6. Hard-kill `node-2` -> automatic hot-mirror failover preserves 100% of telemetry & chunks!
     let dead_n2 = nodes.remove(1);
