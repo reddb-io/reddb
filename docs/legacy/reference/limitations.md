@@ -288,9 +288,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   The same happens with `NOT EXISTS`, and without a view when the `EXISTS` reads only
   its own table, such as `EXISTS (SELECT 1 FROM active WHERE active.block_id = 7)`.
   `INSERT ... SELECT` writes too many rows, and in v1.62.24 an `UPDATE` changes too many.
-  A `SELECT` with the same condition shows the same wrong rows, so run it first and
-  check that the rows to keep are not in it. Until the fix, use `IN` instead of
-  `EXISTS`, and no `JOIN`:
+  A `SELECT` with the same condition shows the same wrong rows. If it shows a row that
+  you want to keep, don't run the `DELETE`. A right result is no proof: up to
+  v1.62.23, a `DELETE` can remove rows that the `SELECT` doesn't show. Until the fix,
+  use `IN` instead of `EXISTS`, and no `JOIN`:
 
   ```sql
   DELETE FROM users WHERE id IN (SELECT user_id FROM orders)
@@ -298,9 +299,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
                    WHERE id IN (SELECT block_id FROM active))
   ```
 
-  This `DELETE` is right in both versions. For an `UPDATE` with such a condition, use
-  v1.62.24. From v1.62.24, `IN` instead of `EXISTS` is enough, also in the view, and
-  the `JOIN` can stay.
+  This `DELETE` is right in both versions. An `UPDATE` with this second condition
+  changes nothing in v1.62.23 and is right in v1.62.24. From v1.62.24, `IN` instead of
+  `EXISTS` is enough, also in the view, and the `JOIN` can stay.
 - **Up to v1.62.23, `UPDATE ... SET` with a subquery inside `CASE` stores the wrong
   value in every row** (measured in v1.62.6 and v1.62.23), without an error.
   `SET state = CASE WHEN id IN (SELECT ...) THEN 'x' ELSE 'y' END` stores `'y'`
