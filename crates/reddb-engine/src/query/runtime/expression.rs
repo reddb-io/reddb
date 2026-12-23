@@ -451,6 +451,7 @@ fn value_as_number(v: &Value) -> Option<(f64, bool)> {
 fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
     use reddb_types::types::DataType as DT;
     match (src, target) {
+        (Value::Null, _) => Value::Null,
         (Value::Json(_), DT::Json) => src.clone(),
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
