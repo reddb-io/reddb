@@ -34,7 +34,7 @@ use super::helpers::{evaluate_entity_filter, native_filter_value};
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-use reddb_types::Value;
+use reddb_types::{DataType, Value};
 
 /// Pre-classified field reference. The classifier in
 /// [`classify_field`] turns every `FieldRef` into one of these
@@ -422,6 +422,31 @@ fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<C
     None
 }
 
+/// The type for which a hash lookup in this list is the whole answer: every
+/// value has it, and two values of it are equal only when they are the same.
+fn hashed_type(values: &[Value]) -> Option<DataType> {
+    let mut types = values
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(Value::data_type);
+    let first = types.next()?;
+    // `7` and `7.0` are one number in two spellings.
+    let one_spelling = !matches!(first, DataType::DecimalText | DataType::Money);
+    (one_spelling && types.all(|other| other == first)).then_some(first)
+}
+
+/// A long `IN` list finds what a short one finds: `7` in a column of another
+/// number type, a moment in seconds next to milliseconds.
+fn equals_unhashed(candidate: &Value, set: &HashSet<Value>, hashed: Option<DataType>) -> bool {
+    !matches!(
+        candidate,
+        Value::Null | Value::Secret(_) | Value::Password(_)
+    ) && hashed != Some(candidate.data_type())
+        && set
+            .iter()
+            .any(|value| crate::runtime::join_filter::runtime_values_equal(candidate, value))
+}
+
 fn row_has_document_body(row: &crate::storage::unified::entity::RowData) -> bool {
     matches!(
         row.get_field("body"),
@@ -470,6 +495,7 @@ pub enum CompiledEntityOp {
     InSet {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
+        hashed: Option<DataType>,
     },
     /// IN-list with > IN_BLOOM_THRESHOLD values: SplitBlockBloom pre-filter + HashSet fallback.
     /// Bloom eliminates ~99% of non-matching rows before touching the HashSet.
@@ -477,6 +503,7 @@ pub enum CompiledEntityOp {
     InBloom {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
+        hashed: Option<DataType>,
         bloom: Arc<crate::storage::primitives::split_block_bloom::SplitBlockBloom>,
     },
     Like {
@@ -831,15 +858,23 @@ impl CompiledEntityFilter {
                         .unwrap_or(false);
                     push!(result);
                 }
-                CompiledEntityOp::InSet { kind, set } => {
+                CompiledEntityOp::InSet { kind, set, hashed } => {
                     // O(1) HashSet::contains — built once at compile time
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
-                        .map(|candidate| set.contains(candidate.as_ref()))
+                        .map(|candidate| {
+                            set.contains(candidate.as_ref())
+                                || equals_unhashed(candidate.as_ref(), set, *hashed)
+                        })
                         .unwrap_or(false);
                     push!(result);
                 }
-                CompiledEntityOp::InBloom { kind, set, bloom } => {
+                CompiledEntityOp::InBloom {
+                    kind,
+                    set,
+                    hashed,
+                    bloom,
+                } => {
                     // Two-stage: bloom pre-filter eliminates ~99% of misses before HashSet probe.
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
@@ -847,7 +882,8 @@ impl CompiledEntityFilter {
                             let h = crate::storage::primitives::split_block_bloom::hash_value_u32(
                                 candidate.as_ref(),
                             );
-                            bloom.probe(h) && set.contains(candidate.as_ref())
+                            (bloom.probe(h) && set.contains(candidate.as_ref()))
+                                || equals_unhashed(candidate.as_ref(), set, *hashed)
                         })
                         .unwrap_or(false);
                     push!(result);
@@ -1114,6 +1150,7 @@ fn compile_into(
                 ops.push(CompiledEntityOp::InSet {
                     kind,
                     set: Arc::new(set),
+                    hashed: hashed_type(values),
                 });
             } else {
                 // Build HashSet for exact membership + SplitBlockBloom for pre-filter.
@@ -1128,6 +1165,7 @@ fn compile_into(
                 ops.push(CompiledEntityOp::InBloom {
                     kind,
                     set: Arc::new(set),
+                    hashed: hashed_type(values),
                     bloom: Arc::new(bloom),
                 });
             }

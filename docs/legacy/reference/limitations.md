@@ -168,6 +168,32 @@ RedDB v0.1 (Beta) has the following known limitations:
   7, `amount < 50` matches 100 and 200. `<`, `>`, `BETWEEN` and `ORDER BY` are also
   wrong for `MONEY`, `PORT`, `PHONE`, `SEMVER`, `LATITUDE`, `LONGITUDE`, IP
   addresses and networks. Don't use them in a `DELETE` or `UPDATE` there.
+
+  **Versions after v1.62.23** read the text as a value of the column's type, also
+  in `NOT IN`, for `ENUM` columns and in a join of two columns with different
+  types. Text without a time zone is UTC, and a date alone is its midnight. Text
+  that the type cannot hold, such as `created < 'yesterday'`, is an error. The
+  `CAST` in the table above stays right.
+
+  A plain number next to `TIMESTAMP` is always seconds. Next to `TIMESTAMPTZ`,
+  `TIMESTAMP_MS` and `DATE`, its size tells the unit: a number below
+  10,000,000,000 is seconds, a larger one milliseconds. To compare with
+  milliseconds from before 26 April 1970, use `CAST` with a date.
+
+  Still open in those versions:
+
+  - On a view or a subquery, and in `HAVING`, write a number for an `INT` or
+    `FLOAT` column without quotes, and compare `created_at` with seconds. An
+    `ENUM` column gives an error there. Put its condition into the view.
+  - A join of a `TEXT` column with a number finds only text that is written like
+    the number: `'7'`, but not `'7.0'`.
+  - A join of two `ENUM` columns compares the positions in their lists. Use it
+    only when both lists are the same.
+  - `CASE`, `EXISTS`, `MERGE` and `DELETE ... USING` give an error for many pairs
+    of different types.
+  - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
+    `DECIMAL`, `NUMERIC` and `MONEY` are right.
+  - A window function with `ORDER BY` on a `MONEY` column doesn't sort it.
 - **A `DELETE` can delete every row when it chooses its rows with a `JOIN` that has
   a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The subquery never
   runs, and there is no error. This statement deletes every user with an order,

@@ -7,7 +7,8 @@
 //! comparison methods without a `reddb-server` edge. The server's
 //! `storage::query::value_compare` module keeps a re-export shim.
 
-use crate::types::Value;
+use crate::canonical_key::value_to_canonical_key;
+use crate::types::{DataType, Value};
 use crate::value_codec::type_tag as registry_type_tag;
 use std::cmp::Ordering;
 
@@ -51,6 +52,226 @@ pub fn partial_compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 
 pub fn total_compare_values(a: &Value, b: &Value) -> Ordering {
     partial_compare_values(a, b).unwrap_or_else(|| value_type_tag(a).cmp(&value_type_tag(b)))
+}
+
+/// Order of two values by the meaning of their types, for the pairs that row
+/// conditions used to compare as text, where `9` came after `100` (B-402).
+///
+/// `None`: no rule here, the caller keeps its own. `Some(None)`: the values
+/// have no order and are not equal, such as a date and a word.
+pub fn compare_by_type(left: &Value, right: &Value) -> Option<Option<Ordering>> {
+    match (left, right) {
+        (Value::Text(text), typed) => {
+            compare_with_text(typed, text).map(|order| order.map(Ordering::reverse))
+        }
+        (typed, Value::Text(text)) => compare_with_text(typed, text),
+        _ => compare_typed(left, right),
+    }
+}
+
+/// Whether a column of this type compares with text by reading the text as a
+/// value of the type.
+fn reads_text(target: DataType) -> bool {
+    matches!(
+        target,
+        DataType::Integer
+            | DataType::UnsignedInteger
+            | DataType::BigInt
+            | DataType::Float
+            | DataType::Decimal
+            | DataType::DecimalText
+            | DataType::Money
+            | DataType::Date
+            | DataType::Time
+            | DataType::Timestamp
+            | DataType::TimestampMs
+            | DataType::Duration
+            | DataType::Temperature
+            | DataType::Semver
+            | DataType::Phone
+            | DataType::Port
+            | DataType::Ipv4
+            | DataType::Ipv6
+            | DataType::IpAddr
+            | DataType::Cidr
+            | DataType::Subnet
+            | DataType::Latitude
+            | DataType::Longitude
+    )
+}
+
+/// Read text as an INSERT into a column of this type would. Where the type
+/// would round or refuse a number or a moment, the result keeps it exact:
+/// `5.5` next to an INTEGER, noon next to a DATE.
+///
+/// Text without a time zone is UTC, and a date alone is its midnight.
+pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
+    if !reads_text(target) {
+        return None;
+    }
+    let text = text.trim();
+    let read = |target| crate::coerce::coerce(text, target, None).ok();
+    match target {
+        DataType::Timestamp | DataType::TimestampMs | DataType::Date => moment(text, target),
+        DataType::Float => read(target).filter(|value| {
+            // `NaN` and `1e999` have no place in an order.
+            matches!(value, Value::Float(number) if number.is_finite())
+        }),
+        DataType::DecimalText => read(target).or_else(|| read(DataType::Decimal)),
+        DataType::Integer
+        | DataType::UnsignedInteger
+        | DataType::BigInt
+        | DataType::Decimal
+        | DataType::Port
+        | DataType::Latitude
+        | DataType::Longitude => read(target).or_else(|| read(DataType::DecimalText)),
+        _ => read(target),
+    }
+}
+
+/// Whether a comparison of a column of this type with this text has no answer.
+pub fn is_unreadable_text(text: &str, target: DataType) -> bool {
+    // `10:00:00.5` is no TIME, but its text sorts among the others.
+    target != DataType::Time && reads_text(target) && text_as_type(text, target).is_none()
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+fn moment(text: &str, target: DataType) -> Option<Value> {
+    if target != DataType::Date {
+        // Digits are the number that the column stores.
+        if let Ok(number) = text.parse::<i64>() {
+            return Some(Value::Integer(number));
+        }
+    }
+    let ms = match crate::coerce::coerce(text, DataType::Date, None) {
+        Ok(Value::Date(days)) => i64::from(days) * DAY_MS,
+        _ => match crate::coerce::coerce(text, DataType::TimestampMs, None) {
+            Ok(Value::TimestampMs(ms)) if text.parse::<i64>().is_err() => ms,
+            _ => return None,
+        },
+    };
+    Some(match target {
+        DataType::Timestamp if ms % 1_000 == 0 => Value::Timestamp(ms / 1_000),
+        DataType::Date if ms % DAY_MS == 0 => Value::Date(i32::try_from(ms / DAY_MS).ok()?),
+        _ => Value::TimestampMs(ms),
+    })
+}
+
+fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
+    let target = typed.data_type();
+    // A plain number is also what a JSON field or an untyped column holds.
+    // Only the declared type of a column says that text next to it is a number.
+    if !reads_text(target)
+        || matches!(
+            target,
+            DataType::Integer | DataType::UnsignedInteger | DataType::BigInt | DataType::Float
+        )
+    {
+        return None;
+    }
+    match text_as_type(text, target) {
+        Some(parsed) => Some(
+            compare_typed(typed, &parsed).unwrap_or_else(|| partial_compare_values(typed, &parsed)),
+        ),
+        None if target == DataType::Time => None,
+        None => Some(None),
+    }
+}
+
+fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
+    let order = match (left, right) {
+        (Value::Money(left), Value::Money(right)) => {
+            // Without a rate, two currencies have no order.
+            let amount = |minor_units: i64, scale: u8| format!("{minor_units}e-{scale}");
+            return Some(if left.asset_code == right.asset_code {
+                compare_decimal_text(
+                    &amount(left.minor_units, left.scale),
+                    &amount(right.minor_units, right.scale),
+                )
+            } else {
+                None
+            });
+        }
+        (Value::Decimal(left), Value::Decimal(right)) => left.cmp(right),
+        (Value::Time(left), Value::Time(right)) => left.cmp(right),
+        (Value::Temperature(left), Value::Temperature(right)) => left.cmp(right),
+        (Value::Semver(left), Value::Semver(right)) => left.cmp(right),
+        (Value::Phone(left), Value::Phone(right)) => left.cmp(right),
+        (Value::Port(left), Value::Port(right)) => left.cmp(right),
+        (Value::Latitude(left), Value::Latitude(right))
+        | (Value::Longitude(left), Value::Longitude(right)) => left.cmp(right),
+        (Value::Ipv4(left), Value::Ipv4(right)) => left.cmp(right),
+        (Value::Ipv6(left), Value::Ipv6(right)) => left.cmp(right),
+        // The order of the index keys, which mix both versions.
+        (Value::IpAddr(_), Value::IpAddr(_)) => {
+            value_to_canonical_key(left)?.cmp(&value_to_canonical_key(right)?)
+        }
+        (Value::Cidr(left, left_prefix), Value::Cidr(right, right_prefix)) => {
+            (left, left_prefix).cmp(&(right, right_prefix))
+        }
+        (Value::Subnet(left, left_mask), Value::Subnet(right, right_mask)) => {
+            (left, left_mask).cmp(&(right, right_mask))
+        }
+        _ => return compare_moments(left, right).or_else(|| compare_numbers(left, right)),
+    };
+    Some(Some(order))
+}
+
+fn compare_moments(left: &Value, right: &Value) -> Option<Option<Ordering>> {
+    let is_moment = |value: &Value| {
+        matches!(
+            value,
+            Value::Timestamp(_) | Value::TimestampMs(_) | Value::Date(_)
+        )
+    };
+    if !is_moment(left) && !is_moment(right) {
+        return None;
+    }
+    Some(Some(
+        nanoseconds(left, right)?.cmp(&nanoseconds(right, left)?),
+    ))
+}
+
+/// Nanoseconds since 1970 of a moment, or of a number next to one.
+///
+/// A number has no unit. Next to a TIMESTAMP it is seconds. Next to the others
+/// its size tells the unit, as it did while both were compared as text:
+/// `created_at > NOW()` works with seconds, milliseconds and nanoseconds.
+fn nanoseconds(value: &Value, other: &Value) -> Option<i128> {
+    const SECOND: i128 = 1_000_000_000;
+    let number = match value {
+        Value::Timestamp(seconds) => return Some(i128::from(*seconds) * SECOND),
+        Value::TimestampMs(ms) => return Some(i128::from(*ms) * 1_000_000),
+        Value::Date(days) => return Some(i128::from(*days) * 86_400 * SECOND),
+        Value::Integer(number) | Value::BigInt(number) => i128::from(*number),
+        Value::UnsignedInteger(number) => i128::from(*number),
+        _ => return None,
+    };
+    let unit = match (other, number.unsigned_abs()) {
+        (Value::Timestamp(_), _) => SECOND,
+        (Value::Date(_), 0..=9_999_999) => 86_400 * SECOND,
+        // Seconds stored in a column of milliseconds, next to seconds.
+        (Value::TimestampMs(ms), 0..=99_999_999_999) if ms.unsigned_abs() < 10_000_000_000 => {
+            1_000_000
+        }
+        (_, 0..=99_999_999_999) => SECOND,
+        (_, 0..=99_999_999_999_999) => 1_000_000,
+        (_, 0..=99_999_999_999_999_999) => 1_000,
+        _ => 1,
+    };
+    Some(number * unit)
+}
+
+fn compare_numbers(left: &Value, right: &Value) -> Option<Option<Ordering>> {
+    let text = |value: &Value| match value {
+        Value::Port(number) => Some(number.to_string()),
+        Value::Latitude(micro) | Value::Longitude(micro) => {
+            Some(format_scaled_i64(i64::from(*micro), 6))
+        }
+        other => numeric_value_text(other),
+    };
+    Some(compare_decimal_text(&text(left)?, &text(right)?))
 }
 
 fn numeric_value_text(value: &Value) -> Option<String> {
@@ -347,6 +568,175 @@ mod tests {
         for (left, right, expected) in pairs {
             assert_eq!(partial_compare_values(&left, &right), Some(expected));
         }
+    }
+
+    #[test]
+    fn values_compare_by_the_meaning_of_their_types() {
+        use Ordering::*;
+        let text = |text: &str| Value::text(text);
+        let day = 20_240; // 2025-06-01
+        let seconds = 1_748_736_000;
+        for (left, right, expected) in [
+            (Value::Decimal(1_000_000), Value::Integer(50), Greater),
+            (Value::Decimal(501_000), Value::Float(50.1), Equal),
+            (Value::Decimal(-1_000_000), text("-9"), Less),
+            (Value::Decimal(1_000_000), text("100.00001"), Less),
+            (Value::DecimalText("7.0".into()), text("7"), Equal),
+            (
+                Value::money("USD", 50, 0),
+                Value::money("USD", 5_000, 2),
+                Equal,
+            ),
+            (Value::money("USD", 9, 0), text("USD 50.00"), Less),
+            (Value::Date(day), text("2025-06-01"), Equal),
+            (Value::Date(day), text("2025-06-01T12:00:00Z"), Less),
+            (Value::Timestamp(seconds), Value::Date(day), Equal),
+            (
+                Value::Timestamp(seconds),
+                text("2025-06-01T00:00:00.5Z"),
+                Less,
+            ),
+            (
+                Value::Timestamp(seconds),
+                text("2025-06-01T02:00:00+02:00"),
+                Equal,
+            ),
+            (Value::Timestamp(seconds), text("1748736000"), Equal),
+            (
+                Value::TimestampMs(seconds * 1_000),
+                text("2025-06-01"),
+                Equal,
+            ),
+            (Value::TimestampMs(-1), text("1970-01-01"), Less),
+            (Value::Semver(1_010_000), text("1.9.0"), Greater),
+            (Value::Port(443), Value::Integer(80), Greater),
+            (Value::Latitude(9_500_000), Value::Float(10.0), Less),
+            (Value::Ipv4(0x0900_0001), text("50.0.0.1"), Less),
+            (Value::Time(36_000_000), text("9:00"), Greater),
+        ] {
+            let order = compare_by_type(&left, &right);
+            assert_eq!(order, Some(Some(expected)), "{left:?} and {right:?}");
+            let order = compare_by_type(&right, &left);
+            assert_eq!(
+                order,
+                Some(Some(expected.reverse())),
+                "{right:?} and {left:?}"
+            );
+        }
+        for (left, right) in [
+            (Value::Date(day), text("yesterday")),
+            (Value::Decimal(1), text("cheap")),
+            (Value::Decimal(1), text("")),
+            (Value::money("USD", 1, 0), Value::money("BRL", 1, 0)),
+        ] {
+            assert_eq!(
+                compare_by_type(&left, &right),
+                Some(None),
+                "{left:?} and {right:?}"
+            );
+        }
+        for (left, right) in [
+            (Value::Integer(9), text("50")),
+            (Value::Time(36_000_000), text("10:00:00.5")),
+            (text("a"), text("b")),
+            (Value::Boolean(true), text("true")),
+            (Value::Null, Value::Date(day)),
+        ] {
+            assert_eq!(
+                compare_by_type(&left, &right),
+                None,
+                "{left:?} and {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_next_to_a_moment_has_the_unit_of_its_size() {
+        let now = Value::TimestampMs(1_797_992_857_367);
+        for (number, before) in [
+            (1_797_992_857, true),
+            (1_797_992_858, false),
+            (946_634_400, true),
+            (1_797_992_857_366, true),
+            (1_797_992_857_368, false),
+            (1_797_992_857_366_000_000, true),
+            (1_797_992_857_368_000_000, false),
+        ] {
+            for number in [
+                Value::Integer(number),
+                Value::UnsignedInteger(number as u64),
+            ] {
+                let order = compare_by_type(&number, &now).flatten();
+                assert_eq!(order == Some(Ordering::Less), before, "{number:?}");
+            }
+        }
+        // A column of milliseconds that holds seconds agrees with seconds.
+        assert_eq!(
+            compare_by_type(
+                &Value::TimestampMs(1_748_736_000),
+                &Value::Integer(1_750_000_000)
+            ),
+            Some(Some(Ordering::Less))
+        );
+        // A small number next to a date is a day.
+        for (number, order) in [(20_239, Ordering::Less), (1_748_736_001, Ordering::Greater)] {
+            assert_eq!(
+                compare_by_type(&Value::Integer(number), &Value::Date(20_240)),
+                Some(Some(order))
+            );
+        }
+    }
+
+    #[test]
+    fn text_is_read_as_the_type_of_the_column() {
+        for (text, target, expected) in [
+            (
+                "2025-06-01",
+                DataType::Timestamp,
+                Value::Timestamp(1_748_736_000),
+            ),
+            (
+                "2025-06-01 00:00:00.25",
+                DataType::Timestamp,
+                Value::TimestampMs(1_748_736_000_250),
+            ),
+            (
+                "2025-06-01",
+                DataType::TimestampMs,
+                Value::TimestampMs(1_748_736_000_000),
+            ),
+            ("2025-06-01T00:00:00Z", DataType::Date, Value::Date(20_240)),
+            (
+                "2025-06-01T12:00:00Z",
+                DataType::Date,
+                Value::TimestampMs(1_748_779_200_000),
+            ),
+            (" 50 ", DataType::Integer, Value::Integer(50)),
+            ("5.5", DataType::Integer, Value::DecimalText("5.5".into())),
+            (
+                "0.00001",
+                DataType::Decimal,
+                Value::DecimalText("0.00001".into()),
+            ),
+        ] {
+            assert_eq!(
+                text_as_type(text, target),
+                Some(expected),
+                "{text} as {target}"
+            );
+            assert!(!is_unreadable_text(text, target), "{text} as {target}");
+        }
+        for (text, target) in [
+            ("yesterday", DataType::Timestamp),
+            ("20250601", DataType::Date),
+            ("many", DataType::Integer),
+            ("NaN", DataType::Float),
+            ("50", DataType::Money),
+        ] {
+            assert!(is_unreadable_text(text, target), "{text} as {target}");
+        }
+        assert!(!is_unreadable_text("10:00:00.5", DataType::Time));
+        assert!(!is_unreadable_text("anything", DataType::Text));
     }
 
     #[test]

@@ -4049,3 +4049,392 @@ fn a_write_that_compares_with_null_changes_nothing() {
     assert_eq!(rows()[0], (1, Some(10)));
     assert!(rows().iter().all(|(id, _)| *id != 2));
 }
+
+/// Dates, decimals and money were compared as text, where `9` comes after
+/// `100` and every day of the 1700000000s before `2025` (B-402).
+#[test]
+fn a_column_compares_by_the_meaning_of_its_type() {
+    // The type, five values in order, and spellings of the third.
+    let types: &[(&str, [&str; 5], &[&str])] = &[
+        (
+            "DECIMAL",
+            ["-100.5", "-9", "50", "100", "2000.5"],
+            &["50", "50.0", "'50'", "'50.00'"],
+        ),
+        (
+            "NUMERIC(10, 2)",
+            ["-100.5", "-9", "0.1", "100", "2000.5"],
+            &["0.1", "'0.10'"],
+        ),
+        (
+            "DECIMAL_TEXT",
+            [
+                "'-100.5'",
+                "'-9'",
+                "'50.0'",
+                "'100'",
+                "'1000000000000000000000.5'",
+            ],
+            &["50", "'50'", "'50.00'"],
+        ),
+        (
+            "MONEY",
+            [
+                "'USD -100.5'",
+                "'USD 9'",
+                "'USD 50'",
+                "'USD 100'",
+                "'USD 2000.5'",
+            ],
+            &["'USD 50'", "'50.00 USD'"],
+        ),
+        (
+            "INT",
+            ["-100", "-9", "50", "100", "2000"],
+            &["50", "'50'", "'50.0'"],
+        ),
+        (
+            "FLOAT",
+            ["-100.5", "-9.5", "50.5", "100.5", "2000.5"],
+            &["50.5", "'50.5'"],
+        ),
+        (
+            "DATE",
+            [
+                "'1969-12-20'",
+                "'1999-12-31'",
+                "'2025-06-01'",
+                "'2025-06-02'",
+                "'2031-01-01'",
+            ],
+            &["'2025-06-01'", "'2025-06-01T00:00:00Z'"],
+        ),
+        (
+            "TIMESTAMP",
+            [
+                "'1969-12-20 10:00:00'",
+                "'1999-12-31 10:00:00'",
+                "'2025-06-01 00:00:00'",
+                "'2025-06-02 00:00:01'",
+                "'2031-01-01 00:00:00'",
+            ],
+            &[
+                "'2025-06-01'",
+                "'2025-06-01 00:00:00'",
+                "'2025-06-01T02:00:00+02:00'",
+                "1748736000",
+            ],
+        ),
+        (
+            "TIMESTAMPTZ",
+            [
+                "'1969-12-20 10:00:00'",
+                "'1999-12-31 10:00:00'",
+                "'2025-06-01 00:00:00'",
+                "'2025-06-01 00:00:00.001'",
+                "'2031-01-01 00:00:00'",
+            ],
+            &[
+                "'2025-06-01'",
+                "'2025-06-01T00:00:00.000Z'",
+                "1748736000000",
+                "1748736000",
+            ],
+        ),
+    ];
+    let conditions = |middle: &str, values: &[&str; 5]| -> Vec<(String, Vec<i64>)> {
+        let (first, fourth) = (values[0], values[3]);
+        let list = vec![middle; 10].join(", ");
+        vec![
+            (format!("v < {middle}"), vec![0, 1]),
+            (format!("v <= {middle}"), vec![0, 1, 2]),
+            (format!("v > {middle}"), vec![3, 4]),
+            (format!("v >= {middle}"), vec![2, 3, 4]),
+            (format!("v = {middle}"), vec![2]),
+            (format!("v <> {middle}"), vec![0, 1, 3, 4]),
+            (format!("{middle} < v"), vec![3, 4]),
+            (format!("NOT (v >= {middle})"), vec![0, 1]),
+            (format!("v BETWEEN {middle} AND {fourth}"), vec![2, 3]),
+            (format!("v IN ({middle}, {first})"), vec![0, 2]),
+            (format!("v NOT IN ({middle}, {first})"), vec![1, 3, 4]),
+            (format!("v IN ({list})"), vec![2]),
+        ]
+    };
+    fn run(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+    fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
+        (0..result.result.records.len())
+            .map(|row| int_at(result, row, "id"))
+            .collect()
+    }
+    fn fill(rt: &RedDBRuntime, table: &str, values: &[&str; 5]) {
+        let rows: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(id, value)| format!("({id}, {value}, 0)"))
+            .collect();
+        let rows = rows.join(", ");
+        run(
+            rt,
+            &format!("INSERT INTO {table} (id, v, hit) VALUES {rows}"),
+        );
+    }
+
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    for (position, (kind, values, spellings)) in types.iter().enumerate() {
+        let t = format!("t{position}");
+        run(
+            &rt,
+            &format!("CREATE TABLE {t} (id INT PRIMARY KEY, v {kind}, hit INT)"),
+        );
+        fill(&rt, &t, values);
+        for (condition, expected) in spellings.iter().flat_map(|text| conditions(text, values)) {
+            let what = format!("{kind}: {condition}");
+            let select = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+            assert_eq!(ids(&run(&rt, &select)), expected, "{what}");
+            let count = run(
+                &rt,
+                &format!("SELECT COUNT(*) AS n FROM {t} WHERE {condition}"),
+            );
+            assert_eq!(
+                uint_at(&count, 0, "n"),
+                expected.len() as u64,
+                "COUNT {what}"
+            );
+
+            run(&rt, &format!("UPDATE {t} SET hit = 1 WHERE {condition}"));
+            let hit = format!("SELECT id FROM {t} WHERE hit = 1 ORDER BY id");
+            assert_eq!(ids(&run(&rt, &hit)), expected, "UPDATE {what}");
+            run(&rt, &format!("DELETE FROM {t} WHERE {condition}"));
+            let left: Vec<i64> = (0..5).filter(|id| !expected.contains(id)).collect();
+            let all = format!("SELECT id FROM {t} ORDER BY id");
+            assert_eq!(ids(&run(&rt, &all)), left, "DELETE {what}");
+            run(&rt, &format!("DELETE FROM {t}"));
+            fill(&rt, &t, values);
+        }
+
+        for (sql, expected) in [
+            (
+                format!("SELECT id FROM {t} ORDER BY v DESC"),
+                vec![4, 3, 2, 1, 0],
+            ),
+            (format!("SELECT id FROM {t} ORDER BY v LIMIT 2"), vec![0, 1]),
+            (
+                format!("SELECT id FROM {t} WHERE v = (SELECT MIN(v) FROM {t})"),
+                vec![0],
+            ),
+            (
+                format!("SELECT id FROM {t} WHERE v = (SELECT MAX(v) FROM {t})"),
+                vec![4],
+            ),
+        ] {
+            assert_eq!(ids(&run(&rt, &sql)), expected, "{kind}: {sql}");
+        }
+        run(
+            &rt,
+            &format!("UPDATE {t} SET hit = 2 ORDER BY v DESC LIMIT 1"),
+        );
+        let hit = format!("SELECT id FROM {t} WHERE hit = 2");
+        assert_eq!(ids(&run(&rt, &hit)), [4], "{kind}: UPDATE with ORDER BY");
+
+        let middle = spellings[0];
+        for (id, value) in values.iter().enumerate() {
+            run(
+                &rt,
+                &format!(
+                    "INSERT INTO {t} (id, v, hit) VALUES ({id}, {value}, 0) \
+                     ON CONFLICT (id) DO UPDATE SET hit = 3 WHERE {t}.v < {middle}"
+                ),
+            );
+        }
+        let hit = format!("SELECT id FROM {t} WHERE hit = 3 ORDER BY id");
+        assert_eq!(ids(&run(&rt, &hit)), [0, 1], "{kind}: ON CONFLICT WHERE");
+
+        // The value arrives as text from a driver.
+        let text = Value::text(middle.trim_matches('\''));
+        for (condition, expected) in [("v < $1", vec![0, 1]), ("NOT (v < $1)", vec![2, 3, 4])] {
+            let result = rt
+                .execute_query_with_params(
+                    &format!("SELECT id FROM {t} WHERE {condition} ORDER BY id"),
+                    std::slice::from_ref(&text),
+                )
+                .unwrap_or_else(|error| panic!("{kind} {condition}: {error}"));
+            assert_eq!(ids(&result), expected, "{kind}: {condition}");
+        }
+        let result = rt
+            .execute_query_with_params(&format!("DELETE FROM {t} WHERE v > $1"), &[text])
+            .unwrap_or_else(|error| panic!("{kind} DELETE with $1: {error}"));
+        assert_eq!(result.affected_rows, 2, "{kind}: DELETE with $1");
+    }
+
+    // The same reads with an index, and again after a restart.
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("types.rdb");
+    let boot =
+        || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime boots");
+    let mut rt = boot();
+    for (position, (kind, values, _)) in types.iter().enumerate() {
+        let t = format!("t{position}");
+        run(
+            &rt,
+            &format!("CREATE TABLE {t} (id INT, v {kind}, hit INT)"),
+        );
+        for (id, value) in values.iter().enumerate() {
+            run(
+                &rt,
+                &format!("INSERT INTO {t} (id, v, hit) VALUES ({id}, {value}, 0)"),
+            );
+        }
+        run(&rt, &format!("INSERT INTO {t} (id) VALUES (9)"));
+        if !kind.starts_with("DECIMAL_TEXT") && !kind.starts_with("MONEY") {
+            run(&rt, &format!("CREATE INDEX i{position} ON {t} (v)"));
+        }
+    }
+    for state in ["before", "after"] {
+        if state == "after" {
+            rt.checkpoint().expect("checkpoint");
+            drop(rt);
+            rt = boot();
+        }
+        for (position, (kind, values, spellings)) in types.iter().enumerate() {
+            for text in *spellings {
+                for (condition, expected) in conditions(text, values) {
+                    // The row without a value is no part of this test.
+                    let sql = format!(
+                        "SELECT id FROM t{position} WHERE v IS NOT NULL AND {condition} ORDER BY id"
+                    );
+                    assert_eq!(
+                        ids(&run(&rt, &sql)),
+                        expected,
+                        "{state}, {kind}: {condition}"
+                    );
+                    if !condition.contains("NOT") && !condition.contains("<>") {
+                        let sql =
+                            format!("SELECT id FROM t{position} WHERE {condition} ORDER BY id");
+                        assert_eq!(
+                            ids(&run(&rt, &sql)),
+                            expected,
+                            "{state}, {kind}: {condition}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn text_that_is_no_value_of_the_column_type_is_refused() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE orders (id INT PRIMARY KEY, created TIMESTAMP, price DECIMAL, n INT)");
+    run("INSERT INTO orders (id, created, price, n) VALUES (1, '2025-01-01 00:00:00', 9, 1)");
+    let count = || uint_at(&run("SELECT COUNT(*) AS n FROM orders WHERE n = 1"), 0, "n");
+    for condition in [
+        "created < 'yesterday'",
+        "NOT (created >= 'yesterday')",
+        "'yesterday' > created",
+        "id = 1 AND created <> 'yesterday'",
+        "created IN ('2025-01-01', 'soon')",
+        "created BETWEEN '2025-01-01' AND 'soon'",
+        "NOT (price = 'cheap')",
+        "n < 'many'",
+    ] {
+        for sql in [
+            format!("DELETE FROM orders WHERE {condition}"),
+            format!("UPDATE orders SET n = 2 WHERE {condition}"),
+        ] {
+            let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+            assert_eq!(count(), 1, "{sql}");
+        }
+    }
+    for sql in [
+        "DELETE FROM orders WHERE NOT (created > $1)",
+        "SELECT id FROM orders WHERE created > $1",
+        "INSERT INTO orders (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 2 WHERE orders.created < $1",
+    ] {
+        let error = rt
+            .execute_query_with_params(sql, &[Value::text("yesterday")])
+            .expect_err(sql)
+            .to_string();
+        assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+        assert_eq!(count(), 1, "{sql}");
+    }
+    // Nothing equals the text, and a read may say so.
+    let result = run("SELECT id FROM orders WHERE created = 'yesterday'");
+    assert!(result.result.records.is_empty());
+}
+
+#[test]
+fn built_in_times_compare_with_dates() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let found = |sql: &str| run(sql).result.records.len();
+    run("CREATE TABLE events (id INT)");
+    run("INSERT INTO events (id) VALUES (1)");
+    run("CREATE GRAPH nodes");
+    run("INSERT INTO nodes NODE (label, id) VALUES ('n', 1)");
+    for name in ["events", "nodes"] {
+        for (condition, expected) in [
+            ("created_at > '2025-06-01'", 1),
+            ("created_at > '2025-06-01T00:00:00.123Z'", 1),
+            ("created_at < '2025-06-01'", 0),
+            ("created_at > 1748736000", 1),
+            ("created_at > NOW() - INTERVAL '1 day'", 1),
+            ("created_at < NOW() - INTERVAL '1 day'", 0),
+            ("rcreated_at < CAST('2025-06-01' AS DATE)", 0),
+        ] {
+            let sql = format!("SELECT id FROM {name} WHERE {condition}");
+            assert_eq!(found(&sql), expected, "{sql}");
+        }
+    }
+    let deleted = run("DELETE FROM events WHERE created_at < '2025-06-01'");
+    assert_eq!(deleted.affected_rows, 0);
+
+    run("CREATE HYPERTABLE samples TIME_COLUMN ts CHUNK_INTERVAL '1d'");
+    for (id, ts) in [
+        (1, "1577836800000000000"),
+        (2, "1735689600000000000"),
+        (3, "1893456000000000000"),
+    ] {
+        run(&format!("INSERT INTO samples (id, ts) VALUES ({id}, {ts})"));
+    }
+    for (condition, expected) in [
+        ("ts < '2025-06-01'", 2),
+        ("ts > '2025-06-01'", 1),
+        ("ts BETWEEN '2024-01-01' AND '2025-06-01'", 1),
+        ("ts < 1748736000000000000", 2),
+    ] {
+        let sql = format!("SELECT id FROM samples WHERE {condition}");
+        assert_eq!(found(&sql), expected, "{sql}");
+    }
+}
+
+/// Without a rate, one currency is neither more nor less than another.
+#[test]
+fn money_in_another_currency_has_no_order() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE prices (id INT, price MONEY)");
+    run("INSERT INTO prices (id, price) VALUES \
+         (1, 'BRL 500'), (2, 'USD 9'), (3, 'USD 100'), (4, 'BRL 9'), (5, 'EUR 7')");
+    let deleted = run("DELETE FROM prices WHERE price < 'USD 50'");
+    assert_eq!(deleted.affected_rows, 1);
+    let result = run("SELECT id FROM prices ORDER BY price");
+    let ids: Vec<i64> = (0..result.result.records.len())
+        .map(|row| int_at(&result, row, "id"))
+        .collect();
+    assert_eq!(ids, [4, 1, 5, 3]);
+}

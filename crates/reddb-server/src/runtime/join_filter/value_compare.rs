@@ -71,6 +71,15 @@ pub(in crate::runtime) fn try_compare_runtime_values(
     };
     Ok(reddb_engine::query::runtime::values::compare_runtime_values(&left, &right, op, &Some))
 }
+/// The order that `ORDER BY`, `MIN` and `MAX` use.
+pub(in crate::runtime) fn runtime_sort_cmp(left: &Value, right: &Value) -> Option<Ordering> {
+    reddb_engine::query::runtime::values::runtime_sort_cmp(
+        left,
+        right,
+        &crate::runtime::execution_context::secret_query_input,
+    )
+}
+#[cfg(test)]
 pub(in crate::runtime) fn runtime_partial_cmp(left: &Value, right: &Value) -> Option<Ordering> {
     reddb_engine::query::runtime::values::runtime_partial_cmp(
         left,

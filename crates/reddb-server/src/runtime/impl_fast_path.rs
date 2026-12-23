@@ -1611,13 +1611,7 @@ fn compare_values_ordering(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::UnsignedInteger(x), Value::UnsignedInteger(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.cmp(y),
         _ => {
-            if crate::runtime::join_filter::compare_runtime_values(a, b, CompareOp::Lt) {
-                std::cmp::Ordering::Less
-            } else if crate::runtime::join_filter::compare_runtime_values(a, b, CompareOp::Gt) {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
+            crate::runtime::join_filter::runtime_sort_cmp(a, b).unwrap_or(std::cmp::Ordering::Equal)
         }
     }
 }
