@@ -66,10 +66,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   | In the select list | Answer | Right |
   |---|---|---|
+  | `'+5511999990000'` (a phone number) | 5511999990000 | `+5511999990000` |
   | `'007'`, also in `CASE`, `COALESCE` and as a parameter | 7 | `007` |
   | `''` | `NULL` | empty text |
   | `'1e3'` | 1000 | `1e3` |
-  | `'+5'` | 5 | `+5` |
   | `'1.50'` | 1.5 | `1.50` |
   | `n / 2.0`, with `n` = 5 in an `INT` column | 2 | 2.5 |
   | `10.0 / n`, with `n` = 4 | 2 | 2.5 |
@@ -77,11 +77,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | `AVG(n / 2.0)`, with 1, 2 and 4 | 1 | 1.1667 |
   | `n / $1`, with 2.0 as the parameter and `n` = 5 | 2 | 2.5 |
 
-  So `INSERT INTO c (id, code) SELECT id, '007' FROM t` stores `7`, with `''` it stores
-  `NULL`, and with `n / 2.0` it stores the number without its fraction.
+  So `INSERT INTO c (id, phone) SELECT id, '+5511999990000' FROM t` stores the number
+  without its `+`. With `''` it stores `NULL`, and with `n / 2.0` the number loses its
+  fraction.
 
   **Text:** `CAST('007' AS TEXT)` doesn't help. Add a space at the end and remove it with
-  `TRIM`: `TRIM('007 ')`, or `TRIM(' ')` for empty text. `INSERT ... VALUES` and
+  `TRIM`: `TRIM('+5511999990000 ')`, or `TRIM(' ')` for empty text. `INSERT ... VALUES` and
   `UPDATE c SET code = '007' WHERE id = 1` store the text right without this.
 
   **Numbers:** write `CAST(n AS FLOAT) / 2` or `n * 0.5`. Inside `SUM` and `AVG`, both
