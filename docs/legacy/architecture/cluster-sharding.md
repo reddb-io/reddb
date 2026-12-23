@@ -372,6 +372,10 @@ export REDDB_SUPERVISOR_LEASE_WINDOW_MS=1100 REDDB_CLUSTER_FAILOVER_MS=2000
 export REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS=1600 REDDB_SUPERVISOR_ELECTION_JITTER_MS=300
 ```
 
+The separate stateless router doesn't work with `REDDB_CLUSTER_VOTERS` yet. Send
+requests directly to the members. See the
+[known issues](../reference/limitations.md#known-issues).
+
 Voters also store data. Use an odd number of at least three, on different
 hosts, sufficient for the initial RF. A worker contributes to range replication
 according to placement and never changes the voting majority. Disk IDs are
