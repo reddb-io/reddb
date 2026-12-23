@@ -47,6 +47,11 @@ steps are needed before the import:
 After the import, insert a row with an `email` that already exists. The server must
 refuse it.
 
+**Will the new database have replicas?** Import the rows first, and then start the replicas
+with empty folders. A replica that was already connected doesn't get the imported rows, and
+there is no error. The new database must also be
+[created by a primary](../reference/limitations.md#known-issues), not by `red restore`.
+
 > [!WARNING]
 > **The dump doesn't contain users, rights, row policies, masks, tenancy or views, and
 > `SHOW CREATE TABLE` doesn't show masks, tenancy or row policies either.** Create them
