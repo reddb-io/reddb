@@ -2241,6 +2241,8 @@ mod hash_candidate_memory;
 #[cfg(test)]
 mod index_intersection_memory;
 #[cfg(test)]
+mod index_limit_tests;
+#[cfg(test)]
 mod index_order_tests;
 pub mod integrity_tombstone;
 mod join_filter;

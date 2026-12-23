@@ -314,6 +314,21 @@ when `id` has a `BTREE` or `UNIQUE` index.
   table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
+- **Up to v1.62.23, `LIMIT` can return too few rows, or none.** There is no error,
+  and it only happens without `ORDER BY`. There are two cases:
+  - After a `DELETE`, the deleted rows can still count towards the `LIMIT`
+    (v1.61.0 to v1.62.23). `SELECT id FROM jobs WHERE n >= 0 LIMIT 10` with a
+    `BTREE` or `UNIQUE` index on `n` can then return nothing, although rows are
+    left. It doesn't happen every time.
+  - At least two conditions use an index and there is one more condition
+    (measured in v1.51.1 to v1.62.23):
+    `SELECT id FROM t WHERE a > 1 AND b < 2990 AND c = 3 LIMIT 10` with an index
+    on `a` and one on `b`. With a two-column index made by
+    `CREATE INDEX CONCURRENTLY`, one more condition is enough, and a `SELECT`,
+    `UPDATE` or `DELETE` can stop after 200,000 rows.
+
+  Until you upgrade, add `ORDER BY`, such as `ORDER BY id LIMIT 10`, and use
+  `CREATE INDEX` without `CONCURRENTLY` for two or more columns.
 - **The server can stop while several connections read at the same time**
   (v1.62.21 to v1.62.23). It ends with `query buffer released once` in the log.
   The cause is a wrong check in the memory accounting, not a memory error. It
@@ -421,6 +436,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- **A `LEFT`, `RIGHT` or `FULL JOIN` can leave out rows when a table has a row
+  policy** (measured in v1.62.23). The rows without a match are missing, and there
+  is no error. The same happens when only one of the tables is a `TENANT BY` table.
+  Two `TENANT BY` tables with the same tenant column gave the right rows in our
+  test. No hidden row is shown. To get the missing rows, run a second statement:
+
+  ```sql
+  SELECT o.id FROM orders o
+  WHERE o.customer_id NOT IN (SELECT id FROM customers WHERE id IS NOT NULL)
+  ```
+
+  We didn't test this statement with orders whose `customer_id` is empty.
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a

@@ -17,13 +17,13 @@ use std::sync::Arc;
 
 use crate::runtime::mvcc::entity_visible_under_current_snapshot;
 use crate::runtime::query_exec::{
-    evaluate_entity_filter_result_with_db, extract_entity_id_from_filter, try_hash_eq_lookup,
-    try_sorted_index_lookup, CompiledEntityFilter,
+    evaluate_entity_filter_result_with_db, extract_entity_id_from_filter, hash_miss_answers_filter,
+    lookup_stopped_too_early, try_hash_eq_lookup, try_sorted_index_lookup, CompiledEntityFilter,
 };
 use crate::runtime::RedDBRuntime;
 use crate::storage::unified::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_rql::ast::{Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource};
-use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
+use reddb_types::{value_to_canonical_key, CanonicalKey, DataType, Value};
 
 use crate::runtime::memory_buffers::{BinaryQueryResponse, GrowingQueryBuffer};
 mod buffer;
@@ -265,7 +265,14 @@ pub(super) fn execute_direct_scan(
         let ids = match try_sorted_index_lookup(filter, tq.table.as_str(), idx_store, index_limit) {
             Ok(Some(ids)) => ids,
             Ok(None) => match try_hash_eq_lookup(filter, tq.table.as_str(), idx_store) {
-                Ok(ids) => ids?,
+                Ok(ids) => {
+                    let ids = ids?;
+                    // The key of `7` is not the key of a stored `7.0`.
+                    if ids.is_empty() && !hash_miss_answers_filter(&db, &tq.table, filter) {
+                        return None;
+                    }
+                    ids
+                }
                 Err(error) => {
                     return Some(build_legacy_error_frame(error.to_string().as_bytes()).into())
                 }
@@ -315,6 +322,14 @@ pub(super) fn execute_direct_scan(
         // on a rejected predicate/read, never that partial result or a retry.
         if let Some(error) = predicate_error.or_else(|| scan.err().map(crate::RedDBError::from)) {
             return Some(build_legacy_error_frame(error.to_string().as_bytes()).into());
+        }
+        // Deleted rows can fill the LIMIT of the lookup. The standard path
+        // then looks up every candidate.
+        if !body.failed()
+            && index_limit
+                .is_some_and(|limit| lookup_stopped_too_early(ids.len(), limit, row_count as usize))
+        {
+            return None;
         }
     } else {
         // ── Unfiltered LIMIT path ─────────────────────────────────
@@ -668,6 +683,11 @@ fn execute_simple_hash_eq_select(
 ) -> Option<BinaryQueryResponse> {
     let idx_store = runtime.index_store_ref();
     let idx = idx_store.find_hash_index_for_column(&parsed.table, &parsed.filter_column)?;
+    // Key and row check below are those of an INTEGER. A BIGINT or a FLOAT also
+    // holds the value, so the standard path answers for other types.
+    if !stores_integers(runtime, &parsed.table, &parsed.filter_column) {
+        return None;
+    }
     let key = parsed.value.to_le_bytes();
     let ids = match idx_store.hash_lookup(&parsed.table, idx.hash_lookup_name().as_ref(), &key) {
         Ok(ids) => ids,
@@ -683,6 +703,18 @@ fn execute_simple_hash_eq_select(
             expected: parsed.value,
         }
     })
+}
+
+fn stores_integers(runtime: &RedDBRuntime, table: &str, column: &str) -> bool {
+    let Some(contract) = runtime.db().collection_contract_arc(table) else {
+        return false;
+    };
+    contract
+        .declared_columns
+        .iter()
+        .find(|declared| declared.name == column)
+        .and_then(|declared| reddb_types::knowledge::resolve_type_name(&declared.data_type))
+        .is_some_and(|ty| matches!(ty, DataType::Integer | DataType::UnsignedInteger))
 }
 
 fn execute_simple_between_select(
@@ -1872,6 +1904,61 @@ mod tests {
 
         assert_eq!(cols, vec!["id", "name"]);
         assert_eq!(nrows, 0);
+    }
+
+    /// The rows of the direct path, or of the standard path it leaves the query to.
+    fn answered_rows(rt: &RedDBRuntime, sql: &str) -> u32 {
+        match try_handle_query_binary_direct(rt, sql) {
+            Some(response) => decode_wire_header(&response).1,
+            None => rt.execute_query(sql).unwrap().result.records.len() as u32,
+        }
+    }
+
+    #[test]
+    fn b410_a_number_finds_columns_of_another_type_through_an_index() {
+        let rt = mk_runtime();
+        for (ty, seven) in [
+            ("INT", "7"),
+            ("BIGINT", "7"),
+            ("FLOAT", "7.0"),
+            ("TIMESTAMP", "7"),
+            ("DATE", "'1970-01-08'"),
+        ] {
+            for index in ["HASH", "BTREE"] {
+                let table = format!("t_{ty}_{index}").to_lowercase();
+                for sql in [
+                    format!("CREATE TABLE {table} (id INT, c {ty})"),
+                    format!("INSERT INTO {table} (id, c) VALUES (1, {seven}), (2, NULL)"),
+                    format!("CREATE INDEX ix_{table} ON {table} (c) USING {index}"),
+                ] {
+                    rt.execute_query(&sql).unwrap();
+                }
+                for tail in ["", " LIMIT 5"] {
+                    let sql = format!("SELECT id FROM {table} WHERE c = 7{tail}");
+                    assert_eq!(answered_rows(&rt, &sql), 1, "{sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b410_deleted_rows_do_not_count_towards_the_limit() {
+        let rt = mk_runtime();
+        rt.execute_query("CREATE TABLE jobs (id INT, n INT)")
+            .unwrap();
+        let rows: Vec<String> = (0..100).map(|i| format!("({i}, {i})")).collect();
+        rt.execute_query(&format!(
+            "INSERT INTO jobs (id, n) VALUES {}",
+            rows.join(", ")
+        ))
+        .unwrap();
+        rt.execute_query("CREATE INDEX ix_jobs_n ON jobs (n) USING BTREE")
+            .unwrap();
+        rt.execute_query("DELETE FROM jobs WHERE id < 50").unwrap();
+        for (condition, right) in [("n >= 0", 10), ("n BETWEEN 45 AND 52", 3)] {
+            let sql = format!("SELECT id FROM jobs WHERE {condition} LIMIT 10");
+            assert_eq!(answered_rows(&rt, &sql), right, "{sql}");
+        }
     }
 
     #[test]

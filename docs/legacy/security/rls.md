@@ -215,6 +215,10 @@ point. [Serverless WAL archive and RPO](../deployment/serverless.md#wal-archive-
   the proposed row before publication. For a state transition such as
   `ready` to `claimed`, authorize both states and select the source state
   in the query. There is no separate `WITH CHECK` clause yet.
+- A `LEFT`, `RIGHT` or `FULL JOIN` with a table that has a policy can leave out the
+  rows without a match. See the
+  [known issues](../reference/limitations.md#known-issues) for a second statement
+  that finds them.
 - `BYPASSRLS` privilege for admin users is planned.
 
 ## See also
