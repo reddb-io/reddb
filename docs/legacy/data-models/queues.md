@@ -629,7 +629,7 @@ ALTER TABLE jobs ENABLE TENANCY ON (payload.tenant)
 ```
 
 Or write [row policies](../security/rls.md) for its messages with
-`CREATE POLICY ... ON MESSAGES OF jobs` and enable them with
+`CREATE POLICY ... ON jobs` and enable them with
 `ALTER TABLE jobs ENABLE ROW LEVEL SECURITY`.
 
 Every queue command then acts only on messages that the logged-in user may see:
