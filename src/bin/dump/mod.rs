@@ -2,6 +2,7 @@
 //! lines that `red restore` reads back.
 
 mod definitions;
+mod secrets;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -25,6 +26,7 @@ use reddb_types::Value;
 
 pub(super) use definitions::{Contents, KIND as DEFINITIONS_KIND};
 use definitions::{Definitions, KEY as DEFINITIONS_KEY};
+pub(super) use secrets::{Found as FoundSecrets, Secrets};
 
 #[derive(Default)]
 pub(super) struct Summary {
@@ -32,8 +34,8 @@ pub(super) struct Summary {
     pub(super) rows: usize,
     pub(super) collections: usize,
     pub(super) secret_keys: usize,
-    /// Passwords and secrets that were written as `***`.
-    pub(super) masked: usize,
+    /// Passwords and secrets that aren't in the dump.
+    pub(super) secrets: usize,
     pub(super) not_included: Vec<String>,
 }
 
@@ -274,10 +276,8 @@ fn export(
                     let fields = row
                         .iter_fields()
                         .map(|(name, value)| {
-                            if matches!(value, Value::Password(_) | Value::Secret(_)) {
-                                summary.masked += 1;
-                            }
                             let value = encode_value(value, enum_variants(contract.as_ref(), name));
+                            summary.secrets += secrets::marks(&value);
                             (name.to_string(), value)
                         })
                         .collect::<Map<_, _>>();
@@ -429,6 +429,7 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
         JsonValue::Object([(tag.to_string(), value)].into_iter().collect())
     };
     match value {
+        Value::Password(_) | Value::Secret(_) => secrets::mark(),
         Value::Blob(bytes) => tagged("$bytes", JsonValue::String(Base64::Standard.encode(bytes))),
         // JSON has no such numbers, and one would replace the whole line by `null`.
         Value::Float(number) if !number.is_finite() => {
@@ -466,8 +467,11 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
     }
 }
 
-/// The opposite of `encode_value`, for `red restore`.
+/// The opposite of `encode_value`, for `red restore`. A secret is `NULL`.
 pub(super) fn decode_value(value: &JsonValue) -> Result<Value, String> {
+    if secrets::is_mark(value) {
+        return Ok(Value::Null);
+    }
     if let JsonValue::Object(map) = value {
         if let (1, Some(JsonValue::Array(items))) = (map.len(), map.get("$array")) {
             let items = items.iter().map(decode_value).collect::<Result<_, _>>()?;
@@ -513,6 +517,21 @@ mod tests {
         }
         let nan = decode_value(&encode_value(&Value::Float(f64::NAN), &[]));
         assert!(matches!(nan, Ok(Value::Float(number)) if number.is_nan()));
+    }
+
+    #[test]
+    fn a_secret_is_only_marked_and_comes_back_empty() {
+        let secret = || Value::Secret(b"hidden".to_vec());
+        let password = Value::Password("hash".to_string());
+        let value = Value::Array(vec![Value::text("***"), secret(), password]);
+        let line = encode_value(&value, &[]);
+        assert_eq!(secrets::marks(&line), 2);
+        let line = line.to_string_compact();
+        assert!(!line.contains("hidden") && !line.contains("hash"), "{line}");
+        let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
+        let empty = Value::Array(vec![Value::text("***"), Value::Null, Value::Null]);
+        assert_eq!(decode_value(&json), Ok(empty));
+        assert_eq!(decode_value(&encode_value(&secret(), &[])), Ok(Value::Null));
     }
 
     #[test]
