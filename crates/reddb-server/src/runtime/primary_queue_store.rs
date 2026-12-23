@@ -854,13 +854,21 @@ impl PrimaryQueueStore {
             && super::vcs_queue::runtime(store.as_ref()).is_none()
     }
 
+    // The `ensure_*_seeded` functions read the queue and keep the result. Both
+    // happen under the publication fence. Otherwise a push or an ACK that was
+    // published between the two would be missing from the result, and a FANOUT
+    // group would skip those messages for good (B-515).
     fn ensure_pending_seeded(&self, queue: &str) {
         let hot = self.runtime.queue_hot_index();
         if hot.is_pending_seeded(queue) {
             return;
         }
-        let mut seed = super::queue_hot_index::PendingSeed::default();
         let store = self.store();
+        let _publication = store.vault_publication_lock.lock();
+        if hot.is_pending_seeded(queue) {
+            return;
+        }
+        let mut seed = super::queue_hot_index::PendingSeed::default();
         let use_disk_index =
             store.config().resident_memory_bytes_max.is_some() && store.pager().is_some();
         if use_disk_index {
@@ -976,6 +984,10 @@ impl PrimaryQueueStore {
     fn ensure_ready_seeded(&self, queue: &str) {
         let store = self.store();
         let hot = self.runtime.queue_hot_index();
+        if hot.is_ready_seeded(store.as_ref(), queue) {
+            return;
+        }
+        let _publication = store.vault_publication_lock.lock();
         if hot.is_ready_seeded(store.as_ref(), queue) {
             return;
         }
@@ -1795,6 +1807,10 @@ impl PrimaryQueueStore {
     fn ensure_volatile_seeded(&self, queue: &str) {
         let store = self.store();
         let volatile = self.runtime.queue_hot_index().volatile();
+        if volatile.is_seeded(store.as_ref(), queue) {
+            return;
+        }
+        let _publication = store.vault_publication_lock.lock();
         if volatile.is_seeded(store.as_ref(), queue) {
             return;
         }
@@ -6356,6 +6372,59 @@ mod tests {
             g2_rec.result.records[0].get("payload"),
             Some(&Value::text("vf-01"))
         );
+    }
+
+    #[test]
+    fn first_read_of_a_queue_waits_for_writes_in_progress() {
+        for (kind, durability) in [
+            ("FANOUT", "VOLATILE"),
+            ("FANOUT", "DURABLE"),
+            ("WORK", "VOLATILE"),
+            ("WORK", "DURABLE"),
+        ] {
+            let rt = boot();
+            rt.execute_query(&format!(
+                "CREATE QUEUE first_read {kind} LEASE_DURABILITY {durability}"
+            ))
+            .expect("create");
+            rt.execute_query("QUEUE GROUP CREATE first_read g")
+                .expect("group");
+            for index in 0..20 {
+                push(&rt, "first_read", &format!("before-{index}"));
+            }
+            // The state right after a start.
+            let hot = rt.queue_hot_index();
+            hot.invalidate_queue("first_read");
+            let store = rt.db().store();
+            let publication = store.vault_publication_lock.lock();
+            let reader = {
+                let rt = rt.clone();
+                std::thread::spawn(move || {
+                    rt.execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
+                        .expect("read")
+                        .result
+                        .records
+                        .len()
+                })
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !hot.is_pending_seeded("first_read")
+                    && !hot.is_ready_seeded(store.as_ref(), "first_read")
+                    && !hot.volatile().is_seeded(store.as_ref(), "first_read"),
+                "{kind} {durability}: the lists were loaded during a write"
+            );
+            push(&rt, "first_read", "during");
+            drop(publication);
+            let mut seen = reader.join().expect("reader");
+            seen += rt
+                .execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
+                .expect("read the rest")
+                .result
+                .records
+                .len();
+            assert_eq!(seen, 21, "{kind} {durability}");
+        }
     }
 
     #[test]
