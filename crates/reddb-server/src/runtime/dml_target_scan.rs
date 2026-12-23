@@ -292,7 +292,7 @@ impl<'a> DmlTargetScan<'a> {
                 };
                 let candidates = match candidates {
                     None if self.limit.is_none() => {
-                        index_store.paged_btree_wide_lookup(self.table, filter)?
+                        index_store.paged_btree_wide_lookup(self.table, filter, None)?
                     }
                     candidates => candidates,
                 };
@@ -761,11 +761,11 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Vec::new());
         };
         let mut ids = Vec::with_capacity(entity_ids.len());
-        let mut visit = |entity: crate::storage::UnifiedEntity| -> RedDBResult<bool> {
+        let mut visit = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
             super::query_budget::charge(1)?;
-            if self.visible_candidate(&entity)
-                && self.matches_update_target(&entity)
-                && self.matches_filter(&entity, compiled_filter)?
+            if self.visible_candidate(entity)
+                && self.matches_update_target(entity)
+                && self.matches_filter(entity, compiled_filter)?
             {
                 ids.push(entity.id);
                 if self.limit.is_some_and(|limit| ids.len() >= limit) {
@@ -777,19 +777,28 @@ impl<'a> DmlTargetScan<'a> {
         if manager.has_backing() {
             // Decode only the current candidate, including when LIMIT stops
             // before a later unreadable row. The callback owns no manager lock.
-            for id in entity_ids {
-                if let Some(entity) = manager.try_get(*id, usize::MAX)? {
-                    if !visit(entity)? {
-                        break;
-                    }
+            let mut failure = None;
+            let mut next = |_, entity: &crate::storage::UnifiedEntity| match visit(entity) {
+                Ok(more) => more,
+                Err(error) => {
+                    failure = Some(error);
+                    false
                 }
+            };
+            if entity_ids.is_sorted() {
+                manager.try_for_each_sorted_id(entity_ids, usize::MAX, &mut next)?;
+            } else {
+                manager.try_for_each_id(entity_ids, usize::MAX, &mut next)?;
+            }
+            if let Some(error) = failure {
+                return Err(error);
             }
         } else {
             // Retain the resident batched-fetch fast path, with a bounded
             // number of row copies at a time.
             'batches: for batch in entity_ids.chunks(1024) {
                 for entity in manager.get_many(batch).into_iter().flatten() {
-                    if !visit(entity)? {
+                    if !visit(&entity)? {
                         break 'batches;
                     }
                 }
