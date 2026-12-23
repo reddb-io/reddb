@@ -3470,7 +3470,9 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         node_links: Vec::new(),
         vector_links: Vec::new(),
     };
-    let output = match crate::application::EntityUseCases::new(runtime).create_row(input) {
+    let (created, post_lsn) = runtime
+        .with_commit_lsn(|| crate::application::EntityUseCases::new(runtime).create_row(input));
+    let output = match created {
         Ok(output) => output,
         Err(error) => {
             return build_error_frame_lossy(
@@ -3484,7 +3486,6 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     // autocommit inserts, mirror the other wire mutation paths and enforce
     // the configured replication acknowledgement policy before replying.
     if runtime.current_xid().is_none() {
-        let post_lsn = runtime.replication_commit_lsn();
         if let Err(error) = runtime.enforce_commit_policy(post_lsn) {
             return build_error_frame_lossy(frame.correlation_id, &error.to_string());
         }

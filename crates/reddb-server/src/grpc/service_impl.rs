@@ -3092,9 +3092,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_row_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_row_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3104,10 +3104,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_row_typed_reply(&rt, request))
-                .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_row_typed_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3117,9 +3116,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_node_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_node_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3129,9 +3128,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_edge_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_edge_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3141,9 +3140,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_vector_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_vector_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3153,9 +3152,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || create_document_reply(&rt, request))
-            .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_document_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3165,9 +3164,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || create_kv_reply(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || create_kv_reply(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3180,9 +3179,9 @@ impl RedDb for GrpcRuntime {
         // Running it directly inside an async fn would block the Tokio worker thread,
         // starving other concurrent requests under high write concurrency.
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || bulk_create_rows_fast(&rt, request))
-            .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_create_rows_fast(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3192,9 +3191,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<proto::BulkInsertReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply =
-            grpc_spawn_blocking(&self.runtime, move || bulk_insert_binary(&rt, request)).await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_insert_binary(&rt, request))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3260,17 +3259,17 @@ impl RedDb for GrpcRuntime {
 
         let runtime = self.runtime.clone();
         let key = idempotency_key.clone();
-        let outcome = grpc_spawn_blocking(&self.runtime, move || {
-            crate::server::handlers_entity::process_batch_insert(
-                &runtime,
-                &collection,
-                &rows,
-                key.as_deref(),
-            )
-        })
-        .await?;
+        let outcome = self
+            .replicated_write(move || {
+                Ok(crate::server::handlers_entity::process_batch_insert(
+                    &runtime,
+                    &collection,
+                    &rows,
+                    key.as_deref(),
+                ))
+            })
+            .await?;
 
-        self.enforce_commit_policy_after_write()?;
         grpc_batch_outcome_to_reply(outcome)
     }
 
@@ -3280,11 +3279,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<BulkEntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_node_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_create_reply(&rt, request, create_node_reply))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3294,11 +3291,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<BulkEntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_edge_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_create_reply(&rt, request, create_edge_reply))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3308,11 +3303,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<BulkEntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_vector_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_create_reply(&rt, request, create_vector_reply))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3322,11 +3315,9 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<BulkEntityReply>, Status> {
         let request = request.into_inner();
         let rt = self.clone();
-        let reply = grpc_spawn_blocking(&self.runtime, move || {
-            bulk_create_reply(&rt, request, create_document_reply)
-        })
-        .await??;
-        self.enforce_commit_policy_after_write()?;
+        let reply = self
+            .replicated_write(move || bulk_create_reply(&rt, request, create_document_reply))
+            .await?;
         Ok(Response::new(reply))
     }
 
@@ -3463,21 +3454,23 @@ impl RedDb for GrpcRuntime {
         let request = request.into_inner();
         let rt = self.clone();
         let request_id = request.id;
-        let output = grpc_spawn_blocking(&self.runtime, move || {
-            rt.entity_use_cases().delete(DeleteEntityInput {
-                collection: request.collection,
-                id: EntityId::new(request.id),
-            })
+        self.replicated_write(move || {
+            let output = rt
+                .entity_use_cases()
+                .delete(DeleteEntityInput {
+                    collection: request.collection,
+                    id: EntityId::new(request.id),
+                })
+                .map_err(entity_error_to_status)?;
+            if !output.deleted {
+                return Err(Status::not_found(format!(
+                    "entity not found: {}",
+                    request_id
+                )));
+            }
+            Ok(())
         })
-        .await?
-        .map_err(entity_error_to_status)?;
-        if !output.deleted {
-            return Err(Status::not_found(format!(
-                "entity not found: {}",
-                request_id
-            )));
-        }
-        self.enforce_commit_policy_after_write()?;
+        .await?;
         Ok(Response::new(OperationReply {
             ok: true,
             message: format!("entity {request_id} deleted"),

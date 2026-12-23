@@ -147,17 +147,20 @@ impl GrpcRuntime {
     /// ack window is mapped to `Status::deadline_exceeded` so
     /// clients map it to a retry.
     ///
-    /// Each create_* / update / delete RPC calls this right before
-    /// building its `Response::new(reply)`. The post_lsn is the
-    /// CDC current LSN at call time — which is the LSN of the
-    /// just-completed write because the runtime advances it
-    /// synchronously inside the storage path.
-    pub(crate) fn enforce_commit_policy_after_write(&self) -> Result<(), Status> {
-        let post_lsn = self.runtime.replication_commit_lsn();
+    /// Each create_* / update / delete RPC runs its write in here, so that
+    /// post_lsn is the LSN of that write and not of another connection's.
+    pub(crate) async fn replicated_write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let runtime = self.runtime.clone();
+        let (result, post_lsn) =
+            grpc_spawn_blocking(&self.runtime, move || runtime.with_commit_lsn(write)).await?;
+        let reply = result?;
         self.runtime
             .enforce_commit_policy(post_lsn)
-            .map(|_| ())
-            .map_err(|err| Status::deadline_exceeded(err.to_string()))
+            .map_err(|err| Status::deadline_exceeded(err.to_string()))?;
+        Ok(reply)
     }
 
     pub(crate) fn start_graph_analytics_job(
