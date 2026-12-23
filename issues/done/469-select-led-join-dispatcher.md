@@ -39,5 +39,5 @@ None - can start immediately.
 Verification:
 
 - `rustfmt crates/reddb-server/src/runtime/query_exec.rs crates/reddb-server/src/runtime/query_exec/join.rs crates/reddb-server/src/runtime/join_filter.rs crates/reddb-server/src/storage/query/parser/table.rs crates/reddb-server/src/storage/query/parser/join.rs crates/reddb-server/src/storage/query/parser/tests.rs crates/reddb-server/src/storage/query/sql.rs crates/reddb-server/tests/runtime_query_behavior.rs`
-- `CARGO_TARGET_DIR=/home/cyber/.cache/cargo-target-469 cargo test --locked -p reddb-io-server select_led -- --nocapture`
-- `CARGO_TARGET_DIR=/home/cyber/.cache/cargo-target-469 cargo test --locked -p reddb-io-server join -- --nocapture`
+- `CARGO_TARGET_DIR=/home/user/.cache/cargo-target-469 cargo test --locked -p reddb-io-server select_led -- --nocapture`
+- `CARGO_TARGET_DIR=/home/user/.cache/cargo-target-469 cargo test --locked -p reddb-io-server join -- --nocapture`

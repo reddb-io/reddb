@@ -191,7 +191,7 @@ pins the release. Official Sync installs the kits and styles in `vendor/ds` and 
 their hashes in `design-system.receipt.json`. See [the docs guide](../../docs/README.md#design-system)
 for the upgrade and composition conventions.
 
-The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.21/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
+The composition follows the DS's red-ui query editor reference:
 a compact application frame, local artifact panel, line-numbered CodeField,
 results under the editor, and a runtime status bar. ApplicationShell owns the main
 landmark and skip navigation; Navbar owns product navigation. On narrow containers,
