@@ -196,6 +196,114 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
     }
 }
 
+/// Rows on disk and rows in memory, and readers while the index is created.
+#[test]
+fn an_index_answers_right_for_rows_that_were_on_disk() {
+    for indexes in PLACES {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("cold.rdb");
+        let kinds = [
+            ("btree", "INDEX", ""),
+            ("unique", "UNIQUE INDEX", ""),
+            ("hash", "INDEX", "USING HASH"),
+            ("concurrently", "INDEX CONCURRENTLY", ""),
+        ];
+        let runtime = open(&path, indexes);
+        run(&runtime, "CREATE TABLE wanted (v INTEGER)");
+        run(
+            &runtime,
+            "INSERT INTO wanted (v) VALUES (0), (50), (70), (5000)",
+        );
+        for (name, _, _) in kinds {
+            both(
+                &runtime,
+                name,
+                "CREATE TABLE {t} (id INTEGER, v INTEGER, g INTEGER)",
+            );
+            insert(&runtime, name, 0..6);
+        }
+        runtime.checkpoint().expect("checkpoint");
+        drop(runtime);
+
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        for (name, index, method) in kinds {
+            insert(&runtime, name, 6..8);
+            let reader = runtime.clone();
+            *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
+                let reader = reader.clone();
+                std::thread::spawn(move || assert_same(&reader, name, "during CREATE INDEX"))
+                    .join()
+                    .expect("reader");
+            }));
+            run(
+                &runtime,
+                &format!("CREATE {index} i_{name} ON x_{name} (v) {method}"),
+            );
+            *runtime.index_store_ref().before_build.lock() = None;
+            assert_same(&runtime, name, "after CREATE INDEX");
+            insert(&runtime, name, 8..10);
+            for sql in [
+                "UPDATE {t} SET v = 5000 WHERE id = 1",
+                "DELETE FROM {t} WHERE v IN (0, 20, 60)",
+                "UPDATE {t} SET g = 7 WHERE v > 65",
+            ] {
+                both(&runtime, name, sql);
+                assert_same(&runtime, name, sql);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
+    for indexes in PLACES {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("replaced.rdb");
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(&runtime, "CREATE TABLE wanted (v INTEGER)");
+        run(&runtime, "INSERT INTO wanted (v) VALUES (0), (50), (5000)");
+        let mut names = Vec::new();
+        for (old, first) in [
+            ("btree", "CREATE INDEX i ON {t} (v)"),
+            ("concurrently", "CREATE INDEX CONCURRENTLY i ON {t} (v)"),
+            ("unique", "CREATE UNIQUE INDEX i ON {t} (v)"),
+        ] {
+            for (new, second) in [
+                ("column", "CREATE INDEX i ON {t} (g)"),
+                ("columns", "CREATE INDEX i ON {t} (g, v)"),
+                ("hash", "CREATE INDEX i ON {t} (v) USING HASH"),
+                ("bitmap", "CREATE INDEX i ON {t} (g) USING BITMAP"),
+                ("same", "CREATE INDEX i ON {t} (v)"),
+            ] {
+                let name = format!("{old}_{new}");
+                both(
+                    &runtime,
+                    &name,
+                    "CREATE TABLE {t} (id INTEGER, v INTEGER, g INTEGER)",
+                );
+                insert(&runtime, &name, 0..4);
+                for sql in [first, second] {
+                    run(&runtime, &sql.replace("{t}", &format!("x_{name}")));
+                }
+                insert(&runtime, &name, 4..8);
+                both(&runtime, &name, "UPDATE {t} SET v = 5000 WHERE id = 1");
+                both(&runtime, &name, "DELETE FROM {t} WHERE id = 0");
+                assert_same(&runtime, &name, "after the writes");
+                names.push(name);
+            }
+        }
+        runtime.checkpoint().expect("checkpoint");
+        drop(runtime);
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        for name in &names {
+            assert_same(&runtime, name, "after a restart");
+        }
+    }
+}
+
 #[test]
 fn an_index_answers_right_after_a_commit_and_a_rollback() {
     for indexes in PLACES {

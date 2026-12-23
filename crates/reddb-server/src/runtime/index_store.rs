@@ -3995,11 +3995,7 @@ impl IndexStore {
         }
         let is_document = self.is_document_collection(collection);
         let col = columns.first().map(|s| s.as_str()).unwrap_or("");
-        if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
-            return Err(
-                "document path indexes currently support a single indexed column".to_string(),
-            );
-        }
+        check_path_columns(columns)?;
 
         match method {
             IndexMethodKind::Cron => {
@@ -6495,6 +6491,14 @@ fn value_to_bytes_len(value: &Value) -> u64 {
 /// no key, because a NULL never equals anything and so cannot conflict.
 pub(crate) fn hash_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
     hash_index_key_for_entity(columns, fields, false, EntityId::new(0))
+}
+
+/// An index on several columns cannot reach into documents.
+pub(super) fn check_path_columns(columns: &[String]) -> Result<(), String> {
+    if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
+        return Err("document path indexes currently support a single indexed column".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn hash_index_key_for_entity(
