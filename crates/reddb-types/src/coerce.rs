@@ -497,6 +497,32 @@ pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
     Ok(Value::Json(json.to_string_compact().into_bytes()))
 }
 
+/// A list that is written in a statement, such as `[1, {"a": 2}]`, as JSON.
+/// `None`: JSON has no such value.
+pub fn list_to_sql_json(items: &[Value]) -> Option<Value> {
+    fn json(value: &Value) -> Option<crate::json::Value> {
+        use crate::json::Value as Json;
+        Some(match value {
+            Value::Null => Json::Null,
+            Value::Boolean(value) => Json::Bool(*value),
+            Value::Integer(value) | Value::BigInt(value) => Json::Integer(*value),
+            Value::UnsignedInteger(value) => match i64::try_from(*value) {
+                Ok(value) => Json::Integer(value),
+                Err(_) => Json::Decimal(value.to_string()),
+            },
+            Value::Float(value) if value.is_finite() => Json::Number(*value),
+            Value::DecimalText(value) => Json::Decimal(value.clone()),
+            Value::Text(value) => Json::String(value.to_string()),
+            Value::Json(bytes) => crate::json::from_slice(bytes).ok()?,
+            Value::Array(items) => Json::Array(items.iter().map(json).collect::<Option<_>>()?),
+            _ => return None,
+        })
+    }
+    let items = items.iter().map(json).collect::<Option<_>>()?;
+    let text = crate::json::Value::Array(items).to_string_compact_limited(usize::MAX)?;
+    Some(Value::Json(text.into_bytes()))
+}
+
 pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
     let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
     let datetime = pieces
@@ -930,6 +956,35 @@ mod tests {
             "[1e39]",
         ] {
             assert!(coerce(input, DataType::Vector, None).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_written_list_becomes_exact_json() {
+        let list = [
+            Value::Integer(9_007_199_254_740_993),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(0.1),
+            Value::DecimalText("0.12345678901234567890".into()),
+            Value::text("a \"b\""),
+            Value::Boolean(true),
+            Value::Null,
+            Value::Json(br#"{"a":[1]}"#.to_vec()),
+            Value::Array(vec![Value::Integer(1), Value::Array(vec![])]),
+        ];
+        let text = r#"[9007199254740993,18446744073709551615,0.1,0.12345678901234567890,"a \"b\"",true,null,{"a":[1]},[1,[]]]"#;
+        assert_eq!(
+            list_to_sql_json(&list),
+            Some(Value::Json(text.as_bytes().to_vec()))
+        );
+        assert_eq!(cast_text_to_sql_json(text).ok(), list_to_sql_json(&list));
+        for other in [
+            Value::Secret(b"x".to_vec()),
+            Value::Password("x".into()),
+            Value::Float(f64::NAN),
+            Value::Vector(vec![1.0]),
+        ] {
+            assert_eq!(list_to_sql_json(&[Value::Array(vec![other])]), None);
         }
     }
 

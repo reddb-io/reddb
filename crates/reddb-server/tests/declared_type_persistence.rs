@@ -212,3 +212,42 @@ fn a_vector_column_accepts_a_written_list() {
         assert_eq!(rows.result.records[0].get("v"), Some(&vector), "{cast}");
     }
 }
+
+#[test]
+fn a_json_column_accepts_a_written_list() {
+    let db = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| db.execute_query(sql);
+    run("CREATE TABLE t (id INT, j JSON)").expect("create");
+    let lists = [
+        "[1, 2]",
+        "[]",
+        r#"[{"a": 1}, "x", null, true, [0.5, 9007199254740993]]"#,
+    ];
+    let read = |column: &str| {
+        let rows = run(&format!("SELECT {column} FROM t")).expect("rows");
+        rows.result.records[0].get(column).cloned().expect("value")
+    };
+    for list in lists {
+        run("DELETE FROM t").expect("empty");
+        run(&format!(
+            "INSERT INTO t (id, j) VALUES (1, JSON_PARSE('{list}'))"
+        ))
+        .expect(list);
+        let expected = read("j");
+        assert!(matches!(expected, Value::Json(_)), "{list}: {expected:?}");
+        for sql in [
+            format!("UPDATE t SET j = {list}"),
+            format!("INSERT INTO t (id, j) VALUES (1, {list})"),
+            format!("INSERT INTO t (id, j) SELECT 1, {list}"),
+        ] {
+            if sql.starts_with("UPDATE") {
+                run("UPDATE t SET j = NULL").expect("clear");
+            } else {
+                run("DELETE FROM t").expect("empty");
+            }
+            run(&sql).expect(&sql);
+            assert_eq!(read("j"), expected, "{sql}");
+        }
+    }
+    assert!(run("INSERT INTO t (id, j) VALUES (2, '[1, 2]')").is_err());
+}

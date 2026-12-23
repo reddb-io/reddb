@@ -1139,6 +1139,11 @@ fn normalize_contract_value(
                 &value.display_string(),
             );
         }
+        (DataType::Json, Value::Array(items)) => {
+            if let Some(json) = reddb_types::coerce::list_to_sql_json(items) {
+                return Ok(json);
+            }
+        }
         _ => {}
     }
 
