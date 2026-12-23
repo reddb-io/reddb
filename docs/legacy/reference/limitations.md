@@ -445,6 +445,28 @@ when `id` has a `BTREE` or `UNIQUE` index.
   instead. If you already renamed `a` to `b`, copy the values:
   `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
   whose `b` was set to `NULL` after the rename.
+- **`ALTER TABLE ... DROP COLUMN` does not remove the values** (measured in
+  v1.62.23). The existing rows keep them, and everyone who may read the table can
+  still see them with `SELECT *` or by the old name. `VACUUM`, `VACUUM FULL`, a
+  restart and `red compact` don't change that. A new column with the same name
+  shows the old values again.
+
+  To remove the values, empty the column too. This also works if you dropped it
+  long ago:
+
+  ```sql
+  UPDATE users SET phone = NULL;
+  ALTER TABLE users DROP COLUMN phone;
+  VACUUM users;
+  ```
+
+  After the `UPDATE`, queries no longer show the values, but they can stay in the
+  database file until the `VACUUM`. Two places still keep them:
+  - **Backups** from before. Delete those yourself.
+  - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
+    they stay in the file, also after `VACUUM FULL` and `red compact`. To remove
+    them, run `ALTER TABLE users SET VERSIONED = false` before the steps above.
+    **The table then loses its history.**
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.

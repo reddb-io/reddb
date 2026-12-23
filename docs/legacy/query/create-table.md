@@ -189,7 +189,8 @@ Modify an existing table schema:
 -- Add a column
 ALTER TABLE users ADD COLUMN phone Phone
 
--- Drop a column
+-- Drop a column. Existing rows keep its values, and queries can still read
+-- them: see "Known Issues" in reference/limitations.md
 ALTER TABLE users DROP COLUMN phone
 
 -- Rename a column. Existing rows keep their values under the old name and

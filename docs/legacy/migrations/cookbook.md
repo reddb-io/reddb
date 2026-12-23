@@ -59,6 +59,10 @@ APPLY MIGRATION drop_user_name;
 reconstructed from `display_name` alone (users who wrote to `user_name`
 after the backfill would be lost on revert).
 
+`DROP COLUMN` alone does not remove the old values from the rows. If they must
+be gone, follow the steps in
+[Known Issues](../reference/limitations.md#known-issues).
+
 ---
 
 ## Add a NOT NULL column with a backfill
