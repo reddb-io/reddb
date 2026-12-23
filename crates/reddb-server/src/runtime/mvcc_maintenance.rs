@@ -401,7 +401,10 @@ mod tests {
                 .unwrap();
             // What the periodic worker does between two statements.
             let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
+            let (t, mut ticks) = (std::time::Instant::now(), 0);
+            for x in &crate::storage::unified::store::RECLAIM_D { x.store(0, std::sync::atomic::Ordering::Relaxed); }
             for _ in 0..10_000 {
+                ticks += 1;
                 store
                     .reclaim_mvcc_tick(
                         &mut cursor,
@@ -415,6 +418,8 @@ mod tests {
                     break;
                 }
             }
+            eprintln!("B516 statement {statement} ticks {ticks} ms {} waits {} left {} [count us, slices, open us, try_get us, rows, delete us, deletes] {:?}",
+                t.elapsed().as_millis(), cursor.waits_for_checkpoint(), manager.count() - rows, crate::storage::unified::store::RECLAIM_D);
             assert!(cursor.finished(), "the pass over the table did not end");
         }
         let left = manager.count() - rows;

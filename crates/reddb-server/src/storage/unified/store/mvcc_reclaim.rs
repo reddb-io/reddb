@@ -126,6 +126,10 @@ mod slice_test_hooks {
     }
 }
 
+pub(crate) static D: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+fn d(i: usize, t: std::time::Instant) { D[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
+fn n(i: usize) { D[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
 impl UnifiedStore {
     pub(crate) fn mvcc_reclaim_cursor(&self, collection: String) -> Option<MvccReclaimCursor> {
         let manager = self.get_collection(&collection)?;
@@ -430,8 +434,10 @@ impl UnifiedStore {
                 publication.unlock_fair();
                 break;
             }
+            let t0 = std::time::Instant::now();
             let allowance =
                 self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
+            d(0, t0); n(1);
             if allowance == 0 {
                 // The pass ends here: the caller moves on to the next collection
                 // and comes back to this one after the checkpoint.
@@ -499,6 +505,7 @@ impl UnifiedStore {
                 let after = (previous_visibility == Some(true))
                     .then_some(cursor.cold_after.as_deref())
                     .flatten();
+                let t1 = std::time::Instant::now();
                 let mut inventory = if let Some(index) =
                     self.count_visibility_cursor(&cursor.collection, &manager, after)?
                 {
@@ -534,6 +541,7 @@ impl UnifiedStore {
                     cursor.cold_is_visibility = Some(false);
                     ColdInventory::Payloads(native)
                 };
+                d(2, t1);
                 let mut projection = [0; SECONDARY_KEY_BYTES_MAX];
                 while scan_left > 0
                     && reclaim.len() < slice_reclaim_budget
@@ -590,7 +598,10 @@ impl UnifiedStore {
                     if candidate {
                         // Positions inventory a possibly superseded generation. Only
                         // the current base/overlay can authorize physical reclamation.
-                        if let Some(entity) = manager.try_get(id, read_limit)? {
+                        let t2 = std::time::Instant::now();
+                        let got = manager.try_get(id, read_limit)?;
+                        d(3, t2); n(4);
+                        if let Some(entity) = got {
                             decoded_bytes = decoded_bytes.saturating_add(
                                 crate::storage::unified::memory_size::entity_bytes(&entity),
                             );
@@ -617,6 +628,7 @@ impl UnifiedStore {
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
                 reclaim.dedup();
+                let t3 = std::time::Instant::now();
                 let before = self.mutations_since_checkpoint(&cursor.collection);
                 let reclaimed = self
                     .delete_batch_between_walks(&cursor.collection, &reclaim)?
@@ -624,6 +636,7 @@ impl UnifiedStore {
                 self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
+                d(5, t3); n(6);
             }
 
             #[cfg(test)]
