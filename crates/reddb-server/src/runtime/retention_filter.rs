@@ -19,7 +19,9 @@
 //! covered.
 //!
 //! Column resolution order:
-//!   1. `WITH timestamps = true` → `created_at` (unix-ms).
+//!   1. `WITH timestamps = true` → `created_at` (unix-ms). A row that does
+//!      not store the column, such as an event in a stream, shows the time
+//!      of its envelope instead, in unix seconds.
 //!   2. First declared column with a temporal `data_type`
 //!      (`TIMESTAMP`, `TIMESTAMPMS`, `DATETIME`, `DATE`).
 
@@ -52,7 +54,8 @@ pub(super) fn retained_rows(
         // because the SELECT projection elided it) are left in
         // place — slice 1 is intentionally permissive here.
         match record.get(&ts_column) {
-            Some(value) => value_as_unix_ms(value)
+            Some(value) => envelope_as_unix_ms(&ts_column, value)
+                .or_else(|| value_as_unix_ms(value))
                 .map(|ts| (ts as u128) >= cutoff)
                 .unwrap_or(true),
             None => true,
@@ -108,6 +111,22 @@ fn is_temporal_data_type(data_type: &str) -> bool {
         data_type.to_ascii_uppercase().as_str(),
         "TIMESTAMP" | "TIMESTAMPMS" | "TIMESTAMP_MS" | "DATETIME" | "DATE"
     )
+}
+
+/// The time of the entity envelope, which is in seconds. The engine writes
+/// both this and a stored automatic timestamp as `UnsignedInteger`; the stored
+/// one is in milliseconds and never this small. Like the sweeper, use the end
+/// of the second, so that a row is not hidden before it can be deleted.
+fn envelope_as_unix_ms(column: &str, value: &Value) -> Option<i64> {
+    const FIRST_STORED_MS: u64 = 100_000_000_000;
+    match value {
+        Value::UnsignedInteger(seconds)
+            if matches!(column, "created_at" | "updated_at") && *seconds < FIRST_STORED_MS =>
+        {
+            Some(*seconds as i64 * 1_000 + 999)
+        }
+        _ => None,
+    }
 }
 
 fn value_as_unix_ms(value: &Value) -> Option<i64> {
@@ -244,6 +263,49 @@ mod tests {
             .records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
+    }
+
+    #[test]
+    fn a_stream_shows_the_events_that_carry_no_time_of_their_own() {
+        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE COLLECTION clicks KIND stream",
+            "INSERT INTO clicks (page) VALUES ('a'), ('b')",
+            "ALTER COLLECTION clicks SET RETENTION 7 d",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let rows = |sql: &str| runtime.execute_query(sql).unwrap().result.records.len();
+        assert_eq!(rows("SELECT * FROM clicks"), 2);
+        assert_eq!(rows("SELECT page FROM clicks"), 2);
+        assert_eq!(rows("SELECT page FROM clicks WHERE page = 'a'"), 1);
+        assert_eq!(rows("SELECT page FROM clicks ORDER BY page"), 2);
+
+        // They still expire: the sweeper deletes them once they are too old.
+        let later = super::current_unix_ms() as u64 + 8 * 86_400_000;
+        runtime.sweep_retention_tick_at(64, later);
+        runtime
+            .execute_query("ALTER COLLECTION clicks UNSET RETENTION")
+            .unwrap();
+        assert_eq!(rows("SELECT * FROM clicks"), 0);
+    }
+
+    #[test]
+    fn the_envelope_time_is_read_in_seconds() {
+        let contract = base_contract();
+        let now = current_unix_ms() as u64;
+        let record =
+            |value| UnifiedRecord::with_schema(Arc::new(vec![sys_key_created_at()]), vec![value]);
+        let mut records = vec![
+            record(Value::UnsignedInteger((now - 10_000) / 1_000)),
+            record(Value::UnsignedInteger(now - 10_000)),
+            record(Value::UnsignedInteger((now - 120_000) / 1_000)),
+            record(Value::UnsignedInteger(now - 120_000)),
+        ];
+        apply(&mut records, Some(&contract));
+        assert_eq!(records.len(), 2);
     }
 
     fn base_contract() -> CollectionContract {
