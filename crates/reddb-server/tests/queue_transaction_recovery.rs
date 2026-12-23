@@ -618,7 +618,18 @@ fn rollback_puts_deliveries_back(primary: bool) {
         }
         let both = |rt: &RedDBRuntime, name: &str| {
             let mut all = stored(rt, name);
-            all.extend(stored(rt, &format!("{name}_to")));
+            // A MOVE that was rolled back leaves its copies as rows that
+            // nobody sees, like a rolled-back INSERT.
+            let target = format!("{name}_to");
+            all.extend(
+                stored(rt, &target)
+                    .into_iter()
+                    .filter(|row| !row.contains("QueueMessage(")),
+            );
+            for queue in [name, target.as_str()] {
+                let seen = (messages(rt, queue), in_work(rt, queue), length(rt, queue));
+                all.push(format!("{queue} shows {seen:?}"));
+            }
             all
         };
         let mut expected = Vec::new();
