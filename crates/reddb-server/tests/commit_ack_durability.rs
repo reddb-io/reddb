@@ -198,7 +198,7 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
 fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
     use reddb_wire::redwire::{
         build_auth_response_anonymous_payload, build_client_hello_frame, build_request_frame,
-        encode_frame, read_frame_async, REDWIRE_MAGIC,
+        read_frame_async, write_frame_async, REDWIRE_MAGIC,
     };
     use tokio::io::AsyncWriteExt;
 
@@ -232,12 +232,12 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
                 (&hello, MessageKind::HelloAck),
                 (&login, MessageKind::AuthOk),
             ] {
-                client.write_all(&encode_frame(frame)).await.expect("send");
+                write_frame_async(&mut client, frame).await.expect("send");
                 let reply = read_frame_async(&mut client).await.expect("reply");
                 assert_eq!(reply.kind, expected);
             }
             for frame in frames {
-                client.write_all(&encode_frame(frame)).await.expect("send");
+                write_frame_async(&mut client, frame).await.expect("send");
             }
             let last = frames.last().expect("a frame").correlation_id;
             loop {
@@ -291,8 +291,9 @@ fn ack_frame(runtime: &RedDBRuntime) -> Frame {
 fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
     use reddb_wire::legacy::WireValue;
     use reddb_wire::redwire::{
-        build_request_frame, encode_bulk_stream_rows_payload, encode_bulk_stream_start_payload,
-        encode_queue_push, BinaryQueuePayload, BinaryQueueSide, FrameBuilder, QueuePushRequest,
+        build_request_frame, build_stream_frame, encode_bulk_stream_rows_payload,
+        encode_bulk_stream_start_payload, encode_queue_push, BinaryQueuePayload, BinaryQueueSide,
+        QueuePushRequest,
     };
 
     let frame = |id, kind, payload: Vec<u8>| build_request_frame(id, kind, payload).expect("frame");
@@ -301,12 +302,7 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
         vec![frame(3, MessageKind::BulkInsert, payload)]
     };
     let stream = |id, kind, json: &str| {
-        FrameBuilder::request(id)
-            .kind(kind)
-            .stream_id(5)
-            .payload(json.as_bytes().to_vec())
-            .build()
-            .expect("stream frame")
+        build_stream_frame(id, 5, kind, json.as_bytes().to_vec()).expect("stream frame")
     };
     let inserted = runtime
         .execute_query("INSERT INTO commits (id) VALUES (9) RETURNING rid")
