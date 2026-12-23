@@ -116,6 +116,8 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 `regulated` doesn't turn on the login. Add `--vault --require-auth`, then create the first
 administrator with `POST /auth/bootstrap` before you open the port to others. Keep the
 `certificate` from the answer: you need it at every later start.
+**Create the administrator before you stop the server for the first time.** If you
+stopped a new server too early and its next start is refused, start it with a new, empty data folder.
 `REDDB_USERNAME` and `REDDB_PASSWORD` have no effect with this preset.
 
 ```bash
