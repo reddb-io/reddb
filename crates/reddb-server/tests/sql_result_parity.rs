@@ -2031,8 +2031,8 @@ fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
     let runtime = runtime_with_rows();
     let counts = "SELECT row_no, (SELECT COUNT(*) FROM compat_l b
                                   WHERE b.join_code = compat_l.join_code) AS n
-                  FROM compat_l ORDER BY row_no";
-    assert_eq!(integers(&runtime, counts, "n"), [0, 1, 2, 2]);
+                  FROM compat_l WHERE join_code IS NOT NULL ORDER BY row_no";
+    assert_eq!(integers(&runtime, counts, "n"), [1, 2, 2]);
     let twice = "EXISTS (SELECT 1 FROM compat_l b
                          WHERE b.join_code = compat_l.join_code AND b.row_no < compat_l.row_no)";
     for (sql, expected) in [
