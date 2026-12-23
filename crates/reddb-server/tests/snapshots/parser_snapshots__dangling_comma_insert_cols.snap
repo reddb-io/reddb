@@ -4,4 +4,4 @@ expression: "fmt_parse_error(\"INSERT INTO t (a, b,) VALUES (1, 2)\")"
 ---
 input: "INSERT INTO t (a, b,) VALUES (1, 2)"
 kind:  Syntax
-error: Parse error at 1:21: Unexpected token: ) (expected: identifier or type name)
+error: Parse error at 1:21: Unexpected token: ) (expected: identifier or field name)

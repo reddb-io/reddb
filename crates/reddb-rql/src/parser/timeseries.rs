@@ -201,7 +201,7 @@ impl<'a> Parser<'a> {
                 let unit = self.parse_duration_unit()?;
                 window_ms = Some((value * unit) as u64);
             } else if self.consume_ident_ci("TIME_FIELD")? {
-                time_field = Some(self.expect_ident_or_keyword()?);
+                time_field = Some(self.parse_field_ref_segment()?);
             } else {
                 break;
             }
