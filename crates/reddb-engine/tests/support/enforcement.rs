@@ -23,6 +23,7 @@ pub const CASES: &[(&str, fn())] = &[
         "contract_write_models_and_vector_dimensions",
         models_and_vector_dimensions,
     ),
+    ("contract_write_vector_column_length", vector_column_length),
     (
         "contract_write_ttl_overrides_and_bounds",
         ttl_overrides_and_bounds,
@@ -362,6 +363,91 @@ fn models_and_vector_dimensions() {
         enforcer.ensure_vector_dimension(2),
         Err(ContractError::Query(_))
     ));
+}
+
+/// `VECTOR(n)` refuses a new vector of another length. A row from an older
+/// version keeps its vector when another column changes.
+fn vector_column_length() {
+    let vector = |length: usize| Value::Vector(vec![0.5; length]);
+    let mut persisted = super::catalog::persisted();
+    persisted.timestamps_enabled = false;
+    let column = |name: &str, data_type: &str| PhysicalDeclaredColumnContract {
+        name: name.into(),
+        data_type: data_type.into(),
+        ..Default::default()
+    };
+    persisted.declared_columns = vec![
+        column("id", "INTEGER"),
+        column("e", "VECTOR(2)"),
+        column("open", "VECTOR"),
+    ];
+    let mut contract = collection_contract_from_persisted(persisted).expect("contract");
+    let table = TableDef {
+        name: contract.name.clone(),
+        columns: vec![
+            ColumnDef::new("id", DataType::Integer),
+            ColumnDef::new("e", DataType::Vector),
+            ColumnDef::new("open", DataType::Vector),
+        ],
+        primary_key: vec![],
+        indexes: vec![],
+        constraints: vec![],
+        version: 1,
+        created_at: 123,
+        updated_at: 123,
+    };
+    for table_def in [None, Some(table)] {
+        contract.table_def = table_def;
+        let enforcer = CollectionContractEnforcer::new(&contract);
+        let row = |e: Value| fields(&[("id", Value::Integer(1)), ("e", e), ("open", vector(5))]);
+        let plan = enforcer.row_update_plan().expect("update plan");
+        let assign = |column: &str, value: Value| {
+            normalize_row_update_assignment_with_plan("orders", column, value, Some(&plan))
+        };
+        let normalizer = InsertNormalizer::new(&contract, "orders", 100, 100)
+            .expect("normalizer")
+            .expect("declared columns");
+        for good in [vector(2), Value::Null] {
+            assert!(enforcer.normalize_insert_at(row(good.clone()), 100).is_ok());
+            assert!(normalizer.normalize(row(good.clone())).is_ok());
+            assert!(enforcer.ensure_assigned_vector("e", &good).is_ok());
+            assert!(assign("e", good).is_ok());
+        }
+        for length in [0, 1, 3] {
+            for error in [
+                enforcer
+                    .normalize_insert_at(row(vector(length)), 100)
+                    .expect_err("insert"),
+                normalizer
+                    .normalize(row(vector(length)))
+                    .expect_err("batch insert"),
+                enforcer
+                    .ensure_assigned_vector("e", &vector(length))
+                    .expect_err("local update"),
+                assign("e", vector(length)).expect_err("update"),
+            ] {
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "query error: column 'e' in collection 'orders' is VECTOR(2), but the vector has {length} values"
+                    )
+                );
+            }
+            assert!(assign("open", vector(length)).is_ok());
+            let restore = InsertNormalizer::new(&contract, "orders", 100, 100)
+                .expect("normalizer")
+                .expect("declared columns")
+                .keep_vector_lengths();
+            let restored = restore.normalize(row(vector(length))).expect("restore");
+            assert!(restored.contains(&("e".to_string(), vector(length))));
+            assert!(
+                enforcer
+                    .normalize_update_at(row(vector(length)), 200)
+                    .is_ok(),
+                "an old row can still be updated"
+            );
+        }
+    }
 }
 
 fn ttl_overrides_and_bounds() {
