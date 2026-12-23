@@ -566,6 +566,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This also works for a table that is already slow, without a restart. In our tests,
   `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
   out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
+- **From v1.62.24, range conditions can be slower than in v1.62.23** (a fix is planned). The
+  results are correct. A condition with `BETWEEN`, `<`, `<=`, `>` or `>=` on a column with a
+  `BTREE` index can read the whole table instead of the index:
+  - **Small ranges, up to about 3% of the rows,** are slow until the first checkpoint after
+    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index.
+  - **Larger ranges** stay slow after a checkpoint, and there is no setting for this. In
+    v1.62.23, they were just as slow after a restart.
+
+  Conditions with `=` aren't affected.
 - **Large tables with steady updates get slower, and their file grows** (measured in
   v1.62.23; a fix is planned). This affects tables with more than 32,768 rows, and old
   versions of updated rows count too. The automatic cleanup can't keep up. No data is
