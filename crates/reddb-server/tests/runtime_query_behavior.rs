@@ -5131,7 +5131,6 @@ fn expressions_compare_quoted_numbers_as_numbers() {
         ("COALESCE(d, d) < '100'", vec![1, 2]),
         ("'100' > i + 0", vec![1, 2]),
         ("NOT (ABS(i) > '9')", vec![1]),
-        ("i + 0 < 'many'", vec![]),
         ("COALESCE(day, day) < '2025-06-01'", vec![1]),
         ("COALESCE(i, 0) NOT IN ('7', '50.0')", vec![3]),
         ("COALESCE(f, f) NOT IN ('7', 50.5)", vec![3]),
@@ -5159,6 +5158,9 @@ fn expressions_compare_quoted_numbers_as_numbers() {
         run("DELETE FROM n");
         fill();
     }
+    // Only a write refuses text that is no number.
+    let selected = run("SELECT id FROM n WHERE i + 0 < 'many'");
+    assert!(selected.result.records.is_empty());
 }
 
 /// Rows, indexes and a `CHECK` rule from v1.62.23, opened by this version. The
