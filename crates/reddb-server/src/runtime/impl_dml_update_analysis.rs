@@ -89,6 +89,8 @@ pub(super) fn try_resolve_update_entity_by_logical_id(
     runtime: &RedDBRuntime,
     table: &str,
     logical_id: EntityId,
+    // The physical version the statement selected as its target.
+    selected: EntityId,
 ) -> RedDBResult<Option<UnifiedEntity>> {
     let store = runtime.inner.db.snapshot().store();
 
@@ -124,7 +126,7 @@ pub(super) fn try_resolve_update_entity_by_logical_id(
         };
         let resolver =
             crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(Some(ctx));
-        if let Some(entity) = resolver.try_resolve_logical_id(&store, table, logical_id)? {
+        if let Some(entity) = resolver.try_resolve_version(&store, table, selected, logical_id)? {
             return Ok(Some(entity));
         }
     } else if let Some(entity) = store.try_get_table_row_by_logical_id(table, logical_id)? {
@@ -352,6 +354,48 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_of_replaced_rows_needs_no_hints() {
+        let walks = crate::storage::unified::UnifiedStore::row_version_walks_for_test;
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("data.rdb")))
+                .expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values: Vec<_> = (0..200).map(|id| format!("({id}, 0)")).collect();
+        run(&format!(
+            "INSERT INTO counters (id, n) VALUES {}",
+            values.join(",")
+        ));
+        run("UPDATE counters SET n = n + 1");
+        for on_disk in [false, true] {
+            if on_disk {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            let manager = runtime
+                .db()
+                .store()
+                .get_collection("counters")
+                .expect("table");
+            let before = walks();
+            for id in [3, 77, 199] {
+                manager.forget_live_row_versions();
+                let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
+                assert_eq!(run(&sql).affected_rows, 1, "on disk: {on_disk}");
+            }
+            manager.forget_live_row_versions();
+            assert_eq!(run("UPDATE counters SET n = n + 1").affected_rows, 200);
+            assert_eq!(walks(), before, "on disk: {on_disk}");
+            let changed = if on_disk { 5 } else { 3 };
+            let others = if on_disk { 3 } else { 2 };
+            let sql = format!("SELECT id FROM counters WHERE n = {changed}");
+            assert_eq!(run(&sql).result.records.len(), 3);
+            let sql = format!("SELECT id FROM counters WHERE n = {others}");
+            assert_eq!(run(&sql).result.records.len(), 197);
+        }
+    }
 
     #[test]
     fn ordered_targets_restore_missing_positional_names_before_extracting_keys() {
