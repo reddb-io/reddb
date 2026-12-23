@@ -149,13 +149,16 @@ RedDB v0.1 (Beta) has the following known limitations:
   `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
   `serialization conflict` and change nothing. Run a failed statement again.
   With 8 clients writing to one key, about 28% of the statements failed this way.
-- **A condition on the first column that was added to a graph reads it as `NULL`**
-  (measured in v1.62.23). After `ALTER TABLE g ADD COLUMN town TEXT`,
-  `WHERE town = 'Rio'` finds nothing in `SELECT`, `UPDATE` and `DELETE`.
+- **Up to v1.62.23, a condition on a column that was added to a graph can read it
+  as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
+  finds nothing in `SELECT`, `UPDATE` and `DELETE`.
   **`UPDATE g NODES SET ... WHERE town IS NULL` and `WHERE NOT (town = 'Rio')`
-  change every node.** There is no error. `MATCH`, `COUNT(*)` and columns added
-  later are right. Until the fix, write `COALESCE(town, '') = 'Rio'`, and
-  `COALESCE(town, '') = ''` instead of `town IS NULL`.
+  change every node,** and `UPDATE g EDGES` every edge. There is no error. It
+  happens at once with the first added column, and with all added columns after
+  a restart. `MATCH` and `COUNT(*)` are right, so use one of them to see what a
+  write should change. Later versions read the column correctly. Until you
+  upgrade, write `COALESCE(town, '') = 'Rio'`, and `COALESCE(town, '') = ''`
+  instead of `town IS NULL`.
 - A unique index on a graph does not reject a second node with the same value.
   `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
   existing one.
