@@ -21,73 +21,23 @@ all four RedDB topologies. Every example enforces:
 
 ## Option A — Install with Helm (Recommended)
 
-Install directly from the OCI registry (`oci://ghcr.io/reddb-io/charts/reddb`) or from a local checkout (`./charts/reddb`):
-
-> **These commands pin chart `0.4.0`.** From `0.4.3`, auth is on by default: set
-> `auth.vaultPassphrase.existingSecret`, or `auth.enabled=false` for a cluster. See the
-> [chart README](../../charts/reddb/README.md) for the `0.4.3` commands.
-
-### 1. Standalone
+Get the chart with the source of the release:
 
 ```bash
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
-  --namespace reddb --create-namespace \
-  --set mode=standalone \
-  --set storage.memoryBudget=1536MiB
+git clone --depth 1 --branch v1.62.24 https://github.com/reddb-io/reddb.git
+cd reddb
 ```
 
-### 2. Serverless
+Then create the Secrets and run `helm install` as described for your mode:
 
-```bash
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
-  --namespace reddb --create-namespace \
-  --set mode=serverless \
-  --set storage.memoryBudget=256MiB \
-  --set primary.resources.requests.memory=256Mi \
-  --set primary.resources.limits.memory=512Mi \
-  --set primary.terminationGracePeriodSeconds=20 \
-  --set remote.enabled=true \
-  --set remote.backend=s3 \
-  --set remote.s3.bucket=reddb-serverless \
-  --set remote.s3.existingSecret=reddb-s3 \
-  --set serverless.lease.required=true
-```
+- [Standalone](./standalone/README.md#deploy-with-helm)
+- [Serverless](./serverless/README.md#deploy-with-helm)
+- [Primary with replicas](./primary-replica/README.md#deploy-with-helm)
+- [Cluster](./cluster/README.md#deploy-with-helm)
 
-### 3. Primary + `N` Read Replicas (`1P+NR`)
+All options are in the [chart README](../../charts/reddb/README.md).
 
-> **Do not use this mode with chart `0.4.2` or earlier.** It starts these pods as separate
-> standalone databases, so nothing is replicated. Use chart `0.4.3` or later, or the
-> [`primary-replica/`](./primary-replica/README.md) manifest instead.
-
-```bash
-kubectl create namespace reddb
-kubectl -n reddb create secret generic reddb-supervisor \
-  --from-literal=shared-secret="$(openssl rand -hex 32)"
-
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
-  --namespace reddb \
-  --set mode=primary-replica \
-  --set replica.replicaCount=2 \
-  --set replication.commitPolicy=quorum \
-  --set supervisor.sharedSecret.existingSecret=reddb-supervisor
-```
-
-### 4. Cluster (`3N+ RF=3`)
-
-```bash
-kubectl create namespace reddb
-kubectl -n reddb create secret generic reddb-supervisor \
-  --from-literal=shared-secret="$(openssl rand -hex 32)"
-
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
-  --namespace reddb \
-  --set mode=cluster \
-  --set cluster.replicaCount=3 \
-  --set cluster.replicationFactor=3 \
-  --set supervisor.sharedSecret.existingSecret=reddb-supervisor
-```
-
-*(For single-node local dev clusters such as `kind` or `minikube`, append `--set cluster.podAntiAffinityPreset=soft` or `--set primary.podAntiAffinityPreset=soft --set replica.podAntiAffinityPreset=soft`.)*
+*(For local clusters with one node, such as `kind` or `minikube`, add `--set cluster.podAntiAffinityPreset=soft` or `--set primary.podAntiAffinityPreset=soft --set replica.podAntiAffinityPreset=soft`.)*
 
 ## Option B — Apply Plain Kubernetes Manifests (`kubectl apply`)
 

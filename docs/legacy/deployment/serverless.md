@@ -166,7 +166,7 @@ curl -X POST http://127.0.0.1:5000/tick \
 ```
 
 `/tick` is equivalent to `/serverless/reclaim` for serverless reclaim
-semantics.
+semantics. Call both while no updates are running, or leave out `checkpoint`.
 
 With `--require-auth`, these routes need a login: add
 `-H "Authorization: Bearer $TOKEN"`. Without it, anyone who can reach the server
@@ -205,7 +205,7 @@ that maps the same gates onto exit codes.
 | `SIGHUP` | The server keeps running and writes an audit event. It loads no new storage credentials and no new TLS certificate: these need a restart. |
 
 Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
-the process. For a checkpoint, call `POST /checkpoint`.
+the process. For a checkpoint, call `POST /checkpoint` while no updates are running.
 
 ## Reference deployment manifests
 

@@ -212,6 +212,9 @@ pub struct SystemdServiceConfig {
     pub router_bind_addr: Option<String>,
     pub grpc_bind_addr: Option<String>,
     pub http_bind_addr: Option<String>,
+    /// The file with the vault certificate. With it, the service has a vault and
+    /// requires a login. The unit names the file, never its content.
+    pub login_certificate_file: Option<PathBuf>,
 }
 
 impl SystemdServiceConfig {
@@ -224,6 +227,31 @@ impl SystemdServiceConfig {
 
     pub fn unit_path(&self) -> PathBuf {
         PathBuf::from(format!("/etc/systemd/system/{}.service", self.service_name))
+    }
+
+    /// The commands that create the database with its first administrator, and
+    /// then start the service. `None` without a login, or when the certificate
+    /// file has content.
+    pub fn first_start_steps(&self) -> Option<String> {
+        let certificate = self.login_certificate_file.as_ref()?;
+        if std::fs::metadata(certificate).is_ok_and(|file| file.len() > 0) {
+            return None;
+        }
+        let quoted = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+        };
+        Some(format!(
+            // A failed bootstrap must not replace the file.
+            "certificate=$(sudo -u {user} {red} bootstrap --path {data} --vault --username <name> --password-stdin --print-certificate) &&\n  \
+             printf '%s\\n' \"$certificate\" | sudo install -D -m 0400 -o {user} -g {group} /dev/stdin {certificate}\n\
+             sudo systemctl start {service}.service",
+            user = self.run_user,
+            group = self.run_group,
+            red = quoted(&self.binary_path),
+            data = quoted(&self.data_path),
+            certificate = quoted(certificate),
+            service = self.service_name,
+        ))
     }
 }
 
@@ -1295,6 +1323,14 @@ fn s3_config_from_env() -> Option<crate::storage::backend::S3Config> {
 pub fn render_systemd_unit(config: &SystemdServiceConfig) -> String {
     let data_dir = config.data_dir();
     let exec_start = render_systemd_exec_start(config);
+    let environment = config
+        .login_certificate_file
+        .as_ref()
+        .map(|path| {
+            let path = systemd_quoted(&path.display().to_string());
+            format!("Environment=\"REDDB_CERTIFICATE_FILE={path}\"\n")
+        })
+        .unwrap_or_default();
     format!(
         "[Unit]\n\
 Description=RedDB unified database service\n\
@@ -1306,6 +1342,7 @@ Type=simple\n\
 User={user}\n\
 Group={group}\n\
 WorkingDirectory={workdir}\n\
+{environment}\
 ExecStart={exec_start}\n\
 Restart=always\n\
 RestartSec=2\n\
@@ -1331,6 +1368,15 @@ WantedBy=multi-user.target\n",
     )
 }
 
+/// `value` for a place between double quotes in a unit, where `%`, `"` and `\\`
+/// have a meaning.
+fn systemd_quoted(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
 /// Install a systemd unit + start the service.
 ///
 /// Linux-only. The helper shells out to `systemctl`, `useradd`,
@@ -1339,8 +1385,12 @@ WantedBy=multi-user.target\n",
 /// callers (the CLI) surface a clear message instead of a confusing
 /// syscall failure. A proper Windows-service equivalent (sc.exe /
 /// NSSM) is a Phase 3.6 follow-up.
+///
+/// Returns whether the service was started. With a login and no certificate file
+/// it isn't: the server opens its vault with that file, see
+/// [`SystemdServiceConfig::first_start_steps`].
 #[cfg(target_os = "linux")]
-pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), String> {
+pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, String> {
     ensure_root()?;
     ensure_command_available("systemctl")?;
     ensure_command_available("getent")?;
@@ -1389,16 +1439,14 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), Stri
         .map_err(|err| format!("failed to write systemd unit: {err}"))?;
 
     run_command("systemctl", ["daemon-reload"])?;
-    run_command(
-        "systemctl",
-        [
-            "enable",
-            "--now",
-            format!("{}.service", config.service_name).as_str(),
-        ],
-    )?;
+    let unit = format!("{}.service", config.service_name);
+    if config.first_start_steps().is_some() {
+        run_command("systemctl", ["enable", unit.as_str()])?;
+        return Ok(false);
+    }
+    run_command("systemctl", ["enable", "--now", unit.as_str()])?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Non-Linux fallback — systemd is Linux-specific. Keep the signature
@@ -1406,7 +1454,7 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), Stri
 /// error at runtime. Windows/macOS service-manager integration is a
 /// Phase 3.6 follow-up (sc.exe + NSSM on Windows, launchd on macOS).
 #[cfg(not(target_os = "linux"))]
-pub fn install_systemd_service(_config: &SystemdServiceConfig) -> Result<(), String> {
+pub fn install_systemd_service(_config: &SystemdServiceConfig) -> Result<bool, String> {
     Err("systemd install is Linux-only — use sc.exe (Windows) or \
          launchd (macOS) to install the service manually using the \
          unit printed by `red service print-unit`"
@@ -1511,6 +1559,10 @@ fn render_systemd_exec_start(config: &SystemdServiceConfig) -> String {
     if let Some(bind_addr) = &config.http_bind_addr {
         parts.push("--http-bind".to_string());
         parts.push(bind_addr.clone());
+    }
+    if config.login_certificate_file.is_some() {
+        parts.push("--vault".to_string());
+        parts.push("--require-auth".to_string());
     }
 
     parts.join(" ")
@@ -3318,11 +3370,73 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
             http_bind_addr: None,
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);
         assert!(unit.contains("ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --grpc-bind 0.0.0.0:55055"));
         assert!(unit.contains("ReadWritePaths=/var/lib/reddb"));
+        for word in ["Environment", "--vault", "--require-auth"] {
+            assert!(!unit.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_unit_with_a_login_names_the_certificate_file() {
+        let config = SystemdServiceConfig {
+            service_name: "reddb".to_string(),
+            binary_path: PathBuf::from("/usr/local/bin/red"),
+            run_user: "reddb".to_string(),
+            run_group: "reddb".to_string(),
+            data_path: reddb_file::default_service_database_path(),
+            router_bind_addr: None,
+            grpc_bind_addr: None,
+            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: Some(PathBuf::from(r#"/etc/reddb/100% "my" cert"#)),
+        };
+
+        let unit = render_systemd_unit(&config);
+        let lines: Vec<_> = unit.lines().collect();
+        assert!(
+            lines.contains(&r#"Environment="REDDB_CERTIFICATE_FILE=/etc/reddb/100%% \"my\" cert""#)
+        );
+        assert!(lines.contains(
+            &"ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --http-bind 127.0.0.1:5000 --vault --require-auth"
+        ));
+    }
+
+    #[test]
+    fn a_service_with_a_login_names_the_first_steps_until_the_certificate_exists() {
+        let folder = tempfile::tempdir().expect("folder");
+        let certificate = folder.path().join("my certificate");
+        let mut config = SystemdServiceConfig {
+            service_name: "reddb-api".to_string(),
+            binary_path: PathBuf::from("/usr/local/bin/red"),
+            run_user: "reddb".to_string(),
+            run_group: "staff".to_string(),
+            data_path: PathBuf::from("/srv/reddb/data.rdb"),
+            router_bind_addr: None,
+            grpc_bind_addr: None,
+            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: Some(certificate.clone()),
+        };
+        let steps = config.first_start_steps().expect("no certificate yet");
+        for part in [
+            "sudo -u reddb '/usr/local/bin/red' bootstrap --path '/srv/reddb/data.rdb' --vault",
+            "--print-certificate) &&\n  printf '%s\\n' \"$certificate\" | sudo install",
+            "-m 0400 -o reddb -g staff /dev/stdin",
+            &format!("'{}'", certificate.display()),
+            "sudo systemctl start reddb-api.service",
+        ] {
+            assert!(steps.contains(part), "{part}: {steps}");
+        }
+
+        std::fs::write(&certificate, "").expect("empty file");
+        assert_eq!(config.first_start_steps(), Some(steps));
+        std::fs::write(&certificate, "certificate").expect("certificate");
+        assert_eq!(config.first_start_steps(), None);
+        config.login_certificate_file = None;
+        assert_eq!(config.first_start_steps(), None);
     }
 
     #[test]
@@ -3336,6 +3450,7 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: None,
             http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: None,
         };
 
         assert_eq!(config.data_dir(), PathBuf::from("/srv/reddb/live"));
@@ -3356,6 +3471,7 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
             http_bind_addr: Some("0.0.0.0:5000".to_string()),
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);
@@ -3374,6 +3490,7 @@ mod tests {
             router_bind_addr: Some(DEFAULT_ROUTER_BIND_ADDR.to_string()),
             grpc_bind_addr: None,
             http_bind_addr: None,
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);

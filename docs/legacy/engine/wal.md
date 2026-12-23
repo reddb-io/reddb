@@ -56,6 +56,8 @@ curl -X POST http://127.0.0.1:5000/checkpoint
 grpcurl -plaintext 127.0.0.1:55055 reddb.v1.RedDb/Checkpoint
 ```
 
+Call it while no updates are running.
+
 ### A table a reader holds
 
 A checkpoint writes the changes of a large table as a delta, in place, on

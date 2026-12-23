@@ -79,7 +79,7 @@ manifest:
 export REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate
 red server \
   --path /data/reddb.rdb \
-  --vault true \
+  --vault --require-auth \
   --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json
 ```
 
@@ -146,8 +146,8 @@ Admin credentials are supplied per preset:
   `--customer-admin` / `REDDB_CUSTOMER_ADMIN` (each with matching password and
   `-password-file` flags). The two usernames must differ.
 
-Instead of flags or env, `red server --bootstrap-manifest <path>` can supply
-the complete first-boot intent from mounted JSON. The intent manifest uses the
+Instead of flags or env, `--bootstrap-manifest <path>` can supply the complete first-boot
+intent from mounted JSON, [as shown above](#single-process-bootstrap-then-serve). The intent manifest uses the
 same preset path as flags, but reads secrets from files:
 
 ```json
