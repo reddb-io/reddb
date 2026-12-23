@@ -407,26 +407,14 @@ Seven layers of protection — tested and proven against power loss, torn writes
 
 ## 🔀 Eventual Consistency
 
-RedDB supports per-field eventual consistency via an append-only transaction log with periodic consolidation. Inspired by CRDT principles (commutative, associative reducers), it enables high-throughput write patterns while guaranteeing convergence.
+RedDB has counters that collect amounts in a log and add them to a field later. **They are not ready for data on a server yet:** they can't change rows created with SQL or over HTTP, documents or keys, and answer such a request with an error. To count something, use `UPDATE`. It is atomic, so increments from several clients at the same time all count:
 
 ```bash
-# Track clicks with async consolidation (returns instantly)
-curl -X POST localhost:5000/ec/urls/clicks/add -d '{"id": 1, "value": 1}'
-
-# Check consolidated + pending value
-curl localhost:5000/ec/urls/clicks/status?id=1
+curl -X POST localhost:5000/query -H 'Content-Type: application/json' \
+  -d '{"query": "UPDATE urls SET clicks = clicks + 1 WHERE slug = '"'"'home'"'"'"}'
 ```
 
-| Feature | Description |
-|:--------|:------------|
-| **6 reducers** | Sum, Max, Min, Count, Average, Last (last-write-wins) |
-| **Sync mode** | Consolidates immediately (strong consistency) |
-| **Async mode** | Background worker consolidates periodically (high throughput) |
-| **Transaction log** | Immutable append-only audit trail per field |
-| **SET checkpoint** | Resets base value, discards prior operations |
-| **All modes** | Works in server, embedded (Rust API), and serverless |
-
-See the [Eventual Consistency Guide](https://reddb-io.github.io/reddb/#/guides/eventual-consistency) for the theory (CAP theorem, CRDTs, convergence) and full API reference.
+The [Eventual Consistency Guide](https://reddb-io.github.io/reddb/#/guides/eventual-consistency) explains what the counters can do today in the embedded Rust API.
 
 ---
 

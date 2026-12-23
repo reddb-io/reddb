@@ -49,6 +49,7 @@ impl RedDB {
     ) -> Result<EntityId, Box<dyn std::error::Error>> {
         let config = self.ec_config_or_default(collection, field);
         let tx_collection = config.tx_collection_name();
+        consolidation::counter_row(&self.store, &config, target_id.raw())?;
 
         let id = transactions::create_transaction(
             &self.store,
@@ -61,8 +62,13 @@ impl RedDB {
         )?;
 
         if config.mode == EcMode::Sync {
-            consolidation::consolidate(&self.store, &config, Some(target_id.raw()))
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let result = consolidation::consolidate(&self.store, &config, Some(target_id.raw()))?;
+            if let Some(error) = result.error {
+                return Err(format!(
+                    "the amount is saved as transaction {id} but not applied yet: {error}"
+                )
+                .into());
+            }
         }
 
         Ok(id)
@@ -81,15 +87,24 @@ impl RedDB {
     }
 
     /// Consolidate ALL registered EC fields. Useful before flush().
+    /// An error means that some amounts are still pending.
     pub fn ec_consolidate_all(&self) -> Result<u64, Box<dyn std::error::Error>> {
         let configs = self.ec_registry.all_configs();
         let mut total = 0u64;
+        let mut failed = None;
         for config in configs {
-            if let Ok(result) = consolidation::consolidate(&self.store, &config, None) {
-                total += result.transactions_applied;
+            match consolidation::consolidate(&self.store, &config, None) {
+                Ok(result) => {
+                    total += result.transactions_applied;
+                    failed = failed.or(result.error);
+                }
+                Err(error) => failed = failed.or(Some(error)),
             }
         }
-        Ok(total)
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(total),
+        }
     }
 
     /// Get the consolidation status for a specific entity's field.
