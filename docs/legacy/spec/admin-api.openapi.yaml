@@ -22,12 +22,13 @@ info:
     - **Metrics** (`/metrics`): Prometheus / OpenMetrics exposition.
       Gated by the same admin token when set.
 
-    ## Endpoint segregation
+    ## Additional addresses
 
-    Operators can bind admin / metrics on dedicated listeners by
-    setting `RED_ADMIN_BIND` (default `127.0.0.1` loopback) and
-    `RED_METRICS_BIND`. Listeners restrict their accepted paths to
-    the surface declared at bind time.
+    `RED_ADMIN_BIND` and `RED_METRICS_BIND` add an address for
+    `/admin/*` and one for `/metrics`. Without them, no additional
+    address opens. `/admin/*` and `/metrics` also stay reachable on
+    the public address, so block them in your proxy. An
+    additional address serves only a part of the routes.
 
   contact:
     name: RedDB project
@@ -39,9 +40,9 @@ servers:
   - url: http://127.0.0.1:5000
     description: Default single-listener bind.
   - url: http://127.0.0.1:7778
-    description: Dedicated admin-only listener (RED_ADMIN_BIND).
+    description: Additional address for admin, if RED_ADMIN_BIND is set.
   - url: http://0.0.0.0:9090
-    description: Dedicated metrics listener (RED_METRICS_BIND).
+    description: Additional address for metrics, if RED_METRICS_BIND is set.
 
 components:
   securitySchemes:
@@ -303,8 +304,8 @@ paths:
       description: |
         Flushes WAL, runs final checkpoint, and uploads a final
         backup if `RED_BACKUP_ON_SHUTDOWN=true`. Idempotent —
-        repeated calls return the cached report. The HTTP layer
-        does NOT own process exit; the signal handler does.
+        repeated calls return the cached report. The process keeps
+        running on purpose. Only a stop signal ends it.
       responses:
         "200": { description: Shutdown completed, content: { application/json: { schema: { $ref: '#/components/schemas/ShutdownReport' } } } }
         "500": { description: Flush failed; process should still exit, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
