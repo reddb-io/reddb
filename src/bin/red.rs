@@ -1780,14 +1780,27 @@ fn normalize_restored_config_key(
     };
     let original = key.clone();
     let canonical = canonical_restored_config_key(&original)?;
-    if winners
-        .get(canonical)
-        .is_some_and(|winner| winner != &original)
+    if marks_bootstrap(canonical)
+        || winners
+            .get(canonical)
+            .is_some_and(|winner| winner != &original)
     {
         return Ok(false);
     }
     *key = canonical.to_string();
     Ok(true)
+}
+
+/// "This database has its first administrator." A dump has no users, so with
+/// these a new database could never get one, and another one would name the
+/// administrator of the source.
+fn marks_bootstrap(key: &str) -> bool {
+    matches!(
+        key,
+        "system.bootstrap.completed"
+            | "system.bootstrap.preset"
+            | "system.bootstrap.first_admin_id"
+    )
 }
 
 fn restore_input_lines<R: Read>(reader: R) -> impl Iterator<Item = std::io::Result<String>> {
