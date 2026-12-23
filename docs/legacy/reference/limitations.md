@@ -592,6 +592,16 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- **Vectors and time series with a tenant row policy refuse a user's own rows**
+  (measured in v1.62.23). With a policy such as
+  `USING (metadata.tenant = CURRENT_TENANT())` on vectors, or `tags.tenant` on a
+  time series, every `INSERT` by a user of the tenant fails with
+  `denied by row-level security`. A separate `FOR INSERT` policy with the same
+  condition doesn't help. **Don't use `FOR INSERT USING (true)` to get around it:**
+  it checks no tenant, so a user can also write rows for another tenant.
+
+  On vectors, `SELECT * FROM c` with such a policy also returns no rows, without an
+  error. `VECTOR SEARCH` returns the rows that the policy allows.
 - **A `LEFT`, `RIGHT` or `FULL JOIN` can leave out rows when a table has a row
   policy** (measured in v1.62.23). The rows without a match are missing, and there
   is no error. The same happens when only one of the tables is a `TENANT BY` table.
