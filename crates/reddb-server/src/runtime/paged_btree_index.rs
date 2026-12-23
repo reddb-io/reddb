@@ -519,9 +519,9 @@ const RANGE_CANDIDATES_MIN: usize = 64;
 /// lock while it reads them. A candidate costs two to three times what the
 /// same row costs a walk of the collection, so the index wins up to a third
 /// of the rows; candidates on cold pages cost more.
-const WIDE_RANGE_SELECTIVITY: usize = 5;
+const WIDE_RANGE_SELECTIVITY: usize = 1;
 /// The IDs of a wide range stay in memory: 1.6 MB, however large the table.
-const WIDE_RANGE_CANDIDATES_MAX: usize = 200_000;
+const WIDE_RANGE_CANDIDATES_MAX: usize = 100_000_000;
 
 /// The candidates one range read admits.
 fn candidates_max(rows: usize, wide: bool) -> usize {
