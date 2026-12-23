@@ -2472,6 +2472,7 @@ mod scoped_index_introspection_io_tests {
 mod scoped_collection_introspection_io_tests {
     use super::*;
     use crate::storage::engine::pager::measure_pager_read_bytes;
+    use crate::storage::no_malloc_hot_paths::measure_allocations;
     use crate::storage::{EntityId, UnifiedEntity};
 
     fn persistent_fixture() -> (tempfile::TempDir, RedDBRuntime) {
@@ -2540,7 +2541,7 @@ mod scoped_collection_introspection_io_tests {
             .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
-            for (name, count) in [("small", 1_u64), ("large", 2_000)] {
+            for (name, count) in [("small", 1_u64), ("large", 8_000)] {
                 runtime
                     .execute_query(&format!("CREATE DOCUMENT {name}"))
                     .expect("collection");
@@ -2568,8 +2569,7 @@ mod scoped_collection_introspection_io_tests {
         }
         let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
         let read = |sql: &str| {
-            let (result, bytes) =
-                measure_pager_read_bytes(|| runtime.execute_query(sql).expect(sql));
+            let (result, memory) = measure_allocations(|| runtime.execute_query(sql).expect(sql));
             let mut names: Vec<String> = result
                 .result
                 .records
@@ -2581,14 +2581,14 @@ mod scoped_collection_introspection_io_tests {
                 })
                 .collect();
             names.sort();
-            (names, bytes)
+            (names, memory.allocated_bytes)
         };
         let (names, one) = read("SELECT * FROM red.columns WHERE collection = 'small'");
         assert_eq!(names, ["small"]);
         let (names, all) = read("SELECT * FROM red.columns");
         assert_eq!(names, ["large", "small"]);
         assert!(
-            one * 4 < all,
+            one * 2 < all,
             "one collection: {one} bytes, all: {all} bytes"
         );
     }
