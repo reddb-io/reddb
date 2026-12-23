@@ -61,6 +61,9 @@ Then restart the server so it picks up the variable. If you prefer a different p
 Store the key inside RedDB itself. The credential is encrypted in `red.vault`; only
 non-secret provider settings are stored as bare content keys in `red.config`.
 
+This needs a server with a [vault](../security/vault.md). If it requires a login, send the
+request as an administrator.
+
 ```bash
 curl -X POST http://127.0.0.1:5000/ai/credentials \
   -H 'content-type: application/json' \
