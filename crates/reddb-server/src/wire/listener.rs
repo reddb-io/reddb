@@ -167,6 +167,7 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
     }
 
     let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.check_direct_write()?;
         runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
             collection: decoded.collection,
             rows,
@@ -423,6 +424,9 @@ fn flush_pending_rows(
     if session.pending.is_empty() {
         return Ok(());
     }
+    runtime
+        .check_direct_write()
+        .map_err(|error| error.to_string())?;
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
     match runtime.create_rows_batch_prevalidated_columnar(

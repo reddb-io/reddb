@@ -9290,6 +9290,33 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Whether the connection is in a transaction that no error has ended.
+    pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
+        runtime.transaction_characteristics().is_some()
+            && !self
+                .txn_aborted
+                .lock()
+                .contains(&crate::runtime::execution_context::current_connection_id())
+    }
+
+    /// Whether this server has a complete copy of `collection`. A name without
+    /// a placement can be a view over other collections, so it doesn't count.
+    pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
+        let Ok(id) = CollectionId::new(collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let mut ranges = catalog.ranges_for(&id).peekable();
+        ranges.peek().is_some()
+            && ranges.all(|range| {
+                matches!(
+                    range.role_of(&self.local_identity),
+                    RangeRole::Owner | RangeRole::Replica
+                )
+            })
+            && !self.collection_install_incomplete(collection)
+    }
+
     /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
     /// reads that require scanning or forwarding to remote cluster owners without
     /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to

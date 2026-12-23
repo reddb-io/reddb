@@ -3646,7 +3646,11 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
 
         if crate::rpc_stdio::should_bulk_insert_graph(runtime, collection, &objects) {
-            return match crate::rpc_stdio::bulk_insert_graph(runtime, collection, &objects) {
+            let inserted = match runtime.check_direct_write() {
+                Ok(()) => crate::rpc_stdio::bulk_insert_graph(runtime, collection, &objects),
+                Err(error) => Err(error),
+            };
+            return match inserted {
                 Ok(body) => {
                     let payload = body.to_string_compact().into_bytes();
                     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
@@ -3659,7 +3663,7 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         let mut ids = Vec::with_capacity(objects.len());
         for row in objects {
             let sql = insert_sql_returning_rid(collection, row.iter());
-            match runtime.execute_query(&sql) {
+            match runtime.execute_client_query(&sql) {
                 Ok(qr) => {
                     affected += qr.affected_rows;
                     if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
@@ -3691,7 +3695,7 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
     };
     let sql = insert_sql_returning_rid(collection, row.iter());
-    match runtime.execute_query(&sql) {
+    match runtime.execute_client_query(&sql) {
         Ok(qr) => {
             let body = crate::rpc_stdio::insert_result_to_json(&qr);
             let payload = body.to_string_compact().into_bytes();
@@ -3805,7 +3809,7 @@ fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         return build_dispatch_reply_frame(frame.correlation_id, MessageKind::DeleteOk, payload);
     };
     let sql = format!("DELETE FROM {collection} WHERE rid = {rid}");
-    match runtime.execute_query(&sql) {
+    match runtime.execute_client_query(&sql) {
         Ok(qr) => {
             let payload = encode_delete_ok_payload(qr.affected_rows);
             build_dispatch_reply_frame(frame.correlation_id, MessageKind::DeleteOk, payload)

@@ -1952,7 +1952,7 @@ fn execute_pg_query_result(
                         executor.execute_bound(bound)
                     } else {
                         runtime
-                            .execute_query(sql)
+                            .execute_client_query(sql)
                             .and_then(|result| runtime.own_query_result(result))
                     }
                 })
@@ -2727,7 +2727,7 @@ async fn handle_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
     let mut implicit = false;
     let control = |sql| {
         run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth_context, || runtime.execute_query(sql))
+            execute_with_pg_auth_context(auth_context, || runtime.execute_client_query(sql))
         })
     };
     for statement in statements {
@@ -2877,7 +2877,7 @@ where
         let query_result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
                 runtime
-                    .execute_query(sql)
+                    .execute_client_query(sql)
                     .and_then(|result| runtime.own_query_result(result))
             })
         });
@@ -3008,7 +3008,7 @@ where
             execute_with_pg_auth_context(auth_context, || {
                 crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
                 runtime
-                    .execute_query(sql)
+                    .execute_client_query(sql)
                     .and_then(|result| runtime.own_query_result(result))
             })
         }),
@@ -3863,7 +3863,7 @@ fn recover_failed_transaction(
     let result = run_runtime_blocking(|| {
         execute_with_pg_auth_context(auth_context, || {
             runtime
-                .execute_query(sql)
+                .execute_client_query(sql)
                 .and_then(|result| runtime.own_query_result(result))
         })
     });
