@@ -390,6 +390,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
       SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS r FROM runs) q
     ORDER BY r LIMIT 1)
   ```
+- **A name from the select list is ignored inside an expression in `ORDER BY`**
+  (measured in v1.62.23, not fixed in v1.62.24), without an error. With
+  `SELECT id, score - 50 AS diff FROM runs ORDER BY ABS(diff) LIMIT 1`, you get the
+  row that is stored first, not the one closest to 50. In a subquery, a `DELETE` then
+  removes the wrong row. **From v1.62.24, an `UPDATE` changes the wrong row too;** up to
+  v1.62.23, it changed none. Write the expression again, `ORDER BY ABS(score - 50)`, or
+  use the name in an outer `SELECT`:
+  `SELECT id FROM (SELECT id, score - 50 AS diff FROM runs) q ORDER BY ABS(diff) LIMIT 1`.
+  The name alone, `ORDER BY diff`, is right.
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
