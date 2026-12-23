@@ -705,6 +705,7 @@ fn physical_metadata_core_contracts_round_trip() {
             digest: [4; 32],
             writer_range: Some((14, 27)),
             sum_exact: false,
+            value_types: Some(SealedValueTypes::Mixed),
         }),
         chunks: vec![PersistedPhysicalHypertableChunk {
             start_ns: 38,
@@ -730,6 +731,16 @@ fn physical_metadata_core_contracts_round_trip() {
         hypertable.projection_seal
     );
     let mut legacy: serde_json::Value = serde_json::from_str(&hypertable_json).unwrap();
+    let old_seal = legacy["projection_seal"].as_object_mut().unwrap();
+    assert_eq!(old_seal.remove("value_types").unwrap(), "mixed");
+    let old = decode_persisted_physical_hypertable_json(&legacy.to_string()).unwrap();
+    assert_eq!(
+        old.projection_seal,
+        hypertable.projection_seal.map(|seal| ProjectionSeal {
+            value_types: None,
+            ..seal
+        })
+    );
     legacy.as_object_mut().unwrap().remove("projection_seal");
     let old = decode_persisted_physical_hypertable_json(&legacy.to_string()).unwrap();
     assert_eq!(old.projection_seal, None);
