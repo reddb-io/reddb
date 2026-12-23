@@ -2373,6 +2373,7 @@ impl RedDBRuntime {
             }
         }
 
+        self.snapshot_manager().index_built(&query.table);
         let method_kind = match query.method {
             IndexMethod::Cron => {
                 let count = self.build_cron_index(query, &manager)?;
@@ -2911,6 +2912,7 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&spec.table, &self.db());
+        self.snapshot_manager().index_built(&spec.table);
         if !uses_paged_provider {
             self.inner
                 .index_store
