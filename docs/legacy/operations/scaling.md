@@ -75,10 +75,10 @@ Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. 
 
 ## Bootstrapping a new replica
 
-**Only with up to 700 MB of rows on the primary.** With more rows, we don't advise building a new replica until this is fixed. Don't copy the primary's data folder to make a replica: deleted rows can come back on it, without an error.
+Don't copy the primary's data folder to make a replica: deleted rows can come back on it, without an error.
 
-1. Provision the volume. Check that the primary has free memory of about 11 times the size of the rows. If it doesn't, the operating system can stop it.
-2. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the new replica, and restart the primary once. Without it, a new replica can't start when the primary has about 10 MB of rows or more. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+1. Use v1.62.25 or later on both servers. With an older version, only a small database can be copied. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+2. Provision the volume. Check that the primary has free disk space for a second copy of the database in the system's folder for temporary files.
 3. Set `RED_REPLICATION_MODE=replica` + `RED_PRIMARY_ADDR=http://<primary>:55055`.
 4. Boot with an empty folder. Watch `replica.apply_health` flip to `connecting` then `ok`.
 5. Add to the read load balancer once `ok` and `lag_seconds < threshold`.

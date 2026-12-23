@@ -321,20 +321,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
      before the import doesn't get the imported rows, and there is no error. First read
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-- **With the default settings, a new replica only starts while the primary is small**
-  (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
-  10 MB or more it stopped with
+- **Before v1.62.25, a new replica only starts while the primary is small.** With up to 8 MB
+  of rows it started. With 10 MB or more it stopped with
   `encoded message length too large: found … bytes, the limit is: 33554432 bytes`.
-  This also affects a replica that you build again with an empty folder.
-
-  **With up to 700 MB of rows,** set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the
-  primary and on the new replica, and restart the primary once before you start the
-  replica. While the primary sends the copy, it needs free memory of about 11 times the
-  size of the rows. If it doesn't have that much, the operating system can stop it. See
+  This also affects a replica that you build again with an empty folder. Upgrade the primary
+  and the replica. If you can't, see
   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-
-  **With more than 700 MB of rows,** we don't advise building a new replica until this is
-  fixed. With 1 GB it failed in 2 of 2 tries, also with this setting.
 - **Don't copy the primary's data folder to make a replica** (measured in v1.62.23). Rows
   that were deleted can come back on it, without an error. Start a new replica with an
   empty folder instead. This is only about replicas: a
@@ -424,9 +416,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **After a crash of the primary, build each replica again, before you promote one.** Stop
   all writes while you do it, or send them from one client only:
-  1. Check that the primary has at most 700 MB of rows and free memory of about 11 times
-     that size. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the
-     replica, and restart the primary once. See
+  1. Use v1.62.25 or later on the primary and on the replica. With an older version, only a
+     small database can be copied. See
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
   2. Stop the replica and move its data folder away. Don't delete it yet.
   3. Start the replica with an empty folder and its other settings unchanged. It copies
