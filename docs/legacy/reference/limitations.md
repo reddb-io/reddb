@@ -376,9 +376,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [same connection](../query/transactions.md).
 
   Keep these transactions small. The next entry says why.
-- **Up to v1.62.23, a row or a transaction (`BEGIN` to `COMMIT`) with more than about
-  1 MiB of changes stops the replicas.** The primary confirms the change, but the replicas
-  get neither this change nor any later one, also after a restart. In our test, an `UPDATE`
+- **A row or a transaction (`BEGIN` to `COMMIT`) with more than about 1 MiB of changes
+  stops the replicas** (measured in v1.62.23). The primary confirms the change, but the
+  replicas get neither this change nor any later one, also after a restart. In our test, an `UPDATE`
   of 3,000 small rows in a transaction worked, and one of 4,000 rows stopped the replica.
 
   Without `BEGIN`, large statements with small rows reached the replica: an `UPDATE` of
