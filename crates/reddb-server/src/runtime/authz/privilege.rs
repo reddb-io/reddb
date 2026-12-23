@@ -2060,7 +2060,8 @@ impl RedDBRuntime {
                 // creator needs the rights to read them. Refreshes check the
                 // owner's rights again.
                 if q.materialized {
-                    self.check_query_privilege(&self.rewrite_view_refs((*q.query).clone()))?;
+                    let query = self.rewrite_view_refs((*q.query).clone());
+                    self.check_query_privilege(&query.map_err(|error| error.to_string())?)?;
                 }
                 return self.check_ddl_object_privilege(
                     &auth_store,

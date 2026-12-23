@@ -413,7 +413,12 @@ fn collect_join_side_policy(
                 .into_iter()
                 .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
                 .expect("policies non-empty");
-            out.push(combined);
+            // The side is read with its policies as well. A view can leave out
+            // or rename the column that a policy tests, so its rows can't be
+            // tested again here.
+            if super::view_select::keeps_columns_of(t, &combined) {
+                out.push(combined);
+            }
             true
         }
         QueryExpr::Join(inner) => {

@@ -243,7 +243,7 @@ impl RedDBRuntime {
                 expression, parameters,
             )
             .map_err(error)?;
-            let bound = self.rewrite_view_refs(bound);
+            let bound = self.rewrite_view_refs(bound)?;
             validate_statement(&bound, function.definition.effect)?;
             let result = self.execute_prepared_query(source, bound)?;
             super::function_budget::charge(0)?;

@@ -429,7 +429,8 @@ fn a_column_of_the_outer_row_is_refused_at_every_depth() {
             joined,
         ] {
             let error = answer(&runtime, &sql, &[]).expect_err(&sql);
-            assert!(error.contains("correlated"), "{sql}: {error}");
+            let refused = ["correlated", "the view 'v_pick' has no column 'dept'"];
+            assert!(refused.iter().any(|text| error.contains(text)), "{sql}: {error}");
         }
     }
     let kept = "SELECT id FROM emp ORDER BY id";
