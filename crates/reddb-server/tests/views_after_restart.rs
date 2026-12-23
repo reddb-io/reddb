@@ -139,7 +139,8 @@ fn views_show_the_same_after_a_restart() {
         "{:?}",
         before[1]
     );
-    assert_eq!(before[2], ["notes | 2 | 3"]);
+    // `title`, `stars`, `draft` and `body`.
+    assert_eq!(before[2], ["notes | 2 | 4"]);
     assert_eq!(before[5].len(), 1, "{:?}", before[5]);
     for (answer, (_, from)) in before.iter().zip(VIEWS) {
         assert!(!answer.is_empty(), "{from}");
