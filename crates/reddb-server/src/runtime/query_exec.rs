@@ -38,10 +38,10 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter,
     evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
     extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
-    try_hash_eq_lookup,
+    hash_miss_answers_filter, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
-pub(crate) use indexed_scan::try_sorted_index_lookup;
+pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
 pub(super) use json_writers::execute_runtime_serialize_single_entity;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
