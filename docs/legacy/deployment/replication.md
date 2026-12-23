@@ -313,7 +313,7 @@ in the gRPC bulk RPCs). Default is `local`.
 | Policy | Acks the client when… | Use it for |
 |--------|----------------------|------------|
 | `local` | the WAL fsync on the primary returns | latency-sensitive, replicas catch up async |
-| `ack_n` | at least N replicas have acked the LSN durable | synchronous group commit |
+| `ack_n=N` | at least N replicas have acked the LSN durable | synchronous group commit |
 | `quorum` | a majority of registered replicas have acked the LSN durable | the safe synchronous default |
 
 `remote_wal` (acknowledge only after the WAL reached object storage) is
@@ -328,18 +328,48 @@ See [Serverless Mode → WAL archive and RPO](serverless.md#wal-archive-and-rpo)
 `ack_n` and `quorum` go through the `CommitWaiter` primitive
 (`src/replication/commit_waiter.rs`). Replicas durably-ack via the
 `AckReplicaLsn` gRPC, which records `last_seen / last_sent /
-last_durable` per replica on the primary. When the deadline expires
-the writer surface returns a typed `commit_wait_timed_out` error
-(HTTP `503`, gRPC `DEADLINE_EXCEEDED`) and the metric
-`reddb_commit_wait_total{outcome="timed_out"}` increments — the
-write is **not** rolled back, just unacked.
+last_durable` per replica on the primary.
 
 ```bash
-# Force ack_n=2 with a 750 ms deadline
-export RED_PRIMARY_COMMIT_POLICY=ack_n
-export RED_PRIMARY_COMMIT_ACK_N=2
-export RED_PRIMARY_COMMIT_DEADLINE_MS=750
+# Wait for two replicas, at most 750 ms
+export RED_PRIMARY_COMMIT_POLICY=ack_n=2
+export RED_REPLICATION_ACK_TIMEOUT_MS=750
 ```
+
+Always write the number: with `ack_n` alone, every SQL write over HTTP fails with
+`invalid RED_PRIMARY_COMMIT_POLICY: ack_n`. Without `RED_REPLICATION_ACK_TIMEOUT_MS`,
+the server waits 5 seconds. It doesn't read `RED_PRIMARY_COMMIT_ACK_N` or
+`RED_PRIMARY_COMMIT_DEADLINE_MS`, which earlier versions of this page named.
+
+**If the time runs out, the write is stored on the primary, but the replicas haven't
+confirmed it.** It isn't rolled back. The answer is the error `commit_uncertain`
+(HTTP `504`, gRPC `DEADLINE_EXCEEDED`), and the metric
+`reddb_commit_wait_total{outcome="timed_out"}` goes up. Check whether the row is there
+before you send the write again.
+
+### Which writes wait
+
+With `ack_n` or `quorum`, these writes wait for the replicas:
+
+- SQL `INSERT`, `UPDATE`, `DELETE` and `COMMIT` over HTTP `/query`, RedWire and gRPC
+- `CREATE TABLE` over HTTP `/query`
+- the REST API
+- the gRPC calls that create or delete
+- Prometheus remote write
+- typed and binary bulk inserts over RedWire
+- over the Postgres protocol, only `INSERT`, `UPDATE` and `DELETE` with separately sent
+  values (`$1`)
+
+These writes do **not** wait yet. Success means that the primary has stored them:
+
+- statements sent as plain text over the Postgres protocol, for example from `psql`, and
+  its `COPY` and `COMMIT`
+- HTTP calls that write to a collection without SQL, and `/streams/input`
+- gRPC `PatchEntity`
+- the `insert`, `delete` and queue calls of the drivers over RedWire
+- `DROP`, `ALTER` and `TRUNCATE`
+- users, rights and settings
+- the embedded library and MCP
 
 ## Replica apply state machine
 

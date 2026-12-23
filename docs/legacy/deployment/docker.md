@@ -370,8 +370,9 @@ The binary consumes these environment variables directly:
   `RED_FS_PATH`, or `RED_HTTP_BACKEND_*`
 - `RED_AUTO_RESTORE`, `RED_BACKUP_ON_SHUTDOWN`, `RED_LEASE_REQUIRED`,
   `RED_LEASE_TTL_SECS`, and `RED_LEASE_PREFIX` for serverless writers
-- `RED_PRIMARY_COMMIT_POLICY`, `RED_PRIMARY_COMMIT_ACK_N`, and
-  `RED_PRIMARY_COMMIT_DEADLINE_MS` for primary-replica durability policy
+- `RED_PRIMARY_COMMIT_POLICY` (for example `ack_n=2`) and
+  `RED_REPLICATION_ACK_TIMEOUT_MS`: which writes wait for replicas, and how long. See
+  [Commit Policy](replication.md#commit-policy)
 
 Secrets should come from orchestrator-native secret stores. For Kubernetes and
 Docker secrets, either inject them with `valueFrom`/secret env vars or use the
