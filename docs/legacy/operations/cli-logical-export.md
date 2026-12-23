@@ -114,7 +114,9 @@ unambiguously repaired: regenerate them from the original database.
 ### Change the table definitions
 
 **Use your original `CREATE TABLE` and `ALTER TABLE` statements if you still have them.**
-The answers of `SHOW CREATE TABLE` aren't complete.
+The answers of `SHOW CREATE TABLE` aren't complete. Leave out `TENANT BY`, `WITH EVENTS`
+and `EMBED` for now. Tenancy comes back in step 3, with `ENABLE TENANCY`. Events and
+embeddings come back after the import, so that the imported rows don't send events.
 
 **Change these two in both cases.** Otherwise, the import refuses every row of the table:
 
@@ -130,8 +132,7 @@ The answers of `SHOW CREATE TABLE` aren't complete.
 - These options are missing. If you used them, set them again before the import: `TTL`,
   `append_only`, `SET VERSIONED`, `SET RETENTION`, `PARTITION BY`, `durability` and
   `context_index`.
-- `WITH EVENTS` and `EMBED` are missing too. Set them after the import, so that the
-  imported rows don't send events.
+- `WITH EVENTS` and `EMBED` are missing too. Set them after the import.
 
 ### Move `SERIAL` and identity numbers forward
 
