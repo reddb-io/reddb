@@ -3,7 +3,7 @@ use crate::application::ports::RuntimeEntityPort;
 use crate::auth::enforcement_mode::PolicyEnforcementMode;
 use crate::auth::store::{AuthStore, PrincipalRef};
 use crate::auth::{AuthConfig, Role, UserId};
-use crate::presentation::entity_json::entity_json;
+use crate::entity_json;
 use crate::runtime::masking::tests::as_user;
 
 const RAW: &str = "alice@example.com";

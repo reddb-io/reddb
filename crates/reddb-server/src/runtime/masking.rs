@@ -1789,7 +1789,7 @@ pub(super) mod tests {
             let runtime = open();
             setup_documents(&runtime, binary);
             let entity_text = |entity: &crate::storage::UnifiedEntity| {
-                crate::presentation::entity_json::entity_json(entity).to_string_compact()
+                crate::entity_json(entity).to_string_compact()
             };
             let ids: Vec<_> = stored_bodies(&runtime)
                 .into_iter()

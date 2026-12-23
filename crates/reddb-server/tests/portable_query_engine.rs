@@ -667,6 +667,7 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
 
 #[test]
 fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
+    use reddb_engine::storage::entity::EntityData;
     use reddb_engine::storage::entity_codec::write_entity_binary;
     use reddb_server::storage::UnifiedStore;
 
@@ -679,7 +680,17 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
         .expect("empty collection registry");
     store.set_aux_metadata(b"opaque catalog".to_vec());
     let mut expected = vec![];
-    for entity in codec_corpus::entities() {
+    for mut entity in codec_corpus::entities() {
+        // The server stores a secret only encrypted and a password only hashed.
+        if let EntityData::Row(row) = &mut entity.data {
+            for value in &mut row.columns {
+                match value {
+                    Value::Secret(bytes) => *bytes = vec![7; 40],
+                    Value::Password(hash) => *hash = "argon2id$0a0b$0c0d".into(),
+                    _ => {}
+                }
+            }
+        }
         let collection = format!("codec_{}", entity.id.raw());
         let id = store
             .insert_auto(&collection, entity)
