@@ -309,7 +309,10 @@ fn native_collection_roots_page_holds_the_first_roots_that_fit() {
         .collect();
     let bytes = encode_native_collection_roots_page(&roots);
     assert!(bytes.len() <= NATIVE_STORE_PAGE_CAPACITY);
-    assert!(bytes.len() + 28 > NATIVE_STORE_PAGE_CAPACITY, "page not used");
+    assert!(
+        bytes.len() + 28 > NATIVE_STORE_PAGE_CAPACITY,
+        "page not used"
+    );
     let entries = native_collection_roots_page_entries(&roots);
     let listed = decode_native_collection_roots_page(&bytes).unwrap();
     assert_eq!(listed.len(), entries);

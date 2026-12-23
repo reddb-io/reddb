@@ -10,10 +10,12 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 mod fields;
+mod room;
 use fields::{
     push_native_string, push_native_string_list, read_flagged_string, read_flagged_u128,
     read_flagged_u64, read_native_string, read_native_string_list, read_u128, read_u32, read_u64,
 };
+pub use room::*;
 mod reference_frame;
 pub use reference_frame::{encode_native_record_with_names, encode_native_record_with_names_into};
 mod snapshot_names;
@@ -66,11 +68,6 @@ pub const NATIVE_METADATA_STATE_MAGIC: &[u8; 4] = b"RDMS";
 pub const NATIVE_VECTOR_ARTIFACT_MAGIC: &[u8; 4] = b"RDVA";
 pub const NATIVE_BLOB_MAGIC: &[u8; 4] = b"RDBL";
 pub const NATIVE_MANIFEST_SAMPLE_LIMIT: usize = 16;
-/// Bytes one summary page holds.
-pub const NATIVE_STORE_PAGE_CAPACITY: usize =
-    crate::file_format::PAGED_PAGE_SIZE - crate::file_format::PAGED_PAGE_HEADER_SIZE;
-/// Bytes the descriptors of native artifacts can use in their page.
-pub const NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY: usize = NATIVE_STORE_PAGE_CAPACITY - 8;
 pub const ENTITY_RECORD_MAGIC: &[u8; 4] = b"RER1";
 pub const METADATA_OVERFLOW_MAGIC: &[u8; 4] = b"RDM3";
 pub const METADATA_OVERFLOW_HEADER_BYTES: usize = 16;
@@ -1147,19 +1144,6 @@ pub fn native_store_page_checksum(data: &[u8]) -> u64 {
     hasher.finalize() as u64
 }
 
-/// How many of the first `roots` one page holds.
-pub fn native_collection_roots_page_entries(roots: &BTreeMap<String, u64>) -> usize {
-    let mut room = NATIVE_STORE_PAGE_CAPACITY - 8;
-    roots
-        .keys()
-        .take_while(|collection| {
-            let left = room.checked_sub(4 + collection.len() + 8);
-            room = left.unwrap_or(0);
-            left.is_some()
-        })
-        .count()
-}
-
 /// The first roots that fit in one page, with their number.
 pub fn encode_native_collection_roots_page(roots: &BTreeMap<String, u64>) -> Vec<u8> {
     let entries = native_collection_roots_page_entries(roots);
@@ -1931,11 +1915,6 @@ pub fn decode_native_blob_page(content: &[u8]) -> RdbFileResult<(u32, Vec<u8>)> 
         next_page,
         content[NATIVE_BLOB_PAGE_HEADER_BYTES..NATIVE_BLOB_PAGE_HEADER_BYTES + chunk_len].to_vec(),
     ))
-}
-
-/// Bytes one descriptor uses in the page of `encode_native_vector_artifact_store_page`.
-pub fn native_vector_artifact_entry_bytes(collection: &str, artifact_kind: &str) -> usize {
-    2 + collection.len() + 2 + artifact_kind.len() + 4 + 4 + 8 + 8
 }
 
 /// The caller lists only what fits in `NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY`.
