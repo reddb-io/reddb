@@ -375,7 +375,7 @@ Documents are user-facing JSON records in a collection.
 Use RLS when the rule depends on document content:
 
 ```sql
-CREATE POLICY own_docs ON DOCUMENTS OF docs
+CREATE POLICY own_docs ON docs
   USING (body.owner_id = CURRENT_USER());
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -422,24 +422,20 @@ Graphs have nodes and edges inside a collection.
 Recommended graph model:
 
 - Use IAM/RBAC to decide whether the principal may run graph commands.
-- Use RLS on `NODES OF <collection>` and `EDGES OF <collection>` for
-  ownership, tenant, visibility, and relationship-level filtering.
+- Use one RLS policy `ON <collection>` for ownership, tenant and visibility.
+  It covers the nodes and the edges. Name a property directly, such as
+  `tenant`: with `properties.tenant`, `SELECT` returns no rows.
 - Use separate service accounts for graph analytics if analytics can reveal
   structure from otherwise hidden edges.
 
 Example RLS:
 
 ```sql
-CREATE POLICY visible_nodes ON NODES OF social
+-- covers the nodes and the edges
+CREATE POLICY visible_graph ON social
   USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
-  );
-
-CREATE POLICY visible_edges ON EDGES OF social
-  USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
+    tenant = CURRENT_TENANT()
+    OR visibility = 'public'
   );
 
 ALTER TABLE social ENABLE ROW LEVEL SECURITY;
@@ -468,7 +464,7 @@ Action mapping:
 Use RLS on vector metadata for tenant isolation:
 
 ```sql
-CREATE POLICY tenant_vectors ON VECTORS OF docs
+CREATE POLICY tenant_vectors ON docs
   USING (metadata.tenant = CURRENT_TENANT());
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -500,7 +496,7 @@ Action mapping:
 RLS example:
 
 ```sql
-CREATE POLICY host_points ON POINTS OF cpu_metrics
+CREATE POLICY host_points ON cpu_metrics
   USING (tags.tenant = CURRENT_TENANT());
 
 ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
@@ -784,7 +780,7 @@ Why both resources:
 ```
 
 ```sql
-CREATE POLICY own_docs ON DOCUMENTS OF docs
+CREATE POLICY own_docs ON docs
   USING (body.owner_id = CURRENT_USER());
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -813,13 +809,10 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ```
 
 ```sql
-CREATE POLICY visible_nodes ON NODES OF social
-  USING (properties.visibility = 'public'
-         OR properties.owner_id = CURRENT_USER());
-
-CREATE POLICY visible_edges ON EDGES OF social
-  USING (properties.visibility = 'public'
-         OR properties.owner_id = CURRENT_USER());
+-- covers the nodes and the edges
+CREATE POLICY visible_graph ON social
+  USING (visibility = 'public'
+         OR owner_id = CURRENT_USER());
 
 ALTER TABLE social ENABLE ROW LEVEL SECURITY;
 ```
@@ -878,7 +871,7 @@ documentation; graph-specific runtime hooks should use these names when wired.
 ```
 
 ```sql
-CREATE POLICY tenant_vecs ON VECTORS OF docs
+CREATE POLICY tenant_vecs ON docs
   USING (metadata.tenant = CURRENT_TENANT());
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
@@ -942,7 +935,7 @@ Reader:
 Tenant/host filter:
 
 ```sql
-CREATE POLICY tenant_metrics ON POINTS OF cpu_metrics
+CREATE POLICY tenant_metrics ON cpu_metrics
   USING (tags.tenant = CURRENT_TENANT());
 
 ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
@@ -1040,13 +1033,12 @@ the resource"; RLS answers "which entities inside it".
 | Model | RLS target | Typical predicate field |
 |---|---|---|
 | Table rows | `ON TABLE table_name` or default `ON table_name` | `tenant_id`, `owner_id`, `status` |
-| Documents | `ON DOCUMENTS OF collection` | `body.tenant`, `body.owner_id` |
+| Documents | `ON collection` | `body.tenant`, `body.owner_id` |
 | KV | Treat as table/document shape | `key`, `value.tenant`, generated columns |
-| Graph nodes | `ON NODES OF collection` | `properties.tenant`, `properties.visibility` |
-| Graph edges | `ON EDGES OF collection` | `properties.tenant`, `properties.visibility` |
-| Vectors | `ON VECTORS OF collection` | `metadata.tenant`, `metadata.source` |
+| Graph nodes and edges | `ON collection` | `tenant`, `visibility` |
+| Vectors | `ON collection` | `metadata.tenant`, `metadata.source` |
 | Queue messages | `ON MESSAGES OF queue` | `payload.tenant`, `payload.owner_id` |
-| Time-series points | `ON POINTS OF series` | `tags.tenant`, `tags.host` |
+| Time-series points | `ON series` | `tags.tenant`, `tags.host` |
 
 ### Tenant isolation everywhere
 
@@ -1054,22 +1046,20 @@ the resource"; RLS answers "which entities inside it".
 CREATE POLICY tenant_rows ON orders
   USING (tenant_id = CURRENT_TENANT());
 
-CREATE POLICY tenant_docs ON DOCUMENTS OF docs
+CREATE POLICY tenant_docs ON docs
   USING (body.tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_nodes ON NODES OF social
-  USING (properties.tenant = CURRENT_TENANT());
+-- a graph: covers the nodes and the edges
+CREATE POLICY tenant_graph ON social
+  USING (tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_edges ON EDGES OF social
-  USING (properties.tenant = CURRENT_TENANT());
-
-CREATE POLICY tenant_vectors ON VECTORS OF embeddings
+CREATE POLICY tenant_vectors ON embeddings
   USING (metadata.tenant = CURRENT_TENANT());
 
 CREATE POLICY tenant_jobs ON MESSAGES OF jobs
   USING (payload.tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_points ON POINTS OF metrics
+CREATE POLICY tenant_points ON metrics
   USING (tags.tenant = CURRENT_TENANT());
 ```
 
