@@ -2367,6 +2367,28 @@ impl UnifiedStore {
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
     }
 
+    /// [`Self::try_live_table_row_head`] for a caller that already knows a
+    /// physical version of the row, usually from an index or a scan. `None`
+    /// when that version was replaced since; it needs no hint otherwise.
+    pub(crate) fn try_live_table_row_at(
+        &self,
+        collection: &str,
+        physical_id: EntityId,
+        logical_id: EntityId,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        if !self.vcs_never_used() {
+            return Ok(None);
+        }
+        Ok(self
+            .try_get(collection, physical_id, usize::MAX)?
+            .filter(|entity| {
+                matches!(entity.kind, EntityKind::TableRow { .. })
+                    && entity.logical_id() == logical_id
+                    && entity.xmax == 0
+                    && entity.branch_version().is_none()
+            }))
+    }
+
     pub(crate) fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,

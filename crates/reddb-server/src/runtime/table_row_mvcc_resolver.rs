@@ -76,6 +76,29 @@ impl TableRowMvccReadResolver {
         Ok(selected)
     }
 
+    /// [`Self::try_resolve_logical_id`] for a caller that knows a physical
+    /// version of the row. While that one is live and visible, no later
+    /// version is, and the row is found without a hint. Without the hint, the
+    /// search by logical id walks the table.
+    pub(crate) fn try_resolve_version(
+        &self,
+        store: &UnifiedStore,
+        collection: &str,
+        physical_id: EntityId,
+        logical_id: EntityId,
+    ) -> crate::RedDBResult<Option<UnifiedEntity>> {
+        let mut live = store
+            .try_live_table_row_at(collection, physical_id, logical_id)?
+            .filter(|entity| self.resolve_candidate(entity).is_some());
+        if live.is_none() {
+            return self.try_resolve_logical_id(store, collection, logical_id);
+        }
+        if let Some(manager) = store.get_collection(collection) {
+            manager.restore_owned_row_schemas(live.iter_mut());
+        }
+        Ok(live)
+    }
+
     fn needs_version_selection(&self) -> bool {
         match &self.snapshot {
             TableRowReadSnapshot::CurrentThread => {

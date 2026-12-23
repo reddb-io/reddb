@@ -423,6 +423,44 @@ impl PhysicalScanCursor {
 /// Roughly 64 MiB of hint entries per collection at the cap.
 const LIVE_ROW_VERSION_HINTS_MAX: usize = 2_000_000;
 
+/// Where the live versions of replaced rows are: logical id to physical id.
+/// Two halves bound it. When the newer half is full it takes the place of the
+/// older one, so the rows written last keep their hints. One map that was
+/// emptied when full sent the next readers of every row to a scan.
+#[derive(Default)]
+struct LiveRowVersionHints {
+    newer: HashMap<EntityId, EntityId>,
+    older: HashMap<EntityId, EntityId>,
+}
+
+impl LiveRowVersionHints {
+    fn get(&self, logical_id: EntityId) -> Option<EntityId> {
+        self.newer
+            .get(&logical_id)
+            .or_else(|| self.older.get(&logical_id))
+            .copied()
+    }
+
+    fn remember(&mut self, logical_id: EntityId, physical_id: EntityId, max: usize) {
+        if self.newer.len() >= max / 2 {
+            self.older = std::mem::take(&mut self.newer);
+        }
+        self.newer.insert(logical_id, physical_id);
+    }
+
+    /// A hint that is already present was written with a newer version. Hints
+    /// from a walk only use free room of the older half.
+    fn remember_walked(&mut self, logical_id: EntityId, physical_id: EntityId, max: usize) -> bool {
+        if self.older.len() >= max / 2 {
+            return false;
+        }
+        if !self.newer.contains_key(&logical_id) {
+            self.older.entry(logical_id).or_insert(physical_id);
+        }
+        true
+    }
+}
+
 struct UuidCheck {
     signature: [u8; 32],
     segments: Vec<(u64, u64)>,
@@ -787,7 +825,7 @@ pub struct SegmentManager {
     /// Hint only: logical row id -> physical id of the live version last
     /// inserted for it. Readers validate the hinted entity against storage, so
     /// a stale or missing entry costs the version scan, never a wrong row.
-    live_row_version_hints: RwLock<HashMap<EntityId, EntityId>>,
+    live_row_version_hints: RwLock<LiveRowVersionHints>,
     /// Absolute deadlines derived from per-entity TTL metadata. Current paged
     /// files persist this projection in their resume trailer; older files
     /// rebuild it in bounded maintenance ticks. Sweeps are O(log N + batch).
@@ -883,7 +921,7 @@ impl SegmentManager {
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),
             entity_segment: RwLock::new(HashMap::new()),
-            live_row_version_hints: RwLock::new(HashMap::new()),
+            live_row_version_hints: RwLock::new(LiveRowVersionHints::default()),
             metadata_expiry: TrackedMetadataExpiry::default(),
             metadata_expiry_projection_ready: AtomicBool::new(true),
             column_schema: RwLock::new(None),
@@ -1550,12 +1588,11 @@ impl SegmentManager {
 
     /// Record where the live version of `logical_id` was last seen.
     pub fn remember_live_row_version(&self, logical_id: EntityId, physical_id: EntityId) {
-        let mut hints = self.live_row_version_hints.write();
-        // Bounded: dropping every hint only sends readers back to the scan.
-        if hints.len() >= LIVE_ROW_VERSION_HINTS_MAX {
-            hints.clear();
-        }
-        hints.insert(logical_id, physical_id);
+        self.live_row_version_hints.write().remember(
+            logical_id,
+            physical_id,
+            LIVE_ROW_VERSION_HINTS_MAX,
+        );
     }
 
     /// Record the live versions a walk of the collection passed. A hint that
@@ -1568,21 +1605,26 @@ impl SegmentManager {
         }
         let mut hints = self.live_row_version_hints.write();
         for (logical_id, physical_id) in walked {
-            if hints.len() >= LIVE_ROW_VERSION_HINTS_MAX {
+            if !hints.remember_walked(logical_id, physical_id, LIVE_ROW_VERSION_HINTS_MAX) {
                 break;
             }
-            hints.entry(logical_id).or_insert(physical_id);
         }
     }
 
     /// How many live versions one walk may hand to
     /// [`remember_walked_live_row_versions`](Self::remember_walked_live_row_versions).
-    pub const WALKED_LIVE_ROW_VERSIONS_MAX: usize = LIVE_ROW_VERSION_HINTS_MAX;
+    pub const WALKED_LIVE_ROW_VERSIONS_MAX: usize = LIVE_ROW_VERSION_HINTS_MAX / 2;
+
+    /// Forget where the live versions are, as a restart does.
+    #[doc(hidden)]
+    pub fn forget_live_row_versions(&self) {
+        *self.live_row_version_hints.write() = LiveRowVersionHints::default();
+    }
 
     /// The live version of `logical_id`, if the hint still names one. Rows
     /// that never changed are found by their own id and need no hint.
     pub fn hinted_live_row_version(&self, logical_id: EntityId) -> Option<UnifiedEntity> {
-        let physical_id = *self.live_row_version_hints.read().get(&logical_id)?;
+        let physical_id = self.live_row_version_hints.read().get(logical_id)?;
         let entity = self.get(physical_id)?;
         (entity.id == physical_id && Self::live_row_version_key(&entity) == Some(logical_id))
             .then_some(entity)
@@ -1595,7 +1637,7 @@ impl SegmentManager {
         logical_id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<UnifiedEntity>, crate::storage::error::StoreError> {
-        let Some(physical_id) = self.live_row_version_hints.read().get(&logical_id).copied() else {
+        let Some(physical_id) = self.live_row_version_hints.read().get(logical_id) else {
             return Ok(None);
         };
         Ok(self.try_get(physical_id, limit_bytes)?.filter(|entity| {
@@ -5217,6 +5259,44 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(manager.cached_physical_root(2, || 30), 30);
+    }
+
+    #[test]
+    fn full_row_hints_drop_the_oldest_ones_only() {
+        let id = EntityId::new;
+        let mut hints = LiveRowVersionHints::default();
+        for row in 1..=25 {
+            hints.remember(id(row), id(row + 100), 10);
+            // The rows written last are always known, also right after a half
+            // was dropped.
+            for recent in row.saturating_sub(4).max(1)..=row {
+                assert_eq!(
+                    hints.get(id(recent)),
+                    Some(id(recent + 100)),
+                    "row {recent}"
+                );
+            }
+            assert!(hints.newer.len() + hints.older.len() <= 10);
+        }
+        assert_eq!(hints.get(id(1)), None);
+
+        // A newer version wins, also over one in the older half.
+        hints.remember(id(20), id(500), 10);
+        assert_eq!(hints.get(id(20)), Some(id(500)));
+
+        // A walk neither replaces a hint nor drops one.
+        let mut hints = LiveRowVersionHints::default();
+        for row in 1..=3 {
+            hints.remember(id(row), id(row + 100), 10);
+        }
+        assert!(hints.remember_walked(id(2), id(9), 10));
+        for row in 11..=15 {
+            assert!(hints.remember_walked(id(row), id(row + 100), 10));
+        }
+        assert!(!hints.remember_walked(id(16), id(116), 10));
+        assert_eq!(hints.get(id(2)), Some(id(102)));
+        assert_eq!(hints.get(id(15)), Some(id(115)));
+        assert_eq!(hints.get(id(16)), None);
     }
 
     #[test]
