@@ -56,7 +56,7 @@ fn server_does_not_redeclare_logical_wal_spool_format() {
         "reddb_file::encode_logical_wal_v3",
         "reddb_file::repair_and_index_logical_wal",
         "reddb_file::read_logical_wal_entries_from",
-        "reddb_file::rewrite_logical_wal_entries",
+        "reddb_file::LogicalWalCopy::begin",
     ] {
         assert!(
             text.contains(required),
