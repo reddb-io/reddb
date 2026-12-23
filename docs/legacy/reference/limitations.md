@@ -1441,6 +1441,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Don't run `DROP TREE` after a restart before you have run the two `UPDATE` statements.**
   It reports success, but leaves the nodes in the graph.
+- **Tree commands get slower when the graph has more nodes** (measured in v1.62.24). All nodes
+  of the graph count, not only those of the tree. With 2,000 other nodes in the graph, inserting
+  a node took 12 ms, moving 11 ms, deleting 11 ms and `TREE VALIDATE` 2 ms. With 20,000 other
+  nodes it was 39, 32, 30 and 12 ms. Keep a tree in a graph of its own if the other graph is large.
 - **Up to v1.62.23, a condition on a column that was added to a graph can read it
   as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
   finds nothing in `SELECT`, `UPDATE` and `DELETE`.
