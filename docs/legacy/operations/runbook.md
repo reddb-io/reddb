@@ -153,6 +153,7 @@ RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release af
 between several replicas (step 2).** We tested the other steps with v1.62.23, on servers
 without a login and with the lease on a local folder (`RED_BACKEND=fs`). We tested the
 comparison in step 1 only twice: with an open connection and with a cut one.
+
 1. **Stop all writes, and wait until the replicas have caught up.** Then compare two
    numbers from `GET /replication/status`: `last_applied_lsn` on the replica and
    `wal_lsn` on the primary. The replica has caught up when they are the same. If the
@@ -222,12 +223,10 @@ comparison in step 1 only twice: with an open connection and with a cut one.
      `/health/ready` still answers `200`.
    - With `RED_LEASE_REQUIRED`, a replica can refuse to start with
      `acquire writer lease: … held by`. It can also take an expired lease, and then
-     the promoted server can't start in step 6. The old primary often still has this
-     setting.
+     the promoted server can't start in step 6. Check the old primary for this setting.
 
 8. **Compare the number of rows** in your tables on each server with the new primary.
    Don't rely on `healthy` alone. Delete the old folders only after that.
-
 
 ### If the promotion is refused
 
