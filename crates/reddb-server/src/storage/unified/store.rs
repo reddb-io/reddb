@@ -562,6 +562,8 @@ mod commit;
 mod commit_bench;
 mod config_keys;
 mod impl_entities;
+#[cfg(test)]
+pub(crate) use impl_entities::ROW_VERSION_WALKS;
 mod impl_file;
 mod impl_native_a;
 mod impl_native_b;
