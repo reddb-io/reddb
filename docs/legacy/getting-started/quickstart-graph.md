@@ -37,6 +37,12 @@ INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'app', 'd
 INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway', 'db', 5.0);
 ```
 
+> [!NOTE]
+> After a restart, node labels don't work in `INSERT ... EDGE`. The error is
+> `no graph node with label 'app'`, although the node is there. Read the IDs with
+> `SELECT rid, label FROM network` and use them:
+> `INSERT INTO network EDGE (label, from_rid, to_rid, weight) VALUES ('connects', 1030, 1031, 1.0);`
+
 ## 4. Your first meaningful result
 
 Find the cheapest path from the gateway to the database. Dijkstra prefers the

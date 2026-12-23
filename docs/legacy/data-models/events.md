@@ -238,6 +238,12 @@ Backfill is the bootstrap/replay path for existing rows:
 EVENTS BACKFILL users WHERE created_at >= '2026-01-01' TO audit_log LIMIT 10000;
 ```
 
+> [!WARNING]
+> **`EVENTS BACKFILL` can miss rows.** It only finds rows that are still in memory,
+> so after a restart or a checkpoint it can send nothing, without an error.
+> Compare `matched` in its answer with `SELECT COUNT(*)`. For missing rows, read
+> them with `SELECT` and send them with `QUEUE PUSH`.
+
 Backfill events carry `synthetic: true`, use deterministic `event_id` values so
 reruns are idempotent, honor tenant scope, and apply the target subscription's
 redaction rules.
