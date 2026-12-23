@@ -1724,11 +1724,8 @@ impl RedDBRuntime {
             .max(applied_lsn)
             .max(durable_lsn);
         let result = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-        if repl.spool_prune_candidate() {
-            let fork_lsns = self.primary_replica_fork_lsns()?;
-            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            self.clean_replication_log(due, current_lsn)?;
         }
         Ok(result)
     }
@@ -1761,15 +1758,29 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn())
             .max(applied_lsn)
             .max(durable_lsn);
-        if let Some(plan) = self.primary_replica_file_plan_result()? {
-            if repl.should_check_wal_segment_prune(current_lsn, plan.segment_bytes) {
-                let _ = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            self.clean_replication_log(due, current_lsn)?;
         }
-        if repl.spool_prune_candidate() {
+        Ok(())
+    }
+
+    /// Removes records from both copies of the replication log that every
+    /// replica and fork has passed.
+    pub(crate) fn clean_replication_log(
+        &self,
+        due: crate::replication::primary::DueLogCleanup,
+        current_lsn: u64,
+    ) -> RedDBResult<()> {
+        let Some(repl) = self.primary_replication() else {
+            return Ok(());
+        };
+        if due.segments {
+            self.prune_primary_replica_wal_segments_at(current_lsn)?;
+        }
+        if due.spool {
             let fork_lsns = self.primary_replica_fork_lsns()?;
             if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after gRPC replica ACK");
+                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
             }
         }
         Ok(())

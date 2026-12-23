@@ -1031,6 +1031,52 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
+/// B-611: replica `late` catches up. `late` may never lose its place for being
+/// behind, and a cleanup must not write more than it removes.
+#[test]
+fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
+    let data_path = temp_data_path("cleanup_late_replica");
+    let config = crate::replication::ReplicationConfig::primary()
+        .with_slot_retention_max_lag_lsn(1_000)
+        .with_slot_idle_timeout_ms(0);
+    let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    primary.register_replica("fast".to_string());
+    primary.register_replica("late".to_string());
+    let mut records: Vec<_> = (1..=9_000u64).map(|lsn| (lsn, vec![7; 8])).collect();
+    primary
+        .try_append_logical_records(&mut records)
+        .expect("append");
+    primary.ack_replica_lsn("fast", 9_000, 9_000);
+
+    // 2,976 records could go, but 6,024 would have to be written again.
+    primary.ack_replica_lsn("late", 4_000, 4_000);
+    assert!(primary.begin_due_log_cleanup(9_000).is_none());
+
+    primary.ack_replica_lsn("late", 6_000, 6_000);
+    let due = primary.begin_due_log_cleanup(9_000).expect("a cleanup");
+    assert!(due.spool && !due.segments);
+    let segment_bytes = primary.wal_segment_bytes().expect("segments");
+    assert!(
+        primary.begin_due_log_cleanup(2 * segment_bytes).is_none(),
+        "one cleanup at a time"
+    );
+    let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
+    assert_eq!(pruned, Some(4_976));
+    drop(due);
+    let slots = primary.slot_snapshots();
+    assert!(slots.iter().all(|slot| slot.invalidation_reason.is_none()));
+    let spool = primary.logical_wal_spool.as_ref().expect("spool");
+    assert_eq!(spool.oldest_lsn().expect("oldest"), Some(4_977));
+
+    // The turned down cleanup did not mark its segments as done.
+    let due = primary.begin_due_log_cleanup(2 * segment_bytes);
+    assert!(due.expect("a cleanup").segments);
+
+    let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
+    let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
+    let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
+
 fn b554_send(primary: &PrimaryReplication, lsns: &[u64]) -> io::Result<()> {
     let mut records: Vec<_> = lsns.iter().map(|&lsn| (lsn, vec![lsn as u8])).collect();
     primary.try_append_logical_records_outbox_backed(&mut records)
