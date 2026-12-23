@@ -68,6 +68,19 @@ RedDB v0.1 (Beta) has the following known limitations:
   table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
+- **A comparison with `NULL` can match every row** (measured in v1.62.23). In
+  standard SQL, `n <> NULL` matches no row. In RedDB it matches every row that has
+  a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`
+  is `NULL`.** The same happens with `NOT (n = $1)` and `NOT (n > $1)`, and in
+  `SELECT`, `UPDATE` and `ON CONFLICT DO UPDATE`. `NOT (n IN (10, $1))` matches
+  every row except those with 10. `n = NULL` and `n NOT IN (10, NULL)` match no
+  row, as they should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow
+  standard SQL. Check that a value isn't `NULL` before you use it with `<>` or
+  `NOT` in a `DELETE` or `UPDATE`.
+- **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
+  v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
+  `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
+  out. To leave them out, add `AND tag IS NOT NULL`.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
