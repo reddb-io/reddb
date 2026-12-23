@@ -269,9 +269,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON DATABASE main TO app, worker;
 GRANT SELECT ON DATABASE main TO reports;
 ```
 
-These grants cover the rows of all collections. They don't cover commands such
-as `CREATE TABLE`, `SET CONFIG` or `KV PUT`. A user that runs those needs a
-policy.
+These grants cover reading all collections and changing the rows of tables. They
+don't cover adding documents, vectors or time-series points, `KV PUT`, queue
+commands, or commands such as `CREATE TABLE` and `SET CONFIG`. A user that runs
+those needs an access policy too. For writes, its resource is
+`collection:<name>`, and `queue:<name>` for a queue.
 
 ## Resource naming
 
