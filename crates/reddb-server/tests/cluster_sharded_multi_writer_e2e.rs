@@ -6755,6 +6755,111 @@ async fn a_window_function_sees_the_rows_of_every_server() {
     }
 }
 
+/// A vector search finds the nearest vectors of every server, also when the
+/// collection has fewer copies than the cluster has servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_vector_search_asks_every_owner() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let port = nodes[0].http_port;
+    tokio::task::spawn_blocking(move || {
+        let policy = r#"{"collection":"part","replication_factor":2}"#;
+        let (status, _, body) = http_request(port, "POST", "/cluster/tiering/policy", Some(policy));
+        assert_eq!(status, 200, "{body}");
+    })
+    .await
+    .expect("policy");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|node| node.coordinator.tiering_policies().len() == 1)
+    {
+        assert!(Instant::now() < deadline, "the policy did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let first = &runtimes[0];
+        // `v-0` points to the east, every next one a little more to the north.
+        for collection in ["whole", "part"] {
+            exec_sql(first, &format!("CREATE VECTOR {collection} DIM 2 METRIC cosine"))
+                .expect("CREATE VECTOR");
+            for i in 0..60 {
+                let (y, x) = (f64::from(i) * 0.05).sin_cos();
+                let kind = if i % 2 == 0 { "even" } else { "odd" };
+                let sql = format!(
+                    r#"INSERT INTO {collection} VECTOR (embedding, content, metadata) VALUES ([{x:.6}, {y:.6}], 'v-{i}', '{{"kind":"{kind}"}}')"#
+                );
+                exec_sql(first, &sql).expect("INSERT");
+            }
+            exec_sql(
+                first,
+                &format!("DELETE FROM {collection} WHERE content = 'v-2'"),
+            )
+            .expect("DELETE");
+        }
+        let names = |runtime: &RedDBRuntime, sql: &str| -> Vec<String> {
+            exec_sql(runtime, sql)
+                .expect(sql)
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get("content") {
+                    Some(Value::Text(name)) => name.to_string(),
+                    other => panic!("{sql}: {other:?}"),
+                })
+                .collect()
+        };
+        let list = |ids: &[u32]| -> Vec<String> { ids.iter().map(|i| format!("v-{i}")).collect() };
+        // The copies of the other servers can be a moment behind.
+        std::thread::sleep(Duration::from_millis(500));
+        for (server, runtime) in runtimes.iter().enumerate() {
+            for collection in ["whole", "part"] {
+                for mode in ["EXACT", "APPROXIMATE"] {
+                    let search = format!("VECTOR SEARCH {collection} SIMILAR TO [1, 0]");
+                    for (sql, wanted) in [
+                        (
+                            format!("{search} MODE {mode} LIMIT 6"),
+                            list(&[0, 1, 3, 4, 5, 6]),
+                        ),
+                        (
+                            format!("{search} WHERE kind = 'even' MODE {mode} LIMIT 4"),
+                            list(&[0, 4, 6, 8]),
+                        ),
+                        (format!("{search} MODE {mode} LIMIT 1"), list(&[0])),
+                    ] {
+                        assert_eq!(names(runtime, &sql), wanted, "{server}: {sql}");
+                    }
+                    let all = names(runtime, &format!("{search} MODE {mode} LIMIT 100"));
+                    let wanted: Vec<u32> = (0..60).filter(|i| *i != 2).collect();
+                    assert_eq!(all, list(&wanted), "{server}: {collection} {mode}");
+                }
+                let sql = format!("SEARCH SIMILAR [1.0, 0.0] COLLECTION {collection} LIMIT 6");
+                let found = exec_sql(runtime, &sql).expect(&sql);
+                let scores: Vec<f64> = found
+                    .result
+                    .records
+                    .iter()
+                    .map(|row| match row.get("score") {
+                        Some(Value::Float(score)) => *score,
+                        other => panic!("{sql}: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(scores.len(), 6, "{server}: {sql}");
+                for (score, i) in scores.iter().zip([0, 1, 3, 4, 5, 6]) {
+                    let wanted = (f64::from(i) * 0.05).cos();
+                    assert!((score - wanted).abs() < 1e-3, "{server}: {sql}: {scores:?}");
+                }
+            }
+        }
+    })
+    .await
+    .expect("searches");
+    for node in nodes {
+        node.kill();
+    }
+}
+
 /// Outside a cluster nothing of this is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_without_sql_work_outside_a_cluster() {

@@ -859,7 +859,7 @@ pub(super) fn runtime_record_rank_score(record: &UnifiedRecord) -> f64 {
     .unwrap_or(0.0)
 }
 
-pub(super) fn compare_runtime_ranked_records(
+pub(crate) fn compare_runtime_ranked_records(
     left: &UnifiedRecord,
     right: &UnifiedRecord,
 ) -> Ordering {

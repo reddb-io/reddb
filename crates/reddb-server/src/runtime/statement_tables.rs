@@ -2,7 +2,8 @@
 //! their rows. See `LiveClusterCoordinator::check_every_row_is_here`.
 
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp, EXISTS_EXPR,
+    BinOp, Expr, FieldRef, QueryExpr, SearchCommand, SelectItem, TableQuery, TableSource, UnaryOp,
+    VectorSource, EXISTS_EXPR,
 };
 use reddb_types::Value;
 
@@ -21,7 +22,8 @@ pub(crate) struct PlacingKey {
 
 impl RedDBRuntime {
     /// Every table that a statement reads. None for a statement that finds its
-    /// rows in another way, as a vector search does.
+    /// rows in another way, as a full-text search does. The collection of a
+    /// vector search is not one of them: every server is asked for its vectors.
     pub(crate) fn tables_of_statement(
         &self,
         sql: &str,
@@ -40,19 +42,23 @@ impl RedDBRuntime {
         };
         let mut names = match expr {
             QueryExpr::Table(_) | QueryExpr::Join(_) => collect_table_refs(expr),
-            QueryExpr::Update(_) | QueryExpr::Delete(_) => Vec::new(),
+            QueryExpr::Update(_) | QueryExpr::Delete(_) | QueryExpr::Vector(_) => Vec::new(),
             _ => return Ok(Vec::new()),
         };
+        names.extend(collection_of_query_vector(expr));
         collect_nested_reads(expr, &mut names);
         self.stored_tables(names)
     }
 
     /// The tables that the subqueries of a statement read.
     pub(crate) fn tables_of_subqueries(&self, expr: &QueryExpr) -> RedDBResult<Vec<String>> {
-        let mut names = Vec::new();
+        let mut names = Vec::from_iter(collection_of_query_vector(expr));
         if matches!(
             expr,
-            QueryExpr::Table(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+            QueryExpr::Table(_)
+                | QueryExpr::Update(_)
+                | QueryExpr::Delete(_)
+                | QueryExpr::Vector(_)
         ) {
             collect_nested_reads(expr, &mut names);
         }
@@ -76,6 +82,28 @@ impl RedDBRuntime {
             }
         }
         Ok(tables)
+    }
+}
+
+/// The collection of a vector search and how many vectors it asks for.
+pub(crate) fn vector_search(expr: Option<&QueryExpr>) -> Option<(&str, usize)> {
+    match expr? {
+        QueryExpr::Vector(query) => Some((&query.collection, query.k.max(1))),
+        QueryExpr::SearchCommand(SearchCommand::Similar {
+            collection, limit, ..
+        }) => Some((collection, (*limit).max(1))),
+        _ => None,
+    }
+}
+
+/// The collection of the stored vector that a search takes as its start.
+fn collection_of_query_vector(expr: &QueryExpr) -> Option<String> {
+    match expr {
+        QueryExpr::Vector(query) => match &query.query_vector {
+            VectorSource::Reference { collection, .. } => Some(collection.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

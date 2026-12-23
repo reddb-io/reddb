@@ -8314,6 +8314,27 @@ impl LiveClusterCoordinator {
         Ok(result)
     }
 
+    /// Ask every owner for its nearest vectors, unless this server has a copy of
+    /// all of them. A forwarded search is only about the vectors that are owned
+    /// here.
+    fn search_every_owner(
+        &self,
+        expr: Option<&QueryExpr>,
+        local_only: bool,
+    ) -> Option<ClusterStatement> {
+        let (collection, k) = crate::runtime::statement_tables::vector_search(expr)?;
+        (local_only
+            || self
+                .check_every_row_is_here(&[collection.to_string()])
+                .is_err())
+        .then(|| ClusterStatement::ScatterRead {
+            collection: collection.to_string(),
+            is_count_star: false,
+            has_filter: false,
+            limit: Some(k as u64),
+        })
+    }
+
     /// Refuse a statement for which this server would need every row of one of
     /// `tables`, but has only a part of them (B-676). A name without a
     /// placement has its rows on every server.
@@ -8431,6 +8452,13 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+
+        let classified = match classified {
+            ClusterStatement::LocalOnly => self
+                .search_every_owner(parsed_expr.as_ref(), local_only)
+                .unwrap_or(ClusterStatement::LocalOnly),
+            other => other,
+        };
 
         // B-85 abort-only session fence: once an explicit cluster transaction
         // fails a write or replication step, reject EVERY subsequent statement
@@ -9279,7 +9307,9 @@ impl LiveClusterCoordinator {
             } => {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
-                if read_pref.uses_mirrors() {
+                let searches_vectors =
+                    crate::runtime::statement_tables::vector_search(parsed_expr.as_ref()).is_some();
+                if read_pref.uses_mirrors() && !searches_vectors {
                     if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                         self.require_complete_local_collection(&collection)?;
                         return Ok(None);
@@ -10864,6 +10894,8 @@ impl LiveClusterCoordinator {
             Some(QueryExpr::Table(tq)) => Some(tq.clone()),
             _ => None,
         };
+        let searches_vectors =
+            crate::runtime::statement_tables::vector_search(parsed_expr.as_ref()).is_some();
         let count_star_col = count_star_output_name(parsed_tq.as_ref());
         let agg_spec = if is_count_star {
             None
@@ -10962,6 +10994,9 @@ impl LiveClusterCoordinator {
                 )?;
                 self.maybe_prune_local_partial_agg(coll_id, &shard_col, tq, spec, &mut partials);
                 encode_partial_agg_result(sql, spec, &partials)
+            } else if searches_vectors {
+                let expr = parsed_expr.clone().expect("a vector search is parsed");
+                self.search_owned_vectors(runtime, coll_id, &shard_col, sql, expr)?
             } else {
                 let source = scatter_shard_field(&shard_col);
                 let can_use_private_scatter_scope = parsed_tq.as_ref().is_some_and(|tq| {
@@ -11144,7 +11179,8 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
-        let read_until = (runtime.current_xid().is_none() && parsed_tq.is_some())
+        let read_until = (runtime.current_xid().is_none()
+            && (parsed_tq.is_some() || searches_vectors))
             .then(|| self.read_reassignment_deadline());
 
         let mut skip_scatter_sleep = false;
@@ -11501,6 +11537,13 @@ impl LiveClusterCoordinator {
             }
             merged.result.records.extend(leg.result.records);
         }
+        if searches_vectors {
+            // Each owner sent its nearest. The nearest of all are among them.
+            merged
+                .result
+                .records
+                .sort_by(crate::runtime::query_exec::compare_runtime_ranked_records);
+        }
         if let Some(ref tq) = parsed_tq {
             apply_scatter_order_offset_limit_planned(
                 &mut merged.result.records,
@@ -11515,6 +11558,49 @@ impl LiveClusterCoordinator {
         strip_hidden_scatter_sort_columns(&mut merged, sort_plan.as_ref());
         merged.result.pre_serialized_json = None;
         Ok(merged)
+    }
+
+    /// The nearest vectors among those that this server owns.
+    fn search_owned_vectors(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        sql: &str,
+        expr: QueryExpr,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let collection = coll_id.as_str();
+        let unavailable = || RedDBError::Query(SCATTER_UNAVAILABLE.into());
+        let generation = self.collection_read_generation(collection);
+        if generation.pending && !self.only_displaced_installs(coll_id) {
+            return Err(unavailable());
+        }
+        // A vector can have no text.
+        let optional_content = shard_col == "content"
+            && runtime
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::Vector
+                });
+        let scope = ClusterScatterReadScopeGuard::enter(
+            collection.to_string(),
+            shard_col.to_string(),
+            self.time_bucket_ns_for(collection),
+            optional_content,
+            self.owned_hash_spans_for(coll_id).ok_or_else(unavailable)?,
+        );
+        let mut found = runtime.execute_prepared_query(sql, expr)?;
+        let outcome = scope.take_outcome();
+        drop(scope);
+        if !outcome.enforced
+            || outcome.saw_missing_key
+            || generation != self.collection_read_generation(collection)
+        {
+            return Err(unavailable());
+        }
+        found.result.pre_serialized_json = None;
+        Ok(found)
     }
 
     /// Execute the local owned-ranges partial aggregation pass for a distributed
