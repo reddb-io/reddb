@@ -2561,6 +2561,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_keeps_running_when_a_change_removes_nothing() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::storage::profile::StorageDeployPreset;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str, replication| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join(name))
+                    .with_storage_profile(
+                        StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
+                    )
+                    .expect("profile")
+                    .with_replication(replication)
+                    .with_replica_loop_enabled(false),
+            )
+            .expect(name)
+        };
+        let primary = open("primary.rdb", ReplicationConfig::primary());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        let replica = open("replica.rdb", config);
+        replica.start_replica_loop(endpoint);
+
+        let (writer, reader) = (primary.clone(), replica.clone());
+        tokio::task::spawn_blocking(move || {
+            // Each statement arrives alone.
+            let run = |sql: &str| {
+                writer.execute_query(sql).expect(sql);
+                reader
+                    .wait_for_lsn(writer.primary_logical_head_lsn(), Duration::from_secs(15))
+                    .expect(sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            };
+            let rows = |runtime: &RedDBRuntime| {
+                let read = runtime.execute_query("SELECT id FROM items").expect("read");
+                read.result.records.len()
+            };
+            run("CREATE TABLE items (id INT)");
+            run("CREATE QUEUE empty");
+            run("DROP QUEUE empty");
+            run("CREATE QUEUE jobs");
+            run("QUEUE GROUP CREATE jobs workers");
+            run("QUEUE PUSH jobs 'one'");
+            run("DROP QUEUE jobs");
+            run("INSERT INTO items (id) VALUES (1)");
+            assert_eq!((rows(&writer), rows(&reader)), (1, 1));
+
+            let store = reader.db().store();
+            let items = store.get_collection("items").expect("items");
+            for row in items.query_all(|_| true) {
+                store.delete("items", row.id).expect("lose the row");
+            }
+            run("DELETE FROM items WHERE id = 1");
+            run("INSERT INTO items (id) VALUES (2)");
+            assert_eq!((rows(&writer), rows(&reader)), (1, 1));
+        })
+        .await
+        .expect("statements");
+
+        replica.stop_replica_loop();
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn primary_replicates_create_table_pk_index_and_secondary_index_to_replica() {
         use crate::auth::{AuthConfig, AuthStore};
         use crate::replication::ReplicationConfig;

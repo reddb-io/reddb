@@ -1888,7 +1888,8 @@ impl RedDBRuntime {
         defer_segment: bool,
     ) -> RedDBResult<RelayDeferral> {
         assert!(cursor.is_some() || replay_wal.is_empty());
-        assert!(!defer_segment || !replay_wal.is_empty());
+        // Without a changed row there is no log record that could carry the segment.
+        let defer_segment = defer_segment && !replay_wal.is_empty();
         // If a prior Stage-2 wave left an unsealed `RRP1` stage-backed bookmark
         // in `replication.relay.pending.<id>`, seal it cleanly before recording
         // a non-stage-backed batch (e.g., DDL/Transaction) so relay segments
@@ -2597,6 +2598,85 @@ mod tests {
             0,
             "stage WAL must be truncated after durable recovery"
         );
+    }
+
+    #[test]
+    fn a_replica_starts_after_a_staged_change_that_removes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str, replication| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join(name))
+                    .with_replication(replication)
+                    .with_replica_loop_enabled(false),
+            )
+            .expect(name)
+        };
+        let primary = open(
+            "primary.rdb",
+            crate::replication::ReplicationConfig::primary(),
+        );
+        let run = |sql: &str| {
+            primary.execute_query(sql).expect(sql);
+            primary.primary_logical_head_lsn()
+        };
+        run("CREATE TABLE items (id INT)");
+        let applied = run("INSERT INTO items (id) VALUES (1)");
+        let head = run("DELETE FROM items WHERE id = 1");
+        let records = primary
+            .primary_replication()
+            .expect("primary replication")
+            .wal_buffer
+            .read_since(0, 64);
+        assert_eq!(records.len() as u64, head);
+        let (before, removal) = records.split_at(usize::try_from(applied).expect("records"));
+        assert!(!removal.is_empty());
+
+        // The replica has the position after the INSERT, but not the row.
+        let start = || {
+            open(
+                "replica.rdb",
+                crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
+            )
+        };
+        let replica = start();
+        let replica_id = replica.resolve_replica_id();
+        let stage_path = replica
+            .replica_stage_wal_path(&replica_id)
+            .expect("stage wal path");
+        replica
+            .record_replica_relay_batch_with_cursor(
+                &replica_id,
+                before,
+                applied,
+                Some(&crate::json!({ "last_applied_lsn": applied })),
+                crate::storage::unified::DeferredStoreWalActions::default(),
+                false,
+            )
+            .expect("record the position");
+        let staged: Vec<(u64, u64, &[u8])> = removal
+            .iter()
+            .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
+            .collect();
+        ReplicaStageWal::open(&stage_path, applied)
+            .expect("open stage wal")
+            .append_batch_and_sync(&staged)
+            .expect("stage the removal");
+        drop(replica);
+
+        for round in 1..=2 {
+            let replica = start();
+            assert_eq!(
+                replica.config_u64("replication.last_applied_lsn", 0),
+                head,
+                "start {round}"
+            );
+            replica
+                .validate_replica_relay_history(&replica_id)
+                .expect("relay history");
+            assert!(read_staged_wal_records_after(&stage_path, 0)
+                .expect("read stage wal")
+                .is_empty());
+        }
     }
 
     #[test]
