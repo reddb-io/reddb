@@ -512,6 +512,8 @@ fn a_row_is_checked_again_after_the_index_lookup() {
 }
 
 /// `v` repeats every 500 rows, so an answer sorted by `v` has equal values.
+/// The rows of the two tables have different row ids, and an `UPDATE` writes
+/// its rows in the order of those: only `id` puts equal values in one order.
 fn insert_repeating(runtime: &RedDBRuntime, name: &str, rows: std::ops::Range<i64>) {
     let rows: Vec<String> = rows
         .map(|id| format!("({id}, {}, {})", id % 500, id % 3))
@@ -531,9 +533,9 @@ fn assert_same_ranges(runtime: &RedDBRuntime, name: &str, when: &str) {
     ] {
         for select in [
             "SELECT id, v, g FROM {t} WHERE {c} ORDER BY id",
-            "SELECT id, v FROM {t} WHERE {c} ORDER BY v",
-            "SELECT id, v FROM {t} WHERE {c} ORDER BY v LIMIT 7",
-            "SELECT id, v FROM {t} WHERE {c} ORDER BY v DESC LIMIT 7 OFFSET 3",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v, id",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v, id LIMIT 7",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v DESC, id LIMIT 7 OFFSET 3",
             "SELECT COUNT(*) AS n, SUM(v) AS s FROM {t} WHERE {c}",
         ] {
             let sql = select.replace("{c}", condition);
