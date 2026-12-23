@@ -209,6 +209,7 @@ mod tests {
             "INSERT INTO t (a) VALUES (?x) :y",
             "UPDATE t SET a = b > :c",
             "DELETE FROM t WHERE a = ?x",
+            "VECTOR SEARCH v SIMILAR TO [1] WHERE a = '?x :y'",
         ] {
             assert_eq!(detect_mode(write), QueryMode::Sql, "{write}");
         }
