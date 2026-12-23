@@ -380,7 +380,9 @@ red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
 
 ## red health
 
-Check server health.
+Check whether a port of the server accepts a connection. The exit code is `0` if it does
+and `1` if not. The command sends no request. To check whether the server answers, ask
+`GET /health/live` or `GET /health/ready`.
 
 ```bash
 red health [--bind host:port] [--grpc|--http]
@@ -389,8 +391,8 @@ red health [--bind host:port] [--grpc|--http]
 | Flag | Short | Description |
 |:-----|:------|:------------|
 | `--bind` | `-b` | Server address. Defaults to `127.0.0.1:5050` when no transport is selected |
-| `--grpc` | | Probe gRPC listener |
-| `--http` | | Probe HTTP listener |
+| `--grpc` | | Check the gRPC port |
+| `--http` | | Check the HTTP port |
 
 ## red doctor
 
