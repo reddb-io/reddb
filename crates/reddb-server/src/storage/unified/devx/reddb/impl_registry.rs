@@ -132,6 +132,17 @@ impl RedDB {
             .read()
             .ok()
             .and_then(|defaults| defaults.get(collection).copied())
+            // An earlier version stored `RETENTION 0` as a lifetime of 0. It
+            // means no retention.
+            .filter(|ttl_ms| *ttl_ms != 0 || !self.has_time_retention(collection))
+    }
+
+    /// Whether the default lifetime of `collection` comes from `RETENTION`.
+    fn has_time_retention(&self, collection: &str) -> bool {
+        self.hypertables().get(collection).is_some()
+            || self
+                .collection_contract(collection)
+                .is_some_and(|contract| contract.declared_model == CollectionModel::METRICS)
     }
 
     pub fn set_collection_default_ttl_ms(&self, collection: impl Into<String>, ttl_ms: u64) {

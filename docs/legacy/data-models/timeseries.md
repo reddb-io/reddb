@@ -238,11 +238,12 @@ The server deletes expired points in the background. The period counts from the
 **insertion** of the point, not from its `timestamp`. If you import old data, it stays
 for the full period after the import.
 
-Set `RETENTION` when you create the time series. `ALTER COLLECTION … SET RETENTION` is
-accepted later, but deletes nothing in a time series.
+To change the period later, use `ALTER COLLECTION sensor_data SET RETENTION 90 d`, or
+`UNSET RETENTION` to keep all new points. Both count for points inserted from then on.
+Points that are already stored keep their lifetime.
 
-Don't use `RETENTION 0`: every new point disappears at once. To keep all points, leave
-`RETENTION` out.
+To keep all points, leave `RETENTION` out. `RETENTION 0` means the same, but in v1.62.24
+and earlier it made every new point disappear at once.
 
 In a hypertable, `RETENTION` works the same way, but a `TTL` doesn't delete rows. See
 [Expiry and Retention](./partition-ttl.md).

@@ -18,6 +18,8 @@ where the `TTL` deletes nothing.
 | `ALTER TABLE … SET RETENTION … ON column` | Tables | Yes, by the time in that column |
 | `ALTER COLLECTION … SET RETENTION` | Streams | Yes, by `created_at` |
 | `CREATE TIMESERIES … RETENTION` | Time series | Yes, counted from the **insertion** of the row |
+| `ALTER COLLECTION … SET RETENTION` | Time series | Yes, but only rows inserted after the statement |
+| `POST /logs/{name}/retention` with a body | Log collections | Yes, once per call. See [Log Collections](../guides/log-collections.md#post-logsnameretention) |
 | `CREATE METRICS … RETENTION` | Metrics | Only when you call `POST /retention/apply`, by the time of the sample |
 | `CREATE HYPERTABLE … RETENTION` | Hypertables | Yes, counted from the **insertion** of the row |
 | `CREATE HYPERTABLE … TTL` | Hypertables | **No** |
@@ -26,12 +28,24 @@ where the `TTL` deletes nothing.
 `Table(Ledger)` collections refuse a TTL, because deleting a row would break the hash
 chain.
 
-**Never use `RETENTION 0` or a negative value** in `CREATE TIMESERIES` or
-`CREATE HYPERTABLE`: every new row disappears at once, without an error. To keep all rows,
-leave `RETENTION` out.
+To keep all rows, leave `RETENTION` out. `RETENTION 0` means the same, and a negative
+value is refused. **In v1.62.24 and earlier, never use either of them:** every new row
+disappears at once, without an error.
 
 A deleted row no longer appears in queries. That isn't proof that its values are gone
 from the database files, the write-ahead log or backups.
+
+## See which retention is active
+
+```sql
+SELECT name, retention_duration, retention_status FROM red.retention
+WHERE retention_status IS NOT NULL;
+```
+
+`retention_duration` is in milliseconds. With the status `active`, the server deletes by
+this retention. With `stored`, the setting exists, but the server deletes nothing by
+itself: that is so for the `TTL` of a hypertable, for metrics, and for a time series whose
+`SET RETENTION` comes from v1.62.24 or earlier.
 
 ## Delete old rows from a hypertable
 
@@ -82,8 +96,17 @@ CREATE TIMESERIES sensor_data RETENTION 365 d;
 The period counts from the insertion of the row, not from its `timestamp`. If you import
 old data, it stays for the full period after the import.
 
-Set `RETENTION` when you create the time series. `ALTER COLLECTION … SET RETENTION` is
-accepted for a time series, but deletes nothing there.
+To set or change the period later:
+
+```sql
+ALTER COLLECTION sensor_data SET RETENTION 90 d;
+ALTER COLLECTION sensor_data UNSET RETENTION;
+```
+
+Both statements count for rows inserted from then on. Rows that are already stored keep
+the lifetime they got when they were inserted. The answer of `SET RETENTION` contains the
+statements that delete the older ones. If you ran `SET RETENTION` on v1.62.24 or earlier,
+it deletes nothing. Run it again.
 
 ## See also
 
