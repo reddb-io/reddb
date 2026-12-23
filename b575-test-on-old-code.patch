@@ -1,0 +1,42 @@
+diff --git a/crates/reddb-server/src/runtime/impl_queue.rs b/crates/reddb-server/src/runtime/impl_queue.rs
+index c16ca27d3..d36354162 100644
+--- a/crates/reddb-server/src/runtime/impl_queue.rs
++++ b/crates/reddb-server/src/runtime/impl_queue.rs
+@@ -363,7 +363,7 @@ pub static EVENTS_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
+ const OUTBOX_WARN_BYTES: u64 = 1 << 30;
+ 
+ /// Route all new events to DLQ when estimated outbox exceeds this value (10 GiB).
+-const OUTBOX_MAX_BYTES: u64 = 10 * (1 << 30);
++const OUTBOX_MAX_BYTES: u64 = 4 * 1024;
+ 
+ /// Running estimate of bytes pending in event queues (approximate; not decremented on consume).
+ static OUTBOX_APPROX_BYTES: AtomicU64 = AtomicU64::new(0);
+@@ -5476,6 +5476,28 @@ mod presence_integration_tests {
+     use crate::storage::queue::presence::{PresenceState, DEFAULT_PRESENCE_TTL_MS};
+     use crate::{RedDBOptions, RedDBRuntime};
+ 
++    /// The consumer keeps up, so no event may leave for the dead-letter queue,
++    /// however many the server has sent since its start (B-575).
++    #[test]
++    fn consumed_events_do_not_count_against_later_ones() {
++        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
++        rt.execute_query("CREATE QUEUE t_events").unwrap();
++        rt.execute_query("CREATE TABLE t (id INT, v TEXT) WITH EVENTS TO t_events")
++            .unwrap();
++        for id in 0..8 {
++            let v = "x".repeat(1024);
++            rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"))
++                .unwrap();
++            let popped = rt.execute_query("QUEUE POP t_events").unwrap();
++            assert_eq!(popped.result.records.len(), 1, "event {id} is missing");
++        }
++        assert!(rt
++            .db()
++            .store()
++            .get_collection("t_events_outbox_dlq")
++            .is_none());
++    }
++
+     /// Issue #742 acceptance: `QUEUE READ` must register and refresh
+     /// consumer presence. The snapshot exposes the same `(queue, group,
+     /// consumer)` triple the read named, with `state = Active`.
