@@ -510,6 +510,10 @@ pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
             }
             out.write_str("]")
         }
+        Value::Json(bytes) => match reddb_types::json_text::canonical(bytes) {
+            Some(text) => out.write_str(text),
+            None => storage_json_bytes_to_json(bytes).write_compact_to(out),
+        },
         _ => storage_value_to_json(value).write_compact_to(out),
     }
 }
@@ -683,6 +687,30 @@ mod tests {
             let mut out = String::new();
             write_storage_value_json(&mut out, &value).expect("write");
             assert_eq!(out, text);
+            assert_eq!(out, storage_value_to_json(&value).to_string_compact());
+        }
+    }
+
+    #[test]
+    fn stored_json_is_written_as_before() {
+        let mut container = Vec::new();
+        reddb_types::document_body_codec::encode(
+            &[("b", &Value::Integer(1)), ("a", &Value::Null)],
+            &mut container,
+        )
+        .expect("encode");
+        for bytes in [
+            br#"{"a":[1,2.5,"x"],"b":{}}"#.to_vec(),
+            br#"{"b": 1.0, "a": [ ]}"#.to_vec(),
+            br#"{"a":1,"a":2}"#.to_vec(),
+            b"broken".to_vec(),
+            vec![0xff],
+            Vec::new(),
+            container,
+        ] {
+            let value = Value::Json(bytes);
+            let mut out = String::new();
+            write_storage_value_json(&mut out, &value).expect("write");
             assert_eq!(out, storage_value_to_json(&value).to_string_compact());
         }
     }
