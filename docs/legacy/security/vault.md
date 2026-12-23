@@ -423,58 +423,17 @@ certificate, or use a `production`/`cloud` bootstrap preset.
 
 ## 7. Docker deploy
 
-The production-secure pattern uses Docker secrets + a tmpfs mount + the
-binary's supported `*_FILE` variables. This avoids every common
-secret-leakage anti-pattern.
+Mount the certificate as a Docker secret and pass only its path, with
+`REDDB_CERTIFICATE_FILE`. The certificate is then never part of the image or of
+`docker inspect`.
 
-### docker-compose.vault.yml
+The file `examples/docker-compose.vault.yml` does this. Follow
+[the steps in the Docker guide](../getting-started/docker.md#2-production-secure-vault--docker-secrets).
 
-```yaml
-# examples/docker-compose.vault.yml
-services:
-  reddb:
-    image: ghcr.io/reddb-io/reddb:latest
-    ports:
-      - "5000:5000"
-      - "5050:5050"
-    volumes:
-      - reddb-data:/data
-    environment:
-      # Point at the secret file, NOT the secret value
-      REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-      RED_ADMIN_TOKEN_FILE: /run/secrets/reddb_admin_token
-    secrets:
-      - reddb_certificate
-      - reddb_admin_token
-    command:
-      - server
-      - --path=/data/data.rdb
-      - --auth
-      - --require-auth
-      - --vault
-      - --http-bind=0.0.0.0:5000
-      - --wire-bind=0.0.0.0:5050
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "red", "doctor", "--bind", "127.0.0.1:5000"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-secrets:
-  reddb_certificate:
-    file: ./secrets/reddb_certificate.txt    # mode 0400, owned by you
-  reddb_admin_token:
-    file: ./secrets/reddb_admin_token.txt
-
-volumes:
-  reddb-data:
-```
-
-The Docker daemon mounts each secret at `/run/secrets/<name>` on a
-**tmpfs** (RAM-backed) filesystem with mode `0400`, owner `root`. The
-file is never written to the container layer, never appears in image
-history, and is unmounted on container stop.
+- **With Docker Compose,** the secret is the file on your computer, with the owner and the
+  rights that it has there. The container runs as user `65532` and must be able to read it.
+- **With Docker Swarm,** the secret comes from `docker secret create`, and Swarm mounts it
+  from memory.
 
 ### Anti-patterns (do not do these)
 
@@ -493,7 +452,7 @@ history, and is unmounted on container stop.
 
 | Pattern                                                   | Why it's safe                                     |
 |:----------------------------------------------------------|:--------------------------------------------------|
-| Docker secret + tmpfs + `*_FILE` env var                  | Cert never hits disk in the container, never appears in `docker inspect`. |
+| Docker secret + `*_FILE` env var                          | Cert is never part of the image or of `docker inspect`. |
 | K8s Secret + `secretKeyRef` env var                       | Cert injected by the kubelet at pod start; etcd-encrypted at rest if cluster is configured. |
 | K8s Secret + projected volume + `*_FILE`                  | Same as above, plus a new admin token without a pod roll. |
 | Cloud-provider secret manager + workload identity         | Cert never touches your manifests; the SDK fetches it at runtime over an authenticated channel. |

@@ -83,3 +83,6 @@ crates/reddb-server/leases/
 /drivers/dotnet/src/Reddb.Browser/obj/
 /drivers/dotnet/tests/BrowserHarness/bin/
 /drivers/dotnet/tests/BrowserHarness/obj/
+
+# The secrets of the example with a login (examples/docker-compose.vault.yml)
+/examples/secrets/
