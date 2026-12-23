@@ -245,14 +245,14 @@ fn many_equal_values_at_the_border_keep_their_order() {
 #[test]
 fn a_row_without_the_column_comes_first_again() {
     let directory = tempfile::tempdir().expect("directory");
-    drop(table_with_times(&directory, 3_000));
+    drop(table_with_times(&directory, 12_000));
     // The rows on disk prove it once, a later row withdraws the proof.
     let runtime = open(&directory);
     assert!(same(&runtime, NEWEST, "proven").1);
-    run(&runtime, "INSERT INTO t (id, kind) VALUES (9000, 1)");
+    run(&runtime, "INSERT INTO t (id, kind) VALUES (90000, 1)");
     for state in ["new row", "on disk"] {
         let (newest, _) = same(&runtime, NEWEST, state);
-        assert_eq!(newest[0].0, Some(Value::Integer(9_000)), "{state}");
+        assert_eq!(newest[0].0, Some(Value::Integer(90_000)), "{state}");
         let last = "SELECT id, at FROM t ORDER BY at DESC NULLS LAST LIMIT 10";
         assert!(same(&runtime, last, state).1, "{state}");
         runtime.flush().expect("checkpoint");
@@ -275,7 +275,7 @@ fn another_index_with_few_rows_goes_first() {
 #[test]
 fn an_open_transaction_sees_its_own_rows() {
     let directory = tempfile::tempdir().expect("directory");
-    let runtime = table_with_times(&directory, 3_000);
+    let runtime = table_with_times(&directory, 12_000);
     let newest = |state| {
         let (rows, _) = same(&runtime, NEWEST, state);
         rows[0].0.clone()
@@ -283,13 +283,13 @@ fn an_open_transaction_sees_its_own_rows() {
     run(&runtime, "BEGIN");
     run(
         &runtime,
-        "INSERT INTO t (id, kind, at) VALUES (9000, 1, 500)",
+        "INSERT INTO t (id, kind, at) VALUES (90000, 1, 500)",
     );
-    run(&runtime, "DELETE FROM t WHERE id = 2700");
+    run(&runtime, "DELETE FROM t WHERE id = 11700");
     run(&runtime, "UPDATE t SET at = 400 WHERE id = 3");
-    assert_eq!(newest("open"), Some(Value::Integer(9_000)));
+    assert_eq!(newest("open"), Some(Value::Integer(90_000)));
     run(&runtime, "ROLLBACK");
-    assert_eq!(newest("rolled back"), Some(Value::Integer(2_700)));
+    assert_eq!(newest("rolled back"), Some(Value::Integer(11_700)));
 }
 
 #[test]
