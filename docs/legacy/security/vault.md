@@ -1031,8 +1031,8 @@ generated:
 ### Rotation procedure
 
 A database keeps its certificate for life. To get a new one, create a new
-database and move the rows. Table definitions, indexes, policies, users, API
-keys and secrets don't move with them. Neither do graph properties and
+database and move the rows. Table definitions, indexes, tenancy, masks, policies,
+settings, users, API keys and secrets don't move with them. Neither do graph properties and
 connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
 
 Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
@@ -1055,15 +1055,17 @@ jq -c 'select(.collection == "customers" or .collection == "orders")' \
 red bootstrap --path ./new/data.rdb --vault --username admin \
   --password-stdin --print-certificate < admin-password.txt > new-cert.txt
 
-# 5. Start a server on it, and create the tables, indexes and policies again.
-#    Then stop it.
+# 5. Start a server on it. Create the tables and indexes again, and then
+#    tenancy, masks and row policies. Then stop it.
 
 # 6. Import the rows
 REDDB_CERTIFICATE_FILE=new-cert.txt \
   red restore --path ./new/data.rdb -i rows.jsonl
 
-# 7. Start the new database. Compare the row counts with the old one, create the
-#    users, API keys and secrets again, and switch your applications over.
+# 7. Start the new database, and set your changed settings again.
+#    Compare the row counts with the old one, and create the users, their rights,
+#    API keys and secrets again. Check with one ordinary user, and only then
+#    switch your applications over.
 ```
 
 | Cadence guidance | Driver                                      |
