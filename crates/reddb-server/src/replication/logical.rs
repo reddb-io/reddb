@@ -1363,6 +1363,11 @@ impl LogicalChangeApplier {
                     });
                 }
             };
+            if let Some(manager) = snapshot_manager {
+                for &xid in &tx_xids {
+                    manager.note_logged(xid);
+                }
+            }
             // Release `vault_publication_lock` and index topology guards before
             // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
             // hot-mirror range streams and local owner writes share ONE fsync!
