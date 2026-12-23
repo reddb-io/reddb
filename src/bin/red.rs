@@ -2627,10 +2627,10 @@ fn run_cli() {
                 eprintln!("dump error: {err}");
                 std::process::exit(1);
             });
-            if summary.masked > 0 {
+            if summary.secrets > 0 {
                 eprintln!(
-                    "warning: {} password or secret value(s) were exported as ***.                      `red restore` can't bring them back.",
-                    summary.masked
+                    "warning: {} password or secret value(s) aren't in the dump. `red restore` leaves them empty and names them.",
+                    summary.secrets
                 );
             }
             eprintln!(
@@ -2703,6 +2703,7 @@ fn run_cli() {
                 std::process::exit(1);
             });
 
+            let mut secrets = dump::Secrets::new(!contents.has_definitions());
             let notes = contents
                 .prepare(
                     &rt,
@@ -2943,6 +2944,13 @@ fn run_cli() {
                         continue;
                     }
                 }
+                let empty = match secrets.find(&rt, &collection, entity_type, &mut obj) {
+                    dump::FoundSecrets::Empty(fields) => fields,
+                    dump::FoundSecrets::LeaveOut(key) => {
+                        secrets.left_out(key);
+                        continue;
+                    }
+                };
                 let mut cols = Vec::new();
                 let mut values = Vec::new();
                 let mut invalid = false;
@@ -3008,10 +3016,16 @@ fn run_cli() {
                     suppress_events: false,
                 };
                 match rt.import_dump_row(insert, own_expiry) {
-                    Ok(_) => restored += 1,
+                    Ok(_) => {
+                        restored += 1;
+                        secrets.restored(empty);
+                    }
                     Err(e) => {
                         errors += 1;
                         eprintln!("line {}: {}", line_no + 1, e);
+                        if !empty.is_empty() {
+                            eprintln!("  without its secret in {}", empty.join(", "));
+                        }
                     }
                 }
             }
@@ -3035,11 +3049,16 @@ fn run_cli() {
                 eprintln!("restore checkpoint failed: {err}");
             }
 
-            if errors > 0 && json_mode {
+            if let Some(note) = secrets.note() {
+                eprintln!("note: {note}");
+            }
+            let to_set = secrets.to_set();
+            if (errors > 0 || to_set.is_some()) && json_mode {
+                let to_set = to_set.map(|text| format!(". {text}")).unwrap_or_default();
                 json_error(
                     "restore",
                     &format!(
-                        "partial restore: {restored} rows, {restored_secret_keys} secret key(s), {errors} errors"
+                        "partial restore: {restored} rows, {restored_secret_keys} secret key(s), {errors} errors{to_set}"
                     ),
                 );
             }
@@ -3057,7 +3076,10 @@ fn run_cli() {
                     restored, restored_secret_keys, errors
                 );
             }
-            if errors > 0 {
+            if let Some(text) = &to_set {
+                eprintln!("incomplete: {text}.");
+            }
+            if errors > 0 || to_set.is_some() {
                 std::process::exit(1);
             }
         }
