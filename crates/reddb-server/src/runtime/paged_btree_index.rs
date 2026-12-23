@@ -516,12 +516,12 @@ struct OverlayBtree {
 const RANGE_SELECTIVITY: usize = 32;
 const RANGE_CANDIDATES_MIN: usize = 64;
 /// The same bound for a statement that needs every matching row and holds no
-/// lock while it reads them. A candidate costs two to three times what the
-/// same row costs a walk of the collection, so the index wins up to a third
-/// of the rows; candidates on cold pages cost more.
-const WIDE_RANGE_SELECTIVITY: usize = 5;
-/// The IDs of a wide range stay in memory: 1.6 MB, however large the table.
-const WIDE_RANGE_CANDIDATES_MAX: usize = 200_000;
+/// lock while it reads them. A candidate costs about one and a half times what
+/// the same row costs a walk of the collection, on disk or in memory, so the
+/// index wins up to two thirds of the rows. The bound stays below that.
+const WIDE_RANGE_SELECTIVITY: usize = 2;
+/// The IDs of a wide range stay in memory: 8 MB, however large the table.
+const WIDE_RANGE_CANDIDATES_MAX: usize = 1_000_000;
 
 /// The candidates one range read admits.
 fn candidates_max(rows: usize, wide: bool) -> usize {
@@ -6108,9 +6108,14 @@ mod tests {
                 "{when}: a tenth of the rows"
             );
             assert_eq!(
-                named(runtime, &v_between(100, 699)),
+                named(runtime, &v_between(100, 1049)),
+                (None, Some(950)),
+                "{when}: almost half of the rows"
+            );
+            assert_eq!(
+                named(runtime, &v_between(100, 1149)),
                 (None, None),
-                "{when}: almost a third of the rows"
+                "{when}: more than half of the rows"
             );
         };
         verify(&runtime, "before the first checkpoint");
