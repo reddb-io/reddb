@@ -600,8 +600,11 @@ impl RedDBRuntime {
     pub(super) fn result_depends_on_time(&self, scopes: &HashSet<String>) -> bool {
         let db = self.inner.db.snapshot();
         if scopes.contains(ANY_COLLECTION) {
-            let mut collections = db.store().list_collections().into_iter();
-            return collections.any(|name| db.collection_has_timed_visibility(&name));
+            // The stored answers expire too, but no statement reads them.
+            return db.store().list_collections().iter().any(|name| {
+                name != crate::storage::cache::blob::INTERNAL_L2_COLLECTION
+                    && db.collection_has_timed_visibility(name)
+            });
         }
         scopes
             .iter()

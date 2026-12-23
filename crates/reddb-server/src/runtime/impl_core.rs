@@ -5275,6 +5275,20 @@ mod inline_graph_tvf_tests {
     }
 
     #[test]
+    fn universal_source_scopes_every_collection() {
+        for sql in [
+            "SELECT * FROM any",
+            "SELECT * FROM any a JOIN t b ON a.id = b.id",
+            "SELECT * FROM t WHERE id IN (SELECT id FROM any)",
+        ] {
+            let scopes = scopes_for(sql);
+            assert!(scopes.contains("\0any"), "{sql}: {scopes:?}");
+        }
+        assert!(scopes_for("SELECT 1").is_empty());
+        assert!(scopes_for("SELECT CURRENT_TENANT()").is_empty());
+    }
+
+    #[test]
     fn abstract_degree_centrality_counts_undirected_endpoints() {
         let nodes = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let edges = vec![

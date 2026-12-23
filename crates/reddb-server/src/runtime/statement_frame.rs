@@ -735,7 +735,7 @@ impl StatementExecutionFrame {
         // A name that is not a collection can be a view.
         let store = self.db_snapshot.store();
         let is_collection = |name: &String| store.get_collection(name).is_some();
-        if scopes.is_empty() || !scopes.iter().all(is_collection) {
+        if !scopes.iter().all(is_collection) {
             scopes.insert(ANY_COLLECTION.to_string());
         }
         if !runtime.result_depends_on_time(&scopes) {
