@@ -22,7 +22,7 @@ use std::time::Duration;
 use reddb::cli;
 use reddb::cli::types::FlagValue;
 use reddb::service_cli::{
-    install_systemd_service, probe_listener, render_systemd_unit, run_server, BootstrapConfig,
+    check_health, install_systemd_service, render_systemd_unit, run_server, BootstrapConfig,
     ServerCommandConfig, ServerTransport, SystemdServiceConfig,
 };
 use reddb_client::http::{HttpClient, HttpOptions};
@@ -2225,25 +2225,34 @@ fn run_cli() {
             } else {
                 "router"
             };
-            let ok = probe_listener(&bind_addr, Duration::from_secs(1));
+            let check = match transport {
+                _ if !explicit_transport => reddb::service_cli::HealthCheck::AnyPort,
+                ServerTransport::Http => reddb::service_cli::HealthCheck::Http,
+                _ => reddb::service_cli::HealthCheck::Grpc,
+            };
+            let answer = check_health(&bind_addr, check);
+            let ok = answer.is_ok();
             if json_mode {
                 json_ok(
                     "health",
                     &format!(
-                        "{{\"healthy\":{},\"transport\":\"{}\",\"address\":\"{}\"}}",
+                        "{{\"healthy\":{},\"transport\":\"{}\",\"address\":\"{}\"{}}}",
                         ok,
                         json_escape(transport_label),
-                        json_escape(&bind_addr)
+                        json_escape(&bind_addr),
+                        answer.err().map_or(String::new(), |reason| {
+                            format!(",\"reason\":\"{}\"", json_escape(&reason))
+                        })
                     ),
                 );
                 if !ok {
                     std::process::exit(1);
                 }
-            } else if ok {
-                println!("ok {} {}", transport_label, bind_addr);
-            } else {
-                eprintln!("unreachable {} {}", transport_label, bind_addr);
+            } else if let Err(reason) = answer {
+                eprintln!("unreachable {transport_label} {bind_addr}: {reason}");
                 std::process::exit(1);
+            } else {
+                println!("ok {transport_label} {bind_addr}");
             }
         }
 
