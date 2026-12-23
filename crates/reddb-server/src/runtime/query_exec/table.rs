@@ -965,6 +965,7 @@ fn needs_every_row(query: &TableQuery) -> bool {
 
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
+// `rows` are the rows of the first `ids`; the others come from the table.
 fn visit_index_candidates(
     manager: &crate::storage::unified::SegmentManager,
     ids: &[EntityId],
@@ -979,11 +980,15 @@ fn visit_index_candidates(
             }
             debug_assert_eq!(ids[position], row.id);
             if !visit(position, row) {
-                break;
+                return Ok(());
             }
         }
-    } else {
-        manager.try_for_each_id(ids, usize::MAX, visit)?;
+    }
+    let first = rows.map_or(0, <[_]>::len);
+    if first < ids.len() {
+        manager.try_for_each_id(&ids[first..], usize::MAX, |position, row| {
+            visit(first + position, row)
+        })?;
     }
     Ok(())
 }
@@ -1096,7 +1101,7 @@ fn indexed_table_records_from_rows(
             visit_index_candidates(
                 &manager,
                 std::slice::from_ref(id),
-                rows.map(|rows| &rows[position..=position]),
+                rows.and_then(|rows| rows.get(position..=position)),
                 |_, entity| {
                     found = true;
                     if resolver.resolve_read_candidate(entity).is_some() {

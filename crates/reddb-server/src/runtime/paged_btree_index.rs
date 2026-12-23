@@ -473,8 +473,10 @@ pub(super) struct RuntimeBtreeIndex {
 const UNFENCED_ATTEMPTS: usize = 3;
 
 /// Private to one range attempt. Keep the memory charge until the executor
-/// has projected the validated rows. Larger ranges retain only the usual IDs.
+/// has projected the validated rows. A larger range keeps its first rows, and
+/// the executor reads the others by ID.
 pub(super) struct ValidatedRangeRows {
+    /// The rows of the first IDs, in the same order.
     pub(super) rows: Vec<UnifiedEntity>,
     limit_bytes: usize,
     _charge: super::memory_admission::QueryBufferReservation,
@@ -2206,15 +2208,16 @@ impl RuntimeBtreeIndex {
         candidates.sort_unstable();
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        // Charge both the vector slots and variable-sized data. If the cut
-        // cannot fit, continue validating IDs with no retained partial rows.
-        let mut retained = candidates
-            .len()
-            .saturating_mul(std::mem::size_of::<UnifiedEntity>());
+        // Charge both the vector slots and variable-sized data. From the first
+        // row that does not fit on, validate the IDs and keep no row.
+        const ROW_BYTES: usize = std::mem::size_of::<UnifiedEntity>();
+        let slots = staged.as_ref().map_or(0, |batch| {
+            candidates.len().min(batch.limit_bytes / ROW_BYTES / 2)
+        });
+        let mut retained = slots * ROW_BYTES;
+        let mut complete = true;
         if let Some(batch) = staged {
-            if retained > batch.limit_bytes
-                || batch.rows.try_reserve_exact(candidates.len()).is_err()
-            {
+            if batch.rows.try_reserve_exact(slots).is_err() {
                 *staged = None;
             }
         }
@@ -2260,23 +2263,25 @@ impl RuntimeBtreeIndex {
                 });
             }
             ids.push(entity.id);
-            if let Some(batch) = staged {
-                retained = retained.saturating_add(
-                    required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
-                );
-                if retained <= batch.limit_bytes
-                    && matches!(entity.kind, EntityKind::TableRow { .. })
-                {
+            if let Some(batch) = staged.as_mut().filter(|_| complete) {
+                retained = retained.saturating_add(required_bytes.saturating_sub(ROW_BYTES));
+                if !matches!(entity.kind, EntityKind::TableRow { .. }) {
+                    *staged = None;
+                } else if retained <= batch.limit_bytes && batch.rows.len() < slots {
                     batch.rows.push(entity);
                 } else {
-                    *staged = None;
+                    complete = false;
                 }
             }
         }
         // Validate again after hydration, before handing any rows to the
-        // executor. An invalidated batch is discarded with this attempt.
+        // executor. An invalidated batch is discarded with this attempt. A
+        // large range is not read again: its IDs are enough.
         if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
-            return Ok(Unfenced::Retry);
+            if complete {
+                return Ok(Unfenced::Retry);
+            }
+            *staged = None;
         }
         Ok(Unfenced::Done(Some(ids)))
     }
@@ -2345,8 +2350,11 @@ impl RuntimeBtreeIndex {
                             if let (Some(out), Some(mut batch)) = (reuse, staged) {
                                 // Same physical order and dedup as the ordinary ID path.
                                 // Repeated postings use that path to avoid choosing a version.
-                                if !found.is_empty() && batch.rows.len() == found.len() {
-                                    batch.rows.sort_unstable_by_key(|row| row.id);
+                                batch.rows.sort_unstable_by_key(|row| row.id);
+                                let first = found.iter().take(batch.rows.len()).copied();
+                                if !batch.rows.is_empty()
+                                    && batch.rows.iter().map(|row| row.id).eq(first)
+                                {
                                     *out = Some(batch);
                                 }
                             }
@@ -6156,6 +6164,37 @@ mod tests {
     }
 
     #[test]
+    fn b610_documents_use_a_new_index_before_the_first_checkpoint() {
+        let directory = tempfile::tempdir().expect("documents");
+        let options = RedDBOptions::persistent(directory.path().join("documents.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options).expect("documents");
+        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        run("SET CONFIG runtime.result_cache.enabled = false");
+        run("CREATE DOCUMENT numbers");
+        for start in (0..2000).step_by(500) {
+            let documents: Vec<String> = (start..start + 500)
+                .map(|id| format!(r#"({{"id":{id},"v":{id}}})"#))
+                .collect();
+            run(&format!(
+                "INSERT INTO numbers DOCUMENT VALUES {}",
+                documents.join(", ")
+            ));
+        }
+        run("CREATE INDEX numbers_v ON numbers (v) USING BTREE");
+        assert_eq!(named(&runtime, &v_between(100, 109)).0, Some(10));
+        deny_scan_table(&runtime, "numbers");
+        assert_eq!(
+            sorted_ids(
+                &runtime,
+                "SELECT id FROM numbers WHERE v >= 100 AND v < 110"
+            ),
+            (100..110).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn b610_a_wide_range_uses_its_index() {
         let (_directory, runtime, options) = numbers(2000);
         let verify = |runtime: &RedDBRuntime, when: &str| {
@@ -6274,18 +6313,19 @@ mod tests {
     }
 
     #[test]
-    fn b147b_document_comparisons_reuse_only_complete_batches() {
+    fn b147b_document_comparisons_read_a_row_twice_only_without_room() {
         use crate::storage::memory_pools::MemoryPool;
         let (_directory, runtime) = document_range_fixture();
         let accounting = runtime.memory_accounting();
         let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        // Twelve payloads exceed the table cap. Sixty exceed even the document cap.
+        // Twelve payloads exceed the table cap. Sixty exceed even the document
+        // cap: the rows after the first ones that fit are read again.
         for (predicate, expected, fetches) in [
-            ("< 12", 0..12, 12),
-            ("<= 11", 0..12, 12),
-            ("> 51", 52..64, 12),
-            (">= 52", 52..64, 12),
-            ("< 60", 0..60, 120),
+            ("< 12", 0..12, 12..=12),
+            ("<= 11", 0..12, 12..=12),
+            ("> 51", 52..64, 12..=12),
+            (">= 52", 52..64, 12..=12),
+            ("< 60", 0..60, 61..=95),
         ] {
             let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
             POINT_FETCHES.set(0);
@@ -6303,7 +6343,8 @@ mod tests {
                 .collect::<Vec<_>>();
             scores.sort_unstable();
             assert_eq!(scores, expected.collect::<Vec<_>>(), "{sql}");
-            assert_eq!(POINT_FETCHES.get(), fetches, "{sql}");
+            let count = POINT_FETCHES.get();
+            assert!(fetches.contains(&count), "{sql}: {count}");
             drop(result);
             assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
         }
@@ -6374,14 +6415,14 @@ mod tests {
     /// Bounds no key lies between answer no rows; they used to panic in the
     /// overlay's ordered map once a row was resident.
     #[test]
-    fn b123_between_reuses_only_complete_bounded_paged_batches() {
+    fn b123_between_reads_a_row_twice_only_without_room() {
         let (_directory, runtime, _options) = fixture();
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .unwrap();
         deny_scan(&runtime);
-        // Each payload is 14 KiB. Three rows fit the cap, six force the ID fallback.
-        for (end, expected_fetches) in [(5, 3), (8, 12)] {
+        // Each payload is 14 KiB. Four rows fit the cap, the others are read again.
+        for (end, expected_fetches) in [(5, 3), (8, 8)] {
             POINT_FETCHES.set(0);
             let sql = format!("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
             let mut found = ids(&runtime, &sql);
