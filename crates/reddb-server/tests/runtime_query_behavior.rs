@@ -267,6 +267,141 @@ fn select_led_multiple_table_joins_execute() {
     assert_eq!(text_at(&result, 1, "region_name"), "EU");
 }
 
+#[test]
+fn inner_join_on_applies_every_condition() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    for statement in [
+        "CREATE TABLE tickets (id INT, owner INT, title TEXT)",
+        "CREATE TABLE people (id INT, name TEXT, age INT, active BOOLEAN)",
+        "CREATE TABLE tags (ticket INT, tag TEXT)",
+        "INSERT INTO tickets (id, owner, title) \
+         VALUES (1, 1, 't1'), (2, 2, 't2'), (3, 2, 't3'), (4, 3, 't4')",
+        "INSERT INTO people (id, name, age, active) \
+         VALUES (1, 'ann', 30, true), (2, 'bob', 40, false), (3, 'cid', NULL, true)",
+        "INSERT INTO tags (ticket, tag) VALUES (2, 'red'), (3, 'blue'), (4, 'red')",
+    ] {
+        rt.execute_query(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    let titles = |sql: &str, params: &[Value]| {
+        let result = rt
+            .execute_query_with_params(sql, params)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        sorted_text_column(&result, "title").join(" ")
+    };
+
+    for (condition, expected) in [
+        ("p.id = 2", "t2 t3"),
+        ("2 = p.id", "t2 t3"),
+        ("p.name = 'bob'", "t2 t3"),
+        ("p.active = false", "t2 t3"),
+        ("p.active", "t1 t4"),
+        ("NOT p.active", "t2 t3"),
+        ("p.age > 35", "t2 t3"),
+        ("p.id <> 2", "t1 t4"),
+        ("p.age IS NULL", "t4"),
+        ("p.name LIKE 'b%'", "t2 t3"),
+        ("p.id IN (1, 2)", "t1 t2 t3"),
+        ("p.id BETWEEN 1 AND 2", "t1 t2 t3"),
+        ("LOWER(p.name) = 'bob'", "t2 t3"),
+        ("p.id + 1 = 3", "t2 t3"),
+        ("(p.name = 'bob' OR p.name = 'cid')", "t2 t3 t4"),
+        ("t.id = p.id", "t1 t2"),
+        ("t.id > p.id", "t3 t4"),
+        ("p.id = 2 AND t.id = 3", "t3"),
+        ("p.id = 2 WHERE t.id = 3", "t3"),
+        ("p.id = -2", ""),
+        ("p.name = NULL", ""),
+        ("age = 40", "t2 t3"),
+    ] {
+        let sql = format!(
+            "SELECT t.title AS title FROM tickets t JOIN people p ON t.owner = p.id AND {condition}"
+        );
+        assert_eq!(titles(&sql, &[]), expected, "{sql}");
+    }
+
+    for (on, expected) in [
+        ("p.id = 2 AND t.owner = p.id", "t2 t3"),
+        ("(t.owner = p.id AND p.id = 2)", "t2 t3"),
+        ("t.id = t.owner AND t.owner = p.id", "t1 t2"),
+        // No condition compares the two tables, so every pair is tested.
+        ("p.id = 2", "t1 t2 t3 t4"),
+        ("t.id = t.owner", "t1 t1 t1 t2 t2 t2"),
+        ("1 = 1", "t1 t1 t1 t2 t2 t2 t3 t3 t3 t4 t4 t4"),
+        (
+            "t.owner = p.id AND p.id = 2 OR p.id = 3",
+            "t1 t2 t2 t3 t3 t4",
+        ),
+    ] {
+        let sql = format!("SELECT t.title AS title FROM tickets t JOIN people p ON {on}");
+        assert_eq!(titles(&sql, &[]), expected, "{sql}");
+    }
+
+    for (rest, expected) in [
+        ("AND p.id = 2 JOIN tags g ON g.ticket = t.id", "t2 t3"),
+        ("JOIN tags g ON g.ticket = t.id AND g.tag = 'red'", "t2 t4"),
+        (
+            "JOIN tags g ON g.ticket = t.id AND g.tag = 'red' AND p.id = 3",
+            "t4",
+        ),
+        ("AND p.id = 2 ORDER BY t.id DESC LIMIT 1", "t3"),
+    ] {
+        let sql = format!(
+            "SELECT t.title AS title FROM tickets t JOIN people p ON t.owner = p.id {rest}"
+        );
+        assert_eq!(titles(&sql, &[]), expected, "{sql}");
+    }
+
+    let sql = "SELECT t.title AS title FROM tickets t \
+               JOIN people p ON t.owner = p.id AND p.name = $1 AND t.id > $2";
+    let bob = Value::text("bob".to_string());
+    assert_eq!(titles(sql, &[bob.clone(), Value::Integer(2)]), "t3");
+    assert_eq!(titles(sql, &[bob, Value::Integer(1)]), "t2 t3");
+
+    let result = rt
+        .execute_query(
+            "SELECT p.name AS name, COUNT(*) AS n FROM tickets t \
+             JOIN people p ON t.owner = p.id AND p.id = 2 GROUP BY p.name",
+        )
+        .expect("grouped join");
+    assert_eq!(result.result.len(), 1);
+    assert_eq!(text_at(&result, 0, "name"), "bob");
+    assert_eq!(uint_at(&result, 0, "n"), 2);
+
+    // Writes that read a join, or have conditions of their own.
+    let left_after = |statement: &str| {
+        rt.execute_query(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        titles("SELECT title FROM tickets", &[])
+    };
+    assert_eq!(
+        left_after(
+            "UPDATE tickets SET title = 'mine' FROM people p \
+             WHERE tickets.owner = p.id AND p.id = 1"
+        ),
+        "mine t2 t3 t4"
+    );
+    assert_eq!(
+        left_after(
+            "MERGE INTO tickets t USING people p ON t.id = p.id AND p.id > 0 \
+             WHEN MATCHED THEN UPDATE SET title = p.name \
+             WHEN NOT MATCHED THEN INSERT (id, owner, title) VALUES (9, 9, 'new')"
+        ),
+        "ann bob cid t4"
+    );
+    assert_eq!(
+        left_after("DELETE FROM tickets USING people p WHERE tickets.owner = p.id AND p.id = 3"),
+        "ann bob cid"
+    );
+    assert_eq!(
+        left_after(
+            "DELETE FROM tickets WHERE id IN (SELECT t.id FROM tickets t \
+             JOIN people p ON t.owner = p.id AND p.id = 2)"
+        ),
+        "ann"
+    );
+}
+
 fn seed_subquery_expression_tables(rt: &RedDBRuntime) {
     rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
         .expect("create t");
