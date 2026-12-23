@@ -37,6 +37,10 @@ red server \
 **Only do this with up to 700 MB of rows on the primary.** With more rows, we don't
 advise building a new replica until this is fixed.
 
+To estimate the size, multiply the number of rows by the usual size of the values in one
+row. All rows in our tests had about 1,000 characters. We didn't test many small rows, and
+the limit can be lower with them.
+
 > **Don't copy the primary's data folder to make a replica.** Rows that were deleted can
 > come back on it, without an error. This is only about replicas: a
 > [stopped copy](../operations/backup.md) is still the right backup of a single server.

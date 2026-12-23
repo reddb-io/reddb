@@ -76,9 +76,8 @@ Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. 
 1. Provision the volume. Check that the primary has free memory of about 11 times the size of the rows. If it doesn't, the operating system can stop it.
 2. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the new replica, and restart the primary once. Without it, a new replica can't start when the primary has about 10 MB of rows or more. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 3. Set `RED_REPLICATION_MODE=replica` + `RED_PRIMARY_ADDR=http://<primary>:55055`.
-4. If a recent snapshot is in the remote backend, set `RED_AUTO_RESTORE=true` so the replica seeds from there before catching up via WAL pull.
-5. Boot. Watch `replica.apply_health` flip to `connecting` then `ok`.
-6. Add to the read load balancer once `ok` and `lag_seconds < threshold`.
+4. Boot with an empty folder. Watch `replica.apply_health` flip to `connecting` then `ok`.
+5. Add to the read load balancer once `ok` and `lag_seconds < threshold`.
 
 ## Commit policies
 
