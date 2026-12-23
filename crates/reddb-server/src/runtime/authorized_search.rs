@@ -636,56 +636,79 @@ mod frame_regression_tests {
             .collect()
     }
 
+    fn as_admin(runtime: &RedDBRuntime, statements: &[&str]) {
+        crate::runtime::masking::tests::as_user("admin", Role::Admin, || {
+            for sql in statements {
+                runtime.execute_query(sql).expect(sql);
+            }
+        });
+    }
+
+    fn analyst_finds_one(runtime: &RedDBRuntime, sql: &str) {
+        let found = crate::runtime::masking::tests::as_user("analyst", Role::Read, || {
+            runtime.execute_query(sql)
+        });
+        assert_eq!(found.expect(sql).result.records.len(), 1, "{sql}");
+    }
+
     #[test]
     fn a_table_created_after_a_search_can_be_searched_at_once() {
-        use crate::runtime::masking::tests::{as_user, setup_auth_runtime};
-
-        let (runtime, _auth) = setup_auth_runtime();
+        let (runtime, _auth) = crate::runtime::masking::tests::setup_auth_runtime();
         for table in ["old_notes", "new_notes"] {
-            as_user("admin", Role::Admin, || {
-                for sql in [
-                    format!("CREATE TABLE {table} (body TEXT)"),
-                    format!("INSERT INTO {table} (body) VALUES ('needle')"),
-                ] {
-                    runtime.execute_query(&sql).expect(&sql);
-                }
-            });
+            let create = format!("CREATE TABLE {table} (body TEXT)");
+            let insert = format!("INSERT INTO {table} (body) VALUES ('needle')");
+            as_admin(&runtime, &[&create, &insert]);
             let sql = format!("SEARCH TEXT 'needle' COLLECTION {table}");
-            let found = as_user("analyst", Role::Read, || runtime.execute_query(&sql));
-            assert_eq!(found.expect(&sql).result.records.len(), 1, "{sql}");
+            analyst_finds_one(&runtime, &sql);
         }
+        as_admin(
+            &runtime,
+            &[
+                "CREATE VECTOR new_vectors DIM 2 METRIC cosine",
+                "INSERT INTO new_vectors VECTOR (dense, content) VALUES ([1.0, 0.0], 'needle')",
+            ],
+        );
+        analyst_finds_one(
+            &runtime,
+            "SEARCH SIMILAR [1.0, 0.0] COLLECTION new_vectors LIMIT 1",
+        );
     }
 
     /// The number of collections is the same before and after.
     #[test]
-    fn a_table_that_takes_the_place_of_a_dropped_one_can_be_searched_at_once() {
-        use crate::runtime::masking::tests::{as_user, setup_auth_runtime};
-
-        let (runtime, _auth) = setup_auth_runtime();
-        let create = |table: &str| {
-            as_user("admin", Role::Admin, || {
-                for sql in [
-                    format!("CREATE TABLE {table} (body TEXT)"),
-                    format!("INSERT INTO {table} (body) VALUES ('needle')"),
-                ] {
-                    runtime.execute_query(&sql).expect(&sql);
-                }
-            });
-        };
-        let search = |table: &str| {
-            let sql = format!("SEARCH TEXT 'needle' COLLECTION {table}");
-            let found = as_user("analyst", Role::Read, || runtime.execute_query(&sql));
-            assert_eq!(found.expect(&sql).result.records.len(), 1, "{sql}");
-        };
-        create("old_table");
-        search("old_table");
-        let before = runtime.db().store().list_collections().len();
-        as_user("admin", Role::Admin, || {
-            runtime.execute_query("DROP TABLE old_table").expect("drop");
-        });
-        create("new_table");
-        assert_eq!(runtime.db().store().list_collections().len(), before);
-        search("new_table");
+    fn a_table_that_takes_the_place_of_a_dropped_collection_can_be_searched_at_once() {
+        for (create, drop) in [
+            ("CREATE TABLE old_one (body TEXT)", "DROP TABLE old_one"),
+            ("CREATE QUEUE old_one", "DROP QUEUE old_one"),
+            ("CREATE TIMESERIES old_one", "DROP TIMESERIES old_one"),
+            (
+                "CREATE MATERIALIZED VIEW old_one AS SELECT body FROM notes",
+                "DROP MATERIALIZED VIEW old_one",
+            ),
+        ] {
+            let (runtime, _auth) = crate::runtime::masking::tests::setup_auth_runtime();
+            let count = || runtime.db().store().list_collections().len();
+            as_admin(
+                &runtime,
+                &[
+                    "CREATE TABLE notes (body TEXT)",
+                    "INSERT INTO notes (body) VALUES ('needle')",
+                    create,
+                ],
+            );
+            analyst_finds_one(&runtime, "SEARCH TEXT 'needle' COLLECTION notes");
+            let before = count();
+            as_admin(
+                &runtime,
+                &[
+                    drop,
+                    "CREATE TABLE new_notes (body TEXT)",
+                    "INSERT INTO new_notes (body) VALUES ('needle')",
+                ],
+            );
+            assert_eq!(count(), before, "{drop}");
+            analyst_finds_one(&runtime, "SEARCH TEXT 'needle' COLLECTION new_notes");
+        }
     }
 
     #[test]

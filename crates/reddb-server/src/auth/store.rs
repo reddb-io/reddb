@@ -4083,10 +4083,8 @@ impl AuthStore {
         all_collections: &[String],
     ) -> std::collections::HashSet<String> {
         let key = super::scope_cache::ScopeKey::new(tenant, principal, role);
-        if let Some(hit) = self
-            .visible_collections_cache
-            .get(&key, all_collections.len())
-        {
+        let of = super::scope_cache::fingerprint(all_collections);
+        if let Some(hit) = self.visible_collections_cache.get(&key, of) {
             return hit;
         }
         // Slow path: walk every collection through `check_grant`. We
@@ -4104,7 +4102,7 @@ impl AuthStore {
             }
         }
         self.visible_collections_cache
-            .insert(key, all_collections.len(), visible.clone());
+            .insert(key, of, visible.clone());
         visible
     }
 

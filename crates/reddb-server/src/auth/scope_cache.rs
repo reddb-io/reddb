@@ -7,8 +7,8 @@
 //!   * CREATE POLICY / DROP POLICY (and policy attach/detach)
 //!   * DROP COLLECTION
 //!
-//! A new collection changes the number of collections, and an entry only
-//! counts for the number it was computed with.
+//! An entry only counts for the collections it was computed with, so a new
+//! collection needs no call.
 //!
 //! Why a separate cache from `PermissionCache`: `PermissionCache` answers
 //! "does (resource, action) match for this user?" and is keyed by
@@ -24,7 +24,8 @@
 //! probe required by issue #119 can be wired into the runtime metrics
 //! plane.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -54,11 +55,22 @@ impl ScopeKey {
 
 /// One entry in the cache: the resolved visible-collections set plus
 /// its insertion timestamp so reads can enforce the TTL.
+/// The same for the same names in any order. A number of names is not enough:
+/// dropping one collection and creating another one keeps it.
+pub(super) fn fingerprint(names: &[String]) -> u64 {
+    names.iter().fold(0, |sum, name| {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ScopeEntry {
     collections: HashSet<String>,
-    /// How many collections there were. With another number the set is old.
-    total: usize,
+    /// `fingerprint` of all collections there were. With another one the set
+    /// is old.
+    of: u64,
     inserted_at: Instant,
 }
 
@@ -109,11 +121,11 @@ impl AuthCache {
     /// Look up the cached visible-collections set for `(tenant, principal, role)`.
     /// Returns `None` on miss or when the entry has expired (the
     /// expired entry stays in place — the next `insert` overwrites it).
-    /// `total` is the number of collections now: a new one is not in the
-    /// cached set yet.
-    pub fn get(&self, key: &ScopeKey, total: usize) -> Option<HashSet<String>> {
+    /// `of` is the `fingerprint` of the collections now: a new one is not in
+    /// the cached set yet.
+    pub fn get(&self, key: &ScopeKey, of: u64) -> Option<HashSet<String>> {
         let guard = self.entries.read().ok()?;
-        let entry = guard.get(key).filter(|entry| entry.total == total)?;
+        let entry = guard.get(key).filter(|entry| entry.of == of)?;
         if entry.inserted_at.elapsed() >= self.ttl {
             // TTL'd out — count as miss so the runtime rebuilds.
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -139,9 +151,9 @@ impl AuthCache {
 
     /// Bookkeeping helper called by the runtime when it has to rebuild
     /// because `get` returned `None`. Counts the miss and inserts the
-    /// freshly-computed set so the next caller hits the cache. `total` is the
-    /// number of collections that were looked at.
-    pub fn insert(&self, key: ScopeKey, total: usize, collections: HashSet<String>) {
+    /// freshly-computed set so the next caller hits the cache. `of` is the
+    /// `fingerprint` of the collections that were looked at.
+    pub fn insert(&self, key: ScopeKey, of: u64, collections: HashSet<String>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(
             target: "auth_cache",
@@ -156,7 +168,7 @@ impl AuthCache {
                 key,
                 ScopeEntry {
                     collections,
-                    total,
+                    of,
                     inserted_at: Instant::now(),
                 },
             );
@@ -268,9 +280,13 @@ mod tests {
     fn a_new_collection_makes_the_entry_old() {
         let cache = AuthCache::new(DEFAULT_TTL);
         let k = key("acme", "alice", Role::Read);
-        cache.insert(k.clone(), 1, set(&["orders"]));
-        assert!(cache.get(&k, 2).is_none());
-        assert_eq!(cache.get(&k, 1), Some(set(&["orders"])));
+        let of =
+            |names: &[&str]| fingerprint(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        cache.insert(k.clone(), of(&["orders", "notes"]), set(&["orders"]));
+        assert!(cache.get(&k, of(&["orders", "notes", "new"])).is_none());
+        assert!(cache.get(&k, of(&["orders", "new"])).is_none());
+        let hit = cache.get(&k, of(&["notes", "orders"]));
+        assert_eq!(hit, Some(set(&["orders"])));
     }
 
     #[test]
