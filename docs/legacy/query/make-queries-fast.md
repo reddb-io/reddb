@@ -74,7 +74,10 @@ SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 42;
 SELECT id FROM orders WHERE customer IN (SELECT id FROM customers WHERE id = 42);
 ```
 
-Read the columns of `customers` with a second query. By primary key, it took less than 1 ms.
+**This gives the same rows only if you need no column of `customers` and each order has at most
+one customer,** as with a primary key. If several rows of the second table match, a `JOIN` returns
+the order several times and `IN` only once. Read the columns of `customers` with a second query.
+By primary key, it took less than 1 ms.
 
 ### Text that starts with something
 
