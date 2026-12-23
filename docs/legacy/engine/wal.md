@@ -41,7 +41,8 @@ This ensures no committed writes are lost, even after a crash.
 
 Checkpoints flush WAL entries to the main database file. They happen:
 
-- Automatically when the WAL reaches a size threshold
+- Automatically when a large table has many changes, or when memory runs short. The size
+  of the WAL alone doesn't start one
 - On graceful shutdown
 - On demand via the API
 
