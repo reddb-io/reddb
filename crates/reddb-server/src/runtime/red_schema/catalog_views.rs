@@ -291,7 +291,7 @@ pub(super) fn show_create_snapshot(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));
     };
-    if contract.declared_columns.is_empty() {
+    if contract.declared_columns.is_empty() && db.hypertables().get(&collection).is_none() {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));

@@ -501,6 +501,81 @@ fn b510_rows_keep_their_expiry_time() {
 }
 
 #[test]
+fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE HYPERTABLE readings TIME_COLUMN ts CHUNK_INTERVAL '1h' RETENTION 2 h",
+            "ALTER TABLE readings ADD COLUMN host TEXT",
+            "INSERT INTO readings (ts, host, v) VALUES (5000000000, 'a', 1)",
+            "INSERT INTO readings (ts, host, v) VALUES (9000000000000, 'b', 2)",
+            "CREATE HYPERTABLE unused TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d'",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    let output = dump(&source, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let expiry = |file: &Path| {
+        let lines = lines(file).into_iter();
+        lines
+            .filter(|line| line["collection"] == "readings")
+            .map(|line| line["expires_at_ms"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(expiry(&file).len(), 2);
+    assert!(
+        expiry(&file).iter().all(Value::is_u64),
+        "{:?}",
+        expiry(&file)
+    );
+
+    let restored = fixture.path("restored.rdb");
+    let output = restore(&restored, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    for sql in [
+        "SELECT ts, host, v FROM readings ORDER BY ts",
+        "SHOW CREATE TABLE readings",
+        "SHOW CREATE TABLE unused",
+    ] {
+        assert_eq!(rows(&restored, sql), rows(&source, sql), "{sql}");
+    }
+    let again = fixture.path("again.jsonl");
+    assert!(dump(&restored, &again, &[]).status.success());
+    // The lifetime of a row doesn't start again.
+    assert_eq!(expiry(&again), expiry(&file));
+
+    // Under another name, and only the row that has not expired since the dump.
+    let one = fixture.path("one.jsonl");
+    let output = dump(&source, &one, &["--collection", "readings"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let mut edited = String::new();
+    for line in fs::read_to_string(&one).expect("dump").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("JSON line");
+        if line["collection"] == "readings" && line["fields"]["v"] == 1 {
+            line["expires_at_ms"] = 1_000.into();
+        }
+        edited.push_str(&format!(
+            "{line}
+"
+        ));
+    }
+    fs::write(&one, edited).expect("write dump");
+    let renamed = fixture.path("renamed.rdb");
+    let output = restore(&renamed, &one, &["--collection", "archive"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let left = rows(&renamed, "SELECT host FROM archive");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0]["host"], "b");
+    let ddl = rows(&renamed, "SHOW CREATE TABLE archive")[0]["ddl"].to_string();
+    assert!(
+        ddl.contains("CREATE HYPERTABLE archive TIME_COLUMN ts"),
+        "{ddl}"
+    );
+}
+
+#[test]
 fn b510_restore_writes_nothing_without_a_usable_definition() {
     let fixture = Fixture::new();
     let source = fixture.path("source.rdb");
