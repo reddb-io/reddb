@@ -757,9 +757,9 @@ mod tests {
             let mut expiry = runtime.inner.chunk_expiry.lock();
             let state = expiry.0.entry("t".into()).or_default();
             let due = runtime.due_chunks(&db, &spec, now(), state);
-            due.expect("due").is_some()
+            due.expect("due").map(|(limits, _)| limits)
         };
-        assert!(due());
+        let limits = due().expect("a marked chunk");
         // As the changes of the primary arrive on a replica.
         let store = db.store();
         let mut old = Vec::new();
@@ -774,11 +774,13 @@ mod tests {
             })
             .expect("rows");
         assert_eq!(old.len(), 1);
-        let deleted = runtime.delete_rows_of_chunks(&store, "t", old, now() / 1_000_000);
+        let deleted = with_limits(&spec, &limits, || {
+            runtime.delete_rows_of_chunks(&store, "t", old, now() / 1_000_000)
+        });
         assert_eq!(deleted.expect("delete"), 1);
         save_marks(&db, "t", &[]).expect("clear");
         work(&runtime, now(), || chunks(&runtime) == 1);
-        assert!(!due());
+        assert!(due().is_none());
         // A later row with an old time is not covered.
         insert(&runtime, start, 3);
         work_in_vain(&runtime, now());
