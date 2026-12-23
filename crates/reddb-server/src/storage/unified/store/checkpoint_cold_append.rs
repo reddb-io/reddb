@@ -426,10 +426,13 @@ impl UnifiedStore {
                 |s| s.checkpoint_projection_state(),
             );
             let pending = self.pending_vault_versions.read().clone();
-            if !self
+            let hidden_graph_ids = self
                 .resident
-                .snapshot_excluded_graph_ids(&pending, &excluded)
-                .is_empty()
+                .snapshot_excluded_graph_ids(&pending, &excluded);
+            if self
+                .resident
+                .collections_referencing_excluded(&hidden_graph_ids, &pending, &excluded)
+                .contains(collection)
             {
                 return Ok(None);
             }
