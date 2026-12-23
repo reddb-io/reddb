@@ -504,14 +504,20 @@ mod tests {
                             if transaction {
                                 run("BEGIN").expect("begin");
                             }
-                            let mut result = run("UPDATE counters SET n = n + 1").map(|_| ());
+                            let mut affected = 0;
+                            let mut result = run("UPDATE counters SET n = n + 1").map(|r| affected = r.affected_rows);
                             if transaction {
                                 std::thread::yield_now();
                                 let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
                                 result = result.and(run(end).map(|_| ()));
                             }
                             match result {
-                                Ok(()) => done += 1,
+                                Ok(()) => {
+                                    done += 1;
+                                    if affected != 60 {
+                                        println!("SHORT writer {writer} statement {statement} transaction {transaction}: {affected} rows");
+                                    }
+                                }
                                 Err(error) => assert!(
                                     error.to_string().contains("conflict"),
                                     "unexpected error: {error}"
