@@ -517,6 +517,7 @@ impl RedDBRuntime {
             // ledger of a store kept every event.
             let submitted = candidates.len();
             let first = candidates.first().copied();
+            let mutations_before = store.mutations_since_checkpoint(name);
             #[cfg(not(target_family = "wasm"))]
             let result = self.execute_replicated_retention_deletes(
                 &store,
@@ -581,7 +582,11 @@ impl RedDBRuntime {
                 Ok(affected_rows) => (affected_rows, u64::from(scanned > 0)),
                 Err(_) => (0, 1),
             };
-            store.charge_maintenance(name, usize::try_from(deleted).unwrap_or(usize::MAX));
+            store.charge_maintenance(
+                name,
+                usize::try_from(deleted).unwrap_or(usize::MAX),
+                mutations_before,
+            );
             // What the sweeper costs and achieves was only visible through a
             // view that scans. One line every ten minutes while it works.
             let activity = self.inner.retention_sweeper.write().note_activity(
