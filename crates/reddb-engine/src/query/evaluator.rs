@@ -294,10 +294,11 @@ pub fn evaluate_with_literal_decoder(
             negated,
             ..
         } => eval_between(target, low, high, *negated, row, decode_literal),
-        Expr::Subquery { .. } => Err(EvalError::UnknownFunction {
-            name: "SUBQUERY".to_string(),
-            args: Vec::new(),
-        }),
+        // Not an unknown function: callers retry those with an evaluator that
+        // reads a subquery as "no value", and NOT would accept the row.
+        Expr::Subquery { .. } => Err(EvalError::ExistsFailed(
+            "a subquery reached a row test before it ran".into(),
+        )),
         Expr::WindowFunctionCall { name, .. } => Err(EvalError::UnknownFunction {
             name: format!("{name} OVER (...)"),
             args: Vec::new(),
@@ -2015,6 +2016,43 @@ mod tests {
         };
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::UnboundParameter(1));
+    }
+
+    #[test]
+    fn a_subquery_that_did_not_run_is_an_error_in_every_condition() {
+        let subquery = Expr::Subquery {
+            query: reddb_rql::ast::ExprSubquery {
+                query: Box::new(reddb_rql::ast::QueryExpr::Table(
+                    reddb_rql::ast::TableQuery::new("orders"),
+                )),
+            },
+            span: Span::synthetic(),
+        };
+        let in_list = |negated| Expr::InList {
+            target: Box::new(lit(Value::Integer(1))),
+            values: vec![subquery.clone()],
+            negated,
+            span: Span::synthetic(),
+        };
+        for condition in [
+            subquery.clone(),
+            in_list(false),
+            in_list(true),
+            binop(BinOp::Ne, lit(Value::Integer(1)), subquery.clone()),
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(in_list(false)),
+                span: Span::synthetic(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&condition, &empty_row()),
+                    Err(EvalError::ExistsFailed(_))
+                ),
+                "{condition:?}"
+            );
+        }
     }
 
     #[test]

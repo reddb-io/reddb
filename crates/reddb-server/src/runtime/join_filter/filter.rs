@@ -263,7 +263,9 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
         };
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expr, &row) {
             Ok(value) => Ok(Some(value)),
-            Err(crate::storage::query::evaluator::EvalError::UnknownFunction { .. }) => {
+            Err(crate::storage::query::evaluator::EvalError::UnknownFunction { .. })
+                if !crate::runtime::where_subquery::contains_subquery(expr) =>
+            {
                 super::expr_eval::try_evaluate_runtime_expr_with_db(
                     self.db,
                     expr,
