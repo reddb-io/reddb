@@ -3829,6 +3829,9 @@ impl QueueStore for PrimaryQueueStore {
         }
         self.runtime.queue_hot_index().invalidate_queue(source);
         self.runtime.queue_hot_index().invalidate_queue(dest);
+        self.runtime
+            .send_stored_messages(dest, &inserted)
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         Ok(popped.len())
     }
 

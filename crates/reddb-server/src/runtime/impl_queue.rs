@@ -1150,6 +1150,22 @@ impl RedDBRuntime {
         Ok(id)
     }
 
+    /// Sends stored messages to the replicas. All of them are tried, also when an
+    /// earlier one could not be sent: each is stored and needs its record.
+    pub(super) fn send_stored_messages(&self, queue: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let mut sent = Ok(());
+        for id in ids {
+            let result = self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Insert,
+                queue,
+                id.raw(),
+                "queue_message",
+            );
+            sent = sent.and(result.map(|_| ()));
+        }
+        sent
+    }
+
     /// Low-level event message insert — no size checks, no DLQ routing.
     fn enqueue_event_payload_raw(
         &self,
@@ -2160,14 +2176,7 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                for &id in &pushed_ids {
-                    self.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Insert,
-                        queue,
-                        id.raw(),
-                        "queue_message",
-                    )?;
-                }
+                self.send_stored_messages(queue, &pushed_ids)?;
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
 
@@ -3515,6 +3524,10 @@ impl RedDBRuntime {
                 }
             }
         }
+
+        // The replicas get the messages before they lose them in the source
+        // queue: after an error they can be in both queues, but not in none.
+        self.send_stored_messages(destination, &inserted)?;
 
         let (move_lifecycle, _move_ps, move_txn) = runtime_lifecycle(self, source);
         for message in &selected {
