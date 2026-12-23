@@ -73,10 +73,14 @@ RedDB v0.1 (Beta) has the following known limitations:
   a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`
   is `NULL`.** The same happens with `NOT (n = $1)` and `NOT (n > $1)`, and in
   `SELECT`, `UPDATE` and `ON CONFLICT DO UPDATE`. `NOT (n IN (10, $1))` matches
-  every row except those with 10. `n = NULL` and `n NOT IN (10, NULL)` match no
-  row, as they should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow
-  standard SQL. Check that a value isn't `NULL` before you use it with `<>` or
-  `NOT` in a `DELETE` or `UPDATE`.
+  every row except those with 10. `n NOT IN (10, NULL)` matches no row, as it
+  should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow standard SQL.
+  Check that a value isn't `NULL` before you use it with `<>` or `NOT` in a
+  `DELETE` or `UPDATE`.
+- **`n = NULL` matches the rows whose own value is `NULL`**, as `n IS NULL` does
+  (measured in v1.62.23). In standard SQL it matches no row. So
+  `DELETE FROM t WHERE n = $1` deletes the rows without an `n` when `$1` is
+  `NULL`. Use `n IS NULL` when you want those rows.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
