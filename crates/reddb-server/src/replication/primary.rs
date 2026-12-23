@@ -572,19 +572,16 @@ impl LogicalWalSpool {
         // from the previous process exit (power loss, OOM kill, ENOSPC
         // mid-write) is silently dropped; the warning surfaces to the
         // operator log but the spool stays open.
-        let entries = reddb_file::read_and_repair_logical_wal_entries(&path)?;
-        let current_lsn = entries.last().map(|entry| entry.lsn).unwrap_or(0);
-        // Rebuild the sparse seek index from the (now repaired) file so
-        // a post-restart resume is sub-linear from the first pull.
-        let (seek_index, write_offset, record_count) =
-            reddb_file::build_logical_wal_seek_index(&path)?;
+        // The seek index makes a post-restart resume sub-linear from the
+        // first pull.
+        let index = reddb_file::repair_and_index_logical_wal(&path)?;
         Ok(Self {
             path,
             state: Mutex::new(LogicalWalSpoolState {
-                current_lsn,
-                seek_index,
-                write_offset,
-                record_count,
+                current_lsn: index.last_lsn,
+                seek_index: index.checkpoints,
+                write_offset: index.end_offset,
+                record_count: index.record_count,
                 writer: None,
                 dirty: false,
                 cut_before_append: false,
@@ -931,12 +928,11 @@ impl LogicalWalSpool {
 
         // The rewrite shifted every record's byte offset, so the old
         // seek index is stale — rebuild it from the compacted file.
-        let (seek_index, write_offset, record_count) =
-            reddb_file::build_logical_wal_seek_index(&self.path)?;
+        let index = reddb_file::repair_and_index_logical_wal(&self.path)?;
         state.current_lsn = previous_lsn.max(current_lsn).max(upto_lsn);
-        state.seek_index = seek_index;
-        state.write_offset = write_offset;
-        state.record_count = record_count;
+        state.seek_index = index.checkpoints;
+        state.write_offset = index.end_offset;
+        state.record_count = index.record_count;
         Ok(())
     }
 }
