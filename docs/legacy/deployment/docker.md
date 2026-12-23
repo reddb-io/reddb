@@ -397,11 +397,10 @@ Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
 
 For runtime config, env overrides for matrix keys such as
 `REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
-mounted config file writes missing keys into `red.config` with write-if-absent
-semantics. Existing rows from a prior boot, `SET CONFIG`, or boot defaults are
-not overwritten.
-
-Use `SET CONFIG` or an explicit migration when a stored value must change.
+mounted config file only writes settings that are not stored yet. A new database
+stores its own default for most settings, so **the file doesn't set most of
+them**. Don't use it for backups, the log or the durability:
+[see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:
 

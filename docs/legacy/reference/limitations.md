@@ -96,6 +96,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   If no checkpoint works, export the rows that were written in between with `SELECT`, before
   you stop the server.
+
+  In our tests with v1.62.24, a normal stop after the change lost no row (4 cases with 50 rows
+  each). Use the two steps anyway: they also protect the rows if the server is killed.
 - **With many vector collections, a primary can stop saving. After the next stop, it
   doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
   tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
@@ -138,6 +141,29 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In our test, all confirmed rows of the tables were in the export. `red dump` can't export
   vectors or graphs.
+- **The configuration file doesn't set most settings. If you turned on backups there, you have
+  none** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). This is the file
+  `/etc/reddb/config.json`, or the one in `REDDB_CONFIG_FILE`. At its first start, a database
+  stores its own default for most settings, and the file doesn't replace a stored value. There
+  is no error. A block named `"red"` around the settings is ignored completely.
+
+  **Check your backups first:** look for a new `.snapshot` file in your backup store. If there
+  is none, [turn on regular backups with two settings](../operations/backup.md#make-online-backups-regularly)
+  or copy the stopped server regularly.
+
+  | Setting in the file | What to use instead |
+  |---|---|
+  | `backup.enabled`, `backup.interval_secs` | `PUT /config`, then a restart, as described in the link above |
+  | `durability.mode` | `REDDB_DURABILITY` |
+  | `logging.level`, `logging.format` | `--log-level` and `--log-format`, or `RUST_LOG` for the level |
+  | `slow_query.threshold_ms` | `RED_SLOW_QUERY_THRESHOLD_MS` |
+  | `storage.*`, `search.*`, `query.*`, `queue.*` | the file doesn't set them |
+
+  `SHOW CONFIG` shows the stored value. For `logging.*` and `slow_query.*`, the server doesn't
+  use that value, so check the log itself.
+- **Two HTTP environment variables have no effect** (measured in v1.62.24; a fix is planned):
+  `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS`. Use the options
+  `--http-handler-timeout-ms` and `--http-retry-after-secs` of `red server`.
 - **With many tables, `GET /health` can answer `503` permanently, although the server works**
   (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
   with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints
@@ -1521,6 +1547,30 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `POST /query`, and don't use `pg_dump` there.
 
   Single servers, and a primary with replicas, are not affected.
+- **In a cluster, some statements read only a part of the rows** (not new; a fix is planned).
+  This happens when a table has fewer copies than the cluster has servers, for example two
+  copies on three servers. A `SELECT` on one table over `POST /query` is complete. These
+  statements read only the rows that the asked server has, and give no error:
+  - `JOIN`, `UNION`, `WITH`, a subquery in `FROM`, and views;
+  - a subquery that computes a value, such as `(SELECT COUNT(*) FROM orders)`;
+  - `VECTOR SEARCH` and `SEARCH SIMILAR`.
+
+  In our test with 30 stored rows, a `JOIN` returned 20.
+
+  **A `DELETE` whose condition contains such a subquery can delete a wrong row.** Don't use
+  subqueries in `DELETE`. Read each table with its own `SELECT`, and combine the rows in your
+  application. A table that has a copy on every server isn't affected. The number of copies
+  ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)) is set
+  before a table is created and can't be changed later.
+
+  **Window functions are wrong in every cluster,** whatever the number of copies:
+  `ROW_NUMBER() OVER (...)` counts the rows of each server on its own. Number the rows in your
+  application. `SELECT DISTINCT` works only if the selected columns include the key column.
+- **In a cluster, `ON DELETE CASCADE` can refuse a `DELETE` or leave child rows behind** (not
+  new: measured in v1.62.23 and v1.62.24; a fix is planned). In our test with three servers and
+  ten parents, seven `DELETE`s were refused with `foreign key violation`. Three deleted the
+  parent, and one of those left its child row. **Delete the child rows first, then the parent.**
+  Foreign keys without `CASCADE` work as described. A single server isn't affected.
 - **`red delete` deletes nothing, although it reports `ok`** (measured in v1.62.23 and
   v1.62.24; a fix is planned). It answers `delete ok (0 rows affected)`. `DELETE` and `UPDATE`
   with `WHERE _entity_id = ...` also change nothing, although `SELECT` finds the row with that
@@ -1537,7 +1587,45 @@ when `id` has a `BTREE` or `UNIQUE` index.
   document is right. Use `WHERE rid IN (1029)`, or HTTP. Tables are not affected.
 - **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`**
   (measured in v1.62.24; a fix is planned). `SELECT ... FROM mixed` then also returns rows of
-  other tables, while `COUNT(*)` is right. Use another name.
+  other tables, while `COUNT(*)` is right. **Statements that read from it can delete all rows of
+  another table:** in our test,
+  `DELETE FROM keep WHERE id IN (SELECT id FROM entity)` removed every row of `keep`.
+
+  If you have such a table, copy its rows to a table with another name:
+
+  ```sql
+  CREATE TABLE entity_new (id INTEGER, n TEXT);
+  INSERT INTO entity_new (id, n)
+  SELECT id, n FROM entity WHERE rcollection = 'entity' AND id IS NOT NULL;
+  ```
+
+  Keep both conditions: the first one leaves out the rows of other tables. For the second one,
+  use a column that has a value in every row. Then compare `SELECT COUNT(*)` of both tables, and
+  change every statement that reads from the old table. Start with `DELETE`, `UPDATE` and
+  `INSERT ... SELECT`.
+- **A key/value collection can store a key twice, and a deleted key can come back** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). There is no error. It happens when:
+  - one `INSERT INTO c KV (key, value)` with a single row names a key that already exists;
+  - two clients insert the same new key at the same moment with `INSERT ... KV`;
+  - two open transactions write the same new key, also with `KV PUT`.
+
+  `KV GET` then returns one of the two values. After `KV PUT` or `KV DELETE`, the other row is
+  still there with its own value.
+
+  **Write with `KV PUT`, outside a transaction.** If you need to insert many keys at once, let
+  only one client do it, inside `BEGIN` and `COMMIT` on one connection. Without a transaction,
+  an `INSERT` of many keys isn't stored as a whole if one of them already exists: after a crash,
+  a part can be missing. It was also about 20 times slower in our test.
+
+  To find such keys, and to repair one:
+
+  ```sql
+  SELECT key, COUNT(*) AS n FROM c GROUP BY key HAVING COUNT(*) > 1;
+  DELETE FROM c WHERE key = 'theme';
+  KV PUT c.theme = 'dark';
+  ```
+
+  The `DELETE` removes both rows, so note the value that you want to keep first.
 - **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
   is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
   first approximate search on that replica. The vectors are stored. Use the default search,
@@ -1716,10 +1804,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   that others had written to versioned tables. If you used it, compare those
   tables with a backup. Don't revert the commit of a migration by hand: that
   removes the same rows.
-- After `POST /indexes/rebuild`, `/ready` and `/health` answer 503 until the next
-  `POST /checkpoint`, also after a restart (measured in v1.62.23). Reads and
-  writes still work, but a load balancer may stop sending requests. Send
-  `POST /checkpoint` right after the rebuild.
+- After `POST /indexes/rebuild`, `/health`, `/ready` and `/ready/query` can answer 503 until
+  the next `POST /checkpoint`, also after a restart (measured in v1.62.23 and v1.62.24). One
+  empty table is enough. Reads and writes still work, and `/health/ready` and `/health/live`
+  still answer 200, but a load balancer may stop sending requests. Send `POST /checkpoint`
+  right after the rebuild.
 - After `POST /export`, `/health` and `/ready` answer 503 until the next
   `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
   v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
