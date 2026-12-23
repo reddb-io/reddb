@@ -75,6 +75,20 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Don't use `COPY ... FROM '<file>'` for now** (measured in v1.62.24). It can store wrong
+  values, and it skips the rules of the table:
+  - Letters such as `é` or `日` are damaged. In `TEXT` columns, `00123` becomes `123`. Dates,
+    timestamps and decimals are stored as text or as floating-point numbers.
+  - `UNIQUE`, `PRIMARY KEY`, `NOT NULL` and `DEFAULT` have no effect.
+  - If the table has an index, searches through it don't find the new rows until the server
+    restarts.
+  - Replicas never get the rows.
+
+  [Load the file with `/bulk/rows`](../api/ingest.md#a-csv-file) or `INSERT` instead. **If you
+  have already used `COPY` with a file, load the file again that way, into a new table.**
+- **Over HTTP, a write that takes longer than 30 seconds answers `503`, but it can still
+  finish** (measured in v1.62.24). Don't repeat it before you have checked the rows.
+  [What to do](../api/http.md#long-statements).
 - **Changing `durability.mode` while the server runs can lose confirmed rows** (measured in
   v1.62.23 and v1.62.24; a fix is planned). It happens on a server that was started with
   `REDDB_DURABILITY=strict`, when you change the mode with `SET CONFIG durability.mode`, for
@@ -161,8 +175,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `SHOW CONFIG` shows the stored value. For `logging.*` and `slow_query.*`, the server doesn't
   use that value, so check the log itself.
-- **With a required login, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
-  `RED_ADMIN_TOKEN` is set,** even with the right token (measured in v1.62.24). If your server requires a login, leave `RED_ADMIN_TOKEN` unset, and read these
+- **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
+  `RED_ADMIN_TOKEN` is set,** even with the right token (measured in v1.62.24). A database that
+  you created with `red bootstrap` already has a policy. In this state, policies can't be
+  changed over HTTP either. Change them with SQL, or start the server without
+  `RED_ADMIN_TOKEN`.
+
+  If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
   addresses with the login or an API key of an administrator without a tenant.
   [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
 - **Two HTTP environment variables have no effect** (measured in v1.62.24; a fix is planned):
@@ -637,6 +656,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - restart the server after every `CREATE INDEX`;
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
+- **While a transaction is open, queries don't use indexes** (measured in v1.62.24). The results
+  are right, but on large tables the queries are much slower:
+  - **Inside `BEGIN ... COMMIT`,** every `SELECT` and every `UPDATE` with a `WHERE` reads the
+    whole table. Run single statements without `BEGIN`, and use a transaction only where several
+    changes belong together. Check whether your framework or ORM opens a transaction for every
+    request.
+  - **On all other connections,** queries read the whole table too, as long as the transaction is
+    open, even if it is idle. End each one soon with `COMMIT` or `ROLLBACK`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
   v1.62.23, not fixed in v1.62.24). This query returns `1` if your database is affected,
   and `0` if not:

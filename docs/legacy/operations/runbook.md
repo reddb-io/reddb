@@ -113,7 +113,7 @@ backup it exits with 1 at best,** also when you make your backups as stopped cop
 should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
 replica is read-only.
 
-**If the server requires a login,** leave `RED_ADMIN_TOKEN` unset on the server. Use the login
+**If the server requires a login and uses policies,** leave `RED_ADMIN_TOKEN` unset. Use the login
 token or an API key of an administrator without a tenant in these three commands. For
 `red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
 [answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.

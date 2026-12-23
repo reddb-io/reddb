@@ -135,6 +135,11 @@ results stay right. With 200,000 rows:
 
 Give a connection back to the pool only after `COMMIT` or `ROLLBACK`, also after an error.
 
+**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
+transaction only where several changes belong together. Check whether your framework or ORM opens
+a transaction for every request.
+
 ## Writes
 
 **Send many rows in one `INSERT`.** This made more difference than anything else on this page:

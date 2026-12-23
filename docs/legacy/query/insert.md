@@ -186,9 +186,10 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
 - **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
   the server may stop saving in the background: memory, log and files grow, and the start after
   a crash takes long.
-- For `COPY`, see [its size limits](./maintenance.md#large-files).
+- **Don't use `COPY ... FROM '<file>'` for now:** it [can store wrong values](../reference/limitations.md#known-issues).
 
-[A script that sends a large file in parts](../api/ingest.md#large-files)
+**For a large file, use `/bulk/rows`.** Scripts for a [file with JSON lines](../api/ingest.md#large-files)
+and a [CSV file](../api/ingest.md#a-csv-file).
 
 ### Bulk Insert with AUTO EMBED
 
