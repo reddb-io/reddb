@@ -3,8 +3,12 @@
 Hypertables are time-range-partitioned tables. A single logical
 collection automatically splits writes into child chunks covering a
 fixed time interval; queries that filter by the time column see the
-partition pruner eliminate chunks that cannot match; operators can
-drop entire chunks to enforce retention without a row-level scan.
+partition pruner eliminate chunks that cannot match.
+
+> [!WARNING]
+> **Old rows aren't deleted automatically.** The `TTL` of a hypertable and
+> `HYPERTABLE_DROP_CHUNKS_BEFORE` leave all rows stored. See
+> [how to delete old rows](./partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 This is the same model TimescaleDB popularised. RedDB's
 implementation reuses the existing `TimeSeriesChunk` physical layer
@@ -40,18 +44,16 @@ existing chunks keep their original width.
 ## Declaration
 
 ```sql
--- Shipped today — minimal hypertable with chunk routing + TTL.
 CREATE HYPERTABLE metrics
   TIME_COLUMN ts
-  CHUNK_INTERVAL '1d'
-  TTL '90d';
+  CHUNK_INTERVAL '1d';
 ```
 
 `TIME_COLUMN` names the column carrying the nanosecond timestamp
 axis. `CHUNK_INTERVAL` accepts any duration the retention grammar
-understands (`30s`, `5m`, `1h`, `1d`, …). `TTL` is optional and
-installs a default retention per chunk — the sweep drops chunks once
-`max_ts + ttl < now`.
+understands (`30s`, `5m`, `1h`, `1d`, …). An optional `TTL` removes
+expired chunks from the list of chunks, but
+[doesn't delete their rows](./partition-ttl.md#what-a-ttl-on-a-hypertable-does).
 
 ### Introspection and pruning
 
@@ -117,20 +119,14 @@ for the decision note.
 |-----------------------------------------------|-----------|
 | `INSERT INTO metrics VALUES (...)`           | Router sends the row to the chunk whose `[start, start+interval)` contains `ts`. Chunks are allocated on first write. |
 | `SELECT ... FROM metrics WHERE ts >= X AND ts < Y` | Planner invokes the partition pruner to skip chunks whose bounds fall outside `[X, Y)`. |
-| `SELECT show_chunks('metrics')`               | Lists every chunk with its bounds and row count. |
-| `SELECT drop_chunks('metrics', INTERVAL '90 days')` | Drops every chunk whose max timestamp is older than `now() - 90 days`. |
+| `SELECT HYPERTABLE_SHOW_CHUNKS('metrics')`    | Lists the chunks. |
 | `DROP TABLE metrics`                          | Removes the spec and every child chunk. |
 
-## Retention + Continuous Aggregates
+## Old rows and summaries
 
-Hypertables integrate with:
-
-* [Retention policies](./retention.md) — a background daemon sweeps
-  chunks whose bounds fall outside the declared retention window.
+* [Expiry and retention](./partition-ttl.md) — how to delete old rows.
 * [Continuous aggregates](./continuous-aggregates.md) — incremental
-  materialised views that read only new chunks on each refresh.
-
-Both are described in their own pages.
+  summaries that read only new chunks on each refresh.
 
 ## When to use a hypertable vs alternatives
 
@@ -141,9 +137,9 @@ Both are described in their own pages.
 | Unstructured high-volume events with no time axis | Log Collections |
 | Classic relational rows you still need UPDATE on | `CREATE TABLE` |
 
-Hypertables are **automatically append-only**: attempting
-`UPDATE` / `DELETE` fails at parse time. Use `drop_chunks` or a
-retention policy for lifecycle management.
+Hypertables are **automatically append-only**: `UPDATE` and `DELETE`
+are refused. To delete old rows,
+[turn that off for the time of the `DELETE`](./partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 ## Performance notes
 
@@ -153,16 +149,11 @@ retention policy for lifecycle management.
 * Each chunk compresses independently. The auto-selector picks
   `DeltaOfDelta` for monotonic timestamps, `T64` for narrow-range
   integers, `Raw + zstd` otherwise.
-* `drop_chunks` is an O(1) metadata update plus a single filesystem
-  removal per chunk — it never scans rows.
 
 ## Caveats (sprint 1 scope)
 
-* The SQL parser surface (`CREATE HYPERTABLE`, `show_chunks`,
-  `drop_chunks` functions) lands behind the `olap` feature flag once
-  B7 partition pruning wires into the planner proper. Meanwhile the
-  hypertable registry is callable programmatically via
-  `reddb::storage::timeseries::HypertableRegistry`.
+* The functions `show_chunks` and `drop_chunks` don't exist. Use
+  `HYPERTABLE_SHOW_CHUNKS` to list the chunks.
 * Multi-column partition keys (space + time) aren't supported yet;
   single-column `time` only. Space dimensions belong to follow-up
   work.

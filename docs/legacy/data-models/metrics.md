@@ -93,9 +93,13 @@ backing collection.
 CREATE METRICS sre RETENTION 15 d DOWNSAMPLE 60s:raw:avg;
 ```
 
-This keeps raw samples for 15 days and computes a one-minute average
+This sets a period of 15 days for raw samples and computes a one-minute average
 from the raw series. Use an average for gauges such as queue depth.
 For counters, compute the rate of change before averaging.
+
+**Expired samples aren't deleted automatically.** Call `POST /retention/apply` regularly,
+for example once a day from a scheduled job. It deletes the raw samples whose own time is
+older than the period.
 
 `CREATE METRICS` declares an operational telemetry collection for the
 Prometheus-compatible backend. It does not create an Analytics v0 metric

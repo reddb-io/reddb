@@ -10,9 +10,8 @@ CREATE HYPERTABLE logs TIME_COLUMN ts CHUNK_INTERVAL '1d';
 ```
 
 The hypertable creates the collection. The timestamp is in Unix nanoseconds.
-For a live stream, append `TTL '30d'` to the declaration to expire whole
-chunks once their newest sample ages out. This example keeps the fixed
-sample data until you remove it. See [Partition TTL](../data-models/partition-ttl.md).
+Old rows stay until you
+[delete them](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 ## 2. Insert two requests
 
@@ -58,7 +57,7 @@ SELECT bucket, service, hits, errors FROM logs_1m ORDER BY bucket;
 ```
 
 The manual refresh populates the dashboard immediately. The schedule
-reruns the query every minute, so expired rows disappear from the next
+reruns the query every minute, so deleted rows disappear from the next
 refresh. For incremental summaries of a single measure, see
 [Continuous aggregates](../data-models/continuous-aggregates.md).
 

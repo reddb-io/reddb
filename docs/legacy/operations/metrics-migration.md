@@ -16,6 +16,9 @@ Start RedDB and create a metrics collection:
 CREATE METRICS sre RETENTION 30 d DOWNSAMPLE 60s:raw:avg
 ```
 
+Expired raw samples are deleted only when you call `POST /retention/apply`. Run it from a
+scheduled job.
+
 Use `X-RedDB-Tenant` and `X-RedDB-Namespace` headers when a deployment serves
 multiple tenants or environments. These become internal series identity fields;
 they are not ordinary Prometheus labels and are not returned to Grafana.

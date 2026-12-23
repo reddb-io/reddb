@@ -29,7 +29,6 @@ RedDB collapses those into one engine with **one SQL surface**:
 * Vector + hybrid search → semantic log search (`"logs parecidos
   com este incidente"`)
 * Graph store → trace / span traversal
-* Retention daemon → O(1) chunk drops
 * ML classifier + semantic cache → anomaly / classification
   over logs without leaving the DB
 
@@ -46,7 +45,7 @@ RedDB has three append-flavoured models; pick based on shape:
 |-----------------------------------------------------|-----|
 | Free-form JSON / text, millions of lines/s, no SQL  | **Log Collections** (`POST /logs/{name}/append`) |
 | Typed rows (status, latency, service, user_id)      | **`CREATE TABLE ... APPEND ONLY`** |
-| Has a dominant time axis + need time_bucket / retention | **`CREATE HYPERTABLE`** |
+| Has a dominant time axis + need time_bucket         | **`CREATE HYPERTABLE`** |
 
 **Rule of thumb**: use **hypertables** for anything you'd put in
 Prometheus / Timescale / Influx — that's 80% of log workloads. Use
@@ -98,14 +97,14 @@ The `bucket` field is the start of the five-minute interval used in the
 dashboard below. Include it in each write that feeds the chart.
 
 ```sql
-CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d';
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d';
 INSERT INTO access_log (ts, bucket, service, status, path, latency_ms) VALUES
   (1714000000000000000, 1713999900000000000, 'api', 200, '/health', 3),
   (1714000000100000000, 1713999900000000000, 'api', 500, '/checkout', 842);
 ```
 
 The example uses fixed times for clarity. Use current timestamps in a live
-pipeline so the rows fall inside the retention window.
+pipeline.
 
 Indexes worth declaring now:
 
@@ -182,7 +181,6 @@ Rust (in-process, highest throughput):
 use reddb::storage::timeseries::{LogLine, LogPipeline, LogSeverity};
 
 let pipe = LogPipeline::new("access_log", "ts", "1d").unwrap();
-pipe.set_retention(90 * 86_400); // 90 days
 
 let lines: Vec<LogLine> = events.into_iter().map(|e| {
     LogLine::now(LogSeverity::Info, &e.service, &e.message)
@@ -292,14 +290,21 @@ the original requests.
 
 ## 5. Retention
 
-The `TTL '90d'` in the declaration applies to the daily chunks. The
-newest timestamp in each chunk determines when it can expire. Use
-[partition TTL](../data-models/partition-ttl.md) to inspect the policy
-before changing it.
+Old rows aren't deleted automatically, also not with a `TTL` on the hypertable. Delete
+them yourself, for example once a day. This removes the rows before a time in Unix
+nanoseconds:
+
+```sql
+ALTER TABLE access_log SET APPEND_ONLY = false;
+DELETE FROM access_log WHERE ts < 1714000000000000000;
+ALTER TABLE access_log SET APPEND_ONLY = true;
+```
+
+[Expiry and Retention](../data-models/partition-ttl.md) has the details.
 
 A refresh of `access_5m` recomputes the result from the remaining rows.
 For longer history, write each completed interval to a separate summary
-table before the raw rows expire. Use the bucket and service as the key
+table before you delete the raw rows. Use the bucket and service as the key
 so a retry can replace the same summary.
 
 ---
@@ -439,18 +444,18 @@ Check `last_error` in `red.materialized_views` and run
 `REFRESH MATERIALIZED VIEW access_5m` to see any refresh error directly.
 
 **Q: Disk usage keeps climbing.**
-Check the [partition TTL](../data-models/partition-ttl.md) and timestamps
-of the newest samples in each chunk. A chunk stays while it contains
-samples inside the retention period.
+A hypertable keeps all rows until you
+[delete them](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable), also with
+a `TTL`.
 
 **Q: I need `DELETE FROM log WHERE user_id = ...` for GDPR.**
 An append-only table refuses `DELETE`. There are two ways to take the rows out
 of query results:
 
 - Keep a separate "redactions" table keyed by `user_id`, and leave those users
-  out with an anti-join in every query. When the retention window ends, the
-  chunk is dropped, and its rows no longer appear in any query.
-- Declare the table without `APPEND ONLY`, and use `DELETE`.
+  out with an anti-join in every query. The rows stay stored.
+- Turn append-only off with `ALTER TABLE … SET APPEND_ONLY = false`, use `DELETE`, and
+  turn it on again.
 
 **Neither way is proof that the values are gone.** We haven't confirmed that they
 leave the database files, the write-ahead log or backups, so treat those as still
@@ -462,7 +467,7 @@ containing them. We can't promise that either way meets the GDPR.
 
 Core primitives this guide uses:
 
-* [Hypertables](../data-models/hypertables.md) — chunking and retention.
+* [Hypertables](../data-models/hypertables.md) — chunking by time.
 * [Continuous aggregates](../data-models/continuous-aggregates.md) — incremental MVs.
 * [Append-only tables](../data-models/append-only-tables.md) — declarative immutability.
 * [Columnar execution + codecs](../engine/columnar-execution.md) — compression.

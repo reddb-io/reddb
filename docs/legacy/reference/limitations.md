@@ -24,7 +24,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
-| Partition TTL | Shipped via `TTL` keyword | `CREATE HYPERTABLE ... TTL '90d'` attaches a default TTL to each new chunk. Per-chunk overrides + `chunks_expiring_within` preview live on the `HypertableRegistry` programmatic API. See [Partition TTL](../data-models/partition-ttl.md). |
+| `TTL` on a hypertable | Doesn't delete rows | Expired chunks leave the list of chunks, but their rows stay stored. [Delete old rows with `DELETE`](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable). |
 | Continuous aggregates | Scalar functions | [Register and refresh one measure per name](../data-models/continuous-aggregates.md). Use a materialized view for grouped SQL results. |
 | ClickHouse-style projections | Matcher shipped, maintenance pending | `pick_projection` matcher ships; CDC-driven maintenance + `ALTER TABLE ADD PROJECTION` DDL land in follow-on. |
 | Columnar batch execution + SIMD | Library shipped, planner wiring pending | `ColumnBatch` + operators + AVX2 reducers + rayon parallel reducer pool are unit-tested; planner chooser lands next sprint. |
@@ -1392,6 +1392,33 @@ when `id` has a `BTREE` or `UNIQUE` index.
   SELECT id FROM kb WHERE embedding IS NULL;
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
+
+- **Hypertables never delete old rows by themselves** (not new: measured in v1.62.23, not
+  fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
+  all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
+  the time column can leave them out. There is no error. The functions `drop_chunks` and
+  `add_retention_policy`, which earlier versions of this documentation named, don't exist.
+
+  **Delete the rows yourself:**
+
+  ```sql
+  ALTER TABLE access_log SET APPEND_ONLY = false;
+  DELETE FROM access_log WHERE ts < 1714000000000000000;
+  ALTER TABLE access_log SET APPEND_ONLY = true;
+  ```
+
+  `CREATE TIMESERIES … RETENTION` does delete rows, counted from their insertion.
+  `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
+  `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
+  succeed without an error, but delete nothing.
+  See [Expiry and Retention](../data-models/partition-ttl.md).
+- **In a stream with a retention period, a row without `created_at` doesn't appear in
+  `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
+  `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
+- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart**
+  (not new: measured in v1.62.23, not fixed in v1.62.24). `CA_QUERY` and `ML_CLASSIFY` then
+  return `NULL` without an error. Register both again after every start, and run
+  `CA_REFRESH`.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as

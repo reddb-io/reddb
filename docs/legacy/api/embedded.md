@@ -231,6 +231,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`enforce_retention_policy()` only cleans up old exports. It doesn't delete expired rows.
+
 ## When embedded mode is the right choice
 
 - desktop applications

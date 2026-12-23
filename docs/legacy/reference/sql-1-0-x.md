@@ -228,7 +228,7 @@ a subquery in `ON` or `WHERE`.
 | Syntax | Example | Status |
 | --- | --- | --- |
 | `CREATE TIMESERIES` / `DROP TIMESERIES` | `CREATE TIMESERIES metrics` | supported |
-| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' [TTL '7d']` | supported |
+| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' [TTL '7d']` | supported; [`TTL` doesn't delete rows](../data-models/partition-ttl.md) |
 | Retention | `CREATE TIMESERIES metrics RETENTION 30d` | supported |
 | Downsample / continuous aggregate surface | `CREATE TIMESERIES metrics DOWNSAMPLE 1m` | partial |
 | Insert points via SQL table path | `INSERT INTO metrics (ts, value) VALUES (NOW(), 42)` | supported |
