@@ -57,11 +57,13 @@ override knobs via:
 
 ### Environment variables
 
-Map: `REDDB_<matrix_key_with_dots_as_underscores_uppercase>`.
+Map: `REDDB_<matrix_key_with_dots_as_underscores_uppercase>`. The durability is an
+exception: use `REDDB_DURABILITY`. `REDDB_DURABILITY_MODE` has no effect; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ```bash
-# Durability: sync (default) vs async
-docker run -e REDDB_DURABILITY_MODE=async reddb:latest server
+# Durability: sync (default) vs async. With async, a crash can lose confirmed rows
+docker run -e REDDB_DURABILITY=async reddb:latest server
 
 # Fast-swap per-collection locking off (emergency rollback to
 # the pre-Phase-1 global-mutex behaviour)
@@ -83,7 +85,6 @@ wins and the matrix's Tier A self-heal isn't overwritten.
 
 ```json
 {
-  "durability": { "mode": "sync" },
   "storage": {
     "wal": { "max_interval_ms": 10, "min_batch_size": 4 },
     "bgwriter": { "delay_ms": 200 },
