@@ -291,8 +291,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   size of the rows. If it doesn't have that much, the operating system can stop it. See
   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
-  **With more than 700 MB of rows,** we don't advise building a new replica until the next
-  version. With 1 GB it failed in 2 of 2 tries, also with this setting.
+  **With more than 700 MB of rows,** we don't advise building a new replica until this is
+  fixed. With 1 GB it failed in 2 of 2 tries, also with this setting.
 - **Don't copy the primary's data folder to make a replica** (measured in v1.62.23). Rows
   that were deleted can come back on it, without an error. Start a new replica with an
   empty folder instead. This is only about replicas: a

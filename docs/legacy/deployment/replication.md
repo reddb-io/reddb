@@ -35,7 +35,7 @@ red server \
 ### Before you start a new replica
 
 **Only do this with up to 700 MB of rows on the primary.** With more rows, we don't
-advise building a new replica until the next version.
+advise building a new replica until this is fixed.
 
 > **Don't copy the primary's data folder to make a replica.** Rows that were deleted can
 > come back on it, without an error. This is only about replicas: a
