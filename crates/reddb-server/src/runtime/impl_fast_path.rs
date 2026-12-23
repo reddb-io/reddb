@@ -4206,22 +4206,10 @@ impl RedDBRuntime {
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
-        // Materialize a record so downstream consumers that walk
-        // `result.records` (embedded runtime API, decrypt pass, CLI)
-        // see the row. Previously only `pre_serialized_json` was
-        // filled, which caused those consumers to see zero rows and
-        // skewed benchmarks.
         let records: Vec<crate::storage::query::unified::UnifiedRecord> = entity
-            .as_ref()
-            .and_then(|e| runtime_table_record_from_entity(e.clone()))
+            .and_then(runtime_table_record_from_entity)
             .into_iter()
             .collect();
-
-        let json = match entity {
-            Some(ref e) => execute_runtime_serialize_single_entity(e),
-            None => r#"{"columns":[],"record_count":0,"selection":{"scope":"any"},"records":[]}"#
-                .to_string(),
-        };
 
         Some(Ok(RuntimeQueryResult {
             query: query.to_string(),
@@ -4235,7 +4223,7 @@ impl RedDBRuntime {
                     rows_scanned: count,
                     ..Default::default()
                 },
-                pre_serialized_json: Some(json),
+                pre_serialized_json: None,
             },
             affected_rows: 0,
             statement_type: "select",
