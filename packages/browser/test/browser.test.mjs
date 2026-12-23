@@ -110,6 +110,7 @@ async function sharedConformance(browserPage) {
     'contract_write_defaults_and_schema_modes', 'contract_write_coercion_and_nulls',
     'contract_write_generated_and_checks', 'contract_write_update_plan_and_timestamps',
     'contract_write_unique_keys_and_targets', 'contract_write_models_and_vector_dimensions',
+    'contract_write_vector_column_length',
     'contract_write_ttl_overrides_and_bounds',
     'record_fields_aliases_and_identity', 'record_fields_json_and_binary_paths',
     'record_fields_graph_bindings', 'record_filter_nullable_column_lookup',

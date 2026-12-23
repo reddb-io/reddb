@@ -30,6 +30,7 @@ use std::time::Instant;
 use crate::api::{RedDBError, RedDBResult};
 use crate::replication::lease::{LeaseStore, WriterLease};
 use crate::replication::ReplicationRole;
+use crate::runtime::lease_files;
 use crate::runtime::lease_lifecycle::{ClaimHook, LeaseLifecycle, MarkDraining};
 use crate::runtime::lease_timer_wheel::LeaseTimerWheel;
 use crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore;
@@ -57,6 +58,13 @@ pub struct LeaseBootPlan {
 /// aborts this boot instead of letting it serve a stale local snapshot.
 pub fn prepare_lease_loop_if_required(
     options: &mut crate::api::RedDBOptions,
+) -> RedDBResult<Option<LeaseBootPlan>> {
+    prepare_lease_loop(options, true)
+}
+
+fn prepare_lease_loop(
+    options: &mut crate::api::RedDBOptions,
+    wait_for_folder: bool,
 ) -> RedDBResult<Option<LeaseBootPlan>> {
     if !lease_required() {
         return Ok(None);
@@ -106,6 +114,14 @@ pub fn prepare_lease_loop_if_required(
     if snapshot_publication.is_some() {
         verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
     }
+    if wait_for_folder && snapshot_publication.is_some() && !archive_enabled() {
+        // The lease of a killed process lasts as long, so nothing is slower.
+        lease_files::wait_for_folder(
+            &options.resolved_path(reddb_file::default_database_path()),
+            std::time::Duration::from_secs(lease_ttl_secs()),
+        )
+        .map_err(RedDBError::InvalidOperation)?;
+    }
     options.remote_bootstrap_key = snapshot_publication
         .as_ref()
         .map(|publication| publication.observe_for_boot())
@@ -154,22 +170,22 @@ pub fn prepare_lease_loop_if_required(
         );
         options.remote_bootstrap_key = None;
         restored = Some(stream);
-    } else if options.remote_bootstrap_key.is_some()
-        && options.storage_profile.deploy_profile != crate::storage::DeployProfile::Embedded
-    {
-        // Operational caches have WAL and metadata siblings. Hydrate into an
-        // isolated boot directory so an old local WAL cannot replay over the
-        // authoritative snapshot. Reuse the existing ephemeral cleanup owner.
-        let cache = crate::api::RedDBOptions::in_memory();
-        options.data_path = cache.data_path;
-        options.metadata.insert(
-            crate::api::EPHEMERAL_RUNTIME_METADATA_KEY.into(),
-            "true".into(),
-        );
+    } else if let Some(publication) = &snapshot_publication {
+        let local = options.resolved_path(reddb_file::default_database_path());
+        let remembers = match (publication.observed_head(), options.remote_backend.clone()) {
+            (Some(head), Some(remote)) => use_data_folder(options, remote.as_ref(), &head, &local)?,
+            _ => {
+                lease_files::refuse_unfinished(&local).map_err(RedDBError::InvalidOperation)?;
+                true
+            }
+        };
+        if remembers {
+            publication.remember_claims_beside(local);
+        }
     }
-    let initial_snapshot_required = snapshot_publication.is_some()
-        && options.remote_bootstrap_key.is_none()
-        && restored.is_none();
+    let initial_snapshot_required = snapshot_publication
+        .as_ref()
+        .is_some_and(|publication| publication.observed_head().is_none());
     Ok(Some(LeaseBootPlan {
         store,
         backend,
@@ -182,6 +198,57 @@ pub fn prepare_lease_loop_if_required(
     }))
 }
 
+/// The remote copy is only as new as the last checkpoint. Rows confirmed since
+/// are in the local files, so those stay unless another server has claimed the
+/// store. `false` when this start runs in a temporary folder.
+fn use_data_folder(
+    options: &mut crate::api::RedDBOptions,
+    remote: &dyn crate::storage::backend::RemoteBackend,
+    head: &reddb_file::ServerlessSnapshotHead,
+    local: &std::path::Path,
+) -> RedDBResult<bool> {
+    let embedded =
+        options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded;
+    match lease_files::prepare_data_folder(remote, head, local, embedded, embedded) {
+        Ok(()) => {
+            options.remote_bootstrap_key = None;
+            Ok(true)
+        }
+        Err(lease_files::Refused::Folder { why, newer_rows }) if !embedded => {
+            // The copy is loaded into an empty folder, so no old write log can
+            // be replayed over it. The data folder doesn't learn of this claim:
+            // its next start sees that somebody else has claimed the store.
+            let cache = crate::api::RedDBOptions::in_memory();
+            options.data_path = cache.data_path;
+            options.metadata.insert(
+                crate::api::EPHEMERAL_RUNTIME_METADATA_KEY.into(),
+                "true".into(),
+            );
+            let waiting = if newer_rows {
+                options.metadata.insert(
+                    crate::api::UNUSED_LOCAL_DATA_METADATA_KEY.into(),
+                    local.display().to_string(),
+                );
+                format!(
+                    ". {} CAN HOLD NEWER CONFIRMED ROWS that are not shown now. The next start \
+                     that can write there moves them to a folder next to it",
+                    local.display()
+                )
+            } else {
+                String::new()
+            };
+            lease_files::tell(&format!(
+                "started with the remote copy '{}' in a temporary folder: {why}{waiting}",
+                head.snapshot_key
+            ));
+            Ok(false)
+        }
+        Err(lease_files::Refused::Folder { why, .. } | lease_files::Refused::Start(why)) => {
+            Err(RedDBError::Internal(why))
+        }
+    }
+}
+
 /// Try to start the writer-lease lifecycle if the operator opted in.
 /// Returns `Ok(())` when:
 ///   * `RED_LEASE_REQUIRED` is unset / false, or
@@ -191,7 +258,8 @@ pub fn prepare_lease_loop_if_required(
 /// get one — the caller should refuse to serve in that case.
 pub fn start_lease_loop_if_required(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let mut options = runtime.db().options().clone();
-    let plan = prepare_lease_loop_if_required(&mut options)?;
+    // This runtime has the folder open itself.
+    let plan = prepare_lease_loop(&mut options, false)?;
     if options.remote_bootstrap_key.is_some()
         || plan.as_ref().is_some_and(|plan| plan.restored.is_some())
     {

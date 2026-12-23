@@ -192,6 +192,7 @@ components:
         read_only: { type: boolean }
         replication_role: { type: string, enum: [standalone, primary, replica] }
         writer_lease: { type: string, enum: [not_required, held, not_held] }
+        newer_rows_not_shown: { type: string, description: "Only when a serverless start could not use its data folder: the data file that can hold newer confirmed rows." }
         encryption_at_rest:
           type: object
           required: [state]

@@ -410,7 +410,7 @@ fn http_mutation_ack_n_commit_policy_fails_closed_without_replica_ack() {
         "ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify commit policy timeout, got {body}"
     );
     assert!(
@@ -444,7 +444,7 @@ fn http_request_commit_policy_can_strengthen_and_wait_for_ack() {
         "request ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify request commit wait, got {body}"
     );
 }

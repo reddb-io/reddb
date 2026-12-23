@@ -79,7 +79,6 @@ struct RpcPreparedMeta {
     sql: String,
     parameter_count: usize,
     uses_user_placeholders: bool,
-    ddl_epoch: u64,
     session_scoped_sql: bool,
 }
 
@@ -579,10 +578,6 @@ fn handle_rpc_prepare(engine: &OpenEngine, id: &JsonValue, params: Option<&JsonV
         Err(error) => return error_rpc_response(id, "QUERY_ERROR", &error.to_string()),
     };
     let raw_id = prepared.id.into_raw();
-    let ddl_epoch = engine
-        .prepared
-        .ddl_epoch(prepared.id)
-        .unwrap_or_else(|| engine.runtime.ddl_epoch());
     #[cfg(not(target_family = "wasm"))]
     engine
         .rpc_prepared_stack_bytes
@@ -594,7 +589,6 @@ fn handle_rpc_prepare(engine: &OpenEngine, id: &JsonValue, params: Option<&JsonV
                 sql: sql.to_string(),
                 parameter_count: prepared.parameter_count,
                 uses_user_placeholders,
-                ddl_epoch,
                 session_scoped_sql: sql_is_session_scoped(sql),
             },
         );
@@ -638,9 +632,6 @@ fn handle_rpc_execute_prepared(
     let Some(meta) = meta else {
         return error_rpc_response(id, "QUERY_ERROR", "prepared statement not found or expired");
     };
-    if meta.ddl_epoch != engine.runtime.ddl_epoch() {
-        return error_rpc_response(id, "QUERY_ERROR", "prepared_needs_replan");
-    }
 
     enum RpcPreparedResult {
         Direct(Box<reddb_server::runtime::RuntimeQueryResult>),
