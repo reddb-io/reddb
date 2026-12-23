@@ -1832,6 +1832,10 @@ mod tests {
             }
             pager.sync().expect("sync");
         }
+        // Without the list of recently used pages: only a page on disk gets a hint.
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
 
         {
             let cfg = reddb_file::read_stream::ReadStreamConfig::new(24, 8, PAGE_SIZE);

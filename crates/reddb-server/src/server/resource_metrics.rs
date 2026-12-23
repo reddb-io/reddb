@@ -2806,7 +2806,11 @@ mod tests {
             .expect("cold scan");
         assert_eq!(count1.result.records.len(), 1);
 
-        // Second warm scan hits resident PageCache pages, triggering live hit-decay callback!
+        // A read from disk leaves a longer lookahead behind. The second, warm scan asks for
+        // no read-ahead, and its hits in the page cache shorten the lookahead again.
+        pager.prefetch_pages(&[1]);
+        pager.prefetch_pages(&[2]);
+        assert!(pager.read_stream_snapshot().current_distance > 1);
         let count2 = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("warm scan");
