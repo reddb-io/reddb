@@ -1347,6 +1347,23 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **On a primary with replicas, a queue read can fail and still use up a delivery** (not
+  new: measured in v1.62.23; a fix is planned). This happens when the primary can't write its
+  replication log, for example because the disk is full. `QUEUE READ` then answers `404` with
+  `queue '...' not found`, but the server has already counted the delivery. The message
+  comes back when its lock ends, by default after 30 seconds, with one attempt used.
+  After as many failed reads as the queue allows attempts, 3 by default, the message goes to
+  the dead-letter queue. Without a dead-letter queue, it is removed, although no consumer has
+  seen it. `QUEUE ACK` can give the same error although the message is acknowledged.
+
+  Free disk space first, and give queues with important messages a dead-letter queue.
+
+  A `WORK` queue created with `LEASE_DURABILITY VOLATILE` doesn't have this problem when it
+  is read. But after a restart, every message that was received and not acknowledged is
+  delivered again at once, and its attempts start again at 1. See
+  [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart). Don't
+  change an existing queue to `VOLATILE` while workers still hold messages, see the entry
+  above.
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
   - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
