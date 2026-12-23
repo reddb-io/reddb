@@ -49,6 +49,8 @@ RedDB v0.1 (Beta) has the following known limitations:
   - `IS NULL` and `IS NOT NULL` after an expression, such as
     `LOWER(name) IS NULL` or `(n = 10) IS NOT NULL`;
   - `DISTINCT ON` with a value in its expression;
+  - a `JOIN` with values in both `WHERE` and `HAVING`;
+  - `NOT IN (1, NULL)` after the same statement ran without `NULL`;
   - a value in the select list together with `FROM (SELECT ... WHERE ...)`;
   - `MATCH ... WHERE a.name STARTS WITH`, `ENDS WITH` or `CONTAINS`.
 
@@ -61,8 +63,8 @@ RedDB v0.1 (Beta) has the following known limitations:
   always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when
   the statement runs again with another value. **An application that separates
   tenants with such a filter shows the rows of other tenants.** The filter inside
-  the view, row policies, `TENANT BY`, masks and permissions still apply. Until
-  the fix, query the table instead, or put the view in a subquery:
+  the view, row policies, `TENANT BY`, masks and permissions still apply, so row
+  policies and `TENANT BY` on the table protect tenants. Until the fix, query the table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
