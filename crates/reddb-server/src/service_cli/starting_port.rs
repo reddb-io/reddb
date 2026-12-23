@@ -2,7 +2,8 @@
 //! connects during a long recovery waits in the queue of the port, just as it
 //! would wait for a server that hangs. [`StartingPort`] answers
 //! `GET /health/live` in the meantime, so that `red health` can tell the two
-//! apart, and keeps every other connection for the server.
+//! apart, and keeps every other connection for the server. Those include the
+//! questions whether it is ready: they stay open until it is.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,7 +14,8 @@ use std::time::Duration;
 
 const ASKS_LIVE: &[u8] = b"GET /health/live ";
 const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 37\r\nconnection: close\r\n\r\n{\"status\":\"alive\",\"phase\":\"starting\"}";
-/// Further clients stay in the queue of the port.
+/// Above this the oldest connection is closed. During a long start most of them
+/// are readiness checks that gave up.
 const MOST_CONNECTIONS: usize = 1024;
 const PAUSE: Duration = Duration::from_millis(50);
 
@@ -73,10 +75,15 @@ fn answer_until(listener: &TcpListener, stopped: &AtomicBool) -> Vec<TcpStream> 
     let mut unknown: Vec<TcpStream> = Vec::new();
     let mut others = Vec::new();
     while !stopped.load(Ordering::Acquire) {
-        while unknown.len() + others.len() < MOST_CONNECTIONS {
-            let Ok((stream, _)) = listener.accept() else {
-                break;
-            };
+        while let Ok((stream, _)) = listener.accept() {
+            if unknown.len() + others.len() >= MOST_CONNECTIONS {
+                let oldest = if others.is_empty() {
+                    &mut unknown
+                } else {
+                    &mut others
+                };
+                oldest.remove(0);
+            }
             if stream.set_nonblocking(true).is_ok() {
                 unknown.push(stream);
             }
@@ -129,6 +136,53 @@ mod tests {
             head.contains(&format!("content-length: {}\r\n", body.len())),
             "{head}"
         );
+    }
+
+    #[test]
+    fn it_answers_the_check_after_more_connections_than_it_keeps() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let port = StartingPort::answer(&listener).expect("start");
+        for _ in 0..MOST_CONNECTIONS + 20 {
+            let mut gave_up = TcpStream::connect(address).expect("connect");
+            gave_up
+                .write_all(b"GET /health/ready HTTP/1.1\r\n\r\n")
+                .expect("write");
+        }
+        let mut check = TcpStream::connect(address).expect("connect");
+        check.write_all(ASKS_LIVE).expect("write");
+        check
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        let mut start = [0u8; 12];
+        check.read_exact(&mut start).expect("answer");
+        assert_eq!(&start, b"HTTP/1.1 200");
+        assert!(port.finish().len() <= MOST_CONNECTIONS);
+    }
+
+    /// Only `/health/live` may say yes: a load balancer must not send requests
+    /// before the server is ready.
+    #[test]
+    fn questions_whether_it_is_ready_get_no_answer_yet() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let port = StartingPort::answer(&listener).expect("start");
+        for path in [
+            "/health",
+            "/health/ready",
+            "/health/startup",
+            "/health/live/x",
+        ] {
+            let mut stream = TcpStream::connect(address).expect("connect");
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").expect("write");
+            stream.set_read_timeout(Some(PAUSE * 6)).expect("timeout");
+            let error = stream.read(&mut [0u8; 1]).expect_err(path);
+            assert!(
+                matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                "{path}: {error}"
+            );
+        }
+        assert_eq!(port.finish().len(), 4);
     }
 
     #[test]

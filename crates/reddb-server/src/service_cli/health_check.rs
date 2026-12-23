@@ -161,7 +161,7 @@ mod tests {
             let begun = Instant::now();
             let reason = check_health(&address, check).expect_err("it hangs");
             assert!(reason.contains("no answer"), "{check:?}: {reason}");
-            assert!(begun.elapsed() < LIMIT * 5, "{check:?}");
+            assert!(begun.elapsed() < LIMIT * 2, "{check:?}");
         }
         drop(listener);
         for check in ALL {
