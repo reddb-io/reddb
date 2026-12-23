@@ -2602,7 +2602,7 @@ fn execute_runtime_canonical_table_query_inner(
             if let Some(change) = AFTER_INDEX_LOOKUP.take() {
                 change();
             }
-            let mut records = read(&entity_ids, unread.get())?;
+            let mut records = read(&entity_ids, false)?;
             let mut entity_ids = Some(entity_ids);
             if records.is_none() && unread.get() && !wide {
                 // A row changed since the lookup. Ask once more, for rows
