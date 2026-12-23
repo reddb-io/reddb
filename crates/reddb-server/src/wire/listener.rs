@@ -1133,8 +1133,7 @@ mod tests {
         let response = handle_execute_prepared(&runtime, &execute_payload(77, &binds), &stmts);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prepared write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -1520,8 +1519,7 @@ mod tests {
         );
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "listener write should report the resolved commit policy, got {message}"
         );
 
@@ -2102,8 +2100,7 @@ mod tests {
         let response = handle_bulk_insert_binary(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "binary bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -2139,8 +2136,7 @@ mod tests {
         let response = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prevalidated bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);

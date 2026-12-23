@@ -284,4 +284,4 @@ Rows support all 48 data types in the RedDB type system. Fields are dynamically 
 
 > [!NOTE]
 > Collections are created implicitly on first insert. You can also create them explicitly with `CREATE TABLE` or the DDL API.
-> In a cluster, create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise.
+> In a cluster, create the table first and write only with SQL over `POST /query`.

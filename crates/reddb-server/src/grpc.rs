@@ -642,10 +642,6 @@ fn grpc_json_bind_to_param_value(value: &str) -> Result<ParamValue, Status> {
 }
 
 fn grpc_query_request_error(error: crate::api::RedDBError) -> Status {
-    let message = error.to_string();
-    if message.contains("commit policy timed out") {
-        return Status::deadline_exceeded(message);
-    }
     match error {
         crate::api::RedDBError::Query(message) if message.contains("not found or expired") => {
             Status::not_found(message)
@@ -883,8 +879,8 @@ mod grpc_query_value_tests {
 
         assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
         assert!(
-            err.message().contains("commit policy timed out")
-                && err.message().contains("local commit is durable"),
+            err.message().starts_with("commit_uncertain: ")
+                && err.message().contains("is stored on this server"),
             "error should identify commit policy timeout, got {err:?}"
         );
         assert!(

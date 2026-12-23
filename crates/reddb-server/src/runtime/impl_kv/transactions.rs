@@ -124,11 +124,7 @@ impl KvAtomicOps<'_> {
         self.runtime.invalidate_result_cache_for_table(collection);
         self.runtime
             .recover_transactional_replication()
-            .map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            .map_err(|error| self.runtime.stored_but_not_replicated(error))?;
         Ok(write
             .entry()
             .expect("stored vault writes contain keyed rows"))

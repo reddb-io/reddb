@@ -8,6 +8,17 @@ the RedWire binary protocol over TCP / TLS and the REST/HTTP transport.
 Works on the Dart VM (server, CLI) and Flutter (mobile / desktop / web — HTTP
 only on the browser since `dart:io` is not available there).
 
+## Install
+
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
+```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+dart pub add reddb --path ../reddb/drivers/dart
+```
+
+## Quickstart
+
 ```dart
 import 'package:reddb/reddb.dart';
 
@@ -43,13 +54,13 @@ codec.
 import 'dart:typed_data';
 
 final rows = await db.query(
-  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS $3',
-  params: [18, 'alice', null],
+  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS NULL',
+  params: [18, 'alice'],
 );
 
 final embedding = Float32List.fromList([0.12, -0.45, 0.88]);
 final hits = await db.query(
-  r'SELECT id FROM docs SEARCH SIMILAR embedding TO $1 LIMIT 10',
+  r'SEARCH SIMILAR $1 COLLECTION docs LIMIT 10',
   params: [embedding],
 );
 ```

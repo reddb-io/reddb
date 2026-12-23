@@ -958,6 +958,11 @@ pub(super) fn indexed_table_records(
     indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
 }
 
+/// False when a walk of the table can stop early, at the `LIMIT`.
+fn needs_every_row(query: &TableQuery) -> bool {
+    query.limit.is_none() || !query.order_by.is_empty()
+}
+
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
 fn visit_index_candidates(
@@ -2377,8 +2382,12 @@ fn execute_runtime_canonical_table_query_inner(
             if let Some(lookup) =
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
-                let Some(ids) =
-                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                let Some(ids) = super::expression_residual::candidates(
+                    &lookup,
+                    &query.table,
+                    store,
+                    needs_every_row(query),
+                )?
                 else {
                     return execute_table_plan_with_candidates(db, query, None);
                 };
@@ -2480,13 +2489,32 @@ fn execute_runtime_canonical_table_query_inner(
             key_order,
             reuse_rows.then_some(&mut validated),
         )?;
-        let (sorted_res, lookup_limit) = match paged_result {
+        let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
             None => (
                 try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
                 sorted_lookup_limit,
             ),
         };
+        // An equality index, below, names fewer rows than a wide range.
+        let equality_column = match filter {
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                ..
+            } => Some(column.clone()),
+            _ => extract_index_candidate(filter).map(|(column, _)| column),
+        };
+        if sorted_res.is_none()
+            && needs_every_row(query)
+            && equality_column.is_none_or(|column| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, &column)
+                    .is_none()
+            })
+        {
+            sorted_res = idx_store.paged_btree_wide_lookup(&query.table, filter)?;
+            lookup_limit = None;
+        }
         if trace {
             eprintln!(
                 "sorted_index_lookup table={} filter={:?} result={:?}",
@@ -3021,7 +3049,14 @@ fn execute_runtime_canonical_table_query_inner(
             values,
         } = filter
         {
-            if !values.is_empty() && values.len() <= 1024 {
+            // A key costs what a walk of the table takes for about eight rows,
+            // and more when its pages are cold.
+            let keys_max = db
+                .store()
+                .get_collection(&query.table)
+                .map_or(0, |manager| manager.count() / 32)
+                .max(128);
+            if !values.is_empty() && values.len() <= keys_max.max(1024) {
                 if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
                     if values
                         .iter()
@@ -3046,7 +3081,7 @@ fn execute_runtime_canonical_table_query_inner(
                             crate::storage::unified::hash_index::HashCandidates,
                         > = match resident_ids {
                             Some(ids) => Some(ids),
-                            None if values.len() <= 128 => {
+                            None if values.len() <= keys_max => {
                                 // Paged hash index: probe each distinct IN key via the
                                 // admitted per-key lookup path.
                                 let mut seen_keys =

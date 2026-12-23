@@ -23,10 +23,7 @@
         {"name": "RED_S3_BUCKET", "value": "reddb-prod"},
         {"name": "RED_S3_REGION", "value": "us-east-1"},
         {"name": "RED_AUTO_RESTORE", "value": "true"},
-        {"name": "RED_LOG_FORMAT", "value": "json"},
-        {"name": "RED_LOG_LEVEL", "value": "info"},
-        {"name": "RED_LEASE_REQUIRED", "value": "true"},
-        {"name": "RED_SHUTDOWN_TIMEOUT_SECS", "value": "60"}
+        {"name": "RED_LEASE_REQUIRED", "value": "true"}
       ],
       "secrets": [
         {"name": "REDDB_CERTIFICATE", "valueFrom": "arn:aws:secretsmanager:us-east-1:ACCOUNT_ID:secret:reddb/vault-certificate:::"},

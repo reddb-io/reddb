@@ -26,6 +26,14 @@ INSERT INTO table_name (column1, column2, ...) VALUES (value1, value2, ...)
 INSERT INTO users (name, email, age, active) VALUES ($1, $2, $3, $4)
 ```
 
+If a column's name is also an SQL word, such as `path`, `level`, `data` or `group`, write it
+in double quotes, in `CREATE TABLE` too:
+
+```sql
+CREATE TABLE files ("path" TEXT, "level" INT);
+INSERT INTO files ("path", "level") VALUES ('/a', 1);
+```
+
 ### Multiple Rows
 
 ```sql
@@ -315,7 +323,7 @@ Bulk insert:
 
 > [!TIP]
 > Collections are created automatically on first insert for generic row-style data. In a cluster,
-> create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise. Model-specific
+> create the table first and write only with SQL over `POST /query`. Model-specific
 > collections such as `CREATE TIMESERIES` and `CREATE QUEUE` should still be declared explicitly so
 > RedDB can enforce the correct native semantics.
 

@@ -360,11 +360,8 @@ impl RedDBRuntime {
         let target_lsn =
             self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     /// Keep both sides of a dead-letter move and all group metadata in one
@@ -619,11 +616,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     pub(super) fn stage_published_delete(
@@ -850,11 +844,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(deleted_ids)
     }
@@ -944,11 +935,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(())
     }
@@ -1778,16 +1766,39 @@ impl RedDBRuntime {
         }
     }
 
+    /// The error for a write that is stored here, but could not be written to
+    /// the replication log. The cause can name files, so only the server's log
+    /// gets it. A later write or a restart completes the replication log.
+    pub(super) fn stored_but_not_replicated(&self, cause: impl std::fmt::Display) -> RedDBError {
+        let lsn = COMMIT_RECEIPTS
+            .with(|frames| frames.borrow().last().and_then(|(_, lsn, _)| *lsn))
+            .unwrap_or_else(|| self.inner.logical_allocated_lsn.load(Ordering::Acquire));
+        Self::stored_but_not_replicated_at(lsn, cause)
+    }
+
+    pub(super) fn stored_but_not_replicated_at(
+        lsn: u64,
+        cause: impl std::fmt::Display,
+    ) -> RedDBError {
+        tracing::error!(
+            target: "reddb::replication",
+            lsn,
+            error = %cause,
+            "a stored write could not be written to the replication log"
+        );
+        RedDBError::CommitUncertain {
+            lsn,
+            detail: "the replication log could not be written; see the server log".into(),
+        }
+    }
+
     pub(crate) fn publish_staged_primary_outbox_already_durable(
         &self,
         target_lsn: u64,
     ) -> RedDBResult<()> {
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     /// Abort a staged Primary outbox before fsync (e.g., if secondary-index
