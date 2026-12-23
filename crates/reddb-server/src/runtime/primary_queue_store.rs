@@ -2849,6 +2849,14 @@ fn delete_message_with_state(
                     if entity.xmax == 0 {
                         let previous_xmax = entity.xmax;
                         entity.set_xmax(xid);
+                        // COMMIT writes this to the log with the other changes of the
+                        // transaction. Without it, a crash brings the message back.
+                        store
+                            .persist_entities_to_pager_wal_only(
+                                queue,
+                                std::slice::from_ref(&entity),
+                            )
+                            .map_err(|_| QueueStoreError::UnknownQueue(queue.to_string()))?;
                         if manager.update(entity).is_ok() {
                             let conn_id = crate::runtime::impl_core::current_connection_id();
                             runtime.record_pending_tombstone(
