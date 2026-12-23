@@ -1957,10 +1957,18 @@ mod b109a_document_mvcc_tests {
         let scope = store.begin_deferred_fsync_scope();
         exec_conn(&rt, 1, B138_INSERT);
         assert_eq!(scope.finish().len(), 0);
+        // `strict` waits for the disk outside of the fence as well.
         store
             .set_live_durability(DurabilityMode::Strict, None)
             .unwrap();
+        let unexpected = DOCUMENT_BEFORE_WAIT.with(|hook| hook.take());
+        let (waits, waited) = std::sync::mpsc::channel();
+        DOCUMENT_BEFORE_WAIT.with(|hook| hook.set(Some(Box::new(move || waits.send(()).unwrap()))));
         exec_conn(&rt, 1, B138_INSERT);
+        waited
+            .try_recv()
+            .expect("strict document outside of the fence");
+        DOCUMENT_BEFORE_WAIT.with(|hook| hook.set(unexpected));
         store
             .set_live_durability(DurabilityMode::WalDurableGrouped, None)
             .unwrap();

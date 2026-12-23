@@ -112,8 +112,7 @@ impl UnifiedStore {
         if super::commit_bench::legacy_updates() {
             return false;
         }
-        (self.commit.is_some() || self.config.embedded_wal_path.is_some())
-            && self.config.durability_mode == DurabilityMode::WalDurableGrouped
+        self.commits_share_syncs()
             && !self.is_read_only()
             && !Self::deferred_store_wal_capture_active()
             && !self.vault_publication_lock.is_owned_by_current_thread()
@@ -122,10 +121,7 @@ impl UnifiedStore {
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         self.validate_row_publication(&rows)?;
-        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
-            || self.config.durability_mode != DurabilityMode::WalDurableGrouped
-            || self.vault_publication_lock.is_owned_by_current_thread()
-        {
+        if !self.commits_share_syncs() || self.vault_publication_lock.is_owned_by_current_thread() {
             return self.publish_row_group(vec![rows]);
         }
         let bytes = self.row_publication_bytes(&rows)?;
@@ -222,10 +218,7 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
-        if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
-            || self.config.durability_mode != DurabilityMode::WalDurableGrouped
-            || self.vault_publication_lock.is_owned_by_current_thread()
-        {
+        if !self.commits_share_syncs() || self.vault_publication_lock.is_owned_by_current_thread() {
             let _publication = self.vault_publication_lock.lock();
             return self.publish_row_group(vec![prepare(self, &[])?]);
         }
@@ -268,7 +261,10 @@ impl UnifiedStore {
             let limit = options.max_statements.max(1);
             let adaptive_sub_ms =
                 options.window_ms == 0 && window < std::time::Duration::from_millis(1);
-            let target = if adaptive_sub_ms {
+            let target = if self.effective_durability_mode() == DurabilityMode::Strict {
+                // The requests that arrive during a sync share the next one.
+                1
+            } else if adaptive_sub_ms {
                 state
                     .recent_writers
                     .filter(|(_, until)| started <= *until)
@@ -730,6 +726,50 @@ mod tests {
             0,
             vec![Value::Integer(key as i64)],
         )
+    }
+
+    /// `strict`: the first writer syncs at once and alone, all that arrive
+    /// during its sync share the next one.
+    #[test]
+    fn strict_keyed_writers_share_the_next_sync() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = UnifiedStore::open_with_config(
+            &directory.path().join("keyed.rdb"),
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::Strict),
+        )
+        .expect("store");
+        store
+            .write_keyed_row("keys", row(0), None, None)
+            .expect("first");
+        let before = store.wal_fsync_count();
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed().as_secs() < 20, "a writer waits alone");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let queue = &store.row_publications.state;
+        std::thread::scope(|scope| {
+            let publication = store.vault_publication_lock.lock();
+            for key in 1..=8 {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .write_keyed_row("keys", row(key), None, None)
+                        .expect("write")
+                });
+                // The first one leads, the others wait in the queue.
+                wait_until(&|| {
+                    let state = queue.lock();
+                    state.active && state.requests.len() == key - 1
+                });
+            }
+            assert_eq!(store.wal_fsync_count(), before);
+            drop(publication);
+        });
+        assert_eq!(store.wal_fsync_count() - before, 2);
+        assert_eq!(store.get_collection("keys").expect("keys").count(), 9);
     }
 
     #[test]
