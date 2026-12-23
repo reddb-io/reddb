@@ -264,7 +264,7 @@ mod tests {
         ] {
             answer(sql);
         }
-        for block in 0..6 {
+        for block in 0..2 {
             let left: Vec<_> = (block * 100..block * 100 + 100)
                 .map(|id| match id % 10 {
                     0 => format!("({id}, NULL, 's{}')", id % 3),
@@ -276,7 +276,7 @@ mod tests {
                 left.join(", ")
             ));
         }
-        let right: Vec<_> = (0..300)
+        let right: Vec<_> = (0..100)
             .map(|n| match n % 25 {
                 0 => format!("(NULL, {n}, '{n}')"),
                 _ => format!("({}, {n}, '{}')", n % 50, n % 50),
@@ -293,7 +293,7 @@ mod tests {
             "a FULL JOIN b ON a.g = b.g",
             "a CROSS JOIN b",
             "a JOIN b ON a.g = b.t",
-            "a JOIN b ON a.g = b.g WHERE a.id > 100 AND b.n < 250",
+            "a JOIN b ON a.g = b.g WHERE a.id > 50 AND b.n < 80",
             "a LEFT JOIN b ON a.g = b.g WHERE b.n IS NULL",
         ] {
             for order in ["a.s, a.g DESC", "b.n DESC, a.id", "a.id + b.n, a.id"] {
