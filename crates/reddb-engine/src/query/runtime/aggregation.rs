@@ -3,6 +3,7 @@
 use super::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
 use crate::query::runtime::projection::field_ref_name;
 use reddb_rql::ast::{Expr, Projection};
+use reddb_rql::projection_literal::literal_text;
 use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label, sum_distinct_input};
 use reddb_rql::sql_lowering::{array_agg_order, projection_to_expr, ARRAY_AGG_DISTINCT};
 use reddb_types::types::DECIMAL_SCALE;
@@ -393,8 +394,7 @@ fn aggregate_storage_key(arguments: &[Projection]) -> String {
 
 fn render_aggregate_argument_key(arg: &Projection) -> String {
     match arg {
-        Projection::Column(column) => column
-            .strip_prefix("LIT:")
+        Projection::Column(column) => literal_text(column)
             .map(str::to_string)
             .unwrap_or_else(|| column.clone()),
         Projection::All => "*".to_string(),

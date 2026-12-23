@@ -138,8 +138,6 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut entries = Vec::new();
     let mut last_good_offset: u64 = 0;
-    let mut corrupt = false;
-
     loop {
         let record_start = file.stream_position()?;
         let mut magic = [0u8; 4];
@@ -149,14 +147,12 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
             Err(err) => return Err(err),
         }
         if &magic != LOGICAL_WAL_SPOOL_MAGIC {
-            corrupt = true;
             break;
         }
 
         let mut version = [0u8; 1];
         if let Err(err) = file.read_exact(&mut version) {
             if err.kind() == io::ErrorKind::UnexpectedEof {
-                corrupt = true;
                 break;
             }
             return Err(err);
@@ -166,10 +162,7 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
             LOGICAL_WAL_SPOOL_VERSION_V3 => read_one_v3(&mut file, record_start),
             LOGICAL_WAL_SPOOL_VERSION_V2 => read_one_v2(&mut file, record_start),
             LOGICAL_WAL_SPOOL_VERSION_V1 => read_one_v1(&mut file, record_start),
-            _ => {
-                corrupt = true;
-                break;
-            }
+            _ => break,
         };
 
         match entry {
@@ -177,19 +170,14 @@ pub fn read_and_repair_logical_wal_entries(path: &Path) -> io::Result<Vec<Logica
                 entries.push(entry);
                 last_good_offset = file.stream_position()?;
             }
-            Err(_) => {
-                corrupt = true;
-                break;
-            }
+            Err(_) => break,
         }
     }
 
-    if corrupt {
-        let total_len = file.metadata()?.len();
-        if last_good_offset < total_len {
-            file.set_len(last_good_offset)?;
-            file.sync_all()?;
-        }
+    // Also when only one to three bytes of the next record are there.
+    if last_good_offset < file.metadata()?.len() {
+        file.set_len(last_good_offset)?;
+        file.sync_all()?;
     }
 
     Ok(entries)
@@ -668,6 +656,7 @@ mod tests {
                 [LOGICAL_WAL_SPOOL_MAGIC.as_slice(), &[99]].concat(),
             ),
             ("torn-version", LOGICAL_WAL_SPOOL_MAGIC.to_vec()),
+            ("torn-magic", LOGICAL_WAL_SPOOL_MAGIC[..2].to_vec()),
         ] {
             let path = temp_path(name);
             let mut bytes = valid.clone();
