@@ -342,7 +342,7 @@ impl RedDBRuntime {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
             return Err(RedDBError::QuotaExceeded(format!(
-                "max_batch_size:{requested}:{max}"
+                "payload:max_batch_size:{requested}:{max}"
             )));
         }
         Ok(())
@@ -701,5 +701,32 @@ mod tests {
         let text = String::from_utf8_lossy(&answer.body);
         assert_eq!(answer.status, 507, "{text}");
         assert!(text.contains("max_db_size_bytes"), "{text}");
+    }
+
+    #[test]
+    fn an_insert_above_the_batch_limit_answers_413() {
+        let runtime = RedDBRuntime::with_pool_and_limits(
+            RedDBOptions::in_memory(),
+            crate::runtime::ConnectionPoolConfig::default(),
+            ResourceLimits {
+                max_batch_size: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("table");
+        let server = crate::server::RedDBServer::new(runtime);
+        let insert = |rows: &str| {
+            let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);
+            server.handle_query(query.into_bytes())
+        };
+        assert_eq!(insert("(1), (2)").status, 200);
+        // 429 would tell the client to send the same request again later.
+        let answer = insert("(3), (4), (5)");
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 413, "{text}");
+        assert!(text.contains("max_batch_size"), "{text}");
     }
 }
