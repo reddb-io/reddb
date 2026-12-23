@@ -4279,13 +4279,19 @@ mod tests {
                 .len(),
             2
         );
-        let redelivered = batch_ids(&rt, "batch_tx", "workers", 2);
-        assert_eq!(redelivered.len(), 2);
+        // As before the transaction: in work with their consumer.
+        assert!(batch_ids(&rt, "batch_tx", "workers", 2).is_empty());
         rt.execute_query(&format!(
             "QUEUE ACK batch_tx BATCH GROUP workers ({})",
-            redelivered.join(",")
+            ids.join(",")
         ))
-        .expect("ack redelivery after rollback");
+        .expect("the same deliveries after rollback");
+        assert!(rt
+            .execute_query("SELECT payload FROM QUEUE batch_tx")
+            .expect("messages")
+            .result
+            .records
+            .is_empty());
     }
 
     #[test]
