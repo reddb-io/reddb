@@ -395,6 +395,8 @@ impl RedDBRuntime {
             success = flush_res.is_ok(),
             "shutdown phase ended"
         );
+        // Position in the change log that the last snapshot covers.
+        let mut published_at = None;
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
         if let Err(err) = &flush_res {
@@ -416,6 +418,7 @@ impl RedDBRuntime {
             // landed before anything else, so sleep/move loses nothing even
             // if the final generation upload below fails.
             let mut publish = true;
+            let before = self.inner.cdc.current_lsn();
             if let Some(archive) = self.serverless_wal_archive() {
                 let flush = archive.flush_for_shutdown(self);
                 match (&flush.archived_lsn, &flush.error) {
@@ -445,6 +448,8 @@ impl RedDBRuntime {
                     error = %err,
                     "graceful_shutdown: remote upload failed"
                 );
+            } else {
+                published_at = Some(before);
             }
         }
 
@@ -474,6 +479,9 @@ impl RedDBRuntime {
 
         if let Some(lease) = self.lease_lifecycle() {
             let _ = lease.release();
+            if published_at == Some(self.inner.cdc.current_lsn()) {
+                lease.note_clean_stop();
+            }
         }
         let completed_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
