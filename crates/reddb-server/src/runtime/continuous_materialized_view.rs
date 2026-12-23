@@ -12,6 +12,7 @@
 //! the API opens.
 
 use crate::api::{RedDBError, RedDBResult};
+use crate::replication::cdc::ChangeRecord;
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_types::Value;
 
@@ -21,7 +22,7 @@ use reddb_types::Value;
 pub const CATALOG_COLLECTION: &str = "red.materialized_view.definitions";
 
 /// Whose rights a refresh runs with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum MaterializedViewOwner {
     /// The authenticated user who created the view, and the role of the
     /// credential used. An API key can have a lower role than its user.
@@ -47,7 +48,7 @@ impl MaterializedViewOwner {
 /// be recovered by re-parsing at boot — this avoids embedding a
 /// version-dependent AST serialization in the on-disk catalog, and
 /// keeps the rehydrate path symmetric with the user-facing CREATE.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct MaterializedViewDescriptor {
     /// View name as declared in `CREATE MATERIALIZED VIEW <name>`.
     pub name: String,
@@ -223,6 +224,10 @@ pub(crate) fn persist_descriptor(
     store: &crate::storage::unified::UnifiedStore,
     descriptor: &MaterializedViewDescriptor,
 ) -> RedDBResult<()> {
+    // A refresh that is being sent must not find the view without a definition.
+    if is_saved(store, descriptor)? {
+        return Ok(());
+    }
     let _ = store.get_or_create_collection(CATALOG_COLLECTION);
     remove_by_name(store, &descriptor.name)?;
     let entity = descriptor.to_row_entity();
@@ -244,15 +249,15 @@ pub(crate) fn remove_by_name(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
 ) -> RedDBResult<()> {
-    remove_rows(store, name, |_, _| true)
+    remove_rows(store, name, |_, _, _| true)
 }
 
-/// Remove the rows for `name` that `remove` picks by their owner tenant and by
-/// whether they have an owner at all.
+/// Remove the rows for `name` that `remove` picks by their ID, their owner
+/// tenant and whether they have an owner at all.
 fn remove_rows(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
-    remove: impl Fn(Option<&str>, bool) -> bool,
+    remove: impl Fn(EntityId, Option<&str>, bool) -> bool,
 ) -> RedDBResult<()> {
     let Some(manager) = store.get_collection(CATALOG_COLLECTION) else {
         return Ok(());
@@ -271,7 +276,7 @@ fn remove_rows(
                 };
                 let tenant = text("owner_tenant");
                 let owned = tenant.is_some() || text("owner_kind").is_some();
-                if stored.as_ref() == name && remove(tenant, owned) {
+                if stored.as_ref() == name && remove(entity.id, tenant, owned) {
                     to_delete.push(entity.id);
                 }
             }
@@ -313,10 +318,84 @@ pub(crate) fn load_all(
     Ok(descriptors)
 }
 
+/// The definition saved for the view `name`.
+pub(crate) fn load(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+) -> RedDBResult<Option<MaterializedViewDescriptor>> {
+    let mut saved = load_all(store)?.into_iter();
+    Ok(saved.find(|view| view.name == name))
+}
+
+/// Whether `view` is the one definition saved under its name.
+fn is_saved(
+    store: &crate::storage::unified::UnifiedStore,
+    view: &MaterializedViewDescriptor,
+) -> RedDBResult<bool> {
+    let saved = load_all(store)?;
+    Ok(saved
+        .iter()
+        .filter(|saved| saved.name == view.name)
+        .eq([view]))
+}
+
+/// The definition that produced the rows of a refresh. Older versions did not
+/// send it.
+pub(crate) fn of_refresh(record: &ChangeRecord) -> RedDBResult<Option<MaterializedViewDescriptor>> {
+    let Some(view) = record.metadata.as_ref().and_then(|data| data.get("view")) else {
+        return Ok(None);
+    };
+    ::serde_json::from_value(view.clone())
+        .map(Some)
+        .map_err(|error| {
+            RedDBError::Internal(format!(
+                "read the definition of materialized view {}: {error}",
+                record.collection
+            ))
+        })
+}
+
+/// Whether the rows that a replica holds for `view` can stay. Rows without a
+/// saved definition came from an older version, which recorded only their owner.
+pub(crate) fn rows_can_stay(
+    store: &crate::storage::unified::UnifiedStore,
+    view: &MaterializedViewDescriptor,
+) -> RedDBResult<bool> {
+    if load(store, &view.name)?.is_some() {
+        return is_saved(store, view);
+    }
+    let tenant = view.owner.as_ref().and_then(MaterializedViewOwner::tenant);
+    let recorded = view_ownership(store, Some(&[view.name.as_str()]))?;
+    Ok(recorded
+        .iter()
+        .all(|rows| !rows.owned || rows.tenant.as_deref() == tenant))
+}
+
+/// Save on a replica the definition of the rows it holds. The new one goes in
+/// first, so that the rows always have one.
+pub(crate) fn follow_descriptor(
+    store: &crate::storage::unified::UnifiedStore,
+    view: &MaterializedViewDescriptor,
+) -> RedDBResult<()> {
+    if is_saved(store, view)? {
+        return Ok(());
+    }
+    let _ = store.get_or_create_collection(CATALOG_COLLECTION);
+    let saved = store
+        .insert_auto(CATALOG_COLLECTION, view.to_row_entity())
+        .map_err(|err| {
+            RedDBError::Internal(format!(
+                "save the definition of materialized view {}: {err}",
+                view.name
+            ))
+        })?;
+    remove_rows(store, &view.name, |id, _, _| id != saved)
+}
+
 /// Record on a replica, before the rows of a refresh are applied, that they
-/// belong to `tenant`: the definition itself is not replicated. The previous
-/// owner stays recorded too, so until [`forget_other_owners`] nobody else
-/// reads either set of rows.
+/// belong to `tenant`. The previous owner stays recorded too, so until
+/// [`follow_descriptor`] or [`forget_other_owners`] nobody else reads either
+/// set of rows.
 pub(crate) fn record_owner_tenant(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -357,13 +436,14 @@ pub(crate) fn record_owner_tenant(
     Ok(())
 }
 
-/// Once the rows of an owner in `tenant` replaced the previous ones.
+/// Once the rows of an owner in `tenant` replaced the previous ones, from a
+/// refresh without a definition.
 pub(crate) fn forget_other_owners(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
     tenant: Option<&str>,
 ) -> RedDBResult<()> {
-    remove_rows(store, name, |recorded, owned| {
+    remove_rows(store, name, |_, recorded, owned| {
         !owned || recorded.is_some() && recorded != tenant
     })
 }

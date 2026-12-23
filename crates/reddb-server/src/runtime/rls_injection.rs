@@ -16,8 +16,137 @@
 //! Names, signatures and visibility are preserved so the central dispatch and
 //! sibling-file callers (including `crate::runtime::impl_core::rls_*` paths)
 //! need no edits; `impl_core` re-exports the externally-referenced fns.
-use super::execution_context::current_auth_identity;
+use super::execution_context::{current_auth_identity, current_tenant, row_policies_limit_caller};
+use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::where_subquery::{any_expr, contains_subquery};
 use super::*;
+use reddb_rql::ast::{CreatePolicyQuery, Expr, Filter, PolicyAction, PolicyTargetKind};
+use std::cell::RefCell;
+
+/// A policy whose subqueries already ran, and the caller they ran for.
+struct ResolvedPolicy {
+    policy: Arc<CreatePolicyQuery>,
+    identity: Option<(String, crate::auth::Role)>,
+    tenant: Option<String>,
+    /// The error message, when a subquery failed.
+    using: Result<Filter, String>,
+}
+
+thread_local! {
+    static RESOLVED: RefCell<Vec<Vec<ResolvedPolicy>>> = const { RefCell::new(Vec::new()) };
+    static RESOLVING: RefCell<Vec<Arc<CreatePolicyQuery>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps the results of policy subqueries for one statement, so that each
+/// subquery runs once and every row is tested against the same result.
+pub(crate) struct RowPolicyScope(());
+
+impl RowPolicyScope {
+    pub(crate) fn enter() -> Self {
+        RESOLVED.with(|scopes| scopes.borrow_mut().push(Vec::new()));
+        Self(())
+    }
+}
+
+impl Drop for RowPolicyScope {
+    fn drop(&mut self) {
+        RESOLVED.with(|scopes| scopes.borrow_mut().pop());
+    }
+}
+
+struct ResolvingPolicy;
+
+impl ResolvingPolicy {
+    /// `None` when this policy is already being resolved on this thread.
+    fn enter(policy: &Arc<CreatePolicyQuery>) -> Option<Self> {
+        RESOLVING.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.iter().any(|other| Arc::ptr_eq(other, policy)) {
+                return None;
+            }
+            active.push(Arc::clone(policy));
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for ResolvingPolicy {
+    fn drop(&mut self) {
+        RESOLVING.with(|active| active.borrow_mut().pop());
+    }
+}
+
+fn filter_has_subquery(filter: &Filter) -> bool {
+    any_expr(filter, &contains_subquery)
+}
+
+/// Decide the lists that a policy's subqueries filled. No rows means nothing
+/// is listed: `NOT IN` is true, so a block list that is still empty does not
+/// stop the table. Rows without a value, as from a misspelled column, are an
+/// error.
+fn settle_lists(expr: Expr) -> RedDBResult<Expr> {
+    let settle = |part: Box<Expr>| settle_lists(*part).map(Box::new);
+    Ok(match expr {
+        Expr::BinaryOp { op, lhs, rhs, span } => Expr::BinaryOp {
+            op,
+            lhs: settle(lhs)?,
+            rhs: settle(rhs)?,
+            span,
+        },
+        Expr::UnaryOp { op, operand, span } => Expr::UnaryOp {
+            op,
+            operand: settle(operand)?,
+            span,
+        },
+        Expr::InList {
+            values, negated, ..
+        } if values.is_empty() => Expr::lit(reddb_types::Value::Boolean(negated)),
+        Expr::InList { ref values, .. }
+            if values
+                .iter()
+                .all(|value| matches!(value, Expr::Literal { value, .. } if value.is_null())) =>
+        {
+            return Err(RedDBError::Query(
+                "the list of a row policy has rows but no value".to_string(),
+            ))
+        }
+        other => other,
+    })
+}
+
+fn any_of(policies: Vec<Filter>) -> Option<Filter> {
+    policies
+        .into_iter()
+        .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
+}
+
+/// The condition by which a query may read rows of `table`. `None` when no
+/// policy admits this role.
+fn select_policy(
+    runtime: &RedDBRuntime,
+    table: &str,
+    role: Option<&str>,
+) -> RedDBResult<Option<Filter>> {
+    Ok(any_of(runtime.select_rls_policies(table, role)?)
+        .map(|policy| super::masking::keep_row_policy(table, policy)))
+}
+
+/// The caller's role as policies name it.
+fn policy_role() -> Option<String> {
+    if super::execution_context::VisitorInsert::active() {
+        Some("visitor".to_string())
+    } else {
+        current_auth_identity().map(|(_, role)| role.as_str().to_string())
+    }
+}
+
+/// For row tests that cannot return an error: hide the rows and say so.
+pub(crate) fn admitted<T: Default>(result: RedDBResult<T>) -> T {
+    result.unwrap_or_else(|error| {
+        tracing::error!(%error, "row policy could not be checked; its rows are hidden");
+        T::default()
+    })
+}
 
 /// Combine matching RLS policies for a table + action into a single
 /// `Filter` suitable for AND-ing into a caller's `WHERE` clause.
@@ -30,7 +159,7 @@ pub(crate) fn rls_policy_filter(
     runtime: &RedDBRuntime,
     table: &str,
     action: reddb_rql::ast::PolicyAction,
-) -> Option<reddb_rql::ast::Filter> {
+) -> RedDBResult<Option<reddb_rql::ast::Filter>> {
     rls_policy_filter_for_kind(
         runtime,
         table,
@@ -49,31 +178,13 @@ pub(crate) fn rls_policy_filter_for_kind(
     table: &str,
     action: reddb_rql::ast::PolicyAction,
     kind: reddb_rql::ast::PolicyTargetKind,
-) -> Option<reddb_rql::ast::Filter> {
-    use reddb_rql::ast::Filter;
-
-    if runtime
-        .inner
-        .rls_enabled_count
-        .load(std::sync::atomic::Ordering::Acquire)
-        == 0
-        || !runtime.inner.rls_enabled_tables.read().contains(table)
-    {
-        return None;
+) -> RedDBResult<Option<reddb_rql::ast::Filter>> {
+    if !rls_is_enabled(runtime, table) {
+        return Ok(None);
     }
-    let role = current_auth_identity().map(|(_, role)| role);
-    let role_str = if super::execution_context::VisitorInsert::active() {
-        Some("visitor".to_string())
-    } else {
-        role.map(|r| r.as_str().to_string())
-    };
-    let policies = runtime.matching_rls_policies_for_kind(table, role_str.as_deref(), action, kind);
-    if policies.is_empty() {
-        return None;
-    }
-    policies
-        .into_iter()
-        .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
+    runtime
+        .resolved_rls_policies(table, policy_role().as_deref(), action, kind, false)
+        .map(any_of)
 }
 
 /// Returns true when the table has RLS enforcement enabled. Convenience
@@ -96,21 +207,21 @@ pub(crate) fn entity_passes_rls_action(
     collection: &str,
     action: reddb_rql::ast::PolicyAction,
     entity: &crate::storage::unified::entity::UnifiedEntity,
-) -> bool {
-    if current_auth_identity().is_none() || !rls_is_enabled(runtime, collection) {
-        return true;
+) -> RedDBResult<bool> {
+    if !row_policies_limit_caller() || !rls_is_enabled(runtime, collection) {
+        return Ok(true);
     }
     let kind = entity_policy_target_kind(runtime, collection, entity);
-    let Some(filter) = rls_policy_filter_for_kind(runtime, collection, action, kind) else {
-        return false;
+    let Some(filter) = rls_policy_filter_for_kind(runtime, collection, action, kind)? else {
+        return Ok(false);
     };
-    crate::runtime::query_exec::evaluate_entity_filter_with_db(
+    Ok(crate::runtime::query_exec::evaluate_entity_filter_with_db(
         Some(&runtime.inner.db.snapshot()),
         entity,
         &filter,
         collection,
         collection,
-    )
+    ))
 }
 
 pub(super) fn entity_policy_target_kind(
@@ -144,21 +255,21 @@ pub(super) fn entity_policy_target_kind(
 pub(crate) fn kv_watch_event_passes_rls(
     runtime: &RedDBRuntime,
     event: &crate::replication::cdc::KvWatchEvent,
-) -> bool {
+) -> RedDBResult<bool> {
     use crate::storage::unified::entity::{EntityData, EntityKind, RowData, UnifiedEntity};
     use crate::storage::EntityId;
     use reddb_rql::ast::PolicyAction;
     use reddb_types::Value;
     use std::sync::Arc;
 
-    if current_auth_identity().is_none() || !rls_is_enabled(runtime, &event.collection) {
-        return true;
+    if !row_policies_limit_caller() || !rls_is_enabled(runtime, &event.collection) {
+        return Ok(true);
     }
 
     let table: Arc<str> = Arc::from(event.collection.as_str());
     let visible = |value: &crate::json::Value| {
         let Ok(value) = crate::application::entity::json_to_storage_value(value) else {
-            return false;
+            return Ok(false);
         };
         let entity = UnifiedEntity::new(
             EntityId::new(0),
@@ -174,11 +285,15 @@ pub(crate) fn kv_watch_event_passes_rls(
         entity_passes_rls_action(runtime, &event.collection, PolicyAction::Select, &entity)
     };
 
-    let mut values = event.before.iter().chain(event.after.iter());
-    let Some(first) = values.next() else {
-        return false;
-    };
-    visible(first) && values.all(visible)
+    if event.before.is_none() && event.after.is_none() {
+        return Ok(false);
+    }
+    for value in event.before.iter().chain(event.after.iter()) {
+        if !visible(value)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Per-entity gate used by the graph materialiser for `GraphNode`
@@ -193,36 +308,14 @@ pub(crate) fn node_passes_rls(
     role: Option<&str>,
     cache: &mut std::collections::HashMap<String, Option<reddb_rql::ast::Filter>>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
-) -> bool {
-    use reddb_rql::ast::{Filter, PolicyAction, PolicyTargetKind};
-
-    if !runtime.inner.rls_enabled_tables.read().contains(collection) {
-        return true;
-    }
-    let filter = cache.entry(collection.to_string()).or_insert_with(|| {
-        let policies = runtime.matching_rls_policies_for_kind(
-            collection,
-            role,
-            PolicyAction::Select,
-            PolicyTargetKind::Nodes,
-        );
-        if policies.is_empty() {
-            None
-        } else {
-            policies
-                .into_iter()
-                .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
-        }
-    });
-    let Some(filter) = filter else {
-        return false;
-    };
-    crate::runtime::query_exec::evaluate_entity_filter_with_db(
-        Some(&runtime.inner.db.snapshot()),
+) -> RedDBResult<bool> {
+    graph_entity_passes_rls(
+        runtime,
+        collection,
+        role,
+        cache,
         entity,
-        filter,
-        collection,
-        collection,
+        PolicyTargetKind::Nodes,
     )
 }
 
@@ -234,37 +327,43 @@ pub(crate) fn edge_passes_rls(
     role: Option<&str>,
     cache: &mut std::collections::HashMap<String, Option<reddb_rql::ast::Filter>>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
-) -> bool {
-    use reddb_rql::ast::{Filter, PolicyAction, PolicyTargetKind};
+) -> RedDBResult<bool> {
+    graph_entity_passes_rls(
+        runtime,
+        collection,
+        role,
+        cache,
+        entity,
+        PolicyTargetKind::Edges,
+    )
+}
 
+fn graph_entity_passes_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    role: Option<&str>,
+    cache: &mut std::collections::HashMap<String, Option<Filter>>,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    kind: PolicyTargetKind,
+) -> RedDBResult<bool> {
     if !runtime.inner.rls_enabled_tables.read().contains(collection) {
-        return true;
+        return Ok(true);
     }
-    let filter = cache.entry(collection.to_string()).or_insert_with(|| {
-        let policies = runtime.matching_rls_policies_for_kind(
-            collection,
-            role,
-            PolicyAction::Select,
-            PolicyTargetKind::Edges,
-        );
-        if policies.is_empty() {
-            None
-        } else {
-            policies
-                .into_iter()
-                .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
-        }
-    });
-    let Some(filter) = filter else {
-        return false;
+    if !cache.contains_key(collection) {
+        let policies =
+            runtime.resolved_rls_policies(collection, role, PolicyAction::Select, kind, false)?;
+        cache.insert(collection.to_string(), any_of(policies));
+    }
+    let Some(Some(filter)) = cache.get(collection) else {
+        return Ok(false);
     };
-    crate::runtime::query_exec::evaluate_entity_filter_with_db(
+    Ok(crate::runtime::query_exec::evaluate_entity_filter_with_db(
         Some(&runtime.inner.db.snapshot()),
         entity,
         filter,
         collection,
         collection,
-    )
+    ))
 }
 
 /// RLS policy injection (Phase 2.5.2 PG parity).
@@ -291,25 +390,17 @@ pub(crate) fn inject_rls_filters(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut table: reddb_rql::ast::TableQuery,
-) -> Option<reddb_rql::ast::TableQuery> {
-    use reddb_rql::ast::Filter;
-
+) -> RedDBResult<Option<reddb_rql::ast::TableQuery>> {
     // `None` role falls through to policies with no `TO role` clause.
     let role = frame.identity().map(|(_, role)| role);
     let role_str = role.map(|r| r.as_str().to_string());
-    let policies = runtime.matching_select_rls_policies(&table.table, role_str.as_deref());
-
-    if policies.is_empty() {
-        // RLS enabled + no policy match = deny everything. Signal the
-        // caller to short-circuit with an empty result set.
-        return None;
-    }
 
     // Combine policy predicates with OR (PG's permissive default).
-    let combined = policies
-        .into_iter()
-        .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
-        .expect("policies non-empty");
+    let Some(combined) = select_policy(runtime, &table.table, role_str.as_deref())? else {
+        // RLS enabled + no policy match = deny everything. Signal the
+        // caller to short-circuit with an empty result set.
+        return Ok(None);
+    };
 
     // AND into the caller's existing predicate. The predicate may live
     // in `where_expr` rather than `filter`: `resolve_table_expr_subqueries`
@@ -335,7 +426,7 @@ pub(crate) fn inject_rls_filters(
         table.where_expr = Some(filter_to_expr(&new_filter));
     }
     table.filter = Some(new_filter);
-    Some(table)
+    Ok(Some(table))
 }
 
 /// Apply per-table RLS to a `JoinQuery` by folding each side's policy
@@ -351,19 +442,17 @@ pub(crate) fn inject_rls_into_join(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut join: reddb_rql::ast::JoinQuery,
-) -> Option<reddb_rql::ast::JoinQuery> {
-    use reddb_rql::ast::Filter;
-
+) -> RedDBResult<Option<reddb_rql::ast::JoinQuery>> {
     let mut policy_filters: Vec<Filter> = Vec::new();
-    if !collect_join_side_policy(runtime, frame, join.left.as_ref(), &mut policy_filters) {
-        return None;
+    if !collect_join_side_policy(runtime, frame, join.left.as_ref(), &mut policy_filters)? {
+        return Ok(None);
     }
-    if !collect_join_side_policy(runtime, frame, join.right.as_ref(), &mut policy_filters) {
-        return None;
+    if !collect_join_side_policy(runtime, frame, join.right.as_ref(), &mut policy_filters)? {
+        return Ok(None);
     }
 
     if policy_filters.is_empty() {
-        return Some(join);
+        return Ok(Some(join));
     }
 
     let combined = policy_filters
@@ -376,7 +465,7 @@ pub(crate) fn inject_rls_into_join(
         None => combined,
     });
 
-    Some(join)
+    Ok(Some(join))
 }
 
 /// For each `Table` leaf reachable through nested joins, append the
@@ -388,8 +477,8 @@ fn collect_join_side_policy(
     frame: &dyn super::statement_frame::ReadFrame,
     expr: &reddb_rql::ast::QueryExpr,
     out: &mut Vec<reddb_rql::ast::Filter>,
-) -> bool {
-    use reddb_rql::ast::{Filter, QueryExpr};
+) -> RedDBResult<bool> {
+    use reddb_rql::ast::QueryExpr;
     match expr {
         QueryExpr::Table(t) => {
             if matches!(
@@ -401,26 +490,23 @@ fn collect_join_side_policy(
                 )
             ) || !runtime.inner.rls_enabled_tables.read().contains(&t.table)
             {
-                return true;
+                return Ok(true);
             }
             let role = frame.identity().map(|(_, role)| role);
             let role_str = role.map(|r| r.as_str().to_string());
-            let policies = runtime.matching_select_rls_policies(&t.table, role_str.as_deref());
-            if policies.is_empty() {
-                return false;
-            }
-            let combined = policies
-                .into_iter()
-                .reduce(|acc, f| Filter::Or(Box::new(acc), Box::new(f)))
-                .expect("policies non-empty");
+            let Some(combined) = select_policy(runtime, &t.table, role_str.as_deref())? else {
+                return Ok(false);
+            };
             out.push(combined);
-            true
+            Ok(true)
         }
         QueryExpr::Join(inner) => {
-            collect_join_side_policy(runtime, frame, inner.left.as_ref(), out)
-                && collect_join_side_policy(runtime, frame, inner.right.as_ref(), out)
+            Ok(
+                collect_join_side_policy(runtime, frame, inner.left.as_ref(), out)?
+                    && collect_join_side_policy(runtime, frame, inner.right.as_ref(), out)?,
+            )
         }
-        _ => true,
+        _ => Ok(true),
     }
 }
 
@@ -492,13 +578,11 @@ pub(crate) fn apply_foreign_table_filters(
 impl RedDBRuntime {
     /// SELECT and JOIN use the relational AST for both tables and documents.
     /// Resolve the policy kind from the declared collection model.
-    fn matching_select_rls_policies(
+    fn select_rls_policies(
         &self,
         table: &str,
         role: Option<&str>,
-    ) -> Vec<reddb_rql::ast::Filter> {
-        use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
-
+    ) -> RedDBResult<Vec<reddb_rql::ast::Filter>> {
         let kind = if self
             .db()
             .collection_contract_arc(table)
@@ -509,7 +593,206 @@ impl RedDBRuntime {
         } else {
             PolicyTargetKind::Table
         };
-        self.matching_rls_policies_for_kind(table, role, PolicyAction::Select, kind)
+        self.resolved_rls_policies(table, role, PolicyAction::Select, kind, true)
+    }
+
+    /// Whether a row policy with a subquery was ever loaded. Its result depends
+    /// on tables that the statement does not name, so results are not cached.
+    pub(crate) fn has_subquery_policies(&self) -> bool {
+        self.inner
+            .rls_subquery_policies
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn note_subquery_policy(&self, policy: &CreatePolicyQuery) {
+        if filter_has_subquery(&policy.using) {
+            self.inner
+                .rls_subquery_policies
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// A scope for a loop that tests rows outside of a SQL statement.
+    pub(crate) fn row_policy_scope(&self) -> Option<RowPolicyScope> {
+        (self.has_subquery_policies() && RESOLVED.with(|scopes| scopes.borrow().is_empty()))
+            .then(RowPolicyScope::enter)
+    }
+
+    /// Run the subqueries of the policies that `actions` on `table` will check.
+    /// Call it before taking locks or scanning, and keep the scope until the
+    /// last row is tested.
+    pub(crate) fn prepare_row_policies(
+        &self,
+        table: &str,
+        actions: &[PolicyAction],
+    ) -> RedDBResult<Option<RowPolicyScope>> {
+        if !self.has_subquery_policies() || !self.is_rls_enabled(table) {
+            return Ok(None);
+        }
+        let scope = self.row_policy_scope();
+        let role = policy_role();
+        let policies: Vec<_> = self
+            .inner
+            .rls_policies
+            .read()
+            .iter()
+            .filter(|((collection, _), policy)| {
+                collection == table
+                    && policy
+                        .role
+                        .as_deref()
+                        .is_none_or(|r| Some(r) == role.as_deref())
+                    && actions
+                        .iter()
+                        .any(|action| policy.action.is_none_or(|a| a == *action))
+            })
+            .map(|(_, policy)| Arc::clone(policy))
+            .collect();
+        for policy in &policies {
+            self.resolved_rls_policy(policy, false)?;
+        }
+        Ok(scope)
+    }
+
+    /// [`Self::prepare_row_policies`] for paths that test rows with
+    /// [`entity_passes_rls_action`], which admits a caller whom no policy limits.
+    pub(crate) fn prepare_entity_policies(
+        &self,
+        table: &str,
+        actions: &[PolicyAction],
+    ) -> RedDBResult<Option<RowPolicyScope>> {
+        if !self.has_subquery_policies() || !row_policies_limit_caller() {
+            return Ok(None);
+        }
+        self.prepare_row_policies(table, actions)
+    }
+
+    /// [`Self::prepare_row_policies`] for reads of many collections, as far as
+    /// the caller may read them. A policy that fails is an error when the caller
+    /// named the collection. Otherwise it is an error for the rows it protects,
+    /// so that one table cannot stop every search.
+    pub(crate) fn prepare_read_policies(
+        &self,
+        named: Option<&[String]>,
+    ) -> RedDBResult<Option<RowPolicyScope>> {
+        if !self.has_subquery_policies() {
+            return Ok(None);
+        }
+        let named = named.filter(|names| !names.is_empty());
+        let scope = self.row_policy_scope();
+        let tables: Vec<_> = self
+            .inner
+            .rls_enabled_tables
+            .read()
+            .iter()
+            .filter(|table| {
+                named.is_none_or(|names| names.iter().any(|name| name.trim() == table.as_str()))
+            })
+            .cloned()
+            .collect();
+        for table in tables {
+            if self.search_collection_visible(&table) {
+                let prepared = self.prepare_row_policies(&table, &[PolicyAction::Select]);
+                if named.is_some() {
+                    prepared?;
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    /// The policy's predicate with its subqueries replaced by their results.
+    /// Every enforcement path gets its policies from here. Only a SELECT can
+    /// bind EXISTS to its rows; anywhere else it is an error.
+    fn resolved_rls_policy(
+        &self,
+        policy: &Arc<CreatePolicyQuery>,
+        binds_exists: bool,
+    ) -> RedDBResult<Filter> {
+        if !self.has_subquery_policies() || !filter_has_subquery(&policy.using) {
+            return Ok((*policy.using).clone());
+        }
+        let identity = current_auth_identity();
+        let tenant = current_tenant();
+        let known = RESOLVED.with(|scopes| {
+            scopes
+                .borrow()
+                .last()?
+                .iter()
+                .find(|known| {
+                    Arc::ptr_eq(&known.policy, policy)
+                        && known.identity == identity
+                        && known.tenant == tenant
+                })
+                .map(|known| known.using.clone())
+        });
+        let using = match known {
+            Some(using) => using.map_err(RedDBError::Query)?,
+            None => {
+                let using = self.run_policy_subqueries(policy);
+                RESOLVED.with(|scopes| {
+                    if let Some(scope) = scopes.borrow_mut().last_mut() {
+                        scope.push(ResolvedPolicy {
+                            policy: Arc::clone(policy),
+                            identity,
+                            tenant,
+                            using: using.as_ref().cloned().map_err(|e| e.to_string()),
+                        });
+                    }
+                });
+                using?
+            }
+        };
+        if !binds_exists && filter_has_subquery(&using) {
+            return Err(RedDBError::Query(format!(
+                "row policy '{}' on '{}' uses EXISTS, which only SELECT supports; use IN (SELECT ...)",
+                policy.name, policy.table
+            )));
+        }
+        Ok(using)
+    }
+
+    /// Run a policy's subqueries with the permissions and the snapshot of the
+    /// statement that is being checked. They read stored values, also of a
+    /// column that is masked for the caller, like the rest of the policy.
+    fn run_policy_subqueries(&self, policy: &Arc<CreatePolicyQuery>) -> RedDBResult<Filter> {
+        use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
+
+        let Some(_resolving) = ResolvingPolicy::enter(policy) else {
+            return Err(RedDBError::Query(format!(
+                "infinite recursion detected in row policy '{}' on '{}'",
+                policy.name, policy.table
+            )));
+        };
+        // A scan can need the exclusive lock, which this thread could then
+        // never get.
+        if self
+            .db()
+            .store()
+            .vault_publication_lock
+            .is_shared_owned_by_current_thread()
+        {
+            return Err(RedDBError::Internal(format!(
+                "row policy '{}' on '{}' was not resolved before the write",
+                policy.name, policy.table
+            )));
+        }
+        let (snapshot, _retention) = self.native_read_snapshot()?;
+        let _snapshot = super::impl_core::CurrentSnapshotGuard::install(snapshot);
+        let using = filter_to_expr(&policy.using);
+        self.check_subquery_privileges(&using)?;
+        let masking = super::masking::SuspendedMasking::enter();
+        let target = written_table(&policy.table, None);
+        self.resolve_where_subqueries(using, &OuterScope::of([&target]), &self.ai_scope())
+            .and_then(settle_lists)
+            .map(|using| expr_to_filter(&using))
+            .map_err(|error| match error {
+                RedDBError::Query(_) if masking.hides_columns() => RedDBError::Query(format!(
+                    "row policy '{}' on '{}' could not be evaluated",
+                    policy.name, policy.table
+                )),
+                error => error,
+            })
     }
 
     /// Access the shared `ForeignTableRegistry` (Phase 3.2 PG parity).
@@ -573,37 +856,78 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
         kind: reddb_rql::ast::PolicyTargetKind,
     ) -> Vec<reddb_rql::ast::Filter> {
+        self.applicable_rls_policies(table, role, action, kind, |policy| {
+            Ok((*policy.using).clone())
+        })
+        .unwrap_or_default()
+    }
+
+    /// [`Self::matching_rls_policies_for_kind`] ready to test rows: their
+    /// subqueries have run.
+    fn resolved_rls_policies(
+        &self,
+        table: &str,
+        role: Option<&str>,
+        action: PolicyAction,
+        kind: PolicyTargetKind,
+        binds_exists: bool,
+    ) -> RedDBResult<Vec<Filter>> {
+        self.applicable_rls_policies(table, role, action, kind, |policy| {
+            // The policy can be older than the type of the column.
+            if super::text_comparison::refuse_policy(&self.db(), policy, false).is_some() {
+                return Err(RedDBError::Query(format!(
+                    "row policy '{}' on '{}' compares a column with a value of another type",
+                    policy.name, policy.table
+                )));
+            }
+            let mut using = self.resolved_rls_policy(policy, binds_exists)?;
+            // Paths that test one row at a time don't know the column types.
+            super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
+            Ok(using)
+        })
+    }
+
+    fn applicable_rls_policies(
+        &self,
+        table: &str,
+        role: Option<&str>,
+        action: PolicyAction,
+        kind: PolicyTargetKind,
+        using: impl Fn(&Arc<CreatePolicyQuery>) -> RedDBResult<Filter>,
+    ) -> RedDBResult<Vec<Filter>> {
         if !self.is_rls_enabled(table) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        use reddb_rql::ast::Filter;
-        let policies = self.inner.rls_policies.read();
         let mut tenant = None;
         let mut allowed = Vec::new();
-        for ((collection, name), policy) in policies.iter() {
+        // Collected first: a policy's subquery reads this map again.
+        for ((collection, name), policy) in self.inner.rls_policies.read().iter() {
             if collection != table {
                 continue;
             }
             if name == "__tenant_iso" {
-                tenant = Some((*policy.using).clone());
+                tenant = Some(Arc::clone(policy));
                 continue;
             }
-            if (policy.target_kind == kind
-                || policy.target_kind == reddb_rql::ast::PolicyTargetKind::Table)
+            if (policy.target_kind == kind || policy.target_kind == PolicyTargetKind::Table)
                 && policy.action.is_none_or(|a| a == action)
                 && policy.role.as_deref().is_none_or(|r| Some(r) == role)
             {
-                allowed.push((*policy.using).clone());
+                allowed.push(Arc::clone(policy));
             }
         }
-        let Some(tenant) = tenant else { return allowed };
-        match allowed
-            .into_iter()
-            .reduce(|a, b| Filter::Or(Box::new(a), Box::new(b)))
-        {
+        let allowed = allowed
+            .iter()
+            .map(&using)
+            .collect::<RedDBResult<Vec<_>>>()?;
+        let Some(tenant) = tenant else {
+            return Ok(allowed);
+        };
+        let tenant = using(&tenant)?;
+        Ok(match any_of(allowed) {
             Some(user) => vec![Filter::And(Box::new(tenant), Box::new(user))],
             None if !self.inner.rls_requires_policy.read().contains(table) => vec![tenant],
             None => Vec::new(),
-        }
+        })
     }
 }

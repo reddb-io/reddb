@@ -1596,7 +1596,8 @@ impl RedDB {
         })
     }
 
-    /// Shared semantic cache for `SEMANTIC_CACHE_*` scalars. Uses
+    /// Semantic cache for `SEMANTIC_CACHE_*` scalars. All users share its
+    /// size limit, but each finds only their own entries. Uses
     /// default config until a `SET SEMANTIC_CACHE` admin surface
     /// lands.
     pub fn semantic_cache(&self) -> &Arc<crate::storage::ml::SemanticCache> {

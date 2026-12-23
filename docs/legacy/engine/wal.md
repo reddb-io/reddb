@@ -49,6 +49,7 @@ Checkpoints flush WAL entries to the main database file. They happen:
 
 ```bash
 # Force a checkpoint
+# On a server with --auth, add -H "Authorization: Bearer $TOKEN"
 curl -X POST http://127.0.0.1:5000/checkpoint
 
 # Via gRPC

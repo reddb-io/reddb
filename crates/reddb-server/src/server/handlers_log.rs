@@ -69,6 +69,10 @@ pub(crate) fn handle_log_query(
     if runtime.db().store().get_collection(collection).is_none() {
         return log_entries_response(&[]);
     }
+    let denied = match runtime.check_whole_rows(collection) {
+        Ok(denied) => denied,
+        Err(error) => return runtime_error(&error),
+    };
     let (snapshot, _retention) = match runtime.native_read_snapshot() {
         Ok(read) => read,
         Err(error) => return runtime_error(&error),
@@ -88,13 +92,23 @@ pub(crate) fn handle_log_query(
     } else {
         log.try_recent(limit)
     };
-    match entries {
-        Ok(entries) => log_entries_response(&entries),
+    let entries = match entries {
+        Ok(entries) => entries,
         Err(error) => {
             tracing::error!(%error, collection, "log query failed");
-            json_response(500, err("the log can't be read; see the server log"))
+            return json_response(500, err("the log can't be read; see the server log"));
+        }
+    };
+    if let Some(denied) = denied {
+        for entry in &entries {
+            let fields = entry.fields.iter();
+            let checked = denied.check_fields(fields.map(|(name, value)| (name.as_str(), value)));
+            if let Err(error) = checked {
+                return runtime_error(&error);
+            }
         }
     }
+    log_entries_response(&entries)
 }
 
 fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {

@@ -46,10 +46,14 @@ pub(super) fn resolve_graph_node_properties(
     let store = runtime.db().store();
     let mut collections = store.list_collections();
     runtime.retain_graph_readable(&mut collections);
+    let _row_policies = runtime.prepare_read_policies(None)?;
     for collection in collections {
         let Some(manager) = store.get_collection(&collection) else {
             continue;
         };
+        let masked_label = runtime
+            .masking_plan_for_caller(&collection)
+            .is_some_and(|mask| mask.function_for("label").is_some());
         super::graph_tvf::visit_graph_materialization_entities(
             &store,
             &manager,
@@ -65,29 +69,33 @@ pub(super) fn resolve_graph_node_properties(
                     role.as_deref(),
                     &mut policies,
                     &entity,
-                ) {
+                )? {
                     return Ok(());
                 }
                 if entity.logical_id().raw().to_string() == source {
-                    exact = Some(entity);
-                } else if node.label == source {
+                    exact = Some((collection.clone(), entity));
+                } else if node.label == source && !masked_label {
                     label_count += 1;
-                    named = Some(entity);
+                    named = Some((collection.clone(), entity));
                 }
                 Ok(())
             },
         )?;
     }
-    if let Some(entity) = exact {
-        return Ok(entity);
+    let (collection, entity) = match (exact, label_count) {
+        (Some(found), _) => found,
+        (None, 0) => return Err(RedDBError::NotFound(source.to_string())),
+        (None, 1) => named.expect("one matching label retained its visible node"),
+        (None, count) => {
+            return Err(RedDBError::Query(format!(
+                "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id"
+            )))
+        }
+    };
+    if let Some(denied) = runtime.check_whole_rows(&collection)? {
+        denied.check_entity(&entity, None)?;
     }
-    match label_count {
-        0 => Err(RedDBError::NotFound(source.to_string())),
-        1 => Ok(named.expect("one matching label retained its visible node")),
-        count => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{source}': matches {count} nodes by label; use the numeric id"
-        ))),
-    }
+    Ok(runtime.mask_entity_for_caller(&collection, entity))
 }
 
 pub(super) fn materialize_graph_edge_properties(

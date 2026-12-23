@@ -199,6 +199,19 @@ impl UnifiedStore {
             super::config_keys::validate_config_entity(collection, entity)?;
             self.ensure_entity_replicable(entity)?;
         }
+        for (collection, entity, _) in &rows.inserts {
+            super::secret_guard::ensure_protected(collection, entity)?;
+        }
+        for (collection, entity, _) in &rows.replacements {
+            self.ensure_stored_update_protected(collection, entity)?;
+        }
+        if let Some(update) = &rows.versioned_update {
+            super::secret_guard::ensure_update_protected(
+                &update.collection,
+                &update.previous,
+                &update.replacement,
+            )?;
+        }
         Ok(())
     }
 
@@ -344,7 +357,12 @@ impl UnifiedStore {
             published
         };
         for request in requests {
-            match (request.prepare)(self, &rows) {
+            // Reject a bad request alone, before it joins the group.
+            let prepared = (request.prepare)(self, &rows).and_then(|prepared| {
+                self.validate_row_publication(&prepared)?;
+                Ok(prepared)
+            });
+            match prepared {
                 Ok(prepared) => {
                     let prepared_bytes = if request.bytes == 0 {
                         match self.row_publication_bytes(&prepared) {

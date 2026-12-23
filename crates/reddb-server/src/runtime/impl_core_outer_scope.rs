@@ -194,7 +194,8 @@ pub(super) fn first_column_values(
         .map(|name| name.to_string());
     let column = result.columns.first().cloned().or(fallback_column);
     let Some(column) = column else {
-        return Ok(Vec::new());
+        // Rows without the column are NULL, which is not the same as no rows.
+        return Ok(vec![Value::Null; result.records.len()]);
     };
     Ok(result
         .records

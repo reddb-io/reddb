@@ -50,6 +50,31 @@ fn token_is_bare_zero_arg_function(token: &Token) -> bool {
     }
 }
 
+/// Combine `filters` in their order with `AND` or `OR`.
+///
+/// Every step that walks a filter goes one call deeper for each level of this
+/// tree. A chain leans to the left, so a long one is first combined in pairs:
+/// thousands of conditions then take a few levels instead of thousands.
+pub(super) fn chain_filters(
+    mut filters: Vec<Filter>,
+    combine: fn(Box<Filter>, Box<Filter>) -> Filter,
+) -> Option<Filter> {
+    const LONGEST_CHAIN: usize = 32;
+    while filters.len() > LONGEST_CHAIN {
+        let mut rest = filters.into_iter();
+        filters = Vec::with_capacity(rest.len().div_ceil(2));
+        while let Some(left) = rest.next() {
+            filters.push(match rest.next() {
+                Some(right) => combine(Box::new(left), Box::new(right)),
+                None => left,
+            });
+        }
+    }
+    filters
+        .into_iter()
+        .reduce(|left, right| combine(Box::new(left), Box::new(right)))
+}
+
 impl<'a> Parser<'a> {
     /// Parse a filter expression (WHERE condition)
     pub fn parse_filter(&mut self) -> Result<Filter, ParseError> {
@@ -58,26 +83,28 @@ impl<'a> Parser<'a> {
 
     /// Parse OR expression
     fn parse_or_expr(&mut self) -> Result<Filter, ParseError> {
-        let mut left = self.parse_and_expr()?;
-
-        while self.consume(&Token::Or)? {
-            let right = self.parse_and_expr()?;
-            left = Filter::Or(Box::new(left), Box::new(right));
+        let first = self.parse_and_expr()?;
+        if !self.check(&Token::Or) {
+            return Ok(first);
         }
-
-        Ok(left)
+        let mut filters = vec![first];
+        while self.consume(&Token::Or)? {
+            filters.push(self.parse_and_expr()?);
+        }
+        Ok(chain_filters(filters, Filter::Or).expect("at least two filters"))
     }
 
     /// Parse AND expression
     fn parse_and_expr(&mut self) -> Result<Filter, ParseError> {
-        let mut left = self.parse_not_expr()?;
-
-        while self.consume(&Token::And)? {
-            let right = self.parse_not_expr()?;
-            left = Filter::And(Box::new(left), Box::new(right));
+        let first = self.parse_not_expr()?;
+        if !self.check(&Token::And) {
+            return Ok(first);
         }
-
-        Ok(left)
+        let mut filters = vec![first];
+        while self.consume(&Token::And)? {
+            filters.push(self.parse_not_expr()?);
+        }
+        Ok(chain_filters(filters, Filter::And).expect("at least two filters"))
     }
 
     /// Parse NOT expression
@@ -687,6 +714,49 @@ fn expr_is_boolean_function_call(expr: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_chain_keeps_its_order_and_stays_shallow() {
+        fn depth(filter: &Filter) -> usize {
+            match filter {
+                Filter::And(left, right) | Filter::Or(left, right) => {
+                    1 + depth(left).max(depth(right))
+                }
+                _ => 0,
+            }
+        }
+        fn leaves(filter: &Filter, found: &mut Vec<Filter>) {
+            match filter {
+                Filter::And(left, right) | Filter::Or(left, right) => {
+                    leaves(left, found);
+                    leaves(right, found);
+                }
+                other => found.push(other.clone()),
+            }
+        }
+        for combine in [Filter::And, Filter::Or] {
+            for count in [1, 2, 31, 32, 33, 64, 65, 1_000, 4_001] {
+                let filters: Vec<_> = (0..count)
+                    .map(|n| Filter::IsNull(FieldRef::column("t", &format!("c{n}"))))
+                    .collect();
+                let chain = chain_filters(filters.clone(), combine).expect("not empty");
+                let mut found = Vec::new();
+                leaves(&chain, &mut found);
+                assert_eq!(found, filters, "{count}");
+                if count <= 32 {
+                    let mut left = &chain;
+                    for _ in 1..count {
+                        let (Filter::And(next, _) | Filter::Or(next, _)) = left else {
+                            panic!("a short chain leans to the left");
+                        };
+                        left = next;
+                    }
+                }
+                assert!(depth(&chain) <= 31 + 8, "{count}: {}", depth(&chain));
+            }
+        }
+        assert_eq!(chain_filters(Vec::new(), Filter::And), None);
+    }
 
     fn parse(input: &str) -> Filter {
         let mut parser =

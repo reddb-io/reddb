@@ -429,6 +429,8 @@ impl DeletePredicate<'_> {
 
 pub(super) struct RowExists<'a> {
     rows: HashMap<String, Vec<UnifiedRecord>>,
+    /// The columns of the outer row that a subquery reads.
+    pub(super) outer_columns: BTreeSet<String>,
     memory: super::memory_admission::MutationMemoryReservations<'a>,
     runtime: &'a RedDBRuntime,
 }
@@ -470,9 +472,9 @@ impl<'a> RowExists<'a> {
             alias: None,
         }];
         let outer = Relation::new(runtime, &outer_query);
-        let mut outer_columns = BTreeSet::new();
         let mut plan = Self {
             rows: HashMap::new(),
+            outer_columns: BTreeSet::new(),
             memory: super::memory_admission::MutationMemoryReservations::new(runtime),
             runtime,
         };
@@ -491,7 +493,7 @@ impl<'a> RowExists<'a> {
             };
             let bindings = runtime.bind_exists(inner, &outer, None, scope)?;
             for binding in &bindings {
-                collect_expr_columns(binding, table, alias, &mut outer_columns);
+                collect_expr_columns(binding, table, alias, &mut plan.outer_columns);
             }
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
                 // Materialize the statement snapshot before acquiring target row locks.
@@ -525,11 +527,11 @@ impl<'a> RowExists<'a> {
             args.extend(bindings);
             Ok(true)
         })?;
-        if !outer_columns.is_empty() {
+        if !plan.outer_columns.is_empty() {
             runtime.check_table_column_projection_authz_with_columns(
                 &outer_query,
                 scope,
-                outer_columns,
+                plan.outer_columns.clone(),
             )?;
         }
         *filter = expr_to_filter(&predicate);

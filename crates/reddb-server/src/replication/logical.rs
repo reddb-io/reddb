@@ -10,6 +10,7 @@ use crate::replication::cdc::{
     RangeAdmitError, RangeAuthority,
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
+use crate::runtime::continuous_materialized_view as materialized_view;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
@@ -165,6 +166,9 @@ pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedD
 }
 
 pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    if record.operation == ChangeOperation::AccessRules {
+        return crate::runtime::access_rules::apply(db, record);
+    }
     if record.operation == ChangeOperation::CreateIndex {
         let spec = decode_replicated_index(db, record)?;
         if let Some(runtime) = db
@@ -217,6 +221,9 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
         if !exists {
             // Install ownership and the model before exposing the collection.
             // After a crash, either metadata write may already be durable.
+            if let Some(runtime) = &runtime {
+                runtime.sync_table_masking_from_contract(&contract);
+            }
             if let Some(owner) = options.owner {
                 store.try_set_config_tree(
                     &format!("collection_tenants.{name}"),
@@ -237,7 +244,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 .iter()
                 .map(|column| column.name.clone())
                 .collect();
-            db.save_collection_contract(contract)
+            db.save_received_contract(contract)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             store
                 .create_collection(name)
@@ -280,6 +287,17 @@ fn catalog_already_installed(
     let name = &contract.name;
     let exists = db.store().get_collection(name).is_some();
     let saved = db.collection_contract(name);
+    // After a restart a replica can receive CREATE again when it already has a
+    // later ALTER of the same table, or a later table with the same name. That
+    // ALTER, or the DROP in between, is on its way too.
+    if exists
+        && saved.as_ref().is_some_and(|saved| {
+            (saved.created_at_unix_ms, saved.version)
+                > (contract.created_at_unix_ms, contract.version)
+        })
+    {
+        return Ok(true);
+    }
     let owner = db
         .store()
         .try_get_config(&format!("collection_tenants.{name}"))?;
@@ -1519,6 +1537,7 @@ impl LogicalChangeApplier {
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
+            | ChangeOperation::AccessRules
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -1784,28 +1803,26 @@ impl LogicalChangeApplier {
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                     replayed_xid = replayed_xid.max(entity.max_transaction_id());
                 }
-                // Absent when the primary has no owner for the view, or is older.
-                let owner = record
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("owner_tenant"))
-                    .map(|tenant| tenant.as_str());
+                let view = materialized_view::of_refresh(record)?;
+                // Older versions sent only the tenant of the owner.
+                let owner = match &view {
+                    Some(view) => view.owner.as_ref().map(|owner| owner.tenant()),
+                    None => record
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get("owner_tenant"))
+                        .map(|tenant| tenant.as_str()),
+                };
                 if let Some(Some(tenant)) = owner {
-                    crate::runtime::continuous_materialized_view::record_owner_tenant(
-                        &store,
-                        &record.collection,
-                        tenant,
-                    )?;
+                    materialized_view::record_owner_tenant(&store, &record.collection, tenant)?;
                 }
                 store
                     .refresh_collection_from_records(&record.collection, records)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                if let Some(tenant) = owner {
-                    crate::runtime::continuous_materialized_view::forget_other_owners(
-                        &store,
-                        &record.collection,
-                        tenant,
-                    )?;
+                if let Some(view) = &view {
+                    materialized_view::follow_descriptor(&store, view)?;
+                } else if let Some(tenant) = owner {
+                    materialized_view::forget_other_owners(&store, &record.collection, tenant)?;
                 }
             }
             ChangeOperation::Insert | ChangeOperation::Update => {
@@ -1969,6 +1986,7 @@ impl LogicalChangeApplier {
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
+            | ChangeOperation::AccessRules
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -2012,6 +2030,7 @@ impl LogicalChangeApplier {
                         | ChangeOperation::CreateTenantTable
                         | ChangeOperation::CreateTable
                         | ChangeOperation::CreateIndex
+                        | ChangeOperation::AccessRules
                         | ChangeOperation::Transaction => {
                             unreachable!("transaction members are validated")
                         }
@@ -2322,8 +2341,8 @@ mod tests {
     use reddb_types::Value;
     use std::sync::Arc;
 
-    /// B-196: a replica never sees the definition of a view, only its rows, so
-    /// the refresh says which tenant they belong to.
+    /// An older version sent no definition with the rows of a view, only
+    /// the tenant that they belong to.
     #[test]
     fn b196_a_refresh_tells_the_replica_whose_rows_it_holds() {
         use crate::runtime::continuous_materialized_view::view_ownership;

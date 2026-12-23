@@ -614,7 +614,9 @@ impl RedDBRuntime {
                     if let Some(mode) =
                         crate::auth::enforcement_mode::PolicyEnforcementMode::parse(text)
                     {
-                        auth_store.set_enforcement_mode(mode);
+                        auth_store
+                            .try_set_enforcement_mode(mode)
+                            .map_err(|error| RedDBError::Query(error.to_string()))?;
                     }
                 }
             }
@@ -1571,10 +1573,12 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since(collection, key, since_lsn, max_count)
-            .into_iter()
-            .map(|event| self.policy_filter_config_watch_event(event))
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since(collection, key, since_lsn, max_count),
+        )
+        .into_iter()
+        .map(|event| self.policy_filter_config_watch_event(event))
+        .collect()
     }
 
     pub fn config_watch_events_since_prefix(
@@ -1584,10 +1588,12 @@ impl RedDBRuntime {
         since_lsn: u64,
         max_count: usize,
     ) -> Vec<crate::replication::cdc::KvWatchEvent> {
-        self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count)
-            .into_iter()
-            .map(|event| self.policy_filter_config_watch_event(event))
-            .collect()
+        super::rls_injection::admitted(
+            self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
+        )
+        .into_iter()
+        .map(|event| self.policy_filter_config_watch_event(event))
+        .collect()
     }
 
     fn policy_filter_config_watch_event(

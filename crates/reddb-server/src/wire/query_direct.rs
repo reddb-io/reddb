@@ -11,6 +11,10 @@
 //! standard path whenever `try_handle_query_binary_direct` returns
 //! None. Shape constraints are deliberately tight — only eligible
 //! cases go direct; everything else returns None unchanged.
+//!
+//! This path knows nothing about logins, rights, row policies, tenants or
+//! masks. Every scan therefore gets its table from [`open_unchecked_table`],
+//! which gives it out only to a caller to whom none of those apply.
 
 use super::protocol::encode_value;
 use std::sync::Arc;
@@ -21,7 +25,7 @@ use crate::runtime::query_exec::{
     lookup_stopped_too_early, try_hash_eq_lookup, try_sorted_index_lookup, CompiledEntityFilter,
 };
 use crate::runtime::RedDBRuntime;
-use crate::storage::unified::{EntityData, EntityId, RowData, UnifiedEntity};
+use crate::storage::unified::{EntityData, EntityId, RowData, SegmentManager, UnifiedEntity};
 use reddb_rql::ast::{Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource};
 use reddb_types::{value_to_canonical_key, CanonicalKey, DataType, Value};
 
@@ -33,6 +37,23 @@ use reddb_wire::legacy::{
     set_result_payload_row_count,
 };
 
+/// The table for a direct scan, or `None` when the standard path must run the
+/// statement: it has the checks (login, table and column rights, row policies,
+/// tenancy, masks, audit rules, read limits) and this path has none of them.
+/// Take it before any index is asked: an empty answer needs the checks too.
+fn open_unchecked_table(runtime: &RedDBRuntime, table: &str) -> Option<Arc<SegmentManager>> {
+    if !runtime.fast_point_lookup_context_eligible()
+        || crate::runtime::rls_injection::rls_is_enabled(runtime, table)
+    {
+        return None;
+    }
+    let db = runtime.db();
+    if db.collection_has_timed_visibility(table) {
+        return None;
+    }
+    db.store().get_collection(table)
+}
+
 /// Try to serve a binary SELECT via the zero-copy scan path.
 ///
 /// Returns `Some(wire_response)` when the query matches the fast-path
@@ -41,6 +62,36 @@ use reddb_wire::legacy::{
 pub(crate) fn try_handle_query_binary_direct(
     runtime: &RedDBRuntime,
     sql: &str,
+) -> Option<BinaryQueryResponse> {
+    // Every scan below checks this again. Asked here, a caller who needs the
+    // standard path doesn't pay for a second parse.
+    if !runtime.fast_point_lookup_context_eligible() {
+        return None;
+    }
+    with_stable_indexes(runtime, || {
+        try_handle_query_binary_direct_inner(runtime, sql)
+    })
+}
+
+/// Serve an already parsed SELECT, such as a bound prepared statement, via the
+/// zero-copy scan path. `None` means the same as for
+/// [`try_handle_query_binary_direct`].
+pub(super) fn try_direct_scan(
+    runtime: &RedDBRuntime,
+    tq: &TableQuery,
+) -> Option<BinaryQueryResponse> {
+    if !is_shape_direct_eligible(tq) {
+        return None;
+    }
+    with_stable_indexes(runtime, || execute_direct_scan(runtime, tq))
+}
+
+/// Runs `scan`, but only while no transaction is open and no index changes.
+/// An index knows the newest version of a row alone, so a scan could miss a row
+/// that another client is changing.
+fn with_stable_indexes(
+    runtime: &RedDBRuntime,
+    scan: impl FnOnce() -> Option<BinaryQueryResponse>,
 ) -> Option<BinaryQueryResponse> {
     let index_store = runtime.index_store_ref();
     let generation = index_store.indexed_mutation_generation();
@@ -65,7 +116,7 @@ pub(crate) fn try_handle_query_binary_direct(
         "__direct_wire_query__",
         crate::runtime::MutationTestPhase::DirectWireQueryStarted,
     );
-    let response = try_handle_query_binary_direct_inner(runtime, sql);
+    let response = scan();
     if index_store.indexed_mutation_active()
         || generation != index_store.indexed_mutation_generation()
         || snapshot_unsafe()
@@ -146,7 +197,7 @@ fn filter_is_single_indexable_leaf(filter: &Filter) -> bool {
 /// `try_sorted_index_lookup` intersects the two id sets, and the intersection
 /// is a complete answer to the full filter — so the outer LIMIT can be pushed
 /// through to the intersector without losing rows.
-pub(super) fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
+fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if let Some(source) = &tq.source {
         if !matches!(source, TableSource::Name(_)) {
             return false;
@@ -182,10 +233,8 @@ pub(super) fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     true
 }
 
-pub(super) fn execute_direct_scan(
-    runtime: &RedDBRuntime,
-    tq: &TableQuery,
-) -> Option<BinaryQueryResponse> {
+fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<BinaryQueryResponse> {
+    let manager = open_unchecked_table(runtime, &tq.table)?;
     let effective_filter = crate::runtime::query_exec::bound_table_filter(&runtime.db(), tq);
 
     // Defer to execute_query's point-lookup path when WHERE reduces
@@ -196,11 +245,6 @@ pub(super) fn execute_direct_scan(
     }
 
     let db = runtime.db();
-    let store = db.store();
-    if db.collection_has_timed_visibility(&tq.table) {
-        return None;
-    }
-    let manager = store.get_collection(&tq.table)?;
     let limit = tq.limit.map(|l| l as usize);
     let hard_limit = limit.unwrap_or(usize::MAX);
     let schema_columns = manager.column_schema();
@@ -681,6 +725,7 @@ fn execute_simple_hash_eq_select(
     runtime: &RedDBRuntime,
     parsed: &SimpleHashEqSelect,
 ) -> Option<BinaryQueryResponse> {
+    let manager = open_unchecked_table(runtime, &parsed.table)?;
     let idx_store = runtime.index_store_ref();
     let idx = idx_store.find_hash_index_for_column(&parsed.table, &parsed.filter_column)?;
     // Key and row check below are those of an INTEGER. A BIGINT or a FLOAT also
@@ -697,7 +742,7 @@ fn execute_simple_hash_eq_select(
         return Some(encode_empty_simple_select(runtime, &parsed.columns));
     }
 
-    execute_simple_indexed_select(runtime, &parsed.table, &parsed.columns, &ids, |schema| {
+    execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::EqU64 {
             field: RowFieldAccessor::for_column(&parsed.filter_column, schema),
             expected: parsed.value,
@@ -721,6 +766,7 @@ fn execute_simple_between_select(
     runtime: &RedDBRuntime,
     parsed: &SimpleBetweenSelect,
 ) -> Option<BinaryQueryResponse> {
+    let manager = open_unchecked_table(runtime, &parsed.table)?;
     let idx_store = runtime.index_store_ref();
     if !idx_store
         .sorted
@@ -753,7 +799,7 @@ fn execute_simple_between_select(
         return None;
     }
 
-    execute_simple_indexed_select(runtime, &parsed.table, &parsed.columns, &ids, |schema| {
+    execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::BetweenI64 {
             field: RowFieldAccessor::for_column(&parsed.filter_column, schema),
             low: parsed.low,
@@ -766,6 +812,7 @@ fn execute_simple_text_eq_int_gt_select(
     runtime: &RedDBRuntime,
     parsed: &SimpleTextEqIntGtSelect,
 ) -> Option<BinaryQueryResponse> {
+    let manager = open_unchecked_table(runtime, &parsed.table)?;
     let idx_store = runtime.index_store_ref();
     let index_columns = vec![parsed.eq_column.clone(), parsed.range_column.clone()];
     if !idx_store
@@ -801,7 +848,7 @@ fn execute_simple_text_eq_int_gt_select(
         return None;
     }
 
-    execute_simple_indexed_select(runtime, &parsed.table, &parsed.columns, &ids, |schema| {
+    execute_simple_indexed_select(runtime, &manager, &parsed.columns, &ids, |schema| {
         SimpleRowPredicate::TextEqIntGt {
             text_field: RowFieldAccessor::for_column(&parsed.eq_column, schema),
             expected_text: parsed.eq_value.clone(),
@@ -832,6 +879,7 @@ fn execute_simple_ordered_complex_select(
     runtime: &RedDBRuntime,
     parsed: &SimpleOrderedComplexSelect,
 ) -> Option<BinaryQueryResponse> {
+    let manager = open_unchecked_table(runtime, &parsed.table)?;
     let idx_store = runtime.index_store_ref();
     let index_columns = vec![parsed.eq_column.clone(), parsed.range_column.clone()];
     if !idx_store
@@ -864,12 +912,6 @@ fn execute_simple_ordered_complex_select(
         return None;
     }
 
-    let db = runtime.db();
-    let store = db.store();
-    if db.collection_has_timed_visibility(&parsed.table) {
-        return None;
-    }
-    let manager = store.get_collection(&parsed.table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
     let city_field = RowFieldAccessor::for_column(&parsed.eq_column, schema_slice);
@@ -1016,7 +1058,7 @@ fn execute_simple_ordered_complex_select(
 
 fn execute_simple_indexed_select<FBuild>(
     runtime: &RedDBRuntime,
-    table: &str,
+    manager: &SegmentManager,
     columns: &[String],
     ids: &[EntityId],
     build_predicate: FBuild,
@@ -1024,12 +1066,6 @@ fn execute_simple_indexed_select<FBuild>(
 where
     FBuild: FnOnce(Option<&[String]>) -> SimpleRowPredicate,
 {
-    let db = runtime.db();
-    let store = db.store();
-    if db.collection_has_timed_visibility(table) {
-        return None;
-    }
-    let manager = store.get_collection(table)?;
     let schema_columns = manager.column_schema();
     let schema_slice = schema_columns.as_ref().map(|schema| schema.as_slice());
     let row_predicate = build_predicate(schema_slice);
@@ -1629,6 +1665,87 @@ mod tests {
              (4, 'd', 'NYC', 40), (5, 'e', 'LA', 45)",
         )
         .unwrap();
+    }
+
+    /// Whether each scan serves the caller, asked directly: a new caller of a
+    /// scan can't forget the check.
+    fn scans_serve(rt: &RedDBRuntime) -> [bool; 6] {
+        const RANGE: &str = "SELECT id, note FROM scans WHERE age BETWEEN 20 AND 40";
+        const TEXT: &str = "SELECT id, note FROM scans WHERE city = 'NYC' AND age > 20";
+        const ORDERED: &str = "SELECT id, note FROM scans WHERE city = 'NYC' AND \
+            age BETWEEN 20 AND 40 AND score > 0 ORDER BY score DESC LIMIT 3";
+        let scan = |sql: &str| {
+            let expr = reddb_rql::modes::parse_multi(sql).expect(sql);
+            let QueryExpr::Table(tq) = &expr else {
+                panic!("{sql}: not a table query");
+            };
+            assert!(is_shape_direct_eligible(tq), "{sql}");
+            execute_direct_scan(rt, tq).is_some()
+        };
+        [
+            execute_simple_hash_eq_select(
+                rt,
+                &parse_simple_hash_eq_select("SELECT id, note FROM scans WHERE id = 2").unwrap(),
+            )
+            .is_some(),
+            execute_simple_between_select(rt, &parse_simple_between_select(RANGE).unwrap())
+                .is_some(),
+            execute_simple_text_eq_int_gt_select(
+                rt,
+                &parse_simple_text_eq_int_gt_select(TEXT).unwrap(),
+            )
+            .is_some(),
+            execute_simple_ordered_complex_select(
+                rt,
+                &parse_simple_ordered_complex_select(ORDERED).unwrap(),
+            )
+            .is_some(),
+            scan(RANGE),
+            scan("SELECT id, note FROM scans LIMIT 3"),
+        ]
+    }
+
+    #[test]
+    fn no_direct_scan_serves_a_caller_or_table_that_needs_a_check() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let rt = mk_runtime();
+        for sql in [
+            "CREATE TABLE scans (id INT, age INT, city TEXT, score FLOAT, note TEXT)",
+            "CREATE INDEX scans_id ON scans (id) USING HASH",
+            "CREATE INDEX scans_age ON scans (age) USING BTREE",
+            "CREATE INDEX scans_city_age ON scans (city, age) USING BTREE",
+            "INSERT INTO scans (id, age, city, score, note) VALUES (2, 30, 'NYC', 1.5, 'n')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        assert_eq!(scans_serve(&rt), [true; 6], "no login: nothing to check");
+
+        let caller = |user: Option<&str>, tenant: Option<&str>, anonymous| SnapshotBundle {
+            anonymous,
+            peer: Default::default(),
+            snapshot: None,
+            auth: user.map(|user| (user.to_string(), crate::auth::Role::Admin)),
+            auth_principal: user.map(crate::auth::UserId::platform),
+            tenant: tenant.map(str::to_string),
+        };
+        for (who, bundle) in [
+            ("a login", caller(Some("root"), None, false)),
+            ("a tenant", caller(None, Some("acme"), false)),
+            (
+                "no login on a server that has logins",
+                caller(None, None, true),
+            ),
+        ] {
+            assert_eq!(
+                with_snapshot_bundle(&bundle, || scans_serve(&rt)),
+                [false; 6],
+                "{who}"
+            );
+        }
+
+        rt.execute_query("ALTER TABLE scans ENABLE ROW LEVEL SECURITY")
+            .unwrap();
+        assert_eq!(scans_serve(&rt), [false; 6], "a table with row policies");
     }
 
     #[test]

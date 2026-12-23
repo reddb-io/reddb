@@ -1025,6 +1025,20 @@ impl RedDB {
         replica_bootstrap: Option<(u64, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
+            // A tool may read such a store. A server would answer without the
+            // settings, so without tenancy.
+            if options
+                .metadata
+                .contains_key(crate::api::SERVER_METADATA_KEY)
+                && (store.old_config_to_move() || !store.access_rules_to_move()?.is_empty())
+            {
+                return Err(
+                    "this database still has its settings, tenancy included, where a version \
+                     before v1.48.5 left them, and a read-only server can't move them: start it \
+                     once without the read-only option"
+                        .into(),
+                );
+            }
             store.require_normalized_red_config_keys()?;
         } else {
             let normalized_config_keys = store.normalize_red_config_keys()?;
@@ -1032,6 +1046,16 @@ impl RedDB {
                 tracing::warn!(
                     migrated = normalized_config_keys,
                     "normalized legacy red.config keys before database initialization"
+                );
+            }
+            let unread = store.unread_old_settings()?;
+            if !unread.is_empty() {
+                eprintln!(
+                    "warning: this version does not use {} settings from a version before \
+                     v1.48.5. If a tenant_tables or rls name is among them, another value counts \
+                     for that table, so check that it is the right one: {}",
+                    unread.len(),
+                    unread.join(", ")
                 );
             }
         }

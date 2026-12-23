@@ -1122,10 +1122,12 @@ impl RedDBRuntime {
         }
 
         // Mutate the live enforcement mode only on the non-dry-run
-        // path with an empty delta. `set_enforcement_mode` also
-        // persists to vault_kv so the new mode survives restart.
+        // path with an empty delta. It is also saved, so the new mode
+        // survives restart.
         if !dry_run {
-            auth_store.set_enforcement_mode(parsed);
+            auth_store
+                .try_set_enforcement_mode(parsed)
+                .map_err(|error| RedDBError::Query(error.to_string()))?;
         }
 
         const COLUMNS: [&str; 5] = [

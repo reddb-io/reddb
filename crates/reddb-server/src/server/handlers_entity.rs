@@ -749,6 +749,13 @@ impl RedDBServer {
             self.runtime
                 .kv_watch_events_since(collection, watch_key, since_lsn, limit)
         };
+        let events = match events {
+            Ok(events) => events,
+            Err(err) => {
+                let (status, msg) = crate::server::transport::map_runtime_error(&err);
+                return json_error(status, msg);
+            }
+        };
 
         let mut body = Vec::new();
         for event in events {

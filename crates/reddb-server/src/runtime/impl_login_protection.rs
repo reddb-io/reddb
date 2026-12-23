@@ -80,8 +80,18 @@ impl RedDBRuntime {
 
     /// Replace the values of sensitive config keys with
     /// [`REDACTED_CONFIG_VALUE`] in a config listing, unless the caller may
-    /// read them. The `key` column decides; metadata columns stay.
+    /// read them. The `key` column decides; metadata columns stay. Records
+    /// about engine state (see [`super::engine_config_keys`]) go entirely.
     pub(crate) fn redact_sensitive_config_records(&self, result: &mut UnifiedResult) {
+        if !self.may_read_engine_config() {
+            result.records.retain(|record| {
+                !matches!(
+                    record.get("key"),
+                    Some(Value::Text(key))
+                        if super::engine_config_keys::names_engine_objects(key, record.get("value"))
+                )
+            });
+        }
         if self.may_read_sensitive_config() {
             return;
         }
@@ -106,7 +116,8 @@ impl RedDBRuntime {
     /// guardrail, then the config-write privilege (IAM `config:write`, or
     /// under legacy RBAC a write role, and an admin for the sensitive
     /// namespaces: `auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`,
-    /// `acl.`, `replication.`).
+    /// `acl.`, `policy.`, `replication.`, `grpc.`, `redwire.`; their
+    /// administrator has no tenant).
     pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;

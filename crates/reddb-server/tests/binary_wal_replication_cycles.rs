@@ -551,7 +551,9 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("behind primary runtime");
-    assert_eq!(behind_primary.primary_logical_head_lsn(), 0);
+    // A primary sends its access rules when it opens, so its log is not empty.
+    let behind_head = behind_primary.primary_logical_head_lsn();
+    assert!(behind_head < phase2_target);
     let behind_listener =
         std::net::TcpListener::bind("127.0.0.1:0").expect("bind behind-primary gRPC listener");
     let behind_port = behind_listener
@@ -589,8 +591,18 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     join_child(behind_child, "behind-primary fence", 0).await;
     assert_eq!(
         replica_ack_lsn(&behind_primary),
-        0,
+        behind_head,
         "a primary must not accept or self-register progress beyond its own head"
+    );
+    let refused = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&replica_path)
+            .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
+            .with_replica_loop_enabled(false),
+    )
+    .expect("reopen the refused replica");
+    assert!(
+        phase_visible(&refused, 2),
+        "a refused replica must keep its rows"
     );
     behind_server_task.abort();
 }

@@ -1,6 +1,7 @@
 //! Join query parsing (FROM ... JOIN GRAPH/PATH/TABLE/VECTOR ...)
 
 use super::error::ParseError;
+use super::filter::chain_filters;
 use super::Parser;
 use crate::ast::{
     CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
@@ -129,6 +130,9 @@ impl<'a> Parser<'a> {
 
     /// Parse JOIN query
     pub(crate) fn parse_join_query(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
+        self.chained_joins += 1;
+        self.check_chained_joins()?;
+
         // Parse join type
         let join_type = if self.consume(&Token::Inner)? {
             self.expect(Token::Join)?;
@@ -275,7 +279,7 @@ impl<'a> Parser<'a> {
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
         let mut using_columns = Vec::new();
-        let mut on_filter = None;
+        let mut on_filters = Vec::new();
         let on = if matches!(join_type, JoinType::Cross) {
             cross_join_sentinel()
         } else if lateral {
@@ -316,17 +320,14 @@ impl<'a> Parser<'a> {
                 }
                 let left_field = FieldRef::column(left_name, column);
                 let right_field = FieldRef::column(right_name, column);
-                extend_join_filter(&mut on_filter, Filter::IsNotNull(left_field.clone()));
-                extend_join_filter(&mut on_filter, Filter::IsNotNull(right_field.clone()));
+                on_filters.push(Filter::IsNotNull(left_field.clone()));
+                on_filters.push(Filter::IsNotNull(right_field.clone()));
                 if index > 0 {
-                    extend_join_filter(
-                        &mut on_filter,
-                        Filter::CompareFields {
-                            left: left_field,
-                            op: CompareOp::Eq,
-                            right: right_field,
-                        },
-                    );
+                    on_filters.push(Filter::CompareFields {
+                        left: left_field,
+                        op: CompareOp::Eq,
+                        right: right_field,
+                    });
                 }
             }
             JoinCondition {
@@ -338,7 +339,7 @@ impl<'a> Parser<'a> {
             if matches!(join_type, JoinType::Inner) {
                 let (key, conditions) =
                     self.parse_inner_join_conditions(&left, &table, alias.as_deref())?;
-                on_filter = conditions;
+                on_filters = conditions;
                 key.unwrap_or_else(|| {
                     // Without a key every combination of rows is tested.
                     join_type = JoinType::Cross;
@@ -363,7 +364,7 @@ impl<'a> Parser<'a> {
             lateral,
             using_columns,
             on,
-            filter: on_filter,
+            filter: chain_filters(on_filters, Filter::And),
             group_by: Vec::new(),
             having: None,
             order_by: Vec::new(),
@@ -731,7 +732,7 @@ impl<'a> Parser<'a> {
         left: &QueryExpr,
         table: &str,
         alias: Option<&str>,
-    ) -> Result<(Option<JoinCondition>, Option<Filter>), ParseError> {
+    ) -> Result<(Option<JoinCondition>, Vec<Filter>), ParseError> {
         let mut conditions = Vec::new();
         let mut pending = vec![self.parse_filter()?];
         while let Some(filter) = pending.pop() {
@@ -779,11 +780,7 @@ impl<'a> Parser<'a> {
                 left_field: first.clone(),
                 right_field: second.clone(),
             });
-        let mut rest = None;
-        for condition in conditions {
-            extend_join_filter(&mut rest, condition);
-        }
-        Ok((key, rest))
+        Ok((key, conditions))
     }
 }
 
@@ -836,13 +833,6 @@ fn normalize_table_join_return_projections(projections: Vec<Projection>) -> Vec<
             other => other,
         })
         .collect()
-}
-
-fn extend_join_filter(filter: &mut Option<Filter>, conjunct: Filter) {
-    *filter = Some(match filter.take() {
-        Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
-        None => conjunct,
-    });
 }
 
 /// Sentinel JoinCondition used for CROSS JOIN — neither field references

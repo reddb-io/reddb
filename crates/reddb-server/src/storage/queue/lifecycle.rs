@@ -172,6 +172,12 @@ pub(crate) trait QueueStore {
     /// Available (not yet pending) message ids on `queue`, scanning from `side`.
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId>;
 
+    /// Whether the caller may see this message. The lifecycle skips the others
+    /// and leaves them in the queue.
+    fn admits(&self, _queue: &str, _message_id: MessageId) -> bool {
+        true
+    }
+
     /// Look up the `DeliveryId` currently held for the
     /// `(queue, message_id, group)` tuple, if any. Returns `None` when
     /// no pending row matches — including the case where the tuple was

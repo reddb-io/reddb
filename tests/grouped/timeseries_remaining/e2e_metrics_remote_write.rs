@@ -211,7 +211,9 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     primary.checkpoint().expect("checkpoint primary");
     drop(primary);
 
+    // A primary repeats the rules of its collections in the log when it starts.
     let primary = open_primary();
+    let head = primary.primary_logical_head_lsn();
     let replica_path = support::temp_db_file("metrics-ack-replica");
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(&*replica_path).with_bounded_disk_residency(false),
@@ -248,7 +250,7 @@ fn prometheus_remote_write_retries_original_replica_commit() {
         }
     }
     assert_eq!(send(&primary, "org_b").0, 204);
-    assert_eq!(primary.primary_logical_head_lsn(), second_lsn);
+    assert_eq!(primary.primary_logical_head_lsn(), head);
     assert_eq!(
         exec(&primary, "SELECT value FROM telemetry")
             .result

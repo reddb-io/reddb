@@ -1888,7 +1888,8 @@ impl RedDBRuntime {
         defer_segment: bool,
     ) -> RedDBResult<RelayDeferral> {
         assert!(cursor.is_some() || replay_wal.is_empty());
-        assert!(!defer_segment || !replay_wal.is_empty());
+        // Without a changed row there is no log record that could carry the segment.
+        let defer_segment = defer_segment && !replay_wal.is_empty();
         // If a prior Stage-2 wave left an unsealed `RRP1` stage-backed bookmark
         // in `replication.relay.pending.<id>`, seal it cleanly before recording
         // a non-stage-backed batch (e.g., DDL/Transaction) so relay segments
@@ -2600,6 +2601,85 @@ mod tests {
     }
 
     #[test]
+    fn a_replica_starts_after_a_staged_change_that_removes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str, replication| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join(name))
+                    .with_replication(replication)
+                    .with_replica_loop_enabled(false),
+            )
+            .expect(name)
+        };
+        let primary = open(
+            "primary.rdb",
+            crate::replication::ReplicationConfig::primary(),
+        );
+        let run = |sql: &str| {
+            primary.execute_query(sql).expect(sql);
+            primary.primary_logical_head_lsn()
+        };
+        run("CREATE TABLE items (id INT)");
+        let applied = run("INSERT INTO items (id) VALUES (1)");
+        let head = run("DELETE FROM items WHERE id = 1");
+        let records = primary
+            .primary_replication()
+            .expect("primary replication")
+            .wal_buffer
+            .read_since(0, 64);
+        assert_eq!(records.len() as u64, head);
+        let (before, removal) = records.split_at(usize::try_from(applied).expect("records"));
+        assert!(!removal.is_empty());
+
+        // The replica has the position after the INSERT, but not the row.
+        let start = || {
+            open(
+                "replica.rdb",
+                crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
+            )
+        };
+        let replica = start();
+        let replica_id = replica.resolve_replica_id();
+        let stage_path = replica
+            .replica_stage_wal_path(&replica_id)
+            .expect("stage wal path");
+        replica
+            .record_replica_relay_batch_with_cursor(
+                &replica_id,
+                before,
+                applied,
+                Some(&crate::json!({ "last_applied_lsn": applied })),
+                crate::storage::unified::DeferredStoreWalActions::default(),
+                false,
+            )
+            .expect("record the position");
+        let staged: Vec<(u64, u64, &[u8])> = removal
+            .iter()
+            .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
+            .collect();
+        ReplicaStageWal::open(&stage_path, applied)
+            .expect("open stage wal")
+            .append_batch_and_sync(&staged)
+            .expect("stage the removal");
+        drop(replica);
+
+        for round in 1..=2 {
+            let replica = start();
+            assert_eq!(
+                replica.config_u64("replication.last_applied_lsn", 0),
+                head,
+                "start {round}"
+            );
+            replica
+                .validate_replica_relay_history(&replica_id)
+                .expect("relay history");
+            assert!(read_staged_wal_records_after(&stage_path, 0)
+                .expect("read stage wal")
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn stage_backed_rrp1_bookmark_stays_56_bytes_and_recovers_with_later_staged_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
         let primary_path = dir.path().join("primary_rrp1.rdb");
@@ -2613,6 +2693,8 @@ mod tests {
         primary
             .execute_query("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)")
             .expect("create table");
+        // The rules of the vault, which a primary sends when it opens, and the table.
+        let ddl_lsn = primary.primary_logical_head_lsn();
         for i in 1..=20i64 {
             primary
                 .execute_query(&format!(
@@ -2626,6 +2708,8 @@ mod tests {
         let head = primary.primary_logical_head_lsn();
         let all_records = repl.wal_buffer.read_since(0, 64);
         assert_eq!(all_records.len() as u64, head);
+        assert_eq!(head, ddl_lsn + 20, "each INSERT is one record");
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl records"));
 
         let replica = RedDBRuntime::with_options(
             RedDBOptions::persistent(&replica_path)
@@ -2641,40 +2725,46 @@ mod tests {
             .expect("stage wal path");
         let plan = replica.primary_replica_file_plan().expect("plan");
 
-        // Apply DDL (LSN 1) first via standard path so table exists on replica.
-        let ddl_change =
-            crate::replication::cdc::ChangeRecord::decode(&all_records[0].1).expect("decode ddl");
+        // Apply DDL first via standard path so table exists on replica. The
+        // replica loop never stages these records.
         let applier = crate::replication::logical::LogicalChangeApplier::new(0);
-        applier
-            .apply_fenced_with_progress(
-                replica.inner.db.snapshot().as_ref(),
-                &ddl_change,
-                crate::replication::logical::ApplyMode::Replica,
-                None,
-                None,
-            )
-            .expect("apply ddl");
-        let ddl_cursor = crate::json!({ "last_applied_lsn": 1 });
+        for (_, raw) in ddl {
+            let ddl_change =
+                crate::replication::cdc::ChangeRecord::decode(raw).expect("decode ddl");
+            applier
+                .apply_fenced_with_progress(
+                    replica.inner.db.snapshot().as_ref(),
+                    &ddl_change,
+                    crate::replication::logical::ApplyMode::Replica,
+                    None,
+                    None,
+                )
+                .expect("apply ddl");
+        }
+        let ddl_records: Vec<(u64, &[u8])> = ddl
+            .iter()
+            .map(|(lsn, raw)| (*lsn, raw.as_slice()))
+            .collect();
+        let ddl_cursor = crate::json!({ "last_applied_lsn": ddl_lsn });
         replica
             .record_replica_relay_batch_with_cursor(
                 &replica_id,
-                &[(1, all_records[0].1.as_slice())],
-                1,
+                &ddl_records,
+                ddl_lsn,
                 Some(&ddl_cursor),
                 crate::storage::unified::DeferredStoreWalActions::default(),
                 false,
             )
             .expect("record ddl relay");
 
-        // Stage DML records 2..=15 in 3 small waves into preallocated `wal_stage.bin`
+        // Stage the first 15 DML records in 3 small waves into preallocated `wal_stage.bin`
         // and commit Stage-2 progress using the O(1) 56-byte `RRP1` bookmark.
-        let mut stage_wal = ReplicaStageWal::open(&stage_path, 1).expect("open stage wal");
+        let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("open stage wal");
         assert_eq!(
             std::fs::metadata(&stage_path).expect("prealloc meta").len(),
             REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES,
             "fresh wal_stage.bin must preallocate fixed extent to avoid ext4 i_size journal commits"
         );
-        let dml = &all_records[1..];
         let mut prev_end_off = 0u64;
         for wave in dml[..15].chunks(5) {
             let refs: Vec<(u64, u64, &[u8])> = wave
@@ -2733,15 +2823,15 @@ mod tests {
                 "stage-backed relay pending entry must stay constant 56-byte RRP1 bookmark"
             );
             let bm = StageRelayBookmark::decode(&pending_bytes).expect("decode RRP1");
-            assert_eq!(bm.start_lsn, 2);
+            assert_eq!(bm.start_lsn, ddl_lsn + 1);
             assert_eq!(bm.end_lsn, wave_last);
             assert_eq!(bm.stage_start_offset, 0);
             assert_eq!(bm.stage_end_offset, end_off);
         }
 
         // Now simulate a crash where Stage 1 ALREADY durably staged the remaining
-        // 5 DML records (17..=21) into `wal_stage.bin` past the unsealed `RRP1`
-        // bookmark (2..=16), BEFORE Stage 2 applied them.
+        // 5 DML records into `wal_stage.bin` past the unsealed `RRP1`
+        // bookmark, BEFORE Stage 2 applied them.
         let tail = &dml[15..];
         let tail_refs: Vec<(u64, u64, &[u8])> = tail
             .iter()
@@ -2754,8 +2844,8 @@ mod tests {
         drop(stage_wal);
 
         // Crash recovery / failover promotion validation MUST:
-        // 1) Seal the `RRP1` bookmark (2..=16) from `wal_stage.bin` FIRST,
-        // 2) Replay the remaining staged frames (17..=21) into `.rdb` + relay,
+        // 1) Seal the `RRP1` bookmark (15 records) from `wal_stage.bin` FIRST,
+        // 2) Replay the remaining 5 staged frames into `.rdb` + relay,
         // 3) Validate every materialized relay segment on disk with 0 gaps!
         replica
             .validate_replica_relay_history(&replica_id)
@@ -2777,8 +2867,8 @@ mod tests {
             manifest
                 .segments
                 .iter()
-                .any(|s| s.start_lsn == 2 && s.end_lsn == 16),
-            "expected sealed RRP1 segment 2..=16 in manifest: {:?}",
+                .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == ddl_lsn + 15),
+            "expected one sealed RRP1 segment with the 15 records after {ddl_lsn}: {:?}",
             manifest.segments
         );
         manifest

@@ -15,7 +15,9 @@ const RESULT_CACHE_MAX_ENTRIES: usize = 1000;
 const RESULT_CACHE_ENABLED_KEY: &str = "runtime.result_cache.enabled";
 const RESULT_CACHE_TTL_KEY: &str = "runtime.result_cache.ttl_seconds";
 const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
-const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0003";
+/// Raise the number also when a release answers a statement differently. A
+/// result that an older version stored must not outlive the upgrade.
+const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0004";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const FIRST_READ_L2_BYTES_MAX: usize = 64 * 1024;
 
@@ -860,7 +862,7 @@ impl RedDBRuntime {
         if !self.result_cache_enabled() {
             return;
         }
-        if epoch.is_some() {
+        if epoch.is_some() && !self.may_hold_typed_secret(&entry) {
             // Writes report system tables by their canonical name, but a query
             // may use the legacy one.
             entry.scopes = entry
@@ -870,6 +872,24 @@ impl RedDBRuntime {
                 .collect();
             self.put_blob_result_cache_entry(key, entry, revision);
         }
+    }
+
+    /// The cache writes the text of a statement to the database file. That text
+    /// must not take a typed password or secret there, so such a statement is
+    /// not cached: it calls `PASSWORD()` or `SECRET()`, it read a stored secret,
+    /// or one of its tables has a protected column.
+    fn may_hold_typed_secret(&self, entry: &RuntimeResultCacheEntry) -> bool {
+        super::execution_context::statement_read_a_secret()
+            || super::impl_core::calls_password_function(&entry.result.query)
+            || entry.scopes.iter().any(|name| {
+                let contract = self.inner.db.snapshot().collection_contract_arc(name);
+                contract.is_some_and(|contract| {
+                    contract.declared_columns.iter().any(|column| {
+                        column.data_type.eq_ignore_ascii_case("password")
+                            || column.data_type.eq_ignore_ascii_case("secret")
+                    })
+                })
+            })
     }
 
     fn put_blob_result_cache_entry(
@@ -1199,6 +1219,7 @@ mod vector_tests {
             .expect("fractional vector");
 
         let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
+        let key = crate::runtime::statement_frame::result_cache_key(sql);
         let search = || {
             rt.execute_query(sql)
                 .expect("search")
@@ -1215,12 +1236,12 @@ mod vector_tests {
         let promotion = rt.inner.result_blob_promotion.lock();
         assert!(!search().cache_hit);
         drop(promotion);
-        assert!(!rt.inner.result_blob_entries.read().4.contains(sql));
+        assert!(!rt.inner.result_blob_entries.read().4.contains(&key));
 
         // The blocked admission left no entry. Require a cold search followed
         // by a hit, then prove ANALYZE bypasses that same warm entry.
         assert!(!search().cache_hit);
-        assert!(rt.inner.result_blob_entries.read().4.contains(sql));
+        assert!(rt.inner.result_blob_entries.read().4.contains(&key));
         assert!(search().cache_hit);
         let analyzed = rt
             .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
@@ -1332,6 +1353,10 @@ mod crash_tests {
         // Version 2 carried an epoch but had no secondary index identity.
         let mut old = b"RDRC0002".to_vec();
         old.extend_from_slice(&bytes[super::RESULT_CACHE_PAYLOAD_MAGIC.len() + 4..]);
+        assert!(super::decode_result_cache_payload(&old).is_none());
+        // Version 3 has today's layout, but not today's number.
+        let mut old = bytes.clone();
+        old[..8].copy_from_slice(b"RDRC0003");
         assert!(super::decode_result_cache_payload(&old).is_none());
         let _legacy = crate::storage::unified::store::secondary_index::use_legacy_runtime_secondary_index_identity();
         assert!(super::decode_result_cache_payload(&bytes).is_none());

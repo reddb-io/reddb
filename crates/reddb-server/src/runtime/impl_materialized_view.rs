@@ -826,30 +826,94 @@ impl RedDBRuntime {
         Ok(Some(MaterializedViewOwner::User(owner, role)))
     }
 
+    /// A view and a collection cannot share a name: `name` would mean one when
+    /// it is read and the other when it is written or dropped.
+    pub(super) fn refuse_taken_view_name(&self, name: &str) -> RedDBResult<()> {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(name)
+            .is_some()
+        {
+            return Err(RedDBError::Query(format!(
+                "collection {name} already exists; a view needs a name of its own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The other direction, for a collection that is about to be created.
+    pub(crate) fn refuse_name_of_a_view(&self, name: &str) -> RedDBResult<()> {
+        if self.inner.views.read().contains_key(name) {
+            return Err(RedDBError::Query(format!(
+                "view {name} already exists; a collection needs a name of its own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the collection `name` was made for a materialized view, so that
+    /// a refresh may replace its rows and `DROP` may delete it.
+    ///
+    /// The definition of a view can name a collection that was not made for
+    /// it. That one keeps the contract it had, while one made for a view
+    /// has the contract of `ensure_materialized_view_backing`. A collection
+    /// without a contract got that one too, but it has rows from before the
+    /// contract. In doubt it is a table: a view that is not refreshed is
+    /// better than lost rows.
+    pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
+        use crate::catalog::CollectionModel;
+        use crate::runtime::continuous_materialized_view::view_ownership;
+
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
+            return Ok(false);
+        }
+        let contract = db.collection_contract_arc(name);
+        if contract.as_ref().is_some_and(|contract| {
+            contract.origin != crate::physical::ContractOrigin::Implicit
+                || contract.declared_model != CollectionModel::TABLE
+                || contract.table_def.is_some()
+        }) {
+            return Ok(false);
+        }
+        let Some(manager) = store.get_collection(name) else {
+            return Ok(true);
+        };
+        // Rows record the second they were created in.
+        let made_at = contract.map_or(u64::MAX, |contract| {
+            u64::try_from(contract.created_at_unix_ms / 1_000).unwrap_or(u64::MAX)
+        });
+        let mut older_row = false;
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                older_row |= entity.created_at < made_at;
+                !older_row
+            })
+            .map_err(|err| RedDBError::Internal(format!("read the rows of view {name}: {err}")))?;
+        Ok(!older_row)
+    }
+
     /// Called under the view lock, before a definition is stored. The rows a
     /// view holds are those one definition gave one owner, so they go when
-    /// either changes. A view keeps other tenants out of its collection, so a
-    /// tenant cannot create one over a collection that is not a view.
+    /// either changes.
     pub(super) fn prepare_materialized_view_backing(
         &self,
         name: &str,
         source_sql: &str,
         owner: Option<&MaterializedViewOwner>,
     ) -> RedDBResult<()> {
-        use crate::runtime::continuous_materialized_view::{load_all, view_ownership};
+        use crate::runtime::continuous_materialized_view::load_all;
 
         let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_none() {
             return Ok(());
         }
-        if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
-            return if owner.and_then(MaterializedViewOwner::tenant).is_some() {
-                Err(RedDBError::Query(format!(
-                    "collection {name} already exists and is not a materialized view"
-                )))
-            } else {
-                Ok(())
-            };
+        if !self.holds_rows_of_a_view(name)? {
+            return self.refuse_taken_view_name(name);
         }
         let unchanged = load_all(store.as_ref())?.into_iter().any(|previous| {
             previous.name == name
@@ -960,6 +1024,10 @@ impl RedDBRuntime {
     }
 
     pub fn refresh_due_materialized_views(&self) {
+        // A replica gets the rows of each refresh from its primary.
+        if self.is_replica() {
+            return;
+        }
         let due = {
             let mut cache = self.inner.materialized_views.write();
             cache.claim_due_at(std::time::Instant::now())
@@ -982,6 +1050,13 @@ impl RedDBRuntime {
             }
         }
     }
+}
+
+/// Why a view over a table that existed first is not refreshed.
+pub(super) fn rows_of_a_table(name: &str) -> String {
+    format!(
+        "materialized view {name} has the name of a collection that existed first, and a refresh would replace its rows; DROP MATERIALIZED VIEW {name} removes the view and keeps the collection"
+    )
 }
 
 fn quote_maintenance_identifier(identifier: &str) -> String {

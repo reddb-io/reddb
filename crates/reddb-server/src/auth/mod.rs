@@ -67,7 +67,9 @@ use std::fmt;
 /// Access role within the RedDB authorization model.
 ///
 /// Roles form an ordered hierarchy: `Read < Write < Admin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
+)]
 pub enum Role {
     Read,
     Write,
@@ -154,7 +156,7 @@ pub struct User {
 /// Display format is `tenant/username` for scoped users and just
 /// `username` for platform users so audit logs can be parsed back into
 /// the same shape.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct UserId {
     pub tenant: Option<String>,
     pub username: String,
@@ -298,6 +300,14 @@ pub enum AuthError {
     Disabled,
     Forbidden(String),
     Internal(String),
+    /// A replica takes users, rights and secrets from its primary.
+    OnReplica,
+    /// Replicas get users, rights and secrets as one record, and this change
+    /// would make it too large to send. The change was not made.
+    VaultFull {
+        needed: usize,
+        limit: usize,
+    },
     /// A password login refused by the login token bucket before any
     /// credential was checked. See [`login_rate_limit`].
     RateLimited(login_rate_limit::LoginRateLimited),
@@ -319,6 +329,15 @@ impl fmt::Display for AuthError {
             Self::Disabled => write!(f, "authentication is disabled"),
             Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             Self::Internal(msg) => write!(f, "internal auth error: {msg}"),
+            Self::OnReplica => write!(
+                f,
+                "this server is a replica: change users, rights and secrets on the primary"
+            ),
+            Self::VaultFull { needed, limit } => write!(
+                f,
+                "change refused: users, rights and secrets would take {needed} bytes, \
+                 and a primary can send at most {limit} bytes to its replicas"
+            ),
             Self::RateLimited(limited) => write!(
                 f,
                 "too many login attempts; retry after {} s",

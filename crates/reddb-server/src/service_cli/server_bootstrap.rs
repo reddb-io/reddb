@@ -990,6 +990,7 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(config.workers.unwrap_or(2).clamp(1, 8))
+        .thread_stack_size(crate::storage::query::nesting::STATEMENT_STACK_BYTES)
         .build()
         .map_err(|err| format!("stateless router tokio runtime: {err}"))?;
 

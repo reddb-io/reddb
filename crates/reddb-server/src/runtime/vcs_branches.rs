@@ -838,7 +838,7 @@ impl RedDBRuntime {
             Some(hash) => commit_view(&store, &hash)?,
             None => live_view(
                 self,
-                super::super::execution_context::current_connection_id(),
+                super::super::request_connection::lasting_connection_id(),
                 snapshot,
             )?,
         };
@@ -858,7 +858,7 @@ impl RedDBRuntime {
         if !is_versioned(&store, collection)? {
             return Ok(None);
         }
-        let connection = super::super::execution_context::current_connection_id();
+        let connection = super::super::request_connection::lasting_connection_id();
         ensure_no_pending_merge(&store, connection)?;
         let (branch, _) = load_workset(&store, connection)?
             .unwrap_or_else(|| (vc::DEFAULT_BRANCH_REF.into(), None));

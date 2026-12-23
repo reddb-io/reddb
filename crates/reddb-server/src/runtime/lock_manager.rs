@@ -159,6 +159,8 @@ pub struct LockWaiter {
     pub start_time: Instant,
     /// Maximum wait time
     pub timeout: Duration,
+    /// Set when an earlier waiter may depend on this request
+    pub passes_queue: bool,
 }
 
 impl LockWaiter {
@@ -169,6 +171,7 @@ impl LockWaiter {
             mode,
             start_time: Instant::now(),
             timeout,
+            passes_queue: false,
         }
     }
 
@@ -220,6 +223,40 @@ impl Lock {
         self.holders.values().all(|m| mode.is_compatible(m))
     }
 
+    /// Earlier waiters that this request must let go first. Without this, DDL
+    /// never gets its turn while writes keep overlapping. Reads still pass.
+    fn waiters_ahead(
+        &self,
+        position: usize,
+        request: &LockWaiter,
+    ) -> impl Iterator<Item = TxnId> + '_ {
+        let mode = request.mode;
+        let queues = mode == LockMode::IntentExclusive
+            && !request.passes_queue
+            && !self.holders.contains_key(&request.txn_id);
+        self.waiters
+            .iter()
+            .take(if queues { position } else { 0 })
+            .filter(move |waiter| !mode.is_compatible(&waiter.mode) && !waiter.is_timed_out())
+            .map(|waiter| waiter.txn_id)
+    }
+
+    /// Whether a request at this queue position can be granted now
+    fn is_ready(&self, position: usize, request: &LockWaiter) -> bool {
+        self.can_grant(request.txn_id, request.mode)
+            && self.waiters_ahead(position, request).next().is_none()
+    }
+
+    /// Transactions a blocked request waits for
+    fn blockers(&self, position: usize, request: &LockWaiter) -> HashSet<TxnId> {
+        self.holders
+            .iter()
+            .filter(|(id, held)| **id == request.txn_id || !request.mode.is_compatible(held))
+            .map(|(id, _)| *id)
+            .chain(self.waiters_ahead(position, request))
+            .collect()
+    }
+
     /// Grant lock to transaction
     fn grant(&mut self, txn_id: TxnId, mode: LockMode) {
         self.holders.insert(txn_id, mode);
@@ -245,8 +282,7 @@ impl Lock {
         // Try to grant waiting requests
         let mut i = 0;
         while i < self.waiters.len() {
-            let waiter = &self.waiters[i];
-            if self.can_grant(waiter.txn_id, waiter.mode) {
+            if self.is_ready(i, &self.waiters[i]) {
                 if let Some(waiter) = self.waiters.remove(i) {
                     self.grant(waiter.txn_id, waiter.mode);
                     granted.push(waiter.txn_id);
@@ -352,11 +388,16 @@ impl LockManager {
         }
     }
 
+    /// Whether this thread runs inside a statement that holds fast intent locks
+    pub(crate) fn thread_holds_fast_intent() -> bool {
+        FAST_INTENT_DEPTH.with(|d| d.get() > 0)
+    }
+
     /// Acquire `count` mutually-compatible intent locks (`IS`/`IX`) with zero
     /// heap allocations and zero global write locks whenever no non-intent
     /// (`Shared`/`Exclusive`/`SIX`) lock is held or pending. Returns `None`
     /// when a DDL/non-intent lock is active so the caller falls back to the
-    /// full lock table with deadlock detection and wait-queue fairness.
+    /// full lock table, where writes queue behind waiting DDL.
     pub fn try_acquire_fast_intent(self: &Arc<Self>, count: u64) -> Option<FastIntentGuard> {
         if self.non_intent_pending.load(Ordering::Acquire) != 0
             || self.non_intent_held.load(Ordering::Acquire) != 0
@@ -398,6 +439,28 @@ impl LockManager {
         mode: LockMode,
         timeout: Duration,
     ) -> LockResult {
+        self.acquire_request(resource, LockWaiter::new(txn_id, mode, timeout))
+    }
+
+    /// Acquire a lock without waiting behind requests that are still waiting.
+    /// For requests an earlier waiter may depend on: the holder it waits for can
+    /// itself be waiting for this one, and both would wait until the timeout.
+    pub(crate) fn acquire_passing_queue(
+        &self,
+        txn_id: TxnId,
+        resource: &[u8],
+        mode: LockMode,
+    ) -> LockResult {
+        let request = LockWaiter {
+            passes_queue: true,
+            ..LockWaiter::new(txn_id, mode, self.config.default_timeout)
+        };
+        self.acquire_request(resource, request)
+    }
+
+    fn acquire_request(&self, resource: &[u8], mut request: LockWaiter) -> LockResult {
+        let (txn_id, mode, timeout) = (request.txn_id, request.mode, request.timeout);
+
         // When acquiring any non-intent mode (`Shared`, `Exclusive`, `SIX`),
         // fence out new fast-intent readers and wait for in-flight fast-intent
         // DML statements to drop their shared fence guard before entering the
@@ -406,7 +469,7 @@ impl LockManager {
         let _pending_non_intent = if is_non_intent {
             self.non_intent_pending.fetch_add(1, Ordering::AcqRel);
             let pending = PendingNonIntent(&self.non_intent_pending);
-            let nested = FAST_INTENT_DEPTH.with(|d| d.get() > 0);
+            let nested = Self::thread_holds_fast_intent();
             if !nested && self.ddl_fence.try_write_for(timeout).is_none() {
                 let mut stats = write_unpoisoned(&self.stats);
                 stats.requests += 1;
@@ -443,7 +506,7 @@ impl LockManager {
                 .entry(resource_key.clone())
                 .or_insert_with(|| Lock::new(resource_key.clone()));
 
-            if lock.can_grant(txn_id, mode) {
+            if lock.is_ready(lock.waiters.len(), &request) {
                 let previous_mode = lock.holders.get(&txn_id).copied();
                 let already_held = previous_mode.is_some();
                 lock.grant(txn_id, mode);
@@ -467,7 +530,7 @@ impl LockManager {
             }
 
             // Can't grant immediately, need to wait
-            let waiting_for: HashSet<TxnId> = lock.holders.keys().copied().collect();
+            let waiting_for = lock.blockers(lock.waiters.len(), &request);
 
             if self.config.deadlock_detection {
                 let mut wait_graph = Self::build_wait_graph_from_locks(&locks);
@@ -488,7 +551,8 @@ impl LockManager {
 
             // Add to wait queue
             if let Some(lock) = locks.get_mut(&resource_key) {
-                lock.add_waiter(LockWaiter::new(txn_id, mode, timeout));
+                request.start_time = Instant::now();
+                lock.add_waiter(request);
             }
 
             let mut stats = write_unpoisoned(&self.stats);
@@ -508,7 +572,7 @@ impl LockManager {
             let holders: Option<HashSet<TxnId>> = {
                 let locks = read_unpoisoned(&self.locks);
                 if let Some(lock) = locks.get(&resource_key) {
-                    if lock.holders.contains_key(&txn_id) {
+                    if lock.holders.get(&txn_id) == Some(&mode) {
                         // Remove from wait graph
                         if self.config.deadlock_detection {
                             let mut wait_graph = write_unpoisoned(&self.wait_graph);
@@ -533,9 +597,13 @@ impl LockManager {
                 drop(locks);
 
                 if self.detect_deadlock_inner(txn_id, &wait_graph) {
+                    let granted = self.stop_waiting(txn_id, &resource_key, mode);
                     let mut stats = write_unpoisoned(&self.stats);
-                    stats.deadlocks += 1;
                     stats.waiting -= 1;
+                    if granted {
+                        return LockResult::Granted;
+                    }
+                    stats.deadlocks += 1;
                     return LockResult::Deadlock(holders.unwrap_or_default().into_iter().collect());
                 }
 
@@ -544,13 +612,7 @@ impl LockManager {
 
             // Check timeout
             if start.elapsed() > timeout {
-                // Remove from wait queue
-                {
-                    let mut locks = write_unpoisoned(&self.locks);
-                    if let Some(lock) = locks.get_mut(&resource_key) {
-                        lock.waiters.retain(|w| w.txn_id != txn_id);
-                    }
-                }
+                let granted = self.stop_waiting(txn_id, &resource_key, mode);
 
                 // Remove from wait graph
                 if self.config.deadlock_detection {
@@ -559,12 +621,61 @@ impl LockManager {
                 }
 
                 let mut stats = write_unpoisoned(&self.stats);
-                stats.timeouts += 1;
                 stats.waiting -= 1;
+                if granted {
+                    return LockResult::Granted;
+                }
+                stats.timeouts += 1;
 
                 return LockResult::Timeout;
             }
         }
+    }
+
+    /// Leave the wait queue and give the requests behind their turn. Returns
+    /// `true` when the lock was granted in the meantime: the caller owns it.
+    fn stop_waiting(&self, txn_id: TxnId, resource: &[u8], mode: LockMode) -> bool {
+        let mut locks = write_unpoisoned(&self.locks);
+        let Some(lock) = locks.get_mut(resource) else {
+            return false;
+        };
+        if lock.holders.get(&txn_id) == Some(&mode) {
+            return true;
+        }
+        lock.waiters.retain(|w| w.txn_id != txn_id);
+        self.grant_waiters(lock);
+        false
+    }
+
+    /// Grant the waiting requests that are ready and wake them
+    fn grant_waiters(&self, lock: &mut Lock) {
+        // Update the exact non-intent hold delta (handles fresh grants AND
+        // Shared -> Exclusive upgrades).
+        let non_intent_holds = |lock: &Lock| {
+            lock.holders
+                .values()
+                .filter(|m| !is_intent_only_mode(**m))
+                .count()
+        };
+        let before_non_intent = non_intent_holds(lock);
+        let granted = lock.process_waiters();
+        let after_non_intent = non_intent_holds(lock);
+        if after_non_intent > before_non_intent {
+            self.non_intent_held
+                .fetch_add(after_non_intent - before_non_intent, Ordering::AcqRel);
+        }
+        if granted.is_empty() {
+            return;
+        }
+
+        // Update wait graph for granted transactions
+        if self.config.deadlock_detection {
+            let mut wait_graph = write_unpoisoned(&self.wait_graph);
+            for txn in &granted {
+                wait_graph.remove(txn);
+            }
+        }
+        self.waiter_cv.notify_all();
     }
 
     /// Release a lock
@@ -585,39 +696,12 @@ impl LockManager {
                         resources.remove(&resource_key);
                     }
 
-                    // Process waiters and update exact non-intent hold delta
-                    // (handles fresh grants AND Shared -> Exclusive upgrades).
-                    let before_non_intent = lock
-                        .holders
-                        .values()
-                        .filter(|m| !is_intent_only_mode(**m))
-                        .count();
-                    let granted = lock.process_waiters();
-                    let after_non_intent = lock
-                        .holders
-                        .values()
-                        .filter(|m| !is_intent_only_mode(**m))
-                        .count();
-                    if after_non_intent > before_non_intent {
-                        self.non_intent_held
-                            .fetch_add(after_non_intent - before_non_intent, Ordering::AcqRel);
-                    }
-
-                    // Update wait graph for granted transactions
-                    if self.config.deadlock_detection && !granted.is_empty() {
-                        let mut wait_graph = write_unpoisoned(&self.wait_graph);
-                        for txn in &granted {
-                            wait_graph.remove(txn);
-                        }
-                    }
+                    self.grant_waiters(lock);
 
                     // Clean up empty lock
                     if lock.holders.is_empty() && lock.waiters.is_empty() {
                         locks.remove(&resource_key);
                     }
-
-                    // Notify waiters
-                    self.waiter_cv.notify_all();
 
                     return true;
                 }
@@ -706,15 +790,11 @@ impl LockManager {
         let mut graph: HashMap<TxnId, HashSet<TxnId>> = HashMap::new();
 
         for lock in locks.values() {
-            if lock.holders.is_empty() {
-                continue;
-            }
-            let holders: HashSet<TxnId> = lock.holders.keys().copied().collect();
-            for waiter in &lock.waiters {
+            for (position, waiter) in lock.waiters.iter().enumerate() {
                 graph
                     .entry(waiter.txn_id)
                     .or_default()
-                    .extend(holders.iter().copied());
+                    .extend(lock.blockers(position, waiter));
             }
         }
 

@@ -1054,6 +1054,7 @@ impl RedDBRuntime {
             .transaction_state
             .context(input.connection_id)
             .is_some()
+            || self.current_xid().is_some()
         {
             return Err(RedDBError::InvalidOperation(
                 "cannot checkout during an active transaction".into(),
@@ -1483,6 +1484,7 @@ impl RedDBRuntime {
         let to_hash = RedDBRuntime::vcs_resolve_commitish(self, &input.to)?;
         let from_snap = self.vcs_commit_read_context(&from_hash)?;
         let to_snap = self.vcs_commit_read_context(&to_hash)?;
+        let _row_policies = self.row_policy_scope();
 
         // Iterate every *user* collection (skip internal red_*).
         let mut entries: Vec<DiffEntry> = Vec::new();
@@ -1659,7 +1661,7 @@ impl RedDBRuntime {
                 ))
             }
         };
-        let connection = crate::runtime::impl_core::current_connection_id();
+        let connection = crate::runtime::request_connection::lasting_connection_id();
         let active_state = load_workset_state(&store, connection)?.and_then(|(_, _, state)| state);
         if active_state != row_text(&row, "merge_state_id") {
             return Err(RedDBError::InvalidOperation(
@@ -1872,6 +1874,7 @@ impl RedDBRuntime {
             ]),
         )?;
         store.publish_rows(publication)?;
+        self.definition_changed(collection);
         self.invalidate_result_cache();
         Ok(())
     }
@@ -2003,11 +2006,19 @@ fn ensure_vcs_entity_access(
 ) -> RedDBResult<()> {
     use reddb_rql::ast::PolicyAction;
     runtime.check_collection_privilege(action, collection)?;
-    if !crate::runtime::rls_injection::entity_passes_rls_action(runtime, collection, action, entity)
-    {
+    if !crate::runtime::rls_injection::entity_passes_rls_action(
+        runtime, collection, action, entity,
+    )? {
         return Err(RedDBError::Query(format!(
             "VCS access to collection '{collection}' denied by row-level security"
         )));
+    }
+    if action == PolicyAction::Select {
+        if let Some(denied) = runtime.check_whole_rows(collection)? {
+            let manager = runtime.db().store().get_collection(collection);
+            let schema = manager.and_then(|manager| manager.column_schema());
+            denied.check_entity(entity, schema.as_deref().map(Vec::as_slice))?;
+        }
     }
     if let Some(row) = entity.data.as_row() {
         if let Some(key) = row_text(row, "key") {

@@ -651,6 +651,7 @@ pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;
 pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
+pub(crate) mod secret_guard;
 mod wal_archive_tap;
 pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
 pub(crate) use wal_archive_tap::{

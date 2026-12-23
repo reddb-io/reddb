@@ -121,6 +121,11 @@ COPY sales FROM '/tmp/q1.psv' WITH (
 );
 ```
 
+`COPY FROM` reads a file of the server's host, so only an admin without a
+tenant can use it. Set `REDDB_COPY_IMPORT_ROOT` to a folder to allow only files
+inside it. We recommend this for every server: without it, `COPY FROM` can read
+any file that the server can read, including files with passwords.
+
 Column order in the file must match the table's column order (or a
 `column_list` parenthesised after the table name):
 

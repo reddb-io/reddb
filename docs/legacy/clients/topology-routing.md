@@ -83,6 +83,8 @@ replica and does not replace the server's write fencing or promotion policy.
   functions, CTEs, and unclassified statements use the primary. Classification
   does not depend on whether the caller used a method named `query` or `execute`.
 - Transactions remain on the same primary endpoint through commit or rollback.
+  They need a connection that lasts: use RedWire. Each HTTP request and each gRPC
+  call has its own, so `BEGIN` alone is refused there.
   Session commands and multi-statement SQL keep the connection on that endpoint.
 - Streams remain on the primary. A cursor or an in-progress stream is never
   moved to another node.

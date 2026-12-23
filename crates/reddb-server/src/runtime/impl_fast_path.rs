@@ -1709,6 +1709,30 @@ fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
     Some((collection, raw_key))
 }
 
+/// Splits `SELECT * FROM <table> WHERE _entity_id = <id>` into the text before
+/// `WHERE`, the table and the ID.
+fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
+    let q = query.trim();
+    if !q.starts_with("SELECT") && !q.starts_with("select") {
+        return None;
+    }
+    const WHERE_ID: usize = "WHERE _entity_id".len();
+    let where_pos = q
+        .find("WHERE _entity_id")
+        .or_else(|| q.find("where _entity_id"))?;
+    let after_eq = q[where_pos + WHERE_ID..].trim_start().strip_prefix('=')?;
+    let entity_id = after_eq.trim().parse().ok()?;
+
+    let head = &q[..where_pos];
+    let from_pos = head.find("FROM ").or_else(|| head.find("from "))? + 5;
+    let table = head[from_pos..].trim();
+    if table.is_empty() || table.contains(' ') && !table.contains(" AS ") && !table.contains(" as ")
+    {
+        return None; // complex query, fall through
+    }
+    Some((head, table.split_whitespace().next()?, entity_id))
+}
+
 impl RedDBRuntime {
     /// Zero-parse Express path for simple `KV GET <col>.<key>` and
     /// `KV PUT <col>.<key> = '<text>'` commands, bypassing RQL lexing/parsing
@@ -2029,7 +2053,7 @@ impl RedDBRuntime {
     }
 
     #[inline]
-    fn fast_point_lookup_context_eligible(&self) -> bool {
+    pub(crate) fn fast_point_lookup_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
         !self.inner.transaction_state.in_transaction(conn_id)
             && self.fast_path_base_context_eligible(conn_id)
@@ -2055,6 +2079,20 @@ impl RedDBRuntime {
             return false;
         }
         true
+    }
+
+    /// Statement lock for writes that run without a `StatementExecutionFrame`,
+    /// under the same rules as `StatementExecutionFrame::acquire_intent_locks`.
+    /// Hold it from before the schema is read until the write is published, so
+    /// `ALTER`/`DROP` never run in between. `None` means that DDL holds or awaits
+    /// a lock: use the full executor, which waits for it.
+    #[inline]
+    fn try_fast_write_lock(&self) -> Option<Option<crate::runtime::locking::LockerGuard>> {
+        if !self.config_bool("concurrency.locking.enabled", true) {
+            return Some(None);
+        }
+        crate::runtime::locking::LockerGuard::try_fast_intent(self.inner.lock_manager.clone(), 2)
+            .map(Some)
     }
 
     #[inline]
@@ -4143,45 +4181,14 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        // Budgeted reads use the normal typed execution path and checkpoints.
-        if self.resource_limits().read_execution_limits_enabled()
-            || (self.has_masked_tables()
-                && !super::execution_context::current_caller_is_privileged())
-        {
+        let (_, table_name, entity_id) = parse_entity_lookup(query)?;
+        if !self.entity_lookup_needs_no_check(table_name) {
             return None;
         }
-        // Pattern: "SELECT * FROM <table> WHERE _entity_id = <id>"
-        // or "SELECT * FROM <table> WHERE _entity_id =<id>"
-        let q = query.trim();
-        if !q.starts_with("SELECT") && !q.starts_with("select") {
-            return None;
-        }
-
-        // Find "WHERE _entity_id = " or "WHERE _entity_id ="
-        let where_pos = q
-            .find("WHERE _entity_id")
-            .or_else(|| q.find("where _entity_id"))?;
-        let after_field = &q[where_pos + 16..].trim_start(); // skip "WHERE _entity_id"
-        let after_eq = after_field.strip_prefix('=')?.trim_start();
-
-        // Parse the entity ID number
-        let id_str = after_eq.trim();
-        let entity_id: u64 = id_str.parse().ok()?;
-
-        // Extract table name: between "FROM " and " WHERE"
-        let from_pos = q.find("FROM ").or_else(|| q.find("from "))? + 5;
-        let table = q[from_pos..where_pos].trim();
-        if table.is_empty()
-            || table.contains(' ') && !table.contains(" AS ") && !table.contains(" as ")
-        {
-            return None; // complex query, fall through
-        }
-        let table_name = table.split_whitespace().next()?;
 
         // Direct entity lookup — skips SQL parse, plan cache, result
-        // cache, view rewriter, RLS gate. Safe because the gating in
-        // `execute_query` guarantees no scope override / no
-        // transaction context is active. MVCC visibility is still
+        // cache, view rewriter and every permission check, so only a caller
+        // whom no check applies to gets here. MVCC visibility is still
         // honoured against the current snapshot.
         let store = self.inner.db.snapshot().store();
         let entity = store
@@ -4235,6 +4242,20 @@ impl RedDBRuntime {
             bookmark: None,
             notice: None,
         }))
+    }
+
+    /// `query` with `rid` in place of `_entity_id`, when it is a lookup that
+    /// [`Self::try_fast_entity_lookup`] leaves to the full path. That path has
+    /// all the checks, but knows the row ID only as `rid`.
+    pub(super) fn checked_entity_lookup(&self, query: &str) -> Option<String> {
+        let (head, table, entity_id) = parse_entity_lookup(query)?;
+        (!self.entity_lookup_needs_no_check(table))
+            .then(|| format!("{head}WHERE rid = {entity_id}"))
+    }
+
+    fn entity_lookup_needs_no_check(&self, table: &str) -> bool {
+        self.fast_path_base_context_eligible(current_connection_id())
+            && !super::rls_injection::rls_is_enabled(self, table)
     }
 
     pub(crate) fn clear_cached_query_plans(&self) {
@@ -4688,6 +4709,7 @@ impl RedDBRuntime {
         plan: &FastParamUpdatePlan,
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let _statement_lock = self.try_fast_write_lock()?;
         if self.ddl_epoch() != plan.ddl_epoch
             || self.is_rls_enabled(&plan.table)
             || !plan.manager.metadata_expiry_projection_ready()
@@ -4702,6 +4724,11 @@ impl RedDBRuntime {
             || idx_store.hash.topology_generation() != plan.pk_hash_index_gen
         {
             return None;
+        }
+        // A replica or a read-only server has no primary replication and no
+        // caller identity, so nothing above refuses this write.
+        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+            return Some(Err(err));
         }
         if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
             self,
@@ -5206,6 +5233,7 @@ impl RedDBRuntime {
         plan: &FastParamInsertPlan,
         params: &[Value],
     ) -> Option<RedDBResult<u64>> {
+        let _statement_lock = self.try_fast_write_lock()?;
         if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
             return None;
         }
@@ -5244,6 +5272,8 @@ impl RedDBRuntime {
             }
         }
 
+        // Neither plan is built for a ledger or a table with signed rows.
+        let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
         let inserted_res = if plan.row_count == 1 {
             let mut row = Vec::with_capacity(plan.cells.len());
             for cell in &plan.cells {
@@ -5392,6 +5422,7 @@ impl RedDBRuntime {
             return None;
         }
 
+        let _statement_lock = self.try_fast_write_lock()?;
         let db = self.inner.db.snapshot();
         let contract = db.collection_contract_arc(&table)?;
         if contract.declared_model != crate::catalog::CollectionModel::TABLE
@@ -5455,6 +5486,7 @@ impl RedDBRuntime {
             .and_then(|mgr| mgr.column_schema())
             .filter(|existing| existing.as_slice() == columns.as_slice())
             .unwrap_or_else(|| Arc::new(columns));
+        let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
         match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
             Ok(inserted) => {
                 if inserted > 0 {
@@ -5585,6 +5617,15 @@ impl RedDBRuntime {
                     Expr::Parameter { index, .. } => {
                         max_param_idx = Some(max_param_idx.map_or(*index, |m| m.max(*index)));
                         cells.push(FastInsertCell::Param(*index));
+                    }
+                    // The full executor encrypts or hashes these. A plan would
+                    // also repeat one hash for every row it inserts.
+                    Expr::Literal { value, .. }
+                        if crate::storage::unified::store::secret_guard::has_plaintext_marker(
+                            value,
+                        ) =>
+                    {
+                        return None;
                     }
                     Expr::Literal { value, .. } => {
                         cells.push(FastInsertCell::Literal(value.clone()));

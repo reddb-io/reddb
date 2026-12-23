@@ -1152,10 +1152,7 @@ fn group_by_join_authorizes_unprojected_group_columns() {
 
     assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
     let error = denied.expect_err("protected grouping column").to_string();
-    assert!(
-        error.contains("cannot select column `compat_r.r_no`"),
-        "{error}"
-    );
+    assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
     for denied in [
         denied_filter,
         denied_table_filter,
@@ -1167,15 +1164,12 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         let error = denied
             .expect_err("protected aggregate filter column")
             .to_string();
-        assert!(error.contains("compat_r.r_no"), "{error}");
+        assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
     }
     let error = denied_having
         .expect_err("protected aggregate argument in HAVING")
         .to_string();
-    assert!(
-        error.contains("cannot select column `compat_r.r_no`"),
-        "{error}"
-    );
+    assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
 }
 
 #[test]
@@ -1588,6 +1582,364 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
         for sql in statements(&select) {
             run(&sql);
             assert_eq!(changed(), [3], "{sql}");
+            run("UPDATE goal SET hits = 0");
+        }
+    }
+}
+
+/// The sort takes `deep.n` for the column `n` of a table `deep`, so LIMIT picks
+/// a wrong document.
+#[test]
+fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    run("CREATE DOCUMENT docs");
+    run("CREATE TABLE plain (id INT, m INT, deep JSON, n INT)");
+    run("CREATE TABLE goal (row_no INT, hits INT)");
+    run("CREATE UNIQUE INDEX goal_row ON goal (row_no)");
+    // A field `n` outside `deep` has the opposite order.
+    for (id, n, other) in [(1, 30, 10), (2, 10, 30), (3, 20, 20)] {
+        let deep = format!(r#"{{"n": {n}, "a": {{"b": {n}}}}}"#);
+        run(&format!(
+            r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}, "m": {n}, "deep": {deep}, "n": {other}}})"#
+        ));
+        run(&format!(
+            "INSERT INTO plain (id, m, deep, n) VALUES ({id}, {n}, {deep}, {other})"
+        ));
+        run(&format!("INSERT INTO goal (row_no, hits) VALUES ({id}, 0)"));
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let statements = |select: &str| {
+        [
+            format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})"),
+            format!("INSERT INTO goal (row_no, hits) VALUES (2, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})"),
+        ]
+    };
+    for source in ["docs", "plain"] {
+        // What the error advises instead.
+        for (select, advice) in [
+            ("SELECT id FROM docs ORDER BY deep.n LIMIT 1", "docs.deep.n"),
+            ("SELECT d.id FROM docs d ORDER BY deep.n LIMIT 1", "d.deep.n"),
+            ("SELECT id FROM docs ORDER BY \"deep\".\"n\" LIMIT 1", "docs.deep.n"),
+            ("SELECT id FROM docs ORDER BY m, deep.a.b DESC LIMIT 1", "docs.deep.a.b"),
+            ("SELECT id FROM docs ORDER BY deep.n OFFSET 1", "docs.deep.n"),
+            ("SELECT id FROM (SELECT id FROM docs ORDER BY deep.n LIMIT 1) s", "docs.deep.n"),
+            ("SELECT id FROM (SELECT * FROM docs) s ORDER BY deep.n LIMIT 1", "s.deep.n"),
+            ("SELECT id FROM docs WHERE id IN (SELECT id FROM docs ORDER BY deep.n LIMIT 1)", "docs.deep.n"),
+            ("SELECT id FROM docs UNION SELECT id FROM (SELECT id FROM docs ORDER BY deep.n LIMIT 1) s", "docs.deep.n"),
+            ("SELECT a.id FROM docs a JOIN docs b ON a.id = b.id ORDER BY deep.n LIMIT 1", "<table>.deep.n"),
+            ("SELECT a.id FROM docs a JOIN docs b ON a.id = b.id ORDER BY body.deep.n LIMIT 1", "<table>.body.deep.n"),
+        ] {
+            let advice = format!("its table first: ORDER BY {}", advice.replace("docs", source));
+            for sql in statements(&select.replace("docs", source)) {
+                let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+                assert!(error.ends_with(&advice), "{sql}: {error}");
+                assert_eq!(changed(), [0i64; 0], "{sql}");
+            }
+        }
+        for select in [
+            "SELECT id FROM docs ORDER BY docs.deep.n LIMIT 1",
+            "SELECT id FROM docs ORDER BY docs.body.deep.n LIMIT 1",
+            "SELECT d.id FROM docs d ORDER BY d.body.deep.n LIMIT 1",
+            "SELECT id FROM docs ORDER BY docs.\"deep\".\"n\" LIMIT 1",
+            "SELECT id FROM \"docs\" ORDER BY \"docs\".deep.n LIMIT 1",
+            "SELECT id FROM docs ORDER BY DOCS.m LIMIT 1",
+            "SELECT d.id FROM docs d ORDER BY d.m LIMIT 1",
+            "SELECT d.id FROM docs d ORDER BY d.deep.a.b LIMIT 1",
+            "SELECT id FROM docs ORDER BY body.deep.n LIMIT 1",
+            "SELECT id FROM docs ORDER BY deep.n + 0 LIMIT 1",
+            "SELECT id FROM docs ORDER BY m LIMIT 1",
+            "SELECT s.id FROM (SELECT id, deep.n AS r FROM docs) s ORDER BY s.r LIMIT 1",
+            "SELECT id FROM (SELECT id, deep.n AS r FROM docs) s ORDER BY r LIMIT 1",
+            "SELECT x.id FROM (SELECT id, m AS r FROM docs ORDER BY r LIMIT 1) x",
+            "SELECT a.id FROM docs a JOIN docs b ON a.id = b.id ORDER BY a.deep.n LIMIT 1",
+            "SELECT a.id FROM docs a JOIN docs b ON a.id = b.id ORDER BY b.body.deep.n LIMIT 1",
+            "SELECT id FROM docs WHERE deep.n = 10 ORDER BY deep.n",
+        ] {
+            for sql in statements(
+                &select
+                    .replace("docs", source)
+                    .replace("DOCS", &source.to_uppercase()),
+            ) {
+                run(&sql);
+                assert_eq!(changed(), [2], "{sql}");
+                run("UPDATE goal SET hits = 0");
+            }
+        }
+        let limited = format!("UPDATE goal SET hits = 1 WHERE row_no IN (SELECT id FROM {source} ORDER BY deep.n LIMIT $1)");
+        let error = runtime.execute_query_with_params(&limited, &[Value::Integer(1)]);
+        let error = error.expect_err(&limited).to_string();
+        assert!(
+            error.contains(&format!("ORDER BY {source}.deep.n")),
+            "{error}"
+        );
+        assert_eq!(changed(), [0i64; 0]);
+        // A table of the write is known, and SELECT and DELETE stay as they are.
+        let outer = format!("UPDATE goal SET hits = 1 WHERE row_no IN (SELECT id FROM {source} ORDER BY goal.row_no LIMIT 1)");
+        let error = runtime.execute_query(&outer).expect_err(&outer).to_string();
+        assert!(error.contains("correlated"), "{error}");
+        run(&format!("SELECT id FROM {source} ORDER BY deep.n LIMIT 1"));
+        run(&format!(
+            "CREATE VIEW v_{source} AS SELECT id, m FROM {source} ORDER BY deep.n LIMIT 1"
+        ));
+        run(&format!(
+            "SELECT id FROM v_{source} ORDER BY v_{source}.m LIMIT 1"
+        ));
+        run(&format!("DELETE FROM goal WHERE row_no = 9 AND row_no IN (SELECT id FROM {source} ORDER BY deep.n LIMIT 1)"));
+    }
+}
+
+/// For `deep.n` or `D.n` a JOIN finds no value, or takes the column `n`, so NOT
+/// IN and IS NULL accept every row.
+#[test]
+fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    run("CREATE DOCUMENT docs");
+    run("CREATE TABLE plain (id INT, m INT, deep JSON, n INT)");
+    run("CREATE TABLE s (ref INT, n INT, deep JSON)");
+    run("CREATE TABLE goal (row_no INT, hits INT)");
+    run("CREATE UNIQUE INDEX goal_row ON goal (row_no)");
+    for (id, n) in [(1, 30), (2, 10), (3, 20)] {
+        let deep = format!(r#"{{"n": {n}, "id": {id}}}"#);
+        run(&format!(
+            r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}, "m": {n}, "deep": {deep}, "n": 5}})"#
+        ));
+        run(&format!(
+            "INSERT INTO plain (id, m, deep, n) VALUES ({id}, {n}, {deep}, 5)"
+        ));
+        run(&format!(
+            "INSERT INTO s (ref, n, deep) VALUES ({id}, {n}, {deep})"
+        ));
+        run(&format!("INSERT INTO goal (row_no, hits) VALUES ({id}, 0)"));
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let statements = |select: &str| {
+        [
+            format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})"),
+            format!("INSERT INTO goal (row_no, hits) VALUES (2, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})"),
+        ]
+    };
+    let joined = "SELECT d.id FROM docs d JOIN s ON s.ref = d.id";
+    for source in ["docs", "plain"] {
+        // What the error advises instead.
+        for (select, advice) in [
+            (
+                format!("{joined} WHERE deep.n NOT IN (30, 20)"),
+                "<table>.deep.n",
+            ),
+            (
+                format!("{joined} WHERE body.deep.n NOT IN (30, 20)"),
+                "<table>.body.deep.n",
+            ),
+            (
+                format!("{joined} WHERE s.ref = 1 AND deep.n IS NULL"),
+                "<table>.deep.n",
+            ),
+            (format!("{joined} WHERE deep.n = s.n"), "<table>.deep.n"),
+            (format!("{joined} WHERE ABS(deep.n) = 10"), "<table>.deep.n"),
+            (format!("{joined} AND deep.n = 10"), "<table>.deep.n"),
+            (
+                format!("{joined} ORDER BY deep.n + 0 LIMIT 1"),
+                "<table>.deep.n",
+            ),
+            (
+                format!("SELECT x.id FROM ({joined} WHERE deep.n IS NULL) x"),
+                "<table>.deep.n",
+            ),
+            (
+                format!("SELECT id FROM s WHERE ref IN ({joined} WHERE deep.n IS NULL)"),
+                "<table>.deep.n",
+            ),
+            (
+                format!("{joined} JOIN goal g ON g.row_no = d.id WHERE deep.n IS NULL"),
+                "<table>.deep.n",
+            ),
+            (
+                "SELECT d.id FROM docs d JOIN s ON s.ref = deep.id".to_string(),
+                "<table>.deep.id",
+            ),
+            (
+                "SELECT d.id FROM docs d LEFT JOIN s ON s.ref = deep.id".to_string(),
+                "<table>.deep.id",
+            ),
+            (
+                "SELECT deep.id FROM docs d JOIN s ON s.ref = d.id".to_string(),
+                "<table>.deep.id",
+            ),
+            (
+                "SELECT ABS(deep.n) FROM docs d JOIN s ON s.ref = d.id".to_string(),
+                "<table>.deep.n",
+            ),
+            (
+                "SELECT COALESCE(deep.n, 0) FROM docs d JOIN s ON s.ref = d.id".to_string(),
+                "<table>.deep.n",
+            ),
+            (
+                "SELECT deep.n + 0 FROM docs d JOIN s ON s.ref = d.id".to_string(),
+                "<table>.deep.n",
+            ),
+            // Another case than in FROM.
+            (format!("{joined} WHERE D.m NOT IN (30, 20)"), "d.m"),
+            (format!("{joined} WHERE D.deep.n IS NULL"), "d.deep.n"),
+            (format!("{joined} WHERE S.n NOT IN (30, 20)"), "s.n"),
+            (format!("{joined} ORDER BY D.m LIMIT 1"), "d.m"),
+            (
+                "SELECT D.id FROM docs d JOIN s ON s.ref = d.id".to_string(),
+                "d.id",
+            ),
+            (
+                "SELECT d.id FROM docs d JOIN s ON S.ref = d.id".to_string(),
+                "s.ref",
+            ),
+        ] {
+            for sql in statements(&select.replace("docs", source)) {
+                let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+                let advice = format!("in the same case as in FROM: {advice}");
+                assert!(error.ends_with(&advice), "{sql}: {error}");
+                assert_eq!(changed(), [0i64; 0], "{sql}");
+            }
+        }
+        for select in [
+            format!("{joined} WHERE d.deep.n NOT IN (30, 20)"),
+            format!("{joined} WHERE d.body.deep.n NOT IN (30, 20)"),
+            format!("{joined} WHERE s.deep.n = 10"),
+            format!("{joined} WHERE m = 10"),
+            format!("{joined} AND d.deep.n = 10"),
+            format!("{joined} ORDER BY d.deep.n + 0 LIMIT 1"),
+            "SELECT d.id FROM docs d JOIN s ON s.ref = d.id WHERE ABS(d.deep.n) = 10".to_string(),
+            "SELECT ABS(d.id) FROM docs d JOIN s ON s.ref = d.id WHERE d.deep.n = 10".to_string(),
+            "SELECT d.deep.n / 5 FROM docs d JOIN s ON s.ref = d.id WHERE s.n = 10".to_string(),
+            format!("{joined} WHERE d.deep.n = s.n AND s.n = 10"),
+            "SELECT d.id FROM s JOIN goal g ON g.row_no = s.ref JOIN docs d ON d.id = s.ref WHERE d.deep.n = 10".to_string(),
+            "SELECT docs.id FROM docs JOIN s ON s.ref = docs.id WHERE docs.body.deep.n NOT IN (30, 20)".to_string(),
+            "SELECT docs.id FROM docs JOIN s ON s.ref = docs.id ORDER BY docs.body.deep.n LIMIT 1".to_string(),
+            "SELECT docs.id FROM docs JOIN s ON s.ref = docs.id WHERE docs.deep.n = 10".to_string(),
+            "SELECT deep.id FROM docs deep JOIN s ON s.ref = deep.id WHERE deep.m = 10".to_string(),
+            "SELECT d.id FROM (SELECT id, deep.n AS n FROM docs) d JOIN s ON s.ref = d.id WHERE d.n = 10".to_string(),
+            "SELECT d.id FROM (SELECT id FROM docs WHERE deep.n = 10) d JOIN s ON s.ref = d.id".to_string(),
+            "SELECT d.id FROM docs d CROSS JOIN s WHERE s.ref = d.id AND d.deep.n = 10".to_string(),
+        ] {
+            for sql in statements(&select.replace("docs", source)) {
+                run(&sql);
+                assert_eq!(changed(), [2], "{sql}");
+                run("UPDATE goal SET hits = 0");
+            }
+        }
+        // The table of the write is known inside EXISTS, and SELECT and DELETE
+        // stay as they are.
+        let exists = format!("UPDATE goal SET hits = 1 WHERE EXISTS (SELECT 1 FROM {source} d JOIN s ON s.ref = d.id WHERE d.id = goal.row_no AND d.deep.n = 10)");
+        if let Err(error) = runtime.execute_query(&exists) {
+            assert!(!error.to_string().contains("as in FROM"), "{error}");
+        }
+        run("UPDATE goal SET hits = 0");
+        let unnamed = format!("{} WHERE deep.n = 10", joined.replace("docs", source));
+        run(&unnamed);
+        run(&format!("DELETE FROM goal WHERE row_no IN ({unnamed})"));
+    }
+}
+
+/// A subquery reads the current rows, whatever its AS OF says.
+#[test]
+fn update_refuses_as_of_in_a_subquery() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    for sql in [
+        "CREATE TABLE past (id INT)",
+        "ALTER TABLE past SET VERSIONED = true",
+        "INSERT INTO past (id) VALUES (1), (2)",
+        "CREATE TABLE ids (id INT)",
+        "INSERT INTO ids (id) VALUES (1), (2), (3)",
+        "CREATE TABLE snapshot (tag INT, branch INT)",
+        "INSERT INTO snapshot (tag, branch) VALUES (2, 7)",
+        "CREATE TABLE goal (row_no INT, hits INT)",
+        "CREATE UNIQUE INDEX goal_row ON goal (row_no)",
+        "INSERT INTO goal (row_no, hits) VALUES (1, 0), (2, 0), (3, 0)",
+    ] {
+        run(sql);
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let refused = |sql: &str, reason: &str| {
+        let error = runtime.execute_query(sql).expect_err(sql).to_string();
+        assert!(error.contains(reason), "{sql}: {error}");
+        assert_eq!(changed(), [0i64; 0], "{sql}");
+    };
+    // ROW is the row number of the row that the statement would change.
+    let statements = |predicate: &str| {
+        [
+            format!("UPDATE goal SET hits = 1 WHERE {}", predicate.replace("ROW", "row_no")),
+            format!(
+                "INSERT INTO goal (row_no, hits) VALUES (2, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
+                predicate.replace("ROW", "goal.row_no")
+            ),
+        ]
+    };
+    for anchor in [
+        "TAG 'v1'",
+        "BRANCH 'main'",
+        "COMMIT 'abc123'",
+        "SNAPSHOT 1",
+        "TIMESTAMP 1710000000000",
+    ] {
+        let past = format!("past AS OF {anchor}");
+        for predicate in [
+            format!("ROW IN (SELECT id FROM {past})"),
+            format!("ROW NOT IN (SELECT id FROM {past})"),
+            format!("ROW = (SELECT id FROM {past} WHERE id = 2)"),
+            format!("ROW IN (SELECT p.id FROM past AS p AS OF {anchor})"),
+            format!("CASE WHEN ROW IN (SELECT id FROM {past}) THEN 1 ELSE 0 END = 1"),
+            format!("ROW IN (SELECT q.id FROM (SELECT id FROM {past}) q)"),
+            format!("ROW IN (SELECT id FROM ids WHERE id IN (SELECT id FROM {past}))"),
+            format!("ROW IN (SELECT id FROM ids WHERE EXISTS (SELECT 1 FROM {past}))"),
+            format!("ROW IN (SELECT id FROM ids WHERE NOT EXISTS (SELECT 1 FROM {past}))"),
+            format!("ROW IN (SELECT id FROM ids GROUP BY id HAVING id IN (SELECT id FROM {past}))"),
+            format!("ROW IN (SELECT id FROM ids UNION SELECT id FROM {past})"),
+            format!("ROW IN (SELECT a.id FROM ids a JOIN ids b ON b.id = a.id AND b.id IN (SELECT id FROM {past}))"),
+            format!("ROW IN (SELECT a.id FROM ids a JOIN ids b ON b.id = a.id WHERE a.id IN (SELECT id FROM {past}))"),
+        ] {
+            for sql in statements(&predicate) {
+                refused(&sql, "AS OF in the subquery of an UPDATE");
+            }
+        }
+        let value = format!("(SELECT id FROM {past} WHERE id = 2)");
+        refused(
+            &format!("UPDATE goal SET hits = {value} WHERE row_no = 2"),
+            "SET hits uses a subquery",
+        );
+        refused(
+            &format!("INSERT INTO goal (row_no, hits) VALUES (2, 9) ON CONFLICT (row_no) DO UPDATE SET hits = {value}"),
+            "SET hits uses a subquery",
+        );
+    }
+    // Without AS OF a subquery still works, also with names that look like one.
+    for predicate in [
+        "ROW IN (SELECT id FROM past WHERE id = 2)",
+        "ROW = (SELECT id FROM past WHERE id = 2)",
+        "ROW IN (2)",
+        "ROW IN (SELECT tag FROM snapshot)",
+        "ROW IN (SELECT branch.tag FROM snapshot AS branch WHERE branch.branch = 7)",
+    ] {
+        for sql in statements(predicate) {
+            run(&sql);
+            assert_eq!(changed(), [2], "{sql}");
             run("UPDATE goal SET hits = 0");
         }
     }

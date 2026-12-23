@@ -106,20 +106,12 @@ struct RedCatalogRows {
 }
 
 impl RedCatalogRows {
+    /// Only what the caller may read. Call it with the login installed.
     fn load(runtime: &RedDBRuntime) -> RedDBResult<Self> {
         Ok(Self {
-            collections: runtime
-                .execute_query("SELECT * FROM red.collections")?
-                .result
-                .records,
-            columns: runtime
-                .execute_query("SELECT * FROM red.columns")?
-                .result
-                .records,
-            indices: runtime
-                .execute_query("SELECT * FROM red.indices")?
-                .result
-                .records,
+            collections: runtime.collections_for_caller()?,
+            columns: runtime.columns_for_caller()?,
+            indices: runtime.indexes_for_caller()?,
         })
     }
 }

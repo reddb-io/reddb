@@ -3323,6 +3323,8 @@ mod b55_deadlock_tests {
         .expect("open primary runtime");
         let primary = rt.primary_replication().expect("primary replication");
         let store = rt.db().store();
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
         let _stream = primary.register_active_wal_stream();
         primary.register_replica("r1".to_string());
 
@@ -3351,7 +3353,7 @@ mod b55_deadlock_tests {
         // Both synchronous catalog append (`drain_async_projections(false)`) and
         // `sync_durable_projections()` must complete promptly without deadlocking
         // against `reddb-primary-proj::flush_slots_bg`.
-        let mut rec = [(1u64, b"b55-catalog-record".to_vec())];
+        let mut rec = [(opened + 1, b"b55-catalog-record".to_vec())];
         primary
             .try_append_logical_records(&mut rec)
             .expect("try_append_logical_records must not deadlock");
@@ -3434,10 +3436,12 @@ mod b55_deadlock_tests {
         )
         .expect("open primary runtime");
         let primary = rt.primary_replication().expect("primary replication");
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
 
         // 1. With 0 active streams, outbox-backed appends stay on the exact
         //    no-stream `Arc<[u8]>` path without converting to `bytes::Bytes`.
-        let mut no_stream_rec = [(1u64, vec![0x11u8; 256])];
+        let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
             .expect("append without streams");
@@ -3449,7 +3453,7 @@ mod b55_deadlock_tests {
         let _stream_guard = primary.register_active_wal_stream();
         let tight = vec![0x22u8; 256];
         let tight_ptr = tight.as_ptr();
-        let mut active_rec = [(2u64, tight)];
+        let mut active_rec = [(opened + 2, tight)];
         primary
             .try_append_logical_records_outbox_backed(&mut active_rec)
             .expect("append with active stream");
@@ -3457,22 +3461,22 @@ mod b55_deadlock_tests {
 
         let r1 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r1 covered");
         let r2 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r2 covered");
         let r3 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r3 covered");
         let r4 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r4 covered");
         assert_eq!(r1.len(), 1);
-        assert_eq!(r1[0].0, 2);
+        assert_eq!(r1[0].0, opened + 2);
         assert_eq!(r1[0].1.as_ptr(), tight_ptr);
         assert_eq!(r2[0].1.as_ptr(), tight_ptr);
         assert_eq!(r3[0].1.as_ptr(), tight_ptr);
@@ -3501,10 +3505,10 @@ mod b55_deadlock_tests {
             .logical_wal_spool
             .as_ref()
             .expect("persistent primary has logical_wal_spool");
-        let spooled = spool.read_since(0, 16).expect("read spool");
+        let spooled = spool.read_since(opened, 16).expect("read spool");
         assert_eq!(spooled.len(), 2);
-        assert_eq!(spooled[0], (1, vec![0x11u8; 256]));
-        assert_eq!(spooled[1], (2, vec![0x22u8; 256]));
+        assert_eq!(spooled[0], (opened + 1, vec![0x11u8; 256]));
+        assert_eq!(spooled[1], (opened + 2, vec![0x22u8; 256]));
     }
 
     #[test]

@@ -389,6 +389,10 @@ impl Reddb {
         }
     }
 
+    /// Starts a transaction on this client's connection, so it needs an
+    /// embedded or RedWire client. The server refuses it over HTTP and gRPC,
+    /// where every request has its own connection. There, send `BEGIN`, the
+    /// statements and `COMMIT` in one gRPC `BatchQuery`.
     pub async fn begin(&self) -> Result<QueryResult> {
         self.query("BEGIN").await
     }

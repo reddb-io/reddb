@@ -665,7 +665,7 @@ impl crate::RedDBRuntime {
     /// about to outgrow a delta.
     /// Before an autocommit statement: a checkpoint may be due by memory or
     /// by write volume.
-    pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
+    pub(crate) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
 

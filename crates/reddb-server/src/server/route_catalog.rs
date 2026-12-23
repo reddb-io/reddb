@@ -665,7 +665,7 @@ impl<'a> IamCommandPolicyEngine<'a> {
 impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
     fn allows(&self, ctx: &OperationContext, command: &CommandSpec) -> bool {
         let policy = command_policy(command);
-        if !policy.default_allow && ctx.audit_principal == "anonymous" {
+        if !policy.default_allow && !ctx.authenticated {
             return false;
         }
 

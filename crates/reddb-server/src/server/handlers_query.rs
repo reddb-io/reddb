@@ -895,11 +895,9 @@ impl RedDBServer {
         let resume_params = parse_resume_params(&body);
 
         // Acceptance criterion #4 — refuse OpenStream when a `BEGIN`
-        // is active on the session. HTTP currently runs with the
-        // default connection id (0); the stdio transport sets a real
-        // id. The gate calls into the runtime accessor either way so
-        // future HTTP-level connection-id plumbing wires through with
-        // no further routing change.
+        // is active on the session. An HTTP request has its own
+        // connection and starts outside any transaction, so this only
+        // guards a caller that runs on a session's connection.
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -1016,7 +1014,10 @@ impl RedDBServer {
             let mut prefix_hash_emit = PrefixHasher::new();
 
             if stream_error.is_none() {
-                let exec = self.runtime.execute_query(&(query.clone()));
+                let exec = self
+                    .runtime
+                    .execute_query(&(query.clone()))
+                    .and_then(|result| self.runtime.refuse_open_transaction().map(|()| result));
                 drop(execution_permit.take());
                 match exec {
                     Ok(result) => {

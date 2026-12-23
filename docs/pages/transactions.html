@@ -25,6 +25,6 @@ SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
 <pre><code class="language-sql">CREATE TABLE fare_previews (id INT PRIMARY KEY, cents INT)
 WITH (durability = 'async_window(100)');</code></pre>
 <aside data-note="warning" title="A crash can lose acknowledged writes"><p>The server can acknowledge a staged write before it reaches durable storage. The window sets a flush schedule. Storage stalls can delay completion. Keep strict durability for purchases and other records you cannot reconstruct.</p></aside>
-<p>The window accepts 1 to 60,000 milliseconds. <code>everysec</code> selects 1,000 milliseconds. The buffer is bounded, so writers can block if storage falls behind. To change the runtime policy beyond a single table, set <code>REDDB_DURABILITY</code> at startup or use the following commands on an isolated test server. The second command restores strict mode. Both last only until the next restart.</p>
+<p>The window accepts 1 to 60,000 milliseconds. <code>everysec</code> selects 1,000 milliseconds. The buffer is bounded, so writers can block if storage falls behind. To change the runtime policy beyond a single table, set <code>REDDB_DURABILITY</code> at startup or use the following commands on an isolated test server. On a server with login they need an administrator without a tenant. The second command restores strict mode. Both last only until the next restart.</p>
 <pre><code class="language-sql">SET CONFIG durability.mode = 'async_window(100)';
 SET CONFIG durability.mode = 'strict';</code></pre>

@@ -46,6 +46,7 @@ use super::transport::{
 };
 use super::RedDBServer;
 use crate::runtime::node_load_telemetry::ConnectionTransport;
+use crate::storage::query::nesting::STATEMENT_STACK_BYTES;
 use crate::transport::execution_admission::{
     ExecutionAdmissionError, ExecutionPermit, PreAuthPermit, Registration, TransactionPermit,
 };
@@ -91,6 +92,7 @@ impl BufferedPool {
         self.0.get_or_init(|| {
             let limit = workers.min(TOKIO_BLOCKING_CEILING);
             tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(STATEMENT_STACK_BYTES)
                 .max_blocking_threads(limit)
                 .thread_name("red-http-buffer")
                 .build()
@@ -1508,6 +1510,7 @@ impl ChunkDecoder {
 /// itself wants only enough workers to drive I/O.
 pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(STATEMENT_STACK_BYTES)
         .enable_all()
         .build()
 }
@@ -1519,6 +1522,7 @@ pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
 /// `spawn_blocking`.
 pub(crate) fn build_background_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(STATEMENT_STACK_BYTES)
         .worker_threads(2)
         // Buffered workers wake response tasks through the global queue.
         // Check it regularly even when both local queues stay busy, and

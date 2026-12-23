@@ -254,7 +254,9 @@ table.
 
 ### Permissions
 
-`APPLY MIGRATION` requires the `Admin` role on the database.
+`APPLY MIGRATION` requires the `Admin` role and a user without a tenant, also
+for `FOR TENANT`. A migration runs with the rights of the user who applies it,
+and any user with a write role can create one. Read it before you apply it.
 
 ### What happens on success
 
@@ -355,8 +357,8 @@ EXPLAIN MIGRATION backfill_scores;
 
 ### Permissions
 
-`EXPLAIN MIGRATION` is available to any authenticated principal regardless
-of role. It does not modify any state.
+`EXPLAIN MIGRATION` needs an administrator without a tenant. It does not modify
+any state.
 
 ### Examples
 

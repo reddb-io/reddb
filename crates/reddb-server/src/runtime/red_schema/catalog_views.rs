@@ -2103,6 +2103,9 @@ fn infer_document_columns(
         return Vec::new();
     };
     let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+    let _row_policies = crate::runtime::rls_injection::admitted(
+        runtime.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select]),
+    );
     let mut policies = HashMap::new();
     manager.for_each_entity(|entity| {
         if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {

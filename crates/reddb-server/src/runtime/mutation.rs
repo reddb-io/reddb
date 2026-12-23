@@ -188,12 +188,11 @@ impl<'rt> MutationEngine<'rt> {
         // replica internal apply path uses `LogicalChangeApplier`,
         // which talks to the store directly and never enters this
         // method, so legitimate replica catch-up is unaffected.
-        self.runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.runtime
-            .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
-        self.runtime.check_legacy_uuid_writable(&collection)?;
+        self.runtime.admit_row_insert(&collection)?;
         self.enforce_tenant_scope(&collection, &mut rows)?;
+        let _row_policies = self
+            .runtime
+            .prepare_entity_policies(&collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         self.enforce_insert_rls(&collection, &rows)?;
 
         // Synchronous content-moderation gate (#1274, ADR 0057). For a
@@ -344,10 +343,7 @@ impl<'rt> MutationEngine<'rt> {
             return Ok((MutationResult { ids: Vec::new() }, None));
         }
         let has_fk = self.runtime.participates_in_foreign_key(&collection);
-        self.runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.runtime
-            .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+        self.runtime.admit_row_insert(&collection)?;
 
         let topology_lock = self
             .runtime
@@ -867,7 +863,7 @@ impl<'rt> MutationEngine<'rt> {
     }
 
     fn enforce_insert_rls(&self, collection: &str, rows: &[MutationRow]) -> RedDBResult<()> {
-        if crate::runtime::execution_context::current_auth_identity().is_none()
+        if !crate::runtime::execution_context::row_policies_limit_caller()
             || !crate::runtime::rls_injection::rls_is_enabled(self.runtime, collection)
         {
             return Ok(());
@@ -887,7 +883,7 @@ impl<'rt> MutationEngine<'rt> {
             collection,
             fields,
             reddb_rql::ast::PolicyAction::Insert,
-        ) {
+        )? {
             return Err(RedDBError::Query(format!(
                 "insert into collection '{collection}' denied by row-level security"
             )));
@@ -900,7 +896,7 @@ impl<'rt> MutationEngine<'rt> {
         collection: &str,
         fields: &[(String, Value)],
         action: reddb_rql::ast::PolicyAction,
-    ) -> bool {
+    ) -> RedDBResult<bool> {
         let mut data = RowData::new(Vec::new());
         data.named = Some(Box::new(fields.iter().cloned().collect()));
         let entity = UnifiedEntity::new(
@@ -2160,15 +2156,13 @@ pub(crate) fn backfill_event_id(collection: &str, id: &JsonValue, subscription_i
 pub(crate) fn backfill_event_payload(
     collection: &str,
     raw_entity_id: u64,
+    kind: &str,
     after: &JsonValue,
     subscription_id: &str,
     redact_fields: &[String],
 ) -> RedDBResult<(String, Vec<u8>)> {
     let mut object = JsonMap::new();
-    let subject_id = after
-        .get("id")
-        .cloned()
-        .unwrap_or(JsonValue::Number(raw_entity_id as f64));
+    let subject_id = event_subject_id(after, redact_fields, raw_entity_id);
     let event_id = backfill_event_id(collection, &subject_id, subscription_id);
     object.insert("event_id".to_string(), JsonValue::String(event_id.clone()));
     object.insert("op".to_string(), JsonValue::String("insert".to_string()));
@@ -2193,7 +2187,7 @@ pub(crate) fn backfill_event_payload(
     object.insert("before".to_string(), JsonValue::Null);
     object.insert(
         "after".to_string(),
-        redact_json_object(after.clone(), redact_fields),
+        redact_json_object(after.clone(), redact_fields, kind),
     );
     let bytes = crate::json::to_vec(&JsonValue::Object(object))
         .map_err(|err| RedDBError::Internal(format!("encode backfill event payload: {err}")))?;
@@ -2209,10 +2203,7 @@ fn insert_event_payload(
     redact_fields: &[String],
 ) -> RedDBResult<Vec<u8>> {
     let mut object = JsonMap::new();
-    let subject_id = after
-        .get("id")
-        .cloned()
-        .unwrap_or(JsonValue::Number(id as f64));
+    let subject_id = event_subject_id(after, redact_fields, id);
     let subject_id_for_hash = json_id_for_hash(&subject_id);
     object.insert(
         "event_id".to_string(),
@@ -2244,7 +2235,7 @@ fn insert_event_payload(
     object.insert("before".to_string(), JsonValue::Null);
     object.insert(
         "after".to_string(),
-        redact_json_object(after.clone(), redact_fields),
+        redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
         .map_err(|err| RedDBError::Internal(format!("encode insert event payload: {err}")))
@@ -2266,7 +2257,7 @@ fn insert_event_item_identity(object: &mut JsonMap<String, JsonValue>, rid: u64,
     object.insert("kind".to_string(), JsonValue::String(kind.to_string()));
 }
 
-fn event_item_kind_for_entity(
+pub(crate) fn event_item_kind_for_entity(
     runtime: &crate::RedDBRuntime,
     collection: &str,
     entity: &UnifiedEntity,
@@ -2321,37 +2312,87 @@ fn table_row_after_json(entity: &UnifiedEntity) -> JsonValue {
     JsonValue::Object(object)
 }
 
-fn redact_json_object(mut value: JsonValue, redact_fields: &[String]) -> JsonValue {
+/// Remove `redact_fields` from one side of an event. A document carries its
+/// fields twice, on their own and inside the body, so a name covers both.
+fn redact_json_object(mut value: JsonValue, redact_fields: &[String], kind: &str) -> JsonValue {
     for field in redact_fields {
-        redact_path(&mut value, field);
+        if kind != "document" {
+            redact_path(&mut value, field);
+            continue;
+        }
+        let path = match field.split_once('.') {
+            Some((body, path)) if body.eq_ignore_ascii_case("body") => path,
+            None if field.eq_ignore_ascii_case("body") => "*",
+            _ => field,
+        };
+        redact_path(&mut value, path);
+        let JsonValue::Object(object) = &mut value else {
+            continue;
+        };
+        match object.get_mut("body") {
+            Some(body) if matches!(body, JsonValue::Object(_)) => redact_path(body, path),
+            // Nothing can be found in a body in any other form.
+            Some(body) => *body = redacted_value(),
+            None => {}
+        }
     }
     value
 }
 
+fn redacted_value() -> JsonValue {
+    JsonValue::String("[REDACTED]".to_string())
+}
+
+/// Names match in any case, `*` matches every name, and the elements of a list
+/// are searched like the list itself.
 fn redact_path(value: &mut JsonValue, path: &str) {
     let (key, rest) = match path.split_once('.') {
-        Some((k, r)) => (k, Some(r)),
+        Some((key, rest)) => (key, Some(rest)),
         None => (path, None),
     };
-    let JsonValue::Object(obj) = value else {
-        return;
+    let any = key == "*";
+    let redact_child = |child: &mut JsonValue| match rest {
+        Some(rest) => redact_path(child, rest),
+        None => *child = redacted_value(),
     };
-    match rest {
-        None => {
-            // Terminal: redact this key (insert even if absent, preserving original behavior)
-            obj.insert(key.to_string(), JsonValue::String("[REDACTED]".to_string()));
-        }
-        Some(rest) if key == "*" => {
-            for child in obj.values_mut() {
-                redact_path(child, rest);
+    match value {
+        JsonValue::Object(object) => {
+            let mut found = any;
+            for (name, child) in object.iter_mut() {
+                if any || name.eq_ignore_ascii_case(key) {
+                    found = true;
+                    redact_child(child);
+                }
+            }
+            // The event says that the field is redacted even when it is absent.
+            if !found && rest.is_none() {
+                object.insert(key.to_string(), redacted_value());
             }
         }
-        Some(rest) => {
-            if let Some(child) = obj.get_mut(key) {
-                redact_path(child, rest);
+        JsonValue::Array(items) => {
+            for item in items {
+                if any {
+                    redact_child(item);
+                }
+                if matches!(item, JsonValue::Object(_) | JsonValue::Array(_)) {
+                    redact_path(item, path);
+                }
             }
         }
+        _ => {}
     }
+}
+
+/// The `id` field of the item, or its rid when it has none or redacts it.
+fn event_subject_id(after: &JsonValue, redact_fields: &[String], rid: u64) -> JsonValue {
+    let redacted = redact_fields
+        .iter()
+        .any(|field| field == "*" || field.eq_ignore_ascii_case("id"));
+    after
+        .get("id")
+        .filter(|_| !redacted)
+        .cloned()
+        .unwrap_or(JsonValue::Number(rid as f64))
 }
 
 fn current_unix_ms() -> u64 {
@@ -2660,11 +2701,11 @@ fn update_event_payload(
     );
     object.insert(
         "before".to_string(),
-        redact_json_object(before.clone(), redact_fields),
+        redact_json_object(before.clone(), redact_fields, kind),
     );
     object.insert(
         "after".to_string(),
-        redact_json_object(after.clone(), redact_fields),
+        redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
         .map_err(|err| RedDBError::Internal(format!("encode update event payload: {err}")))
@@ -2993,7 +3034,7 @@ fn delete_event_payload(
     );
     object.insert(
         "before".to_string(),
-        redact_json_object(before.clone(), redact_fields),
+        redact_json_object(before.clone(), redact_fields, kind),
     );
     object.insert("after".to_string(), JsonValue::Null);
     crate::json::to_vec(&JsonValue::Object(object))

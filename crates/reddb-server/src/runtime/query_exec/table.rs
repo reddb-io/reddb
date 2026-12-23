@@ -1386,6 +1386,10 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
         ) || matches!(
             projection,
             Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
+        ) || matches!(
+            // Names no column of the row, and no column would mean all of them.
+            projection,
+            Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
         )
     })
 }
@@ -2461,10 +2465,19 @@ fn execute_runtime_canonical_table_query_inner(
                 }
         );
         let mut validated = None;
+        // The keys of an index on `n` are not in the order of `deep.n`.
+        let alias = query.alias.as_deref().unwrap_or(&query.table);
+        let key_order = if query.order_by.iter().any(|clause| {
+            super::helpers::names_nested_field(db, &query.table, alias, &clause.field)
+        }) {
+            &[]
+        } else {
+            query.order_by.as_slice()
+        };
         let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
             &query.table,
             filter,
-            &query.order_by,
+            key_order,
             reuse_rows.then_some(&mut validated),
         )?;
         let (sorted_res, lookup_limit) = match paged_result {
@@ -3277,9 +3290,13 @@ fn execute_runtime_canonical_table_query_inner(
     // Evaluates the filter directly on raw entity data to avoid materializing
     // UnifiedRecord for every entity in the collection.
     // Excludes universal entity sources (e.g. "any") which span all collections.
+    // The tag index holds the stored values and replaces the condition.
     let tag_series_candidates_for_filter = db
         .collection_contract(&query.table)
-        .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
+        .filter(|contract| {
+            !filter_touches_masked
+                && contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES
+        })
         .and_then(|_| {
             effective_filter.as_ref().and_then(|filter| {
                 let store = db.store();
@@ -3435,6 +3452,9 @@ fn execute_runtime_canonical_table_query_inner(
         // which storage scan workers do not inherit. Undeclared schemas may
         // contain SECRET values even when no column type advertises them.
         let filter_requires_statement_context = residual_filter.as_ref().is_some_and(|filter| {
+            if crate::runtime::where_subquery::reads_as_caller(filter) {
+                return true;
+            }
             let Some(contract) = db.collection_contract(table_name) else {
                 return true;
             };

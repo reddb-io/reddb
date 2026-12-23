@@ -443,7 +443,7 @@ fn finalize_replicated_queue_meta_delete(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
+pub(super) fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
     if change.operation == ChangeOperation::Transaction {
         if let Some(encoded) = change.refresh_records.as_ref() {
             for raw in encoded {
@@ -533,6 +533,7 @@ impl ReplicaStageWalWorker {
         let worker_has_error = Arc::clone(&has_error);
         let join = std::thread::Builder::new()
             .name("reddb-replica-stage-wal".to_string())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 const MAX_STAGE_COALESCE_RECORDS: usize = 512;
                 let mut failed = false;
@@ -816,6 +817,7 @@ impl PipelinedReplicaApplier {
         let worker_error = Arc::clone(&last_error);
         let join = std::thread::Builder::new()
             .name("reddb-replica-apply".to_string())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 const MAX_COALESCED_RECORDS: usize = 512;
                 let mut current_applied = initial_applied_lsn;
@@ -1633,13 +1635,22 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        for (malformed, expected_error) in [
-            (vec![0], "failed to decode logical WAL record at LSN 2"),
-            (
-                ChangeRecord::for_refresh(2, 2, "items", vec![vec![0]]).encode(),
-                "apply error at lsn=2",
-            ),
-        ] {
+        // What a primary of a later version could send.
+        let unknown = |lsn: u64| {
+            let member = br#"{"operation":"a_later_one","collection":"items"}"#.to_vec();
+            let mut record = ChangeRecord::for_refresh(lsn, lsn, "", vec![member]);
+            record.operation = ChangeOperation::Transaction;
+            record.encode()
+        };
+        let broken =
+            |lsn: u64| ChangeRecord::for_refresh(lsn, lsn, "items", vec![vec![0]]).encode();
+        let garbage = |_: u64| vec![0_u8];
+        let cases: [(&dyn Fn(u64) -> Vec<u8>, &str); 3] = [
+            (&garbage, "failed to decode logical WAL record at LSN "),
+            (&unknown, "apply error at lsn="),
+            (&broken, "apply error at lsn="),
+        ];
+        for (malformed, expected_error) in cases {
             let primary = RedDBRuntime::with_options(
                 RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
             )
@@ -1657,12 +1668,14 @@ mod tests {
             )
             .expect("replica");
             let log = primary.primary_replication().expect("primary replication");
-            assert_eq!(log.register_replica(replica.resolve_replica_id()), 0);
+            // The primary has already sent the rules of its vault.
+            let valid = log.register_replica(replica.resolve_replica_id()) + 1;
+            let rejected = valid + 1;
             let refresh = |lsn| ChangeRecord::for_refresh(lsn, lsn, "items", vec![]).encode();
-            log.append_logical_record(1, refresh(1));
-            log.append_logical_record(2, malformed);
-            log.append_logical_record(3, refresh(3));
-            assert_eq!(primary.primary_logical_head_lsn(), 3);
+            log.append_logical_record(valid, refresh(valid));
+            log.append_logical_record(rejected, malformed(rejected));
+            log.append_logical_record(rejected + 1, refresh(rejected + 1));
+            assert_eq!(primary.primary_logical_head_lsn(), rejected + 1);
 
             let server = RedDBGrpcServer::with_options(
                 primary.clone(),
@@ -1699,13 +1712,16 @@ mod tests {
                 replica.config_string("replication.state", ""),
                 "apply_error"
             );
-            assert!(error.contains(expected_error), "unexpected error: {error}");
-            assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), 1);
+            assert!(
+                error.contains(&format!("{expected_error}{rejected}")),
+                "unexpected error: {error}"
+            );
+            assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), valid);
             assert_eq!(
                 replica.config_u64("replication.last_seen_primary_lsn", 0),
-                3
+                rejected + 1
             );
-            assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, 1);
+            assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, valid);
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
     }
@@ -2541,6 +2557,91 @@ mod tests {
             23
         );
 
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_keeps_running_when_a_change_removes_nothing() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::storage::profile::StorageDeployPreset;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str, replication| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join(name))
+                    .with_storage_profile(
+                        StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
+                    )
+                    .expect("profile")
+                    .with_replication(replication)
+                    .with_replica_loop_enabled(false),
+            )
+            .expect(name)
+        };
+        let primary = open("primary.rdb", ReplicationConfig::primary());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        let replica = open("replica.rdb", config);
+        replica.start_replica_loop(endpoint);
+
+        let (writer, reader) = (primary.clone(), replica.clone());
+        tokio::task::spawn_blocking(move || {
+            // Each statement arrives alone.
+            let run = |sql: &str| {
+                writer.execute_query(sql).expect(sql);
+                reader
+                    .wait_for_lsn(writer.primary_logical_head_lsn(), Duration::from_secs(15))
+                    .expect(sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            };
+            let rows = |runtime: &RedDBRuntime| {
+                let read = runtime.execute_query("SELECT id FROM items").expect("read");
+                read.result.records.len()
+            };
+            run("CREATE TABLE items (id INT)");
+            run("CREATE QUEUE empty");
+            run("DROP QUEUE empty");
+            run("CREATE QUEUE jobs");
+            run("QUEUE GROUP CREATE jobs workers");
+            run("QUEUE PUSH jobs 'one'");
+            run("DROP QUEUE jobs");
+            run("INSERT INTO items (id) VALUES (1)");
+            assert_eq!((rows(&writer), rows(&reader)), (1, 1));
+
+            let store = reader.db().store();
+            let items = store.get_collection("items").expect("items");
+            for row in items.query_all(|_| true) {
+                store.delete("items", row.id).expect("lose the row");
+            }
+            run("DELETE FROM items WHERE id = 1");
+            run("INSERT INTO items (id) VALUES (2)");
+            assert_eq!((rows(&writer), rows(&reader)), (1, 1));
+        })
+        .await
+        .expect("statements");
+
+        replica.stop_replica_loop();
         task.abort();
     }
 
@@ -3683,6 +3784,18 @@ impl RedDBRuntime {
             let persist_health = |state: &str, message: &str, primary_lsn, oldest_lsn| {
                 persist_health_with_catchup(state, message, primary_lsn, oldest_lsn, None);
             };
+            // A refused record comes again with every retry. Log it once.
+            let refuse_record = |state: &str, message: &str, primary_lsn, oldest_lsn| {
+                if self.config_string("replication.last_error", "") != message {
+                    tracing::error!(
+                        target: "reddb::replication::replica",
+                        state,
+                        error = message,
+                        "this replica cannot apply a record and has stopped following the primary"
+                    );
+                }
+                persist_health(state, message, primary_lsn, oldest_lsn);
+            };
 
             'replay: loop {
                 if stopped.load(AtomicOrdering::Acquire) {
@@ -4625,7 +4738,7 @@ impl RedDBRuntime {
                                     self.inner.replica_apply_metrics.record(
                                         crate::replication::logical::ApplyErrorKind::Decode,
                                     );
-                                    persist_health(
+                                    refuse_record(
                                         "apply_error",
                                         &format!("failed to decode logical WAL record at LSN {}", record.lsn),
                                         current_lsn,
@@ -4751,7 +4864,7 @@ impl RedDBRuntime {
                                             crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
                                             _ => "apply_error",
                                         };
-                                        persist_health(
+                                        refuse_record(
                                             kind,
                                             &format!("replica apply rejected: {err}"),
                                             current_lsn,

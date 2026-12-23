@@ -72,6 +72,7 @@ impl RedDBRuntime {
         // live backfill/query snapshots in `SnapshotManager`, so local
         // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
         if options.read_only
+            || !options.background_work
             || !matches!(
                 options.storage_profile.deploy_profile,
                 DeployProfile::Embedded | DeployProfile::Serverless | DeployProfile::Cluster

@@ -534,6 +534,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Select, collection)?;
+        let denied = self.check_whole_rows(collection)?;
         let _masking_guard = super::masking::ActiveMaskingGuard::enter(self);
         let store = self.inner.db.snapshot().store();
         let manager = store
@@ -547,23 +548,31 @@ impl RedDBRuntime {
             .clamp(1, 16 * 1024 * 1024);
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot_guard = super::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let (total, items) = manager.try_page_in_id_order_where_at_snapshot(
             Some(&snapshot),
             offset,
             limit,
             read_bytes,
             |entity| {
-                crate::runtime::rls_injection::entity_passes_rls_action(
-                    self,
-                    collection,
-                    PolicyAction::Select,
-                    entity,
+                crate::runtime::rls_injection::admitted(
+                    crate::runtime::rls_injection::entity_passes_rls_action(
+                        self,
+                        collection,
+                        PolicyAction::Select,
+                        entity,
+                    ),
                 )
             },
         )?;
         let end = total.min(offset.saturating_add(limit));
         let next = (end < total).then_some(ScanCursor { offset: end });
         let schema = manager.column_schema();
+        if let Some(denied) = &denied {
+            for entity in &items {
+                denied.check_entity(entity, schema.as_deref().map(Vec::as_slice))?;
+            }
+        }
         let items = items
             .into_iter()
             .map(|entity| {
@@ -599,6 +608,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
         let mask_output = action == reddb_rql::ast::PolicyAction::Select;
+        // Only a read hands out the row. A write looks at it to change it.
+        let denied = match mask_output {
+            true => self.check_whole_rows(collection)?,
+            false => None,
+        };
         let _masking_guard = mask_output.then(|| super::masking::ActiveMaskingGuard::enter(self));
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -629,12 +643,20 @@ impl RedDBRuntime {
             })?;
         }
         manager.restore_owned_row_schemas(entity.iter_mut());
-        let entity = entity.filter(|entity| {
-            crate::runtime::rls_injection::entity_passes_rls_action(
-                self, collection, action, entity,
-            )
-        });
+        let entity = match entity {
+            Some(entity)
+                if crate::runtime::rls_injection::entity_passes_rls_action(
+                    self, collection, action, &entity,
+                )? =>
+            {
+                Some(entity)
+            }
+            _ => None,
+        };
         let schema = manager.column_schema();
+        if let (Some(denied), Some(entity)) = (&denied, &entity) {
+            denied.check_entity(entity, schema.as_deref().map(Vec::as_slice))?;
+        }
         Ok(entity.map(|entity| {
             if mask_output {
                 super::masking::mask_entity_owned(

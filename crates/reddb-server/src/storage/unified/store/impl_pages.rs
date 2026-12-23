@@ -1959,7 +1959,10 @@ impl UnifiedStore {
         for &(retired, canonical, last_release) in
             reddb_engine::storage::system_collection_names::RETIRED_NAMES
         {
-            if self.get_collection(retired).is_some() {
+            if self
+                .get_collection(retired)
+                .is_some_and(|rows| rows.count() > 0)
+            {
                 tracing::error!(
                     collection = retired,
                     canonical,

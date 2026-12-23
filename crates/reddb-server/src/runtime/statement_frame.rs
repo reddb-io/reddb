@@ -378,6 +378,7 @@ pub(super) struct StatementFrameGuards {
     _secret_store_guard: SecretStoreGuard,
     _kv_store_guard: KvStoreGuard,
     _masking_guard: super::masking::ActiveMaskingGuard,
+    _row_policy_scope: super::rls_injection::RowPolicyScope,
     _snapshot_guard: CurrentSnapshotGuard,
 }
 
@@ -564,6 +565,7 @@ impl StatementExecutionFrame {
         let cache_safe = !super::execution_context::UncachedResults::active()
             && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
+            && !runtime.has_subquery_policies()
             && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
@@ -644,6 +646,7 @@ impl StatementExecutionFrame {
             _secret_store_guard: SecretStoreGuard::install(runtime),
             _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
             _masking_guard: super::masking::ActiveMaskingGuard::enter(runtime),
+            _row_policy_scope: super::rls_injection::RowPolicyScope::enter(),
             _snapshot_guard: CurrentSnapshotGuard::install(SnapshotContext {
                 branch: self.branch.clone(),
                 snapshot: self.snapshot.clone(),
@@ -903,7 +906,7 @@ impl StatementExecutionFrame {
         // appears in the expression with its stored body. Runs after
         // parse and before dispatch so the SQL entrypoint gets the
         // same view resolution `execute_query_expr` already does.
-        let expr = runtime.rewrite_view_refs(expr);
+        let expr = runtime.rewrite_view_refs(expr)?;
 
         Ok(PreparedStatement { expr, mode })
     }
@@ -1076,6 +1079,11 @@ impl StatementExecutionFrame {
             })
         };
         let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+        // DDL can be waiting for a write that waits for these rows, so this
+        // transaction must be able to finish first.
+        if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {
+            guard.pass_queue();
+        }
         acquire(&mut guard, Resource::Global, global_mode)?;
         // DDL takes X on its own collection, but every DDL also rewrites
         // shared catalog state the collection lock does not cover: the
@@ -1484,16 +1492,30 @@ fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
     })
 }
 
-fn result_cache_key(query: &str) -> String {
-    let tenant = current_tenant().unwrap_or_default();
-    let auth = current_auth_identity()
-        .map(|(user, role)| format!("{}|{:?}", user, role))
-        .unwrap_or_default();
-    if tenant.is_empty() && auth.is_empty() {
-        query.to_string()
-    } else {
-        format!("{query}\u{001e}{tenant}\u{001e}{auth}")
-    }
+/// Everything about the caller that an answer can depend on, for the key of
+/// whatever keeps answers. `CURRENT_USER()` and `CURRENT_ROLE()` follow
+/// `WITHIN … USER … AS ROLE …`, which is no longer part of the statement here.
+/// The debug form quotes each name, so that none imitates another caller.
+pub(super) fn answer_cache_caller() -> String {
+    use super::execution_context as context;
+    let caller = (
+        context::current_auth_principal(),
+        current_tenant(),
+        current_auth_identity(),
+        (
+            context::current_user_projected(),
+            context::current_role_projected(),
+        ),
+        context::anonymous_request_active(),
+    );
+    format!("{caller:?}")
+}
+
+pub(super) fn result_cache_key(query: &str) -> String {
+    // The length tells where the statement ends, so each caller has a key of
+    // their own.
+    let caller = answer_cache_caller();
+    format!("{}\u{001e}{query}\u{001e}{caller}", query.len())
 }
 
 #[cfg(test)]
@@ -2224,6 +2246,58 @@ mod tests {
         reset_thread_locals();
     }
 
+    /// No tenant or user name can make two callers share a cached answer.
+    #[test]
+    fn every_caller_has_a_result_cache_key_of_its_own() {
+        use crate::auth::UserId;
+        use crate::runtime::execution_context::set_current_auth_principal;
+        let callers = [
+            (None, None),
+            (Some(""), None),
+            (Some("a"), None),
+            (Some("a\u{1e}b|Read"), None),
+            (Some("a"), Some(UserId::platform("b"))),
+            (Some("a"), Some(UserId::from_parts(Some("a"), "b"))),
+            (Some("a\u{1e}b"), Some(UserId::platform("c"))),
+            (Some("a"), Some(UserId::platform("b\u{1e}c"))),
+            (Some("a\"), \"b"), Some(UserId::platform("c"))),
+            (Some("a"), Some(UserId::platform("b\"), \"c"))),
+        ];
+        let mut keys = HashSet::new();
+        for (tenant, principal) in callers.clone() {
+            reset_thread_locals();
+            if let Some(tenant) = tenant {
+                set_current_tenant(tenant.to_string());
+            }
+            if let Some(principal) = principal {
+                set_current_auth_principal(principal, Role::Read);
+            }
+            keys.insert(result_cache_key("SELECT 1"));
+        }
+        // The user and role named by `WITHIN` only change what functions return.
+        use crate::runtime::execution_context::ScopeOverrideGuard;
+        let named = [
+            "USER 'ann'",
+            "USER 'ben'",
+            "USER 'ann' AS ROLE 'x'",
+            "USER 'ann' AS ROLE 'y'",
+            "USER 'ann\"), Some(\"x'",
+        ];
+        for within in named {
+            reset_thread_locals();
+            set_current_tenant("a".to_string());
+            set_current_auth_principal(UserId::platform("b"), Role::Read);
+            let text = format!("WITHIN TENANT 'a' {within} SELECT 1");
+            let (scope, inner) = crate::runtime::within_clause::try_strip_within_prefix(&text)
+                .expect("valid prefix")
+                .expect("a prefix");
+            let _scope = ScopeOverrideGuard::install(scope);
+            keys.insert(result_cache_key(inner));
+        }
+        reset_thread_locals();
+        assert_eq!(keys.len(), callers.len() + named.len(), "{keys:?}");
+    }
+
     #[test]
     fn result_cache_populates_blob_path() {
         reset_thread_locals();
@@ -2881,7 +2955,7 @@ fn scope_visible_collections(
 ) -> std::collections::HashSet<String> {
     let collections = db.store().list_collections();
     let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
-    if !role.can_admin() {
+    if !role.can_admin() || !super::authz::privilege::caller_is_platform_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
     }
     // After the cache as well: the owner of a materialized view can change.
@@ -2896,6 +2970,11 @@ fn scope_visible_collections(
                 tracing::error!(%error, "cannot read who owns the materialized views");
                 visible.clear();
             }
+        }
+    }
+    if let Some(runtime) = db.runtime.get().and_then(super::WeakRuntime::upgrade) {
+        for name in runtime.masked_views(None) {
+            visible.remove(&name);
         }
     }
     visible

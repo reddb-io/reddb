@@ -28,6 +28,29 @@ also hide rows that it allows; see
 Use `ENABLE ROW LEVEL SECURITY` to activate policies on a table.
 `TENANT BY` activates row-level security automatically.
 
+### Who can change a protected table
+
+The policies are all that protects the rows from other users who may write to
+the table. So on a table with row-level security or tenancy, only an admin
+without a tenant can:
+
+- turn row-level security or tenancy off;
+- empty or drop the table;
+- change it with `ALTER TABLE`, except `ADD COLUMN`;
+- change the chunks or the expiry of a protected time series with a function,
+  such as `HYPERTABLE_DROP_CHUNKS_BEFORE`.
+
+Creating or dropping a row policy needs that admin on **every** table. A policy
+counts from the moment row-level security is turned on, also when somebody
+created it long before that.
+
+Anyone else needs an access policy that allows `create`, `drop`, `truncate` or
+`alter` on `collection:<table>`. `CREATE INDEX` and `ADD COLUMN` need nothing
+extra, because they neither show nor remove a row.
+
+A migration script that changes such tables has to run as that admin, or as a
+user with these access policies.
+
 ## Gate model
 
 RedDB's RLS uses PG's permissive-default evaluation:
