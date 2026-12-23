@@ -269,12 +269,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   keep none, and a subquery in the select list gives `false` or `NULL`. Until you
   upgrade, put the condition in the `FROM`:
   `FROM (SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM blocked)) u JOIN ...`.
-  **v1.62.24 fixes these forms, but not a subquery that uses `EXISTS`:** see the next
+  **v1.62.24 fixes these forms and refuses a subquery that uses `EXISTS`:** see the next
   entry.
-- **A `DELETE` can delete every row when it chooses its rows with a `JOIN` and a
-  `NOT IN (SELECT ...)` that uses `EXISTS`** (measured in v1.62.23, not fixed in
-  v1.62.24). There is no error. This statement should keep the users with an active
-  block, but it deletes every user with an order:
+- **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
+  `JOIN` and a `NOT IN (SELECT ...)` that uses `EXISTS`** (measured in v1.62.23). There
+  is no error. This statement should keep the users with an active block, but it deletes
+  every user with an order:
 
   ```sql
   CREATE VIEW blocked_now AS SELECT user_id FROM blocked b
@@ -287,11 +287,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The same happens with `NOT EXISTS`, and without a view when the `EXISTS` reads only
   its own table, such as `EXISTS (SELECT 1 FROM active WHERE active.block_id = 7)`.
-  `INSERT ... SELECT` writes too many rows, and in v1.62.24 an `UPDATE` changes too many.
+  `INSERT ... SELECT` writes too many rows in the same way. **From v1.62.24, the server
+  refuses these statements with an error.**
+
   A `SELECT` with the same condition shows the same wrong rows. If it shows a row that
   you want to keep, don't run the `DELETE`. A right result is no proof: up to
-  v1.62.23, a `DELETE` can remove rows that the `SELECT` doesn't show. Until the fix,
-  use `IN` instead of `EXISTS`, and no `JOIN`:
+  v1.62.23, a `DELETE` can remove rows that the `SELECT` doesn't show. Use `IN` instead
+  of `EXISTS`, and no `JOIN`:
 
   ```sql
   DELETE FROM users WHERE id IN (SELECT user_id FROM orders)
@@ -337,14 +339,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The function then counts the rows of `emp` before the `JOIN`. If the `JOIN` leaves
   rows out or repeats them, the numbers have gaps or repeat too.
-- **`EXISTS` and `NOT EXISTS` find nothing in a nested `SELECT`** (measured in v1.62.6
-  to v1.62.23, not fixed in v1.62.24). In `FROM (SELECT ... WHERE EXISTS (...))`, in a
-  `WITH` query and in a view that is used in a `JOIN`, both find no rows, without an
-  error. In `IN (SELECT ... WHERE EXISTS (...))` the statement fails or finds no rows,
-  so a `DELETE` can remove too few. **In the `NOT IN` of a `JOIN`, a `DELETE` can
-  remove every row:** see the entry about `NOT IN` and `EXISTS` above. In the `WHERE`
-  of the outer `SELECT` they work. Until the fix, use `IN` or `NOT IN` in the nested
-  `SELECT`: `WHERE id IN (SELECT user_id FROM orders)`.
+- **`EXISTS` and `NOT EXISTS` don't work in a nested `SELECT`.** Up to v1.62.23 (measured
+  in v1.62.6 to v1.62.23), they find no rows in `FROM (SELECT ... WHERE EXISTS (...))`, in
+  a `WITH` query and in a view that is used in a `JOIN`, without an error. In
+  `IN (SELECT ... WHERE EXISTS (...))` the statement fails or finds no rows, so a
+  `DELETE` can remove too few, and in the `NOT IN` of a `JOIN` it can remove every row:
+  see the entry about `NOT IN` and `EXISTS` above. **From v1.62.24, all of these are an
+  error.** In the `WHERE` of the outer `SELECT`, `EXISTS` works. In the nested `SELECT`,
+  use `IN` or `NOT IN`: `WHERE id IN (SELECT user_id FROM orders)`.
 - **In a subquery on documents, write the table name in front of each column**, such as
   `docs.name` (measured in v1.62.23). A name without a table is read from the
   documents, even when only the outer table has that column. The subquery then finds
