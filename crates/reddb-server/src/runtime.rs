@@ -2236,6 +2236,7 @@ mod startup_io_budget;
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
 mod index_intersection_memory;
