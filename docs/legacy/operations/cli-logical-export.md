@@ -123,6 +123,7 @@ unambiguously repaired: regenerate them from the original database.
    | Settings | `SHOW CONFIG` |
    | Users | `GET /auth/users` |
    | Rights of a user | `SHOW POLICIES FOR USER ann` |
+   | Vaults made with `CREATE VAULT` | `SHOW VAULTS`, and `VAULT LIST name` for each |
    | Masks and views | No command shows them. Check your own setup scripts. |
 
    **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies either.**
@@ -248,6 +249,28 @@ Set the real values before an application uses the new database.
    the list from step 1. **In a table with tenancy or a row policy, the administrator can
    see 0 rows.** Run steps 3 and 4 there as a user who sees the rows.
 
+### Create vaults again
+
+`SHOW COLLECTIONS` lists a vault made with `CREATE VAULT` as `kv`, like ordinary keys.
+Unlike ordinary keys, vaults don't move with `red dump` and `red restore`.
+
+1. In the old database, list the vaults with `SHOW VAULTS`. Leave out `red.vault`, which is
+   internal. `VAULT LIST secrets` then shows the keys and tags of the vault `secrets`, but
+   no values.
+2. Take the values from the place where you keep them, or read them one by one in the old
+   database. This shows the secret:
+
+   ```sql
+   UNSEAL VAULT secrets.api_key;
+   ```
+
+3. In the new database, create each vault and set its entries:
+
+   ```sql
+   CREATE VAULT secrets;
+   VAULT PUT secrets.api_key = 'the value';
+   ```
+
 ## What the export leaves out
 
 - Table definitions, indexes, tenancy, masks, row policies, views, users and rights are
@@ -255,6 +278,9 @@ Set the real values before an application uses the new database.
 - `SECRET` and `PASSWORD` values are written as `***`.
   [Set them again](#set-secrets-and-passwords-again). Ordinary text can still contain
   sensitive data.
+- Vaults made with `CREATE VAULT` don't move to the new database, although
+  `red restore` reports `0 errors`. The file has only an encrypted copy, and the `grep`
+  line leaves it out. [Create them again](#create-vaults-again).
 - Graphs, vectors, time series, queues and `CONFIG` collections can't be
   exported.
 - Expiry times, tags and other metadata are absent, and expired rows are left out.
