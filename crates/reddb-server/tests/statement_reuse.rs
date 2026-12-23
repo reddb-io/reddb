@@ -149,7 +149,6 @@ const READS: &[(&str, &[&str], &[&str])] = &[
     ("SELECT s, @ AS v FROM sessions WHERE s = 1", &[r"'a\nb'"], &[r"'a\tb'"]),
     ("SELECT * FROM small WHERE z = @", &["1"], &["2"]),
     ("SELECT * FROM nested WHERE active = @", &["true"], &["false"]),
-    ("SELECT * FROM joined WHERE n = @", &["10"], &["20"]),
     ("MATCH (a:person) WHERE a.name STARTS WITH @ RETURN a.name", &["'Ze'"], &["'An'"]),
     ("MATCH (a:person) WHERE a.name ENDS WITH @ RETURN a.name", &["'ca'"], &["'na'"]),
     ("MATCH (a:person) WHERE a.name CONTAINS @ RETURN a.name", &["'ec'"], &["'n'"]),

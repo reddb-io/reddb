@@ -2973,7 +2973,8 @@ impl RedDBRuntime {
         }
         // Each one reads its tables with the permissions of a SELECT.
         for subquery in subqueries {
-            self.check_query_privilege(&self.rewrite_view_refs((**subquery).clone()))
+            let subquery = self.rewrite_view_refs((**subquery).clone())?;
+            self.check_query_privilege(&subquery)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         }
         let target = written_table(&query.table, None);
