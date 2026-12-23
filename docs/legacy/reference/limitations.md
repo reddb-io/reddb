@@ -220,6 +220,22 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `SHOW CONFIG` shows the saved value, not the active mode. The option of a table,
   `WITH (durability = '...')`, is separate.
+- **A primary can stop answering when several clients write at the same time** (measured
+  in v1.62.23). This affects a server started with `--role primary`, with or without a
+  replica, when two or more clients mix `INSERT`, `UPDATE` and `DELETE`. Usually after
+  about 2,000 writes since the start, almost every request ends with a `503` after 30
+  seconds, and the primary doesn't recover by itself. With four clients this happened in
+  every run, and with two clients in two of three.
+
+  A standalone server didn't have this problem. Neither did a primary with one client,
+  or with only one kind of write at a time.
+
+  **Stop the process and start it again.** After 9 of 9 restarts, no confirmed write was
+  missing or wrong. With the same load it stops again, so **send all writes from one
+  client** until the fix.
+
+  **To notice it, check `/health/ready`, not `/health/live`.** `/health/live` still
+  answers `200`. `/health/ready` answers `503`, but only after requests have timed out.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
@@ -643,6 +659,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - `stauts NOT IN (...)`, `stauts NOT LIKE ...` and `stauts IS NULL`;
   - `NOT (stauts = ...)`, and `NOT` with `>`, `IN` or `BETWEEN`;
   - the same conditions after `AND`, such as `id > 0 AND stauts NOT IN (...)`.
+
+  It also happens inside a subquery. This statement deletes every user (measured in
+  v1.62.23), because the subquery finds nothing:
+
+  ```sql
+  DELETE FROM users WHERE NOT (id IN (SELECT user_id FROM orders WHERE stauts = 'open'));
+  ```
 
   `stauts = ...` and `stauts <> ...` match no row. `SELECT id, stauts` shows `NULL`
   without an error, so a column that is `NULL` in every row can be a wrong name.
