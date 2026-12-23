@@ -262,7 +262,7 @@ fn physical_native_vector_artifacts_by_collection_warmup(
     Some(
         match server
             .native_use_cases()
-            .warmup_vector_artifact(InspectNativeArtifactInput {
+            .inspect_vector_artifact(InspectNativeArtifactInput {
                 collection: collection.to_string(),
                 artifact_kind: req.query.get("kind").cloned(),
             }) {

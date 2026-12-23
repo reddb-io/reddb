@@ -895,11 +895,19 @@ fn metadata_only_health_detects_artifact_descriptor_drift() {
     let mut registry = store
         .read_native_registry_summary(header.registry_page)
         .expect("registry");
-    assert!(
-        !registry.vector_artifacts.is_empty(),
-        "fixture must publish artifacts"
-    );
-    registry.vector_artifacts[0].checksum ^= 1;
+    // As an older version left it, without the data that it describes.
+    registry
+        .vector_artifacts
+        .push(reddb_file::NativeVectorArtifactSummary {
+            collection: "artifact_rows".to_string(),
+            artifact_kind: "text.fulltext".to_string(),
+            vector_count: 2,
+            dimension: 1,
+            max_layer: 2,
+            serialized_bytes: 64,
+            checksum: 1,
+        });
+    registry.vector_artifact_count = 1;
     let (page, checksum) = store
         .write_native_registry_summary(&registry, Some(header.registry_page))
         .expect("alter fixture descriptor");

@@ -1006,14 +1006,17 @@ impl RedDB {
         &self,
         indexes: Vec<PhysicalIndexState>,
     ) -> Vec<PhysicalIndexState> {
-        let indexes = Some(indexes)
+        let mut indexes = Some(indexes)
             .filter(|indexes| !indexes.is_empty())
             .or_else(|| {
                 self.native_physical_state()
                     .map(|state| self.physical_index_state_from_native_state(&state, None))
             })
             .unwrap_or_else(|| self.physical_index_state());
-        self.reconcile_index_states_with_native_artifacts(indexes)
+        for index in &mut indexes {
+            Self::forget_stored_search_data(index);
+        }
+        indexes
     }
 
     /// List registered named exports from the current physical metadata view.
@@ -1808,30 +1811,13 @@ impl RedDB {
                 format!("index '{name}' is declared but not operationally materialized").into(),
             );
         }
-        let warmed_artifact = self
-            .physical_indexes()
-            .into_iter()
-            .find(|index| index.name == name)
-            .map(|mut index| {
-                self.warmup_native_vector_artifact_for_index(&index)?;
-                self.apply_runtime_native_artifact_to_index_state(&mut index)?;
-                Ok::<_, String>(index)
-            })
-            .transpose()
-            .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
-
         self.update_physical_metadata(|metadata| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
             if let Some(index) = metadata.indexes.iter_mut().find(|index| index.name == name) {
-                if let Some(warmed) = warmed_artifact.as_ref() {
-                    index.entries = warmed.entries;
-                    index.estimated_memory_bytes = warmed.estimated_memory_bytes;
-                    index.backend = warmed.backend.clone();
-                    index.build_state = "ready".to_string();
-                }
+                index.build_state = "ready".to_string();
                 index.last_refresh_ms = Some(now);
                 return Some(index.clone());
             }
@@ -1844,7 +1830,7 @@ impl RedDB {
         &self,
         collection: Option<&str>,
     ) -> Result<Vec<PhysicalIndexState>, Box<dyn std::error::Error>> {
-        let fresh = self.reconcile_index_states_with_native_artifacts(self.physical_index_state());
+        let fresh = self.physical_index_state();
         self.update_physical_metadata(|metadata| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1871,15 +1857,6 @@ impl RedDB {
                         index
                     });
                 rebuilt.enabled = declared_index.enabled;
-                rebuilt.artifact_kind = rebuilt
-                    .artifact_kind
-                    .or_else(|| declared_index.artifact_kind.clone());
-                rebuilt.artifact_root_page = rebuilt
-                    .artifact_root_page
-                    .or(declared_index.artifact_root_page);
-                rebuilt.artifact_checksum = rebuilt
-                    .artifact_checksum
-                    .or(declared_index.artifact_checksum);
                 rebuilt.build_state =
                     Self::finalize_rebuilt_index_build_state(&declared_index, &rebuilt);
                 rebuilt.last_refresh_ms = Some(now);
@@ -1913,18 +1890,8 @@ impl RedDB {
             return "failed".to_string();
         }
 
-        let native_artifact_family = Self::native_artifact_kind_for_index(rebuilt.kind).is_some();
-        if native_artifact_family {
-            if rebuilt.artifact_root_page.is_some() && rebuilt.artifact_checksum.is_some() {
-                return "ready".to_string();
-            }
-            if declared.artifact_root_page.is_some()
-                || declared.artifact_checksum.is_some()
-                || declared.artifact_kind.is_some()
-            {
-                return "stale".to_string();
-            }
-            return "declared-unbuilt".to_string();
+        if Self::is_search_index(rebuilt.kind) {
+            return "ready".to_string();
         }
 
         if rebuilt.entries > 0 {

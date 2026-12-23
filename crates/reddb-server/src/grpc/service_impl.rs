@@ -1321,34 +1321,18 @@ impl RedDb for GrpcRuntime {
             }
 
             if plan.includes_native_artifacts {
-                match self.native_use_cases().warmup_vector_artifacts() {
-                    Ok(batch) => {
-                        native_artifacts = Some(JsonValue::Object({
-                            let mut object = Map::new();
-                            object.insert(
-                                "status".to_string(),
-                                JsonValue::String("executed".to_string()),
-                            );
-                            object.insert(
-                            "batch".to_string(),
-                            crate::presentation::native_state_json::native_vector_artifact_batch_json(
-                                &batch,
-                            ),
-                        );
-                            object
-                        }));
-                    }
-                    Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("native_artifacts".to_string()),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        let failure = JsonValue::Object(failure);
-                        failures.push(failure);
-                    }
-                };
+                native_artifacts = Some(JsonValue::Object({
+                    let mut object = Map::new();
+                    object.insert(
+                        "status".to_string(),
+                        JsonValue::String("executed".to_string()),
+                    );
+                    object.insert(
+                        "batch".to_string(),
+                        crate::presentation::native_state_json::native_vector_artifact_batch_json(),
+                    );
+                    object
+                }));
             }
         }
 
@@ -1716,12 +1700,8 @@ impl RedDb for GrpcRuntime {
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
         self.require_platform_admin()?;
-        let batch = self
-            .native_use_cases()
-            .inspect_vector_artifacts()
-            .map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
+            crate::presentation::native_state_json::native_vector_artifact_batch_json(),
         )))
     }
 
@@ -1781,7 +1761,7 @@ impl RedDb for GrpcRuntime {
         self.require_select_on_named(&request.collection)?;
         let artifact = self
             .native_use_cases()
-            .warmup_vector_artifact(InspectNativeArtifactInput {
+            .inspect_vector_artifact(InspectNativeArtifactInput {
                 collection: request.collection,
                 artifact_kind: none_if_empty(&request.artifact_kind).map(str::to_string),
             })
@@ -1797,12 +1777,8 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let batch = self
-            .native_use_cases()
-            .warmup_vector_artifacts()
-            .map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
+            crate::presentation::native_state_json::native_vector_artifact_batch_json(),
         )))
     }
 

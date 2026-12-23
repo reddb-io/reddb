@@ -136,63 +136,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .inspect_native_vector_artifact(collection, artifact_kind)
-            .map_err(|err| {
-                if err.contains("not found") || err.contains("not available") {
-                    RedDBError::NotFound(err)
-                } else {
-                    RedDBError::Internal(err)
-                }
-            })
-    }
-
-    pub fn warmup_native_vector_artifact(
-        &self,
-        collection: &str,
-        artifact_kind: Option<&str>,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactInspection> {
-        self.inner
-            .db
-            .snapshot()
-            .warmup_native_vector_artifact(collection, artifact_kind)
-            .map_err(|err| {
-                if err.contains("not found") || err.contains("not available") {
-                    RedDBError::NotFound(err)
-                } else {
-                    RedDBError::Internal(err)
-                }
-            })
-    }
-
-    pub fn inspect_native_vector_artifacts(
-        &self,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactBatchInspection> {
-        self.inner
-            .db
-            .snapshot()
-            .inspect_native_vector_artifacts()
-            .map_err(|err| {
-                if err.contains("not available") {
-                    RedDBError::NotFound(err)
-                } else {
-                    RedDBError::Internal(err)
-                }
-            })
-    }
-
-    pub fn warmup_native_vector_artifacts(
-        &self,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactBatchInspection> {
-        self.inner
-            .db
-            .snapshot()
-            .warmup_native_vector_artifacts()
-            .map_err(|err| {
-                if err.contains("not available") {
-                    RedDBError::NotFound(err)
-                } else {
-                    RedDBError::Internal(err)
-                }
-            })
+            .map_err(RedDBError::NotFound)
     }
 
     pub fn native_header_repair_policy(&self) -> RedDBResult<String> {

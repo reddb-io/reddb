@@ -15,7 +15,7 @@ use std::{
 };
 
 use super::super::{
-    EntityData, EntityId, EntityKind, StoreStats, UnifiedEntity, UnifiedStore, UnifiedStoreConfig,
+    EntityData, EntityId, StoreStats, UnifiedEntity, UnifiedStore, UnifiedStoreConfig,
 };
 use super::batch::BatchBuilder;
 use super::builders::{
@@ -40,7 +40,7 @@ use crate::physical::{
 };
 use crate::replication::{primary::PrimaryReplication, ReplicationRole};
 use crate::serde_json::Value as JsonValue;
-use crate::storage::engine::{HnswIndex, IvfConfig, IvfIndex, IvfStats, PhysicalFileHeader};
+use crate::storage::engine::{HnswIndex, PhysicalFileHeader};
 use crate::storage::unified::store::{
     NativeCatalogCollectionSummary, NativeCatalogSummary, NativeExportSummary,
     NativeManifestSummary, NativeMetadataStateSummary, NativePhysicalState, NativeRecoverySummary,
@@ -363,41 +363,11 @@ pub struct PhysicalAuthorityStatus {
     pub native_metadata_generated_at_unix_ms: Option<u128>,
 }
 
+/// The answer for one collection. Prebuilt search data is no longer stored.
 #[derive(Debug, Clone)]
 pub struct NativeVectorArtifactInspection {
     pub collection: String,
     pub artifact_kind: String,
-    pub root_page: u32,
-    pub page_count: u32,
-    pub byte_len: u64,
-    pub checksum: u64,
-    pub node_count: u64,
-    pub dimension: u32,
-    pub max_layer: u32,
-    pub total_connections: u64,
-    pub avg_connections: f64,
-    pub entry_point: Option<u64>,
-    pub ivf_n_lists: Option<u32>,
-    pub ivf_non_empty_lists: Option<u32>,
-    pub ivf_trained: Option<bool>,
-    pub graph_edge_count: Option<u64>,
-    pub graph_node_count: Option<u64>,
-    pub graph_label_count: Option<u32>,
-    pub text_doc_count: Option<u64>,
-    pub text_term_count: Option<u64>,
-    pub text_posting_count: Option<u64>,
-    pub document_doc_count: Option<u64>,
-    pub document_path_count: Option<u64>,
-    pub document_value_count: Option<u64>,
-    pub document_unique_value_count: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NativeVectorArtifactBatchInspection {
-    pub inspected_count: usize,
-    pub valid_count: usize,
-    pub artifacts: Vec<NativeVectorArtifactInspection>,
-    pub failures: Vec<(String, String, String)>,
 }
 
 mod contract_cache;

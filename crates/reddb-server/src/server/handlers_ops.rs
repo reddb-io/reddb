@@ -360,33 +360,18 @@ impl RedDBServer {
             }
 
             if plan.includes_native_artifacts {
-                match self.native_use_cases().warmup_vector_artifacts() {
-                    Ok(batch) => {
-                        native_artifacts = Some(JsonValue::Object({
-                            let mut object = Map::new();
-                            object.insert(
-                                "status".to_string(),
-                                JsonValue::String("executed".to_string()),
-                            );
-                            object.insert(
-                            "batch".to_string(),
-                            crate::presentation::native_state_json::native_vector_artifact_batch_json(
-                                &batch,
-                            ),
-                        );
-                            object
-                        }));
-                    }
-                    Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("native_artifacts".to_string()),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
-                        failed_reasons.push(failure);
-                    }
-                }
+                native_artifacts = Some(JsonValue::Object({
+                    let mut object = Map::new();
+                    object.insert(
+                        "status".to_string(),
+                        JsonValue::String("executed".to_string()),
+                    );
+                    object.insert(
+                        "batch".to_string(),
+                        crate::presentation::native_state_json::native_vector_artifact_batch_json(),
+                    );
+                    object
+                }));
             }
         }
 
