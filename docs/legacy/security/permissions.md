@@ -265,7 +265,10 @@ The administrator can lose rights too. An administrator has no policy if you
 created it with `POST /auth/bootstrap`, or with `REDDB_USERNAME` and
 `REDDB_PASSWORD` but without the preset `production`. In v1.62.23:
 
-- A first `CREATE POLICY` locks it out. It can't even attach that policy.
+- It can't `SELECT` from tables, even before the first grant or policy.
+- A first access policy locks it out, for example with
+  `CREATE POLICY '<id>' AS '...'` or `PUT /admin/policies/<id>`. It can't even attach
+  that policy. A row policy (`CREATE POLICY ... ON ... USING ...`) doesn't do this.
 - A first `GRANT ALL ON DATABASE main TO root` leaves it only the rights on rows.
   It can no longer create tables or use `JOIN`, `KV PUT`, `QUEUE PUSH` or
   `SET CONFIG`.
