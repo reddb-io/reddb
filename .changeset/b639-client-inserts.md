@@ -10,6 +10,8 @@
 
 If a column of your table is named `fields` and holds an object, send the row as `{"fields": {...}}`.
 
+Over RedWire, `insert` and `bulkInsert` stored a JavaScript `BigInt` as a text like `{"$int":"9007199254740993"}`, and a whole number outside the range of a 64-bit integer, such as `1e20`, as the largest or the smallest integer. Both keep their value now. Rows that are already stored don't change.
+
 These calls need an update of the client library, because the client asked for a path that the server does not have:
 
 - `get` and `delete` over HTTP, in every client. In the JavaScript and the Rust client, `delete` now answers `0` for a row that does not exist, as over RedWire.

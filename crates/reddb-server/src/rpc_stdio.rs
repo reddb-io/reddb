@@ -1469,15 +1469,27 @@ pub(crate) fn value_to_sql_literal(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Integer(n) => n.to_string(),
         Value::Number(n) => {
-            if n.fract() == 0.0 {
+            if n.fract() != 0.0 {
+                n.to_string()
+            } else if n.abs() < i64::MAX as f64 {
                 format!("{}", *n as i64)
             } else {
-                n.to_string()
+                // Too large for an integer literal.
+                format!("{n:e}")
             }
         }
         Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        other => format!("'{}'", other.to_string_compact().replace('\'', "''")),
+        other => match exact_integer(other) {
+            Some(number) => number.to_string(),
+            None => format!("'{}'", other.to_string_compact().replace('\'', "''")),
+        },
     }
+}
+
+/// The clients send an integer that a JSON number can't hold as `{"$int": "..."}`.
+fn exact_integer(value: &Value) -> Option<i64> {
+    let object = value.as_object().filter(|object| object.len() == 1)?;
+    object.get("$int")?.as_str()?.parse().ok()
 }
 
 /// The stdio JSON-RPC result envelope. Presentation owns the tagged
@@ -1750,6 +1762,20 @@ mod tests {
 
     fn make_runtime() -> RedDBRuntime {
         RedDBRuntime::in_memory().expect("in-memory runtime")
+    }
+
+    #[test]
+    fn insert_literals_keep_large_numbers() {
+        for (value, literal) in [
+            (json!({ "$int": "9007199254740993" }), "9007199254740993"),
+            (json!({ "$int": "-9007199254740993" }), "-9007199254740993"),
+            (Value::Number(1e20), "1e20"),
+            (Value::Number(-3.0), "-3"),
+            (json!({ "$int": "x" }), r#"'{"$int":"x"}'"#),
+            (json!({ "a": "it's" }), r#"'{"a":"it''s"}'"#),
+        ] {
+            assert_eq!(value_to_sql_literal(&value), literal);
+        }
     }
 
     fn create_graph_collection(rt: &RedDBRuntime, name: &str) {
