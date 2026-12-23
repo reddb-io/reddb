@@ -133,3 +133,99 @@ fn bounded_sweep_replays_committed_deletes_after_process_exit() {
         0
     );
 }
+
+const DAY_MS: u64 = 86_400_000;
+
+fn after_days(days: u64) -> u64 {
+    crate::utils::now_unix_millis() + days * DAY_MS
+}
+
+/// The deadline index is rebuilt in small steps after a start, so one call can
+/// find nothing yet.
+fn delete_expired_points(rt: &RedDBRuntime, batch: usize, now_ms: u64) -> u64 {
+    (0..50)
+        .map(|_| rt.sweep_individual_ttl_tick_at(batch, now_ms))
+        .find(|deleted| *deleted != 0)
+        .unwrap_or(0)
+}
+
+fn point_values(rt: &RedDBRuntime) -> usize {
+    rt.execute_query("SELECT value FROM cpu")
+        .unwrap()
+        .result
+        .records
+        .len()
+}
+
+#[test]
+fn a_point_goes_exactly_when_its_lifetime_ends() {
+    let rt = open(RedDBOptions::temporary());
+    rt.execute_query("CREATE TIMESERIES cpu").unwrap();
+    rt.execute_query("ALTER COLLECTION cpu SET RETENTION 1 d")
+        .unwrap();
+    rt.execute_query("INSERT INTO cpu (metric, value) VALUES ('load', 1.0)")
+        .unwrap();
+    let manager = rt.db().store().get_collection("cpu").unwrap();
+    let point = manager.query_all(|_| true).remove(0);
+    let metadata = manager
+        .try_get_metadata(point.id, usize::MAX)
+        .unwrap()
+        .expect("lifetime of the point");
+    let end =
+        reddb_engine::storage::manager::metadata_expiry_deadline_ms(&point, &metadata).unwrap();
+
+    assert_eq!(delete_expired_points(&rt, 10, end - 1), 0);
+    assert_eq!(point_values(&rt), 1);
+    assert_eq!(delete_expired_points(&rt, 10, end), 1);
+    assert_eq!(point_values(&rt), 0);
+}
+
+#[test]
+fn point_lifetime_child() {
+    let Some(path) = std::env::var_os("REDDB_POINT_LIFETIME_CHILD_PATH") else {
+        return;
+    };
+    let rt = open(RedDBOptions::persistent(path));
+    assert_eq!(delete_expired_points(&rt, 2, after_days(2)), 2);
+    // Exit without destructors or a checkpoint, in the middle of the deletion.
+    std::process::exit(SWEEP_COMPLETE);
+}
+
+#[test]
+fn a_kill_in_the_middle_of_the_deletion_loses_only_expired_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("killed.rdb");
+    {
+        let rt = open(RedDBOptions::persistent(&path));
+        rt.execute_query("CREATE TIMESERIES cpu").unwrap();
+        rt.execute_query("INSERT INTO cpu (metric, value) VALUES ('load', 0.0)")
+            .unwrap();
+        rt.execute_query("ALTER COLLECTION cpu SET RETENTION 1 d")
+            .unwrap();
+        for value in 1..=5 {
+            rt.execute_query(&format!(
+                "INSERT INTO cpu (metric, value) VALUES ('load', {value}.0)"
+            ))
+            .unwrap();
+        }
+        rt.flush().unwrap();
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::retention_sweep_recovery::point_lifetime_child",
+            "--nocapture",
+        ])
+        .env("REDDB_POINT_LIFETIME_CHILD_PATH", &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(SWEEP_COMPLETE));
+    {
+        let rt = open(RedDBOptions::persistent(&path));
+        assert_eq!(point_values(&rt), 4);
+        assert_eq!(delete_expired_points(&rt, 10, after_days(2)), 3);
+        assert_eq!(delete_expired_points(&rt, 10, after_days(400)), 0);
+    }
+    let rt = open(RedDBOptions::persistent(&path));
+    assert_eq!(point_values(&rt), 1, "the point without a lifetime stays");
+}

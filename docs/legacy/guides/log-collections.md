@@ -144,22 +144,34 @@ To follow a log, store the last `id` you received, then poll with `since=<last_i
 
 ### POST /logs/{name}/retention
 
-Applies the retention policy of a log collection. Over HTTP, no policy can be set, so every
-log collection keeps all entries and this call deletes nothing. Policies exist only in the
-Rust API.
+Deletes old entries once. Say in the body which entries to keep:
+
+| Field | Keeps |
+|:------|:------|
+| `days` | Entries of the last N days |
+| `max_entries` | The newest N entries |
+
+Send one of the two, as a whole number above 0.
 
 ```bash
-curl -X POST localhost:5000/logs/app_logs/retention
+curl -X POST localhost:5000/logs/app_logs/retention -d '{"days": 7}'
 ```
 
 **Response:**
 ```json
 {
   "ok": true,
-  "deleted": 0,
-  "remaining": 10000
+  "deleted": 2400,
+  "remaining": 7600
 }
 ```
+
+You need the right to read and to delete in the collection. Without a body, nothing is
+deleted, and the response has a `warning` that says so. The server doesn't repeat the
+call: run it from a scheduled job.
+
+The age of an entry comes from its `id`, so the call refuses a table whose `id`s are not
+log IDs.
 
 ---
 

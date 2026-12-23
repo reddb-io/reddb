@@ -490,12 +490,20 @@ pub(super) fn try_dispatch_checked_function(
     args: &[Value],
 ) -> crate::RedDBResult<Option<Value>> {
     check_function_access(db, name, args)?;
-    Ok(match name {
+    let value = match name {
         "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
         "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
         name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
         name => dispatch_hypertable_retention(db, name, args),
-    })
+    };
+    if let Some(Value::Text(object)) = args.first() {
+        match name {
+            "CA_REGISTER" | "CA_DROP" => db.save_aggregate(object)?,
+            "MODEL_REGISTER" | "MODEL_DROP" => db.save_model(object)?,
+            _ => {}
+        }
+    }
+    Ok(value)
 }
 
 pub(super) fn kv_function_value(db: &RedDB, collection: &str, key: &str) -> Option<Value> {
@@ -1249,69 +1257,82 @@ fn ca_entity_numeric_field(
     }
 }
 
-fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
+/// The aggregate that the arguments of `CA_REGISTER` describe: `None` when one
+/// is missing or unknown, `Some(None)` when one has the wrong type.
+pub(super) fn aggregate_from_args(
+    args: &[Value],
+) -> Option<Option<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec>> {
     use crate::storage::timeseries::continuous_aggregate::{
         ContinuousAggregateColumn, ContinuousAggregateSpec,
     };
     use crate::storage::timeseries::AggregationType;
 
+    // CA_REGISTER(name, source, bucket_duration, alias, agg, field
+    //             [, refresh_lag, max_interval])
+    let ca_name = match args.first()? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let source = match args.get(1)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let bucket = match args.get(2)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let alias = match args.get(3)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let agg = match args.get(4)? {
+        Value::Text(s) => AggregationType::from_str(s)?,
+        _ => return Some(None),
+    };
+    let field = match args.get(5)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let lag = args
+        .get(6)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "0s".to_string());
+    let max_interval = args
+        .get(7)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "365d".to_string());
+
+    ContinuousAggregateSpec::from_durations(
+        ca_name,
+        source,
+        &bucket,
+        vec![ContinuousAggregateColumn {
+            alias,
+            source_column: field,
+            agg,
+        }],
+        &lag,
+        &max_interval,
+    )
+    .map(Some)
+}
+
+fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
+    use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec;
+
     let engine = db.continuous_aggregates();
 
     match name {
         "CA_REGISTER" => {
-            // CA_REGISTER(name, source, bucket_duration, alias, agg, field
-            //             [, refresh_lag, max_interval])
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(spec) = aggregate_from_args(args)? else {
+                return Some(Value::Null);
             };
-            let source = match args.get(1)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let bucket = match args.get(2)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let alias = match args.get(3)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let agg = match args.get(4)? {
-                Value::Text(s) => AggregationType::from_str(s)?,
-                _ => return Some(Value::Null),
-            };
-            let field = match args.get(5)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let lag = args
-                .get(6)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "0s".to_string());
-            let max_interval = args
-                .get(7)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "365d".to_string());
-
-            let spec = ContinuousAggregateSpec::from_durations(
-                ca_name,
-                source,
-                &bucket,
-                vec![ContinuousAggregateColumn {
-                    alias,
-                    source_column: field,
-                    agg,
-                }],
-                &lag,
-                &max_interval,
-            )?;
             engine.register(spec);
             if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
                 rt.invalidate_result_cache();

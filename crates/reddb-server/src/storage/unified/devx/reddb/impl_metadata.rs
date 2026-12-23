@@ -616,6 +616,7 @@ impl RedDB {
         if let Some(metadata) = &boot_metadata {
             self.load_hypertables_from_metadata(metadata);
         }
+        self.load_registrations();
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.

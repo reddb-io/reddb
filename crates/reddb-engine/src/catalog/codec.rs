@@ -146,7 +146,8 @@ pub fn collection_contract_from_persisted(
         table_def,
         timestamps_enabled: contract.timestamps_enabled,
         context_index_enabled: contract.context_index_enabled,
-        metrics_raw_retention_ms: contract.metrics_raw_retention_ms,
+        // An earlier version stored a retention of 0. It means no retention.
+        metrics_raw_retention_ms: contract.metrics_raw_retention_ms.filter(|ms| *ms != 0),
         pg_publications: contract.pg_publications,
         metrics_rollup_policies: contract.metrics_rollup_policies,
         metrics_tenant_identity: contract.metrics_tenant_identity,
@@ -164,7 +165,7 @@ pub fn collection_contract_from_persisted(
             .collect::<io::Result<Vec<_>>>()?,
         session_key: contract.session_key,
         session_gap_ms: contract.session_gap_ms,
-        retention_duration_ms: contract.retention_duration_ms,
+        retention_duration_ms: contract.retention_duration_ms.filter(|ms| *ms != 0),
         retention_column: contract.retention_column.clone(),
         analytical_storage: contract
             .analytical_storage

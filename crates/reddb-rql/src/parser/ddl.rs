@@ -1366,14 +1366,13 @@ impl<'a> Parser<'a> {
                 // `SET RETENTION <duration>` — reuse the same float+unit
                 // grammar the timeseries CREATE clause uses so `7 DAYS`,
                 // `30 m`, `1 h`, `90 d` all parse identically.
-                let value = self.parse_float()?;
-                let unit = self.parse_duration_unit()?;
+                let duration_ms = self.parse_retention_ms()?;
                 let column = self
                     .consume(&Token::On)?
                     .then(|| self.expect_ident_or_keyword())
                     .transpose()?;
                 Ok(AlterOperation::SetRetention {
-                    duration_ms: (value * unit) as u64,
+                    duration_ms,
                     column,
                 })
             } else {
