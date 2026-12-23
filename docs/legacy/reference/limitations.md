@@ -763,6 +763,44 @@ when `id` has a `BTREE` or `UNIQUE` index.
   Use the same form in `ORDER BY`, with and without a `JOIN`. `ORDER BY deep.n` can sort
   documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
   then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
+
+  **With three or more tables in the `JOIN`, this form alone isn't enough.** See the next
+  entry.
+- **In a `JOIN` of three or more tables, a field inside an object is empty unless its table
+  comes last. A `DELETE` can then remove every document** (not new: measured in v1.52.0 to
+  v1.62.23; a fix is planned). This happens even when you write the table name or alias. It
+  affects documents and `JSON` columns in tables, in `WHERE`, in `ORDER BY` and in the
+  select list. `=` finds nothing, and `NOT IN` and `IS NULL` match every document. There is
+  no error. This statement deletes **all** documents with a sale, also those of `globex` and
+  `umbra`:
+
+  ```sql
+  DELETE FROM docs WHERE id IN (
+    SELECT d.id FROM docs d JOIN sales s ON s.doc_id = d.id
+    JOIN stores t ON t.id = s.store_id
+    WHERE d.body.deep.org NOT IN ('globex', 'umbra'))
+  ```
+
+  **Take the field out of the object before the `JOIN`:**
+
+  ```sql
+  DELETE FROM docs WHERE id IN (
+    SELECT d.id FROM (SELECT id, docs.body.deep.org AS org FROM docs) d
+    JOIN sales s ON s.doc_id = d.id
+    JOIN stores t ON t.id = s.store_id
+    WHERE d.org NOT IN ('globex', 'umbra'))
+  ```
+
+  If only one table has such fields, you can also put it last:
+
+  ```sql
+  DELETE FROM docs WHERE id IN (
+    SELECT d.id FROM sales s JOIN stores t ON t.id = s.store_id
+    JOIN docs d ON d.id = s.doc_id
+    WHERE d.body.deep.org NOT IN ('globex', 'umbra'))
+  ```
+
+  Top-level fields and ordinary columns aren't affected.
 - **A table name or alias in another case than in `FROM` isn't recognized. A `DELETE` can
   then remove every row** (not new: measured in v1.52.0 to v1.62.23; a fix is planned).
   Upper and lower case count. After `FROM orders o`, `O.status` and `Orders.status` have no
@@ -800,6 +838,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     row.
   - `DROP INDEX USERS_EMAIL ON users` says that the index was dropped, but `users_email` is
     still there.
+  - In a condition, it has the same effect as a misspelled column name:
+    `DELETE FROM users WHERE Email IS NULL` deletes every row. See the entry "A misspelled
+    column name can match every row".
 
   The same is true for document collections and their fields. **Write every name exactly as
   you created it.** To repair a `UNIQUE` index:
