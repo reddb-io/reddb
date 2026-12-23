@@ -17,7 +17,10 @@ pub(crate) fn handle_log_append(
     if crate::runtime::is_system_schema_name(collection) {
         return json_response(403, err("system schema is read-only"));
     }
-    if let Err(error) = runtime.check_write(WriteKind::Dml) {
+    if let Err(error) = runtime
+        .check_direct_write()
+        .and_then(|()| runtime.check_write(WriteKind::Dml))
+    {
         return runtime_error(&error);
     }
     handle_log_append_with_store(runtime.db().store(), collection, body)
@@ -139,7 +142,10 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     if crate::runtime::is_system_schema_name(collection) {
         return json_response(403, err("system schema is read-only"));
     }
-    if let Err(error) = runtime.check_write(WriteKind::Dml) {
+    if let Err(error) = runtime
+        .check_direct_write()
+        .and_then(|()| runtime.check_write(WriteKind::Dml))
+    {
         return runtime_error(&error);
     }
     let log = get_or_create_log(runtime, collection);
