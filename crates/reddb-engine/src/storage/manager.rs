@@ -2206,35 +2206,37 @@ impl SegmentManager {
 
     /// Resolve a physical graph node reference without cloning historical payloads.
     /// This deliberately ignores MVCC: callers must authorize the visible logical
-    /// node separately. The callback bounds every segment probe, including misses.
+    /// node separately. The callback bounds every segment probe, including misses,
+    /// and the read of a node that a checkpoint left only on disk.
     #[doc(hidden)]
     pub fn graph_node_logical_id(
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Option<EntityId> {
+    ) -> Result<Option<EntityId>, crate::storage::error::StoreError> {
+        let identity = |entity: &UnifiedEntity| {
+            matches!(entity.kind, EntityKind::GraphNode(_)).then(|| entity.logical_id())
+        };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = growing_arc.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
+        for segment in self.sealed.read().iter() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let segment = segment.read();
-            if let Some(entity) = segment.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = segment.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        None
+        if !self.has_backing() || !before_segment() {
+            return Ok(None);
+        }
+        Ok(self.try_get(id, usize::MAX)?.as_ref().and_then(identity))
     }
 
     /// Pin the source inventory across sealing/consolidation. Consumers hydrate

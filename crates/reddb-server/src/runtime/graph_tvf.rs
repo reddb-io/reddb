@@ -954,7 +954,7 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
                 };
                 let identity = manager.graph_node_logical_id(EntityId::new(physical), || {
                     super::function_budget::charge(1).is_ok()
-                });
+                })?;
                 // A stopped probe must propagate the sticky budget error.
                 super::function_budget::charge(0)?;
                 if let Some(identity) = identity {
