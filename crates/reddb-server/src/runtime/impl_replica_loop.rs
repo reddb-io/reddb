@@ -3295,6 +3295,187 @@ mod tests {
         .expect("rebootstrap notice must be deferred");
         assert!(deferred_rb.0.needs_rebootstrap);
     }
+
+    /// B-749. An older fault could leave two open versions of one row.
+    #[test]
+    fn a_row_that_was_visible_twice_stays_repaired() {
+        use crate::replication::ReplicationConfig;
+        use crate::runtime::execution_context::{
+            clear_current_connection_id, set_current_connection_id,
+        };
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        use std::path::Path;
+
+        fn open(path: &Path, replication: ReplicationConfig) -> RedDBRuntime {
+            let profile = crate::StorageDeployPreset::PrimaryReplicaSmall.selection();
+            let options = RedDBOptions::persistent(path)
+                .with_storage_profile(profile)
+                .expect("profile")
+                .with_replication(replication);
+            RedDBRuntime::with_options(options).expect("runtime")
+        }
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir(to).expect("folder");
+            for entry in std::fs::read_dir(from).expect("read") {
+                let entry = entry.expect("entry");
+                let target = to.join(entry.file_name());
+                if entry.file_type().expect("type").is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).expect("copy");
+                }
+            }
+        }
+        let numbers = |runtime: &RedDBRuntime, sql: &str| -> Vec<Vec<String>> {
+            let result = runtime.execute_query(sql).expect(sql).result;
+            let mut rows: Vec<Vec<String>> = result
+                .records
+                .iter()
+                .map(|row| {
+                    let columns = result.columns.iter();
+                    columns.map(|name| format!("{:?}", row.get(name))).collect()
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        const ALL: &str = "SELECT id, n FROM notes";
+
+        let directory = tempfile::tempdir().expect("directory");
+        let folder = directory.path().join("replica");
+        std::fs::create_dir(&folder).expect("folder");
+        let primary = open(
+            &directory.path().join("primary.rdb"),
+            ReplicationConfig::primary(),
+        );
+        let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
+        let position = std::cell::Cell::new(0);
+        let follow = |replica: &RedDBRuntime, sql: &str| {
+            primary.execute_query(sql).expect(sql);
+            let applier = LogicalChangeApplier::new(position.get());
+            let log = primary.primary_replication().expect("primary");
+            for (_, bytes) in log.wal_buffer.read_since(position.get(), usize::MAX) {
+                let change = ChangeRecord::decode(&bytes).expect("record");
+                applier
+                    .apply(&replica.db(), &change, ApplyMode::Replica)
+                    .expect("apply");
+                sync_replicated_change_aux_state(replica, &change);
+            }
+            position.set(applier.last_applied_lsn());
+        };
+        let same = |replica: &RedDBRuntime, when: &str| {
+            let mut questions = vec![ALL.to_string(), "SELECT COUNT(*) FROM notes".to_string()];
+            questions.extend((1..=6).map(|id| format!("SELECT id, n FROM notes WHERE id = {id}")));
+            questions.extend(
+                [10, 11, 12, 20, 21, 22, 30, 33, 40, 50, 51, 52]
+                    .map(|n| format!("SELECT id, n FROM notes WHERE n = {n}")),
+            );
+            for sql in questions {
+                assert_eq!(
+                    numbers(replica, &sql),
+                    numbers(&primary, &sql),
+                    "{when}: {sql}"
+                );
+            }
+        };
+        for sql in [
+            "CREATE TABLE notes (id INT PRIMARY KEY, n INT)",
+            "CREATE INDEX by_n ON notes (n)",
+            "INSERT INTO notes (id, n) VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)",
+            "UPDATE notes SET n = 11 WHERE id = 1",
+            "UPDATE notes SET n = 21 WHERE id = 2",
+            "UPDATE notes SET n = 22 WHERE id = 2",
+            // The same key again, but another row.
+            "DELETE FROM notes WHERE id = 3",
+            "INSERT INTO notes (id, n) VALUES (3, 33)",
+        ] {
+            follow(&replica, sql);
+        }
+        same(&replica, "before");
+
+        // Open the first version of row 1 and the middle one of row 2 again.
+        let store = replica.db().store();
+        let manager = store.get_collection("notes").expect("notes");
+        let number = |version: &crate::storage::UnifiedEntity| {
+            let row = version.data.as_row().expect("row");
+            row.get_field("n").cloned()
+        };
+        for n in [10, 21] {
+            let mut version = manager
+                .query_all(|version| number(version) == Some(reddb_types::Value::Integer(n)))
+                .pop()
+                .expect("old version");
+            assert_ne!(version.xmax, 0);
+            version.set_xmax(0);
+            manager.update(version.clone()).expect("open again");
+            store
+                .persist_entities_to_pager("notes", &[version])
+                .expect("persist");
+        }
+        drop((manager, store));
+        drop(replica);
+        let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
+        assert_eq!(numbers(&replica, ALL).len(), 7, "two rows are doubled");
+
+        // A running snapshot keeps its answer, also for the repaired rows.
+        let reader = |sql: &str| {
+            set_current_connection_id(77);
+            let answer = numbers(&replica, sql);
+            clear_current_connection_id();
+            answer
+        };
+        reader("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let before = reader(ALL);
+        assert_eq!(before.len(), 7);
+        follow(&replica, "UPDATE notes SET n = 51 WHERE id = 5");
+        assert_eq!(reader(ALL), before);
+        reader("COMMIT");
+        same(&replica, "repaired");
+
+        // A kill: the files as they are now, without a stop.
+        let killed = directory.path().join("killed");
+        copy_tree(&folder, &killed);
+        drop(replica);
+        let promoted = directory.path().join("promoted");
+        copy_tree(&killed, &promoted);
+        let reached = position.get();
+        for (when, folder) in [("after a stop", &folder), ("after a kill", &killed)] {
+            let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
+            let left = replica
+                .db()
+                .store()
+                .try_superseded_open_versions("notes", |_| false)
+                .expect("read");
+            assert!(left.is_empty(), "{when}: {left:?}");
+            if when == "after a stop" {
+                same(&replica, when);
+                ROW_VERSION_WALKS.with(|walks| walks.set(0));
+                follow(&replica, "UPDATE notes SET n = 52 WHERE id = 5");
+                assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 0);
+                same(&replica, "the next update");
+            } else {
+                // It missed the last update, and gets it now.
+                let now = position.replace(reached);
+                follow(&replica, "UPDATE notes SET n = 41 WHERE id = 4");
+                assert!(position.get() > now);
+                same(&replica, when);
+            }
+        }
+
+        let promoted = open(&promoted.join("data.rdb"), ReplicationConfig::primary());
+        assert_eq!(numbers(&promoted, ALL).len(), 5);
+        assert_eq!(
+            numbers(&promoted, "SELECT id FROM notes WHERE n = 10").len(),
+            0
+        );
+        for id in 1..=5 {
+            let update = format!("UPDATE notes SET n = n + 100 WHERE id = {id}");
+            promoted.execute_query(&update).expect("update");
+        }
+        let count = numbers(&promoted, "SELECT COUNT(*) AS n FROM notes WHERE n > 100");
+        assert!(format!("{count:?}").contains("Integer(5)"), "{count:?}");
+        assert_eq!(numbers(&promoted, ALL).len(), 5);
+    }
 }
 
 impl RedDBRuntime {
