@@ -168,25 +168,25 @@ collisions.
 
 ## Identifier vs. data case rule
 
-RQL folds the case of **identifiers** — collection names, column names, and
-keywords — but never touches **your JSON body keys**. Body keys are user data
-and are matched **exactly**, byte for byte, everywhere they are written or read
-([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
+At the moment, upper and lower case count in all **names**: collection names, column names
+and the keys of your JSON documents. Body keys are matched **exactly**, byte for byte, everywhere they are
+written or read ([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
+Only keywords can be written either way, such as `SELECT` and `select`.
 
 ```sql
--- Identifier folding: these three name the same collection.
-INSERT INTO events   DOCUMENT VALUES ({"UserId": 7});
-INSERT INTO Events   DOCUMENT VALUES ({"UserId": 8});
-INSERT INTO EVENTS   DOCUMENT VALUES ({"UserId": 9});
+-- These are two different collections. The second INSERT creates `Events`.
+INSERT INTO events DOCUMENT VALUES ({"UserId": 7})
+INSERT INTO Events DOCUMENT VALUES ({"UserId": 8})
 
--- Body-key exactness: `UserId` and `userid` are DIFFERENT fields.
-SELECT UserId FROM events;   -- reads the body key `UserId`
-SELECT userid FROM events;   -- reads the (absent) body key `userid` → empty
+-- `UserId` and `userid` are different fields.
+SELECT UserId FROM events   -- returns 7
+SELECT userid FROM events   -- returns NULL
 ```
 
-The practical hazard is a typo'd projection (`userid` vs `UserId`) silently
-returning nothing rather than erroring — the schemaless model cannot know which
-spelling you meant. Keep body-key casing consistent in your writes and reads.
+A wrong case gives no error in these statements. An `INSERT` goes into a new collection, and
+a field comes back empty. Write every name the same way everywhere. This is also important
+for a table name in front of a field, see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ## Querying Documents
 
