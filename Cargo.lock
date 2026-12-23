@@ -3043,6 +3043,7 @@ dependencies = [
  "libc",
  "lru",
  "lz4_flex",
+ "memchr",
  "parking_lot",
  "proptest",
  "prost",
