@@ -141,6 +141,9 @@ Install or inspect a systemd unit.
 red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb]
 ```
 
+`install` starts the service. If it already runs, `install` restarts it with the new options, which
+closes its connections. It reports success only after the server has been running for 5 seconds.
+
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--binary` | | `/usr/local/bin/red` | Path to the `red` binary |
