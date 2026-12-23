@@ -663,7 +663,7 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
         let last = text.lines().last().unwrap_or_default();
         assert_eq!(
             last.contains("has no table definitions")
-                && last.contains("policies: notes. Add them before you give users access"),
+                && last.contains("policies: more, notes. Add them before you give users access"),
             flags.is_empty(),
             "{text}"
         );
