@@ -159,6 +159,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets:
       - reddb_certificate
@@ -235,6 +236,7 @@ volume = total data loss unless you have a [backup](../operations/backup.md).
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -254,6 +256,7 @@ Names the secret bindings. Each named secret in this list is mounted at
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -392,6 +395,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
 
@@ -408,6 +412,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
     depends_on:

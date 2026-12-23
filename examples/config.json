@@ -82,9 +82,7 @@
     }
   },
   "auth": {
-    "enabled": false,
     "session_ttl_secs": 3600,
-    "require_auth": false,
     "vault_enabled": false
   },
   "query": {

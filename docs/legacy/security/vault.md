@@ -268,7 +268,10 @@ For first boot, select presets with `REDDB_BOOTSTRAP_PRESET` (`simple`,
 `production`, `regulated`, or `cloud`). The legacy `REDDB_PRESET` name is
 still accepted when `REDDB_BOOTSTRAP_PRESET` is unset. `production` and
 `cloud` enable auth, require-auth, and vault unless `REDDB_NO_AUTH=true`
-or `--no-auth` is present.
+or `--no-auth` is present. `regulated` doesn't turn on the login.
+
+Start an existing database with the same login options every time:
+`--vault --require-auth`.
 
 ### Rotation without restart
 
@@ -727,7 +730,7 @@ mechanism the platform offers, and use `*_FILE` whenever possible.
       }
     ],
     "command": [
-      "server", "--path=/data/data.rdb", "--vault",
+      "server", "--path=/data/data.rdb", "--vault", "--require-auth",
       "--http-bind=0.0.0.0:5000"
     ]
   }]
@@ -748,7 +751,7 @@ build:
   build: []
   post-build: []
 run:
-  command: server --path /data/data.rdb --vault --http-bind 0.0.0.0:5000
+  command: server --path /data/data.rdb --vault --require-auth --http-bind 0.0.0.0:5000
   network:
     port: 5000
   env:
@@ -792,7 +795,7 @@ gcloud run deploy reddb \
   --service-account=reddb-runtime@PROJECT.iam.gserviceaccount.com \
   --update-secrets=REDDB_CERTIFICATE=reddb-certificate:latest \
   --command=server \
-  --args=--path=/data/data.rdb,--vault,--http-bind=0.0.0.0:5000
+  --args=--path=/data/data.rdb,--vault,--require-auth,--http-bind=0.0.0.0:5000
 ```
 
 The runtime service account needs `roles/secretmanager.secretAccessor`.
@@ -924,7 +927,7 @@ job "reddb" {
       driver = "docker"
       config {
         image = "ghcr.io/reddb-io/reddb:latest"
-        args  = ["server", "--path", "/data/data.rdb", "--vault",
+        args  = ["server", "--path", "/data/data.rdb", "--vault", "--require-auth",
                  "--http-bind", "0.0.0.0:5000"]
       }
       template {
@@ -965,7 +968,7 @@ doppler secrets set REDDB_CERTIFICATE="4b7d1e2c..." \
   --project reddb --config prd
 
 # In your container's entrypoint:
-doppler run -- red server --path /data/data.rdb --vault \
+doppler run -- red server --path /data/data.rdb --vault --require-auth \
                           --http-bind 0.0.0.0:5000
 ```
 

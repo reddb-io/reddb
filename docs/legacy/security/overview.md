@@ -44,13 +44,14 @@ with `--vault` and `REDDB_VAULT_PASSPHRASE` before you create them.
 
 Production-style first boot can use all three explicitly, or use
 `--bootstrap-preset production` / `REDDB_BOOTSTRAP_PRESET=production`
-which enables them unless `--no-auth` is set.
+which enables them unless `--no-auth` is set. Start an existing database with the same login options every time:
+`--vault --require-auth`.
 
 The first-boot presets are `simple` (default, creates nothing), `production`
 (one policy-governed admin with an allow-all policy), `cloud` (a head admin
 plus a customer admin), and `regulated` (no admin; installs audit/evidence
 guardrails and enables query-audit infrastructure). `production` and `cloud`
-auto-enable auth and the vault. Every preset is policy-first — see
+auto-enable auth and the vault. `regulated` doesn't turn on the login. Every preset is policy-first — see
 [First Boot Contract](../deployment/first-boot.md#bootstrap-presets) for the
 per-preset behavior and credential flags.
 
