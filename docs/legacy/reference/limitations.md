@@ -68,6 +68,13 @@ RedDB v0.1 (Beta) has the following known limitations:
   table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
+- **The server can stop while several connections read at the same time**
+  (v1.62.21 to v1.62.23). It ends with `query buffer released once` in the log.
+  The cause is a wrong check in the memory accounting, not a memory error. It
+  depends on timing. With six connections that read without a pause, it happened
+  after about five minutes; under a lighter load it can take much longer. No known
+  setting avoids it. Until the fix, let a service manager start the server again,
+  such as systemd with `Restart=always`, or a container restart policy.
 - **A comparison with `NULL` can match every row** (measured in v1.62.23). In
   standard SQL, `n <> NULL` matches no row. In RedDB it matches every row that has
   a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`

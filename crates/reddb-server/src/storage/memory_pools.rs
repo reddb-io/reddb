@@ -24,7 +24,7 @@
 //! callbacks can reserve output while the sampler waits for their read locks.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
 /// Minimum resolved memory budget (`> 256 MiB`) required before enabling
@@ -61,14 +61,14 @@ fn current_query_buffer_stat_stripe() -> usize {
     }
 }
 
+/// Query-buffer bytes counted by the threads of one stripe. A buffer can be
+/// charged on one stripe and released on another. Both counters only grow, and
+/// wrap, so that a reader can compare all releases with all charges.
 #[repr(align(128))]
-#[derive(Debug)]
-struct PaddedAtomicI64(AtomicI64);
-
-impl PaddedAtomicI64 {
-    const fn new(value: i64) -> Self {
-        Self(AtomicI64::new(value))
-    }
+#[derive(Debug, Default)]
+struct QueryBufferStripe {
+    charged: AtomicU64,
+    released: AtomicU64,
 }
 
 /// Per-thread batched accounting slack (`1 MiB`, `Wave 5F-A / M-12B`).
@@ -179,15 +179,20 @@ impl QueryBufferLeaseLedger {
     }
 
     #[inline]
-    fn return_lease_bytes(&self, bytes: u64) {
+    fn return_query_buffer_bytes(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let prev_committed = self.committed.fetch_sub(bytes, Ordering::Release);
         debug_assert!(
             prev_committed >= bytes,
-            "admission committed ledger underflow on TLS lease return"
+            "admission committed ledger underflow on query buffer release"
         );
+        if prev_committed < bytes {
+            // A wrapped ledger looks full and would refuse every later query.
+            self.committed
+                .fetch_add(bytes - prev_committed, Ordering::Release);
+        }
     }
 }
 
@@ -262,7 +267,7 @@ impl QueryBufferTlsLease {
     fn drain(&mut self) {
         if let Some(ledger) = self.ledger.take() {
             let rem = std::mem::take(&mut self.remaining);
-            ledger.return_lease_bytes(rem);
+            ledger.return_query_buffer_bytes(rem);
         } else {
             self.remaining = 0;
         }
@@ -687,11 +692,13 @@ pub struct MemoryAccounting {
     // Soft working-set targets only. Admission always uses the original budget.
     working_set_quarters: PaddedAtomicU64,
     used_bytes: [PaddedAtomicU64; MEMORY_POOL_COUNT],
-    /// Thread-striped signed deltas for owned `QueryBuffers` reservations
+    /// Thread-striped counters for owned `QueryBuffers` reservations
     /// (`B-105`), keeping exact live byte accounting with zero cross-core
     /// atomic contention across concurrent point-read workers. Heap-boxed to
     /// keep `MemoryAccounting::from_shares` stack footprint minimal.
-    query_buffer_used_stripes: Box<[PaddedAtomicI64]>,
+    query_buffer_stripes: Box<[QueryBufferStripe]>,
+    /// Largest number of query-buffer bytes seen released without a charge.
+    query_buffer_over_released_bytes: AtomicU64,
     admissions_denied: PaddedAtomicU64,
     pressure_reclamations_triggered: PaddedAtomicU64,
     pressure_bytes_reclaimed: PaddedAtomicU64,
@@ -761,10 +768,11 @@ impl MemoryAccounting {
             governor_borrowing_paused: AtomicBool::new(false),
             working_set_quarters: PaddedAtomicU64::new(4),
             used_bytes: std::array::from_fn(|_| PaddedAtomicU64::new(0)),
-            query_buffer_used_stripes: (0..QUERY_BUFFER_STAT_STRIPES)
-                .map(|_| PaddedAtomicI64::new(0))
+            query_buffer_stripes: (0..QUERY_BUFFER_STAT_STRIPES)
+                .map(|_| QueryBufferStripe::default())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            query_buffer_over_released_bytes: AtomicU64::new(0),
             admissions_denied: PaddedAtomicU64::new(0),
             pressure_reclamations_triggered: PaddedAtomicU64::new(0),
             pressure_bytes_reclaimed: PaddedAtomicU64::new(0),
@@ -1369,35 +1377,60 @@ impl MemoryAccounting {
         budget.saturating_sub(committed) >= budget / 4
     }
 
+    /// Live query-buffer bytes. The stripes are read one after the other while
+    /// other threads change them, so a buffer that moves between threads can be
+    /// missed or make the sum negative for a moment. Report that as zero.
     #[inline]
-    fn query_buffer_striped_sum(&self) -> i128 {
-        let mut sum = 0i128;
-        for stripe in &self.query_buffer_used_stripes {
-            sum += i128::from(stripe.0.load(Ordering::Relaxed));
+    fn query_buffer_live_bytes(&self) -> u64 {
+        let live = self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
+            sum.wrapping_add(stripe.charged.load(Ordering::Relaxed))
+                .wrapping_sub(stripe.released.load(Ordering::Relaxed))
+        });
+        u64::try_from(live as i64).unwrap_or(0)
+    }
+
+    /// Find buffers that were released more than once, and report them without
+    /// stopping the server.
+    ///
+    /// Reads every release before the first charge. A buffer is charged before
+    /// it is released, so the charge of every release seen here is seen as well.
+    /// More released than charged bytes is therefore an ownership bug, never the
+    /// effect of reading the stripes while other threads change them.
+    fn check_query_buffer_releases(&self) {
+        let sum = |counter: fn(&QueryBufferStripe) -> &AtomicU64| {
+            self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
+                sum.wrapping_add(counter(stripe).load(Ordering::Acquire))
+            })
+        };
+        let released = sum(|stripe| &stripe.released);
+        let charged = sum(|stripe| &stripe.charged);
+        if let Ok(excess @ 1..) = u64::try_from(released.wrapping_sub(charged) as i64) {
+            let before = self
+                .query_buffer_over_released_bytes
+                .fetch_max(excess, Ordering::Relaxed);
+            // One line each time the size doubles, not one for every reader.
+            if excess.checked_ilog2() > before.checked_ilog2() {
+                tracing::error!(
+                    over_released_bytes = excess,
+                    "query memory was released more than once; reported usage is too low"
+                );
+            }
         }
-        sum
     }
 
     #[inline]
     fn record_query_buffer_charge(&self, bytes: u64) {
-        let delta = i64::try_from(bytes).expect("query buffer charge fits i64");
-        self.query_buffer_used_stripes[current_query_buffer_stat_stripe()]
-            .0
-            .fetch_add(delta, Ordering::Relaxed);
+        self.query_buffer_stripes[current_query_buffer_stat_stripe()]
+            .charged
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// `Release` pairs with the `Acquire` in [`Self::check_query_buffer_releases`].
     #[inline]
     fn record_query_buffer_release(&self, bytes: u64) {
-        let delta = i64::try_from(bytes).expect("query buffer release fits i64");
-        let prev = self.query_buffer_used_stripes[current_query_buffer_stat_stripe()]
-            .0
-            .fetch_sub(delta, Ordering::Relaxed);
-        if prev < delta {
-            let total = i128::from(
-                self.used_bytes[MemoryPool::QueryBuffers.index()].load(Ordering::Relaxed),
-            ) + self.query_buffer_striped_sum();
-            assert!(total >= 0, "query buffer released once");
-        }
+        self.query_buffer_stripes[current_query_buffer_stat_stripe()]
+            .released
+            .fetch_add(bytes, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1539,7 +1572,8 @@ impl MemoryAccounting {
     }
 
     /// Owned buffers must be charged once and released once. A mismatch is an
-    /// ownership bug, not a sampled counter that can safely saturate.
+    /// ownership bug, not a sampled counter that can safely saturate: readers of
+    /// the total count and log it, see [`Self::check_query_buffer_releases`].
     #[inline]
     pub(crate) fn release_query_buffer(&self, bytes: u64) {
         if bytes == 0 {
@@ -1581,25 +1615,17 @@ impl MemoryAccounting {
                 cell.borrow_mut().drain_if_matching(self.accounting_id);
             });
         }
-        let prev_committed = self
-            .admission_committed_bytes
-            .fetch_sub(bytes, Ordering::Release);
-        debug_assert!(
-            prev_committed >= bytes,
-            "admission committed ledger underflow on query buffer release"
-        );
+        self.admission_committed_bytes
+            .0
+            .return_query_buffer_bytes(bytes);
     }
 
     /// This pool's live usage.
     pub fn used_bytes(&self, pool: MemoryPool) -> u64 {
         let base = self.used_bytes[pool.index()].load(Ordering::Relaxed);
         if pool == MemoryPool::QueryBuffers {
-            let striped = self.query_buffer_striped_sum();
-            if striped >= 0 {
-                base.saturating_add(striped as u64)
-            } else {
-                base.saturating_sub(striped.unsigned_abs() as u64)
-            }
+            self.check_query_buffer_releases();
+            base.saturating_add(self.query_buffer_live_bytes())
         } else {
             base
         }
@@ -2297,6 +2323,70 @@ mod tests {
         assert_eq!(tight.elastic_accel_bytes(), 0);
         assert_eq!(tight.admission_committed_bytes.load(Ordering::Acquire), 0);
         assert_eq!(tight.total_used_bytes(), 0);
+    }
+
+    #[test]
+    fn b380_buffers_moving_between_threads_are_not_double_releases() {
+        let accounting = Arc::new(MemoryAccounting::new(
+            budget(1024 * 1024 * 1024),
+            DeployProfile::Cluster,
+        ));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            // One thread charges every buffer, the other one releases it once.
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<u64>(0);
+            let charging = Arc::clone(&accounting);
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..200_000 {
+                    assert!(charging.try_charge_query_buffer(64 * 1024));
+                    if sender.send(64 * 1024).is_err() {
+                        break;
+                    }
+                }
+            }));
+            let releasing = Arc::clone(&accounting);
+            workers.push(std::thread::spawn(move || {
+                for bytes in receiver {
+                    releasing.release_query_buffer(bytes);
+                }
+            }));
+        }
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            accounting.used_bytes(MemoryPool::QueryBuffers);
+        }
+        for worker in workers {
+            worker.join().expect("every buffer was released once");
+        }
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(
+            accounting
+                .query_buffer_over_released_bytes
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            accounting.admission_committed_bytes.load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn b380_double_release_is_counted_and_does_not_stop_the_server() {
+        let accounting = MemoryAccounting::new(budget(1024 * 1024 * 1024), DeployProfile::Cluster);
+        let over_released = || {
+            accounting
+                .query_buffer_over_released_bytes
+                .load(Ordering::Relaxed)
+        };
+        accounting.record_query_buffer_charge(4096);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 4096);
+        accounting.record_query_buffer_release(4096);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(over_released(), 0);
+
+        accounting.record_query_buffer_release(4096);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(over_released(), 4096);
     }
 
     #[test]
