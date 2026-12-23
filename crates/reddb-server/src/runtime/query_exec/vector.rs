@@ -415,6 +415,84 @@ pub(crate) fn runtime_vector_matches(
                     stats.mode_executed = "exact".to_string();
                 }
 
+                // Compare one row at full precision. The copy only finds
+                // candidates: visibility, policies and filters are checked here.
+                let mut compare = |id: EntityId,
+                                   top: &mut VectorTopK,
+                                   stats: &mut VectorQueryStats|
+                 -> RedDBResult<VectorCandidate> {
+                    stats.candidates_examined += 1;
+                    let visible = |entity: &UnifiedEntity| {
+                        (snapshot.is_some() || entity.xmax == 0)
+                            && crate::runtime::impl_core::entity_visible_with_context(
+                                snapshot.as_ref(),
+                                entity,
+                            )
+                    };
+                    let mut rank = |entity: &UnifiedEntity| {
+                        let EntityData::Vector(data) = &entity.data else {
+                            return;
+                        };
+                        if data.dense.len() != vector.len() {
+                            return;
+                        }
+                        stats.exact_distance_evaluations += 1;
+                        reranked += 1;
+                        let distance = prepared_query.distance(&data.dense);
+                        let score = score_of(distance);
+                        if query.threshold.is_some_and(|threshold| match metric {
+                            DistanceMetric::L2 => distance > threshold,
+                            DistanceMetric::Cosine | DistanceMetric::InnerProduct => {
+                                score < threshold
+                            }
+                        }) {
+                            return;
+                        }
+                        top.consider(entity, score, distance);
+                    };
+                    if !rls_enabled {
+                        let outcome = visit_vector_candidate(
+                            &manager,
+                            id,
+                            filter.as_ref(),
+                            visible,
+                            &mut rank,
+                        )?;
+                        match outcome {
+                            VectorCandidate::Visited => {}
+                            VectorCandidate::NotVisible => stats.visibility_rejected += 1,
+                            VectorCandidate::Filtered => stats.metadata_rejected += 1,
+                        }
+                        return Ok(outcome);
+                    }
+                    // Row policies can run arbitrary reads, so evaluate them on
+                    // an owned copy outside the segment lock.
+                    let row =
+                        db.store()
+                            .try_get_with_metadata(&query.collection, id, usize::MAX)?;
+                    let Some((entity, metadata)) = row.filter(|(entity, _)| visible(entity)) else {
+                        stats.visibility_rejected += 1;
+                        return Ok(VectorCandidate::NotVisible);
+                    };
+                    if !runtime.search_entity_rls_allowed_with_metadata(
+                        &query.collection,
+                        &entity,
+                        Some(metadata.as_ref()),
+                        &mut rls_cache,
+                    ) {
+                        stats.rls_rejected += 1;
+                        return Ok(VectorCandidate::Filtered);
+                    }
+                    if filter.as_ref().is_some_and(|filter| {
+                        !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
+                    }) {
+                        stats.metadata_rejected += 1;
+                        return Ok(VectorCandidate::Filtered);
+                    }
+                    rank(&entity);
+                    Ok(VectorCandidate::Visited)
+                };
+
                 // Visit the nearest candidates first, in batches, instead of
                 // sorting all of them. Results do not depend on the visit order:
                 // `VectorTopK` ranks by exact score, then entity ID.
@@ -501,82 +579,10 @@ pub(crate) fn runtime_vector_matches(
                             continue;
                         }
                         examined += 1;
-                        stats.candidates_examined += 1;
-                        let visible = |entity: &UnifiedEntity| {
-                            (snapshot.is_some() || entity.xmax == 0)
-                                && crate::runtime::impl_core::entity_visible_with_context(
-                                    snapshot.as_ref(),
-                                    entity,
-                                )
-                        };
-                        let mut rank = |entity: &UnifiedEntity| {
-                            let EntityData::Vector(data) = &entity.data else {
-                                return;
-                            };
-                            if data.dense.len() != vector.len() {
-                                return;
-                            }
-                            stats.exact_distance_evaluations += 1;
-                            reranked += 1;
-                            let distance = prepared_query.distance(&data.dense);
-                            let score = score_of(distance);
-                            if query.threshold.is_some_and(|threshold| match metric {
-                                DistanceMetric::L2 => distance > threshold,
-                                DistanceMetric::Cosine | DistanceMetric::InnerProduct => {
-                                    score < threshold
-                                }
-                            }) {
-                                return;
-                            }
-                            top.consider(entity, score, distance);
-                        };
-                        if !rls_enabled {
-                            match visit_vector_candidate(
-                                &manager,
-                                cand.entity_id,
-                                filter.as_ref(),
-                                visible,
-                                &mut rank,
-                            )? {
-                                VectorCandidate::Visited => {
-                                    rerank_left = rerank_left.map(|left| left - 1);
-                                }
-                                VectorCandidate::NotVisible => stats.visibility_rejected += 1,
-                                VectorCandidate::Filtered => stats.metadata_rejected += 1,
-                            }
-                            continue;
+                        if let VectorCandidate::Visited = compare(cand.entity_id, &mut top, stats)?
+                        {
+                            rerank_left = rerank_left.map(|left| left - 1);
                         }
-                        // Row policies can run arbitrary reads, so evaluate them on
-                        // an owned copy outside the segment lock.
-                        let Some((entity, metadata)) = db.store().try_get_with_metadata(
-                            &query.collection,
-                            cand.entity_id,
-                            usize::MAX,
-                        )?
-                        else {
-                            stats.visibility_rejected += 1;
-                            continue;
-                        };
-                        if !visible(&entity) {
-                            stats.visibility_rejected += 1;
-                            continue;
-                        }
-                        if !runtime.search_entity_rls_allowed_with_metadata(
-                            &query.collection,
-                            &entity,
-                            Some(metadata.as_ref()),
-                            &mut rls_cache,
-                        ) {
-                            stats.rls_rejected += 1;
-                            continue;
-                        }
-                        if filter.as_ref().is_some_and(|filter| {
-                            !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
-                        }) {
-                            stats.metadata_rejected += 1;
-                            continue;
-                        }
-                        rank(&entity);
                     }
                     if rerank_left == Some(0) {
                         break;
