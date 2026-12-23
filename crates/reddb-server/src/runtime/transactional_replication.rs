@@ -1596,6 +1596,8 @@ impl RedDBRuntime {
                 .lock()
                 .remove(&outbox.last_lsn);
             self.inner.pending_outbox_cv.notify_all();
+            // A later writer may have left its durable record to this one.
+            let _ = self.publish_ready_outboxes_fast();
             return Err(RedDBError::Internal(error.to_string()));
         }
         if !outbox.retired_deletes.is_empty() {
@@ -1756,8 +1758,14 @@ impl RedDBRuntime {
         if target_lsn == 0 {
             return;
         }
+        let store = self.inner.db.snapshot().store();
         let mut guard = self.inner.pending_outbox_lsns.lock();
         while guard.first().is_some_and(|&min| min <= target_lsn) {
+            // The earlier writer can need this fence to finish, so its holder
+            // must not wait. That writer then publishes both records in order.
+            if store.vault_publication_lock.is_owned_by_current_thread() {
+                return;
+            }
             self.inner.pending_outbox_cv.wait(&mut guard);
         }
     }
@@ -2002,6 +2010,8 @@ impl RedDBRuntime {
                 );
                 self.inner.pending_outbox_lsns.lock().remove(&last);
                 self.inner.pending_outbox_cv.notify_all();
+                // A later writer may have left its durable record to this one.
+                let _ = self.publish_ready_outboxes_fast();
                 return Err(RedDBError::Internal(error.to_string()));
             }
             if !retired_deletes.is_empty() {
@@ -2811,13 +2821,36 @@ mod receipt_tests {
         .unwrap()
     }
 
+    fn b406_published(rt: &RedDBRuntime, since: u64) -> Vec<u64> {
+        let primary = rt.primary_replication().unwrap();
+        primary.sync_durable_projections().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let records = spool.read_since(since, 10).unwrap();
+        records.iter().map(|(lsn, _)| *lsn).collect()
+    }
+
+    fn b406_copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                b406_copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     /// B-406: the holder of the publication fence waited for an earlier
     /// record, whose writer needed that fence to finish it.
     #[test]
     fn a_fence_holder_leaves_its_record_to_the_earlier_writer() {
         for earlier_fails in [false, true] {
             let directory = tempfile::tempdir().unwrap();
-            let rt = b406_open_primary(&directory.path().join("fence.rdb"));
+            let files = directory.path().join("primary");
+            std::fs::create_dir(&files).unwrap();
+            let rt = b406_open_primary(&files.join("fence.rdb"));
             rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
             let primary = rt.primary_replication().unwrap();
             let store = rt.db().store();
@@ -2839,13 +2872,22 @@ mod receipt_tests {
                 let store = later.db().store();
                 let _fence = store.vault_publication_lock.lock();
                 let id = store.next_entity_id().raw();
-                done.send(later.cdc_emit(ChangeOperation::Delete, "items", id, "table"))
+                done.send(later.with_commit_lsn(|| {
+                    later.cdc_emit(ChangeOperation::Delete, "items", id, "table")
+                }))
             });
-            finished
+            let (written, wait_for) = finished
                 .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the fence holder waits for the earlier record")
-                .unwrap();
+                .expect("the fence holder waits for the earlier record");
+            written.unwrap();
             assert_eq!(primary.current_logical_lsn(), base, "published too early");
+            assert_eq!(wait_for, base + 2, "a replica must have the own record");
+
+            // The process dies now: both records are on disk, without a gap.
+            let crashed = directory.path().join("crashed");
+            b406_copy(&files, &crashed);
+            let restarted = b406_open_primary(&crashed.join("fence.rdb"));
+            assert_eq!(b406_published(&restarted, base), [base + 1, base + 2]);
 
             if earlier_fails {
                 rt.abort_staged_primary_outbox(earlier, "injected");
@@ -2853,21 +2895,52 @@ mod receipt_tests {
                 rt.complete_staged_primary_outbox_with_rollback(earlier, || {})
                     .unwrap();
             }
-            primary.sync_durable_projections().unwrap();
-            let spool = primary.logical_wal_spool.as_ref().unwrap();
-            let published: Vec<u64> = spool
-                .read_since(base, 10)
-                .unwrap()
-                .iter()
-                .map(|(lsn, _)| *lsn)
-                .collect();
-            let expected: &[u64] = if earlier_fails {
-                &[base + 2]
-            } else {
-                &[base + 1, base + 2]
-            };
-            assert_eq!(published, expected);
+            let published = b406_published(&rt, base);
+            assert_eq!(published.last(), Some(&(base + 2)));
+            assert_eq!(published.first() == Some(&(base + 1)), !earlier_fails);
         }
+    }
+
+    /// B-406: a write that fails after it got its number leaves that number
+    /// unused. Nobody else may wait for a replica to reach it.
+    #[test]
+    fn a_number_that_was_never_used_does_not_hold_up_other_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("skipped.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let store = rt.db().store();
+        let (_, wait_for) = rt.with_commit_lsn(|| {
+            rt.execute_query("INSERT INTO items (id) VALUES (1)")
+                .unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let id = store.next_entity_id();
+                    let failing = rt
+                        .enqueue_autocommit_primary_outbox_with_actions(
+                            "items", id, "table", None, None,
+                        )
+                        .unwrap();
+                    rt.abort_staged_primary_outbox(failing, "injected");
+                });
+            });
+        });
+
+        let head = primary.current_logical_lsn();
+        let given_out = rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        assert_eq!(given_out, head + 1, "the failed write used no number");
+        primary.register_replica("replica".into());
+        primary.ack_replica_lsn("replica", head, head);
+        let limit = std::time::Duration::from_millis(200);
+        let outcome = |lsn| rt.await_replica_acks(lsn, 1, limit);
+        assert!(matches!(
+            outcome(wait_for),
+            crate::replication::AwaitOutcome::Reached(1)
+        ));
+        assert!(matches!(
+            outcome(given_out),
+            crate::replication::AwaitOutcome::TimedOut { .. }
+        ));
     }
 
     /// B-406: queue commands that hold the publication fence run next to
@@ -2900,6 +2973,10 @@ mod receipt_tests {
                     let run = |sql: String| rt.execute_query(&sql).expect(&sql);
                     let mut taken = Vec::new();
                     for number in 0..MESSAGES {
+                        // From here on, the next writers remove old records.
+                        // They need the fence for that before they finish.
+                        let primary = rt.primary_replication().unwrap();
+                        primary.sync_durable_projections().unwrap();
                         let id = worker * MESSAGES + number;
                         run(format!("QUEUE PUSH {queue} '{queue}-{id}'"));
                         run(format!("INSERT INTO items (id) VALUES ({id})"));

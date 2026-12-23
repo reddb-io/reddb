@@ -168,15 +168,18 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
         rows.push(input);
     }
 
-    match runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
-        collection: decoded.collection,
-        rows,
-        suppress_events: false,
-    }) {
+    let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
+            collection: decoded.collection,
+            rows,
+            suppress_events: false,
+        })
+    });
+    match result {
         Ok(outputs) => {
             let count = outputs.len() as u64;
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -261,10 +264,12 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
         rows.push(values);
     }
 
-    match runtime.create_rows_batch_columnar(collection, column_names, rows) {
+    let (result, post_lsn) = runtime
+        .with_commit_lsn(|| runtime.create_rows_batch_columnar(collection, column_names, rows));
+    match result {
         Ok(count) => {
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -329,10 +334,13 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
         rows.push(values);
     }
 
-    match runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows) {
+    let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows)
+    });
+    match result {
         Ok(count) => {
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -698,8 +706,10 @@ pub(crate) fn wire_param_value(
     }
 }
 
-fn enforce_wire_commit_policy_after_write(runtime: &RedDBRuntime) -> Result<(), Vec<u8>> {
-    let post_lsn = runtime.replication_commit_lsn();
+fn enforce_wire_commit_policy_after_write(
+    runtime: &RedDBRuntime,
+    post_lsn: u64,
+) -> Result<(), Vec<u8>> {
     runtime
         .enforce_commit_policy(post_lsn)
         .map(|_| ())
