@@ -566,7 +566,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_keyed_collection_name(&mut self) -> Result<String, ParseError> {
-        let name = self.collection_name_segment(true)?;
+        // `KV PUT k.a` stores in `K`, so `KV LIST k` must read the same one.
+        let name = if matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_)) {
+            self.collection_name_segment(false)?
+        } else {
+            self.collection_name_keyword()?
+        };
         self.finish_collection_name(name, false)
     }
 
