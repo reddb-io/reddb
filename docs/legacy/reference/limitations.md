@@ -291,6 +291,10 @@ RedDB v0.1 (Beta) has the following known limitations:
   Log in as a [user of the tenant](../security/multi-tenancy.md#users-of-a-tenant),
   or, on a server without login, write `WITHIN TENANT 'acme'` in front of each
   statement.
+- **A `GRANT` does not allow a `JOIN`** (measured in v1.62.23). A user who may read
+  every table still gets `403` for a `SELECT` with a `JOIN`, or from a view that
+  contains one. [Attach a policy](../security/permissions.md#allow-a-join) that
+  allows `select` on `database:*`. It opens no table.
 - A row policy written for one kind of data, such as `ON DOCUMENTS OF c` or
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no

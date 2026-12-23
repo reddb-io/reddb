@@ -269,11 +269,36 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON DATABASE main TO app, worker;
 GRANT SELECT ON DATABASE main TO reports;
 ```
 
-These grants cover reading all collections and changing the rows of tables. They
-don't cover adding documents, vectors or time-series points, `KV PUT`, queue
-commands, or commands such as `CREATE TABLE` and `SET CONFIG`. A user that runs
-those needs an access policy too. For writes, its resource is
-`collection:<name>`, and `queue:<name>` for a queue.
+These grants cover reading each collection and changing the rows of tables. They
+don't cover a [`JOIN`](#allow-a-join), adding documents, vectors or time-series
+points, `KV PUT`, queue commands, or commands such as `CREATE TABLE` and
+`SET CONFIG`. A user that runs those needs an access policy too. For writes, its
+resource is `collection:<name>`, and `queue:<name>` for a queue.
+
+### Allow a JOIN
+
+Once a server uses grants or policies, a `SELECT` with a `JOIN`, or from a view
+that contains one, needs `select` on `database:*`. No `GRANT` gives this right,
+not even `GRANT ALL ON DATABASE`, and without it the user gets `403`. Allow it
+with a policy:
+
+```sql
+CREATE POLICY 'joins' AS '{
+  "id": "joins",
+  "version": 1,
+  "statements": [
+    { "effect": "allow", "actions": ["select"], "resources": ["database:*"] }
+  ]
+}';
+ATTACH POLICY 'joins' TO USER app;
+```
+
+This policy opens no table. The user still needs the right to read every table in
+the `JOIN`. We tested this in v1.62.23 with a table that the user had no right to
+read and with one that a policy denied: `INNER`, `LEFT`, `RIGHT`, `FULL` and
+`CROSS` joins, views and rankings all refused it.
+
+The policy also lets the user run `ASK`, which sends requests to your AI provider.
 
 ## Resource naming
 
