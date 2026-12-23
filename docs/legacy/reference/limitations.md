@@ -94,6 +94,33 @@ when `id` has a `BTREE` or `UNIQUE` index.
   REFRESH MATERIALIZED VIEW paid_orders_now;
   ```
 
+- **After `ALTER TABLE ... ADD COLUMN`, restart the server before you use the new
+  column. Until then, a query can read it as `NULL`, `INSERT ... SELECT` stores that
+  `NULL`, and a `DELETE` can remove the wrong rows** (measured in v1.62.23, not fixed in
+  v1.62.24). There is no error. v1.52.0 doesn't have this problem. The row itself is
+  stored right:
+
+  ```sql
+  ALTER TABLE users ADD COLUMN phone TEXT;
+  INSERT INTO users (id, name, phone) VALUES (5, 'Ana', '555-0100');
+  SELECT id, phone FROM users WHERE id > 4;   -- phone is NULL
+  ```
+
+  It happens to rows inserted after `ADD COLUMN`, when the `SELECT` names its columns
+  and has a `WHERE`. `SELECT *`, a `SELECT` without `WHERE`, and `WHERE id = 5` show the
+  value. `ORDER BY phone` also sorts wrongly, so this statement removed the wrong row in
+  8 of our 12 tests:
+
+  ```sql
+  DELETE FROM users WHERE id IN (
+    SELECT id FROM users WHERE id > 4 ORDER BY phone LIMIT 1);
+  ```
+
+  One restart corrects the answers, also for rows that you inserted before it. For up to
+  30 seconds after it, an identical query can still repeat its old answer. Restart again
+  after every new `ADD COLUMN`. If you already copied rows with `INSERT ... SELECT`,
+  compare them with the source.
+
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
@@ -605,6 +632,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   in the list. In later versions,
   **`DELETE FROM t WHERE n IN (10, NULL)` always deletes them too.** Leave `NULL`
   out of the list, and check each parameter before a `DELETE` or an `UPDATE`.
+- **`SELECT *` can leave out a column that only some rows have** (measured in v1.52.0
+  and v1.62.23). There is no error. RedDB takes the list of columns from a few rows of
+  the answer. If none of them has a value for a column, the whole answer leaves it out.
+  This happens with documents that have different fields, and with tables after
+  `ADD COLUMN`, because older rows have no value there. Name the columns instead:
+  `SELECT id, phone FROM users`. For documents, the complete document is still in the
+  `body` field of the answer. After `ADD COLUMN`,
+  restart the server first, because of the problem near the top of this list.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
