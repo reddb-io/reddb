@@ -36,8 +36,9 @@ use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_PARAMS,
 };
 use reddb_wire::redwire::{
-    build_hello_ack_frame, choose_hello_minor_version, read_frame_async, write_frame_async, Frame,
-    Hello, MessageKind, RedWireIoError, FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
+    build_dispatch_reply_frame, build_hello_ack_frame, choose_hello_minor_version,
+    read_frame_async, write_frame_async, Frame, Hello, MessageKind, RedWireIoError,
+    FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
 use reddb_wire::routing::hash_shard_key_to_slot;
 use reddb_wire::{decode_moved_redirect, MovedRedirect};
@@ -1585,7 +1586,7 @@ async fn handle_redwire_connection(
     );
     write_redwire_frame(
         &mut socket,
-        &Frame::new(MessageKind::AuthOk, auth_frame.correlation_id, auth_ok_body),
+        &build_dispatch_reply_frame(auth_frame.correlation_id, MessageKind::AuthOk, auth_ok_body),
     )
     .await?;
 
@@ -1595,7 +1596,11 @@ async fn handle_redwire_connection(
             MessageKind::Ping => {
                 write_redwire_frame(
                     &mut socket,
-                    &Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new()),
+                    &build_dispatch_reply_frame(
+                        frame.correlation_id,
+                        MessageKind::Pong,
+                        Vec::new(),
+                    ),
                 )
                 .await?;
             }
@@ -1614,9 +1619,9 @@ async fn handle_redwire_connection(
                                 (req.sql, pj, req.options.commit_policy)
                             }
                             Err(err) => {
-                                let err_frame = Frame::new(
-                                    MessageKind::Error,
+                                let err_frame = build_dispatch_reply_frame(
                                     frame.correlation_id,
+                                    MessageKind::Error,
                                     format!("invalid QueryWithParams payload: {err}").into_bytes(),
                                 );
                                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1627,9 +1632,9 @@ async fn handle_redwire_connection(
                         match String::from_utf8(frame.payload) {
                             Ok(s) => (s, Vec::new(), None),
                             Err(err) => {
-                                let err_frame = Frame::new(
-                                    MessageKind::Error,
+                                let err_frame = build_dispatch_reply_frame(
                                     frame.correlation_id,
+                                    MessageKind::Error,
                                     format!("invalid UTF-8 query: {err}").into_bytes(),
                                 );
                                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1654,11 +1659,10 @@ async fn handle_redwire_connection(
                 {
                     Ok(reply) => {
                         let body = serde_json::to_vec(&reply).map_err(|err| err.to_string())?;
-                        Frame::new(MessageKind::Result, frame.correlation_id, body)
+                        build_dispatch_reply_frame(frame.correlation_id, MessageKind::Result, body)
                     }
                     Err(StatelessRouterError::Moved(moved)) => {
-                        let body = reddb_wire::encode_moved_redirect(&moved);
-                        Frame::new(MessageKind::MovedRedirect, frame.correlation_id, body)
+                        reddb_wire::build_moved_redirect_frame(frame.correlation_id, &moved)
                     }
                     Err(StatelessRouterError::ReadOnly(msg)) => {
                         let body = serde_json::to_vec(&json!({
@@ -1666,25 +1670,25 @@ async fn handle_redwire_connection(
                             "message": format!("read-only: {msg}"),
                         }))
                         .unwrap_or_default();
-                        Frame::new(MessageKind::Error, frame.correlation_id, body)
+                        build_dispatch_reply_frame(frame.correlation_id, MessageKind::Error, body)
                     }
-                    Err(StatelessRouterError::Unavailable(_)) => Frame::new(
-                        MessageKind::Error,
+                    Err(StatelessRouterError::Unavailable(_)) => build_dispatch_reply_frame(
                         frame.correlation_id,
+                        MessageKind::Error,
                         b"cluster unavailable".to_vec(),
                     ),
-                    Err(err) => Frame::new(
-                        MessageKind::Error,
+                    Err(err) => build_dispatch_reply_frame(
                         frame.correlation_id,
+                        MessageKind::Error,
                         err.to_string().into_bytes(),
                     ),
                 };
                 write_redwire_frame(&mut socket, &reply_frame).await?;
             }
             other => {
-                let err_frame = Frame::new(
-                    MessageKind::Error,
+                let err_frame = build_dispatch_reply_frame(
                     frame.correlation_id,
+                    MessageKind::Error,
                     format!("stateless router does not support frame kind {other:?}").into_bytes(),
                 );
                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1702,6 +1706,7 @@ mod tests {
         RedDbSupervisor, RedDbSupervisorServer,
     };
     use reddb_grpc_proto::supervisor::*;
+    use reddb_wire::redwire::build_request_frame;
     use tokio::io::AsyncWriteExt;
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{Response as TonicResponse, Status, Streaming};
@@ -2212,9 +2217,9 @@ mod tests {
         sock.write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
             .await
             .unwrap();
-        let hello = Frame::new(
-            MessageKind::Hello,
+        let hello = build_request_frame(
             1,
+            MessageKind::Hello,
             serde_json::to_vec(&json!({
                 "versions": [1],
                 "auth_methods": ["anonymous"],
@@ -2223,13 +2228,14 @@ mod tests {
                 "client_name": "b118e-test"
             }))
             .unwrap(),
-        );
+        )
+        .unwrap();
         write_redwire_frame(&mut sock, &hello).await.unwrap();
         let ack = read_redwire_frame(&mut sock).await.unwrap().unwrap();
         assert_eq!(ack.kind, MessageKind::HelloAck);
         write_redwire_frame(
             &mut sock,
-            &Frame::new(MessageKind::AuthResponse, 2, Vec::new()),
+            &build_request_frame(2, MessageKind::AuthResponse, Vec::new()).unwrap(),
         )
         .await
         .unwrap();
@@ -2239,11 +2245,12 @@ mod tests {
         // SELECT routes to hot mirror over private gRPC!
         write_redwire_frame(
             &mut sock,
-            &Frame::new(
-                MessageKind::Query,
+            &build_request_frame(
                 3,
+                MessageKind::Query,
                 b"SELECT * FROM orders WHERE id = 42".to_vec(),
-            ),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -2257,11 +2264,12 @@ mod tests {
         // INSERT on read-only RedWire session returns READ_ONLY Error without touching owner!
         write_redwire_frame(
             &mut sock,
-            &Frame::new(
-                MessageKind::Query,
+            &build_request_frame(
                 4,
+                MessageKind::Query,
                 b"INSERT INTO orders VALUES (9)".to_vec(),
-            ),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();

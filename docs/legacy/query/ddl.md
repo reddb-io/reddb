@@ -228,8 +228,8 @@ In legacy role mode, `DROP` and `TRUNCATE` require a write-capable role. In IAM
 mode, they also require explicit policy authorization on the resolved collection:
 
 ```sql
-CREATE POLICY 'ddl-drop-users' AS '{"Statement":[{"Effect":"Allow","Action":["drop"],"Resource":["collection:users"]}]}'
-CREATE POLICY 'ddl-truncate-deny' AS '{"Statement":[{"Effect":"Deny","Action":["truncate"],"Resource":["collection:users"]}]}'
+CREATE POLICY 'ddl-drop-users' AS '{"id":"ddl-drop-users","version":1,"statements":[{"effect":"allow","actions":["drop"],"resources":["collection:users"]}]}'
+CREATE POLICY 'ddl-truncate-deny' AS '{"id":"ddl-truncate-deny","version":1,"statements":[{"effect":"deny","actions":["truncate"],"resources":["collection:users"]}]}'
 SIMULATE alice ACTION drop ON 'collection:users'
 ```
 
@@ -273,8 +273,8 @@ TRUNCATE COLLECTION IF EXISTS users
 
 QUEUE PURGE tasks
 
-CREATE POLICY 'ddl-drop-users' AS '{"Statement":[{"Effect":"Allow","Action":["drop"],"Resource":["collection:users"]}]}'
-CREATE POLICY 'ddl-truncate-deny' AS '{"Statement":[{"Effect":"Deny","Action":["truncate"],"Resource":["collection:users"]}]}'
+CREATE POLICY 'ddl-drop-users' AS '{"id":"ddl-drop-users","version":1,"statements":[{"effect":"allow","actions":["drop"],"resources":["collection:users"]}]}'
+CREATE POLICY 'ddl-truncate-deny' AS '{"id":"ddl-truncate-deny","version":1,"statements":[{"effect":"deny","actions":["truncate"],"resources":["collection:users"]}]}'
 SIMULATE alice ACTION drop ON 'collection:users'
 ```
 

@@ -120,7 +120,17 @@ FROM jobs
 WHERE cron_overlaps(schedule, $1, $2);
 ```
 
-The window parameters are absolute timestamps. `cron_overlaps` matches at
+The window parameters are absolute timestamps. Over HTTP, send them as typed values with Unix
+seconds. A plain number or text is refused:
+
+```bash
+curl -X POST http://127.0.0.1:5000/query \
+  -H 'content-type: application/json' \
+  -d '{"query": "SELECT id FROM jobs WHERE cron_overlaps(schedule, $1, $2)",
+       "params": [{"$ts": 1798000000}, {"$ts": 1798086400}]}'
+```
+
+`cron_overlaps` matches at
 the start of the window and excludes its end. `cron_next` returns the first
 occurrence at or after its input, or `NULL` if the rule has no occurrence in
 the supported timestamp domain. The result is an absolute timestamp. Hours

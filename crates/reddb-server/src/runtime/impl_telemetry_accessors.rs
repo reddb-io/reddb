@@ -9,7 +9,64 @@
 //! family.
 use super::*;
 
+/// Bytes of the files in a folder and in the folders below it.
+fn folder_bytes(folder: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(file) if file.is_dir() => folder_bytes(&entry.path()),
+            Ok(file) => file.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 impl RedDBRuntime {
+    /// Bytes on disk per kind of file, for a database in a local file. Reads
+    /// the file sizes, so call it for an operator, not for a statement.
+    pub(crate) fn disk_used_bytes(&self) -> Vec<(&'static str, u64)> {
+        use reddb_file::layout;
+
+        let db = self.db();
+        let Some(path) = db.path() else {
+            return Vec::new();
+        };
+        let file_bytes = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |f| f.len());
+        // Listed from the folder: an export that the database no longer knows
+        // takes space too.
+        let export = layout::physical_export_data_path(path, "x");
+        let exports = export
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix("x.rdb"))
+            .map_or(0, |prefix| {
+                let folder = path
+                    .parent()
+                    .filter(|folder| !folder.as_os_str().is_empty());
+                std::fs::read_dir(folder.unwrap_or(std::path::Path::new(".")))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+                    .filter_map(|entry| entry.metadata().ok())
+                    .map(|file| file.len())
+                    .sum::<u64>()
+            });
+        vec![
+            ("data", file_bytes(path)),
+            ("wal", db.store().wal_bytes()),
+            (
+                "replication_log",
+                file_bytes(&layout::logical_wal_path(path))
+                    + folder_bytes(&layout::primary_replica_root(path)),
+            ),
+            ("exports", exports),
+        ]
+    }
+
     /// The filesystem holding a local database, excluding caches of remote backends.
     pub(crate) fn local_volume_bytes(&self) -> Option<(u64, u64)> {
         #[cfg(not(target_family = "wasm"))]
@@ -285,7 +342,7 @@ impl RedDBRuntime {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
             return Err(RedDBError::QuotaExceeded(format!(
-                "max_batch_size:{requested}:{max}"
+                "payload:max_batch_size:{requested}:{max}"
             )));
         }
         Ok(())
@@ -310,7 +367,7 @@ impl RedDBRuntime {
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if current > limit {
             return Err(RedDBError::QuotaExceeded(format!(
-                "max_db_size_bytes:{current}:{limit}"
+                "storage:max_db_size_bytes:{current}:{limit}"
             )));
         }
         Ok(())
@@ -572,5 +629,104 @@ impl RedDBRuntime {
         &self,
     ) -> Vec<crate::runtime::MetricsTenantActivityStats> {
         self.inner.metrics_tenant_activity_stats.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::resource_limits::ResourceLimits;
+    use crate::{RedDBOptions, RedDBRuntime};
+
+    #[test]
+    fn metrics_show_the_disk_and_what_uses_it() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("data.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        for sql in [
+            "CREATE TABLE t (id INTEGER)",
+            "INSERT INTO t (id) VALUES (1)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let export = reddb_file::layout::physical_export_data_path(&path, "monday");
+        std::fs::write(export, [0; 1000]).expect("export");
+        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("other");
+        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("log");
+        let segments = reddb_file::layout::primary_replica_root(&path).join("wal");
+        std::fs::create_dir_all(&segments).expect("segments");
+        std::fs::write(segments.join("1"), [0; 40]).expect("segment");
+
+        let metrics = crate::server::RedDBServer::new(runtime).handle_metrics();
+        let metrics = String::from_utf8(metrics.body.to_vec()).expect("text");
+        let value = |name: &str| {
+            metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                .unwrap_or_else(|| panic!("{name} is missing in {metrics}"))
+                .parse::<u64>()
+                .expect("number")
+        };
+        assert_eq!(value("reddb_disk_used_bytes{kind=\"exports\"}"), 1000);
+        assert_eq!(
+            value("reddb_disk_used_bytes{kind=\"replication_log\"}"),
+            340
+        );
+        assert!(value("reddb_disk_used_bytes{kind=\"wal\"}") > 0);
+        assert_eq!(
+            value("reddb_disk_used_bytes{kind=\"data\"}"),
+            value("reddb_db_size_bytes")
+        );
+        assert!(value("reddb_volume_available_bytes") <= value("reddb_volume_total_bytes"));
+    }
+
+    #[test]
+    fn a_database_above_its_size_limit_answers_507() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_pool_and_limits(
+            RedDBOptions::persistent(folder.path().join("data.rdb")),
+            crate::runtime::ConnectionPoolConfig::default(),
+            ResourceLimits {
+                max_db_size_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("table");
+        runtime.checkpoint().expect("checkpoint");
+        let answer = crate::server::RedDBServer::new(runtime)
+            .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
+        // 429 would tell the client to send the same request again later.
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 507, "{text}");
+        assert!(text.contains("max_db_size_bytes"), "{text}");
+    }
+
+    #[test]
+    fn an_insert_above_the_batch_limit_answers_413() {
+        let runtime = RedDBRuntime::with_pool_and_limits(
+            RedDBOptions::in_memory(),
+            crate::runtime::ConnectionPoolConfig::default(),
+            ResourceLimits {
+                max_batch_size: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("table");
+        let server = crate::server::RedDBServer::new(runtime);
+        let insert = |rows: &str| {
+            let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);
+            server.handle_query(query.into_bytes())
+        };
+        assert_eq!(insert("(1), (2)").status, 200);
+        // 429 would tell the client to send the same request again later.
+        let answer = insert("(3), (4), (5)");
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 413, "{text}");
+        assert!(text.contains("max_batch_size"), "{text}");
     }
 }

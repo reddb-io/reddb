@@ -1142,10 +1142,10 @@ Use the simulator for every policy before attaching it:
 ```sql
 SIMULATE alice ACTION select ON table:orders;
 SIMULATE alice ACTION insert ON table:orders;
-SIMULATE alice ACTION select ON kv:config/max_retries;
-SIMULATE alice ACTION select ON node:social/user;
-SIMULATE alice ACTION select ON vector:docs/123;
-SIMULATE alice ACTION update ON message:jobs/abc;
+SIMULATE alice ACTION select ON 'kv:config/max_retries';
+SIMULATE alice ACTION select ON 'node:social/user';
+SIMULATE alice ACTION select ON 'vector:docs/123';
+SIMULATE alice ACTION update ON 'message:jobs/abc';
 ```
 
 HTTP:

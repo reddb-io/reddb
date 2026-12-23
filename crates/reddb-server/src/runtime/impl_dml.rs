@@ -3098,9 +3098,11 @@ impl RedDBRuntime {
         ensure_graph_identity_update_target_allowed(query)?;
         if self.current_xid().is_some()
             && matches!(query.target, UpdateTarget::Nodes | UpdateTarget::Edges)
+            && !self.update_keeps_old_version(&query.table)?
         {
             return Err(RedDBError::InvalidOperation(
-                "graph node/edge UPDATE is not supported inside an explicit transaction"
+                "graph node/edge UPDATE is not supported inside an explicit transaction unless \
+                 the graph is VERSIONED"
                     .to_string(),
             ));
         }
@@ -4315,7 +4317,10 @@ impl RedDBRuntime {
                 compiled_plan.row_touches_unique_columns,
             )?
         } else {
-            if self.current_xid().is_some() {
+            if self.current_xid().is_some()
+                && !(matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_))
+                    && self.update_keeps_old_version(&query.table)?)
+            {
                 return Err(RedDBError::InvalidOperation(
                     "non-MVCC entity UPDATE is not supported inside an explicit transaction"
                         .to_string(),

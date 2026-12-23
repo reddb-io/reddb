@@ -169,9 +169,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
   error too, and inserts nothing.
-- **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
-  value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
-  (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
+- **Up to v1.62.24, constants in a select list can change. `INSERT ... SELECT` then
+  stores the changed value, and a `DELETE` or `UPDATE` with such a subquery can hit the
+  wrong rows** (measured in v1.62.23). There is no error. It happens to text
   that can be read as a number (also `nan` and `infinity`), to empty text, and to
   numbers with only zeros after the point, like `2.0`:
 
@@ -195,8 +195,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   In a subquery, `DELETE FROM c WHERE phone NOT IN (SELECT '+5511999990000' FROM t)`
   also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
 
-  **From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
+  **In v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
   is an error:** see the next entry.
+
+  The upgrade doesn't repair values that are already stored. A column that got its name
+  from such a constant can have another name after it: the subquery `(SELECT '007')`
+  gave a column `LIT:7`, and now gives `LIT:007`. Use `AS` to choose the name.
 
   On one table, `GROUP BY` and functions in `HAVING` and `ORDER BY` use the changed
   value too: `GROUP BY n / 2.0` puts 2 and 3 in one group, and
@@ -222,15 +226,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   | In the subquery | Write instead |
   |---|---|
-  | text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
-  | a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
-  | another subquery in the select list | run it first and use its value |
+  | only in v1.62.24: text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
+  | only in v1.62.24: a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
+  | only in v1.62.24: another subquery in the select list | run it first and use its value |
   | a window function in `ORDER BY` | `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s ORDER BY r LIMIT 1` |
   | a view, except a materialized one | read its tables directly |
 
   The first three rows also apply to `GROUP BY` and to functions in `HAVING` and
-  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` still accept all of these, and
-  can use the wrong rows.
+  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` accept all of these. They can use
+  the wrong rows, up to v1.62.24 also with the first three.
 - **Over HTTP, a parameter like `2.0` counts as an integer, so a division with it can
   lose its fraction** (measured in v1.62.23, not fixed in v1.62.24). There is no error.
   With `n` = 5 in an `INT` column and `"params": [2.0]`, `n / $1` is 2 instead of 2.5,
@@ -243,8 +247,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
   `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
   v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
-  to v1.62.23 it changed none. It isn't refused like `n / 2.0`, because the server only
-  receives the integer.
+  to v1.62.23 it changed none. There is no error, because the server only receives the
+  integer.
 
   Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
   `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
@@ -1428,6 +1432,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
   Missing default values and duplicates stay, and new rows can still break the rules.
+- **In a cluster, the first `INSERT` into a table that nobody created can lose rows** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). The server answers ok, but some of the
+  rows can't be found afterwards. Always run `CREATE TABLE` first in a cluster. Single servers
+  and replicas are not affected.
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
@@ -1468,6 +1476,35 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **`ROLLBACK` doesn't undo every queue command. Messages can be lost** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). With `COMMIT`, everything is right.
+
+  **On a server that isn't a primary,** this affects messages that were stored before the last
+  checkpoint or restart:
+
+  | In a transaction, then `ROLLBACK` | What happens |
+  |---|---|
+  | `QUEUE POP`, `QUEUE ACK`, or a `QUEUE NACK` that uses up the last attempt | These messages are lost |
+  | `QUEUE PURGE` | All messages of the queue are lost |
+  | `QUEUE MOVE` | Refused with `message '…' is no longer available on queue '…'`. Nothing is lost |
+
+  `QUEUE MOVE` is also refused for these messages outside a transaction.
+
+  **After `QUEUE MOVE` and `ROLLBACK`, the messages can be in both queues** and are delivered
+  twice. This happens with newer messages, and on a primary with all of them.
+
+  **While a transaction with `QUEUE POP` is open, another consumer can get the same messages**
+  with `QUEUE POP`, `QUEUE READ` or `QUEUE MOVE`. After the `COMMIT`, they were delivered
+  twice. If both consumers use a transaction and both send `ROLLBACK`, the messages are lost.
+
+  **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
+  push them to the other queue, and then acknowledge them. If the work stops between the last
+  two steps, a message can be in both queues.
+- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
+  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
+  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
+  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
+  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power

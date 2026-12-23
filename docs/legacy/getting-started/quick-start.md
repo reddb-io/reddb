@@ -84,8 +84,7 @@ tracked in [ADR #352](https://github.com/reddb-io/reddb/issues/352).
 curl -X POST http://127.0.0.1:5000/query \
   -H 'content-type: application/json' \
   -d '{
-    "query": "FROM ANY ORDER BY _score DESC LIMIT $1",
-    "params": [10]
+    "query": "FROM ANY ORDER BY _score DESC LIMIT 10"
   }'
 ```
 
