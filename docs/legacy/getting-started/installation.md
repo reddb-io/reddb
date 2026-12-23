@@ -287,7 +287,7 @@ sudo ./scripts/install-systemd-service.sh \
   --binary /usr/local/bin/red \
   --grpc \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:55055
+  --bind 127.0.0.1:55055
 ```
 
 ## Next step
