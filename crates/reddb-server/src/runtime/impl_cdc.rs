@@ -571,6 +571,16 @@ impl RedDBRuntime {
         }
     }
 
+    /// Runs a write and returns the number that replicas must reach before the
+    /// client hears "done". That is the write's own last record, which an
+    /// earlier writer may still have to publish (B-406).
+    pub(crate) fn with_commit_lsn<T>(&self, write: impl FnOnce() -> T) -> (T, u64) {
+        let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
+        let result = write();
+        let own = receipt.lsn();
+        (result, own.unwrap_or_else(|| self.replication_commit_lsn()))
+    }
+
     pub fn kv_watch_events_since(
         &self,
         collection: &str,

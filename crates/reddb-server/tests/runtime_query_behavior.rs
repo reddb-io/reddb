@@ -3929,6 +3929,114 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
     assert_eq!(text_at(&left, 0, "content"), "b");
 }
 
+/// `c1` used to mean the second value of a row, whatever its column is called.
+#[test]
+fn columns_named_like_a_position_are_read_by_their_name() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let marks = |name: &str, condition: &str| {
+        let result = run(&format!("SELECT mark FROM {name} WHERE {condition}"));
+        let mut marks: Vec<_> = (0..result.result.records.len())
+            .map(|row| text_at(&result, row, "mark").to_string())
+            .collect();
+        marks.sort();
+        marks
+    };
+    let columns = "(mark TEXT, other TEXT, c1 TEXT)";
+    run(&format!("CREATE TABLE single_rows {columns}"));
+    run(&format!("CREATE TABLE many_rows {columns}"));
+    run("CREATE GRAPH graph_rows");
+    run("CREATE DOCUMENT document_rows");
+    let fill = |name: &str| {
+        run(&format!("DELETE FROM {name} WHERE mark IS NOT NULL"));
+        let inserts: &[&str] = match name {
+            "single_rows" => &[
+                "(mark, other, c1) VALUES ('a', 'x', 'Rio')",
+                "(mark, other) VALUES ('b', 'x')",
+                "(mark, other, c1) VALUES ('c', 'x', 'SP')",
+            ],
+            "many_rows" => &[
+                "(mark, other, c1) VALUES ('a', 'x', 'Rio'), ('b', 'x', NULL), ('c', 'x', 'SP')",
+            ],
+            "graph_rows" => &[
+                "NODE (label, mark, other, c1) VALUES ('n', 'a', 'x', 'Rio')",
+                "NODE (label, mark, other) VALUES ('n', 'b', 'x')",
+                "NODE (label, mark, other, c1) VALUES ('n', 'c', 'x', 'SP')",
+            ],
+            _ => &[
+                r#"DOCUMENT VALUES ({"mark": "a", "other": "x", "c1": "Rio"})"#,
+                r#"DOCUMENT VALUES ({"mark": "b", "other": "x"})"#,
+                r#"DOCUMENT VALUES ({"mark": "c", "other": "x", "c1": "SP"})"#,
+            ],
+        };
+        for insert in inserts {
+            run(&format!("INSERT INTO {name} {insert}"));
+        }
+    };
+    for (name, update) in [
+        ("single_rows", "single_rows"),
+        ("many_rows", "many_rows"),
+        ("graph_rows", "graph_rows NODES"),
+        ("document_rows", "document_rows"),
+    ] {
+        fill(name);
+        for (condition, expected) in [
+            ("c1 = 'Rio'", &["a"][..]),
+            ("c1 = 'x'", &[][..]),
+            ("c1 IN ('Rio', 'SP')", &["a", "c"][..]),
+            ("c1 > 'S'", &["c"][..]),
+            ("c1 IS NULL", &["b"][..]),
+            ("c1 IS NOT NULL", &["a", "c"][..]),
+        ] {
+            assert_eq!(marks(name, condition), expected, "{name}: {condition}");
+            let count = run(&format!(
+                "SELECT COUNT(*) AS n FROM {name} WHERE {condition}"
+            ));
+            assert_eq!(
+                uint_at(&count, 0, "n"),
+                expected.len() as u64,
+                "COUNT {name}: {condition}"
+            );
+            let others: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .filter(|mark| !expected.contains(mark))
+                .collect();
+            run(&format!(
+                "UPDATE {update} SET other = 'hit' WHERE {condition}"
+            ));
+            assert_eq!(
+                marks(name, "other = 'x'"),
+                others,
+                "UPDATE {name}: {condition}"
+            );
+            fill(name);
+            run(&format!("DELETE FROM {name} WHERE {condition}"));
+            assert_eq!(
+                marks(name, "mark IS NOT NULL"),
+                others,
+                "DELETE {name}: {condition}"
+            );
+            fill(name);
+        }
+    }
+    for name in ["single_rows", "many_rows"] {
+        let result = run(&format!(
+            "SELECT COUNT(c1) AS n, MAX(c1) AS highest FROM {name}"
+        ));
+        assert_eq!(uint_at(&result, 0, "n"), 2, "{name}");
+        assert_eq!(text_at(&result, 0, "highest"), "SP", "{name}");
+        let groups = run(&format!("SELECT c1, COUNT(*) AS n FROM {name} GROUP BY c1"));
+        assert_eq!(groups.result.records.len(), 3, "{name}");
+        let last = run(&format!(
+            "SELECT mark FROM {name} WHERE c1 IS NOT NULL ORDER BY c1 DESC LIMIT 1"
+        ));
+        assert_eq!(text_at(&last, 0, "mark"), "c", "{name}");
+    }
+}
+
 // ── H3 spatial scalar functions (PRD #1574 slice 1, #1575) ──────────
 
 #[test]

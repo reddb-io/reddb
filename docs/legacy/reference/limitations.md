@@ -41,6 +41,24 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
+**Before a `DELETE` or `UPDATE` with a condition from this list, choose the rows by
+their ID.** A `SELECT` with the same condition isn't a safe test, because the
+`DELETE` can remove rows that the `SELECT` doesn't show. In v1.62.23,
+`SELECT ... WHERE NOT enabled` leaves out the rows where `enabled` is `NULL`, but
+**`DELETE ... WHERE NOT enabled` deletes them**. `UPDATE`, `NOT ILIKE` and
+conditions that contain `NOT enabled` do the same. (`enabled = false` is right in
+all three.) So read the rows with their IDs, check them, and then write one
+statement for each row:
+
+```sql
+SELECT id, enabled FROM t WHERE NOT enabled;
+DELETE FROM t WHERE id = 2;
+```
+
+`id = 2` was right for `INT`, `BIGINT`, `UUID` and `TEXT` in our tests, with and
+without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
+when `id` has a `BTREE` or `UNIQUE` index.
+
 - **A `DELETE` with `LIKE` can delete every row** (measured in v1.62.23). In some
   places `LIKE` is false for every row, without an error. Both of these statements
   empty the table:
@@ -96,8 +114,8 @@ RedDB v0.1 (Beta) has the following known limitations:
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
-  read the ids with a `SELECT` first and write them into the `UPDATE`:
-  `UPDATE t SET n = 0 WHERE id NOT IN (1, 2, 3)`.
+  read the IDs of the rows that you want to change with a `SELECT`, and write one
+  `UPDATE` for each: `UPDATE t SET n = 0 WHERE id = 4`.
 - **`DELETE ... WHERE id NOT IN ($1, $2)` can delete every row** (measured in
   v1.51.1 to v1.62.23). When `id` is a `UUID` column, this statement deletes all
   sessions, also the two that it should keep:
@@ -146,7 +164,7 @@ RedDB v0.1 (Beta) has the following known limitations:
   `SELECT` is wrong in the same way: `created >= '2025-06-01'` finds nothing. The
   built-in `created_at` and `updated_at` behave like this too. Until the fix, write
   a date or time with `CAST`. **Before a `DELETE` or `UPDATE` with such a condition,
-  run a `SELECT` with the same condition and check the rows.**
+  choose the rows by their ID**, as described at the start of this list.
 
   | Column | Wrong | Write this instead |
   |---|---|---|
@@ -222,6 +240,31 @@ RedDB v0.1 (Beta) has the following known limitations:
   `SET state = CASE WHEN id IN (SELECT ...) THEN 'x' ELSE 'y' END` stores `'y'`
   everywhere. Run the subquery first and write its values in the statement:
   `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
+- **A `JOIN` with a `WITH` query reads its columns as `NULL`** (measured in v1.62.6 to
+  v1.62.23), without an error. **An `INSERT` can write too many rows.** This one
+  should copy the users without an order, but it copies every user:
+
+  ```sql
+  WITH v AS (SELECT user_id FROM orders)
+  INSERT INTO inactive (id)
+  SELECT u.id FROM users u LEFT JOIN v ON v.user_id = u.id
+  WHERE v.user_id IS NULL
+  ```
+
+  A `JOIN` without `LEFT` finds too few rows, and an `UPDATE` that chooses its rows
+  this way changes too few. Until the fix, join the table itself
+  (`LEFT JOIN orders v ON ...`) or use
+  `WHERE id NOT IN (SELECT user_id FROM orders)`.
+- **`EXISTS` and `NOT EXISTS` find nothing in a nested `SELECT`** (measured in v1.62.6
+  to v1.62.23). In `FROM (SELECT ... WHERE EXISTS (...))` and in a `WITH` query, both
+  find no rows, without an error. In `IN (SELECT ... WHERE EXISTS (...))` the
+  statement fails or finds no rows, so a `DELETE` can remove too few. In the `WHERE`
+  of the outer `SELECT` they work. Until the fix, use `IN` or `NOT IN` in the nested
+  `SELECT`: `WHERE id IN (SELECT user_id FROM orders)`.
+- **In a subquery on documents, write the table name in front of each column**, such as
+  `docs.name` (measured in v1.62.23). A name without a table is read from the
+  documents, even when only the outer table has that column. The subquery then finds
+  nothing, without an error.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
@@ -256,6 +299,30 @@ RedDB v0.1 (Beta) has the following known limitations:
   after about five minutes; under a lighter load it can take much longer. No known
   setting avoids it. Until the fix, let a service manager start the server again,
   such as systemd with `Restart=always`, or a container restart policy.
+- **A misspelled column name can match every row** (measured in v1.49.1 to
+  v1.62.23). There is no error. When the column is `status`,
+  **`DELETE FROM orders WHERE stauts NOT IN ('open', 'paid')` deletes every row.**
+  A column that doesn't exist counts as `NULL`, and these conditions are then true
+  for all rows, in `SELECT`, `UPDATE` and `DELETE`:
+  - `stauts NOT IN (...)`, `stauts NOT LIKE ...` and `stauts IS NULL`;
+  - `NOT (stauts = ...)`, and `NOT` with `>`, `IN` or `BETWEEN`;
+  - the same conditions after `AND`, such as `id > 0 AND stauts NOT IN (...)`.
+
+  `stauts = ...` and `stauts <> ...` match no row. `SELECT id, stauts` shows `NULL`
+  without an error, so a column that is `NULL` in every row can be a wrong name.
+  Until the fix, check the names in a `DELETE` or `UPDATE` against the table.
+- **Some comparisons give an error instead of an answer** (measured in v1.62.23).
+  The message contains `not defined for` or `implicit cast`. Nothing is changed.
+
+  | Condition | Columns with the error | Write this instead |
+  |---|---|---|
+  | `EXISTS (SELECT 1 FROM o WHERE o.c = t.c)`, also `NOT EXISTS` | `DATE`, `TIME`, `DECIMAL`, `MONEY`, `ENUM`, `EMAIL` | `CAST(o.c AS TEXT) = CAST(t.c AS TEXT)` |
+  | `MERGE INTO t USING o ON t.c = o.c` | the same | the same `CAST` on both sides |
+  | `CASE WHEN c < '2025-06-02' THEN ...` | `DATE`, `TIME` | `CASE WHEN CAST(c AS TEXT) < '2025-06-02' THEN ...` |
+  | `CASE WHEN c < '2025-06-02' THEN ...` | `TIMESTAMPTZ` | `CASE WHEN c < CAST('2025-06-02T00:00:00Z' AS TIMESTAMPTZ) THEN ...` |
+  | `CASE WHEN c < 10 THEN ...` | `DECIMAL` | `CASE WHEN CAST(c AS FLOAT) < 10 THEN ...` |
+
+  Use these forms only when both columns have the same type.
 - **A comparison with `NULL` can match every row** (measured in v1.62.23). In
   standard SQL, `n <> NULL` matches no row. In RedDB it matches every row that has
   a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`
@@ -274,7 +341,7 @@ RedDB v0.1 (Beta) has the following known limitations:
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
   out. To leave them out, add `AND tag IS NOT NULL`.
-- **Don't name a column `c` plus a number, such as `c0` or `c1`** (measured in
+- **Don't name a column `c` plus a number, such as `c0` or `c1`** (up to
   v1.62.23). A statement can read another column instead: `c1` means the second
   value of the row, whatever that column is called. After
   `CREATE TABLE t (mark TEXT, other TEXT, c1 TEXT)`,
@@ -324,6 +391,10 @@ RedDB v0.1 (Beta) has the following known limitations:
   Log in as a [user of the tenant](../security/multi-tenancy.md#users-of-a-tenant),
   or, on a server without login, write `WITHIN TENANT 'acme'` in front of each
   statement.
+- **A `GRANT` does not allow a `JOIN`** (measured in v1.62.23). A user who may read
+  every table still gets `403` for a `SELECT` with a `JOIN`, or from a view that
+  contains one. [Attach a policy](../security/permissions.md#allow-a-join) that
+  allows `select` on `database:*`. It opens no table.
 - A row policy written for one kind of data, such as `ON DOCUMENTS OF c` or
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
