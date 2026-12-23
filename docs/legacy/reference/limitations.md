@@ -1916,11 +1916,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   `CREATE TIMESERIES … RETENTION` also deletes rows, counted from their insertion.
-  **Never use `RETENTION 0` or a negative value:** every new row disappears at once, without an
-  error. To keep all rows, leave `RETENTION` out.
+  To keep all rows, leave `RETENTION` out. **In v1.62.24 and earlier, never use `RETENTION 0`
+  or a negative value:** every new row disappears at once, without an error.
   `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
-  `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
-  succeed without an error, but delete nothing.
+  In v1.62.24 and earlier, `ALTER COLLECTION … SET RETENTION` on a time series and
+  `POST /logs/{name}/retention` succeed without an error, but delete nothing.
   See [Expiry and Retention](../data-models/partition-ttl.md).
 - **`SUM` over a time range of a hypertable can change from a whole number to a `FLOAT`**
   (in versions since v1.62.20; a fix is planned). The sum itself stays right. But once newer

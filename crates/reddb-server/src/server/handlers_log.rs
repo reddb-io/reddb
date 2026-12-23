@@ -1,7 +1,7 @@
 use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::log::id::LogId;
-use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry, LogRetention};
+use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry};
 use crate::runtime::execution_context::CurrentSnapshotGuard;
 use crate::runtime::write_gate::WriteKind;
 use crate::runtime::RedDBRuntime;
@@ -138,7 +138,98 @@ fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
     json_response(200, JsonValue::Object(out))
 }
 
-pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
+/// What a retention request keeps.
+#[derive(Debug, PartialEq)]
+enum Keep {
+    Days(u64),
+    Entries(u64),
+}
+
+/// `None` when the request does not say what to keep.
+fn keep_from_body(body: &[u8]) -> Result<Option<Keep>, &'static str> {
+    let body: JsonValue = json_from_slice(body).unwrap_or(JsonValue::Null);
+    let count = |name: &str| match body.get(name) {
+        None => Ok(None),
+        Some(JsonValue::Integer(count)) if *count > 0 => Ok(Some(*count as u64)),
+        Some(JsonValue::Number(count)) if *count >= 1.0 && count.fract() == 0.0 => {
+            Ok(Some(*count as u64))
+        }
+        Some(_) => Err("'days' and 'max_entries' must be whole numbers above 0"),
+    };
+    match (count("days")?, count("max_entries")?) {
+        (Some(_), Some(_)) => Err("send either 'days' or 'max_entries', not both"),
+        (Some(days), None) => Ok(Some(Keep::Days(days))),
+        (None, entries) => Ok(entries.map(Keep::Entries)),
+    }
+}
+
+/// Delete the entries that `keep` leaves out, with the rights of the caller.
+/// Returns how many were deleted and how many are left.
+fn delete_old_entries(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    keep: Keep,
+) -> crate::RedDBResult<(u64, u64)> {
+    let table = format!("\"{}\"", collection.replace('"', "\"\""));
+    let number = |value: Option<&Value>| match value {
+        Some(Value::Integer(n) | Value::BigInt(n)) => u64::try_from(*n).ok(),
+        Some(Value::UnsignedInteger(n)) => Some(*n),
+        Some(Value::Float(n)) if *n >= 0.0 => Some(*n as u64),
+        _ => None,
+    };
+    let all = runtime.execute_query(&format!(
+        "SELECT COUNT(*) AS stored, COUNT(id) AS with_id, MIN(id) AS oldest, MAX(id) AS newest \
+         FROM {table}"
+    ))?;
+    let all = all.result.records.first();
+    let all = |name: &str| number(all.and_then(|record| record.get(name)));
+    let stored = all("stored").unwrap_or(0);
+    if stored == 0 {
+        return Ok((0, 0));
+    }
+    // The ID of an entry is its time. An ordinary table has other IDs, and all
+    // of them would look very old.
+    let is_time = |id: Option<u64>| id.is_some_and(|id| LogId(id).timestamp_ms() > OLDEST_LOG_MS);
+    if all("with_id") != Some(stored) || !is_time(all("oldest")) || !is_time(all("newest")) {
+        return Err(crate::RedDBError::Query(format!(
+            "'{collection}' has rows that are not log entries, so nothing was deleted"
+        )));
+    }
+    let first_kept = match keep {
+        Keep::Days(days) => {
+            let now_ms = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_or(0, |now| now.as_millis() as u64);
+            let age_ms = days.saturating_mul(86_400_000);
+            Some(LogId::from_ms(now_ms.saturating_sub(age_ms)).raw())
+        }
+        Keep::Entries(entries) => {
+            let sql = format!(
+                "SELECT id FROM {table} ORDER BY id DESC LIMIT 1 OFFSET {}",
+                entries - 1
+            );
+            let oldest = runtime.execute_query(&sql)?;
+            let oldest = oldest.result.records.first();
+            number(oldest.and_then(|record| record.get("id")))
+        }
+    };
+    let Some(first_kept) = first_kept else {
+        return Ok((0, stored));
+    };
+    let deleted = runtime
+        .execute_query(&format!("DELETE FROM {table} WHERE id < {first_kept}"))?
+        .affected_rows;
+    Ok((deleted, stored.saturating_sub(deleted)))
+}
+
+/// September 2001. No log is older.
+const OLDEST_LOG_MS: u64 = 1_000_000_000_000;
+
+pub(crate) fn handle_log_retention(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    body: &[u8],
+) -> HttpResponse {
     if crate::runtime::is_system_schema_name(collection) {
         return json_response(403, err("system schema is read-only"));
     }
@@ -148,13 +239,33 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     {
         return runtime_error(&error);
     }
-    let log = get_or_create_log(runtime, collection);
-    let deleted = log.apply_retention();
-
+    let keep = match keep_from_body(body) {
+        Ok(keep) => keep,
+        Err(message) => return json_response(400, err(message)),
+    };
     let mut out = Map::new();
     out.insert("ok".to_string(), JsonValue::Bool(true));
+    let (deleted, remaining) = match keep {
+        Some(_) if runtime.db().store().get_collection(collection).is_none() => {
+            return json_response(404, err("log collection not found"));
+        }
+        Some(keep) => match delete_old_entries(runtime, collection, keep) {
+            Ok(counts) => counts,
+            Err(error) => return runtime_error(&error),
+        },
+        None => {
+            let warning = "nothing was deleted: say what to keep, {\"days\": 7} or \
+                           {\"max_entries\": 100000}. A later version will refuse a request \
+                           without it";
+            out.insert(
+                "warning".to_string(),
+                JsonValue::String(warning.to_string()),
+            );
+            (0, get_or_create_log(runtime, collection).len() as u64)
+        }
+    };
     out.insert("deleted".to_string(), JsonValue::Number(deleted as f64));
-    out.insert("remaining".to_string(), JsonValue::Number(log.len() as f64));
+    out.insert("remaining".to_string(), JsonValue::Number(remaining as f64));
     json_response(200, JsonValue::Object(out))
 }
 
@@ -324,6 +435,115 @@ mod tests {
             .execute_query("DELETE FROM events WHERE number = 21")
             .expect("delete");
         check(&runtime, 21, "deleted");
+    }
+
+    #[test]
+    fn retention_deletes_what_the_request_leaves_out() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("logs.rdb");
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("runtime");
+        let numbers = || -> Vec<i64> {
+            let rows = runtime
+                .execute_query("SELECT number FROM events ORDER BY id")
+                .expect("rows")
+                .result
+                .records;
+            rows.iter()
+                .map(|row| match row.get("number") {
+                    Some(Value::Integer(number)) => *number,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let call = |body: &str| {
+            let answer = handle_log_retention(&runtime, "events", body.as_bytes());
+            let json: JsonValue = json_from_slice(&answer.body).expect("JSON");
+            (answer.status, json)
+        };
+        let counts = |body: &str| {
+            let (status, answer) = call(body);
+            assert_eq!(status, 200, "{body}");
+            (
+                number_of(&answer, "deleted"),
+                number_of(&answer, "remaining"),
+            )
+        };
+
+        for number in 0..6 {
+            let body = format!("{{\"number\": {number}}}").into_bytes();
+            assert_eq!(handle_log_append(&runtime, "events", body).status, 200);
+        }
+        runtime.checkpoint().expect("checkpoint");
+        for number in [6, 7] {
+            let body = format!("{{\"number\": {number}}}").into_bytes();
+            assert_eq!(handle_log_append(&runtime, "events", body).status, 200);
+        }
+        for body in ["", "{}", "{\"other\": 1}"] {
+            let (status, answer) = call(body);
+            assert_eq!(status, 200, "{body}");
+            assert!(answer.get("warning").is_some(), "{body}");
+            assert_eq!(counts(body), (0.0, 8.0), "{body}");
+        }
+        for body in [
+            "{\"days\": 0}",
+            "{\"days\": -1}",
+            "{\"days\": \"7\"}",
+            "{\"max_entries\": 1.5}",
+            "{\"days\": 1, \"max_entries\": 1}",
+        ] {
+            assert_eq!(call(body).0, 400, "{body}");
+        }
+        assert_eq!(counts("{\"max_entries\": 100}"), (0.0, 8.0));
+        assert_eq!(counts("{\"days\": 1}"), (0.0, 8.0));
+        assert_eq!(counts("{\"max_entries\": 5}"), (3.0, 5.0));
+        assert_eq!(numbers(), [3, 4, 5, 6, 7]);
+
+        let now_ms = std::time::UNIX_EPOCH.elapsed().expect("time").as_millis() as u64;
+        for (number, days) in [(-3, 3), (-1, 1)] {
+            let id = LogId::from_ms(now_ms - days * 86_400_000 - 1000).raw();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO events (id, number) VALUES ({id}, {number})"
+                ))
+                .expect("old entry");
+        }
+        assert_eq!(counts("{\"days\": 2}"), (1.0, 6.0));
+        assert_eq!(numbers(), [-1, 3, 4, 5, 6, 7]);
+        assert_eq!(counts("{\"max_entries\": 1}"), (5.0, 1.0));
+        assert_eq!(numbers(), [7]);
+        let absent = handle_log_retention(&runtime, "absent", b"{\"days\": 1}");
+        assert_eq!(absent.status, 404);
+    }
+
+    /// The IDs of an ordinary table are no times.
+    #[test]
+    fn retention_leaves_an_ordinary_table_alone() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for (table, ids) in [
+            ("numbers", ["1", "2"]),
+            ("texts", ["'a'", "'b'"]),
+            ("with_null", ["1", "NULL"]),
+        ] {
+            let kind = if table == "texts" { "TEXT" } else { "BIGINT" };
+            for sql in [
+                format!("CREATE TABLE {table} (id {kind}, note TEXT)"),
+                format!(
+                    "INSERT INTO {table} (id, note) VALUES ({}, 'x'), ({}, 'y')",
+                    ids[0], ids[1]
+                ),
+            ] {
+                runtime.execute_query(&sql).expect(&sql);
+            }
+            for body in ["{\"days\": 1}", "{\"max_entries\": 1}"] {
+                let answer = handle_log_retention(&runtime, table, body.as_bytes());
+                assert_ne!(answer.status, 200, "{table} {body}");
+            }
+            let left = runtime
+                .execute_query(&format!("SELECT note FROM {table}"))
+                .expect("rows");
+            assert_eq!(left.result.records.len(), 2, "{table}");
+        }
     }
 
     fn number_of(object: &JsonValue, name: &str) -> f64 {

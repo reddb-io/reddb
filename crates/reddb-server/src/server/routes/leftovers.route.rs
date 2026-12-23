@@ -192,7 +192,7 @@ fn logs_dynamic(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResp
             handlers_log::handle_log_append(&server.runtime, name, req.body.to_vec())
         }
         PolicyAction::Select => handlers_log::handle_log_query(&server.runtime, name, req.query),
-        _ => handlers_log::handle_log_retention(&server.runtime, name),
+        _ => handlers_log::handle_log_retention(&server.runtime, name, req.body),
     })
 }
 

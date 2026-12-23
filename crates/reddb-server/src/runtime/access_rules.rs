@@ -976,6 +976,12 @@ fn apply_definition(
             }
         }
         if let Some((column, chunk_ns, ttl_ns)) = &definition.time_axis {
+            let known = db.hypertables().get(table);
+            if known.is_some_and(|spec| spec.default_ttl_ns != *ttl_ns) {
+                db.hypertables().set_default_ttl_ns(table, *ttl_ns);
+                db.persist_metadata()
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            }
             if db.hypertables().get(table).is_none() {
                 let mut spec = crate::storage::timeseries::HypertableSpec::new(
                     table.clone(),
@@ -1098,6 +1104,57 @@ mod tests {
 
     fn logs_in(auth: &AuthStore, user: &str) -> bool {
         auth.authenticate(user, "secret").is_ok()
+    }
+
+    #[test]
+    fn a_replica_keeps_the_same_points_as_its_primary() {
+        let directory = tempfile::tempdir().expect("directory");
+        let start = |name: &str, replication: ReplicationConfig| {
+            let options = small(&directory.path().join(name), replication);
+            let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+            // Only the call below deletes.
+            runtime.stop_background_tasks_for_test();
+            runtime
+        };
+        let primary = start("primary.rdb", ReplicationConfig::primary());
+        let replica = start("replica.rdb", ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        let lifetime = |runtime: &RedDBRuntime| {
+            let db = runtime.db();
+            let chunks = db.hypertables().get("cpu");
+            (
+                db.collection_default_ttl_ms("cpu"),
+                chunks.and_then(|spec| spec.default_ttl_ns),
+            )
+        };
+        let points = |runtime: &RedDBRuntime| {
+            let mut points = answer(runtime, "SELECT value FROM cpu");
+            points.sort_by_key(|point| format!("{point:?}"));
+            points
+        };
+        for sql in [
+            "CREATE TIMESERIES cpu RETENTION 300 d",
+            "ALTER COLLECTION cpu UNSET RETENTION",
+            "INSERT INTO cpu (metric, value) VALUES ('load', 1.0)",
+            "ALTER COLLECTION cpu SET RETENTION 1 d",
+            "INSERT INTO cpu (metric, value) VALUES ('load', 2.0)",
+            "INSERT INTO cpu (metric, value) VALUES ('load', 3.0)",
+        ] {
+            primary.execute_query(sql).expect(sql);
+            follow(&primary, &replica, &applier);
+            assert_eq!(lifetime(&replica), lifetime(&primary), "{sql}");
+        }
+        assert_eq!(points(&replica).len(), 3);
+        assert_eq!(points(&replica), points(&primary));
+
+        let later = crate::utils::now_unix_millis() + 2 * 86_400_000;
+        let deleted: u64 = (0..20)
+            .map(|_| primary.sweep_individual_ttl_tick_at(10, later))
+            .sum();
+        assert_eq!(deleted, 2);
+        follow(&primary, &replica, &applier);
+        assert_eq!(points(&replica).len(), 1);
+        assert_eq!(points(&replica), points(&primary));
     }
 
     #[test]

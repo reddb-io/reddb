@@ -278,10 +278,33 @@ pub(super) fn retention_snapshot(
         })
         .map(|collection| {
             let contract = db.collection_contract(&collection.name);
-            let retention_ms = contract.as_ref().and_then(|c| c.retention_duration_ms);
+            let declared_ms = contract.as_ref().and_then(|c| c.retention_duration_ms);
             let ts_column = contract
                 .as_ref()
                 .and_then(crate::runtime::retention_filter::resolve_timestamp_column);
+            // Time series and hypertables with a RETENTION delete by the
+            // lifetime of each row. For metrics it only counts when
+            // `/retention/apply` is called.
+            let chunked = db.hypertables().get(&collection.name);
+            let is_metrics = contract
+                .as_ref()
+                .is_some_and(|c| c.declared_model == CollectionModel::METRICS);
+            let lifetime_ms = db
+                .collection_default_ttl_ms(&collection.name)
+                .filter(|_| chunked.is_some() || is_metrics);
+            let retention_ms = lifetime_ms.or(declared_ms);
+            let chunk_ttl_ms = chunked
+                .and_then(|spec| spec.default_ttl_ns)
+                .map(|ttl_ns| ttl_ns / 1_000_000);
+            let deletes = (lifetime_ms.is_some() && !is_metrics)
+                || (declared_ms.is_some()
+                    && ts_column.is_some()
+                    && contract.as_ref().is_some_and(|c| !c.is_ledger()));
+            let status = match retention_ms.or(chunk_ttl_ms) {
+                None => Value::Null,
+                Some(_) if deletes => Value::text("active"),
+                Some(_) => Value::text("stored"),
+            };
 
             // Cheap-ish single pass: walk the collection once,
             // tracking the min timestamp and counting expired rows.
@@ -312,7 +335,9 @@ pub(super) fn retention_snapshot(
                             .as_row()
                             .and_then(|row| row.get_field(name))
                             .and_then(value_as_ms),
-                        None => Some(entity.created_at as i64),
+                        None => i64::try_from(entity.created_at)
+                            .ok()
+                            .and_then(|value| value.checked_mul(1_000)),
                     };
                     if let Some(t) = ts {
                         oldest_ts = Some(match oldest_ts {
@@ -330,6 +355,7 @@ pub(super) fn retention_snapshot(
             }
 
             let retention_value = retention_ms
+                .or(chunk_ttl_ms)
                 .map(Value::UnsignedInteger)
                 .unwrap_or(Value::Null);
             let oldest_value = oldest_ts.map(Value::BigInt).unwrap_or(Value::Null);
@@ -356,6 +382,7 @@ pub(super) fn retention_snapshot(
                     Value::UnsignedInteger(sweeper_state.ttl_rows_swept_total),
                     Value::UnsignedInteger(sweeper_state.ttl_pending_estimate),
                     Value::UnsignedInteger(sweeper_state.ttl_last_sweep_duration_ms),
+                    status,
                 ],
             ))
         })

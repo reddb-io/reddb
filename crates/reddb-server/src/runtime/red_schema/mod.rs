@@ -257,7 +257,7 @@ const POLICY_COLUMNS: [&str; 8] = [
 // the same four-column shape.
 const STATS_COLUMNS: [&str; 4] = ["collection", "entity", "metric", "value"];
 
-const RETENTION_COLUMNS: [&str; 11] = [
+const RETENTION_COLUMNS: [&str; 12] = [
     "name",
     "retention_duration",
     "oldest_row_ts",
@@ -270,6 +270,8 @@ const RETENTION_COLUMNS: [&str; 11] = [
     "ttl_rows_swept_total",
     "ttl_pending_sweep_estimate",
     "ttl_last_sweep_duration_ms",
+    // `active`: the server deletes by it. `stored`: it does not.
+    "retention_status",
 ];
 
 const QUEUE_COLUMNS: [&str; 8] = [

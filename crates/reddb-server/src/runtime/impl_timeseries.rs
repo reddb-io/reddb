@@ -76,6 +76,12 @@ impl RedDBRuntime {
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        if query.retention_ms == Some(0) {
+            let mut query = query.clone();
+            query.retention_ms = None;
+            let created = self.execute_create_timeseries(raw_query, &query)?;
+            return Ok(super::impl_ddl::say_zero_keeps_everything(created));
+        }
         for spec in &query.downsample_policies {
             crate::storage::timeseries::retention::DownsamplePolicy::parse(spec).ok_or_else(
                 || RedDBError::Query(format!("invalid downsample policy '{}'", spec)),
