@@ -262,7 +262,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | `MERGE INTO t USING o ON t.c = o.c` | the same | the same `CAST` on both sides |
   | `CASE WHEN c < '2025-06-02' THEN ...` | `DATE`, `TIME` | `CASE WHEN CAST(c AS TEXT) < '2025-06-02' THEN ...` |
   | `CASE WHEN c < '2025-06-02' THEN ...` | `TIMESTAMPTZ` | `CASE WHEN c < CAST('2025-06-02T00:00:00Z' AS TIMESTAMPTZ) THEN ...` |
-    | `CASE WHEN c < 10 THEN ...` | `DECIMAL` | `CASE WHEN CAST(c AS FLOAT) < 10 THEN ...` |
+  | `CASE WHEN c < 10 THEN ...` | `DECIMAL` | `CASE WHEN CAST(c AS FLOAT) < 10 THEN ...` |
 
   Use these forms only when both columns have the same type.
 - **A comparison with `NULL` can match every row** (measured in v1.62.23). In
