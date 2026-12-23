@@ -191,6 +191,20 @@ pub struct ProjectionSeal {
     pub digest: [u8; 32],
     pub writer_range: Option<(u64, u64)>,
     pub sum_exact: bool,
+    /// Missing in files of older versions, which also ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_types: Option<SealedValueTypes>,
+}
+
+/// The types of the numbers behind a sealed `value` column. A block stores
+/// them all as `f64`, so a SUM over it needs this to answer with the type that
+/// a SUM over the rows has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealedValueTypes {
+    Integers,
+    Floats,
+    Mixed,
 }
 
 #[derive(Debug, Clone, Default)]
