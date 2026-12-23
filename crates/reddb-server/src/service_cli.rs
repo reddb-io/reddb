@@ -1976,7 +1976,10 @@ fn build_runtime_with_bootstrap(
     // directory; falls back to polling when fanotify is unavailable
     // (non-Linux or unprivileged container).
     if let Some(data_path) = db_options.data_path.as_deref() {
-        let watch_dir = data_path.parent().unwrap_or(data_path);
+        let watch_dir = data_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
         crate::runtime::disk_space_monitor::DiskSpaceMonitor::new(watch_dir, 90).spawn();
     }
 

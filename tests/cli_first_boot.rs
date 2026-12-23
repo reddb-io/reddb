@@ -583,9 +583,20 @@ fn server_help_documents_first_boot_flags_and_idempotency() {
 /// over the hermetic baseline. Used to reproduce the release Docker
 /// image's baked-in env defaults (e.g. `REDDB_WIRE_BIND_ADDR`).
 fn spawn_server_with_envs(args: &[&str], stderr_path: &Path, envs: &[(&str, &str)]) -> ServerChild {
+    spawn_server_in(Path::new("."), args, stderr_path, envs)
+}
+
+/// [`spawn_server_with_envs`] with `folder` as the server's current folder.
+fn spawn_server_in(
+    folder: &Path,
+    args: &[&str],
+    stderr_path: &Path,
+    envs: &[(&str, &str)],
+) -> ServerChild {
     let stderr_file = File::create(stderr_path).expect("create stderr file");
     let mut cmd = Command::new(red_binary());
-    cmd.args(args)
+    cmd.current_dir(folder)
+        .args(args)
         .env_remove("REDDB_CERTIFICATE")
         .env_remove("REDDB_USERNAME")
         .env_remove("REDDB_PASSWORD")
@@ -1006,6 +1017,52 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
         !stderr.contains("Address already in use"),
         "no listener may lose the wire port to a collision.\nstderr:\n{stderr}"
     );
+}
+
+/// A database can be named without a folder (B-303): the server creates it in
+/// the current folder, saves it there and opens it again.
+#[test]
+fn server_accepts_a_database_file_name_without_a_folder() {
+    let dir = support::temp_data_dir("bare-file-name");
+    for boot in 1..=2 {
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let args = [
+            "server",
+            "--path",
+            "data.rdb",
+            "--no-log-file",
+            "--http",
+            "--http-bind",
+            &http_addr,
+        ];
+        let stderr_path = dir.join(format!("boot-{boot}.stderr"));
+        let mut server = spawn_server_in(&dir, &args, &stderr_path, &[]);
+        assert!(
+            wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+            "boot {boot} must serve; stderr:\n{}",
+            server.stderr()
+        );
+        assert!(dir.join("data.rdb").is_file());
+
+        let run = |sql: &str| {
+            let body = serde_json::json!({ "query": sql }).to_string();
+            let (status, text) = http_post(&http_addr, "/query", None, &body);
+            assert_eq!(status, 200, "boot {boot}, {sql}: {text}");
+            text
+        };
+        if boot == 1 {
+            run("CREATE TABLE notes (id INTEGER)");
+        }
+        run(&format!("INSERT INTO notes (id) VALUES ({boot})"));
+        let count = run("SELECT COUNT(*) AS total FROM notes");
+        let count: serde_json::Value = serde_json::from_str(&count).expect("json answer");
+        assert_eq!(
+            count["result"]["records"][0]["values"]["total"], boot,
+            "{count}"
+        );
+        let (status, text) = http_post(&http_addr, "/checkpoint", None, "");
+        assert_eq!(status, 200, "boot {boot}: {text}");
+    }
 }
 
 /// Issue #2055 (acceptance) — the HTTP-only path must record the wire
