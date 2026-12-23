@@ -2119,6 +2119,7 @@ mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
 pub mod ask_pipeline;
+mod ask_route;
 mod ask_threads;
 pub mod audit_log;
 pub mod audit_query;

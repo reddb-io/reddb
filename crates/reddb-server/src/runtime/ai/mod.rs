@@ -13,14 +13,17 @@
 //! at runtime config time.
 
 pub mod answer_cache_key;
+pub mod ask_help;
 pub mod ask_planner;
 pub mod ask_response_envelope;
+pub mod ask_router;
 pub mod ask_rql_planner;
 pub mod audit_record_builder;
 pub mod batch_client;
 pub mod cdc_enrichment;
 pub mod citation_parser;
 pub mod cost_guard;
+pub mod decision;
 pub mod dedup_cache;
 pub mod determinism_decider;
 pub mod explain_plan_builder;

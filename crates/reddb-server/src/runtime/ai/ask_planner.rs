@@ -34,6 +34,9 @@ pub enum AskIntent {
     Synthesis,
     /// "how would I capture events into a queue?" — suggestion envelope.
     HowTo,
+    /// "delete customer 3" — proposed statements, never run (ADR 0088). Only
+    /// the router picks it; the planner cannot.
+    Change,
 }
 
 impl AskIntent {
@@ -43,6 +46,7 @@ impl AskIntent {
             AskIntent::Factual => "factual",
             AskIntent::Synthesis => "synthesis",
             AskIntent::HowTo => "how_to",
+            AskIntent::Change => "change",
         }
     }
 
@@ -463,7 +467,7 @@ fn parse_native_tool_call(call: &crate::ai::AiToolCall) -> RedDBResult<PlannerTo
 /// may be a bare RQL string or a `{ "rql": "...", "rationale": "..." }` object;
 /// items without any statement text are skipped. Parser validation happens
 /// later in [`validate_suggestions`], not here.
-fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {
+pub(super) fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {
     let mut out = Vec::new();
     for item in items {
         if let Some(rql) = item.as_str() {
@@ -1111,7 +1115,7 @@ pub fn ground_with_refine<F: RetrievalFunnel>(funnel: &F) -> RedDBResult<Groundi
 
 /// Extract the outermost `{...}` JSON object from a model response that may
 /// carry code fences or surrounding prose.
-fn extract_json_object(raw: &str) -> Option<&str> {
+pub(super) fn extract_json_object(raw: &str) -> Option<&str> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     if end <= start {
