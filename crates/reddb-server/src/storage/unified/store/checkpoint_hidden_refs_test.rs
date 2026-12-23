@@ -38,7 +38,7 @@ fn ids(store: &UnifiedStore, collection: &str) -> Vec<EntityId> {
     ids
 }
 
-/// The targets the last checkpoint published for the only row of `links`.
+/// The targets the last checkpoint published for `row` of `links`.
 fn published_targets(store: &UnifiedStore, row: EntityId) -> Vec<EntityId> {
     let bytes = store.btree_indices.read()["links"]
         .get(&row.raw().to_be_bytes())
@@ -78,7 +78,9 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         checkpoint(&db);
 
         let store = db.db().store();
-        let row = ids(&store, "links")[0];
+        // Only a row in memory takes a reference, and the first one has left it.
+        run(&db, WRITER, "INSERT INTO links (v) VALUES (8)");
+        let row = *ids(&store, "links").iter().max().expect("new row");
         run(&db, OTHER, "BEGIN");
         run(
             &db,
