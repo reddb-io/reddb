@@ -239,6 +239,35 @@ hydration, boot fails and must restart from the newer head. An old writer can
 finish uploading a payload after takeover, but cannot replace a head claimed by
 its successor.
 
+**Local files or remote copy (head format 1).** The remote copy is as new as the
+last checkpoint, flush or clean stop, so the local disk can hold newer confirmed
+rows. Every claim has a random id, stored in `HEAD.json` and in
+`<data>.lease.json` next to the data file. At a start:
+
+- **Nobody else has claimed the store since:** the server uses its local files.
+- **Another server has claimed it,** even if it has stopped again or published
+  nothing: the server loads the remote copy. If its own files can have changes
+  that were never published, it first moves them to
+  `<data>.set-aside-<sequence>-<time>`.
+- **The local disk is empty:** the server loads the remote copy.
+
+One line on standard error names the copy that is used, the reason, and the
+set-aside folder with its size. RedDB never deletes that folder. To read it, copy
+it and start a server without `RED_LEASE_REQUIRED` on the copy. Loading a remote
+copy needs disk space for both copies. If there isn't enough, or if the data
+folder can't be written:
+
+- **`embedded` or no preset:** the start stops and the local files stay as they
+  are.
+- **`serverless`:** the server starts with the remote copy in a temporary folder.
+  Confirmed rows that were never published are then not shown, but they stay in
+  the data folder. The line on standard error says so, and so do
+  `newer_rows_not_shown` in `GET /admin/status` and
+  `writer_lease.newer_rows_not_shown` in the health report.
+
+If another process has the data folder open, a start waits for its end, at most
+`RED_LEASE_TTL_SECS`, and then stops.
+
 By default every store publishes one immutable `.rdb` snapshot per flush,
 checkpoint, and graceful shutdown (head format 1). With
 `RED_SERVERLESS_WAL_ARCHIVE=true`, paged stores — including the vault store

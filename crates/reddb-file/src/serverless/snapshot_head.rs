@@ -24,6 +24,10 @@ pub struct ServerlessSnapshotHead {
     /// Physical generation and WAL stream ownership (format 2). `None` for a
     /// single-file snapshot head (format 1).
     pub generation: Option<ServerlessGenerationRef>,
+    /// Random id of the claim that owns this head. The data folder of the
+    /// owner keeps it too. `None` when an older version wrote the head: it
+    /// drops fields it doesn't know.
+    pub claim_id: Option<String>,
 }
 
 impl ServerlessSnapshotHead {
@@ -78,6 +82,9 @@ pub fn encode_serverless_snapshot_head_json(
         "snapshot_key".to_string(),
         JsonValue::String(head.snapshot_key.clone()),
     );
+    if let Some(claim_id) = &head.claim_id {
+        object.insert("claim_id".to_string(), JsonValue::String(claim_id.clone()));
+    }
     if let Some(generation) = &head.generation {
         super::wal_archive::encode_generation_ref(&mut object, generation);
     }
@@ -113,6 +120,10 @@ pub fn decode_serverless_snapshot_head_json(bytes: &[u8]) -> RdbFileResult<Serve
         publication_sequence: required_u64(object, "publication_sequence")?,
         snapshot_key: required_string(object, "snapshot_key")?,
         generation,
+        claim_id: object
+            .get("claim_id")
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string),
     })
 }
 
@@ -145,6 +156,7 @@ mod tests {
             publication_sequence: 11,
             snapshot_key: "databases/main.rdb.serverless/snapshots/7/11.rdb".to_string(),
             generation: None,
+            claim_id: Some("claim-a".to_string()),
         };
 
         let decoded = decode_serverless_snapshot_head_json(
@@ -179,6 +191,7 @@ mod tests {
                     },
                 ],
             }),
+            claim_id: None,
         };
         let bytes = encode_serverless_snapshot_head_json(&head).expect("encode head");
         let text = String::from_utf8(bytes.clone()).expect("utf8");
