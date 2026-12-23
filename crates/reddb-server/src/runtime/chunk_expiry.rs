@@ -336,6 +336,9 @@ struct TablePasses {
     resume_after: Option<Vec<u8>>,
     settings: Option<Settings>,
     warned: bool,
+    /// Where the marks since the last full pass ended. The primary clears a
+    /// mark once the rows are gone, perhaps before the pass of a replica.
+    marked_before: u64,
 }
 
 /// What is stored about the expiry of a table.
@@ -421,6 +424,9 @@ impl RedDBRuntime {
         };
         let mut limits = settings.marks.clone();
         let marked = !limits.is_empty();
+        for mark in &limits {
+            state.marked_before = state.marked_before.max(mark.before_ns);
+        }
         let expired = |lifetime_ns: Option<u64>| {
             let cutoff_ns = now_ns.checked_sub(lifetime_ns?)?;
             Some(registry.expired_before(&spec.name, cutoff_ns))
@@ -451,7 +457,8 @@ impl RedDBRuntime {
             .iter()
             .map(|limit| limit.before_ns)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(state.marked_before);
         let retention_column = resolve_timestamp_column(&contract);
         if is_table && retention_column.as_ref() == Some(&spec.time_column) {
             // Another task deletes the rows that `SET RETENTION` lets expire.
@@ -586,6 +593,9 @@ impl RedDBRuntime {
         if pass.cursor.visited_every_position() {
             state.next_full = Some(Instant::now() + pass.work * FULL_PASS_PAUSE);
             let gone = registry.remove_empty_chunks(table, before_ns, &pass.occupied);
+            if pass.limits.iter().all(|limit| limit.last_row == u64::MAX) {
+                state.marked_before = 0;
+            }
             if gone > 0 {
                 let mut sweeper = self.inner.retention_sweeper.write();
                 sweeper.record_segments_retired(table, gone, now_ms);
@@ -728,6 +738,38 @@ mod tests {
     /// The start of a chunk that the real clock doesn't reach.
     fn later() -> u64 {
         (now() / HOUR + 24) * HOUR
+    }
+
+    #[test]
+    fn chunks_leave_the_list_after_their_mark_was_cleared() {
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        drop(runtime.background_tasks.take());
+        run(&runtime, CREATE);
+        let start = (now() / HOUR - 9) * HOUR;
+        insert(&runtime, start, 1);
+        insert(&runtime, start + 5 * HOUR, 2);
+        let before = start + 2 * HOUR;
+        let call = format!("HYPERTABLE_DROP_CHUNKS_BEFORE('t', {before})");
+        assert_eq!(number(&runtime, &call), 1);
+        let db = runtime.db();
+        let spec = db.hypertables().get("t").expect("t");
+        let due = || {
+            let mut expiry = runtime.inner.chunk_expiry.lock();
+            let state = expiry.0.entry("t".into()).or_default();
+            let due = runtime.due_chunks(&db, &spec, now(), state);
+            due.expect("due").is_some()
+        };
+        assert!(due());
+        // As the changes of the primary arrive on a replica.
+        run(&runtime, "DELETE FROM t WHERE v = 1");
+        save_marks(&db, "t", &[]).expect("clear");
+        work(&runtime, now(), || chunks(&runtime) == 1);
+        assert!(!due());
+        // A later row with an old time is not covered.
+        insert(&runtime, start, 3);
+        work_in_vain(&runtime, now());
+        assert_eq!(rows(&runtime), [2, 3]);
+        assert_eq!(chunks(&runtime), 2);
     }
 
     fn file(directory: &tempfile::TempDir) -> RedDBRuntime {
