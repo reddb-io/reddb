@@ -830,7 +830,11 @@ impl RedDBRuntime {
     }
 
     pub fn catalog(&self) -> CatalogModelSnapshot {
-        self.inner.db.snapshot().catalog_model_snapshot()
+        let db = self.inner.db.snapshot();
+        db.stored_catalog_model_snapshot().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the settings of the queues cannot be read");
+            db.catalog_model_snapshot()
+        })
     }
 
     /// Fallible catalog for disk-resident databases. The decode workspace shares
@@ -845,7 +849,7 @@ impl RedDBRuntime {
             .resident_memory_bytes_max
             .is_none()
         {
-            return Ok(self.catalog());
+            return Ok(self.inner.db.snapshot().stored_catalog_model_snapshot()?);
         }
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)

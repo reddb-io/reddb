@@ -112,26 +112,38 @@ pub(super) fn row_text(
     }
 }
 
-fn discover_queue_dlqs(store: &UnifiedStore) -> HashSet<String> {
+/// The entities that `filter` accepts, also those that are only on disk.
+pub(super) fn stored_entities(
+    manager: &crate::storage::unified::manager::SegmentManager,
+    filter: impl Fn(&UnifiedEntity) -> bool,
+) -> RedDBResult<Vec<UnifiedEntity>> {
+    let mut found = Vec::new();
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        if filter(entity) {
+            found.push(entity.clone());
+        }
+        true
+    })?;
+    Ok(found)
+}
+
+fn discover_queue_dlqs(store: &UnifiedStore) -> RedDBResult<HashSet<String>> {
     const QUEUE_META_COLLECTION: &str = "red.queue.meta";
 
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
-        return HashSet::new();
+        return Ok(HashSet::new());
     };
 
-    manager
-        .query_all(|entity| {
-            entity
-                .data
-                .as_row()
-                .is_some_and(|row| row_text(row, "kind").as_deref() == Some("queue_config"))
-        })
-        .into_iter()
-        .filter_map(|entity| {
-            let row = entity.data.as_row()?;
-            row_text(row, "dlq")
-        })
-        .collect()
+    let mut dlqs = HashSet::new();
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        if let Some(row) = entity.data.as_row() {
+            if row_text(row, "kind").as_deref() == Some("queue_config") {
+                dlqs.extend(row_text(row, "dlq"));
+            }
+        }
+        true
+    })?;
+    Ok(dlqs)
 }
 
 pub(super) struct InternalCollectionRegistry {
@@ -139,10 +151,10 @@ pub(super) struct InternalCollectionRegistry {
 }
 
 impl InternalCollectionRegistry {
-    pub(super) fn from_store(store: &UnifiedStore) -> Self {
-        Self {
-            dlqs: discover_queue_dlqs(store),
-        }
+    pub(super) fn from_store(store: &UnifiedStore) -> RedDBResult<Self> {
+        Ok(Self {
+            dlqs: discover_queue_dlqs(store)?,
+        })
     }
 
     pub(super) fn is_internal(&self, collection: &str) -> bool {

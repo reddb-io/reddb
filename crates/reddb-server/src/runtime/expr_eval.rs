@@ -1754,21 +1754,28 @@ fn vcs_commit_index(db: &RedDB) -> HashMap<String, VcsCommitNode> {
     else {
         return HashMap::new();
     };
-    manager
-        .query_all(|_| true)
-        .into_iter()
-        .filter_map(|entity| {
-            let row = entity.data.as_row()?;
-            let hash = row_text_field(row, "id")?;
-            Some((
+    let mut commits = HashMap::new();
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+        let Some(row) = entity.data.as_row() else {
+            return true;
+        };
+        if let Some(hash) = row_text_field(row, "id") {
+            commits.insert(
                 hash,
                 VcsCommitNode {
                     parents: row_string_list_field(row, "parents"),
                     height: row_u64_field(row, "height").unwrap_or(0),
                 },
-            ))
-        })
-        .collect()
+            );
+        }
+        true
+    });
+    if let Err(error) = read {
+        // Without every commit, a wrong ancestor would look like the right one.
+        tracing::warn!(%error, "the commits cannot be read");
+        return HashMap::new();
+    }
+    commits
 }
 
 fn collect_vcs_ancestors(
