@@ -6377,7 +6377,8 @@ async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
     }
 }
 
-/// `SELECT` over PostgreSQL gives every row or an error, never a part of them.
+/// `SELECT` on one table over PostgreSQL gives every row or an error, never a
+/// part of them.
 /// With one snapshot for the transaction, as after a plain `BEGIN`, the rows
 /// must all be on this server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -6484,10 +6485,17 @@ async fn postgres_reads_give_every_row_or_an_error() {
                 }
                 pg.run("COMMIT").expect("COMMIT");
 
-                pg.run(&begin).expect("BEGIN");
-                let refused = pg.run("SELECT id, v FROM two").expect_err(level);
-                assert!(refused.contains("READ COMMITTED"), "{refused}");
-                pg.run("ROLLBACK").expect("ROLLBACK");
+                // One table that is only partly here is enough to refuse.
+                for sql in [
+                    "SELECT id, v FROM two",
+                    "SELECT id FROM three WHERE id IN (SELECT id FROM two)",
+                    "SELECT id FROM three WHERE id NOT IN (SELECT id FROM two)",
+                ] {
+                    pg.run(&begin).expect("BEGIN");
+                    let refused = pg.run(sql).expect_err(sql);
+                    assert!(refused.contains("READ COMMITTED"), "{sql}: {refused}");
+                    pg.run("ROLLBACK").expect("ROLLBACK");
+                }
 
                 let mut refusals = 0;
                 for id in 1..=30 {
