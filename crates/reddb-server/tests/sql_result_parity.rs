@@ -2066,7 +2066,8 @@ fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
             assert!(error.contains("NOT_YET_SUPPORTED"), "{sql}: {error}");
         }
     }
-    let rows = "SELECT row_no FROM compat_l WHERE join_code <> 1 ORDER BY row_no";
+    let rows = "SELECT row_no FROM compat_l
+                WHERE join_code IS NOT NULL AND join_code <> 1 ORDER BY row_no";
     assert_eq!(integers(&runtime, rows, "row_no"), [1, 2, 4]);
     runtime
         .execute_query(&format!("DELETE FROM compat_l WHERE {twice}"))
