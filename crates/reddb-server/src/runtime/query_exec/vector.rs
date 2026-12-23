@@ -13,6 +13,7 @@ use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
+use reddb_types::vector_metadata::MetadataValueRef;
 
 pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
@@ -359,15 +360,17 @@ pub(crate) fn runtime_vector_matches(
         && !branch_view
         && crate::runtime::impl_core::current_tenant().is_none()
         && manager.count() >= crate::storage::engine::vector_sq8::MIN_SQ8_VECTORS;
+    let backing_state = || {
+        if !manager.has_backing() {
+            return None;
+        }
+        manager
+            .try_with_pinned_backing(|v| Ok((v.backing_revision(), v.total_entities())))
+            .ok()
+            .flatten()
+    };
     let sq8_generation = sq8_eligible.then(|| {
-        let backing = if manager.has_backing() {
-            manager
-                .try_with_pinned_backing(|v| Ok((v.backing_revision(), v.total_entities())))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let backing = backing_state();
         crate::storage::engine::vector_sq8::VectorCollectionGeneration {
             source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
@@ -378,9 +381,9 @@ pub(crate) fn runtime_vector_matches(
     });
 
     if let Some(ref generation) = sq8_generation {
-        if let Some(sq8_index) = db
-            .vector_sq8_cache()
-            .get_if_fresh(&query.collection, generation)
+        if let Some((sq8_index, changed)) =
+            db.vector_sq8_cache()
+                .get_usable(&query.collection, generation, &manager, backing_state)
         {
             if let Some(sq8_query) = sq8_index.prepare(vector, metric) {
                 let score_of = |distance: f32| match metric {
@@ -412,6 +415,90 @@ pub(crate) fn runtime_vector_matches(
                 } else {
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
+                }
+
+                // Compare one row at full precision. The copy only finds
+                // candidates: visibility, policies and filters are checked here.
+                let mut compare = |id: EntityId,
+                                   top: &mut VectorTopK,
+                                   stats: &mut VectorQueryStats|
+                 -> RedDBResult<VectorCandidate> {
+                    stats.candidates_examined += 1;
+                    let visible = |entity: &UnifiedEntity| {
+                        (snapshot.is_some() || entity.xmax == 0)
+                            && crate::runtime::impl_core::entity_visible_with_context(
+                                snapshot.as_ref(),
+                                entity,
+                            )
+                    };
+                    let mut rank = |entity: &UnifiedEntity| {
+                        let EntityData::Vector(data) = &entity.data else {
+                            return;
+                        };
+                        if data.dense.len() != vector.len() {
+                            return;
+                        }
+                        stats.exact_distance_evaluations += 1;
+                        reranked += 1;
+                        let distance = prepared_query.distance(&data.dense);
+                        let score = score_of(distance);
+                        if query.threshold.is_some_and(|threshold| match metric {
+                            DistanceMetric::L2 => distance > threshold,
+                            DistanceMetric::Cosine | DistanceMetric::InnerProduct => {
+                                score < threshold
+                            }
+                        }) {
+                            return;
+                        }
+                        top.consider(entity, score, distance);
+                    };
+                    if !rls_enabled {
+                        let outcome = visit_vector_candidate(
+                            &manager,
+                            id,
+                            filter.as_ref(),
+                            visible,
+                            &mut rank,
+                        )?;
+                        match outcome {
+                            VectorCandidate::Visited => {}
+                            VectorCandidate::NotVisible => stats.visibility_rejected += 1,
+                            VectorCandidate::Filtered => stats.metadata_rejected += 1,
+                        }
+                        return Ok(outcome);
+                    }
+                    // Row policies can run arbitrary reads, so evaluate them on
+                    // an owned copy outside the segment lock.
+                    let row =
+                        db.store()
+                            .try_get_with_metadata(&query.collection, id, usize::MAX)?;
+                    let Some((entity, metadata)) = row.filter(|(entity, _)| visible(entity)) else {
+                        stats.visibility_rejected += 1;
+                        return Ok(VectorCandidate::NotVisible);
+                    };
+                    if !runtime.search_entity_rls_allowed_with_metadata(
+                        &query.collection,
+                        &entity,
+                        Some(metadata.as_ref()),
+                        &mut rls_cache,
+                    ) {
+                        stats.rls_rejected += 1;
+                        return Ok(VectorCandidate::Filtered);
+                    }
+                    if filter.as_ref().is_some_and(|filter| {
+                        !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
+                    }) {
+                        stats.metadata_rejected += 1;
+                        return Ok(VectorCandidate::Filtered);
+                    }
+                    rank(&entity);
+                    Ok(VectorCandidate::Visited)
+                };
+
+                // The copy is out of date for these rows, so read them first.
+                for &id in &changed {
+                    crate::runtime::function_budget::charge(1)?;
+                    compare(id, &mut top, stats)?;
                 }
 
                 // Visit the nearest candidates first, in batches, instead of
@@ -490,6 +577,9 @@ pub(crate) fn runtime_vector_matches(
                             break;
                         }
                         crate::runtime::function_budget::charge(1)?;
+                        if !changed.is_empty() && changed.binary_search(&cand.entity_id).is_ok() {
+                            continue;
+                        }
                         if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
                             || (!is_approx
                                 && top
@@ -500,82 +590,10 @@ pub(crate) fn runtime_vector_matches(
                             continue;
                         }
                         examined += 1;
-                        stats.candidates_examined += 1;
-                        let visible = |entity: &UnifiedEntity| {
-                            (snapshot.is_some() || entity.xmax == 0)
-                                && crate::runtime::impl_core::entity_visible_with_context(
-                                    snapshot.as_ref(),
-                                    entity,
-                                )
-                        };
-                        let mut rank = |entity: &UnifiedEntity| {
-                            let EntityData::Vector(data) = &entity.data else {
-                                return;
-                            };
-                            if data.dense.len() != vector.len() {
-                                return;
-                            }
-                            stats.exact_distance_evaluations += 1;
-                            reranked += 1;
-                            let distance = prepared_query.distance(&data.dense);
-                            let score = score_of(distance);
-                            if query.threshold.is_some_and(|threshold| match metric {
-                                DistanceMetric::L2 => distance > threshold,
-                                DistanceMetric::Cosine | DistanceMetric::InnerProduct => {
-                                    score < threshold
-                                }
-                            }) {
-                                return;
-                            }
-                            top.consider(entity, score, distance);
-                        };
-                        if !rls_enabled {
-                            match visit_vector_candidate(
-                                &manager,
-                                cand.entity_id,
-                                filter.as_ref(),
-                                visible,
-                                &mut rank,
-                            )? {
-                                VectorCandidate::Visited => {
-                                    rerank_left = rerank_left.map(|left| left - 1);
-                                }
-                                VectorCandidate::NotVisible => stats.visibility_rejected += 1,
-                                VectorCandidate::Filtered => stats.metadata_rejected += 1,
-                            }
-                            continue;
+                        if let VectorCandidate::Visited = compare(cand.entity_id, &mut top, stats)?
+                        {
+                            rerank_left = rerank_left.map(|left| left - 1);
                         }
-                        // Row policies can run arbitrary reads, so evaluate them on
-                        // an owned copy outside the segment lock.
-                        let Some((entity, metadata)) = db.store().try_get_with_metadata(
-                            &query.collection,
-                            cand.entity_id,
-                            usize::MAX,
-                        )?
-                        else {
-                            stats.visibility_rejected += 1;
-                            continue;
-                        };
-                        if !visible(&entity) {
-                            stats.visibility_rejected += 1;
-                            continue;
-                        }
-                        if !runtime.search_entity_rls_allowed_with_metadata(
-                            &query.collection,
-                            &entity,
-                            Some(metadata.as_ref()),
-                            &mut rls_cache,
-                        ) {
-                            stats.rls_rejected += 1;
-                            continue;
-                        }
-                        if filter.as_ref().is_some_and(|filter| {
-                            !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
-                        }) {
-                            stats.metadata_rejected += 1;
-                            continue;
-                        }
-                        rank(&entity);
                     }
                     if rerank_left == Some(0) {
                         break;
@@ -768,34 +786,21 @@ fn visit_vector_candidate(
     visible: impl Fn(&UnifiedEntity) -> bool,
     mut visit: impl FnMut(&UnifiedEntity),
 ) -> RedDBResult<VectorCandidate> {
-    if let Some(filter) = filter {
-        match manager.get_with(id, &visible) {
-            Some(false) => return Ok(VectorCandidate::NotVisible),
-            Some(true) => {
-                let metadata = match manager.get_metadata(id) {
-                    Some(metadata) => Some(metadata),
-                    None => manager.try_get_metadata(id, usize::MAX)?,
-                };
-                if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
-                    return Ok(VectorCandidate::Filtered);
-                }
+    let resident = manager.get_with_metadata(id, |entity, fields| {
+        if !visible(entity) {
+            return VectorCandidate::NotVisible;
+        }
+        if let Some(filter) = filter {
+            let fields = fields();
+            if !runtime_metadata_matches_vector_filter(&|key| fields?.get(key), filter) {
+                return VectorCandidate::Filtered;
             }
-            None => {}
         }
-    }
-    let resident = manager.get_with(id, |entity| {
-        let visible = visible(entity);
-        if visible {
-            visit(entity);
-        }
-        visible
+        visit(entity);
+        VectorCandidate::Visited
     });
-    if let Some(visible) = resident {
-        return Ok(if visible {
-            VectorCandidate::Visited
-        } else {
-            VectorCandidate::NotVisible
-        });
+    if let Some(candidate) = resident {
+        return Ok(candidate);
     }
     // Cold records decode the entity and its metadata together.
     let Some((entity, metadata, _)) = manager.try_get_cold_with_metadata(id, usize::MAX)? else {
@@ -860,17 +865,12 @@ fn runtime_vector_metadata_matches_filter(
     metadata: Option<&Metadata>,
     filter: &VectorMetadataFilter,
 ) -> bool {
-    match metadata {
-        Some(metadata) => runtime_metadata_matches_vector_filter(metadata, filter),
-        None => {
-            let empty = Metadata::default();
-            runtime_metadata_matches_vector_filter(&empty, filter)
-        }
-    }
+    runtime_metadata_matches_vector_filter(&|key| metadata?.get(key), filter)
 }
 
-fn runtime_metadata_matches_vector_filter(
-    metadata: &Metadata,
+/// `field` returns the stored value of a metadata field.
+fn runtime_metadata_matches_vector_filter<'m>(
+    field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
 ) -> bool {
     match filter {
@@ -879,21 +879,18 @@ fn runtime_metadata_matches_vector_filter(
             center_lat,
             center_lon,
             radius_km,
-        } => metadata
-            .get(key)
+        } => field(key)
             .and_then(runtime_metadata_geo_point)
             .is_some_and(|(lat, lon)| {
                 crate::geo::haversine_km(*center_lat, *center_lon, lat, lon) <= *radius_km
             }),
         VectorMetadataFilter::And(filters) => filters
             .iter()
-            .all(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
+            .all(|filter| runtime_metadata_matches_vector_filter(field, filter)),
         VectorMetadataFilter::Or(filters) => filters
             .iter()
-            .any(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
-        VectorMetadataFilter::Not(inner) => {
-            !runtime_metadata_matches_vector_filter(metadata, inner)
-        }
+            .any(|filter| runtime_metadata_matches_vector_filter(field, filter)),
+        VectorMetadataFilter::Not(inner) => !runtime_metadata_matches_vector_filter(field, inner),
         VectorMetadataFilter::Eq(key, _)
         | VectorMetadataFilter::Ne(key, _)
         | VectorMetadataFilter::Gt(key, _)
@@ -907,12 +904,21 @@ fn runtime_metadata_matches_vector_filter(
         | VectorMetadataFilter::EndsWith(key, _)
         | VectorMetadataFilter::Exists(key)
         | VectorMetadataFilter::NotExists(key) => {
-            // Each of these reads one key, so convert only that one.
-            let mut entry = MetadataEntry::new();
-            if let Some(value) = metadata.get(key).and_then(runtime_vector_metadata_value) {
-                entry.insert(key.as_str(), value);
-            }
-            filter.matches(&entry)
+            // Each of these reads one key. Lists and references are compared
+            // as text, so only they need a converted copy.
+            let converted;
+            let value = match field(key) {
+                None | Some(UnifiedMetadataValue::Null) => None,
+                Some(UnifiedMetadataValue::Bool(value)) => Some(MetadataValueRef::Bool(*value)),
+                Some(UnifiedMetadataValue::Int(value)) => Some(MetadataValueRef::Integer(*value)),
+                Some(UnifiedMetadataValue::Float(value)) => Some(MetadataValueRef::Float(*value)),
+                Some(UnifiedMetadataValue::String(value)) => Some(MetadataValueRef::String(value)),
+                Some(value) => {
+                    converted = runtime_vector_metadata_value(value);
+                    converted.as_ref().and_then(VectorMetadataValue::borrowed)
+                }
+            };
+            filter.matches_with(&|_| value)
         }
     }
 }
@@ -1643,7 +1649,7 @@ mod b144_vector_topk_tests {
                     ),
                 ] {
                     assert_eq!(
-                        runtime_metadata_matches_vector_filter(&metadata, &filter),
+                        runtime_metadata_matches_vector_filter(&|key| metadata.get(key), &filter),
                         expected,
                         "{filter:?} on {value:?}"
                     );
@@ -1724,8 +1730,11 @@ mod b234_vector_cache_snapshot_tests {
         let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
             panic!("expected a vector query");
         };
+        let reddb_rql::ast::VectorSource::Literal(vector) = &query.query_vector else {
+            panic!("expected a literal vector");
+        };
         let mut stats = VectorQueryStats::default();
-        let hits = runtime_vector_matches(rt, &query, &[1.0, 0.0, 0.0, 0.0], &mut stats)
+        let hits = runtime_vector_matches(rt, &query, vector, &mut stats)
             .expect("search")
             .into_iter()
             .map(|hit| {
@@ -1745,10 +1754,7 @@ mod b234_vector_cache_snapshot_tests {
     fn database(paged: bool) -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut rt = if paged {
-            let options = RedDBOptions::persistent(dir.path().join("vectors.rdb"))
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_bounded_disk_residency(true)
-                .with_auto_checkpoint(0);
+            let options = options(&dir);
             {
                 let first = RedDBRuntime::with_options(options.clone()).expect("runtime");
                 seed(&first);
@@ -1957,40 +1963,338 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
+    fn move_row(rt: &RedDBRuntime, content: &str, vector: &str) {
+        assert!(try_move_row(rt, content, vector), "move {content}");
+    }
+
+    /// Whether the row was there and could be changed.
+    fn try_move_row(rt: &RedDBRuntime, content: &str, vector: &str) -> bool {
+        let manager = rt.db().store().get_collection("v").expect("collection");
+        let mut id = None;
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                if let EntityData::Vector(data) = &entity.data {
+                    if entity.xmax == 0 && data.content.as_deref() == Some(content) {
+                        id = Some(entity.id);
+                    }
+                }
+                true
+            })
+            .expect("find the row");
+        let Some(id) = id else {
+            return false;
+        };
+        rt.patch_entity(PatchEntityInput {
+            collection: "v".to_string(),
+            id,
+            payload: crate::json::Value::Null,
+            operations: vec![PatchEntityOperation {
+                op: PatchEntityOperationType::Set,
+                path: vec!["fields".to_string(), "dense".to_string()],
+                value: Some(crate::json::from_str(vector).expect("vector")),
+            }],
+        })
+        .is_ok()
+    }
+
     #[test]
     fn b234_update_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             // The farthest row becomes the closest one.
             let last = format!("c{}", ROWS - 1);
-            let move_last = |rt: &RedDBRuntime| {
-                let manager = rt.db().store().get_collection("v").expect("collection");
-                let mut id = None;
-                manager
-                    .try_for_each_entity(usize::MAX, |entity| {
-                        if let EntityData::Vector(data) = &entity.data {
-                            if data.content.as_deref() == Some(last.as_str()) {
-                                id = Some(entity.id);
-                            }
-                        }
-                        true
-                    })
-                    .expect("find the last row");
-                rt.patch_entity(PatchEntityInput {
-                    collection: "v".to_string(),
-                    id: id.expect("last row"),
-                    payload: crate::json::Value::Null,
-                    operations: vec![PatchEntityOperation {
-                        op: PatchEntityOperationType::Set,
-                        path: vec!["fields".to_string(), "dense".to_string()],
-                        value: Some(crate::json::from_str("[1.0, 0.0, 0.0, 0.0]").expect("vector")),
-                    }],
-                })
-                .expect("patch");
-            };
+            let move_last = |rt: &RedDBRuntime| move_row(rt, &last, "[1.0, 0.0, 0.0, 0.0]");
             let (_, late) = write_in_the_gap(paged, move_last, nothing);
             assert_eq!(late[0], last, "paged={paged}");
             assert_eq!(late[1..], SEEDED[..4], "paged={paged}");
+        }
+    }
+
+    /// Both search modes find what a full scan finds. Returns the contents and
+    /// how many rows the exact search read.
+    fn check(rt: &RedDBRuntime, step: &str) -> (Vec<String>, u64) {
+        let _reader = Connection::enter(READER);
+        let now = frame(rt);
+        let expected = search(rt, &now, EXACT, false).0;
+        let (hits, stats) = search(rt, &now, EXACT, true);
+        assert_eq!(hits, expected, "exact search after: {step}");
+        let approximate = search(rt, &now, APPROXIMATE, true).0;
+        assert_eq!(approximate, expected, "approximate search after: {step}");
+        (
+            expected.into_iter().map(|hit| hit.2).collect(),
+            stats.candidates_examined,
+        )
+    }
+
+    /// B-288: a few writes must not make the next search read every row again.
+    #[test]
+    fn b288_searches_keep_the_copy_after_a_few_writes() {
+        let _lock = vector_sq8_override_lock();
+        let (_dir, rt) = database(true);
+        let copied = || rt.db().vector_sq8_cache_vectors();
+        assert_eq!(check(&rt, "the first search").0, SEEDED);
+        assert_eq!(copied(), ROWS as u64);
+
+        let _writer = Connection::enter(WRITER);
+        let run = |statement: &str| {
+            rt.execute_query(statement).expect(statement);
+        };
+        let steps: [(&str, &dyn Fn(), &[&str]); 9] = [
+            ("insert", &|| run(INSERT_BEST), &WITH_BEST),
+            (
+                "the new row moves away",
+                &|| move_row(&rt, "best", "[-1.0, 0.0, 0.0, 0.0]"),
+                &SEEDED,
+            ),
+            (
+                "a copied row moves away",
+                &|| move_row(&rt, "c0", "[-1.0, 0.0, 0.0, 0.0]"),
+                &WITHOUT_C0,
+            ),
+            (
+                "a copied row comes near",
+                &|| move_row(&rt, "c150", "[1.0, 0.0, 0.0, 0.0]"),
+                &["c150", "c1", "c2", "c3", "c4"],
+            ),
+            (
+                "delete a copied row",
+                &|| run("DELETE FROM v WHERE content = 'c1'"),
+                &["c150", "c2", "c3", "c4", "c5"],
+            ),
+            (
+                "delete a changed row",
+                &|| run("DELETE FROM v WHERE content = 'c150'"),
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "insert in an open transaction",
+                &|| {
+                    run("BEGIN");
+                    run(INSERT_BEST);
+                },
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "rollback",
+                &|| run("ROLLBACK"),
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "commit",
+                &|| {
+                    run("BEGIN");
+                    run(INSERT_BEST);
+                    run("COMMIT");
+                },
+                &["best", "c2", "c3", "c4", "c5"],
+            ),
+        ];
+        for (step, write, expected) in steps {
+            write();
+            let (found, examined) = check(&rt, step);
+            assert_eq!(found, expected, "{step}");
+            assert_eq!(copied(), ROWS as u64, "new copy after: {step}");
+            assert!(examined < ROWS as u64, "{step}: read {examined} rows");
+        }
+
+        // A checkpoint moves the changed rows, so the next search copies again.
+        rt.checkpoint().expect("checkpoint");
+        run("DELETE FROM v WHERE content = 'c2'");
+        let (found, examined) = check(&rt, "checkpoint and delete");
+        assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
+        assert!(examined >= ROWS as u64 - 3, "read only {examined} rows");
+        let (found, examined) = check(&rt, "the search after it");
+        assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
+        assert!(examined < ROWS as u64 - 3, "read {examined} rows");
+    }
+
+    #[test]
+    fn b288_many_writes_make_one_new_copy() {
+        let _lock = vector_sq8_override_lock();
+        let (_dir, rt) = database(true);
+        let copied = || rt.db().vector_sq8_cache_vectors();
+        check(&rt, "the first search");
+        let _writer = Connection::enter(WRITER);
+        for row in 0..65 {
+            assert_eq!(copied(), ROWS as u64, "{row} new rows");
+            rt.execute_query(INSERT_BEST).expect("insert");
+            check(&rt, "insert");
+        }
+        assert_eq!(copied(), ROWS as u64 + 65);
+    }
+
+    fn options(dir: &tempfile::TempDir) -> RedDBOptions {
+        RedDBOptions::persistent(dir.path().join("vectors.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0)
+    }
+
+    /// Deterministic, so that a failing case fails again.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % limit
+        }
+
+        /// One of 64 directions, so that many rows are equally near.
+        fn vector(&mut self) -> String {
+            let angle = self.below(64) as f32 * std::f32::consts::TAU / 64.0;
+            format!("[{:.5}, {:.5}, 0.0, 0.0]", angle.cos(), angle.sin())
+        }
+    }
+
+    /// B-288: whatever is written between two searches, both modes find what a
+    /// full scan finds. So does a statement that started before the writes.
+    #[test]
+    fn b288_random_writes_match_a_full_scan_1() {
+        random_writes_match_a_full_scan(0..4);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_2() {
+        random_writes_match_a_full_scan(4..8);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_3() {
+        random_writes_match_a_full_scan(8..12);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_4() {
+        random_writes_match_a_full_scan(12..16);
+    }
+
+    // Four tests, so that each stays inside the time limit of one test.
+    fn random_writes_match_a_full_scan(cases: std::ops::Range<u64>) {
+        let _lock = vector_sq8_override_lock();
+        for case in cases {
+            let (paged, policy) = (case % 2 == 0, case % 4 >= 2);
+            let mut random = Random(case * 7919 + 1);
+            let (dir, mut rt) = database(paged);
+            if policy {
+                for statement in [
+                    "CREATE POLICY own ON VECTORS OF v FOR SELECT USING (metadata.bucket = 1)",
+                    "ALTER TABLE v ENABLE ROW LEVEL SECURITY",
+                ] {
+                    rt.execute_query(statement).expect(statement);
+                }
+            }
+            let mut early: Vec<StatementExecutionFrame> = Vec::new();
+            let mut open = false;
+            let mut rows = ROWS as u64;
+            let (mut with_copy, mut found, mut refused) = (0, 0, 0);
+            let mut done: std::collections::BTreeMap<&str, usize> = Default::default();
+            for step in 0..120 {
+                let writer = Connection::enter(WRITER);
+                let ok = |statement: String| rt.execute_query(&statement).is_ok();
+                let (row, vector) = (random.below(rows), random.vector());
+                let insert = |rows: &mut u64, random: &mut Random| {
+                    *rows += 1;
+                    let (vector, bucket) = (random.vector(), random.below(3));
+                    ok(format!(
+                        "INSERT INTO v VECTOR (dense, content) VALUES ({vector}, 'c{}') \
+                         WITH METADATA (bucket={bucket})",
+                        *rows - 1
+                    ))
+                };
+                let delete = || ok(format!("DELETE FROM v WHERE content = 'c{row}'"));
+                let action = match random.below(if open { 20 } else { 26 }) {
+                    0..=5 => ("insert", insert(&mut rows, &mut random)),
+                    6..=8 => ("move", try_move_row(&rt, &format!("c{row}"), &vector)),
+                    9..=10 => ("delete", delete()),
+                    11 => (
+                        "move and delete",
+                        try_move_row(&rt, &format!("c{row}"), &vector) && delete(),
+                    ),
+                    12 => (
+                        "delete and insert",
+                        delete() && insert(&mut rows, &mut random),
+                    ),
+                    13 => (
+                        "many inserts",
+                        (0..70).all(|_| insert(&mut rows, &mut random)),
+                    ),
+                    14..=19 if open => {
+                        open = false;
+                        if random.below(2) == 0 {
+                            ("commit", ok("COMMIT".to_string()))
+                        } else {
+                            ("rollback", ok("ROLLBACK".to_string()))
+                        }
+                    }
+                    14..=19 => {
+                        open = true;
+                        ("begin", ok("BEGIN".to_string()))
+                    }
+                    20..=22 => ("checkpoint", rt.checkpoint().is_ok()),
+                    23..=24 if paged => {
+                        early.clear();
+                        drop(rt);
+                        rt = RedDBRuntime::with_options(options(&dir)).expect("reopen");
+                        rt.stop_background_tasks_for_test();
+                        ("reopen", true)
+                    }
+                    25 if !policy => {
+                        early.clear();
+                        rt.execute_query("DROP VECTOR v").expect("drop");
+                        seed(&rt);
+                        rows = ROWS as u64;
+                        ("drop and create", true)
+                    }
+                    _ => ("nothing", true),
+                };
+                *done.entry(action.0).or_default() += usize::from(action.1);
+                drop(writer);
+
+                let query = random.vector();
+                let filter = ["", "", "WHERE bucket = 2"][random.below(3) as usize];
+                let mut compare = |frame: &StatementExecutionFrame, who: &str| {
+                    let sql = |mode: &str| {
+                        format!("VECTOR SEARCH v SIMILAR TO {query} {filter} MODE {mode} LIMIT 5")
+                    };
+                    let (expected, full) = search(&rt, frame, &sql("EXACT"), false);
+                    for mode in ["EXACT", "EXACT", "APPROXIMATE"] {
+                        let (hits, stats) = search(&rt, frame, &sql(mode), true);
+                        assert_eq!(
+                            hits, expected,
+                            "case {case}, step {step} ({action:?}), {who}, {mode} {filter}"
+                        );
+                        with_copy +=
+                            usize::from(stats.candidates_examined < full.candidates_examined / 2);
+                    }
+                    found += expected.len();
+                    refused += full.rls_rejected;
+                };
+                {
+                    let _writer = Connection::enter(WRITER);
+                    compare(&frame(&rt), "the writer");
+                }
+                let _reader = Connection::enter(READER);
+                compare(&frame(&rt), "a new reader");
+                for frame in &early {
+                    compare(frame, "an earlier reader");
+                }
+                if random.below(4) == 0 {
+                    early.push(frame(&rt));
+                    if early.len() > 3 {
+                        early.remove(0);
+                    }
+                }
+            }
+            // Otherwise this test shows nothing.
+            assert!(found > 500, "case {case}: found {found}");
+            assert!(with_copy > 50, "case {case}: {with_copy} used the copy");
+            assert_eq!(refused > 0, policy, "case {case}: refused {refused}");
+            for action in ["insert", "move", "delete", "commit", "rollback"] {
+                assert!(done.get(action) > Some(&1), "case {case}: {done:?}");
+            }
         }
     }
 }

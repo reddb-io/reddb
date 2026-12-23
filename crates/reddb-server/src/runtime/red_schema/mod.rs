@@ -915,7 +915,7 @@ impl RedDBRuntime {
         // The columns of a document collection are read from its rows.
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot);
-        catalog_views::columns_snapshot(self, &self.ai_scope(), None)
+        catalog_views::columns_snapshot(self, &self.ai_scope(), None, None)
     }
 
     pub(crate) fn indexes_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
@@ -979,7 +979,7 @@ pub(super) fn red_query(
             catalog_views::collections_snapshot(runtime, tenant, visible_collections, query)?
         }
         VirtualTableKind::Columns => {
-            catalog_views::columns_snapshot(runtime, frame, visible_collections)?
+            catalog_views::columns_snapshot(runtime, frame, visible_collections, Some(query))?
         }
         VirtualTableKind::Describe => {
             catalog_views::describe_snapshot(runtime, visible_collections, query)?

@@ -183,14 +183,14 @@ FILTER DELETE active_sessions 'session_abc'
 
 ## 🗂️ Advanced Indexes
 
-Beyond B-tree. Pick the right index for your access pattern.
+Pick the right index for your access pattern. See [Make Queries Fast](docs/legacy/query/make-queries-fast.md).
 
 ```sql
 -- Hash: O(1) exact-match lookups
 CREATE INDEX idx_email ON users (email) USING HASH
 
--- Bitmap: analytical queries on low-cardinality columns
-CREATE INDEX idx_status ON orders (status) USING BITMAP
+-- B-tree, the default: ranges
+CREATE INDEX idx_created ON orders (created_at)
 
 -- H3: spatial & geographic queries
 CREATE INDEX idx_loc ON sites (location) USING H3

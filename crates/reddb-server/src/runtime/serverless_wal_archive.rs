@@ -1560,6 +1560,7 @@ mod tests {
                     })
                     .collect(),
             }),
+            claim_id: None,
         };
         Fixture {
             _root: root,

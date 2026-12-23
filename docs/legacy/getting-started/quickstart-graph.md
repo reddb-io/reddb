@@ -41,7 +41,8 @@ INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway'
 ```
 
 > [!NOTE]
-> After a restart, node labels don't work in `INSERT ... EDGE`. The error is
+> After RedDB has saved a node to disk (at a checkpoint or a restart),
+> `INSERT ... EDGE` doesn't find it by its label. The error is
 > `no graph node with label 'app'`, although the node is there. Read the IDs with
 > `SELECT rid, label FROM network` and use them:
 > `INSERT INTO network EDGE (label, from_rid, to_rid, weight) VALUES ('connects', 1030, 1031, 1.0);`

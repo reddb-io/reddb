@@ -133,7 +133,7 @@ a subquery in `ON` or `WHERE`.
 | `CREATE SCHEMA` / `DROP SCHEMA` | `CREATE SCHEMA tenant_a` | supported |
 | `CREATE SEQUENCE` / `DROP SEQUENCE` | `CREATE SEQUENCE order_ids START WITH 100` | supported |
 | `CREATE SERVER` / `CREATE FOREIGN TABLE` | `CREATE SERVER pg FOREIGN DATA WRAPPER postgres OPTIONS (host 'db')` | partial |
-| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | supported |
+| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | [don't use it for now](limitations.md#known-issues) |
 | `VACUUM [FULL] [table]` | `VACUUM FULL users` | supported |
 | `ANALYZE [table]` | `ANALYZE users` | supported |
 
@@ -228,7 +228,7 @@ a subquery in `ON` or `WHERE`.
 | Syntax | Example | Status |
 | --- | --- | --- |
 | `CREATE TIMESERIES` / `DROP TIMESERIES` | `CREATE TIMESERIES metrics` | supported |
-| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'` | supported; [how the `TTL` deletes rows](../data-models/partition-ttl.md) |
+| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'` | supported; [`TTL` doesn't delete rows](../data-models/partition-ttl.md) |
 | Retention | `CREATE TIMESERIES metrics RETENTION 30d` | supported |
 | Downsample / continuous aggregate surface | `CREATE TIMESERIES metrics DOWNSAMPLE 1h:5m:avg` | partial |
 | Insert points via SQL table path | `INSERT INTO metrics (metric, value) VALUES ('cpu', 42)` | supported |

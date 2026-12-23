@@ -143,6 +143,7 @@ spec:
           args:
             - server
             - --vault
+            - --require-auth
             - --path
             - /data/data.rdb
             - --wire-bind

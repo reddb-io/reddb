@@ -327,6 +327,22 @@ impl LeaseLifecycle {
         }
     }
 
+    /// Everything the local files hold is in the last published snapshot, and
+    /// no write can follow. A later takeover then replaces them without a copy.
+    pub(crate) fn note_clean_stop(&self) {
+        let Some(publication) = &self.snapshot_publication else {
+            return;
+        };
+        if let Err(err) = publication.note_clean_stop() {
+            // Without the note the files count as changed and are kept.
+            tracing::warn!(
+                target: "reddb::serverless::lease",
+                error = %err,
+                "could not note the clean stop next to the local data"
+            );
+        }
+    }
+
     /// Release the held lease and flip the gate to `NotHeld`. Best-
     /// effort: a backend failure is logged but does not propagate
     /// — shutdown should not block on a remote release.

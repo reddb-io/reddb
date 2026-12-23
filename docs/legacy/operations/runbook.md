@@ -111,8 +111,12 @@ curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 `red doctor` exits with 0 (healthy), 1 (warning) or 2 (critical). **Without a successful online
 backup it exits with 1 at best,** also when you make your backups as stopped copies. A script
 should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
-replica is read-only. If the server has an administrator, set `RED_ADMIN_TOKEN` or use
-`--token` with the token of an administrator. Without it, `red doctor` exits with 2.
+replica is read-only.
+
+**If the server requires a login and uses policies,** leave `RED_ADMIN_TOKEN` unset. Use the login
+token or an API key of an administrator without a tenant in these three commands. For
+`red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
+[answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.
 
 ---
 
@@ -159,10 +163,22 @@ You promote a replica by hand.
 
 ### Promote a replica
 
-**Not tested: servers with a login or a vault, Kubernetes, a lease on S3, and choosing
-between several replicas (step 2).** We tested the other steps with v1.62.23, on servers
-without a login and with the lease on a local folder (`RED_BACKEND=fs`). We tested the
+**Not tested: Kubernetes, a lease on S3, and choosing between several replicas (step 2).** We
+tested the other steps with the lease on a local folder (`RED_BACKEND=fs`): with v1.62.23 on
+servers without a login, and with v1.62.24 on servers with a login and a vault. We tested the
 comparison in step 1 only twice: with an open connection and with a cut one.
+
+**Which token to use:**
+
+| Your servers | `GET /replication/status` | `POST /admin/failover/promote` |
+|---|---|---|
+| No login | none | `RED_ADMIN_TOKEN`, if it is set |
+| A login, `RED_ADMIN_TOKEN` not set | the login token of an administrator | the login token of an administrator |
+| A login, `RED_ADMIN_TOKEN` set | the login token of an administrator | `RED_ADMIN_TOKEN` |
+
+You get the login token from `POST /auth/login`. The administrators of the primary also work on
+the replica. With a login, start every server with `--vault --require-auth` and
+`REDDB_CERTIFICATE`, also in steps 6 and 7.
 
 1. **Stop all writes, and wait until the replicas have caught up.** Then compare two
    numbers from `GET /replication/status`: `last_applied_lsn` on the replica and
@@ -239,6 +255,9 @@ comparison in step 1 only twice: with an open connection and with a cut one.
    red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
    ```
 
+   - With a login, also set `REDDB_REPLICATION_USERNAME` and `REDDB_REPLICATION_API_KEY`. The
+     users and keys of the old primary are on the new one too. See
+     [Authenticated replication](../deployment/replication.md#authenticated-replication).
    - With its old folder, a server can miss rows and still report `healthy`. See the
      [known issue](../reference/limitations.md#known-issues).
    - Without the new term, it gets no new rows. Its status is `connecting`, but

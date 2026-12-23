@@ -374,6 +374,15 @@ fn pending_multimodel_wal_child() {
             .execute_query(query)
             .unwrap_or_else(|error| panic!("{query}: {error}"));
     }
+    let store = runtime.db().store();
+    let vectors = store.get_collection("embeddings").unwrap();
+    let ids: Vec<u64> = vectors
+        .query_all(|_| true)
+        .iter()
+        .map(|entity| entity.id.raw())
+        .collect();
+    assert_eq!(ids.len(), 1);
+    println!("vector-id={}", ids[0]);
     std::process::exit(0);
 }
 
@@ -424,6 +433,23 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
         String::from_utf8_lossy(&child.stderr)
     );
     let wal = reddb_file::unified_wal_path(&source);
+    // Versions up to v1.62.24 wrote this record for each vector as well.
+    let id = String::from_utf8_lossy(&child.stdout)
+        .split("vector-id=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .expect("the child prints the id of its vector");
+    {
+        let mut writer = reddb_server::storage::wal::WalWriter::open(&wal).unwrap();
+        writer
+            .append(&reddb_server::storage::wal::WalRecord::VectorInsert {
+                collection: "embeddings".to_string(),
+                entity_id: id,
+                vector: vec![1.0, 0.0],
+            })
+            .unwrap();
+        writer.sync().unwrap();
+    }
     let before = std::fs::read(&source).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();
     let records: Vec<_> = reddb_server::storage::wal::WalReader::open(&wal)

@@ -84,22 +84,27 @@ impl<'a, P: RuntimeTreePort + ?Sized> TreeUseCases<'a, P> {
     }
 
     pub fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_tree(input)
     }
 
     pub fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.drop_tree(input)
     }
 
     pub fn insert_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.insert_tree_node(input)
     }
 
     pub fn move_node(&self, input: MoveTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.move_tree_node(input)
     }
 
     pub fn delete_node(&self, input: DeleteTreeNodeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.delete_tree_node(input)
     }
 
@@ -108,6 +113,7 @@ impl<'a, P: RuntimeTreePort + ?Sized> TreeUseCases<'a, P> {
     }
 
     pub fn rebalance(&self, input: RebalanceTreeInput) -> RedDBResult<RuntimeQueryResult> {
+        self.runtime.check_direct_write()?;
         self.runtime.rebalance_tree(input)
     }
 }

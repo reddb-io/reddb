@@ -5,8 +5,10 @@ collection automatically splits writes into child chunks covering a
 fixed time interval; queries that filter by the time column see the
 partition pruner eliminate chunks that cannot match.
 
-To delete old rows automatically, set a `TTL`. See
-[how to delete old rows](./partition-ttl.md#delete-old-rows-from-a-hypertable).
+> [!WARNING]
+> **Only `RETENTION` deletes old rows automatically.** The `TTL` of a hypertable and
+> `HYPERTABLE_DROP_CHUNKS_BEFORE` leave all rows stored. See
+> [how to delete old rows](./partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 This is the same model TimescaleDB popularised. RedDB's
 implementation reuses the existing `TimeSeriesChunk` physical layer
@@ -49,9 +51,10 @@ CREATE HYPERTABLE metrics
 
 `TIME_COLUMN` names the column carrying the nanosecond timestamp
 axis. `CHUNK_INTERVAL` accepts any duration the retention grammar
-understands (`30s`, `5m`, `1h`, `1d`, …). Add `TTL '90d'` to
-[delete old chunks by their time column](./partition-ttl.md#delete-old-rows-from-a-hypertable),
-or `RETENTION 90 d` to delete each row 90 days after its insertion.
+understands (`30s`, `5m`, `1h`, `1d`, …). Add `RETENTION 90 d` to delete each row
+90 days after its insertion. An optional `TTL` removes
+expired chunks from the list of chunks, but
+[doesn't delete their rows](./partition-ttl.md#what-a-ttl-on-a-hypertable-does).
 
 ### Introspection and pruning
 
@@ -136,8 +139,8 @@ for the decision note.
 | Classic relational rows you still need UPDATE on | `CREATE TABLE` |
 
 Hypertables are **automatically append-only**: `UPDATE` and `DELETE`
-are refused. A `TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE`
-[delete old rows](./partition-ttl.md#delete-old-rows-from-a-hypertable) all the same.
+are refused. To delete old rows,
+[turn that off for the time of the `DELETE`](./partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 ## Performance notes
 
@@ -151,7 +154,7 @@ are refused. A `TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE`
 ## Caveats (sprint 1 scope)
 
 * The functions `show_chunks` and `drop_chunks` don't exist. Use
-  `HYPERTABLE_SHOW_CHUNKS` and `HYPERTABLE_DROP_CHUNKS_BEFORE`.
+  `HYPERTABLE_SHOW_CHUNKS` to list the chunks.
 * Multi-column partition keys (space + time) aren't supported yet;
   single-column `time` only. Space dimensions belong to follow-up
   work.

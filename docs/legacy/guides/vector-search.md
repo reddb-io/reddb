@@ -167,8 +167,9 @@ VECTOR SEARCH articles SIMILAR TO [0.15,0.42,0.75,0.20,0.58,0.85,0.30,0.65]
 MODE APPROXIMATE LIMIT 5;
 ```
 
-On a replica, use `MODE EXACT`. The approximate search can
-[miss new vectors there](../reference/limitations.md#known-issues).
+On a replica, and for collections where you delete vectors, use `MODE EXACT`. The approximate
+search can [miss vectors there](../reference/limitations.md#known-issues). After a hard stop, call
+`POST /checkpoint` once, because it can miss new vectors then too.
 
 Approximate candidate selection can miss a true nearest neighbor. Its packed
 scorer still visits the entire index; a small reranking candidate count does not

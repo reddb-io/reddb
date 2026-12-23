@@ -24,7 +24,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
-| `TTL` on a hypertable | Deletes whole chunks | A `TTL` from an older version [needs your confirmation](../data-models/partition-ttl.md#confirm-the-ttl-after-an-upgrade) first. |
+| `TTL` on a hypertable | Doesn't delete rows | Expired chunks leave the list of chunks, but their rows stay stored. [Delete old rows with `DELETE`](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable). |
 | Continuous aggregates | Scalar functions | [Register and refresh one measure per name](../data-models/continuous-aggregates.md). Use a materialized view for grouped SQL results. |
 | ClickHouse-style projections | Matcher shipped, maintenance pending | `pick_projection` matcher ships; CDC-driven maintenance + `ALTER TABLE ADD PROJECTION` DDL land in follow-on. |
 | Columnar batch execution + SIMD | Library shipped, planner wiring pending | `ColumnBatch` + operators + AVX2 reducers + rayon parallel reducer pool are unit-tested; planner chooser lands next sprint. |
@@ -75,6 +75,20 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Don't use `COPY ... FROM '<file>'` for now** (measured in v1.62.24). It can store wrong
+  values, and it skips the rules of the table:
+  - Letters such as `é` or `日` are damaged. In `TEXT` columns, `00123` becomes `123`. Dates,
+    timestamps and decimals are stored as text or as floating-point numbers.
+  - `UNIQUE`, `PRIMARY KEY`, `NOT NULL` and `DEFAULT` have no effect.
+  - If the table has an index, searches through it don't find the new rows until the server
+    restarts.
+  - Replicas never get the rows.
+
+  [Load the file with `/bulk/rows`](../api/ingest.md#a-csv-file) or `INSERT` instead. **If you
+  have already used `COPY` with a file, load the file again that way, into a new table.**
+- **Over HTTP, a write that takes longer than 30 seconds answers `503`, but it can still
+  finish** (measured in v1.62.24). Don't repeat it before you have checked the rows.
+  [What to do](../api/http.md#long-statements).
 - **Changing `durability.mode` while the server runs can lose confirmed rows** (measured in
   v1.62.23 and v1.62.24; a fix is planned). It happens on a server that was started with
   `REDDB_DURABILITY=strict`, when you change the mode with `SET CONFIG durability.mode`, for
@@ -96,6 +110,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   If no checkpoint works, export the rows that were written in between with `SELECT`, before
   you stop the server.
+
+  In our tests with v1.62.24, a normal stop after the change lost no row (4 cases with 50 rows
+  each). Use the two steps anyway: they also protect the rows if the server is killed.
 - **With many vector collections, a primary can stop saving. After the next stop, it
   doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
   tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
@@ -138,6 +155,38 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In our test, all confirmed rows of the tables were in the export. `red dump` can't export
   vectors or graphs.
+- **The configuration file doesn't set most settings. If you turned on backups there, you have
+  none** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). This is the file
+  `/etc/reddb/config.json`, or the one in `REDDB_CONFIG_FILE`. At its first start, a database
+  stores its own default for most settings, and the file doesn't replace a stored value. There
+  is no error. A block named `"red"` around the settings is ignored completely.
+
+  **Check your backups first:** look for a new `.snapshot` file in your backup store. If there
+  is none, [turn on regular backups with two settings](../operations/backup.md#make-online-backups-regularly)
+  or copy the stopped server regularly.
+
+  | Setting in the file | What to use instead |
+  |---|---|
+  | `backup.enabled`, `backup.interval_secs` | `PUT /config`, then a restart, as described in the link above |
+  | `durability.mode` | `REDDB_DURABILITY` |
+  | `logging.level`, `logging.format` | `--log-level` and `--log-format`, or `RUST_LOG` for the level |
+  | `slow_query.threshold_ms` | `RED_SLOW_QUERY_THRESHOLD_MS` |
+  | `storage.*`, `search.*`, `query.*`, `queue.*` | the file doesn't set them |
+
+  `SHOW CONFIG` shows the stored value. For `logging.*` and `slow_query.*`, the server doesn't
+  use that value, so check the log itself.
+- **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
+  `RED_ADMIN_TOKEN` is set,** even with the right token (measured in v1.62.24). A database that
+  you created with `red bootstrap` already has a policy. In this state, policies can't be
+  changed over HTTP either. Change them with SQL, or start the server without
+  `RED_ADMIN_TOKEN`.
+
+  If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
+  addresses with the login or an API key of an administrator without a tenant.
+  [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
+- **Two HTTP environment variables have no effect** (measured in v1.62.24; a fix is planned):
+  `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS`. Use the options
+  `--http-handler-timeout-ms` and `--http-retry-after-secs` of `red server`.
 - **With many tables, `GET /health` can answer `503` permanently, although the server works**
   (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
   with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints
@@ -372,9 +421,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Will you need a replica later?** Then create the database with `--role primary` from the
   beginning. To move an existing database to a primary:
 
-  1. Start a server with `--role primary` and an empty folder, but no replica yet. Create
-     the tables and indexes there. `red dump` contains only the rows of tables, documents
-     and keys, so also follow the steps for
+  1. Start a server with `--role primary` and an empty folder, but no replica yet.
+     `red dump` contains only tables, documents and keys, so also follow the steps for
      [everything else](../operations/cli-logical-export.md#move-tables-to-a-new-database),
      such as users and rights.
   2. Stop both servers. Export the rows and import your own into the folder of the new
@@ -391,7 +439,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
      as a primary either.
   3. Start the new server with `--role primary`, and compare the number of rows in each
      table with the old database. **With tenancy or a row policy, the administrator can see
-     0 rows, although they are all there.** Then compare them as in step 5 of
+     0 rows, although they are all there.** Then compare them as in step 4 of
      [Move tables to a new database](../operations/cli-logical-export.md#move-tables-to-a-new-database).
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
      before the import doesn't get the imported rows, and there is no error. First read
@@ -607,6 +655,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - restart the server after every `CREATE INDEX`;
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
+- **While a transaction is open, queries don't use indexes** (measured in v1.62.24). The results
+  are right, but on large tables the queries are much slower:
+  - **Inside `BEGIN ... COMMIT`,** every `SELECT` and every `UPDATE` with a `WHERE` reads the
+    whole table. Run single statements without `BEGIN`, and use a transaction only where several
+    changes belong together. Check whether your framework or ORM opens a transaction for every
+    request.
+  - **On all other connections,** queries read the whole table too, as long as the transaction is
+    open, even if it is idle. End each one soon with `COMMIT` or `ROLLBACK`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
   v1.62.23, not fixed in v1.62.24). This query returns `1` if your database is affected,
   and `0` if not:
@@ -718,46 +774,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   2. Remove the rows or documents that you don't want to keep.
   3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
      quotes. While there are duplicates, this gives an error that names two of the rows.
-- **`red restore` reports success when the tables don't exist, but the new tables have
-  no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
-  have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
-  types. They accept duplicates, compare dates as text, and `SUM` on a `DECIMAL` column
-  returns `NULL`.
-
-  **Create the tables and indexes before the import.** If you already imported without
-  them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
-  it.
-- **After `red restore` into a new file, the first start with a login fails** (measured in
-  v1.62.23, not fixed in v1.62.24). The server stops with `persistent database is marked
-  bootstrapped but its authentication state is empty`. The rows are in the file, but you
-  can't create an administrator for it.
-
-  Start the new server and create the administrator **before** the import, and import only
-  your own rows. [These steps](../operations/cli-logical-export.md#if-the-new-database-uses-a-login)
-  also help if you already have the error.
-- **After `red restore`, `SERIAL` and identity columns start at 1 again** (measured in
-  v1.62.23, not fixed in v1.62.24). This also happens when you create the tables first,
-  and there is no error. In a table without a primary key, a new row can get an `id` that
-  already exists. With a primary key, such an `INSERT` fails.
-
-  Before the import,
-  [move the numbers forward](../operations/cli-logical-export.md#move-serial-and-identity-numbers-forward).
-- **`red restore` refuses every row of a table with `GENERATED ALWAYS AS IDENTITY` or
-  `timestamps = true`** (measured in v1.62.23, not fixed in v1.62.24). It lists an error
-  for each row and ends with exit code 1. Before the import,
-  [change the table definition](../operations/cli-logical-export.md#change-the-table-definitions).
-- **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
-  v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
-  database, bring them back yourself before users can reach it. Follow
-  [these steps](../operations/cli-logical-export.md#move-tables-to-a-new-database).
-
-  It also returns the default of a `DATE` column without quotes, as in
-  `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
-  `DEFAULT = '2025-01-01'`.
-
-  Options such as `TTL`, `append_only`, `VERSIONED`, partitions and events are missing
-  too, and a `VIRTUAL` column is shown as `STORED`. See
-  [the full list](../operations/cli-logical-export.md#change-the-table-definitions).
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
@@ -1384,6 +1400,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Don't run `DROP TREE` after a restart before you have run the two `UPDATE` statements.**
   It reports success, but leaves the nodes in the graph.
+- **Tree commands get slower when the graph has more nodes** (measured in v1.62.24). All nodes
+  of the graph count, not only those of the tree. With 2,000 other nodes in the graph, inserting
+  a node took 12 ms, moving 11 ms, deleting 11 ms and `TREE VALIDATE` 2 ms. With 20,000 other
+  nodes it was 39, 32, 30 and 12 ms. Keep a tree in a graph of its own if the other graph is large.
 - **Up to v1.62.23, a condition on a column that was added to a graph can read it
   as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
   finds nothing in `SELECT`, `UPDATE` and `DELETE`.
@@ -1521,6 +1541,30 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `POST /query`, and don't use `pg_dump` there.
 
   Single servers, and a primary with replicas, are not affected.
+- **In a cluster, some statements read only a part of the rows** (not new; a fix is planned).
+  This happens when a table has fewer copies than the cluster has servers, for example two
+  copies on three servers. A `SELECT` on one table over `POST /query` is complete. These
+  statements read only the rows that the asked server has, and give no error:
+  - `JOIN`, `UNION`, `WITH`, a subquery in `FROM`, and views;
+  - a subquery that computes a value, such as `(SELECT COUNT(*) FROM orders)`;
+  - `VECTOR SEARCH` and `SEARCH SIMILAR`.
+
+  In our test with 30 stored rows, a `JOIN` returned 20.
+
+  **A `DELETE` whose condition contains such a subquery can delete a wrong row.** Don't use
+  subqueries in `DELETE`. Read each table with its own `SELECT`, and combine the rows in your
+  application. A table that has a copy on every server isn't affected. The number of copies
+  ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)) is set
+  before a table is created and can't be changed later.
+
+  **Window functions are wrong in every cluster,** whatever the number of copies:
+  `ROW_NUMBER() OVER (...)` counts the rows of each server on its own. Number the rows in your
+  application. `SELECT DISTINCT` works only if the selected columns include the key column.
+- **In a cluster, `ON DELETE CASCADE` can refuse a `DELETE` or leave child rows behind** (not
+  new: measured in v1.62.23 and v1.62.24; a fix is planned). In our test with three servers and
+  ten parents, seven `DELETE`s were refused with `foreign key violation`. Three deleted the
+  parent, and one of those left its child row. **Delete the child rows first, then the parent.**
+  Foreign keys without `CASCADE` work as described. A single server isn't affected.
 - **`red delete` deletes nothing, although it reports `ok`** (measured in v1.62.23 and
   v1.62.24; a fix is planned). It answers `delete ok (0 rows affected)`. `DELETE` and `UPDATE`
   with `WHERE _entity_id = ...` also change nothing, although `SELECT` finds the row with that
@@ -1537,12 +1581,82 @@ when `id` has a `BTREE` or `UNIQUE` index.
   document is right. Use `WHERE rid IN (1029)`, or HTTP. Tables are not affected.
 - **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`**
   (measured in v1.62.24; a fix is planned). `SELECT ... FROM mixed` then also returns rows of
-  other tables, while `COUNT(*)` is right. Use another name.
+  other tables, while `COUNT(*)` is right. **Statements that read from it can delete all rows of
+  another table:** in our test,
+  `DELETE FROM keep WHERE id IN (SELECT id FROM entity)` removed every row of `keep`.
+
+  If you have such a table, copy its rows to a table with another name:
+
+  ```sql
+  CREATE TABLE entity_new (id INTEGER, n TEXT);
+  INSERT INTO entity_new (id, n)
+  SELECT id, n FROM entity WHERE rcollection = 'entity' AND id IS NOT NULL;
+  ```
+
+  Keep both conditions: the first one leaves out the rows of other tables. For the second one,
+  use a column that has a value in every row. Then compare `SELECT COUNT(*)` of both tables, and
+  change every statement that reads from the old table. Start with `DELETE`, `UPDATE` and
+  `INSERT ... SELECT`. Then remove the old table with `DROP TABLE entity`, not with `DELETE`.
+- **A key/value collection can store a key twice, and a deleted key can come back** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). There is no error. It happens when:
+  - one `INSERT INTO c KV (key, value)` with a single row names a key that already exists;
+  - two clients insert the same new key at the same moment with `INSERT ... KV`;
+  - two open transactions write the same new key, also with `KV PUT`.
+
+  `KV GET` then returns one of the two values. After `KV PUT` or `KV DELETE`, the other row is
+  still there with its own value.
+
+  **Write with `KV PUT`, outside a transaction.** If you need to insert many keys at once, let
+  only one client do it, inside `BEGIN` and `COMMIT` on one connection. Without a transaction,
+  an `INSERT` of many keys isn't stored as a whole if one of them already exists: after a crash,
+  a part can be missing. It was also about 20 times slower in our test.
+
+  To find such keys, and to repair one:
+
+  ```sql
+  SELECT key, COUNT(*) AS n FROM c GROUP BY key HAVING COUNT(*) > 1;
+  DELETE FROM c WHERE key = 'theme';
+  KV PUT c.theme = 'dark';
+  ```
+
+  The `DELETE` removes both rows, so note the value that you want to keep first.
+- **`KV INCR` and `KV DECR` can lose counts while a transaction is open** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens when several connections change the same
+  key at the same moment and any other connection has an open transaction, even an idle one that
+  only reads. There is no error, and the key can be stored twice. `KV PUT` with `EXPIRE` or
+  `TAGS` can also store a key twice then. Without an open transaction, all of these are right,
+  and so is a plain `KV PUT c.k = 'text'`.
+
+  Until then, count in a table. Every count was right in our tests:
+
+  ```sql
+  UPDATE counters SET n = n + 1 WHERE id = 7;
+  ```
+
+  [Keep transactions short](../query/make-queries-fast.md#keep-transactions-short): while one is
+  open, these updates are much slower.
+- **A query can miss a key while another connection overwrites it** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). `SELECT ... FROM` a key/value collection missed such
+  a key in about 1 of 200 reads. While a transaction is open, it can miss it every time.
+  `KV GET` can also say that there is no value, but rarely. Nothing is lost: the next read after
+  the write finds the key. Read keys that change often with `KV GET`, and read again if one seems
+  to be missing. Or keep such values in a table and change them with `UPDATE`.
 - **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
   is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
   first approximate search on that replica. The vectors are stored. Use the default search,
   `MODE EXACT`: it found every vector in our tests. A restart only helps for the vectors that
   the replica has at that moment.
+- **After a hard stop, approximate vector search can miss new vectors** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). If the server is killed while a transaction with inserted vectors
+  is open, `VECTOR SEARCH ... MODE APPROXIMATE` can miss vectors that you insert after the
+  restart. A normal restart doesn't help. The vectors are stored, and the default search and
+  `MODE EXACT` find them. **Call `POST /checkpoint` once:** after that, the search found all
+  vectors in our tests.
+- **Approximate vector search finds too little after deletes** (measured in v1.62.23 and v1.62.24;
+  a fix is planned). After vectors were deleted, `VECTOR SEARCH ... MODE APPROXIMATE` can return
+  fewer results than `LIMIT` asks for, or none, although matching vectors exist. A search with a
+  `WHERE` is affected most, even with `LIMIT 1`. For collections where you delete vectors, use
+  the default search, `MODE EXACT`. Its results are right.
 - **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
   and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
   To read the neighbours of a node, use
@@ -1709,17 +1823,19 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The stored data is right. Use HTTP or `QueryWithParams` requests, as the current
   JavaScript client does. Rebuilding the index or restarting the server doesn't help.
-- After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
-  IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
+- After RedDB has saved a node to disk (at a checkpoint or a restart), `INSERT INTO g EDGE`
+  doesn't find it by its label (measured in v1.62.23 and v1.62.24; a fix is planned). Use the
+  IDs of the nodes, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
   that reverses the change. Up to v1.62.23, the command could also remove rows
   that others had written to versioned tables. If you used it, compare those
   tables with a backup. Don't revert the commit of a migration by hand: that
   removes the same rows.
-- After `POST /indexes/rebuild`, `/ready` and `/health` answer 503 until the next
-  `POST /checkpoint`, also after a restart (measured in v1.62.23). Reads and
-  writes still work, but a load balancer may stop sending requests. Send
-  `POST /checkpoint` right after the rebuild.
+- After `POST /indexes/rebuild`, `/health`, `/ready` and `/ready/query` can answer 503 until
+  the next `POST /checkpoint`, also after a restart (measured in v1.62.23 and v1.62.24). One
+  empty table is enough. Reads and writes still work, and `/health/ready` and `/health/live`
+  still answer 200, but a load balancer may stop sending requests. Send `POST /checkpoint`
+  right after the rebuild.
 - After `POST /export`, `/health` and `/ready` answer 503 until the next
   `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
   v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
@@ -1741,15 +1857,34 @@ when `id` has a `BTREE` or `UNIQUE` index.
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
 
-- **Some settings for old rows deleted nothing in v1.62.24 and earlier:** the `TTL` of a
-  hypertable, `HYPERTABLE_DROP_CHUNKS_BEFORE`, `ALTER COLLECTION … SET RETENTION` on a time
-  series and `POST /logs/{name}/retention`. After an upgrade,
-  [confirm the `TTL`](../data-models/partition-ttl.md#confirm-the-ttl-after-an-upgrade) and
-  run the others again. In these versions, never use `RETENTION 0` or a negative value:
-  every new row disappears at once, without an error. `CREATE METRICS … RETENTION` still
-  deletes samples only when you call `POST /retention/apply`.
-  See [Expiry and Retention](../data-models/partition-ttl.md).
+- **The `TTL` of a hypertable never deletes old rows** (not new: measured in v1.62.23, not
+  fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
+  all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
+  the time column can leave them out. There is no error. The functions `drop_chunks` and
+  `add_retention_policy`, which earlier versions of this documentation named, don't exist.
 
+  **For a new hypertable, use `RETENTION` instead.** It deletes each row 90 days after its
+  insertion, not by its time column (tested in v1.62.24):
+
+  ```sql
+  CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
+  ```
+
+  **In an existing hypertable, delete the rows yourself:**
+
+  ```sql
+  ALTER TABLE access_log SET APPEND_ONLY = false;
+  DELETE FROM access_log WHERE ts < 1714000000000000000;
+  ALTER TABLE access_log SET APPEND_ONLY = true;
+  ```
+
+  `CREATE TIMESERIES … RETENTION` also deletes rows, counted from their insertion.
+  **Never use `RETENTION 0` or a negative value:** every new row disappears at once, without an
+  error. To keep all rows, leave `RETENTION` out.
+  `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
+  `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
+  succeed without an error, but delete nothing.
+  See [Expiry and Retention](../data-models/partition-ttl.md).
 - **`SUM` over a time range of a hypertable can change from a whole number to a `FLOAT`**
   (in versions since v1.62.20; a fix is planned). The sum itself stays right. But once newer
   rows have started the next chunk and a checkpoint has run, a calculation with the sum can

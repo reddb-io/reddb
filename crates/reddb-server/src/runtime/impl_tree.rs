@@ -895,15 +895,10 @@ impl RedDBRuntime {
         let mut member_node_ids = BTreeSet::new();
         let root_id = EntityId::new(definition.root_id);
 
-        for entity in manager.query_all(|entity| {
-            matches!(
-                entity.kind,
-                EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
-            )
-        }) {
-            let metadata = store
-                .get_metadata(&definition.collection, entity.id)
-                .unwrap_or_default();
+        // After a restart the rows are on disk, so this must not read only what
+        // is in memory.
+        store.for_each_stored_row(&manager, |entity, metadata| {
+            let metadata = metadata.unwrap_or_default();
             match &entity.kind {
                 EntityKind::GraphNode(_) => {
                     if metadata_tree_name(&metadata) == Some(definition.name.as_str()) {
@@ -921,11 +916,11 @@ impl RedDBRuntime {
                     );
                 }
                 EntityKind::GraphEdge(edge_kind) if edge_kind.label == TREE_CHILD_EDGE_LABEL => {
-                    let Some(parent_id) = parse_tree_entity_id_text(&edge_kind.from_node) else {
-                        continue;
-                    };
-                    let Some(child_id) = parse_tree_entity_id_text(&edge_kind.to_node) else {
-                        continue;
+                    let (Some(parent_id), Some(child_id)) = (
+                        parse_tree_entity_id_text(&edge_kind.from_node),
+                        parse_tree_entity_id_text(&edge_kind.to_node),
+                    ) else {
+                        return true;
                     };
                     if metadata_tree_name(&metadata) == Some(definition.name.as_str()) {
                         member_node_ids.insert(parent_id);
@@ -942,7 +937,8 @@ impl RedDBRuntime {
                 }
                 _ => {}
             }
-        }
+            true
+        })?;
 
         let mut candidate_children_by_parent: BTreeMap<EntityId, Vec<TreeChildLink>> =
             BTreeMap::new();
@@ -1265,20 +1261,19 @@ impl RedDBRuntime {
             return Ok(BTreeSet::new());
         };
         let mut edge_ids = BTreeSet::new();
-        for entity in manager.query_all(|entity| matches!(entity.kind, EntityKind::GraphEdge(_))) {
-            let EntityKind::GraphEdge(edge_kind) = &entity.kind else {
-                continue;
-            };
-            let Some(from_id) = parse_tree_entity_id_text(&edge_kind.from_node) else {
-                continue;
-            };
-            let Some(to_id) = parse_tree_entity_id_text(&edge_kind.to_node) else {
-                continue;
-            };
-            if nodes.contains(&from_id) || nodes.contains(&to_id) {
-                edge_ids.insert(entity.id);
+        store.for_each_stored_row(&manager, |entity, _| {
+            if let EntityKind::GraphEdge(edge_kind) = &entity.kind {
+                if let (Some(from_id), Some(to_id)) = (
+                    parse_tree_entity_id_text(&edge_kind.from_node),
+                    parse_tree_entity_id_text(&edge_kind.to_node),
+                ) {
+                    if nodes.contains(&from_id) || nodes.contains(&to_id) {
+                        edge_ids.insert(entity.id);
+                    }
+                }
             }
-        }
+            true
+        })?;
         Ok(edge_ids)
     }
 

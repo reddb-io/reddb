@@ -561,15 +561,20 @@ impl RedDBRuntime {
             return;
         }
         let store = self.inner.db.snapshot().store();
-        if let Some(stats) =
-            crate::storage::query::planner::stats_catalog::analyze_collection(store.as_ref(), table)
-        {
-            crate::storage::query::planner::stats_catalog::persist_table_stats(
+        match crate::storage::query::planner::stats_catalog::analyze_collection(
+            store.as_ref(),
+            table,
+        ) {
+            Ok(Some(stats)) => crate::storage::query::planner::stats_catalog::persist_table_stats(
                 store.as_ref(),
                 &stats,
-            );
-        } else {
-            crate::storage::query::planner::stats_catalog::clear_table_stats(store.as_ref(), table);
+            ),
+            Ok(None) => crate::storage::query::planner::stats_catalog::clear_table_stats(
+                store.as_ref(),
+                table,
+            ),
+            // The older statistics are better than those of a part of the rows.
+            Err(error) => tracing::warn!(%error, table, "table statistics are not refreshed"),
         }
         self.invalidate_plan_cache();
     }

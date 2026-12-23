@@ -743,6 +743,7 @@ impl RedDBRuntime {
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
                 write_gate,
+                commit_settings: crate::replication::commit_policy::CommitSettings::from_env(),
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
@@ -1026,6 +1027,7 @@ impl RedDBRuntime {
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
         runtime.hydrate_table_masking_from_contracts();
+        runtime.forget_dropped_hypertables();
         assert!(runtime
             .inner
             .db

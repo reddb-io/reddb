@@ -147,9 +147,8 @@ Indexes accelerate reads and are attached to collections / columns rather than s
 
 | Structure | Syntax | Best for |
 |:----------|:-------|:---------|
-| B-Tree | `CREATE INDEX idx_created ON events (created_at)` | General ordered lookups and ranges |
+| B-Tree | `CREATE INDEX idx_created ON events (created_at)` | Ranges |
 | Hash | `CREATE INDEX idx_email ON users (email) USING HASH` | Exact-match lookups |
-| Bitmap | `CREATE INDEX idx_status ON orders (status) USING BITMAP` | Low-cardinality analytical filters |
 | H3 | `CREATE INDEX idx_location ON sites (location) USING H3` | Spatial search |
 | Context Index | `CREATE TABLE ... WITH CONTEXT INDEX ON (host, email)` | Cross-model context search and identity resolution |
 
@@ -183,7 +182,7 @@ Use this as the fast decision tree:
 - Need embedding similarity or semantic retrieval (standard HNSW/IVF or TurboQuant): use **Vectors**.
 - Need Prometheus/Grafana-compatible operational telemetry: use **Metrics** (`TimeSeries(Metrics)`); this is separate from the Analytics v0 descriptor catalog.
 - Need timestamp-first metrics with retention and downsampling: use **Time-Series** (`TimeSeries(Standard)`).
-- Need automatic chunk partitioning by time: use **Hypertables**. [Set a `TTL` to delete old rows](./partition-ttl.md).
+- Need automatic chunk partitioning by time: use **Hypertables**. [Set `RETENTION` to delete old rows](./partition-ttl.md).
 - Need pre-aggregated dashboards with incremental refresh: use **Continuous Aggregates**.
 - Need named measures, KPI/SLI roles, or SLO objectives over existing data: use **Analytics v0** metric descriptors.
 - Need job processing, retries, DLQ, or consumer groups: use **Queues & Deques**.

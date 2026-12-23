@@ -119,7 +119,8 @@ runtime still applies the file after storage opens so write-if-absent
 - `primary-replica` declares `REDDB_NODE_ROLE=primary|replica`; the rendered
   command selects the process role.
 - `cluster` runs the standalone process role today with cluster storage and
-  cluster discovery env. The range ownership and sharding contract is documented
+  cluster discovery env. **It has no login yet, so run it only in a private
+  network.** The range ownership and sharding contract is documented
   in [Cluster Sharding](../architecture/cluster-sharding.md); the container
   profile should not be treated as full production multi-writer serving yet.
 
@@ -155,8 +156,8 @@ admins only after a concrete writer/volume bootstrap path is selected. The
 
 When vault is enabled, prefer `red bootstrap --vault` in a one-off container
 mounted to the same data volume. If you use `REDDB_PRESET=production` for
-first-start bootstrap, capture the newly issued certificate from the writer logs
-and update the runtime secret before any restart.
+first-start bootstrap, set `REDDB_BOOTSTRAP_CERT_OUT` to a file and copy the certificate from
+there to the runtime secret before any restart.
 
 ## Persist Data
 
@@ -236,6 +237,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -267,6 +269,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -294,6 +297,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -304,6 +308,10 @@ volumes:
   primary-data:
   replica-data:
 ```
+
+With a login, the replica also needs its own user on the primary:
+`REDDB_REPLICATION_USERNAME` and `REDDB_REPLICATION_API_KEY_FILE`. See
+[A primary and a replica with a login](../getting-started/docker.md#5-a-primary-and-a-replica-with-a-login).
 
 For full files that can be run directly:
 
@@ -319,34 +327,10 @@ it accepts anonymous clients with full access and publishes its ports on
 
 ### With Auth Vault
 
-```yaml
-services:
-  reddb:
-    build: .
-    ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-    volumes:
-      - reddb-data:/data
-    restart: unless-stopped
-    environment:
-      REDDB_TOPOLOGY: standalone
-      REDDB_NODE_ROLE: standalone
-      REDDB_STORAGE_PRESET: embedded
-      REDDB_STORAGE_PROFILE: embedded
-      REDDB_STORAGE_PACKAGING: single-file
-      REDDB_REPLICA_COUNT: "0"
-      REDDB_VAULT: "true"
-      REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-
-volumes:
-  reddb-data:
-```
-
-Bootstrap the admin user once with `red bootstrap`, store the printed
-certificate as a Docker/Kubernetes secret, and then start this compose service.
-The full runnable file is `examples/docker-compose.vault.yml`.
+Use `examples/docker-compose.vault.yml`. The steps are in
+[Production-secure](../getting-started/docker.md#2-production-secure-vault--docker-secrets):
+create the administrator once with `red bootstrap` in the same volume, let the container read
+the certificate, and start the service.
 
 ## Environment Variables
 
@@ -397,11 +381,10 @@ Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
 
 For runtime config, env overrides for matrix keys such as
 `REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
-mounted config file writes missing keys into `red.config` with write-if-absent
-semantics. Existing rows from a prior boot, `SET CONFIG`, or boot defaults are
-not overwritten.
-
-Use `SET CONFIG` or an explicit migration when a stored value must change.
+mounted config file only writes settings that are not stored yet. A new database
+stores its own default for most settings, so **the file doesn't set most of
+them**. Don't use it for backups, the log or the durability:
+[see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:
 
@@ -410,6 +393,7 @@ docker run -d \
   reddb server \
     --path /data/red/database.rdb \
     --vault \
+    --require-auth \
     --wire-bind 0.0.0.0:5050 \
     --grpc-bind 0.0.0.0:55055 \
     --http-bind 0.0.0.0:5000

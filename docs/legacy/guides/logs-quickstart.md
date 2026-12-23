@@ -10,8 +10,8 @@ CREATE HYPERTABLE logs TIME_COLUMN ts CHUNK_INTERVAL '1d';
 ```
 
 The hypertable creates the collection. The timestamp is in Unix nanoseconds.
-Old rows stay unless you add a
-[`TTL`](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable).
+Old rows stay until you
+[delete them](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable).
 
 ## 2. Insert two requests
 

@@ -262,8 +262,10 @@ config:
   logLevel: info
   # Enable encrypted auth vault (reserved pages in main .rdb file)
   vault: false
-  # Mount a JSON config file for boot-time write-if-absent seeding into
-  # red.config. REDDB_CONFIG_FILE points at mountPath when enabled.
+  # Mount a JSON config file. REDDB_CONFIG_FILE points at mountPath when enabled.
+  # It only sets settings that the database hasn't stored yet, and most of them
+  # are stored at the first start. Don't use it for backups, the log or the
+  # durability.
   file:
     enabled: false
     mountPath: /etc/reddb/config.json

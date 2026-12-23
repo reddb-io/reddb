@@ -42,7 +42,7 @@ indexes. `IF EXISTS` makes missing targets a no-op success for both `DROP` and
 | Key-value (`standard` / `config` / `vault`) | `DROP KV [IF EXISTS] name` | `TRUNCATE KV [IF EXISTS] name` | `CREATE KV name`, `CREATE CONFIG name`, `CREATE VAULT name` (or implicit on KV writes) | `ALTER COLLECTION name ...` |
 | Graph (`standard` / `tree`) | `DROP GRAPH [IF EXISTS] name` | `TRUNCATE GRAPH [IF EXISTS] name` | `CREATE GRAPH [IF NOT EXISTS] name [WITH ANALYTICS (...)]`, `CREATE TREE name IN graph ROOT LABEL label MAX_CHILDREN n` | `ALTER COLLECTION name ...` |
 | Vector (`standard` / `turbo`) | `DROP VECTOR [IF EXISTS] name` | `TRUNCATE VECTOR [IF EXISTS] name` | `CREATE VECTOR name DIM n [METRIC cosine\|l2\|inner_product]`; `CREATE COLLECTION name KIND vector.turbo DIM n [METRIC ...]` | `ALTER COLLECTION name ...` |
-| Time-series (`standard` / `metrics`) | `DROP TIMESERIES [IF EXISTS] name` | `TRUNCATE TIMESERIES [IF EXISTS] name` | `CREATE TIMESERIES name [RETENTION ...]`, `CREATE METRICS name`, `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '...' [RETENTION ...]` | `ALTER COLLECTION name SET RETENTION <duration>` / `UNSET RETENTION`, for points inserted from then on |
+| Time-series (`standard` / `metrics`) | `DROP TIMESERIES [IF EXISTS] name` | `TRUNCATE TIMESERIES [IF EXISTS] name` | `CREATE TIMESERIES name [RETENTION ...]`, `CREATE METRICS name`, `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '...' [RETENTION ...]` | None for retention: set `RETENTION` when you create it |
 | Queue | `DROP QUEUE [IF EXISTS] name` | `TRUNCATE QUEUE [IF EXISTS] name` | `CREATE QUEUE [IF NOT EXISTS] name [WORK\|FANOUT] ...` | `ALTER QUEUE name SET MODE WORK\|FANOUT` |
 | Stream | `DROP COLLECTION [IF EXISTS] name` | `TRUNCATE COLLECTION [IF EXISTS] name` | `CREATE COLLECTION [IF NOT EXISTS] name KIND stream [DESCRIPTION '...']` | `ALTER COLLECTION name SET RETENTION <duration>` / `SET DESCRIPTION '...'` |
 | Index | `DROP INDEX [IF EXISTS] name ON collection` | Not applicable | `CREATE INDEX [IF NOT EXISTS] name ON collection (...)` | Rebuild/enable operations are artifact management |
@@ -135,10 +135,8 @@ INSERT INTO sessions (token, user_id) VALUES ('tok_2', 'u_2') WITH EXPIRES AT 17
 ALTER TABLE events SET RETENTION 30 DAYS ON occurred_at;
 ALTER COLLECTION event_log SET RETENTION 7 d;
 
--- Time series: counted from the insertion of each point
+-- Time series: set it at creation, counted from the insertion of each point
 CREATE TIMESERIES sensor_data RETENTION 90 d;
--- Later, for points inserted from then on
-ALTER COLLECTION sensor_data SET RETENTION 30 d;
 ```
 
 Model-specific invariants enforced by the runtime:
@@ -147,7 +145,7 @@ Model-specific invariants enforced by the runtime:
 - **`Graph` edge cascade**: when a `GraphNode` expires, the sweeper cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate.
 - **`Table(Ledger)` rejects TTL/retention**: both collection-level `WITH TTL` at DDL time and per-row `WITH TTL` / `WITH EXPIRES AT` at DML time fail with `InvalidOperation` because deleting a middle block would break the cryptographic hash chain.
 - **`TimeSeries` & `Stream`**: a time series deletes expired points in the background, and streams sweep expired entries by retention window.
-- **`Hypertable`**: with `CREATE HYPERTABLE … RETENTION`, rows are deleted in the background, counted from their insertion. A `TTL` deletes whole chunks, by the time column. See [Expiry and Retention](../data-models/partition-ttl.md).
+- **`Hypertable`**: with `CREATE HYPERTABLE … RETENTION`, rows are deleted in the background, counted from their insertion. A `TTL` deletes nothing. See [Expiry and Retention](../data-models/partition-ttl.md).
 - **Cluster mode (Range-Owner-only sweeps)**: only the current range owner executes TTL sweeps and stream retention pruning, replicating the resulting deletes/truncations to hot mirrors. Mirrors never sweep independently.
 
 ## AI policy options

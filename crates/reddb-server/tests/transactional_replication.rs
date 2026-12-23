@@ -327,6 +327,75 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
 }
 
 #[test]
+fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
+    use reddb_server::replication::cdc::ChangeOperation;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("primary.rdb");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    let run = |sql: &str| {
+        primary
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 2";
+    run("CREATE QUEUE jobs WORK MAX_ATTEMPTS 1");
+    run("QUEUE GROUP CREATE jobs workers");
+    run("QUEUE PUSH jobs BATCH ('one', 'two', 'three')");
+    let before = primary.primary_logical_head_lsn();
+    let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
+    primary
+        .primary_replication()
+        .expect("primary replication")
+        .logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
+    let saved = directory.path().join("saved.spool");
+    std::fs::rename(&spool, &saved).expect("retain original spool");
+    std::fs::create_dir(&spool).expect("make spool append fail");
+
+    // The delivery counts as an attempt, so the consumer must get the messages.
+    let delivered = run(read).result.records;
+    assert_eq!(delivered.len(), 2);
+    let mut acknowledged = Vec::new();
+    for record in &delivered {
+        let id = record
+            .get("message_id")
+            .and_then(|value| value.as_text())
+            .expect("message id");
+        run(&format!("QUEUE ACK jobs GROUP workers '{id}'"));
+        acknowledged.push(id.parse::<u64>().expect("numeric message id"));
+    }
+    let push_error = primary
+        .execute_query("QUEUE PUSH jobs BATCH ('four', 'five', 'six')")
+        .expect_err("publication fails");
+    assert!(matches!(
+        push_error,
+        reddb_server::RedDBError::CommitUncertain { .. }
+    ));
+
+    std::fs::remove_dir(&spool).expect("remove injected failure");
+    std::fs::rename(&saved, &spool).expect("restore original spool");
+    run("QUEUE PUSH jobs 'seven'");
+    let records: Vec<_> = logical_records(&primary)
+        .into_iter()
+        .filter(|record| record.lsn > before && record.collection == "jobs")
+        .collect();
+    let ids = |operation| {
+        records
+            .iter()
+            .filter(|record| record.operation == operation)
+            .map(|record| record.entity_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(ChangeOperation::Delete), acknowledged);
+    assert_eq!(ids(ChangeOperation::Insert).len(), 4);
+}
+
+#[test]
 fn transaction_batch_is_one_record_and_cdc_cursor_survives_reopen() {
     let directory = tempfile::tempdir().expect("temporary directory should be created");
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
