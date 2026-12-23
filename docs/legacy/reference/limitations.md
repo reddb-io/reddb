@@ -355,10 +355,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   A replica can also be far behind after a large `UPDATE`, and nothing is lost then. In a
   table with 100,000 rows, an `UPDATE` of 8,000 rows took about 40 seconds to arrive.
+  During that time the replica's own status says `healthy`, with a lag of 0. To see how
+  far it is behind, look at `replication_lag_lsn` in `/replication/status` on the primary.
 
   **A replica that misses a row can also stop later.** If the primary deletes a row that
-  the replica doesn't have, the replica process can end, and then it ends again at every
-  start. Build it again with the same steps.
+  the replica doesn't have, the replica process can end, and then it can end again at
+  every start. Build it again with the same steps.
 
   **If the primary doesn't come back,** you can't do this first. The replica that you
   promote can then have old or deleted rows, so check your important data.
