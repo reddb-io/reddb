@@ -2,6 +2,7 @@ use reddb_server::replication::{AwaitOutcome, CommitPolicy, ReplicationConfig};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb_wire::redwire::{Frame, MessageKind};
 use std::sync::Mutex;
 
 static ENV: Mutex<()> = Mutex::new(());
@@ -101,6 +102,168 @@ fn distinct_replicas_must_ack_the_actual_commit_position() {
             .expect("valid primary setup or SQL statement"),
         AwaitOutcome::Reached(2)
     ));
+}
+
+#[test]
+fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
+    let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("primary.rdb");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    for sql in [
+        "CREATE QUEUE jobs WORK",
+        "QUEUE GROUP CREATE jobs workers",
+        "QUEUE PUSH jobs BATCH ('one', 'two')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
+    runtime
+        .primary_replication()
+        .expect("primary replication")
+        .logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
+    std::fs::rename(&spool, directory.path().join("saved.spool")).expect("move the spool");
+    std::fs::create_dir(&spool).expect("make spool append fail");
+
+    let registry = PreparedRegistry::new();
+    let executor = QueryRequestExecutor::new(&runtime, &registry);
+    let delivered = executor
+        .execute(
+            QueryRequest::sql(
+                "QUEUE READ jobs GROUP workers CONSUMER w COUNT 2",
+                Vec::new(),
+            )
+            .with_commit_policy(CommitPolicy::AckN(1)),
+        )
+        .expect("the messages are handed over under every policy");
+    let ids: Vec<String> = delivered
+        .result
+        .records
+        .iter()
+        .map(|record| {
+            let id = record.get("message_id").and_then(|value| value.as_text());
+            id.expect("message id").to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let ack =
+        |id: &str| QueryRequest::sql(format!("QUEUE ACK jobs GROUP workers '{id}'"), Vec::new());
+    let error = executor
+        .execute(ack(&ids[0]).with_commit_policy(CommitPolicy::AckN(1)))
+        .expect_err("no replica has confirmed the acknowledgement");
+    assert!(matches!(error, RedDBError::CommitUncertain { .. }));
+    executor
+        .execute(ack(&ids[1]))
+        .expect("stored on this server, as the default policy asks");
+}
+
+/// Send the frames over a RedWire connection and return the reply to the last one.
+fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
+    use reddb_wire::redwire::{
+        build_auth_response_anonymous_payload, build_client_hello_frame, build_request_frame,
+        encode_frame, read_frame_async, REDWIRE_MAGIC,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let runtime = std::sync::Arc::new(runtime.clone());
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime")
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            let server = tokio::spawn(async move {
+                let _ =
+                    reddb_server::wire::redwire::start_redwire_listener_on(listener, runtime).await;
+            });
+            let mut client = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            client
+                .write_all(&[REDWIRE_MAGIC, 0x01])
+                .await
+                .expect("magic");
+            let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("hello");
+            let login = build_request_frame(
+                2,
+                MessageKind::AuthResponse,
+                build_auth_response_anonymous_payload(),
+            )
+            .expect("login");
+            for (frame, expected) in [
+                (&hello, MessageKind::HelloAck),
+                (&login, MessageKind::AuthOk),
+            ] {
+                client.write_all(&encode_frame(frame)).await.expect("send");
+                let reply = read_frame_async(&mut client).await.expect("reply");
+                assert_eq!(reply.kind, expected);
+            }
+            for frame in frames {
+                client.write_all(&encode_frame(frame)).await.expect("send");
+            }
+            let last = frames.last().expect("a frame").correlation_id;
+            loop {
+                let reply = read_frame_async(&mut client).await.expect("reply");
+                if reply.correlation_id == last {
+                    server.abort();
+                    return reply;
+                }
+            }
+        })
+}
+
+/// A primary with the queue `jobs`, its group `workers` and two messages.
+fn primary_with_jobs() -> RedDBRuntime {
+    let runtime = primary();
+    for sql in [
+        "CREATE QUEUE jobs WORK",
+        "QUEUE GROUP CREATE jobs workers",
+        "QUEUE PUSH jobs BATCH ('one', 'two')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    runtime
+}
+
+/// Read one message and build the binary acknowledgement for it.
+fn ack_frame(runtime: &RedDBRuntime) -> Frame {
+    let delivered = runtime
+        .execute_query("QUEUE READ jobs GROUP workers CONSUMER w COUNT 1")
+        .expect("read the message");
+    let id = delivered.result.records[0]
+        .get("message_id")
+        .and_then(|value| value.as_text())
+        .expect("message id");
+    let id = id.strip_prefix("msg_").unwrap_or(id);
+    let payload = reddb_wire::redwire::encode_queue_ack(&reddb_wire::redwire::QueueAckRequest {
+        queue: "jobs".into(),
+        group: "workers".into(),
+        message_ids: vec![id.parse().expect("numeric message id")],
+        auto_refill_credits: false,
+    })
+    .expect("acknowledgement");
+    reddb_wire::redwire::build_request_frame(3, MessageKind::QueueAck, payload).expect("frame")
+}
+
+#[test]
+fn binary_queue_ack_waits_for_the_replicas_that_the_policy_asks_for() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("ack_n=1"));
+    let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
+    let runtime = primary_with_jobs();
+    let reply = redwire_reply(&runtime, &[ack_frame(&runtime)]);
+    assert_eq!(reply.kind, MessageKind::Error);
+    let text = String::from_utf8_lossy(&reply.payload);
+    assert!(text.contains("commit_uncertain"), "{text}");
 }
 
 #[test]
