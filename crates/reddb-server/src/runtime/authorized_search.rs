@@ -641,7 +641,7 @@ mod frame_regression_tests {
         use crate::runtime::masking::tests::{as_user, setup_auth_runtime};
 
         let (runtime, _auth) = setup_auth_runtime();
-        for table in ["first", "second"] {
+        for table in ["old_notes", "new_notes"] {
             as_user("admin", Role::Admin, || {
                 for sql in [
                     format!("CREATE TABLE {table} (body TEXT)"),
