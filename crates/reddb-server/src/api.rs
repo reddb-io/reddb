@@ -503,6 +503,10 @@ impl Default for RedDBOptions {
 /// CLI/boot concern with no meaning for library consumers.
 pub(crate) const NO_AUTH_META: &str = "red.boot.no_auth";
 
+/// Why the remote store named in the environment can't be used. A backup
+/// must fail with it instead of reporting success without a copy.
+pub(crate) const REMOTE_BACKEND_PROBLEM_META: &str = "red.boot.remote_backend_problem";
+
 impl RedDBOptions {
     /// Whether the process opted into anonymous access at boot.
     pub(crate) fn no_auth_active(&self) -> bool {

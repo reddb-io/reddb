@@ -46,6 +46,21 @@ impl RedDBRuntime {
             // explicitly so dashboards distinguish "lease lost" from a
             // generic read-only refusal.
             self.assert_remote_write_allowed("admin/backup")?;
+            let db = self.inner.db.snapshot();
+            if let Some(problem) = db
+                .options()
+                .metadata
+                .get(crate::api::REMOTE_BACKEND_PROBLEM_META)
+            {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "no backup was made: {problem}"
+                )));
+            }
+            if db.remote_backend.is_some() && db.path().is_none() {
+                return Err(RedDBError::InvalidOperation(
+                    "no backup was made: an in-memory database has no file to upload".into(),
+                ));
+            }
             // This transport archives only the main file. Paged stores need
             // metadata sidecars even when opened with embedded options, and
             // operational stores also own manifest/collection/index files in
