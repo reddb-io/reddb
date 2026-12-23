@@ -510,3 +510,88 @@ fn a_row_is_checked_again_after_the_index_lookup() {
     }
     assert_eq!(ids(&runtime, "SELECT id FROM items WHERE v < 50"), [1]);
 }
+
+/// `v` repeats every 500 rows, so an answer sorted by `v` has equal values.
+fn insert_repeating(runtime: &RedDBRuntime, name: &str, rows: std::ops::Range<i64>) {
+    let rows: Vec<String> = rows
+        .map(|id| format!("({id}, {}, {})", id % 500, id % 3))
+        .collect();
+    let sql = format!("INSERT INTO {{t}} (id, v, g) VALUES {}", rows.join(", "));
+    both(runtime, name, &sql);
+}
+
+fn assert_same_ranges(runtime: &RedDBRuntime, name: &str, when: &str) {
+    for condition in [
+        "v BETWEEN 100 AND 149",
+        "v < 50",
+        "v > 100 AND v <= 180",
+        "v >= 430 AND g = 1",
+        "v BETWEEN 100 AND 103",
+        "v BETWEEN 50 AND 400",
+    ] {
+        for select in [
+            "SELECT id, v, g FROM {t} WHERE {c} ORDER BY id",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v LIMIT 7",
+            "SELECT id, v FROM {t} WHERE {c} ORDER BY v DESC LIMIT 7 OFFSET 3",
+            "SELECT COUNT(*) AS n, SUM(v) AS s FROM {t} WHERE {c}",
+        ] {
+            let sql = select.replace("{c}", condition);
+            let of = |twin: &str| answer(runtime, &sql.replace("{t}", &format!("{twin}_{name}")));
+            assert_eq!(of("x"), of("p"), "{name}, {when}: {sql}");
+        }
+        let count = |twin: &str| {
+            let sql = format!("SELECT id FROM {twin}_{name} WHERE {condition} LIMIT 7");
+            ids(runtime, &sql).len()
+        };
+        assert_eq!(count("x"), count("p"), "{name}, {when}: {condition}");
+    }
+}
+
+/// A range that holds a tenth of the rows is read through the index (`B-610`).
+#[test]
+fn a_range_with_many_rows_gives_the_rows_of_the_table() {
+    for indexes in PLACES {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("ranges.rdb");
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        let table = "CREATE TABLE {t} (id INTEGER, v INTEGER, g INTEGER)";
+        both(&runtime, "many", table);
+        run(&runtime, "CREATE INDEX i_many ON x_many (v) USING BTREE");
+        for start in [0, 1000, 2000] {
+            insert_repeating(&runtime, "many", start..start + 1000);
+        }
+        assert_same_ranges(&runtime, "many", "before the first checkpoint");
+        let writes = [
+            "UPDATE {t} SET g = 9 WHERE v BETWEEN 100 AND 149",
+            "UPDATE {t} SET v = 120 WHERE v < 20",
+            "DELETE FROM {t} WHERE v BETWEEN 140 AND 190",
+        ];
+        for end in ["ROLLBACK", "COMMIT"] {
+            set_current_connection_id(61001);
+            run(&runtime, "BEGIN");
+            insert_repeating(&runtime, "many", 3000..3400);
+            for sql in writes {
+                both(&runtime, "many", sql);
+            }
+            assert_same_ranges(&runtime, "many", "inside the transaction");
+            set_current_connection_id(61002);
+            assert_same_ranges(&runtime, "many", "beside the transaction");
+            set_current_connection_id(61001);
+            run(&runtime, end);
+            clear_current_connection_id();
+            assert_same_ranges(&runtime, "many", end);
+        }
+        runtime.checkpoint().expect("checkpoint");
+        assert_same_ranges(&runtime, "many", "after the checkpoint");
+        insert_repeating(&runtime, "many", 4000..4400);
+        both(&runtime, "many", "UPDATE {t} SET g = 7 WHERE v < 50");
+        both(&runtime, "many", "DELETE FROM {t} WHERE v >= 460");
+        assert_same_ranges(&runtime, "many", "rows on disk and in memory");
+        drop(runtime);
+        let runtime = open(&path, indexes);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        assert_same_ranges(&runtime, "many", "after a restart");
+    }
+}
