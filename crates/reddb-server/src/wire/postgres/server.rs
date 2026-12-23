@@ -3907,6 +3907,10 @@ where
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
 pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
+    // Not 08007: client libraries repeat a statement after that code.
+    if msg.starts_with("commit_uncertain: ") {
+        return "XX000";
+    }
     if msg.starts_with("read-only violation:") {
         return "25006";
     }
@@ -4038,6 +4042,17 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    #[test]
+    fn stored_write_error_does_not_invite_a_repeat() {
+        for detail in ["observed=0 required=1", "serialization conflict:"] {
+            let error = crate::api::RedDBError::CommitUncertain {
+                lsn: 7,
+                detail: detail.to_string(),
+            };
+            assert_eq!(classify_sqlstate(&error.to_string()), "XX000");
+        }
+    }
 
     #[tokio::test]
     async fn dex_statement_description_precedes_empty_execute() {
