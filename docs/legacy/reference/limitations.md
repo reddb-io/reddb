@@ -285,10 +285,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `encoded message length too large: found … bytes, the limit is: 33554432 bytes`.
   This also affects a replica that you build again with an empty folder.
 
-  Set `REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824` on the primary and on the new replica,
-  and restart the primary once before you start the replica. We tested this with up to
-  80 MB of rows. See
+  **With up to 700 MB of rows,** set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the
+  primary and on the new replica, and restart the primary once before you start the
+  replica. While the primary sends the copy, it needs free memory of about 11 times the
+  size of the rows. If it doesn't have that much, the operating system can stop it. See
   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
+  **With more than 700 MB of rows,** we don't advise building a new replica until the next
+  version. With 1 GB it failed in 2 of 2 tries, also with this setting.
+- **Don't copy the primary's data folder to make a replica** (measured in v1.62.23). Rows
+  that were deleted can come back on it, without an error. Start a new replica with an
+  empty folder instead. This is only about replicas: a
+  [stopped copy](../operations/backup.md) is still the right backup of a single server.
 - **On a replica, a read of a large table can miss a few rows while `UPDATE`s arrive from
   the primary** (measured in v1.62.23, not fixed in v1.62.24). In a table with 100,000
   rows, 3 of 30 reads missed one to four rows, without an error. The table itself was
