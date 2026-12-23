@@ -95,8 +95,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
 - **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
-  remove the wrong rows, until you restart the server** (measured in v1.62.23, not fixed
-  in v1.62.24). There is no error. v1.52.0 doesn't have this problem. This should remove
+  remove the wrong rows, until you restart the server** (measured in v1.62.23, fixed in
+  the next version). There is no error. v1.52.0 doesn't have this problem. This should remove
   the user with the lowest phone number. **It removed another one in 23 of our 24
   tests:**
 
@@ -636,13 +636,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **`DELETE FROM t WHERE n IN (10, NULL)` always deletes them too.** Leave `NULL`
   out of the list, and check each parameter before a `DELETE` or an `UPDATE`.
 - **`SELECT *` can leave out a column that only some rows have** (measured in v1.52.0
-  and v1.62.23). There is no error. RedDB takes the list of columns from a few rows of
+  and v1.62.23, not fixed in v1.62.24). There is no error. RedDB takes the list of columns from a few rows of
   the answer. If none of them has a value for a column, the whole answer leaves it out.
   This happens with documents that have different fields, and with tables after
   `ADD COLUMN`, because older rows have no value there. Name the columns instead:
   `SELECT id, phone FROM users`. For documents, the complete document is still in the
-  `body` field of the answer. After `ADD COLUMN`,
-  restart the server first, because of the problem near the top of this list.
+  `body` field of the answer. Up to v1.62.23, restart the server first after
+  `ADD COLUMN`, because of the problem near the top of this list.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
