@@ -1,8 +1,8 @@
 //! B-600: after a restart the rows are on disk and not in memory. The `red.*`
 //! views, the catalog and `ANALYZE` must show the same as before.
 
-use reddb_server::storage::schema::Value;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
 
 fn open(folder: &tempfile::TempDir) -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::persistent(folder.path().join("data.rdb")))

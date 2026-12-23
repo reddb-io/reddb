@@ -2573,7 +2573,10 @@ mod scoped_collection_introspection_io_tests {
                 .records
                 .iter()
                 .filter(|row| row.get("name") == Some(&Value::text("note")))
-                .filter_map(|row| row.get("collection").map(Value::display_string))
+                .filter_map(|row| match row.get("collection") {
+                    Some(Value::Text(name)) => Some(name.to_string()),
+                    _ => None,
+                })
                 .collect();
             names.sort();
             (names, bytes)
