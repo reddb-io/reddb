@@ -341,8 +341,14 @@ pub(super) fn resolve_edge_endpoint(
                         super::function_budget::charge(1).is_ok()
                     })?;
                     super::function_budget::charge(0)?;
-                    if let Some(logical) = logical {
-                        matches.push(logical);
+                    // A label never changes, so any version tells whether this
+                    // statement may see the node: not if another transaction
+                    // still has it open or rolled it back.
+                    if let Some((logical, writer)) = logical {
+                        if super::execution_context::xids_visible_under_current_snapshot(writer, 0)
+                        {
+                            matches.push(logical);
+                        }
                     }
                 }
                 matches.sort_unstable();
