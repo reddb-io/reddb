@@ -842,7 +842,7 @@ impl RedDBRuntime {
     pub(super) fn put_result_cache_entry(
         &self,
         key: &str,
-        entry: RuntimeResultCacheEntry,
+        mut entry: RuntimeResultCacheEntry,
         epoch: Option<u64>,
         revision: u64,
     ) {
@@ -850,6 +850,13 @@ impl RedDBRuntime {
             return;
         }
         if epoch.is_some() {
+            // Writes report system tables by their canonical name, but a query
+            // may use the legacy one.
+            entry.scopes = entry
+                .scopes
+                .into_iter()
+                .map(reddb_engine::storage::system_collection_names::canonical_owned)
+                .collect();
             self.put_blob_result_cache_entry(key, entry, revision);
         }
     }
@@ -1023,6 +1030,7 @@ impl RedDBRuntime {
         table: &str,
         native_row_update: bool,
     ) {
+        let table = reddb_engine::storage::system_collection_names::canonical_or_self(table);
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             table,
