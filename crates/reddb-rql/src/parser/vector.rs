@@ -319,9 +319,9 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let field = self.expect_ident()?;
         self.expect(Token::Comma)?;
-        let center_lat = self.parse_float()?;
+        let center_lat = self.parse_geo_number(&function)?;
         self.expect(Token::Comma)?;
-        let center_lon = self.parse_float()?;
+        let center_lon = self.parse_geo_number(&function)?;
         self.expect(Token::RParen)?;
         if !self.consume(&Token::Le)? && !self.consume(&Token::Lt)? {
             return Err(ParseError::expected(
@@ -330,7 +330,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        let radius_km = self.parse_float()?;
+        let radius_km = self.parse_geo_number(&function)?;
         if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Err(ParseError::new(
                 format!("{function} radius must be > 0"),
@@ -343,6 +343,16 @@ impl<'a> Parser<'a> {
             center_lon,
             radius_km,
         })
+    }
+
+    fn parse_geo_number(&mut self, function: &str) -> Result<f64, ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            return Err(ParseError::new(
+                format!("{function} in VECTOR SEARCH takes no parameters, write its numbers in the statement"),
+                self.position(),
+            ));
+        }
+        self.parse_float()
     }
 
     /// Parse metadata value. A parameter leaves `Null` until it is bound.
@@ -442,6 +452,22 @@ mod tests {
 
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
+    }
+
+    #[test]
+    fn geo_distance_names_itself_when_it_gets_a_parameter() {
+        for condition in [
+            "GEO_DISTANCE(place, $2, 2.35) < 5",
+            "GEO_DISTANCE(place, 48.85, $2) < 5",
+            "GEO_DISTANCE(place, 48.85, 2.35) < $2",
+        ] {
+            let sql = format!("VECTOR SEARCH v SIMILAR TO $1 WHERE {condition}");
+            let error = parse_query(&sql).expect_err(&sql).to_string();
+            assert!(
+                error.contains("GEO_DISTANCE in VECTOR SEARCH takes no parameters"),
+                "{sql}: {error}"
+            );
+        }
     }
 
     #[test]
