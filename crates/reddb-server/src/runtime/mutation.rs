@@ -521,7 +521,7 @@ impl<'rt> MutationEngine<'rt> {
 
         let current_xid = self
             .runtime
-            .current_xid()
+            .write_xid(&collection)
             .unwrap_or_else(|| self.runtime.snapshot_manager().allocate_committed_xid());
         let ci_enabled = self
             .store
@@ -1012,7 +1012,7 @@ impl<'rt> MutationEngine<'rt> {
         // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
-        let writer_xid = match self.runtime.current_xid() {
+        let writer_xid = match self.runtime.write_xid(&collection) {
             Some(xid) => xid,
             None if versioned => {
                 let manager = self.runtime.snapshot_manager();
@@ -1382,7 +1382,7 @@ impl<'rt> MutationEngine<'rt> {
         // the previous `begin()/commit()` pair — see `append_one`.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
-        let current_xid = match self.runtime.current_xid() {
+        let current_xid = match self.runtime.write_xid(&collection) {
             Some(xid) => xid,
             None if versioned => {
                 let manager = self.runtime.snapshot_manager();

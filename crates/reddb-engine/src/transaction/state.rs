@@ -73,7 +73,7 @@ impl TransactionState {
         isolation: IsolationLevel,
         read_only: bool,
     ) -> Xid {
-        let xid = self.snapshot_manager.begin();
+        let xid = self.snapshot_manager.begin_transaction();
         if isolation == IsolationLevel::Serializable {
             self.snapshot_manager.begin_serializable(xid);
         }
@@ -191,7 +191,7 @@ impl TransactionState {
     pub fn savepoint(&self, connection_id: u64, name: &str) -> Option<Xid> {
         let mut contexts = self.contexts.write();
         let context = contexts.get_mut(&connection_id)?;
-        let xid = self.snapshot_manager.begin();
+        let xid = self.snapshot_manager.begin_transaction();
         context.savepoints.push((name.to_string(), xid));
         Some(xid)
     }
@@ -337,8 +337,13 @@ impl TransactionState {
     }
 
     pub fn writer_xid(&self, connection_id: u64) -> Option<Xid> {
-        self.context(connection_id)
-            .map(|context| context.writer_xid())
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.contexts
+            .read()
+            .get(&connection_id)
+            .map(TxnContext::writer_xid)
     }
 
     pub fn own_xids(&self, connection_id: u64) -> HashSet<Xid> {

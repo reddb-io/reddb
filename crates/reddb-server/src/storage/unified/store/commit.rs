@@ -298,6 +298,25 @@ pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
 }
 
+impl DeferredStoreWalActions {
+    /// The first collection for which `wanted` holds and whose rows change.
+    pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => {
+                    Some(collection.as_str())
+                }
+                _ => None,
+            })
+            .find(|collection| wanted(collection))
+    }
+}
+
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
     session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,

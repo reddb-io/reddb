@@ -2684,7 +2684,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<Vec<EntityId>> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.db().store();
-        let ids = if let Some(xid) = self.current_xid() {
+        let ids = if let Some(xid) = self.write_xid(collection) {
             for entity in &mut entities {
                 entity.set_xmin(xid);
                 self.stamp_vcs_creation(collection, entity)?;
@@ -2696,7 +2696,7 @@ impl RedDBRuntime {
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
                 let xid = self
-                    .current_xid()
+                    .write_xid(collection)
                     .or_else(|| self.graph_insert_xid())
                     .expect("versioned writer");
                 for entity in &mut entities {

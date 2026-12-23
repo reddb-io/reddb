@@ -2869,7 +2869,7 @@ fn delete_message_with_state(
     }
     let entity_id = EntityId::new(message_id);
     if let Some(runtime) = runtime {
-        if let Some(xid) = runtime.current_xid() {
+        if let Some(xid) = runtime.write_xid(queue) {
             if let Some(manager) = store.get_collection(queue) {
                 if let Some(mut entity) = manager.get(entity_id) {
                     if entity.xmax == 0 {

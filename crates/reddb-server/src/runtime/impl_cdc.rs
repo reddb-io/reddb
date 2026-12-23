@@ -347,7 +347,7 @@ impl RedDBRuntime {
         before: Option<crate::json::Value>,
         after: Option<crate::json::Value>,
     ) {
-        if let Some(writer_xid) = self.current_xid() {
+        if let Some(writer_xid) = self.current_xid().map(OpenXid::for_bookkeeping) {
             let conn_id = current_connection_id();
             let event = crate::replication::cdc::KvWatchEvent {
                 collection: collection.to_string(),

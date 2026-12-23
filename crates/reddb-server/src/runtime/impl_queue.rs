@@ -1150,7 +1150,7 @@ impl RedDBRuntime {
                 acked: false,
             })),
         );
-        if let Some(xid) = self.current_xid().or(event_xid) {
+        if let Some(xid) = self.write_xid(queue).or(event_xid) {
             entity.set_xmin(xid);
         }
         if let Some(epoch) = self.vcs_writer_epoch(queue)? {
@@ -1644,7 +1644,7 @@ impl RedDBRuntime {
         );
         // Phase 1.1 MVCC universal: stamp xmin so other
         // connections don't see this message until COMMIT.
-        if let Some(xid) = self.current_xid() {
+        if let Some(xid) = self.write_xid(queue) {
             entity.set_xmin(xid);
         }
         super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
@@ -2054,7 +2054,7 @@ impl RedDBRuntime {
                         None
                     };
 
-                let xid = self.current_xid();
+                let xid = self.write_xid(queue);
                 let mut entities = Vec::with_capacity(values.len());
                 let mut total_bytes: u64 = 0;
                 for (value, &position) in values.iter().zip(&positions) {
