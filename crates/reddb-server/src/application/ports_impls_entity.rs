@@ -1553,6 +1553,9 @@ impl RedDBRuntime {
                         },
                     ) {
                         Ok(Some((mut pending, actions))) => {
+                            if let Some(update) = &item.autocommit_update {
+                                self.snapshot_manager().note_logged(update.xid);
+                            }
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
