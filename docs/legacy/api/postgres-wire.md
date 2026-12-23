@@ -254,6 +254,12 @@ list only the tables, columns and indexes that the user may read.
 
 ## Session state
 
+> [!WARNING]
+> **`SET LOCAL TENANT 'acme'` has no effect over the PostgreSQL port.** The server answers
+> `SET`, but the following statements run **without** a tenant. Put `WITHIN TENANT 'acme'`
+> in front of each statement, or use a
+> [login with its own tenant](../security/multi-tenancy.md#users-of-a-tenant).
+
 Every PG-wire connection gets its own thread context, so session-local
 state isolated per connection:
 
