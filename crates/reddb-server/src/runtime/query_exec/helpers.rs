@@ -894,6 +894,17 @@ fn try_resolve_entity_filter_field<'a>(
     }
 }
 
+/// Whether a leaf is a function condition such as `ILIKE`, which can be unknown.
+fn has_function_condition(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            has_function_condition(left) || has_function_condition(right)
+        }
+        Filter::Not(inner) => has_function_condition(inner),
+        leaf => reddb_rql::sql_lowering::boolean_column_test(leaf).is_some(),
+    }
+}
+
 pub(crate) fn evaluate_entity_filter_result_with_db(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -918,7 +929,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                 _ => false,
             }
         }
-        Filter::CompareExpr { .. } => {
+        // NOT needs the unknown value: a write would change every row otherwise.
+        // Without a database there is no expression evaluator to ask.
+        Filter::Not(inner) if db.is_none() || !has_function_condition(inner) => {
+            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
+        }
+        Filter::CompareExpr { .. } | Filter::Not(_) => {
             // Entity-level evaluator can only resolve FieldRef-based
             // operands. For expression-shaped predicates we return
             // `true` so the row is NOT pre-filtered — downstream
@@ -969,9 +985,6 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                     table_name,
                     table_alias,
                 )?
-        }
-        Filter::Not(inner) => {
-            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
         }
         Filter::IsNull(field) => {
             try_resolve_entity_filter_field(entity, field, table_name, table_alias)?

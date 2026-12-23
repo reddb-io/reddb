@@ -5425,3 +5425,283 @@ fn money_in_another_currency_has_no_order() {
         .collect();
     assert_eq!(ids, [4, 1, 5, 3]);
 }
+
+/// B-418: a text condition was always false where it is evaluated as an expression.
+#[test]
+fn text_conditions_give_the_same_answer_everywhere() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let ids = |sql: &str| {
+        let result = run(sql);
+        let mut ids: Vec<i64> = (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect();
+        ids.sort();
+        ids
+    };
+    for sql in [
+        // The result cache would repeat the first answer.
+        "SET CONFIG runtime.result_cache.enabled = false",
+        "CREATE TABLE people (id INTEGER, email TEXT, n INTEGER, pattern TEXT, hit INTEGER)",
+        "INSERT INTO people (id, email, n, pattern) VALUES (1, 'Boss@example.com', 7, 'Boss%')",
+        "INSERT INTO people (id, email, n, pattern) VALUES (2, 'anna@example.com', 71, 'x%')",
+        "INSERT INTO people (id, email, n, pattern) VALUES (3, 'joão 50%_off', 5, 'jo_o%')",
+        "INSERT INTO people (id, n) VALUES (4, 17)",
+        "CREATE TABLE side (id INTEGER)",
+        "INSERT INTO side (id) VALUES (1), (2), (3), (4)",
+    ] {
+        run(sql);
+    }
+
+    for (condition, expected) in [
+        ("email LIKE '%@example.com'", vec![1, 2]),
+        ("email LIKE 'boss%'", vec![]),
+        ("email LIKE 'Boss%'", vec![1]),
+        ("email LIKE '%nn_@%'", vec![2]),
+        ("email LIKE 'anna@example.com'", vec![2]),
+        // `_` is one character, and the value can contain a `%` itself.
+        ("email LIKE 'jo_o 50%'", vec![3]),
+        ("email LIKE 'joão 5_%'", vec![3]),
+        ("email LIKE 'joão 50%off'", vec![3]),
+        ("email LIKE pattern", vec![1, 3]),
+        ("email LIKE NULL", vec![]),
+        ("n LIKE '7%'", vec![1, 2]),
+        ("n ILIKE '_7'", vec![4]),
+        ("email ILIKE 'BOSS%'", vec![1]),
+        (
+            "email IS NOT NULL AND email NOT LIKE '%@example.com'",
+            vec![3],
+        ),
+        ("email IS NOT NULL AND email NOT ILIKE 'BOSS%'", vec![2, 3]),
+        // Without an email the condition is unknown, also after NOT.
+        ("LOWER(email) LIKE 'boss%'", vec![1]),
+        ("NOT (LOWER(email) LIKE 'boss%')", vec![2, 3]),
+        ("LOWER(email) NOT LIKE 'boss%'", vec![2, 3]),
+        ("STARTS_WITH(n, '7')", vec![1, 2]),
+        ("email ~ '^[Bj]o'", vec![1, 3]),
+        ("n BETWEEN 6 AND 20", vec![1, 4]),
+        ("n IN (5, 7)", vec![1, 3]),
+        ("n IS DISTINCT FROM 5", vec![1, 2, 4]),
+        // Not accepted by CASE, so tested in the other places only.
+        ("email STARTS WITH 'Boss'", vec![1]),
+        ("email ENDS WITH '.com'", vec![1, 2]),
+        ("n STARTS WITH '7'", vec![1, 2]),
+        ("n ENDS WITH '7'", vec![1, 4]),
+        ("email CONTAINS 'example'", vec![1, 2]),
+    ] {
+        let missing: Vec<i64> = (1..=4).filter(|id| !expected.contains(id)).collect();
+        let sql = format!("SELECT id FROM people WHERE {condition}");
+        assert_eq!(ids(&sql), expected, "{sql}");
+        let exists = format!("(SELECT 1 FROM people WHERE people.id = side.id AND {condition})");
+        let sql = format!("SELECT id FROM side WHERE EXISTS {exists}");
+        assert_eq!(ids(&sql), expected, "{sql}");
+        let sql = format!("SELECT id FROM side WHERE NOT EXISTS {exists}");
+        assert_eq!(ids(&sql), missing, "{sql}");
+        let sql = format!(
+            "SELECT side.id AS id FROM side JOIN people ON side.id = people.id WHERE {condition}"
+        );
+        assert_eq!(ids(&sql), expected, "{sql}");
+        if [" STARTS WITH ", " ENDS WITH ", " CONTAINS "]
+            .iter()
+            .any(|operator| condition.contains(operator))
+        {
+            continue;
+        }
+        run(&format!(
+            "UPDATE people SET hit = CASE WHEN {condition} THEN 1 ELSE 0 END"
+        ));
+        assert_eq!(
+            ids("SELECT id FROM people WHERE hit = 1"),
+            expected,
+            "UPDATE with {condition}"
+        );
+        let sql = format!("SELECT id, CASE WHEN {condition} THEN 1 ELSE 0 END AS hit FROM people");
+        let result = run(&sql);
+        let mut hits: Vec<i64> = (0..result.result.records.len())
+            .filter(|row| int_at(&result, *row, "hit") == 1)
+            .map(|row| int_at(&result, row, "id"))
+            .collect();
+        hits.sort();
+        assert_eq!(hits, expected, "{sql}");
+    }
+}
+
+/// B-418: these removed every row.
+#[test]
+fn a_delete_with_a_text_condition_keeps_the_other_rows() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let left = |sql: &str, params: &[Value]| {
+        for setup in [
+            "DROP TABLE IF EXISTS people",
+            "DROP TABLE IF EXISTS side",
+            "CREATE TABLE people (id INTEGER, email TEXT)",
+            "INSERT INTO people (id, email) VALUES (1, 'boss@example.com'), (2, 'x@other.com')",
+            "CREATE TABLE side (id INTEGER)",
+            "INSERT INTO side (id) VALUES (1), (2)",
+        ] {
+            rt.execute_query(setup).expect(setup);
+        }
+        rt.execute_query_with_params(sql, params)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let table = if sql.contains("FROM side") {
+            "side"
+        } else {
+            "people"
+        };
+        let result = rt
+            .execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
+            .expect("rows");
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect::<Vec<_>>()
+    };
+    let example = Value::text("%@example.com");
+    for (sql, params, expected) in [
+        (
+            "DELETE FROM side WHERE NOT EXISTS (SELECT 1 FROM people \
+             WHERE people.id = side.id AND people.email LIKE '%@example.com')",
+            vec![],
+            vec![1],
+        ),
+        (
+            "DELETE FROM side WHERE NOT EXISTS (SELECT 1 FROM people \
+             WHERE people.id = side.id AND people.email LIKE $1)",
+            vec![example.clone()],
+            vec![1],
+        ),
+        (
+            "DELETE FROM people WHERE NOT (LOWER(email) LIKE '%@example.com')",
+            vec![],
+            vec![1],
+        ),
+        (
+            "DELETE FROM people WHERE email NOT LIKE $1",
+            vec![example.clone()],
+            vec![1],
+        ),
+        (
+            "DELETE FROM people WHERE email LIKE $1",
+            vec![example],
+            vec![2],
+        ),
+        // Unknown for every row, so nothing is removed.
+        (
+            "DELETE FROM people WHERE email NOT LIKE $1",
+            vec![Value::Null],
+            vec![1, 2],
+        ),
+        (
+            "DELETE FROM people WHERE NOT (email LIKE $1)",
+            vec![Value::Null],
+            vec![1, 2],
+        ),
+        (
+            "DELETE FROM people WHERE email NOT ILIKE NULL",
+            vec![],
+            vec![1, 2],
+        ),
+        (
+            "DELETE FROM people WHERE NOT (id > 0 AND email LIKE NULL)",
+            vec![],
+            vec![1, 2],
+        ),
+        // NULLIF gives NULL for row 2, so the row stays, as a SELECT says.
+        (
+            "DELETE FROM people WHERE NULLIF(email, 'x@other.com') NOT LIKE '%.org'",
+            vec![],
+            vec![2],
+        ),
+    ] {
+        assert_eq!(left(sql, &params), expected, "{sql} {params:?}");
+    }
+}
+
+/// Row 3 has no values, so these conditions are unknown for it.
+#[test]
+fn writes_change_only_the_rows_a_select_lists() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    let ids = |sql: &str| {
+        let result = rt
+            .execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect::<Vec<_>>()
+    };
+    for condition in [
+        "NOT enabled",
+        "email NOT ILIKE '%@x.com'",
+        "LOWER(email) NOT LIKE '%@x.com'",
+        "NOT (id > 0 AND email ILIKE '%@x.com')",
+    ] {
+        for setup in [
+            "DROP TABLE IF EXISTS flags",
+            "CREATE TABLE flags (id INTEGER, enabled BOOLEAN, email TEXT, hit INTEGER)",
+            "INSERT INTO flags (id, enabled, email) VALUES (1, true, 'a@x.com'), (2, false, 'b@y.com')",
+            "INSERT INTO flags (id) VALUES (3)",
+        ] {
+            rt.execute_query(setup).expect(setup);
+        }
+        assert_eq!(
+            ids(&format!("SELECT id FROM flags WHERE {condition}")),
+            [2],
+            "SELECT with {condition}"
+        );
+        rt.execute_query(&format!("UPDATE flags SET hit = 1 WHERE {condition}"))
+            .expect(condition);
+        assert_eq!(
+            ids("SELECT id FROM flags WHERE hit = 1"),
+            [2],
+            "UPDATE with {condition}"
+        );
+        rt.execute_query(&format!("DELETE FROM flags WHERE {condition}"))
+            .expect(condition);
+        assert_eq!(
+            ids("SELECT id FROM flags ORDER BY id"),
+            [1, 3],
+            "DELETE with {condition}"
+        );
+    }
+}
+
+#[test]
+fn an_event_filter_with_not_leaves_out_the_other_rows() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    for (table, condition) in [
+        ("a", "NOT (note ILIKE 'x%')"),
+        ("b", "note NOT ILIKE 'x%'"),
+        ("c", "NOT flag"),
+    ] {
+        for sql in [
+            format!(
+                "CREATE TABLE {table} (note TEXT, flag BOOLEAN) WITH EVENTS TO {table}_events WHERE {condition}"
+            ),
+            format!("INSERT INTO {table} (note, flag) VALUES ('xa', true)"),
+        ] {
+            rt.execute_query(&sql).expect(&sql);
+        }
+        let events = rt
+            .execute_query(&format!("QUEUE PEEK {table}_events 10"))
+            .expect(condition);
+        assert_eq!(events.result.records.len(), 0, "{condition}");
+    }
+}
+
+#[test]
+fn an_update_reports_an_invalid_regular_expression() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    for sql in [
+        "CREATE TABLE people (id INTEGER, email TEXT)",
+        "INSERT INTO people (id, email) VALUES (1, 'boss@example.com')",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    let sql = "UPDATE people SET id = CASE WHEN email ~ '(' THEN 2 ELSE 3 END";
+    let error = rt.execute_query(sql).expect_err(sql).to_string();
+    assert!(error.contains("invalid regular expression"), "{error}");
+    let result = rt.execute_query("SELECT id FROM people").expect("rows");
+    assert_eq!(int_at(&result, 0, "id"), 1);
+}

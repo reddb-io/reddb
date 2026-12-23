@@ -84,9 +84,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
   the new term, a server gets no new rows. Its status is `connecting`, with
   `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
-- **A `DELETE` with `LIKE` can delete every row** (measured in v1.62.23). In some
-  places `LIKE` is false for every row, without an error. Both of these statements
-  empty the table:
+- **Up to v1.62.23, a `DELETE` with `LIKE` can delete every row.** In some places
+  `LIKE` is false for every row, without an error. Both of these statements empty
+  the table:
 
   ```sql
   DELETE FROM t WHERE NOT (LOWER(email) LIKE '%@example.com')
@@ -109,8 +109,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `LIKE 'jo_o'` doesn't find `joão`, because `_` doesn't match a letter with an
   accent.
 
-  Until the fix, use `ILIKE`, which ignores upper and lower case. It finds all of
-  these rows. You can also write `NOT IN (SELECT ...)` instead of `NOT EXISTS`.
+  Later versions give the right answer in all of these places, so a `DELETE` with
+  `LIKE '50%'` can remove more rows there than before. Until you upgrade, use
+  `ILIKE`, which ignores upper and lower case. It finds all of these rows. You can
+  also write `NOT IN (SELECT ...)` instead of `NOT EXISTS`.
   **Don't use `ILIKE` directly on a column with numbers.** It never matches there, so
   inside `NOT EXISTS` it also deletes every row. Write
   `CAST(num AS TEXT) ILIKE '7%'`.
@@ -416,7 +418,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
-  out. To leave them out, add `AND tag IS NOT NULL`.
+  out. To leave them out, add `AND tag IS NOT NULL`. With `NOT enabled` and
+  `NOT ILIKE`, up to v1.62.23 a `SELECT` leaves these rows out, but a `DELETE` or an
+  `UPDATE` changes them. Later versions leave them out in all three.
 - **Don't name a column `c` plus a number, such as `c0` or `c1`** (up to
   v1.62.23). A statement can read another column instead: `c1` means the second
   value of the row, whatever that column is called. After

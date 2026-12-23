@@ -250,29 +250,21 @@ impl<'a> Parser<'a> {
         }
 
         if self.consume_ident_ci("ILIKE")? {
-            let predicate = self.parse_ilike_predicate(lhs, negated)?;
+            let predicate = self.parse_like_predicate("ILIKE", lhs, negated)?;
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
 
         // LIKE
         if self.consume(&Token::Like)? {
-            let Some(field) = lhs_field.cloned() else {
-                return Err(ParseError::new(
-                    "LIKE requires a column reference on the left-hand side".to_string(),
+            if matches!(self.peek(), Token::Integer(_) | Token::Float(_)) {
+                return Err(ParseError::expected(
+                    vec!["string"],
+                    self.peek(),
                     self.position(),
                 ));
-            };
-            if !negated && matches!(self.peek(), Token::Dollar | Token::Question) {
-                let pattern = self.parse_filter_operand_expr()?;
-                let predicate = Expr::FunctionCall {
-                    name: "LIKE".to_string(),
-                    args: vec![lhs, pattern],
-                    span: Span::synthetic(),
-                };
-                return Ok(crate::sql_lowering::expr_to_filter(&predicate));
             }
-            let pattern = self.parse_string()?;
-            return Ok(negate_if(negated, Filter::Like { field, pattern }));
+            let predicate = self.parse_like_predicate("LIKE", lhs, negated)?;
+            return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
 
         // STARTS WITH
@@ -1083,6 +1075,23 @@ mod tests {
         };
         assert!(matches!(*inner, Filter::Like { .. }));
 
+        // Any other value or pattern stays a function call.
+        for input in [
+            "LOWER(name) LIKE 'a%'",
+            "name LIKE $1",
+            "name LIKE other",
+            "name LIKE NULL",
+        ] {
+            assert!(matches!(
+                parse(input),
+                Filter::CompareExpr { lhs: Expr::FunctionCall { ref name, .. }, .. } if name == "LIKE"
+            ));
+        }
+        assert!(matches!(
+            parse("name NOT LIKE $1"),
+            Filter::Not(inner) if matches!(*inner, Filter::CompareExpr { .. })
+        ));
+
         let filter = parse("name STARTS WITH 'A'");
         let Filter::StartsWith { field, prefix } = filter else {
             panic!("expected STARTS WITH filter");
@@ -1108,10 +1117,6 @@ mod tests {
     #[test]
     fn string_predicates_reject_expression_lhs() {
         for (input, message) in [
-            (
-                "LOWER(name) LIKE 'a%'",
-                "LIKE requires a column reference on the left-hand side",
-            ),
             (
                 "LOWER(name) STARTS WITH 'a'",
                 "STARTS WITH requires a column reference on the left-hand side",
