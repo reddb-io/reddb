@@ -23,6 +23,8 @@ SELECT * FROM active_users WHERE last_seen > 1767225600;
 > on a view yet.** The answer can be the rows of the view instead, without an error.
 > Run such a statement on the tables. See the
 > [known issues](../reference/limitations.md#known-issues).
+> [Materialized views](#materialized-views) aren't affected. Their rows are as old as
+> the last refresh.
 
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
 body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
