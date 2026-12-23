@@ -556,6 +556,7 @@ fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String;
             assert_eq!(payloads(rt, &read), ["m0", "m2", "m3"], "{name}");
         }
         "claim" => {
+            std::thread::sleep(Duration::from_millis(10));
             let claim = format!("QUEUE CLAIM {name} GROUP workers CONSUMER d MIN_IDLE 0");
             assert_eq!(payloads(rt, &claim), ["m0", "m1"], "{name}");
         }
@@ -592,10 +593,12 @@ fn rollback_puts_deliveries_back(primary: bool) {
         for way in DELIVERY_WAYS {
             for end in ["rollback", "savepoint", "commit"] {
                 let name = format!("q_{way}_{end}");
+                // CLAIM takes only deliveries whose deadline is over.
+                let deadline = if way == "claim" { 1 } else { 900_000 };
                 for queue in [name.clone(), format!("{name}_to")] {
                     exec(
                         &rt,
-                        &format!("CREATE QUEUE {queue} MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 900000"),
+                        &format!("CREATE QUEUE {queue} MAX_ATTEMPTS 3 LOCK_DEADLINE_MS {deadline}"),
                     );
                     exec(&rt, &format!("QUEUE GROUP CREATE {queue} workers"));
                 }

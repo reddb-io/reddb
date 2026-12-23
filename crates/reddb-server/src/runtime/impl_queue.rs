@@ -2530,6 +2530,10 @@ impl RedDBRuntime {
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let mut pending = load_pending_entries(store.as_ref(), queue, Some(group), None)?;
+                // A delivery that an open transaction replaces is listed once,
+                // as it was: its row has the lower id.
+                let mut listed = HashSet::new();
+                pending.retain(|entry| listed.insert(entry.message_id));
                 let current_time_ns = now_ns();
                 for v in self.queue_hot_index().volatile().pending_entries(
                     queue,
@@ -4108,15 +4112,19 @@ pub(super) fn load_pending_entries(
         group,
         message_id.map(|id| id.raw()),
     )?;
-    let attempts = match indexed_attempts {
+    let mut attempts = match indexed_attempts {
         Some(attempts) => attempts,
         None => super::vcs_queue::metadata_rows(store, |row| {
             row_text(row, "kind").as_deref() == Some("queue_attempts_lc")
                 && row_text(row, "queue").as_deref() == Some(queue)
         })?,
     };
+    // An open transaction can replace a row, and then the others find both.
+    // The old one, with the lower id, counts for them.
+    attempts.sort_unstable_by_key(|(id, _)| id.raw());
     let attempts_by_key: HashMap<(String, String, u64), u64> = attempts
         .into_iter()
+        .rev()
         .filter_map(|(_, row)| {
             Some((
                 (
