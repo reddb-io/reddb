@@ -268,10 +268,27 @@ fn read(path: impl AsRef<Path>) -> String {
         .unwrap_or_else(|err| panic!("read {}: {err}", path.as_ref().display()))
 }
 
-/// Drop the `#[cfg(test)]` tail so a test module's local fixtures never trip
-/// the fence. Matches the `reddb-file` prior art's helper of the same name.
+/// Drop the tail from the inline test module on, so its local fixtures never
+/// trip the fence. A single `#[cfg(test)]` item doesn't end the file: the
+/// declarations after it still count.
 fn non_test_source(text: &str) -> &str {
-    text.split("#[cfg(test)]").next().unwrap_or(text)
+    const MARKER: &str = "#[cfg(test)]";
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find(MARKER) {
+        let start = offset + found;
+        offset = start + MARKER.len();
+        let item = text[offset..]
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("#[") && !line.starts_with("//"))
+            .unwrap_or("");
+        let is_module =
+            item.starts_with("mod ") || item.starts_with("pub") && item.contains(" mod ");
+        if is_module && item.ends_with('{') {
+            return &text[..start];
+        }
+    }
+    text
 }
 
 fn runtime_source_files(root: &Path) -> Vec<PathBuf> {
