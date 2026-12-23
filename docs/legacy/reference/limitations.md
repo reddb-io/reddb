@@ -279,7 +279,16 @@ when `id` has a `BTREE` or `UNIQUE` index.
   and v1.62.23, not fixed in v1.62.24). `SELECT COUNT(*) FROM v`, `GROUP BY`,
   `ORDER BY`, `DISTINCT` and a shorter column list can return the rows of the view
   instead, without an error. `INSERT ... SELECT` then stores these rows. Until the
-  fix, run the statement on the tables instead of the view.
+  fix, run the statement on the tables instead of the view. For `ORDER BY`,
+  `DISTINCT` and a shorter column list, you can also put the view in a subquery:
+  `SELECT id, age FROM (SELECT * FROM v) q ORDER BY age DESC`. With `COUNT(*)`, `SUM`
+  and `GROUP BY`, that form gives an error. On a materialized view, each of these
+  `SELECT` statements was right in our test, but its rows are as old as the last
+  refresh.
+- **A `JOIN` with a view that renames or computes a column (`n AS m`, `n + 1 AS m`)
+  can return wrong rows or leave that column out** (measured in v1.62.23, not fixed in
+  v1.62.24). There is no error. Join the tables directly instead. We didn't test this
+  with materialized views.
 - **A filter on a view can be ignored** (measured in v1.62.6 to v1.62.23). A query
   on a view can return rows that its `WHERE` should leave out, without an error:
   always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when

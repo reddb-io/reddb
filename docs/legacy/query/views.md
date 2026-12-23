@@ -21,8 +21,10 @@ SELECT * FROM active_users WHERE last_seen > 1767225600;
 > [!WARNING]
 > **Don't use `COUNT(*)`, `GROUP BY`, `ORDER BY`, `DISTINCT` or a shorter column list
 > on a view yet.** The answer can be the rows of the view instead, without an error.
-> Run such a statement on the tables. See the
-> [known issues](../reference/limitations.md#known-issues).
+> Run such a statement on the tables, or on a
+> [materialized view](#materialized-views), whose rows are as old as the last refresh.
+> **Don't use a view that renames or computes a column in a `JOIN` either:** join the
+> tables directly. See the [known issues](../reference/limitations.md#known-issues).
 
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
 body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
