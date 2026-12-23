@@ -134,8 +134,9 @@ every version when you're done. On a server with login, both need a
 user with write access; where policies are in force, the `alter` or `drop`
 action on `collection:<model name>`.
 
-**A registered model is gone after a restart.** `ML_CLASSIFY` then returns `NULL` without an
-error. Keep the JSON, and run `MODEL_REGISTER` again after every start.
+The active version of a model is stored in the database and is there after a
+restart. Older versions are not kept. On a read-only server or a replica, a
+model lasts until the next restart.
 
 ## What you get for free
 

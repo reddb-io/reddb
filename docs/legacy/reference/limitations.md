@@ -1660,10 +1660,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **In a stream with a retention period, a row without `created_at` doesn't appear in
   `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
   `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
-- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart**
-  (not new: measured in v1.62.23, not fixed in v1.62.24). `CA_QUERY` and `ML_CLASSIFY` then
-  return `NULL` without an error. Register both again after every start, and run
-  `CA_REFRESH`.
+- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart
+  in versions up to v1.62.24.** `CA_QUERY` and `ML_CLASSIFY` then return `NULL` without an
+  error. In those versions, register both again after every start. Later versions keep them,
+  except on a read-only server or a replica. The results of an aggregate are not kept in any
+  version, so run `CA_REFRESH` after a start.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
