@@ -504,7 +504,7 @@ struct LogicalWalSpoolState {
     /// `SEEK_INDEX_INTERVAL` records apart.
     record_count: u64,
     /// Cached append handle so steady-state writes avoid repeated OS
-    /// open/close calls. Cleared before `prune_through` rewrites the file so
+    /// open/close calls. Cleared before a cleanup replaces the file so
     /// Windows renames never encounter an open-handle sharing violation.
     writer: Option<File>,
     /// True when buffered (outbox-backed) bytes have been written to `writer`
@@ -513,6 +513,9 @@ struct LogicalWalSpoolState {
     /// A write failed, so the file can end with a part of a record. Readers
     /// stop there, and nothing may be written behind it.
     cut_before_append: bool,
+    /// The primary was shut down. After a new promotion the file belongs to
+    /// another instance, and a cleanup of this one must not replace it.
+    closed: bool,
 }
 
 impl LogicalWalSpoolState {
@@ -553,6 +556,31 @@ pub struct LogicalWalSpool {
     path: PathBuf,
     // File contents and seek offsets must cross the same publication boundary.
     state: Mutex<LogicalWalSpoolState>,
+    // One cleanup at a time. Locked before `state`.
+    cleanup: Mutex<()>,
+}
+
+/// Bytes that a cleanup copies before it syncs them and looks again whether
+/// the log is still open.
+const CLEANUP_STEP_BYTES: u64 = 64 * 1024 * 1024;
+/// Bytes that a cleanup may copy while writers wait.
+const CLEANUP_LAST_STEP_BYTES: u64 = 1024 * 1024;
+
+/// A finished copy of the records that a cleanup keeps, except for what was
+/// written since. The log is unchanged until [`LogicalWalSpool::finish_prune`].
+struct KeptRecords<'a> {
+    copy: reddb_file::LogicalWalCopy,
+    upto_lsn: u64,
+    _turn: std::sync::MutexGuard<'a, ()>,
+}
+
+/// Records of versions 1 and 2 have no term, and version 1 has no time of
+/// writing. Consumers that need the time of the change read it in the payload.
+fn complete_legacy_entry(entry: &mut reddb_file::LogicalWalEntry) {
+    entry.term = logical_wal_entry_term(entry);
+    if entry.timestamp_ms == 0 {
+        entry.timestamp_ms = crate::utils::now_unix_millis();
+    }
 }
 
 impl LogicalWalSpool {
@@ -585,7 +613,9 @@ impl LogicalWalSpool {
                 writer: None,
                 dirty: false,
                 cut_before_append: false,
+                closed: false,
             }),
+            cleanup: Mutex::new(()),
         })
     }
 
@@ -637,6 +667,7 @@ impl LogicalWalSpool {
         // A later promotion opens and repairs the file itself. This offset is
         // then out of date and must not shorten the file any more.
         state.cut_before_append = false;
+        state.closed = true;
     }
 
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
@@ -888,52 +919,64 @@ impl LogicalWalSpool {
     }
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop any cached append handle before renaming over `self.path`
-        // (required on Windows to avoid sharing violations).
-        Self::sync_written(&self.path, &mut state)?;
-        state.writer = None;
-        let previous_lsn = state.current_lsn;
-        // Only the kept part is read: after an upgrade the rest can be large.
-        let start_offset = state.seek_floor_offset(upto_lsn);
-        let mut retained: Vec<_> =
-            reddb_file::read_logical_wal_entries_from(&self.path, start_offset)?
-                .into_iter()
-                .filter(|entry| entry.lsn > upto_lsn)
-                .collect();
-        for entry in &mut retained {
-            entry.term = logical_wal_entry_term(entry);
-        }
-        let temp_path = reddb_file::layout::logical_wal_temp_path(&self.path);
-        for entry in &mut retained {
-            // Re-frame as v3 so the spool only ever contains current records
-            // after a prune. Legacy v1 records are upgraded by carrying
-            // their original LSN and default term forward; the framing timestamp is
-            // re-stamped to wall-clock-now because the original v1
-            // record didn't carry one — downstream consumers that need
-            // the operation's logical timestamp continue to use the
-            // payload's own ChangeRecord::timestamp field.
-            let timestamp_ms = if entry.timestamp_ms > 0 {
-                entry.timestamp_ms
-            } else {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0)
-            };
-            entry.timestamp_ms = timestamp_ms;
-        }
-        let current_lsn =
-            reddb_file::rewrite_logical_wal_entries(&self.path, &temp_path, &retained)?;
+        let kept = self.copy_kept(upto_lsn)?;
+        self.finish_prune(kept)
+    }
 
-        // The rewrite shifted every record's byte offset, so the old
-        // seek index is stale — rebuild it from the compacted file.
-        let index = reddb_file::repair_and_index_logical_wal(&self.path)?;
-        state.current_lsn = previous_lsn.max(current_lsn).max(upto_lsn);
+    /// The long part of a cleanup. Readers and writers go on meanwhile.
+    fn copy_kept(&self, upto_lsn: u64) -> io::Result<KeptRecords<'_>> {
+        let turn = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        let start_offset = self.open_state()?.seek_floor_offset(upto_lsn);
+        let mut copy = reddb_file::LogicalWalCopy::begin(
+            &self.path,
+            &reddb_file::layout::logical_wal_temp_path(&self.path),
+            start_offset,
+            upto_lsn,
+        )?;
+        // What is written during one pass is copied by the next, much shorter
+        // one. The number is limited in case that writers are faster.
+        for _ in 0..4 {
+            let end_offset = self.open_state()?.write_offset;
+            if end_offset.saturating_sub(copy.copied_to()) <= CLEANUP_LAST_STEP_BYTES {
+                break;
+            }
+            while copy.copied_to() < end_offset {
+                copy.copy_until(end_offset, CLEANUP_STEP_BYTES, complete_legacy_entry)?;
+                drop(self.open_state()?);
+            }
+        }
+        Ok(KeptRecords {
+            copy,
+            upto_lsn,
+            _turn: turn,
+        })
+    }
+
+    fn finish_prune(&self, kept: KeptRecords<'_>) -> io::Result<()> {
+        let KeptRecords {
+            mut copy, upto_lsn, ..
+        } = kept;
+        let mut state = self.open_state()?;
+        copy.copy_until(state.write_offset, u64::MAX, complete_legacy_entry)?;
+        // Windows can't replace a file that is open.
+        state.writer = None;
+        let index = copy.replace_log()?;
+        // The new file is synced and ends with a whole record.
+        state.dirty = false;
+        state.cut_before_append = false;
+        state.current_lsn = state.current_lsn.max(upto_lsn);
         state.seek_index = index.checkpoints;
         state.write_offset = index.end_offset;
         state.record_count = index.record_count;
         Ok(())
+    }
+
+    fn open_state(&self) -> io::Result<std::sync::MutexGuard<'_, LogicalWalSpoolState>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(io::Error::other("this primary was shut down"));
+        }
+        Ok(state)
     }
 }
 
@@ -2935,38 +2978,39 @@ impl PrimaryReplication {
     }
 
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
-        self.sync_durable_projections()?;
-        // A snapshot slot can claim an earlier retained position until pruning starts.
-        let _publication = self
-            .metadata_store
-            .as_ref()
-            .map(|store| store.vault_publication_lock.lock());
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
-        self.prune_released_wal_locked(archived_lsn)
+        self.prune_released_wal_through(archived_lsn)
     }
 
     /// Removes only what every replica has. A replica that is far behind keeps
     /// its place, also while it catches up.
     fn prune_released_wal_through(&self, upto_lsn: u64) -> io::Result<u64> {
         self.sync_durable_projections()?;
+        let released = || {
+            self.retention_floor_lsn()
+                .map_or(upto_lsn, |floor| floor.min(upto_lsn))
+        };
+        let prune_lsn = released();
+        if prune_lsn == 0 {
+            return Ok(0);
+        }
+        let kept = match &self.logical_wal_spool {
+            Some(spool) => Some((spool, spool.copy_kept(prune_lsn)?)),
+            None => None,
+        };
+        // A snapshot slot can claim an earlier retained position until the
+        // records are gone, also while they were copied.
         let _publication = self
             .metadata_store
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
-        self.prune_released_wal_locked(upto_lsn)
-    }
-
-    fn prune_released_wal_locked(&self, upto_lsn: u64) -> io::Result<u64> {
-        let prune_lsn = self
-            .retention_floor_lsn()
-            .map(|floor| floor.min(upto_lsn))
-            .unwrap_or(upto_lsn);
-        if prune_lsn > 0 {
-            if let Some(spool) = &self.logical_wal_spool {
-                spool.prune_through(prune_lsn)?;
-            }
-            self.wal_buffer.prune_through(prune_lsn);
+        if released() < prune_lsn {
+            return Ok(0);
         }
+        if let Some((spool, kept)) = kept {
+            spool.finish_prune(kept)?;
+        }
+        self.wal_buffer.prune_through(prune_lsn);
         Ok(prune_lsn)
     }
 
