@@ -2348,6 +2348,7 @@ pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
+mod table_definition;
 mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
