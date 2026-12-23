@@ -245,14 +245,20 @@ fn unreadable(
 
 fn find(columns: &ColumnTypes<'_>, expr: &Expr, only_order: bool) -> Option<RedDBError> {
     let next = |expr: &Expr| find(columns, expr, only_order);
-    let pair = |column: &Expr, literal: &Expr| refusal(columns, column, literal, false);
+    let pair = |column: &Expr, literal: &Expr| {
+        refusal(columns, column, literal, false)
+            .or_else(|| expression_refusal(columns, column, literal).filter(|_| !only_order))
+    };
     let equal = |column: &Expr, literal: &Expr| refusal(columns, column, literal, only_order);
     match expr {
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 pair(lhs, rhs).or_else(|| pair(rhs, lhs))
             }
-            BinOp::Eq | BinOp::Ne => equal(lhs, rhs).or_else(|| equal(rhs, lhs)),
+            // `NOT ILIKE` and other conditions of one expression end in `= TRUE`.
+            BinOp::Eq | BinOp::Ne => equal(lhs, rhs)
+                .or_else(|| equal(rhs, lhs))
+                .or_else(|| next(lhs)),
             BinOp::And | BinOp::Or => next(lhs).or_else(|| next(rhs)),
             _ => None,
         },
@@ -292,17 +298,9 @@ fn refusal(
         } => operand,
         literal => literal,
     };
-    let Expr::Literal { value: literal, .. } = literal else {
+    let (Expr::Column { field, .. }, Expr::Literal { value: literal, .. }) = (column, literal)
+    else {
         return None;
-    };
-    let Expr::Column { field, .. } = column else {
-        let target = type_of(columns, column).filter(|target| *target != DataType::Enum)?;
-        return (!only_enum && is_unreadable(literal, target)).then(|| {
-            let shown = shown(literal);
-            RedDBError::Query(format!(
-                "an expression of type {target} cannot be compared with {shown}"
-            ))
-        });
     };
     let target = columns.get(field)?;
     let column = columns.name_of(field)?;
@@ -317,6 +315,27 @@ fn refusal(
         RedDBError::Query(format!(
             "column '{column}' cannot be compared with {shown}, which is not a value of type \
              {target}"
+        ))
+    })
+}
+
+/// `NOT (n + 1 > 'abc')` in a write would match every row, as it does without
+/// the `+ 1`.
+fn expression_refusal(
+    columns: &ColumnTypes<'_>,
+    expr: &Expr,
+    literal: &Expr,
+) -> Option<RedDBError> {
+    let (Expr::BinaryOp { .. } | Expr::FunctionCall { .. }, Expr::Literal { value: literal, .. }) =
+        (expr, literal)
+    else {
+        return None;
+    };
+    let target = type_of(columns, expr)?;
+    (target != DataType::Enum && is_unreadable(literal, target)).then(|| {
+        let shown = shown(literal);
+        RedDBError::Query(format!(
+            "an expression of type {target} cannot be compared with {shown}"
         ))
     })
 }
