@@ -21,9 +21,6 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::RedDB;
 use reddb_types::Value;
 
-/// Collection that backs `red.config` over the runtime KV store.
-const RED_CONFIG_COLLECTION: &str = "red.config";
-
 /// The single config key this guard consults.
 const CONFIG_KEY: &str = "stream.executor.max_materialized_rows";
 
@@ -35,12 +32,10 @@ pub(crate) const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 1_000_000;
 
 /// Read `stream.executor.max_materialized_rows` from `red.config`.
 ///
-/// `red.config` is append-only — `SET CONFIG` inserts a fresh row each
-/// time rather than updating in place — so a naive first-match read
-/// returns a stale value after a hot-reload. We resolve the newest
-/// value by highest entity id, the same rule the runtime's own
-/// `latest_config_snapshot` uses; that is what makes a hot-reload take
-/// effect for new queries.
+/// Goes through the store's setting lookup, which finds the newest row of the
+/// key and notices a `SET CONFIG`; that is what makes a hot-reload take effect
+/// for new queries. Reading the whole collection here costs every sort,
+/// aggregation and join as much as there are settings.
 ///
 /// Missing or unparseable values fall back to
 /// [`DEFAULT_MAX_MATERIALIZED_ROWS`] — bad config never terminates a
@@ -49,39 +44,17 @@ pub(crate) const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 1_000_000;
 /// "explicitly unbounded" (mirrors the `RED_MAX_*` resource-limit
 /// convention) and disables the guard by returning [`usize::MAX`].
 pub(crate) fn max_materialized_rows(db: &RedDB) -> RedDBResult<usize> {
-    // (entity_id, parsed_value) of the newest matching config row.
-    let mut newest: Option<(u64, u64)> = None;
-    if let Some(manager) = db.store().get_collection(RED_CONFIG_COLLECTION) {
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return true;
-            };
-            if !key.eq_ignore_ascii_case(CONFIG_KEY) {
-                return true;
-            }
-            let parsed: Option<u64> = match row.get_field("value") {
-                Some(Value::Integer(v)) if *v >= 0 => Some(*v as u64),
-                Some(Value::UnsignedInteger(v)) => Some(*v),
-                Some(Value::Float(v)) if *v >= 0.0 => Some(*v as u64),
-                Some(Value::Text(text)) => text.trim().parse().ok(),
-                _ => None,
-            };
-            if let Some(v) = parsed {
-                let id = entity.id.raw();
-                if newest.is_none_or(|(best_id, _)| id >= best_id) {
-                    newest = Some((id, v));
-                }
-            }
-            true
-        })?;
-    }
-    Ok(match newest {
+    let configured: Option<u64> = match db.store().try_get_config(CONFIG_KEY)? {
+        Some(Value::Integer(v)) if v >= 0 => Some(v as u64),
+        Some(Value::UnsignedInteger(v)) => Some(v),
+        Some(Value::Float(v)) if v >= 0.0 => Some(v as u64),
+        Some(Value::Text(text)) => text.trim().parse().ok(),
+        _ => None,
+    };
+    Ok(match configured {
         None => DEFAULT_MAX_MATERIALIZED_ROWS,
-        Some((_, 0)) => usize::MAX, // explicit unbounded
-        Some((_, v)) => v as usize,
+        Some(0) => usize::MAX, // explicit unbounded
+        Some(v) => v as usize,
     })
 }
 
@@ -111,6 +84,8 @@ pub(crate) fn guard(db: &RedDB, executor: &'static str, current: usize) -> RedDB
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
+
+    const RED_CONFIG_COLLECTION: &str = "red.config";
 
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory())
@@ -158,6 +133,30 @@ mod tests {
             max_materialized_rows(&rt.db()).expect("configured limit"),
             42
         );
+    }
+
+    #[test]
+    fn a_changed_or_unusable_value_applies_to_the_next_read() {
+        let rt = mk_runtime();
+        for (value, expected) in [
+            ("7", 7),
+            ("8", 8),
+            ("'9'", 9),
+            ("'many'", DEFAULT_MAX_MATERIALIZED_ROWS),
+            ("10", 10),
+        ] {
+            rt.execute_query(&format!(
+                "SET CONFIG stream.executor.max_materialized_rows = {value}"
+            ))
+            .expect("set config ok");
+            for _ in 0..2 {
+                assert_eq!(
+                    max_materialized_rows(&rt.db()).expect("limit"),
+                    expected,
+                    "{value}"
+                );
+            }
+        }
     }
 
     #[test]
