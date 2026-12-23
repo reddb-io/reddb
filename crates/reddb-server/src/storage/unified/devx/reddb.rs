@@ -28,9 +28,8 @@ use super::types::{LinkedEntity, SimilarResult};
 use super::{IndexConfig, Preprocessor, SharedPreprocessors};
 use crate::api::{Capability, CatalogSnapshot, CollectionStats, RedDBOptions, StorageMode};
 use crate::catalog::{
-    consistency_report, snapshot_store_with_declarations, CatalogConsistencyReport,
-    CatalogDeclarations, CatalogIndexStatus, CatalogModelSnapshot, CollectionDescriptor,
-    CollectionModel,
+    consistency_report, CatalogConsistencyReport, CatalogDeclarations, CatalogIndexStatus,
+    CatalogModelSnapshot, CollectionDescriptor, CollectionModel,
 };
 use crate::health::{storage_file_health, HealthReport, HealthState};
 use crate::index::{IndexCatalog, IndexConfig as RuntimeIndexConfig, IndexKind};

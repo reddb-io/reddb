@@ -389,6 +389,58 @@ impl SegmentManager {
         result
     }
 
+    /// Visit up to `count` of the newest base rows, for a sample. The newest
+    /// `count` IDs come first. IDs are shared between collections, so when they
+    /// hold too few rows, older and wider ranges follow, each from its start.
+    /// Resident rows are left out, and so is a base that can't be searched by ID.
+    pub fn try_for_each_newest_base_entity(
+        &self,
+        count: usize,
+        limit_bytes: usize,
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        let backing_guard = self.backing.read();
+        let Some(backing) = backing_guard.as_ref() else {
+            return Ok(());
+        };
+        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+        let mut sealed_cache = Some(SealedBlockCache::default());
+        let mut end = backing.max_entity_id.map_or(0, |id| id.saturating_add(1));
+        let mut width = count as u64;
+        let mut left = count;
+        while left > 0 && end > 0 {
+            let start = end.saturating_sub(width);
+            let Some(mut cursor) = backing.source.cursor_from_id(start) else {
+                return Ok(());
+            };
+            while left > 0 {
+                let Some(id) = cursor.peek_id()?.filter(|id| id.raw() < end) else {
+                    break;
+                };
+                if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+                    cursor.skip_record()?;
+                    continue;
+                }
+                let record = cursor
+                    .next_record(limit_bytes)?
+                    .expect("invariant: peeked physical row exists");
+                let (mut entity, _) = record.decode_with_sealed_cache(
+                    backing.format_version,
+                    limit_bytes,
+                    sealed_cache.as_mut(),
+                )?;
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                if !callback(&entity) {
+                    return Ok(());
+                }
+                left -= 1;
+            }
+            end = start;
+            width = width.saturating_mul(4);
+        }
+        Ok(())
+    }
+
     /// The host must fence publication while capturing the base and overlay.
     /// This retains O(dirty overlay) state and decodes at most one base row.
     pub fn try_paged_entity_cursor(
