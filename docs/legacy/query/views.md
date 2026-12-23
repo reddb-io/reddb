@@ -19,10 +19,17 @@ SELECT count(*) FROM active_users;
 SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
 
-Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
-body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
+A view that only filters and picks columns of one table is merged with your
+statement. `SELECT * FROM active_users WHERE last_seen > 1767225600`
 evaluates `status = 'active' AND last_seen > 1767225600` against
-the base table, not a two-pass scan.
+the base table, not a two-pass scan. `COUNT(*)`, `GROUP BY`, `ORDER BY` and
+joins run on the base table too.
+
+On any other view, for example one with `GROUP BY`, `DISTINCT`, `LIMIT` or a
+join, your statement can pick columns, use `LIMIT` and `OFFSET`, and filter by
+the columns that the view groups by. Anything else returns an error that starts
+with `NOT_YET_SUPPORTED`. Then write the statement without the view, or use a
+materialized view.
 
 `CREATE OR REPLACE VIEW` updates an existing definition and flushes
 the plan / result caches so subsequent queries see the new body:
@@ -66,7 +73,7 @@ CREATE VIEW acme_users AS
   SELECT * FROM active_users WHERE tenant_id = 'acme';
 
 SELECT count(*) FROM acme_users;
--- rewrites to: SELECT count(*) FROM (SELECT ... FROM (SELECT ... FROM users ...))
+-- counts the rows of users that match both filters
 ```
 
 ## Materialized views
