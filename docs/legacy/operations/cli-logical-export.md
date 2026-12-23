@@ -34,16 +34,19 @@ CREATE UNIQUE INDEX users_email ON users (email) USING HASH;
 After the import, insert a row with an `email` that already exists. The server must
 refuse it.
 
-**The dump doesn't contain users, rights, row policies, masks, tenancy or views.** Create
-them again before you open the new database to users. Follow
-[these steps](#move-tables-to-a-new-database).
+> [!WARNING]
+> **The dump doesn't contain users, rights, row policies, masks, tenancy or views, and
+> `SHOW CREATE TABLE` doesn't show masks, tenancy or row policies either.** Create them
+> again before you import the rows. Then create the users and rights, test with one
+> ordinary user, and only then open the new database to others. Create views last. See
+> [all steps](#move-tables-to-a-new-database).
 
 **Did you already import without the tables?**
 
 1. Export the new database with `red dump`, so that later changes are included.
 2. Create another new database, with the tables and indexes first.
-3. Import the file. `red restore` lists each row that breaks a constraint, such as a
-   duplicate, and leaves it out. Correct these rows and insert them again.
+3. Import the file. **Rows that break a constraint, such as duplicates, are listed but not
+   imported.** Correct them and insert them again.
 
 If a collection holds rows that the format can't store, `red dump` fails, names
 the collections and writes nothing. Use `--collection NAME` to export the others
@@ -80,13 +83,7 @@ unambiguously repaired: regenerate them from the original database.
 2. In the new database, run the answers of `SHOW CREATE TABLE`. If a `DATE` column has a
    default, put the date in quotes first: `DEFAULT = '2025-01-01'`. Then create a `HASH`
    index for each `UNIQUE` column.
-3. Stop both servers. Export the rows and import them, as shown above.
-4. Start the new server and **count the rows of each table now**. Compare them with the
-   lines in the file: `grep -c '^{"collection":"users"' rows.jsonl`. Once tenancy or a row
-   policy is on, the administrator can see 0 rows in that table, although they are all
-   there.
-5. Bring back tenancy, masks, row policies and views, and then the users and their
-   rights:
+3. Bring back tenancy, masks and row policies, before you import any rows:
 
    ```sql
    ALTER TABLE orders ENABLE TENANCY ON (tenant_id);
@@ -95,10 +92,17 @@ unambiguously repaired: regenerate them from the original database.
    ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
    ```
 
-   Create views again [after each restart](../query/views.md), too.
-6. Log in as an ordinary user, with one user for each tenant. Check that each one sees
+4. Stop both servers. Export the rows and import them, as shown above. `red restore` must
+   end with `0 errors`.
+5. Compare the number of rows. **In a table with tenancy or a row policy, the
+   administrator can see 0 rows, although they are all there.** So export the new
+   database again, and count the lines of each table in both files:
+   `grep -c '^{"collection":"users"' rows.jsonl`.
+6. Start the new server. Create the users and their rights, and then the views. Views
+   must be created again [after each restart](../query/views.md).
+7. Log in as an ordinary user, with one user for each tenant. Check that each one sees
    the same rows and the same masked values as in the old database.
-7. Only then open the new database to your users.
+8. Only then open the new database to your users.
 
 ## What the export leaves out
 
