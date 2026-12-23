@@ -47,15 +47,25 @@ RedDB v0.1 (Beta) has the following known limitations:
   **`DELETE FROM t WHERE created < '2025-06-01'` deletes every row when `created`
   is a `TIMESTAMP`, `TIMESTAMPTZ` or `TIMESTAMP_MS` column**, also with `$1`.
   `SELECT` is wrong in the same way: `created >= '2025-06-01'` finds nothing. The
-  built-in `created_at` and `updated_at` behave like this too. Until the fix:
+  built-in `created_at` and `updated_at` behave like this too. Until the fix, write
+  a date or time with `CAST`. **Before a `DELETE` or `UPDATE` with such a condition,
+  run a `SELECT` with the same condition and check the rows.**
 
   | Column | Wrong | Write this instead |
   |---|---|---|
-  | `TIMESTAMP`, `created_at` | `created < '2025-06-01'` | seconds since 1970: `created < 1748736000` |
-  | `TIMESTAMPTZ`, `TIMESTAMP_MS` | `created < '2025-06-01'` | milliseconds since 1970: `created < 1748736000000` |
+  | `TIMESTAMPTZ`, `TIMESTAMP_MS` | `created < '2025-06-01'`, `created < 1748736000000` | `created < CAST('2025-06-01T00:00:00Z' AS TIMESTAMPTZ)` |
+  | `TIMESTAMP`, `created_at` | `created < '2025-06-01'` | seconds since 1970: `created < CAST(1748736000 AS TIMESTAMP)` |
   | `DATE` | `d < '2025-06-01'`, `d = '2025-06-01'` | `d < CAST('2025-06-01' AS DATE)` |
   | `DECIMAL`, `NUMERIC` | `amount < 50`, `amount = 50`, `ORDER BY amount` | `CAST(amount AS FLOAT) < 50`, `ORDER BY CAST(amount AS FLOAT)` |
   | `INT`, `BIGINT` | `n < '50'` | `n < 50`, without quotes |
+
+  **Correction: until 23 December 2026 this page recommended a plain number of
+  milliseconds for `TIMESTAMPTZ` and `TIMESTAMP_MS`. That isn't safe.** Dates from
+  1970 to 9 September 2001 have fewer digits and count as later, so
+  `DELETE ... WHERE created >= 1748736000000` also deletes a row from 1985.
+  A plain number of seconds for `TIMESTAMP` is right with `<`, `<=`, `>`, `>=` and
+  `BETWEEN`. With `=` or `IN` it can miss rows when the column has an index.
+  In a list for `CAST(amount AS FLOAT) IN (...)`, write `7.0`, not `7`.
 
   `MIN` and `MAX` of a `DECIMAL` are wrong as well. With the amounts 100, 200 and
   7, `amount < 50` matches 100 and 200. `<`, `>`, `BETWEEN` and `ORDER BY` are also
