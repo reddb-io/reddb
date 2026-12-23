@@ -35,6 +35,7 @@ use reddb_rql::sql_lowering::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -2975,12 +2976,11 @@ impl RedDBRuntime {
             self.check_query_privilege(&self.rewrite_view_refs((**subquery).clone()))
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         }
-        self.resolve_where_subqueries(
-            predicate.clone(),
-            &[query.table.clone(), "excluded".to_string()],
-            &self.ai_scope(),
-        )
-        .map(Some)
+        let target = written_table(&query.table, None);
+        let mut outer = OuterScope::of([&target]);
+        outer.names.push("excluded".to_string());
+        self.resolve_where_subqueries(predicate.clone(), &outer, &self.ai_scope())
+            .map(Some)
     }
 
     /// Run the subqueries of an UPDATE's WHERE once, so that every path that
@@ -2998,7 +2998,7 @@ impl RedDBRuntime {
         };
         let predicate = self.resolve_where_subqueries(
             reddb_rql::sql_lowering::filter_to_expr(&filter),
-            std::slice::from_ref(&query.table),
+            &OuterScope::of([&written_table(&query.table, None)]),
             &self.ai_scope(),
         )?;
         let mut resolved = query.clone();
@@ -4037,6 +4037,12 @@ impl RedDBRuntime {
         let mut row_modified_columns = Vec::new();
 
         for (idx, (column, expr)) in query.assignment_exprs.iter().enumerate() {
+            // It would count as "no value" for every row.
+            if super::where_subquery::contains_subquery(expr) {
+                return Err(RedDBError::Query(format!(
+                    "NOT_YET_SUPPORTED: SET {column} uses a subquery; run it first and use its result"
+                )));
+            }
             let compound_op = query.compound_assignment_ops.get(idx).copied().flatten();
             let metadata_key = resolve_sql_ttl_metadata_key(column);
             if compound_op.is_some() && metadata_key.is_some() {

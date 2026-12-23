@@ -48,7 +48,7 @@ pub(crate) use super::impl_config_secret::{
     show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
-    first_column_values, query_references_outer_scope, relation_scopes_for_query,
+    first_column_values, query_references_outer_scope, OuterScope,
 };
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
@@ -1371,7 +1371,8 @@ impl RedDBRuntime {
                     })
                 })
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
+                self.resolve_join_subqueries(&mut join, &frame)?;
                 // Fold per-table RLS filters into each `QueryExpr::Table`
                 // leaf of the join tree before executing. Without this
                 // the join executor scans both tables raw and ignores
@@ -3498,11 +3499,12 @@ impl RedDBRuntime {
                 return Ok(resolved);
             }
         }
-        let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
+        let outer = QueryExpr::Table(table.clone());
+        let outer_scopes = OuterScope::of([&outer]);
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
                 self.qualify_scalar_predicate_columns(&table.table, table.alias.as_deref(), expr)?;
-                if !super::correlated_scalar::is_correlated(expr, &outer_scopes) {
+                if !super::correlated_scalar::is_correlated(expr, &outer_scopes.names) {
                     *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
                 }
             }
@@ -3749,6 +3751,13 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
         use reddb_rql::ast::{Expr, EXISTS_EXPR};
+        let mut outer = TableQuery::new(relation);
+        outer.source = Some(TableSource::Values {
+            columns: columns.to_vec(),
+            rows: Vec::new(),
+        });
+        let outer = QueryExpr::Table(outer);
+        let outer = OuterScope::of([&outer]);
         super::having_exists::rewrite_expr(expr, &mut |part| {
             let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
             let subquery = match part {
@@ -3796,8 +3805,7 @@ impl RedDBRuntime {
             }
             self.check_query_privilege(&subquery.query)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
-            let mut values =
-                self.execute_expr_subquery_values(subquery, &[relation.to_owned()], frame)?;
+            let mut values = self.execute_expr_subquery_values(subquery, &outer, frame)?;
             if !exists && values.len() > 1 {
                 return Err(RedDBError::Query(
                     "scalar subquery returned more than one row".into(),
@@ -3824,6 +3832,7 @@ impl RedDBRuntime {
             QueryExpr::Join(mut join) => {
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
+                self.resolve_join_subqueries(&mut join, frame)?;
                 Ok(QueryExpr::Join(join))
             }
             other => Ok(other),
@@ -3833,7 +3842,7 @@ impl RedDBRuntime {
     pub(super) fn resolve_expr_subqueries(
         &self,
         expr: reddb_rql::ast::Expr,
-        outer_scopes: &[String],
+        outer_scopes: &OuterScope<'_>,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<reddb_rql::ast::Expr> {
         use reddb_rql::ast::Expr;
@@ -3983,17 +3992,17 @@ impl RedDBRuntime {
     fn execute_expr_subquery_values(
         &self,
         subquery: reddb_rql::ast::ExprSubquery,
-        outer_scopes: &[String],
+        outer_scopes: &OuterScope<'_>,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        if query_references_outer_scope(&query, outer_scopes) {
+        if query_references_outer_scope(&query, &outer_scopes.names) {
             return Err(RedDBError::Query(
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
             ));
         }
-        self.refuse_unqualified_outer_columns(&query, outer_scopes)?;
         let query = self.rewrite_view_refs(query);
+        self.refuse_unqualified_outer_columns(&query, outer_scopes, &[])?;
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
@@ -4234,8 +4243,9 @@ impl RedDBRuntime {
                     },
                 )
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
                 let scope = self.ai_scope();
+                self.resolve_join_subqueries(&mut join, &scope)?;
                 let Some(join_with_rls) = self.authorize_relational_join_select(
                     join,
                     &scope as &dyn super::statement_frame::ReadFrame,

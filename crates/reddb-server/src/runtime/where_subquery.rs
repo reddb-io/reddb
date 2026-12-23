@@ -1,15 +1,17 @@
 //! Run the subqueries of a WHERE clause once, before any row is read.
 
 use super::authz::policy_columns::returning_public_envelope_column;
+use super::impl_core_outer_scope::{selects_in_from, OuterScope, SelectReads};
 use super::join_filter::may_have_undeclared_field;
 use super::statement_frame::ReadFrame;
-use super::RedDBRuntime;
+use super::{RedDB, RedDBRuntime};
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, Span, TableSource, EXISTS_EXPR,
+    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableSource,
+    UnaryOp, EXISTS_EXPR,
 };
-use reddb_rql::sql_lowering::expr_to_filter;
+use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
 
@@ -30,6 +32,27 @@ fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
         rhs: Box::new(rhs),
         span: Span::synthetic(),
     }
+}
+
+/// Conditions that a `Filter` tests wrong when an operand is NULL.
+pub(super) fn needs_null_logic(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryOp {
+            op: BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge,
+            ..
+        } | Expr::UnaryOp {
+            op: UnaryOp::Not,
+            ..
+        }
+    )
 }
 
 /// Make a condition false where SQL makes it unknown. `Filter` has no third
@@ -55,7 +78,13 @@ fn only_true(part: Expr) -> Expr {
         }
         Filter::Compare { value, .. } => !value.is_null(),
         Filter::CompareExpr { lhs, op, rhs } => {
-            op != CompareOp::Ne && (is_value(&lhs) || is_value(&rhs))
+            op != CompareOp::Ne
+                && (is_value(&lhs) || is_value(&rhs))
+                && ![&lhs, &rhs].into_iter().any(|side| {
+                    any_part(side, |inner| {
+                        needs_null_logic(inner) || matches!(inner, Expr::Between { .. })
+                    })
+                })
         }
         Filter::In { values, .. } => !values.iter().any(Value::is_null),
         Filter::Between { low, high, .. } => !low.is_null() && !high.is_null(),
@@ -68,25 +97,14 @@ fn only_true(part: Expr) -> Expr {
         Filter::CompareFields { .. } | Filter::And(..) | Filter::Or(..) | Filter::Not(_) => false,
     };
     if exact {
-        part
-    } else {
-        both(BinOp::Eq, part, Expr::lit(Value::Boolean(true)))
+        return part;
     }
-}
-
-fn collect_unqualified(expr: &Expr, names: &mut BTreeSet<String>) {
-    visit_expr(expr, &mut |part| {
-        if let Expr::Column { field, .. } = part {
-            collect_unqualified_field(field, names);
-        }
-    });
-}
-
-fn collect_unqualified_field(field: &FieldRef, names: &mut BTreeSet<String>) {
-    if let FieldRef::TableColumn { table, column } = field {
-        if table.is_empty() {
-            names.insert(column.clone());
-        }
+    let is_true = |part| both(BinOp::Eq, part, Expr::lit(Value::Boolean(true)));
+    // A JOIN sends only these to the expression evaluator.
+    if needs_null_logic(&part) {
+        is_true(part)
+    } else {
+        is_true(is_true(part))
     }
 }
 
@@ -111,7 +129,7 @@ impl RedDBRuntime {
     pub(super) fn resolve_where_subqueries(
         &self,
         expr: Expr,
-        outer_scopes: &[String],
+        outer_scopes: &OuterScope<'_>,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<Expr> {
         match expr {
@@ -139,81 +157,168 @@ impl RedDBRuntime {
         }
     }
 
-    /// SQL reads an unqualified name that only the outer table declares from
-    /// the outer row. The inner scan would read NULL instead, so refuse it.
-    pub(super) fn refuse_unqualified_outer_columns(
+    /// Replace the subqueries in the clauses of a JOIN with their results. The
+    /// conditions in the `ON` of an inner join are part of its filter. HAVING
+    /// refuses a subquery, and a table or SELECT that is joined runs its own.
+    pub(super) fn resolve_join_subqueries(
         &self,
-        query: &QueryExpr,
-        outer_scopes: &[String],
+        join: &mut JoinQuery,
+        frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
-        let QueryExpr::Table(inner) = query else {
-            return Ok(());
-        };
-        match &inner.source {
-            Some(TableSource::SetOperation { left, right, .. }) => {
-                self.refuse_unqualified_outer_columns(left, outer_scopes)?;
-                return self.refuse_unqualified_outer_columns(right, outer_scopes);
-            }
-            None | Some(TableSource::Name(_)) => {}
-            Some(_) => return Ok(()),
-        }
-        let db = self.inner.db.snapshot();
-        let declares = |table: &str, name: &str| {
-            db.collection_contract_arc(table).map(|contract| {
-                contract
-                    .declared_columns
-                    .iter()
-                    .any(|column| column.name.eq_ignore_ascii_case(name))
-            })
-        };
-        let Some(contract) = db
-            .collection_contract_arc(&inner.table)
-            .filter(|contract| !contract.declared_columns.is_empty())
-        else {
-            return Ok(());
-        };
-
-        let mut names = BTreeSet::new();
-        let mut aliases = BTreeSet::new();
-        // GROUP BY, HAVING and ORDER BY can also name an output column.
-        let mut grouped = BTreeSet::new();
-        for item in &inner.select_items {
-            if let SelectItem::Expr { expr, alias } = item {
-                collect_unqualified(expr, &mut names);
-                aliases.extend(alias.clone());
+        for side in [&mut join.left, &mut join.right] {
+            if let QueryExpr::Join(inner) = side.as_mut() {
+                self.resolve_join_subqueries(inner, frame)?;
             }
         }
-        if let Some(expr) = &inner.where_expr {
-            collect_unqualified(expr, &mut names);
-        }
-        for expr in inner.group_by_exprs.iter().chain(&inner.having_expr) {
-            collect_unqualified(expr, &mut grouped);
-        }
-        for clause in &inner.order_by {
-            match &clause.expr {
-                Some(expr) => collect_unqualified(expr, &mut grouped),
-                None => collect_unqualified_field(&clause.field, &mut grouped),
+        let outer_scopes = OuterScope::of([join.left.as_ref(), join.right.as_ref()]);
+        if let Some(condition) = join.filter.as_ref().map(filter_to_expr) {
+            if contains_subquery(&condition) {
+                let condition = self.resolve_where_subqueries(condition, &outer_scopes, frame)?;
+                join.filter = Some(expr_to_filter(&condition));
             }
         }
-        names.extend(grouped.difference(&aliases).cloned());
-
-        for name in &names {
-            if is_row_field(name)
-                || declares(&inner.table, name) == Some(true)
-                || may_have_undeclared_field(&db, &contract, name)
-            {
-                continue;
-            }
-            if let Some(outer) = outer_scopes
-                .iter()
-                .find(|outer| declares(outer, name) == Some(true))
-            {
-                return Err(RedDBError::Query(format!(
-                    "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is declared in '{outer}' but not in '{inner}'; write '{inner}.{name}' to read it from '{inner}'",
-                    inner = inner.alias.as_deref().unwrap_or(&inner.table),
-                )));
+        let selected = join.return_items.iter_mut().filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        });
+        let sorted = join.order_by.iter_mut().flat_map(|key| &mut key.expr);
+        for expr in selected.chain(sorted) {
+            if contains_subquery(expr) {
+                *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
             }
         }
         Ok(())
+    }
+
+    /// SQL reads an unqualified name that no table of the subquery has from the
+    /// outer row. The inner scan would read NULL instead, so refuse it.
+    /// `enclosing` has the SELECTs between `query` and the outer one.
+    pub(super) fn refuse_unqualified_outer_columns(
+        &self,
+        query: &QueryExpr,
+        outer: &OuterScope<'_>,
+        enclosing: &[&QueryExpr],
+    ) -> RedDBResult<()> {
+        let db = self.inner.db.snapshot();
+        let reads = SelectReads::of(query);
+        let unqualified = |field: &FieldRef| match field {
+            FieldRef::TableColumn { table, column } if table.is_empty() => Some(column.clone()),
+            _ => None,
+        };
+        let is_alias = |name: &String| {
+            output_columns(query).iter().any(
+                |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
+            )
+        };
+        let mut names: BTreeSet<String> = reads
+            .fields_after_grouping
+            .iter()
+            .filter_map(unqualified)
+            .filter(|name| !is_alias(name))
+            .collect();
+        names.extend(reads.fields.iter().filter_map(unqualified));
+
+        let mut visible = enclosing.to_vec();
+        visible.push(query);
+        for name in &names {
+            if is_row_field(name)
+                || visible.iter().any(|select| may_read(&db, select, name))
+                || !outer.from.iter().any(|select| may_read(&db, select, name))
+            {
+                continue;
+            }
+            let place = match query {
+                QueryExpr::Table(inner)
+                    if matches!(inner.source, None | Some(TableSource::Name(_))) =>
+                {
+                    let inner = inner.alias.as_deref().unwrap_or(&inner.table);
+                    format!("'{inner}', so it is one of the outer row; write '{inner}.{name}' to read it from '{inner}'")
+                }
+                _ => "the tables of the subquery, so it is one of the outer row".to_string(),
+            };
+            return Err(RedDBError::Query(format!(
+                "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is not in {place}"
+            )));
+        }
+
+        let around = match query {
+            QueryExpr::Join(join) if join.lateral => &visible[..],
+            _ => enclosing,
+        };
+        for select in selects_in_from(query) {
+            self.refuse_unqualified_outer_columns(select, outer, around)?;
+        }
+        for select in &reads.subqueries {
+            self.refuse_unqualified_outer_columns(select, outer, &visible)?;
+        }
+        Ok(())
+    }
+}
+
+/// `None` if `table` doesn't say which columns it has.
+fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
+    let contract = db.collection_contract_arc(table)?;
+    let columns = &contract.declared_columns;
+    (!columns.is_empty()).then(|| {
+        columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Whether a column `name` can come from the FROM of `query`.
+fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
+    match query {
+        QueryExpr::Table(table) => match &table.source {
+            None | Some(TableSource::Name(_)) => {
+                declares(db, &table.table, name) != Some(false)
+                    || db
+                        .collection_contract_arc(&table.table)
+                        .is_some_and(|contract| may_have_undeclared_field(db, &contract, name))
+            }
+            Some(TableSource::Subquery(select)) => may_give(db, select, name),
+            Some(TableSource::SetOperation { left, .. }) => may_give(db, left, name),
+            Some(TableSource::Values { columns, .. }) => columns.iter().any(is_name),
+            Some(TableSource::Unnest {
+                column, ordinality, ..
+            }) => is_name(column) || ordinality.iter().any(is_name),
+            Some(TableSource::Recursive {
+                columns, anchor, ..
+            }) => columns.iter().any(is_name) || columns.is_empty() && may_give(db, anchor, name),
+            Some(_) => true,
+        },
+        QueryExpr::Join(join) => may_read(db, &join.left, name) || may_read(db, &join.right, name),
+        _ => true,
+    }
+}
+
+/// Whether the rows of `query` can have a column `name`.
+fn may_give(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    let columns = output_columns(query);
+    columns.is_empty() && may_read(db, query, name)
+        || columns.iter().any(|item| match item {
+            SelectItem::Wildcard => may_read(db, query, name),
+            SelectItem::Expr {
+                alias: Some(alias), ..
+            } => alias.eq_ignore_ascii_case(name),
+            SelectItem::Expr {
+                expr:
+                    Expr::Column {
+                        field: FieldRef::TableColumn { column, .. },
+                        ..
+                    },
+                ..
+            } => column.eq_ignore_ascii_case(name),
+            // No column can be read by a name that the statement doesn't give.
+            SelectItem::Expr { .. } => false,
+        })
+}
+
+fn output_columns(query: &QueryExpr) -> &[SelectItem] {
+    match query {
+        QueryExpr::Table(table) => &table.select_items,
+        QueryExpr::Join(join) => &join.return_items,
+        _ => &[],
     }
 }

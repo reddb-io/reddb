@@ -26,7 +26,7 @@ use reddb_engine::query::runtime::text::RegexCache;
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
     aggregate_filter_projection, case_condition_projection, effective_join_filter,
-    effective_join_projections, projection_to_expr, select_item_to_projection,
+    effective_join_projections, filter_to_expr, projection_to_expr, select_item_to_projection,
 };
 use std::cell::Cell;
 
@@ -234,6 +234,13 @@ pub(crate) fn execute_runtime_canonical_join_node(
         "filter" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
             if let Some(filter) = effective_join_filter(query).as_ref() {
+                // The row test reads a subquery as "no value", and NOT would
+                // then accept every row.
+                if super::super::where_subquery::contains_subquery(&filter_to_expr(filter)) {
+                    return Err(RedDBError::Query(
+                        "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
+                    ));
+                }
                 let mut result = Ok(());
                 records.retain(|record| {
                     if result.is_err() {
@@ -687,15 +694,36 @@ impl Row for JoinAggregateRow<'_> {
             .find(|value| !value.is_null())
             .cloned()
             .unwrap_or(Value::Null);
-        if matches!(&value, Value::Secret(_)) {
-            self.sensitive.set(true);
-        }
-        super::super::execution_context::try_secret_query_input(value)
-            .map(|value| Some(value.unwrap_or(Value::Null)))
-            .map_err(|limit| EvalError::ReadLimitExceeded {
-                required_bytes: limit.required_bytes,
-                limit_bytes: limit.limit_bytes,
-            })
+        decode_join_value(value, &self.sensitive).map(Some)
+    }
+}
+
+fn decode_join_value(value: Value, sensitive: &Cell<bool>) -> Result<Value, EvalError> {
+    if matches!(&value, Value::Secret(_)) {
+        sensitive.set(true);
+    }
+    super::super::execution_context::try_secret_query_input(value)
+        .map(|value| value.unwrap_or(Value::Null))
+        .map_err(|limit| EvalError::ReadLimitExceeded {
+            required_bytes: limit.required_bytes,
+            limit_bytes: limit.limit_bytes,
+        })
+}
+
+/// A joined row for the evaluator that a single table uses for its conditions.
+struct JoinConditionRow<F> {
+    field: F,
+    sensitive: Cell<bool>,
+}
+
+impl<F: Fn(&FieldRef) -> Option<Value>> Row for JoinConditionRow<F> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.try_get(field).ok().flatten()
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        let value = (self.field)(field).unwrap_or(Value::Null);
+        decode_join_value(value, &self.sensitive).map(Some)
     }
 }
 
@@ -3277,6 +3305,35 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
     .unwrap_or(false)
 }
 
+/// Test a condition as a single table does.
+fn evaluate_join_condition(
+    condition: &Expr,
+    field: &impl Fn(&FieldRef) -> Option<Value>,
+) -> RedDBResult<Value> {
+    let row = JoinConditionRow {
+        field,
+        sensitive: Cell::new(false),
+    };
+    match super::super::expr_eval::evaluate_typed_expr_with_secret_literals(condition, &row) {
+        Ok(value) => Ok(value),
+        // The leaf test may know it, but there NOT and `<>` accept a NULL.
+        Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
+            "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
+        ))),
+        Err(error) => {
+            let secret = row.sensitive.get()
+                || super::super::expr_eval::expression_contains_secret_literal(condition);
+            Err(RedDBError::Query(
+                if secret && !matches!(error, EvalError::ReadLimitExceeded { .. }) {
+                    "secret comparison evaluation failed".into()
+                } else {
+                    error.to_string()
+                },
+            ))
+        }
+    }
+}
+
 fn try_evaluate_runtime_join_filter_with_db(
     db: Option<&RedDB>,
     record: &UnifiedRecord,
@@ -3286,20 +3343,46 @@ fn try_evaluate_runtime_join_filter_with_db(
     right_table_name: Option<&str>,
     right_table_alias: Option<&str>,
 ) -> RedDBResult<bool> {
+    let field_value = |field: &FieldRef| {
+        resolve_runtime_join_field(
+            record,
+            field,
+            left_table_name,
+            left_table_alias,
+            right_table_name,
+            right_table_alias,
+        )
+    };
+    let truth = |value: Option<Value>| match value {
+        Some(Value::Boolean(value)) => Ok(Some(value)),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(RedDBError::Query(
+            "WHERE requires a boolean expression".into(),
+        )),
+    };
     reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+        // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
+        // row there.
+        if let Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs:
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    ..
+                },
+        } = filter
+        {
+            if super::super::where_subquery::needs_null_logic(lhs) {
+                return truth(Some(evaluate_join_condition(lhs, &field_value)?));
+            }
+        }
         if let Some((operand, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
             let value = match operand {
-                Expr::Column { field, .. } => resolve_runtime_join_field(
-                    record,
-                    field,
-                    left_table_name,
-                    left_table_alias,
-                    right_table_name,
-                    right_table_alias,
-                )
-                .map(super::super::join_filter::try_secret_runtime_input)
-                .transpose()?
-                .flatten(),
+                Expr::Column { field, .. } => field_value(field)
+                    .map(super::super::join_filter::try_secret_runtime_input)
+                    .transpose()?
+                    .flatten(),
                 expression => super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                     db,
                     expression,
@@ -3308,13 +3391,7 @@ fn try_evaluate_runtime_join_filter_with_db(
                     left_table_alias,
                 )?,
             };
-            return match value {
-                Some(Value::Boolean(value)) => Ok(Some(value == expected)),
-                Some(Value::Null) | None => Ok(None),
-                Some(_) => Err(RedDBError::Query(
-                    "WHERE requires a boolean expression".into(),
-                )),
-            };
+            return truth(value).map(|value| value.map(|value| value == expected));
         }
         Ok(Some(evaluate_runtime_join_filter_leaf(
             db,
