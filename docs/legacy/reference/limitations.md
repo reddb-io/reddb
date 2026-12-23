@@ -112,7 +112,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
 - **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
   remove the wrong rows, until you restart the server** (measured in v1.62.23, fixed in
-  the next version). There is no error. v1.52.0 doesn't have this problem. This should remove
+  v1.62.24). There is no error. v1.52.0 doesn't have this problem. This should remove
   the user with the lowest phone number. **It removed another one in 23 of our 24
   tests:**
 
@@ -124,7 +124,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
     SELECT id FROM users WHERE id > 4 ORDER BY phone LIMIT 1);
   ```
 
-  **The safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
+  **Up to v1.62.23, the safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
   first, all 24 tests were right, and so were the queries below. Restart again after
   every new `ADD COLUMN`.
 
@@ -150,7 +150,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   With `NOT IN`, it deletes nothing. An `UPDATE` is affected too: in v1.62.23, it changed
-  every row with `NOT IN`, and none with `IN`. In the same way,
+  every row with `NOT IN`, and none with `IN`. **From v1.62.24, an `UPDATE` or
+  `ON CONFLICT DO UPDATE ... WHERE` with `AS OF` in a subquery is an error and changes
+  nothing.** In the same way,
   `SELECT email FROM (SELECT email FROM users AS OF TAG 'v1') u` returns the current
   values, and so does `AS OF` in a subquery in the select list.
 
