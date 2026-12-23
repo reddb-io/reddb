@@ -269,6 +269,91 @@ mod tests {
         );
     }
 
+    /// Reclaim took a fixed share of each checkpoint. Statements that changed
+    /// more rows than that between two checkpoints left old versions behind
+    /// for good, and every scan of the table read them (B-516).
+    #[test]
+    fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
+        use crate::storage::unified::store::{
+            take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        const PER_STATEMENT: usize = 1_000;
+        const STATEMENTS: usize = 30;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("steady.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 7_232;
+        for start in (0..rows).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO steady (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("steady").unwrap();
+        assert_eq!(manager.count(), rows);
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % rows;
+            runtime
+                .execute_query(&format!(
+                    "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + PER_STATEMENT
+                ))
+                .unwrap();
+            // What the periodic worker does between two statements.
+            let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
+            for _ in 0..1_000 {
+                store
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &runtime.snapshot_manager(),
+                        runtime.mvcc_vacuum_cutoff_xid(),
+                        4096,
+                        1024,
+                    )
+                    .unwrap();
+                if cursor.finished() {
+                    break;
+                }
+            }
+            assert!(cursor.finished(), "the pass over the table did not end");
+        }
+        let left = manager.count() - rows;
+        assert!(
+            left <= DELTA_CHECKPOINT_ROWS,
+            "{left} old versions left after {} updates",
+            STATEMENTS * PER_STATEMENT
+        );
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("steady:"))
+            .collect();
+        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (STATEMENTS * PER_STATEMENT).to_string()
+        );
+    }
+
     /// A load passes the rows a delta takes long before a checkpoint is due
     /// by time or memory, and that checkpoint then copied the whole table with
     /// every writer waiting.

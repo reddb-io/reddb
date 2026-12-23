@@ -607,10 +607,11 @@ impl UnifiedStore {
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
                 reclaim.dedup();
+                let before = self.mutations_since_checkpoint(&cursor.collection);
                 let reclaimed = self
                     .delete_batch_between_walks(&cursor.collection, &reclaim)?
                     .len();
-                self.charge_maintenance(&cursor.collection, reclaimed);
+                self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
             }
