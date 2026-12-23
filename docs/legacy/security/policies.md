@@ -292,8 +292,7 @@ principal flag.
 
 - **Type**: boolean.
 - **Semantics**: when `true`, the statement only matches when the resource's
-  tenant scope equals `CURRENT_TENANT()`. Useful in tenant-admin policies
-  that should never leak across tenants.
+  tenant scope equals `CURRENT_TENANT()`.
 - **Edge cases**: `tenant_match: false` is a no-op (semantically equivalent
   to omitting the key).
 
@@ -691,13 +690,13 @@ For write paths, deny the target column on the matching write action:
 | **AWS IAM** | `Condition: { DateGreaterThan + DateLessThan }` per request — clunky. |
 | **RedDB** | `"condition": { "time_window": { "from":"09:00","to":"17:00","tz":"UTC" } }` |
 
-### 7. Tenant admin (full power within own tenant only)
+### 7. Tenant admin
 
 | | |
 |---|---|
 | **Postgres** | Schema-per-tenant + `GRANT ALL ON SCHEMA acme TO acme_admin;` |
 | **AWS IAM** | Resource ARN with `${aws:PrincipalTag/Tenant}` — works but verbose. |
-| **RedDB** | `{"effect":"allow","actions":["*"],"resources":["*"],"condition":{"tenant_match":true}}` |
+| **RedDB** | One policy for each tenant, with the allowed actions and tables: see [Recipe 2](#recipe-2--tenant-admin-no-cross-tenant). |
 
 ### 8. Service account, read-only across all schemas
 
@@ -750,19 +749,44 @@ SIMULATE alice ACTION select ON column:customers.email;
 
 ```json
 {
-  "version": 1, "id": "tenant-admin",
+  "version": 1, "id": "tenant-admin-acme",
   "statements": [
-    { "sid":"own-tenant","effect":"allow","actions":["*"],"resources":["*"],
+    { "sid":"own-rows","effect":"allow",
+      "actions":["select","insert","update","delete"],
+      "resources":["table:orders","collection:orders","table:acme_*","collection:acme_*"],
+      "condition": { "tenant_match": true } },
+    { "sid":"grpc-queries","effect":"allow",
+      "actions":["select"],
+      "resources":["command:client:query.execute"],
+      "condition": { "tenant_match": true } },
+    { "sid":"own-queues","effect":"allow",
+      "actions":["queue:enqueue","queue:read","queue:peek","queue:ack","queue:nack","queue:purge"],
+      "resources":["queue:acme_*"],
+      "condition": { "tenant_match": true } },
+    { "sid":"own-tables","effect":"allow",
+      "actions":["create","alter","drop","truncate"],
+      "resources":["collection:acme_*","table:acme_*"],
       "condition": { "tenant_match": true } }
   ]
 }
 ```
 
 ```sql
-ATTACH POLICY 'tenant-admin' TO GROUP tenant_admins;
--- After SET TENANT 'acme', tenant_admins can do everything in acme but
--- nothing in any other tenant — even with explicit tenant/<id> prefixes.
+ATTACH POLICY 'tenant-admin-acme' TO GROUP acme_admins;
+ALTER USER acme.owner ADD GROUP acme_admins;
 ```
+
+Make one policy and one group for each tenant, and put only users of that tenant into the
+group. An administrator without a tenant runs both commands. The user has the role `write`.
+
+- **`orders` stands for a shared table.** List each one by name, and only tables with
+  `TENANT BY`.
+- **`acme_` is the start of the tenant's own names.** Choose the prefixes so that none is the
+  beginning of another. No table of the server or of another tenant starts with it.
+- Name the queue actions one by one, as here.
+- Without gRPC clients, leave out `grpc-queries`. Without queues, leave out `own-queues`. If the
+  tenant needs no tables of its own, leave out `own-tables`.
+- Policies and groups are managed by an administrator of the server.
 
 ### Recipe 3 — Time-boxed contractor
 
@@ -975,8 +999,8 @@ evaluation costs predictable.
 - **Audit log carries `matched_sid`** — postmortems can pinpoint *which
   statement* allowed or denied something, not just *which policy*.
 - **Tenant scoping** — engine refuses cross-tenant resources unless the
-  policy author has `admin:*` on `*`. This means a tenant admin cannot
-  privilege-escalate by writing a policy that touches another tenant.
+  policy author has `admin:*` on `*`. Policies and groups are managed by an
+  administrator of the server.
 - **Replay protection** — `expires_at`, `valid_from`, and `time_window`
   reduce the blast radius of a leaked token: even a long-lived API key is
   only useful within the policy's window.
