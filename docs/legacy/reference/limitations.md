@@ -71,6 +71,27 @@ RedDB v0.1 (Beta) has the following known limitations:
   7, `amount < 50` matches 100 and 200. `<`, `>`, `BETWEEN` and `ORDER BY` are also
   wrong for `MONEY`, `PORT`, `PHONE`, `SEMVER`, `LATITUDE`, `LONGITUDE`, IP
   addresses and networks. Don't use them in a `DELETE` or `UPDATE` there.
+- **A `DELETE` can delete every row when it chooses its rows with a `JOIN` that has
+  a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The subquery never
+  runs, and there is no error. This statement deletes every user with an order,
+  also the blocked ones:
+
+  ```sql
+  DELETE FROM users WHERE id IN (
+    SELECT u.id FROM users u JOIN orders o ON o.user_id = u.id
+    WHERE u.id NOT IN (SELECT user_id FROM blocked))
+  ```
+
+  `INSERT ... SELECT` writes too many rows in the same way. In a `SELECT` with a
+  `JOIN`, `NOT IN (SELECT ...)` keeps every row, `IN`, `=` and `<>` with a subquery
+  keep none, and a subquery in the select list gives `false` or `NULL`. Until the
+  fix, put the condition in the `FROM`:
+  `FROM (SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM blocked)) u JOIN ...`.
+- **`UPDATE ... SET` with a subquery inside `CASE` stores the wrong value in every
+  row** (measured in v1.62.6 and v1.62.23), without an error.
+  `SET state = CASE WHEN id IN (SELECT ...) THEN 'x' ELSE 'y' END` stores `'y'`
+  everywhere. Run the subquery first and write its values in the statement:
+  `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
