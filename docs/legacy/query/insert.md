@@ -185,7 +185,7 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
 - **Keep each `INSERT` at 10,000 rows or fewer.** Do the same for each bulk request.
 - **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
   the server may stop saving in the background: memory, log and files grow, and the start after
-  a crash takes long.
+  a crash takes long. Do this while no other client updates data.
 - **Don't use `COPY ... FROM '<file>'` for now:** it [can store wrong values](../reference/limitations.md#known-issues).
 
 **For a large file, use `/bulk/rows`.** Scripts for a [file with JSON lines](../api/ingest.md#large-files)

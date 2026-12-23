@@ -1208,6 +1208,8 @@ curl -X POST http://127.0.0.1:5000/graph/jobs \
 | `POST` | `/retention/apply` | Apply retention policy |
 | `POST` | `/checkpoint` | Force WAL checkpoint |
 
+Call `/checkpoint`, `/snapshot`, `/export`, and `/tick` with `checkpoint`, while no updates are running.
+
 ## Auth
 
 | Method | Path | Description |

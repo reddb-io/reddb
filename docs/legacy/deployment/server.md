@@ -131,7 +131,7 @@ Use an OS-level scheduler to call maintenance on a fixed interval:
 
 ```bash
 # every 5 minutes
-*/5 * * * * /usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+*/5 * * * * /usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```
 
 For production services, prefer a dedicated service/timer so you can observe failures:
@@ -143,7 +143,7 @@ Description=RedDB periodic maintenance tick
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```
 
 ```ini
@@ -158,6 +158,8 @@ OnUnitActiveSec=5m
 [Install]
 WantedBy=timers.target
 ```
+
+Without `--operations`, `red tick` also makes a checkpoint. Do that only while no updates are running.
 
 Start it with `systemctl enable --now reddb-tick.timer`. With `--require-auth`, `/tick` needs
 a login: use `curl` with a token instead of `red tick`.
