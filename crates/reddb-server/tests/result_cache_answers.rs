@@ -37,7 +37,11 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    runtime_with(RedDBOptions::in_memory())
+}
+
+fn runtime_with(options: RedDBOptions) -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(options).expect("runtime");
     for sql in SETUP {
         run(&runtime, sql);
     }
@@ -117,6 +121,7 @@ fn a_cached_answer_never_misses_a_write() {
         ),
         ("SELECT id FROM filtered", ROW),
         ("SELECT id FROM t WHERE id IN (SELECT o_id FROM ids)", ROW),
+        ("SELECT * FROM any", ROW),
         ("SEARCH TEXT 'alpha'", ROW),
         ("SEARCH CONTEXT 'alpha'", ROW),
         ("SEARCH MULTIMODAL 'alpha'", ROW),
@@ -228,16 +233,24 @@ fn warm(runtime: &RedDBRuntime, sql: &str) {
 
 #[test]
 fn answers_are_still_cached() {
-    let runtime = runtime();
-    for read in [
-        PEOPLE,
-        "GRAPH PROPERTIES",
-        "SELECT * FROM louvain(g)",
-        "SEARCH CONTEXT 'alpha'",
-        "SELECT id FROM t WHERE id IN (SELECT o_id FROM other)",
-        "SELECT id FROM t WHERE id IN (SELECT o_id FROM ids)",
+    let directory = tempfile::tempdir().expect("temporary directory");
+    // A database on disk also stores its cached answers, and those expire.
+    for options in [
+        RedDBOptions::in_memory(),
+        RedDBOptions::persistent(directory.path().join("data.rdb")),
     ] {
-        warm(&runtime, read);
+        let runtime = runtime_with(options);
+        for read in [
+            "SELECT CURRENT_USER()",
+            PEOPLE,
+            "GRAPH PROPERTIES",
+            "SELECT * FROM louvain(g)",
+            "SEARCH CONTEXT 'alpha'",
+            "SELECT id FROM t WHERE id IN (SELECT o_id FROM other)",
+            "SELECT id FROM t WHERE id IN (SELECT o_id FROM ids)",
+        ] {
+            warm(&runtime, read);
+        }
     }
 }
 

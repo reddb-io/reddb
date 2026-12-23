@@ -356,6 +356,12 @@ pub(super) fn query_expr_result_cache_scopes(expr: &QueryExpr) -> HashSet<String
     for table in &nested {
         cache_scope_insert(&mut scopes, table);
     }
-    scopes.remove(UNIVERSAL_SOURCE_MARK);
+    // What a statement without a scope reads is not known here, unless it is
+    // one such as `SELECT 1`.
+    let reads_nothing = matches!(expr, QueryExpr::Table(query)
+        if super::query_exec::table_query_is_storage_free(query));
+    if scopes.remove(UNIVERSAL_SOURCE_MARK) || (scopes.is_empty() && !reads_nothing) {
+        scopes.insert(ANY_COLLECTION.to_string());
+    }
     scopes
 }
