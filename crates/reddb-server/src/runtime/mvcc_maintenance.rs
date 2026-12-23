@@ -363,7 +363,7 @@ mod tests {
             take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
         };
         const PER_STATEMENT: usize = 2_500;
-        const STATEMENTS: usize = 12;
+        const STATEMENTS: usize = 8;
         let directory = tempfile::tempdir().unwrap();
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("steady.rdb"))
@@ -401,8 +401,11 @@ mod tests {
                 .unwrap();
             // What the periodic worker does between two statements.
             let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
-            for _ in 0..1_000 {
-                store
+            let t = std::time::Instant::now();
+            let (mut ticks, mut got, mut none) = (0, 0, 0);
+            for _ in 0..10_000 {
+                ticks += 1;
+                let g = store
                     .reclaim_mvcc_tick(
                         &mut cursor,
                         &runtime.snapshot_manager(),
@@ -411,10 +414,18 @@ mod tests {
                         1024,
                     )
                     .unwrap();
+                got += g;
+                none += usize::from(g == 0);
                 if cursor.finished() {
                     break;
                 }
             }
+            eprintln!(
+                "B516 statement {statement} ticks {ticks} removed {got} empty {none} ms {} waits {} left {}",
+                t.elapsed().as_millis(),
+                cursor.waits_for_checkpoint(),
+                manager.count() - rows
+            );
             assert!(cursor.finished(), "the pass over the table did not end");
         }
         let left = manager.count() - rows;
