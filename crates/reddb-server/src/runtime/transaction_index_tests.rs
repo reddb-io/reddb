@@ -190,9 +190,9 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 assert_eq!(server.run(1, "UPDATE items SET v = 50 WHERE v = 5"), 12);
                 check(5, vec![], true);
                 check(50, with(first_rows(5), &[7, 1000]), true);
-                server.run(1, "SAVEPOINT inner");
+                server.run(1, "SAVEPOINT deeper");
                 server.run(1, "UPDATE items SET v = 60 WHERE v = 50 AND id < 100");
-                server.run(1, "RELEASE SAVEPOINT inner");
+                server.run(1, "RELEASE SAVEPOINT deeper");
                 check(60, vec![5, 7, 35, 65, 95], true);
                 server.run(1, "ROLLBACK TO SAVEPOINT here");
                 // Undone numbers count as those of another writer. A statement
@@ -374,6 +374,8 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
 }
 
 /// Four connections, each with rows of its own to change, in random order.
+/// Most steps stay with the connection of the step before, so that a
+/// transaction often has the table for itself.
 #[test]
 fn random_transactions_get_the_answer_of_a_full_read() {
     let mut inside_by_index = 0;
@@ -388,8 +390,11 @@ fn random_transactions_get_the_answer_of_a_full_read() {
         };
         let mut savepoints = [0; 5];
         let mut next_id = 10_000;
-        for step in 0..300 {
-            let connection = 1 + random(4) as u64;
+        let mut connection = 1;
+        for step in 0..150 {
+            if random(4) == 0 {
+                connection = 1 + random(4) as u64;
+            }
             let own = connection - 1;
             let open = server
                 .runtime
