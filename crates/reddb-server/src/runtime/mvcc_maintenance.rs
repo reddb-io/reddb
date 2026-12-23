@@ -272,6 +272,7 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Instant};
     use crate::{RedDBOptions, RedDBRuntime};
 
     /// Reclaim took 512 rows a second. Over a large backlog it changed more
