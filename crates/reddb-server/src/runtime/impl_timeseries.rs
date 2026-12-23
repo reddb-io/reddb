@@ -19,6 +19,7 @@ const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
 thread_local! {
     static REVALIDATE_SEALED_PROJECTIONS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static VERIFIED_PROJECTION_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TIME_BLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1652,6 +1653,8 @@ fn materialize_row_points(
     end: u64,
     mut observe: impl FnMut(&crate::storage::RowData, Option<f64>),
 ) -> RedDBResult<Vec<(u64, f64)>> {
+    #[cfg(test)]
+    TIME_BLOCK_READS.with(|c| c.set(c.get() + 1));
     let mut points = Vec::new();
     // The same reconciled base + overlay stream as a SQL scan. query_all
     // only visits resident segments after a paged checkpoint.
@@ -3595,6 +3598,36 @@ mod hydration_tests {
                 res_reopen.result.records[0].get("n"),
                 Some(&Value::Integer(sealed_expected + 1))
             );
+        }
+    }
+
+    /// B-601: a checkpoint read the whole table again for each finished block.
+    #[test]
+    fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = RedDBOptions::persistent(dir.path().join("blocks.rdb"));
+        let rt = RedDBRuntime::with_options(opts).expect("open");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let reads = || TIME_BLOCK_READS.with(std::cell::Cell::get);
+        for (from, to, finished) in [(0u64, 120u64, 11usize), (120, 150, 14)] {
+            let rows = (from..to).map(|i| format!("({}, {i})", i * 1_000_000_000));
+            let rows = rows.collect::<Vec<_>>().join(",");
+            rt.execute_query(&format!("INSERT INTO cpu (ts, value) VALUES {rows}"))
+                .expect("insert");
+            let before = reads();
+            rt.checkpoint().expect("checkpoint");
+            assert_eq!(reads() - before, 1);
+            assert_eq!(rt.columnar_chunk_count("cpu"), finished);
+            // Published only after every block matched the rows byte by byte.
+            let projection = rt.db().hypertables().sql_projection("cpu");
+            assert_eq!(projection.expect("projection").blocks.len(), finished);
+            rt.checkpoint().expect("checkpoint without a change");
+            assert_eq!(reads() - before, 1);
         }
     }
 
