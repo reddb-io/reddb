@@ -270,6 +270,13 @@ If the body succeeds but the VCS commit fails, the command returns an error,
 records the migration as `failed`, and stores the commit error in
 `red_migrations.error`.
 
+### After a crash
+
+Once `APPLY MIGRATION` has answered, the new status survives a crash. If the
+server stops while a migration is still running, the changes made so far can
+remain although the migration isn't marked as applied. Check what it changed
+before you apply it again.
+
 ### Examples
 
 ```sql
