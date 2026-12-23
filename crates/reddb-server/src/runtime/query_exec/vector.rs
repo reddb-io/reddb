@@ -360,15 +360,17 @@ pub(crate) fn runtime_vector_matches(
         && !branch_view
         && crate::runtime::impl_core::current_tenant().is_none()
         && manager.count() >= crate::storage::engine::vector_sq8::MIN_SQ8_VECTORS;
+    let backing_state = || {
+        if !manager.has_backing() {
+            return None;
+        }
+        manager
+            .try_with_pinned_backing(|v| Ok((v.backing_revision(), v.total_entities())))
+            .ok()
+            .flatten()
+    };
     let sq8_generation = sq8_eligible.then(|| {
-        let backing = if manager.has_backing() {
-            manager
-                .try_with_pinned_backing(|v| Ok((v.backing_revision(), v.total_entities())))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let backing = backing_state();
         crate::storage::engine::vector_sq8::VectorCollectionGeneration {
             source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
@@ -379,9 +381,9 @@ pub(crate) fn runtime_vector_matches(
     });
 
     if let Some(ref generation) = sq8_generation {
-        if let Some(sq8_index) = db
-            .vector_sq8_cache()
-            .get_if_fresh(&query.collection, generation)
+        if let Some((sq8_index, changed)) =
+            db.vector_sq8_cache()
+                .get_usable(&query.collection, generation, &manager, backing_state)
         {
             if let Some(sq8_query) = sq8_index.prepare(vector, metric) {
                 let score_of = |distance: f32| match metric {
@@ -493,6 +495,12 @@ pub(crate) fn runtime_vector_matches(
                     Ok(VectorCandidate::Visited)
                 };
 
+                // The copy is out of date for these rows, so read them first.
+                for &id in &changed {
+                    crate::runtime::function_budget::charge(1)?;
+                    compare(id, &mut top, stats)?;
+                }
+
                 // Visit the nearest candidates first, in batches, instead of
                 // sorting all of them. Results do not depend on the visit order:
                 // `VectorTopK` ranks by exact score, then entity ID.
@@ -569,6 +577,9 @@ pub(crate) fn runtime_vector_matches(
                             break;
                         }
                         crate::runtime::function_budget::charge(1)?;
+                        if !changed.is_empty() && changed.binary_search(&cand.entity_id).is_ok() {
+                            continue;
+                        }
                         if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
                             || (!is_approx
                                 && top
@@ -1952,40 +1963,155 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
+    fn move_row(rt: &RedDBRuntime, content: &str, vector: &str) {
+        let manager = rt.db().store().get_collection("v").expect("collection");
+        let mut id = None;
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                if let EntityData::Vector(data) = &entity.data {
+                    if data.content.as_deref() == Some(content) {
+                        id = Some(entity.id);
+                    }
+                }
+                true
+            })
+            .expect("find the row");
+        rt.patch_entity(PatchEntityInput {
+            collection: "v".to_string(),
+            id: id.expect("the row"),
+            payload: crate::json::Value::Null,
+            operations: vec![PatchEntityOperation {
+                op: PatchEntityOperationType::Set,
+                path: vec!["fields".to_string(), "dense".to_string()],
+                value: Some(crate::json::from_str(vector).expect("vector")),
+            }],
+        })
+        .expect("patch");
+    }
+
     #[test]
     fn b234_update_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             // The farthest row becomes the closest one.
             let last = format!("c{}", ROWS - 1);
-            let move_last = |rt: &RedDBRuntime| {
-                let manager = rt.db().store().get_collection("v").expect("collection");
-                let mut id = None;
-                manager
-                    .try_for_each_entity(usize::MAX, |entity| {
-                        if let EntityData::Vector(data) = &entity.data {
-                            if data.content.as_deref() == Some(last.as_str()) {
-                                id = Some(entity.id);
-                            }
-                        }
-                        true
-                    })
-                    .expect("find the last row");
-                rt.patch_entity(PatchEntityInput {
-                    collection: "v".to_string(),
-                    id: id.expect("last row"),
-                    payload: crate::json::Value::Null,
-                    operations: vec![PatchEntityOperation {
-                        op: PatchEntityOperationType::Set,
-                        path: vec!["fields".to_string(), "dense".to_string()],
-                        value: Some(crate::json::from_str("[1.0, 0.0, 0.0, 0.0]").expect("vector")),
-                    }],
-                })
-                .expect("patch");
-            };
+            let move_last = |rt: &RedDBRuntime| move_row(rt, &last, "[1.0, 0.0, 0.0, 0.0]");
             let (_, late) = write_in_the_gap(paged, move_last, nothing);
             assert_eq!(late[0], last, "paged={paged}");
             assert_eq!(late[1..], SEEDED[..4], "paged={paged}");
         }
+    }
+
+    /// Both search modes find what a full scan finds. Returns the contents and
+    /// how many rows the exact search read.
+    fn check(rt: &RedDBRuntime, step: &str) -> (Vec<String>, u64) {
+        let _reader = Connection::enter(READER);
+        let now = frame(rt);
+        let expected = search(rt, &now, EXACT, false).0;
+        let (hits, stats) = search(rt, &now, EXACT, true);
+        assert_eq!(hits, expected, "exact search after: {step}");
+        let approximate = search(rt, &now, APPROXIMATE, true).0;
+        assert_eq!(approximate, expected, "approximate search after: {step}");
+        (
+            expected.into_iter().map(|hit| hit.2).collect(),
+            stats.candidates_examined,
+        )
+    }
+
+    /// B-288: a few writes must not make the next search read every row again.
+    #[test]
+    fn b288_searches_keep_the_copy_after_a_few_writes() {
+        let _lock = vector_sq8_override_lock();
+        let (_dir, rt) = database(true);
+        let copied = || rt.db().vector_sq8_cache_vectors();
+        assert_eq!(check(&rt, "the first search").0, SEEDED);
+        assert_eq!(copied(), ROWS as u64);
+
+        let _writer = Connection::enter(WRITER);
+        let run = |statement: &str| {
+            rt.execute_query(statement).expect(statement);
+        };
+        let steps: [(&str, &dyn Fn(), &[&str]); 9] = [
+            ("insert", &|| run(INSERT_BEST), &WITH_BEST),
+            (
+                "the new row moves away",
+                &|| move_row(&rt, "best", "[-1.0, 0.0, 0.0, 0.0]"),
+                &SEEDED,
+            ),
+            (
+                "a copied row moves away",
+                &|| move_row(&rt, "c0", "[-1.0, 0.0, 0.0, 0.0]"),
+                &WITHOUT_C0,
+            ),
+            (
+                "a copied row comes near",
+                &|| move_row(&rt, "c150", "[1.0, 0.0, 0.0, 0.0]"),
+                &["c150", "c1", "c2", "c3", "c4"],
+            ),
+            (
+                "delete a copied row",
+                &|| run("DELETE FROM v WHERE content = 'c1'"),
+                &["c150", "c2", "c3", "c4", "c5"],
+            ),
+            (
+                "delete a changed row",
+                &|| run("DELETE FROM v WHERE content = 'c150'"),
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "insert in an open transaction",
+                &|| {
+                    run("BEGIN");
+                    run(INSERT_BEST);
+                },
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "rollback",
+                &|| run("ROLLBACK"),
+                &["c2", "c3", "c4", "c5", "c6"],
+            ),
+            (
+                "commit",
+                &|| {
+                    run("BEGIN");
+                    run(INSERT_BEST);
+                    run("COMMIT");
+                },
+                &["best", "c2", "c3", "c4", "c5"],
+            ),
+        ];
+        for (step, write, expected) in steps {
+            write();
+            let (found, examined) = check(&rt, step);
+            assert_eq!(found, expected, "{step}");
+            assert_eq!(copied(), ROWS as u64, "new copy after: {step}");
+            assert!(examined < ROWS as u64, "{step}: read {examined} rows");
+        }
+
+        // A checkpoint moves the changed rows, so the next search copies again.
+        rt.checkpoint().expect("checkpoint");
+        run("DELETE FROM v WHERE content = 'c2'");
+        let (found, examined) = check(&rt, "checkpoint and delete");
+        assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
+        assert!(examined >= ROWS as u64 - 3, "read only {examined} rows");
+        let (found, examined) = check(&rt, "the search after it");
+        assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
+        assert!(examined < ROWS as u64 - 3, "read {examined} rows");
+    }
+
+    #[test]
+    fn b288_many_writes_make_one_new_copy() {
+        let _lock = vector_sq8_override_lock();
+        let (_dir, rt) = database(true);
+        let copied = || rt.db().vector_sq8_cache_vectors();
+        check(&rt, "the first search");
+        let _writer = Connection::enter(WRITER);
+        for row in 0..65 {
+            assert_eq!(copied(), ROWS as u64, "{row} new rows");
+            rt.execute_query(INSERT_BEST).expect("insert");
+            check(&rt, "insert");
+        }
+        assert_eq!(copied(), ROWS as u64 + 65);
     }
 }
