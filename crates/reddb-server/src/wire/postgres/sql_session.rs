@@ -345,7 +345,7 @@ pub(super) async fn cursors<S: AsyncWrite + Unpin>(
                 let result = run_runtime_blocking(|| {
                     execute_with_pg_auth_context(auth, || {
                         runtime
-                            .execute_query(query)
+                            .execute_query_under_commit_policy(query)
                             .and_then(|result| runtime.own_query_result(result))
                     })
                 })

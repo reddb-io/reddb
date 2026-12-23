@@ -3424,7 +3424,10 @@ impl RedDb for GrpcRuntime {
         request: Request<UpdateEntityRequest>,
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
-        Ok(Response::new(patch_entity_reply(self, request)?))
+        let service = self.clone();
+        self.replicated_write(move || patch_entity_reply(&service, request))
+            .await
+            .map(Response::new)
     }
 
     async fn create_snapshot(

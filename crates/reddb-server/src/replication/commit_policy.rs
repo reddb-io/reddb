@@ -71,39 +71,29 @@ impl CommitPolicy {
         }
         None
     }
+}
 
-    /// Parse from `RED_PRIMARY_COMMIT_POLICY` env var. Accepts:
-    /// `local` (default), `remote_wal`, `ack_n=N` (decimal),
-    /// `quorum`. Unknown values fall back to `Local` with a warning.
-    pub fn from_env() -> Self {
-        match std::env::var("RED_PRIMARY_COMMIT_POLICY").ok() {
-            Some(raw) => Self::parse(raw.trim()),
-            None => Self::Local,
-        }
-    }
+/// What the environment asks of commits. The server reads it once, when it starts.
+#[derive(Debug, Clone)]
+pub(crate) struct CommitSettings {
+    pub(crate) policy: Result<CommitPolicy, String>,
+    pub(crate) ack_timeout: std::time::Duration,
+}
 
-    pub fn parse(raw: &str) -> Self {
-        let lower = raw.to_ascii_lowercase();
-        if lower == "local" || lower.is_empty() {
-            return Self::Local;
+impl CommitSettings {
+    pub(crate) fn from_env() -> Self {
+        let policy = CommitPolicy::from_env_strict();
+        if let Err(error) = &policy {
+            tracing::warn!(target: "reddb::replication::commit_policy", "{error}");
         }
-        if lower == "remote_wal" {
-            return Self::RemoteWal;
+        let ack_timeout_ms = std::env::var("RED_REPLICATION_ACK_TIMEOUT_MS")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(5_000);
+        Self {
+            policy,
+            ack_timeout: std::time::Duration::from_millis(ack_timeout_ms),
         }
-        if lower == "quorum" {
-            return Self::Quorum;
-        }
-        if let Some(n_str) = lower.strip_prefix("ack_n=") {
-            if let Ok(n) = n_str.parse::<u32>() {
-                return Self::AckN(n);
-            }
-        }
-        tracing::warn!(
-            target: "reddb::replication::commit_policy",
-            value = %raw,
-            "unknown RED_PRIMARY_COMMIT_POLICY; falling back to local"
-        );
-        Self::Local
     }
 }
 
@@ -118,19 +108,16 @@ mod tests {
 
     #[test]
     fn parse_known_values() {
-        assert_eq!(CommitPolicy::parse("local"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("LOCAL"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("remote_wal"), CommitPolicy::RemoteWal);
-        assert_eq!(CommitPolicy::parse("quorum"), CommitPolicy::Quorum);
-        assert_eq!(CommitPolicy::parse("ack_n=3"), CommitPolicy::AckN(3));
-        assert_eq!(CommitPolicy::parse("ack_n=0"), CommitPolicy::AckN(0));
-    }
-
-    #[test]
-    fn parse_unknown_falls_back_to_local() {
-        assert_eq!(CommitPolicy::parse("nonsense"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse("ack_n=abc"), CommitPolicy::Local);
-        assert_eq!(CommitPolicy::parse(""), CommitPolicy::Local);
+        for (raw, policy) in [
+            ("local", CommitPolicy::Local),
+            (" LOCAL ", CommitPolicy::Local),
+            ("remote_wal", CommitPolicy::RemoteWal),
+            ("quorum", CommitPolicy::Quorum),
+            ("ack_n=3", CommitPolicy::AckN(3)),
+            ("ack_n=0", CommitPolicy::AckN(0)),
+        ] {
+            assert_eq!(CommitPolicy::parse_strict(raw), Some(policy), "{raw}");
+        }
     }
 
     #[test]
@@ -148,6 +135,7 @@ mod tests {
             Some(CommitPolicy::AckN(2))
         );
         assert_eq!(CommitPolicy::parse_strict("nonsense"), None);
+        assert_eq!(CommitPolicy::parse_strict("ack_n=abc"), None);
         assert_eq!(CommitPolicy::parse_strict(""), None);
     }
 }

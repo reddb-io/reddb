@@ -371,6 +371,10 @@ fn map_qse(err: QueueStoreError) -> RedDBError {
             "delivery_id '{id}' does not resolve to a live pending delivery"
         )),
         QueueStoreError::UnknownQueue(q) => RedDBError::NotFound(format!("queue '{q}' not found")),
+        QueueStoreError::NotRecorded => RedDBError::CommitUncertain {
+            lsn: 0,
+            detail: err.to_string(),
+        },
     }
 }
 
@@ -1935,18 +1939,19 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                self.cdc_emit(
+                let sent = self.cdc_emit(
                     crate::replication::cdc::ChangeOperation::Insert,
                     queue,
                     id.raw(),
                     "queue_message",
-                )?;
+                );
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
                 // discards it so rolled-back enqueues do not deliver).
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
+                sent?;
 
                 let mut result = UnifiedResult::with_columns(vec![
                     "message_id".into(),
@@ -2135,16 +2140,21 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
+                // All messages are stored, so each needs its record for the
+                // replicas, also when an earlier one could not be sent yet.
+                let mut sent = Ok(());
                 for &id in &pushed_ids {
-                    self.cdc_emit(
+                    let result = self.cdc_emit(
                         crate::replication::cdc::ChangeOperation::Insert,
                         queue,
                         id.raw(),
                         "queue_message",
-                    )?;
+                    );
+                    sent = sent.and(result.map(|_| ()));
                 }
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
+                sent?;
 
                 let side_str = match side {
                     QueueSide::Left => "left",
@@ -2711,13 +2721,17 @@ impl RedDBRuntime {
                             let ps = PrimaryQueueStore::new(self.clone());
                             let acked = match config.mode {
                                 QueueMode::Work => {
-                                    ps.ack_volatile_batch(queue, group, &[parsed.raw()]).is_ok()
+                                    ps.ack_volatile_batch(queue, group, &[parsed.raw()])
                                 }
-                                QueueMode::Fanout => ps
-                                    .ack_volatile_fanout_batch(queue, group, &[parsed.raw()])
-                                    .is_ok(),
+                                QueueMode::Fanout => {
+                                    ps.ack_volatile_fanout_batch(queue, group, &[parsed.raw()])
+                                }
                             };
-                            if acked {
+                            if let Err(error @ QueueStoreError::NotRecorded) = acked {
+                                self.invalidate_queue_result_cache(queue);
+                                return Err(map_qse(error));
+                            }
+                            if acked.is_ok() {
                                 self.queue_telemetry().record_acked(
                                     queue,
                                     group,
@@ -2785,8 +2799,9 @@ impl RedDBRuntime {
                             ))
                         })?,
                 };
-                lifecycle.ack(&txn, &did).map_err(map_qse)?;
+                let acked = lifecycle.ack(&txn, &did);
                 self.invalidate_queue_result_cache(queue);
+                acked.map_err(map_qse)?;
 
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -2881,9 +2896,9 @@ impl RedDBRuntime {
                     ));
                 }
                 let txn = ps.new_txn();
-                ps.ack_batch_by_message_ids(&txn, queue, group, &parsed_ids, fanout)
-                    .map_err(map_qse)?;
+                let acked = ps.ack_batch_by_message_ids(&txn, queue, group, &parsed_ids, fanout);
                 self.invalidate_queue_result_cache(queue);
+                acked.map_err(map_qse)?;
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
                     "messages acknowledged",
