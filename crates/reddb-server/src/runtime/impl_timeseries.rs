@@ -4579,6 +4579,8 @@ mod hydration_tests {
 
         {
             let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            // PROBE: the row deleted below stays until the clean-up in the read.
+            rt.stop_background_tasks_for_test();
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable result cache");
             rt.execute_query("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'")
@@ -4617,7 +4619,6 @@ mod hydration_tests {
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
 
             // PROBE: the clean-up runs while a read holds the blocks.
-            rt.stop_background_tasks_for_test();
             {
                 let store = rt.db().store();
                 let manager = store.get_collection("ht_agg").expect("ht_agg");
