@@ -196,7 +196,8 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
     }
 }
 
-/// Rows on disk and rows in memory, and readers while the index is created.
+/// Rows on disk and rows in memory, and a reader that starts while the index is
+/// created. Only `CONCURRENTLY` lets it read at that moment; otherwise it waits.
 #[test]
 fn an_index_answers_right_for_rows_that_were_on_disk() {
     for indexes in PLACES {
@@ -229,18 +230,31 @@ fn an_index_answers_right_for_rows_that_were_on_disk() {
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         for (name, index, method) in kinds {
             insert(&runtime, name, 6..8);
+            let (started, readers) = mpsc::channel();
+            let started = std::sync::Mutex::new(started);
             let reader = runtime.clone();
             *runtime.index_store_ref().before_build.lock() = Some(Arc::new(move || {
                 let reader = reader.clone();
-                std::thread::spawn(move || assert_same(&reader, name, "during CREATE INDEX"))
-                    .join()
-                    .expect("reader");
+                let handle =
+                    std::thread::spawn(move || assert_same(&reader, name, "during CREATE INDEX"));
+                for _ in 0..30 {
+                    if handle.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                started.lock().unwrap().send(handle).unwrap();
             }));
             run(
                 &runtime,
                 &format!("CREATE {index} i_{name} ON x_{name} (v) {method}"),
             );
             *runtime.index_store_ref().before_build.lock() = None;
+            let readers: Vec<_> = readers.try_iter().collect();
+            assert!(!readers.is_empty(), "{indexes:?} {name}: no reader started");
+            for reader in readers {
+                reader.join().expect("reader");
+            }
             assert_same(&runtime, name, "after CREATE INDEX");
             insert(&runtime, name, 8..10);
             for sql in [
