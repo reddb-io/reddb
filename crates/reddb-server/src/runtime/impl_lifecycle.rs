@@ -1026,6 +1026,7 @@ impl RedDBRuntime {
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
         runtime.hydrate_table_masking_from_contracts();
+        runtime.forget_dropped_hypertables();
         assert!(runtime
             .inner
             .db

@@ -127,7 +127,8 @@ For authenticated primaries, create a dedicated platform principal with only
 `cluster:replication:stream` and `cluster:replication:ack` on
 `cluster:replication`. Supply its API key and principal name to the replica with
 `REDDB_REPLICATION_API_KEY` and `REDDB_REPLICATION_USERNAME`, or the corresponding
-`_FILE` variables. Set both values; do not set an inline value and its file
+`_FILE` variables. [The commands are in the Docker guide](../getting-started/docker.md#5-a-primary-and-a-replica-with-a-login).
+Set both values; do not set an inline value and its file
 alternative together. These credentials authenticate outbound snapshot, WAL
 pull and acknowledgment RPCs. They are separate from client credentials on the
 replica and are never inferred from its local login settings.
