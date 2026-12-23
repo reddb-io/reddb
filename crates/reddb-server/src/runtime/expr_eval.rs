@@ -47,7 +47,7 @@ pub(super) fn evaluate_typed_expr_with_secret_literals(
     })
 }
 
-fn expression_contains_secret_literal(expression: &Expr) -> bool {
+pub(super) fn expression_contains_secret_literal(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
         match expression {

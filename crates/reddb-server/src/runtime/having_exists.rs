@@ -1,6 +1,7 @@
 //! Bind a HAVING EXISTS to one outer group and an ordinary inner SELECT.
 
 use super::authz::policy_columns::collect_expr_columns;
+use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::join_filter::evaluate_runtime_filter_result_with_db;
 use super::query_exec::{
     execute_runtime_table_query_with_exists, table_query_is_implicit_scalar_select, RowBufferArena,
@@ -447,8 +448,11 @@ impl<'a> RowExists<'a> {
         }
         // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
         // EXISTS retains its inner scope for correlation against each target.
-        let mut predicate =
-            runtime.resolve_where_subqueries(filter_to_expr(filter), &[table.to_owned()], scope)?;
+        let mut predicate = runtime.resolve_where_subqueries(
+            filter_to_expr(filter),
+            &OuterScope::of([&written_table(table, alias)]),
+            scope,
+        )?;
         let mut has_exists = false;
         visit_expr(&predicate, &mut |expr| {
             if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {

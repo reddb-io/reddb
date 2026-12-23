@@ -143,27 +143,92 @@ database file that this server has open.
 
 RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release after the safety contract has been chaos-tested at scale.
 
-### Choose the freshest replica
+> [!WARNING]
+> **Rows that only the old primary had are not on the promoted server.** Copy the
+> folder of the old primary before you empty it (step 4).
 
-```bash
-for HOST in replica-1 replica-2 replica-3; do
-  echo -n "$HOST: "
-  curl -sf "http://$HOST:5000/admin/status" \
-    -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-    | jq '.wal.current_lsn // 0'
-done
-```
+### Promote a replica
 
-Pick the host with the highest `current_lsn`.
+**Not tested: servers with a login or a vault, Kubernetes, a lease on S3, and choosing
+between several replicas (step 2).** We tested the other steps with v1.62.23, on servers
+without a login and with the lease on a local folder (`RED_BACKEND=fs`). We tested the
+comparison in step 1 only twice: with an open connection and with a cut one.
 
-### Promote
+1. **Stop all writes, and wait until the replicas have caught up.** Then compare two
+   numbers from `GET /replication/status`: `last_applied_lsn` on the replica and
+   `wal_lsn` on the primary. The replica has caught up when they are the same. If the
+   primary has failed, skip this step.
 
-```bash
-PROMOTION=$(curl -fsS -X POST http://<chosen>:5000/admin/failover/promote \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"holder_id": "promoter-runbook", "ttl_ms": 60000}')
-echo "$PROMOTION" | jq .
-```
+   Don't use `last_seen_primary_lsn` on the replica or `replication_lag_lsn` on the
+   primary for this. When the connection was cut in our test, both looked fine while
+   20 rows were missing.
+
+2. **Choose the replica with the highest `last_applied_lsn`:**
+
+   ```bash
+   for HOST in replica-1 replica-2 replica-3; do
+     echo -n "$HOST: "
+     curl -sf "http://$HOST:5000/replication/status" \
+       -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+       | jq '.last_applied_lsn'
+   done
+   ```
+
+3. **Stop the old primary.** It must not accept writes any more. Make sure that
+   nothing starts it again, such as a service manager.
+
+4. **Copy the folder of the old primary to a safe place.** See
+   [Make a backup](backup.md#make-a-backup).
+
+5. **Promote the chosen replica:**
+
+   ```bash
+   PROMOTION=$(curl -fsS -X POST http://<chosen>:5000/admin/failover/promote \
+     -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
+     -d '{"holder_id": "promoter-runbook", "ttl_ms": 60000}')
+   echo "$PROMOTION" | jq .
+   ```
+
+   **It accepts writes at once**, without a restart, although `next_step` in the
+   answer says to restart it first. Note the `term` in the answer, for example `2`.
+   You need it in the next two steps.
+
+6. **Restart the promoted server now, before you allow writes again.** Until this
+   restart it doesn't renew its writer lease, but it still accepts writes after the
+   lease has expired. The new start settings also keep it the primary after later
+   restarts. Use the `term` and the `holder_id` from step 5:
+
+   ```bash
+   RED_REPLICATION_TERM=2 \
+   RED_LEASE_REQUIRED=true \
+   RED_LEASE_HOLDER_ID=promoter-runbook \
+   red server --role primary --path /data/reddb.rdb
+   ```
+
+   Keep the same backend, remote key and lease prefix, and your other usual options.
+
+7. **Start every other server with an empty folder and the new term.** This means
+   the old primary and all other replicas. Stop the server, move its old folder
+   away, and start it without `RED_LEASE_REQUIRED`. Keep your other options, such as
+   the bind addresses:
+
+   ```bash
+   RED_REPLICATION_TERM=2 \
+   red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
+   ```
+
+   - With its old folder, a server can miss rows and still report `healthy`. See the
+     [known issue](../reference/limitations.md#known-issues).
+   - Without the new term, it gets no new rows. Its status is `connecting`, but
+     `/health/ready` still answers `200`.
+   - With `RED_LEASE_REQUIRED`, a replica can refuse to start with
+     `acquire writer lease: … held by`. It can also take an expired lease, and then
+     the promoted server can't start in step 6. Check the old primary for this setting.
+
+8. **Compare the number of rows** in your tables on each server with the new primary.
+   Don't rely on `healthy` alone. Delete the old folders only after that.
+
+### If the promotion is refused
 
 The handler refuses (409) when:
 
@@ -172,30 +237,21 @@ The handler refuses (409) when:
   behind the latest primary LSN it observed. A previously synchronized replica
   may be in `connecting` after the primary disappears; its retained frontier is
   still checked before promotion.
-- Another holder owns a fresh lease.
+- Another holder owns a fresh lease. If the old primary crashed or was killed, wait
+  until its lease expires: 60 seconds, unless you set `RED_LEASE_TTL_SECS`. After a
+  normal stop, you don't have to wait.
 
 A 412 means no remote backend is configured (lease has nowhere to live).
 
-### Finish the promotion
+### What the writer lease protects
 
-The endpoint **does not auto-flip the role**. It acquires a lease in the next
-replication term, records the timeline, and returns that term. Stop the replica
-process and reopen the same database file as primary:
+**Don't rely on `RED_LEASE_REQUIRED` to stop an old primary after a manual promotion
+yet. Stop the old primary and make sure it can't start again.** The lease stops it only
+if it also has that setting and both servers use the same lease. In v1.62.23, this isn't
+always the case. In our test without the setting, the old primary started, and both
+servers accepted writes.
 
-```bash
-PROMOTION_TERM=$(echo "$PROMOTION" | jq -r .term)
-REDDB_NODE_ROLE=primary \
-RED_REPLICATION_TERM="$PROMOTION_TERM" \
-RED_LEASE_REQUIRED=true \
-red server --path /data/reddb.rdb
-```
-
-Keep the same CAS backend, remote key, lease prefix, and promotion
-`holder_id` on the restarted process. A former primary that still has the old
-term is fenced at startup, even after its old lease expires. Do not disable
-`RED_LEASE_REQUIRED` on either writer: doing so removes this split-brain guard.
-The CAS object is control-plane lease state; the promoted database itself
-remains the same single `.rdb` file.
+The lease holds no data. The promoted database is still the same `.rdb` file.
 
 ---
 
@@ -281,8 +337,10 @@ Read the release notes for any spec major bumps. The unified `MANIFEST.json` car
 ### Coordinated upgrade with replicas
 
 1. Upgrade replicas first, one at a time. Wait for `replica.apply_health == ok` after each.
-2. Promote a known-good replica (Section 3).
-3. Upgrade the old primary; bring it back as a replica.
+2. Promote a known-good replica with all the steps in
+   [Section 3](#3-failover-and-promotion). It accepts writes at once.
+3. Upgrade the old primary before you start it again in step 7 of that section. Like
+   every other replica, it needs an empty folder and the new term.
 
 ### Panic policy
 

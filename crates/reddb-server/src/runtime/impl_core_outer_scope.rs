@@ -1,4 +1,7 @@
 use super::*;
+use reddb_engine::query::parameters::visit_expr;
+use reddb_rql::ast::{Expr, FieldRef, TableQuery};
+use reddb_rql::sql_lowering::filter_to_expr;
 
 pub(super) fn relation_scopes_for_query(query: &QueryExpr) -> Vec<String> {
     let mut scopes = Vec::new();
@@ -22,184 +25,158 @@ fn collect_relation_scopes(query: &QueryExpr, scopes: &mut Vec<String>) {
             collect_relation_scopes(&join.left, scopes);
             collect_relation_scopes(&join.right, scopes);
         }
+        QueryExpr::Graph(graph) => {
+            scopes.extend(graph.alias.clone());
+            scopes.extend(graph.pattern.nodes.iter().map(|node| node.alias.clone()));
+            scopes.extend(graph.pattern.edges.iter().flat_map(|e| e.alias.clone()));
+        }
+        QueryExpr::Path(path) => scopes.extend(path.alias.clone()),
+        QueryExpr::Vector(vector) => scopes.extend(vector.alias.clone()),
+        QueryExpr::Hybrid(hybrid) => scopes.extend(hybrid.alias.clone()),
         _ => {}
     }
 }
 
-pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
-    let inner_scopes = relation_scopes_for_query(query);
-    query_expr_references_outer_scope(query, outer_scopes, &inner_scopes)
+/// What a subquery could read from the statement around it: the FROM of a
+/// SELECT, or the table that a statement writes.
+pub(super) struct OuterScope<'a> {
+    pub(super) names: Vec<String>,
+    pub(super) from: Vec<&'a QueryExpr>,
 }
 
-fn query_expr_references_outer_scope(
-    query: &QueryExpr,
-    outer_scopes: &[String],
-    inner_scopes: &[String],
-) -> bool {
+impl<'a> OuterScope<'a> {
+    pub(super) fn of(from: impl IntoIterator<Item = &'a QueryExpr>) -> Self {
+        let from: Vec<_> = from.into_iter().collect();
+        Self {
+            names: from
+                .iter()
+                .flat_map(|query| relation_scopes_for_query(query))
+                .collect(),
+            from,
+        }
+    }
+}
+
+pub(super) fn written_table(table: &str, alias: Option<&str>) -> QueryExpr {
+    let mut query = TableQuery::new(table);
+    query.alias = alias.map(str::to_string);
+    QueryExpr::Table(query)
+}
+
+pub(super) fn selects_in_from(query: &QueryExpr) -> Vec<&QueryExpr> {
+    use reddb_rql::ast::TableSource;
     match query {
-        QueryExpr::Table(table) => {
-            if let Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) =
-                &table.source
-            {
-                if query_references_outer_scope(left, outer_scopes)
-                    || query_references_outer_scope(right, outer_scopes)
-                {
-                    return true;
-                }
-            }
-            table.select_items.iter().any(|item| match item {
-                reddb_rql::ast::SelectItem::Wildcard => false,
-                reddb_rql::ast::SelectItem::Expr { expr, .. } => {
-                    expr_references_outer_scope(expr, outer_scopes, inner_scopes)
-                }
-            }) || table
-                .where_expr
-                .as_ref()
-                .is_some_and(|expr| expr_references_outer_scope(expr, outer_scopes, inner_scopes))
-                || table.filter.as_ref().is_some_and(|filter| {
-                    filter_references_outer_scope(filter, outer_scopes, inner_scopes)
-                })
-                || table.having_expr.as_ref().is_some_and(|expr| {
-                    expr_references_outer_scope(expr, outer_scopes, inner_scopes)
-                })
-                || table.having.as_ref().is_some_and(|filter| {
-                    filter_references_outer_scope(filter, outer_scopes, inner_scopes)
-                })
-                || table
-                    .group_by_exprs
-                    .iter()
-                    .any(|expr| expr_references_outer_scope(expr, outer_scopes, inner_scopes))
-                || table.order_by.iter().any(|clause| {
-                    clause.expr.as_ref().is_some_and(|expr| {
-                        expr_references_outer_scope(expr, outer_scopes, inner_scopes)
-                    })
-                })
-        }
-        QueryExpr::Join(join) => {
-            query_expr_references_outer_scope(&join.left, outer_scopes, inner_scopes)
-                || query_expr_references_outer_scope(&join.right, outer_scopes, inner_scopes)
-                || join.filter.as_ref().is_some_and(|filter| {
-                    filter_references_outer_scope(filter, outer_scopes, inner_scopes)
-                })
-                || join.return_items.iter().any(|item| match item {
-                    reddb_rql::ast::SelectItem::Wildcard => false,
-                    reddb_rql::ast::SelectItem::Expr { expr, .. } => {
-                        expr_references_outer_scope(expr, outer_scopes, inner_scopes)
+        QueryExpr::Table(table) => match &table.source {
+            Some(TableSource::Subquery(select)) => vec![select],
+            Some(TableSource::SetOperation { left, right, .. }) => vec![left, right],
+            Some(TableSource::Recursive { anchor, term, .. }) => vec![anchor, term],
+            _ => Vec::new(),
+        },
+        QueryExpr::Join(join) => vec![&join.left, &join.right],
+        _ => Vec::new(),
+    }
+}
+
+/// What a SELECT reads, without what the SELECTs inside it read.
+#[derive(Default)]
+pub(super) struct SelectReads {
+    pub(super) fields: Vec<FieldRef>,
+    /// In GROUP BY, HAVING and ORDER BY a name can also be an output column.
+    pub(super) fields_after_grouping: Vec<FieldRef>,
+    /// The SELECTs in expressions.
+    pub(super) subqueries: Vec<QueryExpr>,
+}
+
+impl SelectReads {
+    pub(super) fn of(query: &QueryExpr) -> Self {
+        use reddb_rql::ast::{SelectItem, TableSource};
+        let mut reads = Self::default();
+        let (items, order_by) = match query {
+            QueryExpr::Table(table) => {
+                reads.add(&table.where_expr, false);
+                reads.add(&table.filter.as_ref().map(filter_to_expr), false);
+                reads.add(&table.group_by_exprs, true);
+                reads.add(&table.distinct_on, true);
+                reads.add(table.grouping_sets.iter().flatten(), true);
+                reads.add(&table.having_expr, true);
+                reads.add(&table.having.as_ref().map(filter_to_expr), true);
+                match &table.source {
+                    Some(TableSource::Values { rows, .. }) => {
+                        reads.add(rows.iter().flatten(), false)
                     }
-                })
+                    Some(TableSource::Unnest { array, .. }) => reads.add([array.as_ref()], false),
+                    _ => {}
+                }
+                (&table.select_items, &table.order_by)
+            }
+            QueryExpr::Join(join) => {
+                reads.fields.push(join.on.left_field.clone());
+                reads.fields.push(join.on.right_field.clone());
+                reads.add(&join.filter.as_ref().map(filter_to_expr), false);
+                reads.fields_after_grouping.extend(join.group_by.clone());
+                reads.add(&join.having, true);
+                (&join.return_items, &join.order_by)
+            }
+            QueryExpr::Graph(graph) => {
+                reads.add(&graph.filter.as_ref().map(filter_to_expr), false);
+                return reads;
+            }
+            _ => return reads,
+        };
+        for item in items {
+            if let SelectItem::Expr { expr, .. } = item {
+                reads.add([expr], false);
+            }
         }
-        _ => false,
+        for clause in order_by {
+            match &clause.expr {
+                Some(expr) => reads.add([expr], true),
+                None => reads.fields_after_grouping.push(clause.field.clone()),
+            }
+        }
+        reads
     }
-}
 
-fn filter_references_outer_scope(
-    filter: &reddb_rql::ast::Filter,
-    outer_scopes: &[String],
-    inner_scopes: &[String],
-) -> bool {
-    use reddb_rql::ast::Filter;
-    match filter {
-        Filter::Compare { field, .. }
-        | Filter::IsNull(field)
-        | Filter::IsNotNull(field)
-        | Filter::In { field, .. }
-        | Filter::Between { field, .. }
-        | Filter::Like { field, .. }
-        | Filter::StartsWith { field, .. }
-        | Filter::EndsWith { field, .. }
-        | Filter::Contains { field, .. } => {
-            field_ref_references_outer_scope(field, outer_scopes, inner_scopes)
-        }
-        Filter::CompareFields { left, right, .. } => {
-            field_ref_references_outer_scope(left, outer_scopes, inner_scopes)
-                || field_ref_references_outer_scope(right, outer_scopes, inner_scopes)
-        }
-        Filter::CompareExpr { lhs, rhs, .. } => {
-            expr_references_outer_scope(lhs, outer_scopes, inner_scopes)
-                || expr_references_outer_scope(rhs, outer_scopes, inner_scopes)
-        }
-        Filter::And(left, right) | Filter::Or(left, right) => {
-            filter_references_outer_scope(left, outer_scopes, inner_scopes)
-                || filter_references_outer_scope(right, outer_scopes, inner_scopes)
-        }
-        Filter::Not(inner) => filter_references_outer_scope(inner, outer_scopes, inner_scopes),
-    }
-}
-
-fn expr_references_outer_scope(
-    expr: &reddb_rql::ast::Expr,
-    outer_scopes: &[String],
-    inner_scopes: &[String],
-) -> bool {
-    use reddb_rql::ast::Expr;
-    match expr {
-        Expr::Column { field, .. } => {
-            field_ref_references_outer_scope(field, outer_scopes, inner_scopes)
-        }
-        Expr::BinaryOp { lhs, rhs, .. } => {
-            expr_references_outer_scope(lhs, outer_scopes, inner_scopes)
-                || expr_references_outer_scope(rhs, outer_scopes, inner_scopes)
-        }
-        Expr::UnaryOp { operand, .. }
-        | Expr::Cast { inner: operand, .. }
-        | Expr::IsNull { operand, .. } => {
-            expr_references_outer_scope(operand, outer_scopes, inner_scopes)
-        }
-        Expr::FunctionCall { args, .. } => args
-            .iter()
-            .any(|arg| expr_references_outer_scope(arg, outer_scopes, inner_scopes)),
-        Expr::Case {
-            branches, else_, ..
-        } => {
-            branches.iter().any(|(cond, value)| {
-                expr_references_outer_scope(cond, outer_scopes, inner_scopes)
-                    || expr_references_outer_scope(value, outer_scopes, inner_scopes)
-            }) || else_
-                .as_ref()
-                .is_some_and(|expr| expr_references_outer_scope(expr, outer_scopes, inner_scopes))
-        }
-        Expr::InList { target, values, .. } => {
-            expr_references_outer_scope(target, outer_scopes, inner_scopes)
-                || values
-                    .iter()
-                    .any(|value| expr_references_outer_scope(value, outer_scopes, inner_scopes))
-        }
-        Expr::Between {
-            target, low, high, ..
-        } => {
-            expr_references_outer_scope(target, outer_scopes, inner_scopes)
-                || expr_references_outer_scope(low, outer_scopes, inner_scopes)
-                || expr_references_outer_scope(high, outer_scopes, inner_scopes)
-        }
-        Expr::Subquery { query, .. } => query_references_outer_scope(&query.query, inner_scopes),
-        Expr::Literal { .. } | Expr::Parameter { .. } => false,
-        Expr::WindowFunctionCall { args, window, .. } => {
-            args.iter()
-                .any(|arg| expr_references_outer_scope(arg, outer_scopes, inner_scopes))
-                || window
-                    .partition_by
-                    .iter()
-                    .any(|e| expr_references_outer_scope(e, outer_scopes, inner_scopes))
-                || window
-                    .order_by
-                    .iter()
-                    .any(|o| expr_references_outer_scope(&o.expr, outer_scopes, inner_scopes))
+    fn add<'a>(&mut self, exprs: impl IntoIterator<Item = &'a Expr>, after_grouping: bool) {
+        for expr in exprs {
+            visit_expr(expr, &mut |part| match part {
+                Expr::Column { field, .. } if after_grouping => {
+                    self.fields_after_grouping.push(field.clone())
+                }
+                Expr::Column { field, .. } => self.fields.push(field.clone()),
+                Expr::Subquery { query, .. } => self.subqueries.push((*query.query).clone()),
+                _ => {}
+            });
         }
     }
 }
 
-fn field_ref_references_outer_scope(
-    field: &reddb_rql::ast::FieldRef,
-    outer_scopes: &[String],
-    inner_scopes: &[String],
-) -> bool {
-    match field {
-        reddb_rql::ast::FieldRef::TableColumn { table, .. } if !table.is_empty() => {
-            let named = |scopes: &[String]| scopes.iter().any(|s| s.eq_ignore_ascii_case(table));
-            named(outer_scopes) && !named(inner_scopes)
-        }
-        _ => false,
+/// Whether `query` names a table of the outer query, or a subquery in its
+/// expressions names one of its own tables. Neither can run on its own.
+pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
+    let named = |scopes: &[String], name: &str| scopes.iter().any(|s| s.eq_ignore_ascii_case(name));
+    let own = relation_scopes_for_query(query);
+    let mut visible: Vec<String> = outer_scopes
+        .iter()
+        .filter(|scope| !named(&own, scope))
+        .cloned()
+        .collect();
+    let reads = SelectReads::of(query);
+    let mut fields = reads.fields.iter().chain(&reads.fields_after_grouping);
+    if fields.any(|field| {
+        matches!(field, FieldRef::TableColumn { table, .. }
+            if !table.is_empty() && named(&visible, table))
+    }) || selects_in_from(query)
+        .into_iter()
+        .any(|select| query_references_outer_scope(select, &visible))
+    {
+        return true;
     }
+    visible.extend(own);
+    reads
+        .subqueries
+        .iter()
+        .any(|select| query_references_outer_scope(select, &visible))
 }
 
 pub(super) fn first_column_values(
