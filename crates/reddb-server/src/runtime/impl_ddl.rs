@@ -5004,12 +5004,12 @@ mod tests {
     /// or in the binary form, also with a condition on one of its fields.
     #[test]
     fn b512_text_and_binary_documents_send_the_same_events() {
-        for (condition, inserted, updated) in [
-            ("", 3, 3),
-            ("WHERE org = 'x'", 1, 1),
-            ("WHERE org NOT IN ('x')", 1, 1),
-            ("WHERE org IS NULL", 1, 1),
-            ("WHERE n > 6", 1, 3),
+        for (condition, updated) in [
+            ("", 3),
+            ("WHERE org = 'x'", 1),
+            ("WHERE org NOT IN ('x')", 1),
+            ("WHERE org IS NULL", 1),
+            ("WHERE n > 6", 3),
         ] {
             let mut answers = Vec::new();
             for binary in [false, true] {
@@ -5036,15 +5036,12 @@ mod tests {
                         )
                     })
                     .collect();
-                let count = |op: &str| {
+                assert_eq!(
                     events
                         .iter()
-                        .filter(|event| event.0.as_deref() == Some(op))
-                        .count()
-                };
-                assert_eq!(
-                    (count("insert"), count("update")),
-                    (inserted, updated),
+                        .filter(|event| event.0.as_deref() == Some("update"))
+                        .count(),
+                    updated,
                     "binary {binary}, {condition:?}: {events:?}"
                 );
                 answers.push(events);

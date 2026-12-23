@@ -6915,9 +6915,13 @@ mod tests {
                 "SELECT code FROM docs WHERE {condition} ORDER BY code"
             ));
             statements.push(format!("UPDATE docs SET hit = 1 WHERE {condition}"));
-            statements.push(format!(
-                "DELETE FROM docs WHERE {condition} RETURNING code, org, n"
-            ));
+            // A `DELETE` with a subquery can't return its rows.
+            let returning = if condition.contains("SELECT") {
+                ""
+            } else {
+                "RETURNING code, org, n"
+            };
+            statements.push(format!("DELETE FROM docs WHERE {condition} {returning}"));
         }
         for set in ["n = n + 1", "copy = org", "copy = deep.org, n = NULL"] {
             statements.push(format!(
