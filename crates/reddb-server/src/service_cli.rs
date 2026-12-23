@@ -2908,7 +2908,7 @@ fn persist_bootstrap_state(
 /// config whenever the CLI-derived default diverged from
 /// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
 /// non-TTY `format`) and that silently overrode `--no-log-file`.
-fn merge_telemetry_with_config(
+pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
 ) -> crate::telemetry::TelemetryConfig {
