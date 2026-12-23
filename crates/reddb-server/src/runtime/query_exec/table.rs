@@ -955,39 +955,53 @@ pub(super) fn indexed_table_records(
     limit: usize,
     matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
+    indexed_table_records_from_index(db, table, entity_ids, false, columns, limit, matches)
 }
 
-// Feed either source through the same MVCC resolution, masking, residual
-// filter and projection. A finite window must stop at the same accepted row.
+/// False when a walk of the table can stop early, at the `LIMIT`.
+fn needs_every_row(query: &TableQuery) -> bool {
+    query.limit.is_none() || !query.order_by.is_empty()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between an index lookup and the read of the rows it names.
+    pub(crate) static AFTER_INDEX_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Rows on the same page are read together when the IDs ascend.
 fn visit_index_candidates(
     manager: &crate::storage::unified::SegmentManager,
     ids: &[EntityId],
-    rows: Option<&[UnifiedEntity]>,
     mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
 ) -> RedDBResult<()> {
-    if let Some(rows) = rows {
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
-        for (position, row) in rows.iter().enumerate() {
-            if position % 1024 == 0 && cancel.is_active() {
-                cancel.check()?;
-            }
-            debug_assert_eq!(ids[position], row.id);
-            if !visit(position, row) {
-                break;
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let mut cancelled = Ok(());
+    let next = |position: usize, entity: &UnifiedEntity| {
+        if position % 1024 == 0 && cancel.is_active() {
+            cancelled = cancel.check();
+            if cancelled.is_err() {
+                return false;
             }
         }
+        visit(position, entity)
+    };
+    if ids.is_sorted() {
+        manager.try_for_each_sorted_id(ids, usize::MAX, next)?;
     } else {
-        manager.try_for_each_id(ids, usize::MAX, visit)?;
+        manager.try_for_each_id(ids, usize::MAX, next)?;
     }
-    Ok(())
+    cancelled
 }
 
-fn indexed_table_records_from_rows(
+/// `unread`: the index lookup did not read these rows. `None` when one of them
+/// is gone or was replaced since: the lookup may not know its successor.
+fn indexed_table_records_from_index(
     db: &RedDB,
     table: &str,
     entity_ids: &[EntityId],
-    rows: Option<&[UnifiedEntity]>,
+    unread: bool,
     columns: &[String],
     limit: usize,
     mut matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
@@ -1019,6 +1033,7 @@ fn indexed_table_records_from_rows(
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
     let mut failure = None;
     let accepted_count = std::cell::Cell::new(0usize);
+    let mut replaced = false;
     let mut consume_visible = |position, entity: &UnifiedEntity| -> RedDBResult<bool> {
         crate::runtime::function_budget::charge(1)?;
         if !db.entity_visible_at_read(table, entity) {
@@ -1088,36 +1103,35 @@ fn indexed_table_records_from_rows(
         for (position, id) in entity_ids.iter().enumerate() {
             let mut found = false;
             let mut unresolved = None;
-            visit_index_candidates(
-                &manager,
-                std::slice::from_ref(id),
-                rows.map(|rows| &rows[position..=position]),
-                |_, entity| {
-                    found = true;
-                    if resolver.resolve_read_candidate(entity).is_some() {
-                        if matches!(entity.kind, EntityKind::TableRow { .. }) {
-                            let logical_id = entity.logical_id();
-                            if !seen_logical_ids.insert(logical_id) {
-                                return true;
-                            }
+            visit_index_candidates(&manager, std::slice::from_ref(id), |_, entity| {
+                found = true;
+                if resolver.resolve_read_candidate(entity).is_some() {
+                    if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                        let logical_id = entity.logical_id();
+                        if !seen_logical_ids.insert(logical_id) {
+                            return true;
                         }
-                        match consume_visible(position, entity) {
-                            Ok(keep_scanning) => keep_scanning,
-                            Err(error) => {
-                                failure = Some(error);
-                                false
-                            }
-                        }
-                    } else if matches!(entity.kind, EntityKind::TableRow { .. }) {
-                        unresolved = Some(entity.logical_id());
-                        true
-                    } else {
-                        true
                     }
-                },
-            )?;
+                    match consume_visible(position, entity) {
+                        Ok(keep_scanning) => keep_scanning,
+                        Err(error) => {
+                            failure = Some(error);
+                            false
+                        }
+                    }
+                } else if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                    replaced |= entity.xmax != 0;
+                    unresolved = Some(entity.logical_id());
+                    true
+                } else {
+                    true
+                }
+            })?;
             if let Some(error) = failure.take() {
                 return Err(error);
+            }
+            if unread && (replaced || !found) {
+                return Ok(None);
             }
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
@@ -1139,7 +1153,7 @@ fn indexed_table_records_from_rows(
     } else {
         let mut found = vec![false; entity_ids.len()];
         let mut unresolved = Vec::<(usize, EntityId, bool)>::new();
-        visit_index_candidates(&manager, entity_ids, rows, |position, entity| {
+        visit_index_candidates(&manager, entity_ids, |position, entity| {
             found[position] = true;
             if resolver.resolve_read_candidate(entity).is_some() {
                 if matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -1156,14 +1170,18 @@ fn indexed_table_records_from_rows(
                     }
                 }
             } else if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                replaced |= entity.xmax != 0;
                 unresolved.push((position, entity.logical_id(), false));
-                true
+                !(unread && replaced)
             } else {
                 true
             }
         })?;
         if let Some(error) = failure.take() {
             return Err(error);
+        }
+        if unread && (replaced || found.contains(&false)) && accepted_count.get() < limit {
+            return Ok(None);
         }
         unresolved.extend(
             found
@@ -2377,8 +2395,12 @@ fn execute_runtime_canonical_table_query_inner(
             if let Some(lookup) =
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
-                let Some(ids) =
-                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                let Some(ids) = super::expression_residual::candidates(
+                    &lookup,
+                    &query.table,
+                    store,
+                    needs_every_row(query),
+                )?
                 else {
                     return execute_table_plan_with_candidates(db, query, None);
                 };
@@ -2455,16 +2477,8 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        // The provider restricts comparison reuse to document indexes.
-        let reuse_rows = matches!(
-            filter,
-            Filter::Between { .. }
-                | Filter::Compare {
-                    op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
-                    ..
-                }
-        );
-        let mut validated = None;
+        // Set when the lookup did not read the rows that it names.
+        let unread = std::cell::Cell::new(false);
         // The keys of an index on `n` are not in the order of `deep.n`.
         let alias = query.alias.as_deref().unwrap_or(&query.table);
         let key_order = if query.order_by.iter().any(|clause| {
@@ -2474,19 +2488,43 @@ fn execute_runtime_canonical_table_query_inner(
         } else {
             query.order_by.as_slice()
         };
-        let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
+        let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_for_query(
             &query.table,
             filter,
             key_order,
-            reuse_rows.then_some(&mut validated),
+            Some(&unread),
         )?;
-        let (sorted_res, lookup_limit) = match paged_result {
+        let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
-            None => (
-                try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
-                sorted_lookup_limit,
-            ),
+            None => {
+                unread.set(false);
+                (
+                    try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
+                    sorted_lookup_limit,
+                )
+            }
         };
+        let mut wide = false;
+        // An equality index, below, names fewer rows than a wide range.
+        let equality_column = match filter {
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                ..
+            } => Some(column.clone()),
+            _ => extract_index_candidate(filter).map(|(column, _)| column),
+        };
+        if sorted_res.is_none()
+            && needs_every_row(query)
+            && equality_column.is_none_or(|column| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, &column)
+                    .is_none()
+            })
+        {
+            sorted_res = idx_store.paged_btree_wide_lookup(&query.table, filter, Some(&unread))?;
+            lookup_limit = None;
+            wide = true;
+        }
         if trace {
             eprintln!(
                 "sorted_index_lookup table={} filter={:?} result={:?}",
@@ -2540,12 +2578,12 @@ fn execute_runtime_canonical_table_query_inner(
                     usize::MAX
                 };
 
-            let read = |ids: &[EntityId], rows: Option<&[UnifiedEntity]>| {
-                indexed_table_records_from_rows(
+            let read = |ids: &[EntityId], unread: bool| {
+                indexed_table_records_from_index(
                     db,
                     &query.table,
                     ids,
-                    rows,
+                    unread,
                     &explicit_cols,
                     limit,
                     |entity| {
@@ -2560,19 +2598,38 @@ fn execute_runtime_canonical_table_query_inner(
                     },
                 )
             };
-            let mut records = read(
-                &entity_ids,
-                validated.as_ref().map(|batch| batch.rows.as_slice()),
-            )?;
+            #[cfg(test)]
+            if let Some(change) = AFTER_INDEX_LOOKUP.take() {
+                change();
+            }
+            let mut records = read(&entity_ids, unread.get())?;
+            let mut entity_ids = Some(entity_ids);
+            if records.is_none() && unread.get() && !wide {
+                // A row changed since the lookup. Ask once more, for rows
+                // that the lookup reads itself.
+                entity_ids = None;
+                let (again, _) = idx_store.paged_btree_lookup_for_query(
+                    &query.table,
+                    filter,
+                    key_order,
+                    None,
+                )?;
+                records = match again {
+                    Some(ids) => read(&ids, false)?,
+                    None => None,
+                };
+            }
             let too_early = lookup_limit
                 .zip(records.as_ref())
                 .is_some_and(|(limit, rows)| {
-                    lookup_stopped_too_early(entity_ids.len(), limit, rows.len())
+                    entity_ids
+                        .as_ref()
+                        .is_some_and(|ids| lookup_stopped_too_early(ids.len(), limit, rows.len()))
                 });
             if too_early {
                 drop(entity_ids);
                 records = match try_sorted_index_lookup(filter, &query.table, idx_store, None)? {
-                    Some(ids) => read(&ids, None)?,
+                    Some(ids) => read(&ids, false)?,
                     None => None,
                 };
             }
@@ -3021,7 +3078,14 @@ fn execute_runtime_canonical_table_query_inner(
             values,
         } = filter
         {
-            if !values.is_empty() && values.len() <= 1024 {
+            // A key costs what a walk of the table takes for about eight rows,
+            // and more when its pages are cold.
+            let keys_max = db
+                .store()
+                .get_collection(&query.table)
+                .map_or(0, |manager| manager.count() / 32)
+                .max(128);
+            if !values.is_empty() && values.len() <= keys_max.max(1024) {
                 if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
                     if values
                         .iter()
@@ -3046,7 +3110,7 @@ fn execute_runtime_canonical_table_query_inner(
                             crate::storage::unified::hash_index::HashCandidates,
                         > = match resident_ids {
                             Some(ids) => Some(ids),
-                            None if values.len() <= 128 => {
+                            None if values.len() <= keys_max => {
                                 // Paged hash index: probe each distinct IN key via the
                                 // admitted per-key lookup path.
                                 let mut seen_keys =
