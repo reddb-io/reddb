@@ -17,4 +17,4 @@ Two things change on purpose:
 - **A file in which a row has too many or too few values is refused completely**, before the first row is stored. Before, missing values became `NULL`, and extra values went into new columns such as `c3`.
 - **Without a header, the values go to the columns of the table in their order.** Before, they went into new columns `c0`, `c1` and so on.
 
-The rows are stored in batches of 2,000. If a batch is refused, for example because of a duplicate, the error says how many rows of the file are stored; between `BEGIN` and `ROLLBACK`, none stay. It is also many times faster. Foreign tables on CSV files show letters such as `é` correctly, too (B-711).
+The rows are stored in batches of 2,000. If a batch is refused, for example because of a duplicate, the error says how many rows of the file are stored; between `BEGIN` and `ROLLBACK`, none stay. It is also faster: 143,000 to 155,000 rows per second instead of 8,400 to 8,700 for a table without an index, and 29,700 to 34,200 instead of 8,400 to 8,900 with an index on an ascending `id`. Foreign tables on CSV files show letters such as `é` correctly, too (B-711).
