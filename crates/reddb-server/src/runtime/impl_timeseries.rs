@@ -661,7 +661,7 @@ impl RedDBRuntime {
         let mut sum = ExactSumBound::new();
         let mut read = 0u64;
         for row in rows {
-            if read % 1024 == 0 && stopped.load(std::sync::atomic::Ordering::Acquire) {
+            if read.is_multiple_of(1024) && stopped.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
             let (entity, _) = row.ok()?;
