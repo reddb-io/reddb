@@ -17,9 +17,29 @@ red dump --path source.rdb -o rows.jsonl
 red restore --path scratch.rdb -i rows.jsonl
 ```
 
-Create the tables before the import, with the same columns as the source.
-Without them, `red restore` creates tables without column types, and a date or
-an amount of money becomes text.
+**Create the tables before the import,** with the same columns, constraints and
+indexes as the source. Without them, `red restore` reports success, but the new
+tables have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and
+no column types. They accept duplicates, compare dates as text, and `SUM` on a
+`DECIMAL` column returns `NULL`.
+
+For each `UNIQUE` column, also create a `HASH` index before the import. Otherwise the
+import can be [very slow](../reference/limitations.md#known-issues):
+
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, joined DATE);
+CREATE UNIQUE INDEX users_email ON users (email) USING HASH;
+```
+
+After the import, insert a row with an `email` that already exists. The server must
+refuse it.
+
+**Did you already import without the tables?**
+
+1. Export the new database with `red dump`, so that later changes are included.
+2. Create another new database, with the tables and indexes first.
+3. Import the file. `red restore` lists each row that breaks a constraint, such as a
+   duplicate, and leaves it out. Correct these rows and insert them again.
 
 If a collection holds rows that the format can't store, `red dump` fails, names
 the collections and writes nothing. Use `--collection NAME` to export the others

@@ -413,6 +413,37 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This also works for a table that is already slow, without a restart. In our tests,
   `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
   out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
+- **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
+  the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
+  error, and `ON CONFLICT` then stores a second row or document. This affects document
+  fields, and table columns that were created with quotes, such as `"key"`.
+
+  Affected names, as far as we tested: `k`, `key`, `mode`, `level`, `priority`, `text`,
+  `data`, `path`, `format` and `order`. These work: `type`, `name`, `email`, `status` and
+  `user`.
+
+  **Write the name in quotes when you create the index:**
+
+  ```sql
+  CREATE UNIQUE INDEX tokens_key ON tokens ("key") USING HASH;
+  ```
+
+  If you already have an index made without quotes:
+
+  1. Look for duplicates:
+     `SELECT key, COUNT(*) AS n FROM tokens GROUP BY key HAVING COUNT(*) > 1`.
+  2. Remove the rows or documents that you don't want to keep.
+  3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
+     quotes. While there are duplicates, this gives an error that names two of the rows.
+- **`red restore` reports success when the tables don't exist, but the new tables have
+  no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
+  have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
+  types. They accept duplicates, compare dates as text, and `SUM` on a `DECIMAL` column
+  returns `NULL`.
+
+  **Create the tables and indexes before the import.** If you already imported without
+  them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
+  it.
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
