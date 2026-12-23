@@ -104,7 +104,8 @@ ignored; boot never fails on a bad overlay file.
 
 The classic path — writes directly into `red.config`, persists across
 restarts, lowest priority vs env but higher than matrix default. `durability.mode` is
-an exception: it lasts only until the next restart.
+an exception: don't change it this way, because
+[confirmed rows can be lost](../reference/limitations.md#known-issues).
 
 ```sql
 SET CONFIG storage.bulk_insert.max_buffered_rows = 2000;

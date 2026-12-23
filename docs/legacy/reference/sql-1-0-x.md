@@ -203,7 +203,7 @@ a subquery in `ON` or `WHERE`.
 | `KV GET/PUT/DELETE` | `KV PUT settings.theme = 'dark'` | supported |
 | Key `collection.key` rule | `settings.theme` addresses key `theme` in collection `settings` | supported |
 | `KV WATCH` | `KV WATCH settings.theme` returns the address to watch over HTTP | supported |
-| `SET CONFIG` / `SHOW CONFIG` | `SET CONFIG durability.mode = 'sync'` | supported |
+| `SET CONFIG` / `SHOW CONFIG` | `SET CONFIG logging.dir = '/var/log/reddb'` | supported |
 | `LIST CONFIG` / `WATCH CONFIG` / `INVALIDATE CONFIG` | `LIST CONFIG durability` | supported |
 | `CREATE VAULT` / `SET SECRET` / `SHOW SECRET` / `DELETE SECRET` | `SET SECRET openai.api_key = 'sk-...'` | supported |
 | `UNSEAL VAULT` / `WATCH VAULT` / `LIST VAULT` | `UNSEAL VAULT secrets.api_token` | partial |

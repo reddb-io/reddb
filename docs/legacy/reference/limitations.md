@@ -75,6 +75,23 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Changing `durability.mode` while the server runs can lose confirmed rows** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens on a server that was started with
+  `REDDB_DURABILITY=strict`, when you change the mode with `SET CONFIG durability.mode`, for
+  example to `grouped` or `async`. In our tests, the server then lost all 40 rows that it had
+  confirmed after the change when it was killed. `POST /checkpoint` failed with
+  `page ownership WAL is not complete`.
+
+  **Choose the mode only at the start, with `REDDB_DURABILITY`,** and don't change it while the
+  server runs. A server that was started without this variable didn't lose rows in the same
+  test.
+
+  **If you already changed the mode, don't stop the server yet:**
+
+  1. Run `SET CONFIG durability.mode = 'strict'`. In our test, rows written after that were safe.
+  2. Export the rows that were written in between, with `SELECT`. They were all still there.
+     After a kill, they were missing.
+  3. Restart the server, compare the rows, and write the missing ones again.
 - **With many vector collections, a primary can stop saving. After the next stop, it
   doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
   tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
@@ -315,7 +332,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | Way to set the mode | Result |
   |---|---|
   | `REDDB_DURABILITY` | works at every start |
-  | `SET CONFIG durability.mode` | works at once, but only until the next restart |
+  | `SET CONFIG durability.mode` | don't use it: it lasts only until the next restart, and [can lose rows](#known-issues) |
   | `PUT /config/durability.mode` | no effect, although the answer is `200` |
   | `durability.mode` in the configuration file | no effect |
   | `REDDB_DURABILITY_MODE` | no effect |
