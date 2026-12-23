@@ -606,6 +606,14 @@ impl<'rt> MutationEngine<'rt> {
             )?;
         }
 
+        if hypertable_ts_col_idx.is_some() {
+            crate::runtime::chunk_list::list_chunks_of_new_rows(
+                &self.runtime.db(),
+                &collection,
+                &entities,
+            );
+        }
+
         let publication = self
             .runtime
             .index_store_ref()
@@ -1061,6 +1069,11 @@ impl<'rt> MutationEngine<'rt> {
         let publication = if self.keyed_previous.is_some() {
             index_store.begin_indexed_mutation(&collection)
         } else {
+            crate::runtime::chunk_list::list_chunks_of_new_rows(
+                &self.runtime.db(),
+                &collection,
+                [&entity],
+            );
             index_store.begin_insert_publication(&collection, writer_xid)
         };
         let cdc_item_kind =
@@ -1525,6 +1538,11 @@ impl<'rt> MutationEngine<'rt> {
                 &[],
             )?;
         }
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &self.runtime.db(),
+            &collection,
+            &entities,
+        );
         let publication = self
             .runtime
             .index_store_ref()
