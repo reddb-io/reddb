@@ -151,14 +151,28 @@ impl SelectReads {
     }
 }
 
+/// The names that `query` takes from the statement around it. `FROM emp e`
+/// leaves the name `emp` to that statement.
+fn hidden_names(query: &QueryExpr) -> Vec<String> {
+    match query {
+        QueryExpr::Table(table) => vec![table.alias.as_ref().unwrap_or(&table.table).clone()],
+        QueryExpr::Join(join) => {
+            let mut names = hidden_names(&join.left);
+            names.extend(hidden_names(&join.right));
+            names
+        }
+        _ => relation_scopes_for_query(query),
+    }
+}
+
 /// Whether `query` names a table of the outer query, or a subquery in its
 /// expressions names one of its own tables. Neither can run on its own.
 pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
     let named = |scopes: &[String], name: &str| scopes.iter().any(|s| s.eq_ignore_ascii_case(name));
-    let own = relation_scopes_for_query(query);
+    let hidden = hidden_names(query);
     let mut visible: Vec<String> = outer_scopes
         .iter()
-        .filter(|scope| !named(&own, scope))
+        .filter(|scope| !named(&hidden, scope))
         .cloned()
         .collect();
     let reads = SelectReads::of(query);
@@ -172,7 +186,7 @@ pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[St
     {
         return true;
     }
-    visible.extend(own);
+    visible.extend(relation_scopes_for_query(query));
     reads
         .subqueries
         .iter()
