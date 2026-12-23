@@ -900,6 +900,7 @@ mod tests {
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::from_parts(None, user)),
                 tenant: None,
+                peer: Default::default(),
             };
             with_snapshot_bundle(&bundle, || route_between(&runtime, source, &b))
         };
