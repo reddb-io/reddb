@@ -732,6 +732,50 @@ mod tests {
         )
     }
 
+    /// `strict`: the first writer syncs at once and alone, all that arrive
+    /// during its sync share the next one.
+    #[test]
+    fn strict_keyed_writers_share_the_next_sync() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = UnifiedStore::open_with_config(
+            &directory.path().join("keyed.rdb"),
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::Strict),
+        )
+        .expect("store");
+        store
+            .write_keyed_row("keys", row(0), None, None)
+            .expect("first");
+        let before = store.wal_fsync_count();
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed().as_secs() < 20, "a writer waits alone");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let queue = &store.row_publications.state;
+        std::thread::scope(|scope| {
+            let publication = store.vault_publication_lock.lock();
+            for key in 1..=8 {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .write_keyed_row("keys", row(key), None, None)
+                        .expect("write")
+                });
+                // The first one leads, the others wait in the queue.
+                wait_until(&|| {
+                    let state = queue.lock();
+                    state.active && state.requests.len() == key - 1
+                });
+            }
+            assert_eq!(store.wal_fsync_count(), before);
+            drop(publication);
+        });
+        assert_eq!(store.wal_fsync_count() - before, 2);
+        assert_eq!(store.get_collection("keys").expect("keys").count(), 9);
+    }
+
     #[test]
     fn prepared_publication_failure_restores_every_accepted_request() {
         let store = UnifiedStore::new();

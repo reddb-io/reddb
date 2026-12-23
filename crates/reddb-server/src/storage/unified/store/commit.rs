@@ -6697,6 +6697,227 @@ mod tests {
     use std::sync::{Barrier, Mutex as StdMutex, OnceLock};
     use std::time::SystemTime;
 
+    fn open_strict(path: &Path) -> crate::runtime::RedDBRuntime {
+        let runtime = crate::runtime::RedDBRuntime::with_options(
+            crate::api::RedDBOptions::persistent(path)
+                .with_auto_checkpoint(0)
+                .with_durability_mode(DurabilityMode::Strict),
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("no result cache");
+        runtime
+    }
+
+    fn strict_models(runtime: &crate::runtime::RedDBRuntime) {
+        for sql in [
+            "CREATE TABLE rows (id INTEGER, other INTEGER)",
+            "CREATE INDEX rows_other ON rows (other) USING BTREE",
+            "CREATE DOCUMENT docs",
+            "CREATE KV pairs",
+            "INSERT INTO rows (id, other) VALUES (0, 0), (100, 100), (101, 101)",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id": 0})"#,
+            "KV PUT pairs.first = '0'",
+            "KV INCR pairs.counter BY 1",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        runtime.checkpoint().expect("checkpoint");
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Writers that arrive while the disk is busy share the next sync. No one
+    /// is answered before its own record is on disk, and all of them learn
+    /// when the sync fails.
+    #[test]
+    fn strict_writers_share_the_next_sync() {
+        type Insert = fn(u64) -> String;
+        let kinds: [(&str, Insert); 3] = [
+            ("rows", |id| {
+                format!("INSERT INTO rows (id, other) VALUES ({id}, {id})")
+            }),
+            ("documents", |id| {
+                format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}}})"#)
+            }),
+            ("pairs", |id| format!("KV PUT pairs.p{id} = '{id}'")),
+        ];
+        for fails in [false, true] {
+            for (kind, insert) in kinds {
+                let directory = tempfile::tempdir().expect("directory");
+                let path = directory.path().join("shared.rdb");
+                let runtime = open_strict(&path);
+                strict_models(&runtime);
+                let store = runtime.db().store();
+                let commit = store.commit.as_ref().expect("commit");
+                let queued = || commit.primary().queue.pending.lock().next_lsn;
+                let before = commit.fsync_count();
+                let (confirmed, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+                std::thread::scope(|scope| {
+                    let mut disk = commit.primary().wal.lock();
+                    for id in 1..=8 {
+                        let end = queued();
+                        let (runtime, confirmed, refused) = (&runtime, &confirmed, &refused);
+                        scope.spawn(move || {
+                            crate::runtime::mvcc::set_current_connection_id(6630 + id);
+                            match runtime.execute_query(&insert(id)) {
+                                Ok(_) => confirmed.fetch_add(1, Ordering::AcqRel),
+                                Err(_) => refused.fetch_add(1, Ordering::AcqRel),
+                            };
+                            crate::runtime::mvcc::clear_current_connection_id();
+                        });
+                        wait_until(&format!("{kind}: writer {id} waits for another"), || {
+                            queued() > end
+                        });
+                    }
+                    assert_eq!(confirmed.load(Ordering::Acquire), 0, "{kind}");
+                    if fails {
+                        disk.test_fail_flush_after(1);
+                    }
+                });
+                let answers = (
+                    confirmed.load(Ordering::Acquire),
+                    refused.load(Ordering::Acquire),
+                );
+                assert_eq!(answers, if fails { (0, 8) } else { (8, 0) }, "{kind}");
+                if !fails {
+                    assert!(commit.fsync_count() - before <= 2, "{kind}");
+                }
+                drop(store);
+                drop(runtime);
+                let runtime = open_strict(&path);
+                let count = |sql: &str| {
+                    runtime.execute_query(sql).expect("count").result.records[0]
+                        .iter_fields()
+                        .next()
+                        .map(|(_, value)| value.to_string())
+                };
+                let rows = count("SELECT COUNT(*) AS n FROM rows");
+                if !fails && kind == "rows" {
+                    assert_eq!(rows.as_deref(), Some("11"));
+                }
+                if kind != "rows" {
+                    assert_eq!(rows.as_deref(), Some("3"));
+                }
+            }
+        }
+    }
+
+    /// Which writes can others read while the writer still waits for the disk?
+    #[test]
+    fn strict_readers_see_the_same_while_a_writer_waits() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open_strict(&directory.path().join("seen.rdb"));
+        strict_models(&runtime);
+        let store = runtime.db().store();
+        let commit = store.commit.as_ref().expect("commit");
+        let mut seen = Vec::new();
+        for (what, write, read) in [
+            (
+                "insert, scan",
+                "INSERT INTO rows (id, other) VALUES (1, 1)",
+                "SELECT id FROM rows WHERE id = 1",
+            ),
+            (
+                "insert, index",
+                "INSERT INTO rows (id, other) VALUES (2, 2)",
+                "SELECT id FROM rows WHERE other = 2",
+            ),
+            (
+                "update, scan",
+                "UPDATE rows SET other = 7 WHERE id = 100",
+                "SELECT other FROM rows WHERE id = 100",
+            ),
+            (
+                "update, index",
+                "UPDATE rows SET other = 8 WHERE id = 100",
+                "SELECT id FROM rows WHERE other = 8",
+            ),
+            (
+                "delete, scan",
+                "DELETE FROM rows WHERE id = 101",
+                "SELECT id FROM rows WHERE id = 101",
+            ),
+            (
+                "document",
+                r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1})"#,
+                "SELECT id FROM docs WHERE id = 1",
+            ),
+            ("pair", "KV PUT pairs.second = '1'", "KV GET pairs.second"),
+            (
+                "pair again",
+                "KV PUT pairs.first = '1'",
+                "KV GET pairs.first",
+            ),
+            (
+                "counter",
+                "KV INCR pairs.counter BY 1",
+                "KV GET pairs.counter",
+            ),
+        ] {
+            let show = || {
+                let answer = runtime.execute_query(read).expect("read");
+                format!("{:?}", answer.result.records)
+            };
+            let before = show();
+            let during = std::thread::scope(|scope| {
+                let disk = commit.primary().wal.lock();
+                let runtime = &runtime;
+                scope.spawn(move || {
+                    crate::runtime::mvcc::set_current_connection_id(6640);
+                    runtime.execute_query(write).expect(write);
+                    crate::runtime::mvcc::clear_current_connection_id();
+                });
+                let (answer, answers) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    crate::runtime::mvcc::set_current_connection_id(6641);
+                    for _ in 0..50 {
+                        let answered = answer.send(format!(
+                            "{:?}",
+                            runtime.execute_query(read).expect("read").result.records
+                        ));
+                        if answered.is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    crate::runtime::mvcc::clear_current_connection_id();
+                });
+                let mut last = None;
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_millis(1500) {
+                    match answers.recv_timeout(Duration::from_millis(1000)) {
+                        Ok(answer) => last = Some(answer),
+                        Err(_) => break,
+                    }
+                }
+                drop(disk);
+                last
+            });
+            let after = show();
+            assert_ne!(before, after, "{what}");
+            seen.push((
+                what,
+                match during {
+                    None => "waits",
+                    Some(during) if during == before => "before",
+                    Some(during) if during == after => "after",
+                    Some(_) => "something else",
+                },
+            ));
+        }
+        assert_eq!(seen, [("to", "find")]);
+    }
+
     #[test]
     fn strict_flush_covers_only_appends_within_the_durable_end() {
         let directory = tempfile::tempdir().expect("temporary WAL directory");
