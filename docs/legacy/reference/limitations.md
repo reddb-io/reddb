@@ -63,14 +63,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
   Afterwards, each one lacks rows that the other had confirmed, and there is no
-  error. We saw this in two cases:
+  error. We saw this in three cases:
   - A primary loses its connection to the other servers. It keeps accepting writes
-    after they have chosen a new primary. In our test, both accepted writes for
-    7.7 seconds.
+    after they have chosen a new primary. In our tests, both accepted writes for
+    about 8 seconds.
+  - An old primary starts again while it is still cut off. It also accepts writes,
+    for 20 seconds in our test.
   - An old primary has come back as a replica and is then restarted with
     `--role primary`. It becomes a second primary, even when the network is fine.
     Both still accepted writes when our test ended after 30 seconds.
 
+  A shorter lease doesn't solve this: confirmed rows were still lost in our tests.
   The old primary reports `healthy` as a replica, although its data is different. If
   a failover has already happened on your servers, compare their rows and don't rely
   on that status.
