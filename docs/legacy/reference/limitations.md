@@ -228,6 +228,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - On a subquery and in `HAVING`, write a number for an `INT` or `FLOAT` column
     without quotes, and compare `created_at` with seconds. An `ENUM` column gives
     an error there. Put its condition into the subquery.
+  - Next to an expression, text that is no number is an error only in a write and
+    only with `<`, `>` and `BETWEEN`. `DELETE FROM t WHERE COALESCE(n, 0) <> 'abc'`
+    and `COALESCE(n, 0) NOT IN ('abc')` still delete every row. Compare the plain
+    column instead: there, such text is refused.
   - A join of a `TEXT` column with a number finds only text that is written like
     the number: `'7'`, but not `'7.0'`.
   - A join of two `ENUM` columns compares the positions in their lists. Use it
