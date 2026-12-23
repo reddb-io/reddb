@@ -162,6 +162,9 @@ impl RedDB {
             .expect("bounded artifact allowance");
         let mut artifacts = Vec::new();
         let mut retained_bytes = 0usize;
+        // One page lists the artifacts. What it cannot list is not built.
+        let mut list_room = reddb_file::NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY;
+        let mut unlisted_collections = Vec::new();
         let mut deferred_collections = std::collections::HashSet::new();
         let mut collections = self.store.list_collections();
         collections.sort_unstable();
@@ -266,6 +269,21 @@ impl RedDB {
                         }
                     }
                 }
+            }
+            let list_bytes = [
+                ("hnsw", vectors.is_empty()),
+                ("ivf", vectors.is_empty()),
+                ("graph.adjacency", graph_edges.is_empty()),
+                ("text.fulltext", fulltext_documents.is_empty()),
+                ("document.pathvalue", document_records.is_empty()),
+            ]
+            .into_iter()
+            .filter(|(_, empty)| !empty)
+            .map(|(kind, _)| reddb_file::native_vector_artifact_entry_bytes(&collection, kind))
+            .sum::<usize>();
+            if list_bytes > list_room {
+                unlisted_collections.push(collection);
+                continue;
             }
             if !vectors.is_empty() {
                 let dimension = vectors[0].1.len();
@@ -389,11 +407,19 @@ impl RedDB {
                 deferred_collections.insert(collection);
             } else {
                 retained_bytes += bytes;
+                list_room -= list_bytes;
             }
         }
         for collection in &deferred_collections {
             tracing::warn!(collection, source_bytes_limit=source_limit, retained_bytes_limit=output_limit,
                 "native search artifact deferred by memory budget; canonical records remain available");
+        }
+        if !unlisted_collections.is_empty() {
+            tracing::debug!(
+                collections = unlisted_collections.len(),
+                "native search artifacts not built: their list is full; canonical records remain available"
+            );
+            deferred_collections.extend(unlisted_collections);
         }
         Ok(NativeArtifactBuild {
             records: artifacts,
@@ -1581,10 +1607,8 @@ impl RedDB {
     }
 
     /// Lazily-initialised ML runtime. First caller wins; subsequent
-    /// callers observe the same instance. The runtime is created
-    /// with an in-memory persistence backend by default — production
-    /// deployments that need durable model state will swap this for
-    /// a store-backed backend when the persistence integration lands.
+    /// callers observe the same instance. The active version of each
+    /// model is stored by `save_model` and loaded at the start.
     pub fn ml_runtime(&self) -> &crate::storage::ml::MlRuntime {
         self.ml_runtime.get_or_init(|| {
             crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(
@@ -1596,7 +1620,8 @@ impl RedDB {
         })
     }
 
-    /// Shared semantic cache for `SEMANTIC_CACHE_*` scalars. Uses
+    /// Semantic cache for `SEMANTIC_CACHE_*` scalars. All users share its
+    /// size limit, but each finds only their own entries. Uses
     /// default config until a `SET SEMANTIC_CACHE` admin surface
     /// lands.
     pub fn semantic_cache(&self) -> &Arc<crate::storage::ml::SemanticCache> {

@@ -410,7 +410,7 @@ fn http_mutation_ack_n_commit_policy_fails_closed_without_replica_ack() {
         "ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify commit policy timeout, got {body}"
     );
     assert!(
@@ -444,7 +444,7 @@ fn http_request_commit_policy_can_strengthen_and_wait_for_ack() {
         "request ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify request commit wait, got {body}"
     );
 }
@@ -635,9 +635,12 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     let plan = runtime
         .primary_replica_file_plan()
         .expect("primary-replica file plan");
+    // A primary sends its access rules when it opens, so its first segment
+    // already holds that record.
+    let opened = runtime.primary_logical_head_lsn();
     let mut segment_bytes = Vec::new();
     for index in 0..=18 {
-        let lsn = index * plan.segment_bytes;
+        let lsn = (index * plan.segment_bytes).max(opened + 1);
         let payload = format!("committed-segment-{index}");
         let path = plan
             .append_wal_record(lsn, payload.as_bytes())

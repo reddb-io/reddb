@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { Blockquote, Callout, CodeBlock, Highlight, Prose, type HighlightVariant, type Tone } from '@reddb-io/design-system/base'
-  import { sqlGrammar } from './sql-grammar'
+  import { Blockquote, Callout, CodeBlock, codeLanguage, Highlight, Prose, type HighlightVariant, type Tone } from '@reddb-io/design-system/base'
 
   let { kind, html, tone, title, cite, variant, language }: {
     kind: 'prose' | 'callout' | 'quote' | 'highlight' | 'code'
@@ -17,7 +16,7 @@
 {#if kind === 'prose'}
   <Prose class="reader-prose">{@html html}</Prose>
 {:else if kind === 'code'}
-  <CodeBlock code={html} data-language={language} grammar={language === 'sql' ? sqlGrammar : undefined} toolbar={false} />
+  <CodeBlock code={html} data-language={language} language={codeLanguage(language)} toolbar={false} />
 {:else if kind === 'callout'}
   <Callout {tone} {title}>{@html html}</Callout>
 {:else if kind === 'quote'}

@@ -29,6 +29,8 @@ const collectionPages = Object.entries(collectionGroups).flatMap(([group, items]
     file: slug === 'queues' ? slug : 'collections/' + slug,
     path: slug === 'queues' ? 'guide/queues' : 'guide/collection-models/' + slug,
   })))
+const docsOrigin = 'https://docs.reddb.io/'
+const canonical = page => new URL(page.path ? page.path + '/' : '', docsOrigin).href
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'reference', file: 'reference', section: 'queries', title: 'Queries', summary: 'Look up RedDB contracts, types and algorithms.' },
@@ -117,6 +119,9 @@ const searchConfig = docsearch.every(Boolean)
 
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
 const { editorial, sidebarHeading, controls } = hero
+const attributes = frame => Object.entries(frame).map(([name, value]) => `${name}="${escape(value)}"`).join(' ')
+const railFrame = attributes(hero.railFrame)
+const panelFrame = attributes(hero.panelFrame)
 const navGroup = (title, links) => '<div class="nav-group"><h3 class="' + sidebarHeading + '">' + escape(title) + '</h3>' + links + '</div>'
 const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
 
@@ -159,8 +164,7 @@ for (const page of pages) {
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
     if (page.file === 'home') {
-      article = article.replace('{{hero}}', () => hero.html)
-        .replace('{{guideCards}}', () => hero.guideCards(sections.map(item => ({ ...item, href: href(pagePath(item.entry)) }))))
+      article = article.replace('{{landing}}', () => hero.landing(sections.map(item => ({ ...item, href: href(pagePath(item.entry)) }))))
       await mkdir(output, { recursive: true })
       await writeFile(resolve(output, 'hero.css'), hero.css)
       await writeFile(resolve(output, 'appearance.css'), hero.appearance)
@@ -226,7 +230,14 @@ for (const page of pages) {
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
-  const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const rail = sections.map(s => {
+    const label = escape(s.label)
+    const caption = s.compactLabel
+      ? `<span class="rail-full">${label}</span><span class="rail-short">${escape(s.compactLabel)}</span>`
+      : label
+    const current = s.id === page.section ? ' class="selected" aria-current="location"' : ''
+    return `<a href="${href(pagePath(s.entry))}" aria-label="${label}"${current}>${icon(s.icon)}<span data-sidebar-rail-label>${caption}</span></a>`
+  }).join('')
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
@@ -248,8 +259,8 @@ for (const page of pages) {
   // Render after pairing so the source pre stays with its introduction. Keep search on plain code.
   if (page.path) content = content.replace(/<pre><code(?: class="language-([\w-]+)")?>([\s\S]*?)<\/code><\/pre>/g,
     (_, language, source) => editorial({ kind: 'code', language, html: decodeHTML(source) }))
-  const readerParts = { root, breadcrumbs, article: content, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
-  const values = { signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
+  const readerParts = { root, breadcrumbs, article: content, footerNotices, railFrame, rail, panelFrame, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
+  const values = { canonical: escape(canonical(page)), signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
     density: 'comfortable', searchConfig,
@@ -279,12 +290,25 @@ for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.
     await mkdir(directory, { recursive: true })
     await writeFile(resolve(directory, 'index.html'), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${escape(page.title)} · RedDB Docs</title>
-<meta name="robots" content="noindex"><link rel="canonical" href="https://docs.reddb.io/${page.path}/">
+<meta name="robots" content="noindex"><link rel="canonical" href="${escape(canonical(page))}">
 <script>location.replace(${JSON.stringify(to)} + location.search + location.hash)</script>
 <noscript><meta http-equiv="refresh" content="0; url=${to}"></noscript></head>
 <body><a href="${to}">${escape(page.title)}</a></body></html>`)
   }
 }
+
+// Generate discovery metadata from the same routes as the reader, excluding redirects.
+const locations = pages.map(page => `  <url><loc>${escape(canonical(page))}</loc></url>`)
+await writeFile(resolve(output, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${locations.join('\n')}
+</urlset>
+`)
+await writeFile(resolve(output, 'robots.txt'), `User-agent: *
+Allow: /
+
+Sitemap: ${docsOrigin}sitemap.xml
+`)
 
 await writeSearchIndex(searchPages.filter(page => page.fullText), output)
 if (hybrid) await buildHybridSearch(searchPages, output)
@@ -301,6 +325,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
+const syntax = []
 const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
   'search-headings.json', ...Object.keys(designSystemAssets).map(file => 'vendor/design-system/' + file)]
 for (const [source, prefix] of [
@@ -312,10 +337,15 @@ for (const [source, prefix] of [
     if (!entry.isFile() || entry.name.startsWith('flight-sample.rdb-')) continue
     const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
     // The Pages artifact excludes hidden files and directories.
-    if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
+    if (parts.some(part => part.startsWith('.'))) continue
+    const file = prefix + parts.join('/')
+    if (file.startsWith('browser/assets/syntax/')) syntax.push(file)
+    else assets.push(file)
   }
 }
-const sharedRevision = createHash('sha256').update(template)
+const syntaxWorker = await readFile(resolve(repo, 'packages/browser-example/src/syntax-worker.js'), 'utf8')
+syntax.sort()
+const sharedRevision = createHash('sha256').update(template).update(syntaxWorker).update(JSON.stringify(syntax))
 for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
 const restWorker = await readFile(resolve(repo, 'packages/browser-example/src/rest-worker.js'), 'utf8')
 for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
@@ -326,7 +356,8 @@ for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
   const revision = sharedRevision.copy().update(localApi)
   const pageFiles = [scope + 'index.html', entry]
   for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
-  await writeFile(resolve(output, scope, worker), localApi + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  const onDemand = syntaxWorker.replace('__SYNTAX_FILES__', JSON.stringify(syntax.map(file => root + file)))
+  await writeFile(resolve(output, scope, worker), localApi + '\n' + onDemand + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
     .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
     .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
 }

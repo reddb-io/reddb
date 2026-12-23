@@ -56,7 +56,7 @@ pub const COMPACT_PROJ_ROW_BYTES: usize = 64;
 pub const ROWS_PER_ELASTIC_TILE: usize = ELASTIC_TILE_BYTES / COMPACT_PROJ_ROW_BYTES;
 
 const _: () = assert!(std::mem::size_of::<CompactProjRow>() == COMPACT_PROJ_ROW_BYTES);
-const _: () = assert!(ELASTIC_TILE_BYTES % COMPACT_PROJ_ROW_BYTES == 0);
+const _: () = assert!(ELASTIC_TILE_BYTES.is_multiple_of(COMPACT_PROJ_ROW_BYTES));
 const _: () = assert!(ROWS_PER_ELASTIC_TILE == 1024);
 
 /// Default minimum repeat observations on the same `(collection, spec, cut)`
@@ -1847,8 +1847,8 @@ impl ElasticSqlProjectionCache {
                         return Ok(ElasticProjectionScanOutcome::Fallback);
                     };
                     let mut agg_f64 = [None; MAX_PROJECTED_AGG_SLOTS];
-                    for s in 0..agg_slots {
-                        agg_f64[s] = row.agg_as_f64(s);
+                    for (s, value) in agg_f64[..agg_slots].iter_mut().enumerate() {
+                        *value = row.agg_as_f64(s);
                     }
                     if !visit(ElasticProjectedRow {
                         entity_id: EntityId::new(row.entity_id),

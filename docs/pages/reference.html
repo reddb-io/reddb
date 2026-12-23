@@ -2,6 +2,8 @@
 <p data-lead>Look up the inputs, results and execution behavior of RedDB operations.</p>
 <h2 id="table-transactions">Table transactions</h2>
 <p><a href="{{page:transactions}}">Transactions</a> explains when a change becomes visible, how to commit it, and what you can still roll back.</p>
+<h2 id="known-issues">Before you delete or update rows</h2>
+<p>Some conditions can match the wrong rows in a <code>DELETE</code> or <code>UPDATE</code>, without an error. Compare yours with the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">known issues</a> first.</p>
 <h2 id="generated">Calculate a fare on read</h2>
 <p>Run this example in a fresh database. The default generates a monotonic version 7 UUID for each booking. A virtual column evaluates a pure expression when read, so the row stores the inputs and uses no extra space for the total. Use a stored column if you need to index the result.</p>
 <pre><code class="language-sql">CREATE TABLE bookings (

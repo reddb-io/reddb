@@ -1,10 +1,15 @@
-"""Measure published RedDB layers and run Trivy on each immutable platform image."""
+"""Measure published RedDB layers and run Trivy on each immutable platform image.
+
+Pass PLATFORM=FILE, such as linux/amd64=server.tar, to scan a local
+`docker buildx build --output type=docker,dest=FILE` archive with the same rule.
+"""
 
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 
 TRIVY = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 
@@ -27,7 +32,39 @@ def platforms(image):
     return targets
 
 
+def archive(target):
+    """Resolve PLATFORM=FILE and reject an unreadable file or another platform."""
+    platform, _, name = target.partition("=")
+    path = Path(name).resolve()
+    with tarfile.open(path) as tar:
+        (image,) = json.load(tar.extractfile("manifest.json"))
+        config = json.load(tar.extractfile(image["Config"]))
+    found = f"{config['os']}/{config['architecture']}"
+    if found != platform:
+        raise ValueError(f"{path} is {found}, expected {platform}")
+    return platform, path
+
+
+def scan(name, platform, source, ref=(), mounts=()):
+    print(f"Scanning {name} ({platform})", flush=True)
+    result = subprocess.run([
+        "docker", "run", "--rm", "-v", "reddb-trivy-cache:/root/.cache/trivy", *mounts,
+        TRIVY, "image", "--timeout", "15m", *source,
+        "--cache-backend", "memory", "--no-progress",
+        "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--exit-code", "1", *ref,
+    ])
+    return result.returncode != 0
+
+
 def check(images):
+    archives = [archive(image) for image in images if "=" in image]
+    images = [image for image in images if "=" not in image]
+    failed = False
+    for platform, path in archives:
+        failed |= scan(path.name, platform, ["--input", "/image.tar"], mounts=["-v", f"{path}:/image.tar:ro"])
+    if not images:
+        return int(failed)
+
     rows = [
         "| Image | Platform | Compressed layers (MiB) | Docker inspect (MiB) |",
         "| --- | --- | ---: | ---: |",
@@ -51,16 +88,8 @@ def check(images):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             summary.write(report)
 
-    failed = False
     for platform, ref in targets:
-        print(f"Scanning {ref} ({platform})", flush=True)
-        result = subprocess.run([
-            "docker", "run", "--rm", "-v", "reddb-trivy-cache:/root/.cache/trivy",
-            TRIVY, "image", "--timeout", "15m", "--image-src", "remote", "--platform", platform,
-            "--cache-backend", "memory", "--no-progress",
-            "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--exit-code", "1", ref,
-        ])
-        failed |= result.returncode != 0
+        failed |= scan(ref, platform, ["--image-src", "remote", "--platform", platform], ref=[ref])
     return int(failed)
 
 

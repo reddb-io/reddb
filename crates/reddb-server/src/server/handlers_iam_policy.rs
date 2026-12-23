@@ -331,10 +331,14 @@ impl RedDBServer {
             // can decide whether to attach allow policies and retry.
             return json_response(409, JsonValue::Object(envelope));
         }
-        if !dry_run {
-            store.set_enforcement_mode(parsed_mode);
+        let response = json_response(200, JsonValue::Object(envelope));
+        if dry_run {
+            return response;
         }
-        json_response(200, JsonValue::Object(envelope))
+        if let Err(error) = store.try_set_enforcement_mode(parsed_mode) {
+            return json_error(500, error.to_string());
+        }
+        self.warn_unsaved_accounts(response)
     }
 
     /// `DELETE /admin/policies/:id` — drop a policy.

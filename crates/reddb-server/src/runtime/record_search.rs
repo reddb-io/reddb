@@ -1,3 +1,4 @@
+use super::join_own_columns::{self, OwnColumn};
 use super::*;
 use crate::storage::query::unified::{
     sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
@@ -14,6 +15,7 @@ pub(super) use reddb_engine::query::records::{
     runtime_table_record_with_col_indices, set_runtime_entity_metadata,
 };
 use reddb_rql::sql_lowering::effective_table_projections;
+use std::rc::Rc;
 
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
     let prev_rcollection = record.get("rcollection").cloned();
@@ -231,10 +233,11 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     // the snapshot so worker threads see the same MVCC view instead of
     // defaulting to "no snapshot" (every row visible).
     let snapshot = capture_current_snapshot();
-    // `FROM any` must not surface system collections to a non-admin.
-    let hide_system = super::execution_context::system_collections_hidden_from_current_caller();
-    let readable =
-        |collection: &str| !hide_system || !super::impl_ddl::is_system_schema_name(collection);
+    // Each collection is read under the caller's own rights on it, as if the
+    // statement had named it. The scans below stay on this thread.
+    let runtime = super::execution_context::begin_universal_source_read().ok_or_else(|| {
+        RedDBError::Query("the universal source can only be read inside a statement".into())
+    })?;
     let budget_collections = (crate::runtime::function_budget::active()
         || db.store().config().resident_memory_bytes_max.is_some())
     .then(|| db.store().list_collections());
@@ -247,9 +250,9 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             None => Vec::new(),
         };
         for collection in collections {
-            if !readable(collection) {
+            let Some(reader) = runtime.universal_collection_reader(collection) else {
                 continue;
-            }
+            };
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
@@ -262,11 +265,17 @@ pub(super) fn scan_runtime_universal_source_records_limited(
                     if !db.entity_visible_at_read(collection, entity) {
                         return true;
                     }
-                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                    let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
                         store.as_ref(),
                         entity,
                     );
+                    if !reader.admits_entity(&mut hydrated) {
+                        return true;
+                    }
                     if let Some(mut record) = runtime_any_record_from_entity_ref(&hydrated) {
+                        if !reader.admits_columns(&record) {
+                            return true;
+                        }
                         crate::runtime::masking::mask_record_in_place(collection, &mut record);
                         set_source_collection(&mut record, collection);
                         records.push(record);
@@ -278,19 +287,32 @@ pub(super) fn scan_runtime_universal_source_records_limited(
         return Ok(records);
     }
 
+    let mut readers = HashMap::new();
     let records: Vec<UnifiedRecord> = db
         .store()
         .scan(snapshot.as_ref(), |_| true)
         .into_iter()
         .filter_map(|(collection, entity)| {
-            if !readable(&collection) || !db.entity_visible_at_read(&collection, &entity) {
+            let reader = readers
+                .entry(collection.clone())
+                .or_insert_with_key(|name| runtime.universal_collection_reader(name))
+                .as_ref()?;
+            if !db.entity_visible_at_read(&collection, &entity) {
                 return None;
             }
-            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+            let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
                 db.store().as_ref(),
                 &entity,
             );
-            let mut record = runtime_any_record_from_entity(hydrated)?;
+            if !reader.admits_entity(&mut hydrated) {
+                return None;
+            }
+            // The owned variant drops the row's column names, which column
+            // policies and masks need.
+            let mut record = runtime_any_record_from_entity_ref(&hydrated)?;
+            if !reader.admits_columns(&record) {
+                return None;
+            }
             crate::runtime::masking::mask_record_in_place(&collection, &mut record);
             set_source_collection(&mut record, &collection);
             Some(record)
@@ -562,10 +584,7 @@ pub(super) fn resolve_runtime_vector_source(
                 ))),
             }
         }
-        VectorSource::Text(text) => {
-            eprintln!("DEBUG resolve_runtime_vector_source Text({text:?})");
-            embed_runtime_vector_text(runtime, text)
-        }
+        VectorSource::Text(text) => embed_runtime_vector_text(runtime, text),
         VectorSource::Subquery(expr) => resolve_runtime_vector_subquery(runtime, expr.as_ref()),
     }
 }
@@ -1231,6 +1250,7 @@ pub(super) struct JoinRecordMerger<'a> {
     select_all_only: bool,
     prefixed_cache: HashMap<Arc<str>, Arc<str>>,
     columnar_plan: Option<ColumnarJoinPlan>,
+    own: Rc<[OwnColumn]>,
 }
 
 struct ColumnarJoinPlan {
@@ -1256,6 +1276,7 @@ impl<'a> JoinRecordMerger<'a> {
             select_all_only,
             prefixed_cache: HashMap::new(),
             columnar_plan: None,
+            own: join_own_columns::current(),
         }
     }
 
@@ -1340,7 +1361,7 @@ impl<'a> JoinRecordMerger<'a> {
         left: Option<&UnifiedRecord>,
         right: Option<&UnifiedRecord>,
     ) -> UnifiedRecord {
-        if self.select_all_only {
+        if self.select_all_only && self.own.is_empty() {
             if let (Some(l), Some(r)) = (left, right) {
                 if Self::can_use_columnar(l) && Self::can_use_columnar(r) {
                     let l_ptr = (l.columns().as_ptr(), l.columns().len());
@@ -1409,6 +1430,10 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 }
             }
+            for (name, value) in join_own_columns::named(&self.own, self.left_table_alias, &merged)
+            {
+                merged.set(&name, value);
+            }
         } else if !self.left_table_alias.is_empty() {
             merged.set(
                 &format!("{JOIN_ABSENT_RELATION}{}", self.left_table_alias),
@@ -1431,6 +1456,11 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 } else {
                     merged.set_arc(Arc::clone(key), value.clone());
+                }
+            }
+            if let Some(prefix) = self.right_prefix {
+                for (name, value) in join_own_columns::named(&self.own, prefix, right_record) {
+                    merged.set(&name, value);
                 }
             }
 

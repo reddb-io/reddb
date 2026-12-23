@@ -7,14 +7,17 @@ Grab-bag of PG-compatible commands that don't fit other doc pages:
 
 ### VACUUM
 
-Triggers segment/page flush + planner stats refresh. Optional
-`FULL` rewrites entities into compacted segments; without `FULL` the
-command reclaims tombstoned tuples but keeps the segment layout.
+Removes old row versions that no running transaction needs, and refreshes
+the planner statistics. `FULL` also compacts the stored data.
+
+A standalone server removes old row versions by itself, a little at a time,
+unless `runtime.mvcc.autovacuum.enabled` is `false`. So it doesn't need this
+command as a routine step. A primary or a replica doesn't remove them by itself.
 
 ```sql
 VACUUM;             -- every collection
 VACUUM users;        -- just users
-VACUUM FULL users;   -- aggressive rewrite
+VACUUM FULL users;   -- also compact the stored data
 ```
 
 ### ANALYZE
@@ -27,8 +30,6 @@ whenever you notice plan regressions.
 ANALYZE;             -- every collection
 ANALYZE users;        -- just users
 ```
-
-Both commands are idempotent and safe to run during live traffic.
 
 ## Schemas
 
@@ -53,23 +54,23 @@ restart.
 
 ## Sequences
 
-Persistent monotonic counters. Values backed by atomic increments
-on `red.config`.
-
 ```sql
 CREATE SEQUENCE order_id_seq START 1000 INCREMENT 1;
 CREATE SEQUENCE IF NOT EXISTS invoice_seq;
-
--- allocate next value
-INSERT INTO orders (id, ...) VALUES (nextval('order_id_seq'), ...);
-
--- read last-allocated without advancing
-SELECT currval('order_id_seq');
 
 DROP SEQUENCE order_id_seq;
 ```
 
 Defaults when omitted: `START 1`, `INCREMENT 1`.
+
+**Reading numbers from a sequence with `nextval` and `currval` is not available yet.** To number
+rows, use a `SERIAL` column:
+
+```sql
+CREATE TABLE invoices (id SERIAL PRIMARY KEY, customer TEXT);
+INSERT INTO invoices (customer) VALUES ('Ana'), ('Bia') RETURNING id;
+-- 1, 2
+```
 
 ## JSON functions
 
@@ -102,43 +103,26 @@ Paths follow the JSONPath subset documented in the DSL reference:
 
 ## CSV Import / COPY
 
-### COPY FROM
+> [!WARNING]
+> **Don't use `COPY ... FROM '<file>'` for now.** It can store wrong values, and it skips
+> `UNIQUE`, `PRIMARY KEY`, `NOT NULL` and `DEFAULT`. See the [known issue](../reference/limitations.md#known-issues).
 
-PG-compatible `COPY` statement. Bulk-insert fast path — parses the
-file in the server process and pushes rows through the batched
-mutation engine.
+**Load a CSV file with [this script](../api/ingest.md#a-csv-file).** It sends the rows over HTTP,
+so it also works from another computer.
 
-```sql
-COPY users FROM '/imports/users.csv' WITH (
-  DELIMITER ',',
-  HEADER true
-);
-
-COPY sales FROM '/tmp/q1.psv' WITH (
-  DELIMITER '|',
-  QUOTE '"',
-  HEADER false
-);
-```
-
-Column order in the file must match the table's column order (or a
-`column_list` parenthesised after the table name):
+A PostgreSQL client can also send the file. This way uses the rules and the types of the table:
 
 ```sql
-COPY users (email, id, created_at) FROM '/imports/out-of-order.csv'
-  WITH (HEADER true);
+COPY users (id, name, email) FROM STDIN WITH (FORMAT csv, HEADER true);
 ```
 
-### CLI alternative
+- Always write the names of the columns, in the order of the file.
+- Send at most 10,000 rows at once.
+- Don't use it in a [cluster](../reference/limitations.md#known-issues).
 
-For remote files or scripted pipelines:
-
-```bash
-red import csv \
-  --table  users \
-  --file   /imports/users.csv \
-  --header
-```
+**Set `REDDB_COPY_IMPORT_ROOT` to an empty folder on every server.** Without it, an admin without
+a tenant can read any file that the server can read with `COPY ... FROM '<file>'`, including
+files with passwords.
 
 ## Session functions (quick reference)
 

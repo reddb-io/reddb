@@ -17,6 +17,12 @@ impl RedDBRuntime {
         name: &str,
         default_ttl_ms: Option<u64>,
     ) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return Err(RedDBError::InvalidOperation(
+                "this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query".to_string(),
+            ));
+        }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
             description: None,
@@ -30,6 +36,7 @@ impl RedDBRuntime {
         if crate::runtime::is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.refuse_name_of_a_view(name)?;
         self.db()
             .store()
             .create_collection(name)
@@ -40,7 +47,8 @@ impl RedDBRuntime {
         }
         self.db()
             .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.publish_definition(name)
     }
 
     /// Run `DROP COLLECTION` for a collection of any model, so authorization,
@@ -58,7 +66,7 @@ impl RedDBRuntime {
                 "collection name cannot be used in DROP COLLECTION".to_string(),
             ));
         }
-        self.execute_query(&statement)?;
+        self.execute_client_query(&statement)?;
         self.db().clear_collection_default_ttl_ms(name);
         self.db()
             .persist_metadata()
@@ -67,14 +75,14 @@ impl RedDBRuntime {
 
     /// Index maintenance alters the collection. Without a name it covers every
     /// collection, so the caller needs the privilege on all of them.
-    /// `red.config` exists in every database and nobody holds DDL privileges
-    /// on it through a policy, so it does not decide that case.
+    /// The system collections exist in every database and nobody may alter
+    /// them, so they do not decide that case.
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
         let collections = match collection {
             Some(collection) => vec![collection.to_string()],
             None => {
                 let mut collections = self.db().collections();
-                collections.retain(|name| !crate::runtime::impl_kv::is_red_config_name(name));
+                collections.retain(|name| !crate::runtime::is_system_schema_name(name));
                 collections
             }
         };

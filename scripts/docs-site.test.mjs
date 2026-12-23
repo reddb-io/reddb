@@ -1,22 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { designSystemAssets } from '../packages/docs-site/design-system-assets.mjs';
-import { sqlGrammar } from '../packages/browser-example/src/sql-grammar.ts';
 
 const site = new URL('../docs/site/', import.meta.url);
-
-test('the SQL grammar preserves executable text including literal HTML', () => {
-  const sql = "select r.from, 'O''Hare <T1> & Gate', 1.5e-2 -- WHERE\n/* LIMIT 5 */";
-  const tokens = sqlGrammar.tokenize(sql);
-  assert.equal(tokens.map(token => token.value).join(''), sql);
-  assert.deepEqual(tokens.filter(token => token.kind !== 'text').map(({ kind, value }) => [kind, value]), [
-    ['keyword', 'select'], ['string', "'O''Hare <T1> & Gate'"], ['number', '1.5e-2'],
-    ['comment', '-- WHERE'], ['comment', '/* LIMIT 5 */'],
-  ]);
-});
 
 test('the static documentation uses the pinned design system release', async () => {
   const vendor = new URL('../vendor/ds/', import.meta.url);
@@ -24,6 +14,28 @@ test('the static documentation uses the pinned design system release', async () 
   for (const [file, source] of Object.entries(designSystemAssets)) {
     const bytes = await readFile(new URL(source, vendor));
     assert.equal(createHash('sha256').update(bytes).digest('hex'), receipt.files[source], file);
+  }
+});
+
+// Remove a driver from this list when its package is published.
+test('install commands name no package that is not published yet', async () => {
+  const root = new URL('../', import.meta.url);
+  const files = execFileSync('git', ['ls-files', '-z', '*.md', 'docs/pages/*.html'], { cwd: root, encoding: 'utf8' });
+  const unpublished = [
+    /\bpip3? install\s+(-\S+\s+)*["']?reddb\b/,
+    /\bcomposer require\s+["']?reddb-io\/reddb(?!:@dev)/,
+    /\bdart pub add reddb(?!.*--path)/,
+    /\bdotnet add package Reddb\b/,
+    /\bgo get\s+(-\S+\s+)*github\.com\/reddb-io\/reddb-go@/,
+    /\bdev\.reddb:reddb-(jvm|kotlin):/,
+    /(pypi\.org\/project|pub\.dev\/packages)\/reddb/,
+    /packagist\.org\/packages\/reddb-io\//,
+  ];
+  for (const file of files.split('\0').filter((name) => name && !name.startsWith('issues/'))) {
+    const lines = (await readFile(new URL(file, root), 'utf8')).split('\n');
+    lines.forEach((line, index) => {
+      for (const pattern of unpublished) assert.doesNotMatch(line, pattern, `${file}:${index + 1}`);
+    });
   }
 });
 

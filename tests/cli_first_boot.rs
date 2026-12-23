@@ -583,9 +583,20 @@ fn server_help_documents_first_boot_flags_and_idempotency() {
 /// over the hermetic baseline. Used to reproduce the release Docker
 /// image's baked-in env defaults (e.g. `REDDB_WIRE_BIND_ADDR`).
 fn spawn_server_with_envs(args: &[&str], stderr_path: &Path, envs: &[(&str, &str)]) -> ServerChild {
+    spawn_server_in(Path::new("."), args, stderr_path, envs)
+}
+
+/// [`spawn_server_with_envs`] with `folder` as the server's current folder.
+fn spawn_server_in(
+    folder: &Path,
+    args: &[&str],
+    stderr_path: &Path,
+    envs: &[(&str, &str)],
+) -> ServerChild {
     let stderr_file = File::create(stderr_path).expect("create stderr file");
     let mut cmd = Command::new(red_binary());
-    cmd.args(args)
+    cmd.current_dir(folder)
+        .args(args)
         .env_remove("REDDB_CERTIFICATE")
         .env_remove("REDDB_USERNAME")
         .env_remove("REDDB_PASSWORD")
@@ -1008,6 +1019,52 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
     );
 }
 
+/// A database can be named without a folder (B-303): the server creates it in
+/// the current folder, saves it there and opens it again.
+#[test]
+fn server_accepts_a_database_file_name_without_a_folder() {
+    let dir = support::temp_data_dir("bare-file-name");
+    for boot in 1..=2 {
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let args = [
+            "server",
+            "--path",
+            "data.rdb",
+            "--no-log-file",
+            "--http",
+            "--http-bind",
+            &http_addr,
+        ];
+        let stderr_path = dir.join(format!("boot-{boot}.stderr"));
+        let mut server = spawn_server_in(&dir, &args, &stderr_path, &[]);
+        assert!(
+            wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+            "boot {boot} must serve; stderr:\n{}",
+            server.stderr()
+        );
+        assert!(dir.join("data.rdb").is_file());
+
+        let run = |sql: &str| {
+            let body = serde_json::json!({ "query": sql }).to_string();
+            let (status, text) = http_post(&http_addr, "/query", None, &body);
+            assert_eq!(status, 200, "boot {boot}, {sql}: {text}");
+            text
+        };
+        if boot == 1 {
+            run("CREATE TABLE notes (id INTEGER)");
+        }
+        run(&format!("INSERT INTO notes (id) VALUES ({boot})"));
+        let count = run("SELECT COUNT(*) AS total FROM notes");
+        let count: serde_json::Value = serde_json::from_str(&count).expect("json answer");
+        assert_eq!(
+            count["result"]["records"][0]["values"]["total"], boot,
+            "{count}"
+        );
+        let (status, text) = http_post(&http_addr, "/checkpoint", None, "");
+        assert_eq!(status, 200, "boot {boot}: {text}");
+    }
+}
+
 /// Issue #2055 (acceptance) — the HTTP-only path must record the wire
 /// transport in `TransportReadiness`, the same `active("wire", …)` state the
 /// dual shape records, so the HTTP `/health` snapshot enumerates it
@@ -1193,7 +1250,11 @@ fn http_post(addr: &str, path: &str, token: Option<&str>, body: &str) -> (u16, S
 }
 
 fn customer_login(addr: &str) -> String {
-    let body = format!(r#"{{"username":"admin","password":"{CUSTOMER_PASSWORD}"}}"#);
+    login(addr, "admin", CUSTOMER_PASSWORD)
+}
+
+fn login(addr: &str, username: &str, password: &str) -> String {
+    let body = serde_json::json!({ "username": username, "password": password }).to_string();
     let (status, text) = http_post(addr, "/auth/login", None, &body);
     assert_eq!(status, 200, "login: {text}");
     let value: serde_json::Value = serde_json::from_str(&text).expect("login json");
@@ -1368,4 +1429,210 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
         rows.contains("kept-across-restart"),
         "reopened store must keep its data; got {rows}"
     );
+}
+
+/// Each of these ways to create the first admin gives it the same rights: before
+/// and after the first `GRANT`, after `REVOKE`, and after a restart. Until the
+/// first `GRANT`, other users keep the access of their role.
+#[test]
+fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
+    const PASSWORD: &str = "first-admin-secret";
+
+    for way in ["http", "env", "production"] {
+        let dir = support::temp_data_dir(&format!("first-admin-{way}"));
+        let db_path = dir.join("data.rdb");
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let mut args = vec![
+            "server",
+            "--path",
+            db_path.to_str().unwrap(),
+            "--http",
+            "--http-bind",
+            &http_addr,
+        ];
+        let mut envs = vec![
+            ("REDDB_VAULT", "true"),
+            ("REDDB_REQUIRE_AUTH", "true"),
+            ("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE),
+        ];
+        if way == "http" {
+            args.extend(["--storage-packaging", "operational-directory"]);
+        } else {
+            envs.extend([("REDDB_USERNAME", "root"), ("REDDB_PASSWORD", PASSWORD)]);
+        }
+        if way == "production" {
+            envs.push(("REDDB_BOOTSTRAP_PRESET", "production"));
+        }
+        let boot = |name: &str| {
+            let mut server = spawn_server_with_envs(&args, &dir.join(name), &envs);
+            assert!(
+                wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+                "{way} {name}: must serve; stderr:\n{}",
+                server.stderr()
+            );
+            server
+        };
+        let run = |token: &str, sql: &str| {
+            let body = serde_json::json!({ "query": sql }).to_string();
+            http_post(&http_addr, "/query", Some(token), &body)
+        };
+        let check_admin = |step: &str| {
+            let token = login(&http_addr, "root", PASSWORD);
+            for sql in [
+                "INSERT INTO items (id) VALUES (1)".to_string(),
+                "SELECT id FROM items".to_string(),
+                format!("CREATE TABLE t_{step} (id INTEGER)"),
+                "SET CONFIG runtime.result_cache.enabled = false".to_string(),
+                "SHOW POLICIES".to_string(),
+            ] {
+                let (status, text) = run(&token, &sql);
+                assert_eq!(status, 200, "{way} {step}: {sql}: {text}");
+            }
+        };
+        let writer_may_insert = || {
+            let token = login(&http_addr, "writer", PASSWORD);
+            run(&token, "INSERT INTO items (id) VALUES (2)").0 == 200
+        };
+
+        let server = boot("first.stderr");
+        if way == "http" {
+            let body = serde_json::json!({ "username": "root", "password": PASSWORD }).to_string();
+            let (status, text) = http_post(&http_addr, "/auth/bootstrap", None, &body);
+            assert_eq!(status, 200, "{text}");
+        }
+        let token = login(&http_addr, "root", PASSWORD);
+        let body =
+            serde_json::json!({ "username": "writer", "password": PASSWORD, "role": "write" });
+        let (status, text) = http_post(&http_addr, "/auth/users", Some(&token), &body.to_string());
+        assert_eq!(status, 201, "{way}: {text}");
+        query(&http_addr, &token, "CREATE TABLE items (id INTEGER)");
+        check_admin("created");
+        // The production preset checks policies from the start.
+        let role_decides = way != "production";
+        assert_eq!(writer_may_insert(), role_decides, "{way}: first start");
+        drop(server);
+
+        let server = boot("second.stderr");
+        check_admin("restarted");
+        assert_eq!(writer_may_insert(), role_decides, "{way}: restart");
+        let token = login(&http_addr, "root", PASSWORD);
+        query(&http_addr, &token, "GRANT SELECT ON TABLE items TO writer");
+        check_admin("granted");
+        assert!(!writer_may_insert(), "{way}: only SELECT was granted");
+        query(
+            &http_addr,
+            &token,
+            "REVOKE SELECT ON TABLE items FROM writer",
+        );
+        check_admin("revoked");
+        drop(server);
+
+        let _server = boot("third.stderr");
+        check_admin("restarted_again");
+    }
+}
+
+/// A server with login off still accepts new accounts, so it must say that they
+/// are lost. It has nothing to warn about before that.
+#[test]
+fn server_with_login_off_warns_when_an_account_is_created() {
+    const WARNING: &str = "the vault is off, so users, passwords";
+    let dir = support::temp_data_dir("unsaved-accounts-login-off");
+    let db_path = dir.join("data.rdb").display().to_string();
+    let http_addr = format!("127.0.0.1:{}", free_port());
+    let args = [
+        "server",
+        "--path",
+        &db_path,
+        "--no-log-file",
+        "--http",
+        "--http-bind",
+        &http_addr,
+    ];
+    let mut server =
+        spawn_server_with_envs(&args, &dir.join("server.stderr"), &[("RUST_LOG", "warn")]);
+    assert!(
+        wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+        "server must serve; stderr:\n{}",
+        server.stderr()
+    );
+    assert!(!server.stderr().contains(WARNING), "{}", server.stderr());
+
+    let ann = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
+    let (status, text) = http_post(&http_addr, "/auth/users", None, ann);
+    assert_eq!(status, 201, "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("json answer");
+    let warning = answer["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(WARNING), "{text}");
+    assert!(
+        wait_for_stderr_contains(&mut server, WARNING, Duration::from_secs(10)),
+        "the log must have the warning too; stderr:\n{}",
+        server.stderr()
+    );
+}
+
+/// With login on and no vault, accounts exist only in memory. The server says
+/// so at startup and when an account changes, and stops once the vault is on.
+#[test]
+fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
+    const WARNING: &str = "the vault is off, so users, passwords";
+    const ANN: &str = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
+    let dir = support::temp_data_dir("unsaved-accounts");
+    let db_path = dir.join("data.rdb").display().to_string();
+
+    for (boot, vault) in [false, true, true].into_iter().enumerate() {
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let mut args = vec!["server", "--path", &db_path, "--no-log-file"];
+        args.extend(["--http", "--http-bind", &http_addr]);
+        let mut envs = vec![
+            ("REDDB_REQUIRE_AUTH", "true"),
+            ("REDDB_USERNAME", "admin"),
+            ("REDDB_PASSWORD", CUSTOMER_PASSWORD),
+            ("RUST_LOG", "warn"),
+        ];
+        if vault {
+            args.extend(["--vault", "true"]);
+            envs.push(("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE));
+        }
+        let stderr_path = dir.join(format!("boot-{boot}.stderr"));
+        let mut server = spawn_server_with_envs(&args, &stderr_path, &envs);
+        assert!(
+            wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+            "boot {boot} must serve; stderr:
+{}",
+            server.stderr()
+        );
+        if !vault {
+            assert!(
+                wait_for_stderr_contains(&mut server, WARNING, Duration::from_secs(10)),
+                "boot {boot} must warn at startup; stderr:
+{}",
+                server.stderr()
+            );
+        }
+
+        // Only the vault keeps the account that the previous boot created.
+        let (status, text) = http_post(&http_addr, "/auth/login", None, ANN);
+        assert_eq!(status == 200, boot == 2, "boot {boot}: {status} {text}");
+
+        if boot < 2 {
+            let admin = customer_login(&http_addr);
+            let (status, text) = http_post(&http_addr, "/auth/users", Some(&admin), ANN);
+            assert_eq!(status, 201, "boot {boot}: {text}");
+            let sql = query(&http_addr, &admin, "CREATE USER bob PASSWORD 'bob-secret'");
+            for (answer, field) in [(&text, "warning"), (&sql, "notice")] {
+                let json: serde_json::Value = serde_json::from_str(answer).expect("json answer");
+                let shown = json[field].as_str().is_some_and(|it| it.contains(WARNING));
+                assert_eq!(shown, !vault, "boot {boot}, `{field}`: {answer}");
+            }
+        }
+        if vault {
+            assert!(
+                !server.stderr().contains(WARNING),
+                "boot {boot} saves accounts, so it must not warn; stderr:
+{}",
+                server.stderr()
+            );
+        }
+    }
 }

@@ -52,16 +52,18 @@ error line. A trailing summary compares gaps.
 
 The RedDB image ships with "opinionated but safe" defaults. Every
 Tier A config matrix key self-heals on first boot — see
-[`config-matrix.md`](./config-matrix.md) when it lands. Operators
+[`config_matrix.rs`](../../../crates/reddb-server/src/runtime/config_matrix.rs). Operators
 override knobs via:
 
 ### Environment variables
 
-Map: `REDDB_<matrix_key_with_dots_as_underscores_uppercase>`.
+Map: `REDDB_<matrix_key_with_dots_as_underscores_uppercase>`. The durability is an
+exception: use `REDDB_DURABILITY`. `REDDB_DURABILITY_MODE` has no effect; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ```bash
-# Durability: sync (default) vs async
-docker run -e REDDB_DURABILITY_MODE=async reddb:latest server
+# Durability: sync (default) vs async. With async, a crash can lose confirmed rows
+docker run -e REDDB_DURABILITY=async reddb:latest server
 
 # Fast-swap per-collection locking off (emergency rollback to
 # the pre-Phase-1 global-mutex behaviour)
@@ -76,33 +78,16 @@ Env vars are in-memory only — re-read every boot, never written to
 
 ### Mounted config file
 
-Drop a JSON object at `/etc/reddb/config.json` (override path via
-`REDDB_CONFIG_FILE=…`). Keys land in `red.config` with
-write-if-absent semantics, so a later `SET CONFIG` by the user always
-wins and the matrix's Tier A self-heal isn't overwritten.
-
-```json
-{
-  "durability": { "mode": "sync" },
-  "storage": {
-    "wal": { "max_interval_ms": 10, "min_batch_size": 4 },
-    "bgwriter": { "delay_ms": 200 },
-    "bulk_insert": { "max_buffered_rows": 2000 }
-  }
-}
-```
-
-```bash
-docker run -v $(pwd)/my-config.json:/etc/reddb/config.json reddb:latest
-```
-
-Missing file = silent no-op. Malformed file logs a warning and is
-ignored; boot never fails on a bad overlay file.
+Don't use the file `/etc/reddb/config.json` for the settings on this page. A new database stores
+its own defaults for them at its first start, and the file doesn't replace a stored value. See
+[Known Issues](../reference/limitations.md#known-issues).
 
 ### SET CONFIG at runtime
 
 The classic path — writes directly into `red.config`, persists across
-restarts, lowest priority vs env but higher than matrix default:
+restarts, lowest priority vs env but higher than matrix default. `durability.mode` is
+an exception: don't change it this way, because
+[confirmed rows can be lost](../reference/limitations.md#known-issues).
 
 ```sql
 SET CONFIG storage.bulk_insert.max_buffered_rows = 2000;
@@ -114,10 +99,9 @@ SHOW CONFIG storage.bulk_insert.max_buffered_rows;
 Highest wins:
 
 1. `REDDB_<KEY>` env var (in-memory, per-boot)
-2. `/etc/reddb/config.json` file overlay (persisted via
-   write-if-absent)
-3. `SET CONFIG` persisted value
-4. Matrix default (Tier A self-heals on boot, Tier B in-memory default)
+2. Stored value: `SET CONFIG`, or the default that the database stored at its first start
+3. `/etc/reddb/config.json`, only for a setting that isn't stored yet
+4. Built-in default
 
 ## Baseline reference
 

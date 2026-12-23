@@ -2,10 +2,12 @@
   Rendered long-form HTML — CommonMark and GFM — on the Theme's type roles.
   It styles its children from the outside, so a Markdown
   renderer's output (or `{@html}` the caller has sanitised) reads as a document.
+  `ProseHtml` takes that output as a string and highlights its code.
 -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { checkStyles } from "./core/development";
   import { prose, type ProseElement, type ProseMeasure } from "./prose.variants";
 
   interface Props extends Omit<HTMLAttributes<HTMLElement>, "class"> {
@@ -29,10 +31,15 @@
     children,
     ...rest
   }: Props = $props();
+
+  let element = $state<HTMLElement>();
+
+  $effect(() => checkStyles("Prose", element));
 </script>
 
 <svelte:element
   this={as}
+  bind:this={element}
   {...rest}
   data-prose
   data-prose-measure={measure}

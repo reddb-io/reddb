@@ -128,6 +128,17 @@ pub trait ForeignDataWrapper: Send + Sync {
         Ok(None)
     }
 
+    /// Validate a foreign table's options, merged like the ones for `scan`,
+    /// when it is created. `scan` still has to apply every rule itself: the
+    /// data source can change in between.
+    fn validate_table(
+        &self,
+        _server_state: Option<&Arc<dyn WrapperState>>,
+        _table_options: &FdwOptions,
+    ) -> Result<(), FdwError> {
+        Ok(())
+    }
+
     /// Stream rows from the foreign table. `table_options` merges the
     /// server's options with the table's options (table takes priority
     /// on conflicts). `filter` is opaque to the wrapper unless it
@@ -247,13 +258,13 @@ impl ForeignTableRegistry {
     }
 
     pub fn create_foreign_table(&self, table: ForeignTable) -> Result<(), FdwError> {
-        // Validate server exists.
-        if !self.servers.read().contains_key(&table.server_name) {
-            return Err(FdwError::NotFound(format!(
-                "server '{}'",
-                table.server_name
-            )));
-        }
+        let server = self
+            .server(&table.server_name)
+            .ok_or_else(|| FdwError::NotFound(format!("server '{}'", table.server_name)))?;
+        server.wrapper.validate_table(
+            server.wrapper_state.as_ref(),
+            &merged_options(&server, &table),
+        )?;
         self.tables.write().insert(table.name.clone(), table);
         Ok(())
     }
@@ -284,13 +295,10 @@ impl ForeignTableRegistry {
             .server(&table.server_name)
             .ok_or_else(|| FdwError::NotFound(format!("server '{}'", table.server_name)))?;
 
-        // Merge server options with table options (table wins).
-        let mut merged = server.options.clone();
-        for (k, v) in &table.options.values {
-            merged.values.insert(k.clone(), v.clone());
-        }
-
-        server.wrapper.scan(server.wrapper_state.as_ref(), &merged)
+        server.wrapper.scan(
+            server.wrapper_state.as_ref(),
+            &merged_options(&server, &table),
+        )
     }
 
     pub fn list_servers(&self) -> Vec<String> {
@@ -300,6 +308,15 @@ impl ForeignTableRegistry {
     pub fn list_foreign_tables(&self) -> Vec<String> {
         self.tables.read().keys().cloned().collect()
     }
+}
+
+/// Server options with the table's on top (table wins).
+fn merged_options(server: &ForeignServer, table: &ForeignTable) -> FdwOptions {
+    let mut merged = server.options.clone();
+    for (k, v) in &table.options.values {
+        merged.values.insert(k.clone(), v.clone());
+    }
+    merged
 }
 
 impl Default for ForeignTableRegistry {
@@ -345,13 +362,13 @@ mod tests {
     #[test]
     fn drop_server_cascades_tables() {
         let reg = ForeignTableRegistry::with_builtins();
-        reg.create_server("s1", "csv", FdwOptions::new())
+        reg.create_server("s1", "csv", FdwOptions::new().with("base_path", "/tmp"))
             .expect("server create");
         reg.create_foreign_table(ForeignTable {
             name: "t1".to_string(),
             server_name: "s1".to_string(),
             columns: Vec::new(),
-            options: FdwOptions::new(),
+            options: FdwOptions::new().with("path", "t1.csv"),
         })
         .expect("table create");
         assert!(reg.is_foreign_table("t1"));

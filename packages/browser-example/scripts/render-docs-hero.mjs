@@ -12,16 +12,15 @@ export async function renderDocsHero(props) {
     server: { middlewareMode: true, hmr: false, watch: null },
   })
   try {
-    const { default: Hero } = await server.ssrLoadModule('/src/DocsHero.svelte')
-    const { default: GuideCards } = await server.ssrLoadModule('/src/DocsGuideCards.svelte')
+    const { default: Landing } = await server.ssrLoadModule('/src/DocsLanding.svelte')
     const { default: Editorial } = await server.ssrLoadModule('/src/DocsEditorial.svelte')
-    const { sidebarNavigation } = await server.ssrLoadModule('@reddb-io/design-system/app/recipes')
+    const { sidebarNavigation, sidebarPanelFrame, sidebarRailFrame } = await server.ssrLoadModule('@reddb-io/design-system/app/recipes')
     const { Breadcrumbs, SkipLink } = await server.ssrLoadModule('@reddb-io/design-system/base')
     const { button, input, label, select } = await server.ssrLoadModule('@reddb-io/design-system/base/recipes')
     const { render } = await server.ssrLoadModule('svelte/server')
     const { default: css } = await server.ssrLoadModule('/src/docs-hero.css?inline')
     const { default: appearance } = await server.ssrLoadModule('/src/docs-appearance.css?inline')
-    const guideCards = items => render(GuideCards, { props: { items } }).body
+    const landing = items => render(Landing, { props: { ...props, items } }).body
     const editorial = props => render(Editorial, { props }).body
     const breadcrumbs = items => render(Breadcrumbs, { props: { items, overflow: 'wrap' } }).body
     const skipLink = render(SkipLink, { props: { href: '#content' } }).body
@@ -31,7 +30,9 @@ export async function renderDocsHero(props) {
       button: button({ size: 'sm' }), input: input({ size: 'sm' }),
       select: select({ size: 'sm' }), label: label(),
     }
-    return { html: render(Hero, { props }).body, css, appearance, guideCards, editorial, breadcrumbs, skipLink, controls,
+    return { landing, css, appearance, editorial, breadcrumbs, skipLink, controls,
+      railFrame: sidebarRailFrame({ showLabels: true }),
+      panelFrame: sidebarPanelFrame({ theme: 'application' }),
       sidebarHeading: sidebarNavigation().heading() }
   } finally {
     await server.close()

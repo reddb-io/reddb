@@ -414,9 +414,10 @@ async fn loopback_redwire_upgrade(
                 // `file://` — RedWire over the in-process embedded engine.
                 BridgeBackend::Embedded(server) => {
                     if let Some(token) = injected_token.as_deref().map(String::as_str) {
-                        run_injected_ws_session(socket, (**server).clone(), token).await;
+                        run_injected_ws_session(socket, (**server).clone(), token, Some(peer.ip()))
+                            .await;
                     } else {
-                        run_ws_session(socket, (**server).clone()).await;
+                        run_ws_session(socket, (**server).clone(), Some(peer.ip())).await;
                     }
                 }
                 // `red://` / `reds://` — relay to a remote RedWire instance.

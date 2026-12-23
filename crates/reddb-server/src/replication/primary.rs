@@ -510,6 +510,9 @@ struct LogicalWalSpoolState {
     /// True when buffered (outbox-backed) bytes have been written to `writer`
     /// without a subsequent `sync_data()` barrier.
     dirty: bool,
+    /// A write failed, so the file can end with a part of a record. Readers
+    /// stop there, and nothing may be written behind it.
+    cut_before_append: bool,
 }
 
 impl LogicalWalSpoolState {
@@ -584,6 +587,7 @@ impl LogicalWalSpool {
                 record_count,
                 writer: None,
                 dirty: false,
+                cut_before_append: false,
             }),
         })
     }
@@ -593,6 +597,14 @@ impl LogicalWalSpool {
         state: &'a mut LogicalWalSpoolState,
     ) -> io::Result<&'a mut File> {
         if state.writer.is_none() {
+            if state.cut_before_append {
+                // Windows refuses to shorten a file through an append handle.
+                let file = OpenOptions::new().write(true).open(path)?;
+                if file.metadata()?.len() > state.write_offset {
+                    file.set_len(state.write_offset)?;
+                }
+                state.cut_before_append = false;
+            }
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             state.writer = Some(file);
         }
@@ -605,10 +617,14 @@ impl LogicalWalSpool {
     /// Flush any buffered (outbox-backed) bytes to disk via `sync_data()`.
     pub fn sync_data(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sync_written(&self.path, &mut state)
+    }
+
+    /// A failed write drops the handle, but earlier records can still wait for
+    /// their sync. A new handle also syncs what the old one has written.
+    fn sync_written(path: &Path, state: &mut LogicalWalSpoolState) -> io::Result<()> {
         if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                file.sync_data()?;
-            }
+            Self::ensure_writer(path, state)?.sync_data()?;
             state.dirty = false;
         }
         Ok(())
@@ -618,13 +634,12 @@ impl LogicalWalSpool {
     /// file renames on Windows).
     pub fn close_writer(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                let _ = file.sync_data();
-            }
-            state.dirty = false;
-        }
+        let _ = Self::sync_written(&self.path, &mut state);
+        state.dirty = false;
         state.writer = None;
+        // A later promotion opens and repairs the file itself. This offset is
+        // then out of date and must not shorten the file any more.
+        state.cut_before_append = false;
     }
 
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
@@ -697,7 +712,7 @@ impl LogicalWalSpool {
             };
             if let Err(err) = write_result {
                 state.writer = None;
-                state.dirty = false;
+                state.cut_before_append = true;
                 return Err(err);
             }
             state.dirty = !sync;
@@ -724,7 +739,7 @@ impl LogicalWalSpool {
         };
         if let Err(err) = write_result {
             state.writer = None;
-            state.dirty = false;
+            state.cut_before_append = true;
             return Err(err);
         }
         state.dirty = !sync;
@@ -788,6 +803,7 @@ impl LogicalWalSpool {
         };
         if let Err(err) = write_result {
             state.writer = None;
+            state.cut_before_append = true;
             return Err(err);
         }
 
@@ -878,12 +894,7 @@ impl LogicalWalSpool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Drop any cached append handle before renaming over `self.path`
         // (required on Windows to avoid sharing violations).
-        if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                file.sync_data()?;
-            }
-            state.dirty = false;
-        }
+        Self::sync_written(&self.path, &mut state)?;
         state.writer = None;
         let previous_lsn = state.current_lsn;
         let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
@@ -1052,6 +1063,16 @@ pub struct PrimaryReplication {
     /// are NEVER retired past this frontier, guaranteeing power-loss durability
     /// while amortizing projection barriers across outbox-backed commits.
     durable_projection_lsn: Arc<std::sync::atomic::AtomicU64>,
+    /// Highest LSN written to both files. Records that still wait for the
+    /// background worker are not included, so a sync must not go past it.
+    written_projection_lsn: Arc<std::sync::atomic::AtomicU64>,
+    /// A background write failed and its records are missing in the files. No
+    /// later record may be written before the outbox scan has repaired this:
+    /// both files only grow at their end, so the gap would stay (B-554).
+    projection_broken: Arc<std::sync::atomic::AtomicBool>,
+    /// Batches that the background worker has not finished yet. Changed and
+    /// read under the publication lock, except when the worker finishes one.
+    waiting_projections: Arc<std::sync::atomic::AtomicUsize>,
     /// Number of outbox-backed projection records written since the last
     /// `sync_durable_projections()` barrier.
     unsynced_projection_records: Arc<std::sync::atomic::AtomicU64>,
@@ -1392,6 +1413,9 @@ impl PrimaryReplication {
             partial_resync_count: std::sync::atomic::AtomicU64::new(0),
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
             durable_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
+            written_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
+            projection_broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waiting_projections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             unsynced_projection_records: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             boot_projection_reconcile_needed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             projection_syncs_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1481,6 +1505,7 @@ impl PrimaryReplication {
             super::metadata::retire_legacy(path)?;
         }
         primary.pg_slots = parking_lot::Mutex::new(pg_slots::PgSlots::load(&store)?);
+        store.set_replicated_entity_limit(crate::transport::max_replicated_entity_bytes());
         primary.metadata_store = Some(store);
         Ok(primary)
     }
@@ -1535,6 +1560,28 @@ impl PrimaryReplication {
     pub(crate) fn needs_boot_projection_reconcile(&self) -> bool {
         self.boot_projection_reconcile_needed
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The caller holds the publication lock and writes every record of the
+    /// outbox again, starting with the oldest one.
+    pub(crate) fn begin_projection_repair(&self) {
+        // The worker leaves out what still waits, and the outbox has it all.
+        let _ = self.drain_async_projections(false);
+        let _ = self.take_latched_projection_error();
+        self.projection_broken
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The worker leaves records out from now on. `reported` also asks for the
+    /// repair, as a failed write does.
+    #[cfg(test)]
+    pub(crate) fn break_projection_for_test(&self, reported: bool) {
+        self.projection_broken
+            .store(true, std::sync::atomic::Ordering::Release);
+        if reported {
+            self.boot_projection_reconcile_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(crate) fn mark_boot_projection_reconciled(&self) {
@@ -1674,12 +1721,14 @@ impl PrimaryReplication {
         let logical_wal_spool = self.logical_wal_spool.clone();
         let wal_lock = Arc::clone(&self.primary_replica_wal_lock);
         let durable_projection_lsn = Arc::clone(&self.durable_projection_lsn);
+        let written_projection_lsn = Arc::clone(&self.written_projection_lsn);
+        let projection_broken = Arc::clone(&self.projection_broken);
+        let waiting_projections = Arc::clone(&self.waiting_projections);
         let unsynced_projection_records = Arc::clone(&self.unsynced_projection_records);
         let projection_syncs_total = Arc::clone(&self.projection_syncs_total);
         let projection_records_total = Arc::clone(&self.projection_records_total);
         let last_projection_error = Arc::clone(&self.last_projection_error);
         let boot_projection_reconcile_needed = Arc::clone(&self.boot_projection_reconcile_needed);
-        let wal_buffer = Arc::clone(&self.wal_buffer);
         let spawn_result = std::thread::Builder::new()
             .name("reddb-primary-proj".to_string())
             .spawn(move || {
@@ -1718,14 +1767,14 @@ impl PrimaryReplication {
                         &slots_last_persisted_unix_ms,
                     );
                 };
-                let write_batch = |batch: &[(u64, bytes::Bytes)],
-                                   force_sync: bool|
+                // The caller holds `wal_lock`.
+                let write_batch_locked = |batch: &[(u64, bytes::Bytes)],
+                                          force_sync: bool|
                  -> io::Result<()> {
                     let Some(&(last_lsn, _)) = batch.last() else {
                         return Ok(());
                     };
                     let record_count = batch.len() as u64;
-                    let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
                     // Reuse fixed primary `slot_timeline` directly instead of
                     // acquiring store metadata locks & decoding timeline on
                     // every projection batch (`M-07` Part 7).
@@ -1754,6 +1803,7 @@ impl PrimaryReplication {
                     if let Some((spool, to_spool)) = spool_entries {
                         spool.append_batch_buffered(&to_spool)?;
                     }
+                    written_projection_lsn.fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
                     projection_records_total
                         .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
                     let next_unsynced = unsynced_projection_records
@@ -1777,12 +1827,24 @@ impl PrimaryReplication {
                     Ok(())
                 };
 
+                let write_batch =
+                    |batch: &[(u64, bytes::Bytes)], force_sync: bool| -> io::Result<()> {
+                        let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
+                        if projection_broken.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let result = write_batch_locked(batch, force_sync);
+                        if result.is_err() {
+                            projection_broken.store(true, std::sync::atomic::Ordering::Release);
+                            boot_projection_reconcile_needed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        result
+                    };
+
                 let sync_now = || -> io::Result<()> {
                     let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
-                    let target = logical_wal_spool
-                        .as_ref()
-                        .map_or(0, |spool| spool.current_lsn())
-                        .max(wal_buffer.current_lsn());
+                    let target = written_projection_lsn.load(std::sync::atomic::Ordering::Acquire);
                     let prev_durable =
                         durable_projection_lsn.load(std::sync::atomic::Ordering::Acquire);
                     let unsynced =
@@ -1807,6 +1869,7 @@ impl PrimaryReplication {
                     match msg {
                         ProjectionMsg::Append(batch) => {
                             coalesced.extend(batch);
+                            let mut batches = 1;
                             let mut pending_flush: Option<(
                                 bool,
                                 std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -1815,7 +1878,10 @@ impl PrimaryReplication {
                             let mut saw_shutdown = false;
                             while coalesced.len() < 1024 {
                                 match rx.try_recv() {
-                                    Ok(ProjectionMsg::Append(more)) => coalesced.extend(more),
+                                    Ok(ProjectionMsg::Append(more)) => {
+                                        coalesced.extend(more);
+                                        batches += 1;
+                                    }
                                     Ok(ProjectionMsg::Flush { sync_disk, reply }) => {
                                         pending_flush = Some((sync_disk, reply));
                                         break;
@@ -1834,6 +1900,8 @@ impl PrimaryReplication {
                                 .as_ref()
                                 .is_some_and(|(sync_disk, _)| *sync_disk);
                             let res = write_batch(&coalesced, force_sync);
+                            waiting_projections
+                                .fetch_sub(batches, std::sync::atomic::Ordering::AcqRel);
                             coalesced.clear();
                             if coalesced.capacity() > 1024 {
                                 coalesced.shrink_to_fit();
@@ -1843,8 +1911,6 @@ impl PrimaryReplication {
                                 if let Ok(mut latched) = last_projection_error.lock() {
                                     *latched = Some(error.to_string());
                                 }
-                                boot_projection_reconcile_needed
-                                    .store(true, std::sync::atomic::Ordering::Release);
                             }
                             // Reply to foreground `Flush` callers BEFORE running
                             // opportunistic background slot persistence (`B-55`) so
@@ -1914,7 +1980,9 @@ impl PrimaryReplication {
     }
 
     fn sync_durable_projections_locked(&self) -> io::Result<()> {
-        let target = self.current_logical_lsn();
+        let target = self
+            .written_projection_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
         let prev_durable = self
             .durable_projection_lsn
             .load(std::sync::atomic::Ordering::Acquire);
@@ -2004,9 +2072,13 @@ impl PrimaryReplication {
                         self.wal_published.notify_waiters();
                     }
                 }
+                self.waiting_projections
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if tx.send(ProjectionMsg::Append(shared)).is_ok() {
                     return Ok(());
                 }
+                self.waiting_projections
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 // Channel closed unexpectedly: recover owned payloads from RAM
                 // ring and project inline.
                 let cached = self.wal_buffer.read_since_bytes_bounded(
@@ -2032,7 +2104,13 @@ impl PrimaryReplication {
         records: &mut [(u64, Vec<u8>)],
         sync_immediately: bool,
     ) -> io::Result<()> {
-        if sync_immediately {
+        // Earlier records can still wait for the background worker, also after
+        // the last replica has disconnected.
+        if self
+            .waiting_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
             self.drain_async_projections(false)?;
         }
         let Some(&(last_lsn, _)) = records.last() else {
@@ -2043,6 +2121,14 @@ impl PrimaryReplication {
             .primary_replica_wal_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if self
+            .projection_broken
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::Error::other(
+                "earlier records are missing in the replication log and are written again first",
+            ));
+        }
         let plan_with_cache = if let Some(plan) = &self.primary_replica_file_plan {
             let timeline = self
                 .current_timeline(&plan.root)
@@ -2084,6 +2170,8 @@ impl PrimaryReplication {
         if let Some((spool, to_spool)) = spool_entries {
             spool.append_batch_buffered(&to_spool)?;
         }
+        self.written_projection_lsn
+            .fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
         self.projection_records_total
             .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
         if should_sync {
@@ -2154,6 +2242,9 @@ impl PrimaryReplication {
             }
         }
         self.flush_dirty_slots();
+        if let Some(store) = &self.metadata_store {
+            store.set_replicated_entity_limit(0);
+        }
         if let Ok(mut cache) = self.wal_append_cache.lock() {
             cache.clear();
         }
@@ -3319,6 +3410,8 @@ mod b55_deadlock_tests {
         .expect("open primary runtime");
         let primary = rt.primary_replication().expect("primary replication");
         let store = rt.db().store();
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
         let _stream = primary.register_active_wal_stream();
         primary.register_replica("r1".to_string());
 
@@ -3347,7 +3440,7 @@ mod b55_deadlock_tests {
         // Both synchronous catalog append (`drain_async_projections(false)`) and
         // `sync_durable_projections()` must complete promptly without deadlocking
         // against `reddb-primary-proj::flush_slots_bg`.
-        let mut rec = [(1u64, b"b55-catalog-record".to_vec())];
+        let mut rec = [(opened + 1, b"b55-catalog-record".to_vec())];
         primary
             .try_append_logical_records(&mut rec)
             .expect("try_append_logical_records must not deadlock");
@@ -3430,10 +3523,12 @@ mod b55_deadlock_tests {
         )
         .expect("open primary runtime");
         let primary = rt.primary_replication().expect("primary replication");
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
 
         // 1. With 0 active streams, outbox-backed appends stay on the exact
         //    no-stream `Arc<[u8]>` path without converting to `bytes::Bytes`.
-        let mut no_stream_rec = [(1u64, vec![0x11u8; 256])];
+        let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
             .expect("append without streams");
@@ -3445,7 +3540,7 @@ mod b55_deadlock_tests {
         let _stream_guard = primary.register_active_wal_stream();
         let tight = vec![0x22u8; 256];
         let tight_ptr = tight.as_ptr();
-        let mut active_rec = [(2u64, tight)];
+        let mut active_rec = [(opened + 2, tight)];
         primary
             .try_append_logical_records_outbox_backed(&mut active_rec)
             .expect("append with active stream");
@@ -3453,22 +3548,22 @@ mod b55_deadlock_tests {
 
         let r1 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r1 covered");
         let r2 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r2 covered");
         let r3 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r3 covered");
         let r4 = primary
             .wal_buffer
-            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .read_since_bytes_bounded_if_covered(opened + 1, 8, usize::MAX)
             .expect("r4 covered");
         assert_eq!(r1.len(), 1);
-        assert_eq!(r1[0].0, 2);
+        assert_eq!(r1[0].0, opened + 2);
         assert_eq!(r1[0].1.as_ptr(), tight_ptr);
         assert_eq!(r2[0].1.as_ptr(), tight_ptr);
         assert_eq!(r3[0].1.as_ptr(), tight_ptr);
@@ -3497,10 +3592,10 @@ mod b55_deadlock_tests {
             .logical_wal_spool
             .as_ref()
             .expect("persistent primary has logical_wal_spool");
-        let spooled = spool.read_since(0, 16).expect("read spool");
+        let spooled = spool.read_since(opened, 16).expect("read spool");
         assert_eq!(spooled.len(), 2);
-        assert_eq!(spooled[0], (1, vec![0x11u8; 256]));
-        assert_eq!(spooled[1], (2, vec![0x22u8; 256]));
+        assert_eq!(spooled[0], (opened + 1, vec![0x11u8; 256]));
+        assert_eq!(spooled[1], (opened + 2, vec![0x22u8; 256]));
     }
 
     #[test]

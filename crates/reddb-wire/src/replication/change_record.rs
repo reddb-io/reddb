@@ -25,6 +25,9 @@ pub enum ChangeOperation {
     CreateTenantTable,
     CreateTable,
     CreateIndex,
+    /// The complete current users and rights, or one table's complete masks
+    /// and row policies. A replica replaces what it has.
+    AccessRules,
 }
 
 impl ChangeOperation {
@@ -44,6 +47,7 @@ impl ChangeOperation {
             "create_tenant_table" => Some(Self::CreateTenantTable),
             "create_table" => Some(Self::CreateTable),
             "create_index" => Some(Self::CreateIndex),
+            "access_rules" => Some(Self::AccessRules),
             _ => None,
         }
     }
@@ -59,6 +63,7 @@ impl ChangeOperation {
             Self::CreateTenantTable => "create_tenant_table",
             Self::CreateTable => "create_table",
             Self::CreateIndex => "create_index",
+            Self::AccessRules => "access_rules",
         }
     }
 
@@ -66,10 +71,15 @@ impl ChangeOperation {
         self.as_wire_str()
     }
 
+    /// Catalog changes, which travel alone inside a transaction envelope.
     pub fn is_catalog_create(self) -> bool {
         matches!(
             self,
-            Self::CreateKv | Self::CreateTenantTable | Self::CreateTable | Self::CreateIndex
+            Self::CreateKv
+                | Self::CreateTenantTable
+                | Self::CreateTable
+                | Self::CreateIndex
+                | Self::AccessRules
         )
     }
 
@@ -84,6 +94,7 @@ impl ChangeOperation {
             Self::CreateTenantTable => 7,
             Self::CreateTable => 8,
             Self::CreateIndex => 9,
+            Self::AccessRules => 10,
         }
     }
 
@@ -98,6 +109,7 @@ impl ChangeOperation {
             7 => Some(Self::CreateTenantTable),
             8 => Some(Self::CreateTable),
             9 => Some(Self::CreateIndex),
+            10 => Some(Self::AccessRules),
             _ => None,
         }
     }
@@ -145,22 +157,38 @@ pub struct ChangeRecord {
 pub const RANGE_METRICS_KIND: &str = "timeseries:v14";
 
 impl ChangeRecord {
-    fn wire_kind(&self) -> &'static str {
-        if self.range_id.is_some() && self.entity_kind == RANGE_METRICS_KIND {
-            RANGE_METRICS_KIND
-        } else {
-            public_item_kind(&self.entity_kind)
+    /// The kind as the receiver gets it. A new operation has to choose here.
+    fn wire_kind(&self) -> &str {
+        match self.operation {
+            // The receiver decides by the exact name what to do.
+            ChangeOperation::AccessRules => &self.entity_kind,
+            ChangeOperation::Insert
+            | ChangeOperation::Update
+            | ChangeOperation::Delete
+            | ChangeOperation::Refresh
+            | ChangeOperation::Transaction
+            | ChangeOperation::CreateKv
+            | ChangeOperation::CreateTenantTable
+            | ChangeOperation::CreateTable
+            | ChangeOperation::CreateIndex => {
+                if self.range_id.is_some() && self.entity_kind == RANGE_METRICS_KIND {
+                    RANGE_METRICS_KIND
+                } else {
+                    public_item_kind(&self.entity_kind)
+                }
+            }
         }
     }
 
     /// Older peers reject the new operation before applying any member.
     pub fn for_transaction(lsn: u64, timestamp: u64, records: Vec<ChangeRecord>) -> Self {
-        let mut record = Self::for_refresh(
-            lsn,
-            timestamp,
-            "",
-            records.iter().map(Self::encode).collect(),
-        );
+        // JSON doubles the size of an entity, so large ones use the compact form.
+        let encode = |record: &Self| match &record.entity_bytes {
+            Some(bytes) if bytes.len() > 1024 * 1024 => record.encode_compact(),
+            _ => record.encode(),
+        };
+        let members = records.iter().map(encode).collect();
+        let mut record = Self::for_refresh(lsn, timestamp, "", members);
         record.operation = ChangeOperation::Transaction;
         record.entity_kind = "transaction".into();
         record
@@ -921,6 +949,20 @@ mod tests {
     }
 
     #[test]
+    fn a_large_transaction_member_does_not_double_in_size() {
+        let mut member = ChangeRecord::for_refresh(7, 1234, "files", Vec::new());
+        member.operation = ChangeOperation::Insert;
+        member.refresh_records = None;
+        member.entity_bytes = Some(vec![7; 2 * 1024 * 1024]);
+        let transaction = ChangeRecord::for_transaction(7, 1234, vec![member.clone()]);
+        let members = transaction.refresh_records.expect("members");
+        assert!(members[0].len() < 2 * 1024 * 1024 + 1024);
+        let decoded = ChangeRecord::decode(&members[0]).expect("decode");
+        assert_eq!(decoded.entity_bytes, member.entity_bytes);
+        assert_eq!(decoded.collection, member.collection);
+    }
+
+    #[test]
     fn range_authority_round_trips_on_the_json_wire() {
         let record = ChangeRecord {
             term: 5,
@@ -956,6 +998,49 @@ mod tests {
         assert_eq!(json.entity_kind, RANGE_METRICS_KIND);
         assert_eq!(binary.entity_kind, RANGE_METRICS_KIND);
         assert_eq!(public_item_kind(&record.entity_kind), "item");
+    }
+
+    #[test]
+    fn access_rules_keep_the_exact_kind_in_every_format() {
+        for operation in (0..=u8::MAX).filter_map(ChangeOperation::from_wire_byte) {
+            for kind in ["access_rules", "setting", "a_later_kind", "row", "kv_rules"] {
+                let mut record = ChangeRecord::for_refresh(7, 1234, "notes", Vec::new());
+                record.operation = operation;
+                record.entity_kind = kind.into();
+                let expected = match operation {
+                    ChangeOperation::AccessRules => kind,
+                    _ => public_item_kind(kind),
+                };
+                let batch = encode_change_batch_binary(std::slice::from_ref(&record));
+                let batch = decode_change_batch_binary(&batch).expect("batch").remove(0);
+                let transaction = ChangeRecord::for_transaction(7, 1234, vec![record.clone()]);
+                let member = &transaction.refresh_records.expect("members")[0];
+                for received in [
+                    batch,
+                    ChangeRecord::decode(member).expect("member"),
+                    ChangeRecord::decode(&record.encode()).expect("JSON"),
+                    ChangeRecord::decode(&record.encode_compact()).expect("binary"),
+                ] {
+                    assert_eq!(received.operation, operation);
+                    assert_eq!(received.entity_kind, expected, "{operation:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_operation_is_an_error() {
+        // What a replica of an older version sees.
+        let record = ChangeRecord::for_refresh(7, 1234, "notes", Vec::new());
+        let json = String::from_utf8(record.encode()).expect("JSON");
+        let json = json.replace(r#""operation":"refresh""#, r#""operation":"a_later_one""#);
+        assert!(json.contains("a_later_one"));
+        assert!(ChangeRecord::decode(json.as_bytes()).is_err());
+        let mut binary = record.encode_compact();
+        let operation = CHANGE_RECORD_BINARY_MAGIC.len() + 2;
+        assert_eq!(binary[operation], ChangeOperation::Refresh.to_wire_byte());
+        binary[operation] = u8::MAX;
+        assert!(ChangeRecord::decode(&binary).is_err());
     }
 
     #[test]

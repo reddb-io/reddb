@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use reddb_file::EmbeddedRdbArtifact;
-use reddb_server::storage::{EntityId, UnifiedStore, UnifiedStoreConfig};
+use reddb_server::storage::{EntityId, StorageDeployPreset, UnifiedStore, UnifiedStoreConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -108,22 +108,40 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     // the OS released the lock itself. Everything durable is in `data.rdb`.
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
-    assert_eq!(artifact.manifest.snapshot_bytes, 0);
+    // Fresh stores persist the empty native image to pin the WAL codec.
+    // The table and both rows must still come exclusively from replay.
+    let empty = reddb_engine::storage::resident_store::ResidentStore::new().snapshot_bytes(
+        &Default::default(),
+        &Default::default(),
+        || {},
+    );
+    assert_eq!(
+        EmbeddedRdbArtifact::read_snapshot(&artifact).unwrap(),
+        Some(empty)
+    );
+    assert!(artifact.manifest.wal_live_bytes > 0);
     assert!(
         artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset,
         "expected committed frames in internal wal"
     );
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-    let rows = rt
-        .execute_query("SELECT * FROM events")
-        .expect("select replayed rows");
-    assert_eq!(rows.result.records.len(), 2);
+    let check_rows = |rt: &RedDBRuntime| {
+        let rows = rt
+            .execute_query("SELECT id, body FROM events ORDER BY id")
+            .expect("select replayed rows");
+        assert_eq!(rows.result.records.len(), 2);
+        for (row, (id, body)) in rows.result.records.iter().zip([(1, "boot"), (2, "commit")]) {
+            assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+            assert_eq!(row.get("body"), Some(&Value::text(body)));
+        }
+    };
+    check_rows(&rt);
     rt.flush().expect("checkpoint replayed state");
 
     let checkpointed = EmbeddedRdbArtifact::open(&path).expect("open checkpointed artifact");
     assert_eq!(checkpointed.manifest.wal_live_bytes, 0);
-    assert!(checkpointed.manifest.snapshot_bytes > 0);
+    assert!(checkpointed.manifest.snapshot_bytes > artifact.manifest.snapshot_bytes);
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     drop(rt);
     #[cfg(unix)]
@@ -132,6 +150,8 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
         vec!["data.rdb"],
         "a clean close after a crash removes the stale writer lock file"
     );
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    check_rows(&reopened);
 }
 
 #[test]
@@ -413,11 +433,7 @@ fn interrupted_first_count_preserves_committed_rows() {
             .unwrap();
         rt.flush().unwrap();
     }
-    for point in [
-        "wal_after_frame_write",
-        "wal_after_frame_sync",
-        "wal_after_superblock_write",
-    ] {
+    for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
         let path = dir.path().join(format!("{point}.rdb"));
         fs::copy(&seed, &path).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -465,13 +481,14 @@ fn collection_count_reads_no_data_after_reopen() {
         rt.flush().unwrap();
     }
     let rt = open();
-    let generation = || {
-        EmbeddedRdbArtifact::open_strict_manifest(&path)
-            .unwrap()
-            .selected_superblock
-            .generation
+    let publication = || {
+        let open = EmbeddedRdbArtifact::open_strict_manifest(&path).unwrap();
+        (
+            open.selected_superblock.generation,
+            open.manifest.wal_live_bytes,
+        )
     };
-    let before = generation();
+    let before = publication();
     let hits = rt.result_cache_metrics().0;
     let (result, metrics) = scan_metrics::capture(|| {
         rt.execute_query("SELECT COUNT(*) AS n FROM events")
@@ -480,7 +497,7 @@ fn collection_count_reads_no_data_after_reopen() {
     assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(3)));
     assert_eq!(rt.result_cache_metrics().0, hits);
     assert_eq!(
-        generation(),
+        publication(),
         before,
         "the count must not publish a cache WAL frame"
     );
@@ -586,12 +603,12 @@ fn collection_count_recovers_at_wal_publication() {
             .unwrap();
         rt.flush().unwrap();
     }
-    for (point, expected) in [
-        ("wal_after_frame_sync", 2),
-        ("wal_after_superblock_write", 4),
-        ("acknowledged", 4),
-        ("before_commit", 2),
-        ("after_commit", 4),
+    for point in [
+        "wal_after_frame_write",
+        "wal_after_frame_sync",
+        "acknowledged",
+        "before_commit",
+        "after_commit",
     ] {
         let path = dir.path().join(format!("{point}.rdb"));
         fs::copy(&seed, &path).unwrap();
@@ -613,6 +630,13 @@ fn collection_count_recovers_at_wal_publication() {
         let rows = rt
             .execute_query("SELECT id FROM events ORDER BY id")
             .unwrap();
+        // A complete V3 frame can survive a process exit before sync. Once
+        // synced, both rows are durable even if the caller saw no response.
+        let expected = match point {
+            "before_commit" => 2,
+            "wal_after_frame_write" if rows.result.records.len() == 2 => 2,
+            _ => 4,
+        };
         assert_eq!(rows.result.records.len(), expected, "{point}");
         for (index, row) in rows.result.records.iter().enumerate() {
             assert_eq!(
@@ -625,6 +649,170 @@ fn collection_count_recovers_at_wal_publication() {
             actual.result.records[0].get("n"),
             Some(&Value::Integer(expected as i64)),
             "{point}"
+        );
+    }
+}
+
+fn embedded_options(path: &Path) -> RedDBOptions {
+    RedDBOptions::persistent(path).with_bounded_disk_residency(false)
+}
+
+fn replicated_options(path: &Path) -> RedDBOptions {
+    RedDBOptions::persistent(path)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("replicated profile")
+}
+
+/// Text that does not compress below a few pages.
+fn note_body(id: i64) -> String {
+    let mut seed = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..14_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'a' + (seed % 26) as u8)
+        })
+        .collect()
+}
+
+fn insert_note(rt: &RedDBRuntime, id: i64) {
+    let body = note_body(id);
+    rt.execute_query(&format!(
+        "INSERT INTO notes (id, body) VALUES ({id}, '{body}')"
+    ))
+    .expect("insert note");
+}
+
+fn assert_notes(rt: &RedDBRuntime, ids: &[i64], context: &str) {
+    let rows = rt
+        .execute_query("SELECT id, body FROM notes ORDER BY id")
+        .expect("select notes");
+    assert_eq!(rows.result.records.len(), ids.len(), "{context}");
+    for (row, &id) in rows.result.records.iter().zip(ids) {
+        assert_eq!(row.get("id"), Some(&Value::Integer(id)), "{context}");
+        assert_eq!(
+            row.get("body"),
+            Some(&Value::text(note_body(id))),
+            "{context}"
+        );
+    }
+}
+
+/// The file after each of three commits, all of them still in the WAL.
+fn images_after_three_commits() -> [Vec<u8>; 3] {
+    let dir = temp_dir("commit_images");
+    let path = dir.path().join("data.rdb");
+    let rt = RedDBRuntime::with_options(embedded_options(&path)).expect("open runtime");
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .expect("disable result cache");
+    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
+        .expect("create table");
+    rt.checkpoint().expect("checkpoint");
+    let root = || {
+        EmbeddedRdbArtifact::open(&path)
+            .expect("open embedded artifact")
+            .selected_superblock
+    };
+    let start = root();
+    let images = [1, 2, 3].map(|id| {
+        insert_note(&rt, id);
+        fs::read(&path).expect("read image")
+    });
+    assert_eq!(root(), start, "a checkpoint would empty the WAL");
+    images
+}
+
+#[test]
+fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
+    const PAGE: usize = 4096;
+    let [_, before, after] = images_after_three_commits();
+    assert_eq!(before.len(), after.len());
+    let pages: Vec<usize> = (0..after.len())
+        .step_by(PAGE)
+        .filter(|&at| {
+            let page = at..(at + PAGE).min(after.len());
+            before[page.clone()] != after[page]
+        })
+        .collect();
+    assert!(pages.len() >= 3, "{pages:?}");
+
+    // `reddb-file` covers every set of pages. Here: none, all, each page
+    // alone and each page missing.
+    let all = (1_u32 << pages.len()) - 1;
+    let mut cases = vec![0, all];
+    for bit in 0..pages.len() {
+        cases.extend([1 << bit, all & !(1 << bit)]);
+    }
+    for written in cases {
+        let mut image = before.clone();
+        for (bit, &at) in pages.iter().enumerate() {
+            if written & (1 << bit) != 0 {
+                let page = at..(at + PAGE).min(after.len());
+                image[page.clone()].copy_from_slice(&after[page]);
+            }
+        }
+        let context = format!("pages written {written:b} of {all:b}");
+        let mut confirmed = vec![1, 2];
+        if image == after {
+            confirmed.push(3);
+        }
+
+        let dir = temp_dir("interrupted_commit");
+        let converted = dir.path().join("converted.rdb");
+        fs::write(&converted, &image).expect("write image");
+        let rt = RedDBRuntime::with_options(replicated_options(&converted))
+            .unwrap_or_else(|error| panic!("convert, {context}: {error}"));
+        assert_notes(&rt, &confirmed, &context);
+        drop(rt);
+
+        let path = dir.path().join("data.rdb");
+        fs::write(&path, &image).expect("write image");
+        let rt = RedDBRuntime::with_options(embedded_options(&path))
+            .unwrap_or_else(|error| panic!("open, {context}: {error}"));
+        assert_notes(&rt, &confirmed, &context);
+        insert_note(&rt, 4);
+        confirmed.push(4);
+        // What a crash right after this commit would leave behind.
+        let crashed = dir.path().join("crashed.rdb");
+        fs::copy(&path, &crashed).expect("copy live file");
+        drop(rt);
+        for file in [&crashed, &path] {
+            let rt = RedDBRuntime::with_options(embedded_options(file))
+                .unwrap_or_else(|error| panic!("reopen, {context}: {error}"));
+            assert_notes(&rt, &confirmed, &context);
+        }
+    }
+}
+
+#[test]
+fn damage_before_a_complete_commit_is_refused_and_the_file_is_kept() {
+    let [first, second, mut damaged] = images_after_three_commits();
+    let inside_second_commit = (0..second.len())
+        .rev()
+        .find(|&at| first[at] != second[at])
+        .expect("second commit");
+    damaged[inside_second_commit] ^= 0xFF;
+
+    type Options = fn(&Path) -> RedDBOptions;
+    let read_only: Options = |path| embedded_options(path).with_read_only(true);
+    let profiles: [(&str, Options); 3] = [
+        ("embedded", embedded_options),
+        ("embedded, read-only", read_only),
+        ("replicated", replicated_options),
+    ];
+    for (name, options) in profiles {
+        let dir = temp_dir("damaged_wal");
+        let path = dir.path().join("data.rdb");
+        fs::write(&path, &damaged).expect("write image");
+        let error = RedDBRuntime::with_options(options(&path))
+            .err()
+            .unwrap_or_else(|| panic!("{name}: opened without the third commit"))
+            .to_string();
+        assert!(error.contains("red salvage --source"), "{name}: {error}");
+        assert!(
+            fs::read(&path).expect("read back") == damaged,
+            "{name}: the damaged file was changed"
         );
     }
 }

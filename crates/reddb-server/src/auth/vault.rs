@@ -594,6 +594,12 @@ impl Vault {
         }
     }
 
+    /// Whether this key was made for the vault that `pager` holds.
+    pub(crate) fn opens(&self, pager: &Pager) -> bool {
+        Self::check_credential_format(pager, self.version).is_ok()
+            && read_vault_salt_from_pager(pager).is_ok_and(|salt| salt == self.salt)
+    }
+
     fn salt_for_open(pager: &Pager) -> Result<[u8; 16], VaultError> {
         // Try to read the salt from an existing vault page.
         match read_vault_salt_from_pager(pager) {
@@ -810,6 +816,11 @@ impl Vault {
     /// its chain) intact, so the previous vault snapshot is still
     /// readable on the next open.
     pub fn save(&self, pager: &Pager, state: &VaultState) -> Result<(), VaultError> {
+        self.seal(state)?.write(pager)
+    }
+
+    /// Encrypt the state exactly as `save` stores it.
+    pub(crate) fn seal(&self, state: &VaultState) -> Result<SealedVault, VaultError> {
         let plaintext = Zeroizing::new(state.serialize());
 
         // Fresh nonce per write — required for AES-GCM.
@@ -819,131 +830,14 @@ impl Vault {
 
         let key_bytes: &[u8] = self.key.as_bytes();
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Encryption)?;
-        let ciphertext = aes256_gcm_encrypt(key_arr, &nonce, VAULT_AAD, &plaintext);
         // The 16-byte GCM tag is appended to `ciphertext` already; we
         // treat the whole vector as one opaque blob.
-
-        let cipher_total = ciphertext.len();
-        let payload_len = u32::try_from(NONCE_SIZE.saturating_add(cipher_total))
-            .map_err(|_| VaultError::Corrupt("vault payload exceeds on-disk format".into()))?;
-
-        // ---- 1. Plan the chain --------------------------------------
-        //
-        // The header page absorbs the first `VAULT_HEADER_CIPHER_CAPACITY`
-        // bytes of ciphertext; everything after spills into a chain of
-        // data pages with `VAULT_DATA_CIPHER_CAPACITY` bytes each.
-        let header_chunk_len = cipher_total.min(VAULT_HEADER_CIPHER_CAPACITY);
-        let overflow = cipher_total.saturating_sub(header_chunk_len);
-        let chain_count = overflow.div_ceil(VAULT_DATA_CIPHER_CAPACITY);
-
-        // ---- 2. Reserve VAULT_HEADER_PAGE on a fresh DB -------------
-        //
-        // The pager hands out ids from `page_count` upward. On a brand
-        // new file `page_count == 1` (only the database header at id
-        // 0), so without this dance the next call to `allocate_page`
-        // would happily return id 1 and then id 2 — colliding with our
-        // fixed VAULT_HEADER_PAGE. Burn allocations until `page_count`
-        // is past the header so future `allocate_page(Vault)` calls
-        // for the data chain return ids >= VAULT_HEADER_PAGE + 1.
-        //
-        // We pass `PageType::Vault` so anyone scanning page types sees
-        // the right tag for these reserved slots; the header-page
-        // contents get overwritten below in any case.
-        while pager
-            .page_count()
-            .map_err(|e| VaultError::Pager(e.to_string()))?
-            <= VAULT_HEADER_PAGE
-        {
-            pager
-                .allocate_page(PageType::Vault)
-                .map_err(|e| VaultError::Pager(format!("reserve vault slot: {e}")))?;
-        }
-
-        // ---- 3. Snapshot the previous chain (if any) for later cleanup.
-        //
-        // We do NOT reuse these ids — overwriting an old data page
-        // before the header is rewritten would corrupt the live vault
-        // mid-save (the still-valid header would point at a page that
-        // now has the *new* ciphertext but the *old* nonce). Allocating
-        // fresh pages means the old chain stays byte-identical until
-        // the header commit, so `load()` keeps working through any
-        // crash before step 7.
-        let old_chain = self.read_existing_chain_ids(pager).unwrap_or_default();
-
-        // ---- 4. Allocate fresh data-page ids for the new chain.
-        //
-        // The pager pulls from the freelist first, so successive
-        // saves recycle ids without growing the file — the old chain
-        // is freed at step 6 below and becomes available the *next*
-        // time we save.
-        let mut new_chain = Vec::new();
-        new_chain
-            .try_reserve_exact(chain_count)
-            .map_err(|_| VaultError::Corrupt("vault page chain is too large".into()))?;
-        for _ in 0..chain_count {
-            let page = pager
-                .allocate_page(PageType::Vault)
-                .map_err(|e| VaultError::Pager(format!("allocate vault data page: {e}")))?;
-            new_chain.push(page.page_id());
-        }
-
-        // ---- 5. Write data pages. We already know every page id up
-        // front (allocated in step 4), so each page can record its
-        // successor's id directly — no second pass needed. The header
-        // is *not* updated yet, so a crash here leaves `load()`
-        // looking at the previous chain (which is still on disk and
-        // valid because we did not touch its pages).
-        let mut cursor = header_chunk_len;
-        for i in 0..chain_count {
-            let next_id = if i + 1 < chain_count {
-                new_chain[i + 1]
-            } else {
-                0
-            };
-            let take = (cipher_total - cursor).min(VAULT_DATA_CIPHER_CAPACITY);
-            let frag = &ciphertext[cursor..cursor + take];
-            self.write_data_page(pager, new_chain[i], next_id, frag)?;
-            cursor += take;
-        }
-        debug_assert_eq!(cursor, cipher_total, "ciphertext spill accounting mismatch");
-
-        // ---- 6. (Deferred) The old chain pages are freed *after* the
-        // header commit so the freelist doesn't hand them back out
-        // before we've finished swapping over.
-
-        // ---- 7. Rewrite the header page. This is the commit point —
-        // after this write the new chain is authoritative and any
-        // future load() will follow it.
-        let first_data_page = new_chain.first().copied().unwrap_or(0);
-        self.write_header_page(
-            pager,
-            &nonce,
-            payload_len,
-            u32::try_from(chain_count)
-                .map_err(|_| VaultError::Corrupt("vault page chain is too large".into()))?,
-            first_data_page,
-            &ciphertext[..header_chunk_len],
-        )?;
-
-        // ---- 8. Flush so a process crash after return doesn't lose
-        // the write. We flush *before* freeing old pages so the new
-        // header is durable on disk before we tell the pager those
-        // old ids are reusable.
-        pager
-            .flush()
-            .map_err(|e| VaultError::Pager(e.to_string()))?;
-
-        // ---- 9. Now safe to free the old chain. The freelist update
-        // makes those page ids reclaimable on the *next* allocation,
-        // which is exactly what we want — the old data is no longer
-        // referenced by the (just-flushed) header.
-        for &id in old_chain.iter() {
-            pager
-                .free_page(id)
-                .map_err(|e| VaultError::Pager(format!("free old vault page {id}: {e}")))?;
-        }
-
-        Ok(())
+        Ok(SealedVault {
+            version: self.version,
+            salt: self.salt,
+            nonce,
+            ciphertext: aes256_gcm_encrypt(key_arr, &nonce, VAULT_AAD, &plaintext),
+        })
     }
 
     /// Load auth state from the encrypted vault pages.
@@ -1115,6 +1009,175 @@ impl Vault {
         let state = VaultState::deserialize(&plaintext)?;
         Ok(Some(state))
     }
+}
+
+/// The vault as it is stored: encrypted, plus what is needed to write it into
+/// another data file. It holds no key, so a replica can store it unread.
+pub(crate) struct SealedVault {
+    version: u8,
+    salt: [u8; VAULT_SALT_SIZE],
+    nonce: [u8; NONCE_SIZE],
+    ciphertext: Vec<u8>,
+}
+
+impl SealedVault {
+    pub(crate) fn size(&self) -> usize {
+        1 + VAULT_SALT_SIZE + NONCE_SIZE + self.ciphertext.len()
+    }
+
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.size());
+        bytes.push(self.version);
+        bytes.extend_from_slice(&self.salt);
+        bytes.extend_from_slice(&self.nonce);
+        bytes.extend_from_slice(&self.ciphertext);
+        bytes
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let corrupt = || VaultError::Corrupt("invalid sealed vault".into());
+        let (&version, rest) = bytes.split_first().ok_or_else(corrupt)?;
+        if version != VAULT_VERSION && version != VAULT_PASSPHRASE_VERSION {
+            return Err(corrupt());
+        }
+        let (salt, rest) = rest
+            .split_first_chunk::<VAULT_SALT_SIZE>()
+            .ok_or_else(corrupt)?;
+        let (nonce, ciphertext) = rest.split_first_chunk::<NONCE_SIZE>().ok_or_else(corrupt)?;
+        Ok(Self {
+            version,
+            salt: *salt,
+            nonce: *nonce,
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
+
+    /// Write the vault pages. The header page comes last and commits them.
+    pub(crate) fn write(&self, pager: &Pager) -> Result<(), VaultError> {
+        let nonce = self.nonce;
+        let ciphertext = &self.ciphertext;
+        let cipher_total = ciphertext.len();
+        let payload_len = u32::try_from(NONCE_SIZE.saturating_add(cipher_total))
+            .map_err(|_| VaultError::Corrupt("vault payload exceeds on-disk format".into()))?;
+
+        // ---- 1. Plan the chain --------------------------------------
+        //
+        // The header page absorbs the first `VAULT_HEADER_CIPHER_CAPACITY`
+        // bytes of ciphertext; everything after spills into a chain of
+        // data pages with `VAULT_DATA_CIPHER_CAPACITY` bytes each.
+        let header_chunk_len = cipher_total.min(VAULT_HEADER_CIPHER_CAPACITY);
+        let overflow = cipher_total.saturating_sub(header_chunk_len);
+        let chain_count = overflow.div_ceil(VAULT_DATA_CIPHER_CAPACITY);
+
+        // ---- 2. Reserve VAULT_HEADER_PAGE on a fresh DB -------------
+        //
+        // The pager hands out ids from `page_count` upward. On a brand
+        // new file `page_count == 1` (only the database header at id
+        // 0), so without this dance the next call to `allocate_page`
+        // would happily return id 1 and then id 2 — colliding with our
+        // fixed VAULT_HEADER_PAGE. Burn allocations until `page_count`
+        // is past the header so future `allocate_page(Vault)` calls
+        // for the data chain return ids >= VAULT_HEADER_PAGE + 1.
+        //
+        // We pass `PageType::Vault` so anyone scanning page types sees
+        // the right tag for these reserved slots; the header-page
+        // contents get overwritten below in any case.
+        while pager
+            .page_count()
+            .map_err(|e| VaultError::Pager(e.to_string()))?
+            <= VAULT_HEADER_PAGE
+        {
+            pager
+                .allocate_page(PageType::Vault)
+                .map_err(|e| VaultError::Pager(format!("reserve vault slot: {e}")))?;
+        }
+
+        // ---- 3. Snapshot the previous chain (if any) for later cleanup.
+        //
+        // We do NOT reuse these ids — overwriting an old data page
+        // before the header is rewritten would corrupt the live vault
+        // mid-save (the still-valid header would point at a page that
+        // now has the *new* ciphertext but the *old* nonce). Allocating
+        // fresh pages means the old chain stays byte-identical until
+        // the header commit, so `load()` keeps working through any
+        // crash before step 7.
+        let old_chain = Self::read_existing_chain_ids(pager).unwrap_or_default();
+
+        // ---- 4. Allocate fresh data-page ids for the new chain.
+        //
+        // The pager pulls from the freelist first, so successive
+        // saves recycle ids without growing the file — the old chain
+        // is freed at step 6 below and becomes available the *next*
+        // time we save.
+        let mut new_chain = Vec::new();
+        new_chain
+            .try_reserve_exact(chain_count)
+            .map_err(|_| VaultError::Corrupt("vault page chain is too large".into()))?;
+        for _ in 0..chain_count {
+            let page = pager
+                .allocate_page(PageType::Vault)
+                .map_err(|e| VaultError::Pager(format!("allocate vault data page: {e}")))?;
+            new_chain.push(page.page_id());
+        }
+
+        // ---- 5. Write data pages. We already know every page id up
+        // front (allocated in step 4), so each page can record its
+        // successor's id directly — no second pass needed. The header
+        // is *not* updated yet, so a crash here leaves `load()`
+        // looking at the previous chain (which is still on disk and
+        // valid because we did not touch its pages).
+        let mut cursor = header_chunk_len;
+        for i in 0..chain_count {
+            let next_id = if i + 1 < chain_count {
+                new_chain[i + 1]
+            } else {
+                0
+            };
+            let take = (cipher_total - cursor).min(VAULT_DATA_CIPHER_CAPACITY);
+            let frag = &ciphertext[cursor..cursor + take];
+            Self::write_data_page(pager, new_chain[i], next_id, frag)?;
+            cursor += take;
+        }
+        debug_assert_eq!(cursor, cipher_total, "ciphertext spill accounting mismatch");
+
+        // ---- 6. (Deferred) The old chain pages are freed *after* the
+        // header commit so the freelist doesn't hand them back out
+        // before we've finished swapping over.
+
+        // ---- 7. Rewrite the header page. This is the commit point —
+        // after this write the new chain is authoritative and any
+        // future load() will follow it.
+        let first_data_page = new_chain.first().copied().unwrap_or(0);
+        self.write_header_page(
+            pager,
+            &nonce,
+            payload_len,
+            u32::try_from(chain_count)
+                .map_err(|_| VaultError::Corrupt("vault page chain is too large".into()))?,
+            first_data_page,
+            &ciphertext[..header_chunk_len],
+        )?;
+
+        // ---- 8. Flush so a process crash after return doesn't lose
+        // the write. We flush *before* freeing old pages so the new
+        // header is durable on disk before we tell the pager those
+        // old ids are reusable.
+        pager
+            .flush()
+            .map_err(|e| VaultError::Pager(e.to_string()))?;
+
+        // ---- 9. Now safe to free the old chain. The freelist update
+        // makes those page ids reclaimable on the *next* allocation,
+        // which is exactly what we want — the old data is no longer
+        // referenced by the (just-flushed) header.
+        for &id in old_chain.iter() {
+            pager
+                .free_page(id)
+                .map_err(|e| VaultError::Pager(format!("free old vault page {id}: {e}")))?;
+        }
+
+        Ok(())
+    }
 
     /// Walk the existing chain (if any) and collect the data-page ids,
     /// so `save()` can reuse / free them. Returns an error or empty
@@ -1122,7 +1185,7 @@ impl Vault {
     /// "no reusable chain" rather than failing the save outright,
     /// because a partially-corrupt chain is exactly the case where we
     /// most want a fresh write to land cleanly.
-    fn read_existing_chain_ids(&self, pager: &Pager) -> Result<Vec<u32>, VaultError> {
+    fn read_existing_chain_ids(pager: &Pager) -> Result<Vec<u32>, VaultError> {
         let header = pager
             .read_page_no_checksum(VAULT_HEADER_PAGE)
             .map_err(|e| VaultError::Pager(e.to_string()))?;
@@ -1242,7 +1305,6 @@ impl Vault {
 
     /// Write a data page (magic + next_page_id + ciphertext fragment).
     fn write_data_page(
-        &self,
         pager: &Pager,
         page_id: u32,
         next_page_id: u32,
@@ -1643,6 +1705,29 @@ mod tests {
         // Clean up.
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sealed_vault_is_written_to_another_file_without_its_key() {
+        let (source, _) = temp_pager();
+        let vault = Vault::with_passphrase(&source, "local-test-passphrase").unwrap();
+        let mut state = sample_state();
+        // Long enough to need more pages than the header.
+        state.kv.insert("long".into(), "x".repeat(20_000));
+        let bytes = vault.seal(&state).unwrap().to_bytes();
+        assert!(SealedVault::from_bytes(&bytes[..20]).is_err());
+
+        let (target, _) = temp_pager();
+        for _ in 0..2 {
+            let sealed = SealedVault::from_bytes(&bytes).unwrap();
+            sealed.write(&target).unwrap();
+        }
+        assert!(vault.opens(&target));
+        let opened = Vault::with_passphrase(&target, "local-test-passphrase").unwrap();
+        let loaded = opened.load(&target).unwrap().unwrap();
+        assert_eq!(loaded.serialize(), state.serialize());
+        let wrong = Vault::with_passphrase(&target, "another-passphrase").unwrap();
+        assert!(wrong.load(&target).is_err());
     }
 
     #[test]

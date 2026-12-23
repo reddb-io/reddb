@@ -363,16 +363,13 @@ fn attempt(
             let mut total_sum_counts = vec![0u64; sum_count_slots];
             for res in worker_results {
                 let acc = res?;
-                for (dst, src) in total_sums.iter_mut().zip(acc.sums.into_iter()) {
+                for (dst, src) in total_sums.iter_mut().zip(acc.sums) {
                     *dst += src;
                 }
-                for (dst, src) in total_sum_counts
-                    .iter_mut()
-                    .zip(acc.sum_agg_counts.into_iter())
-                {
+                for (dst, src) in total_sum_counts.iter_mut().zip(acc.sum_agg_counts) {
                     *dst += src;
                 }
-                for (dst, src) in state.count_only.iter_mut().zip(acc.count_only.into_iter()) {
+                for (dst, src) in state.count_only.iter_mut().zip(acc.count_only) {
                     *dst += src;
                 }
                 state.count += acc.count;
@@ -385,11 +382,7 @@ fn attempt(
                     io.1 += bytes;
                 }
             }
-            for (slot, (sum, count)) in total_sums
-                .into_iter()
-                .zip(total_sum_counts.into_iter())
-                .enumerate()
-            {
+            for (slot, (sum, count)) in total_sums.into_iter().zip(total_sum_counts).enumerate() {
                 state.add_sum_int_batch(slot, sum, count);
             }
             stats.plan = "columnar";

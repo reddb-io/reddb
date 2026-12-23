@@ -144,7 +144,7 @@ const results = {};
 for (const build_only of [false, true]) {
   results[build_only] = {};
   for (const [name, job] of Object.entries(jobs)) {
-    if (!name.startsWith('publish-') && name !== 'verify-release-assets') continue;
+    if (!/^publish-|^build-(server|client)-image$/.test(name) && name !== 'verify-release-assets') continue;
     const condition = job.if ? job.if.replace(/^\s*\$\{\{/, '').replace(/\}\}\s*$/, '') : 'true';
     results[build_only][name] = vm.runInNewContext(condition, {inputs:{build_only, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
   }
@@ -163,6 +163,16 @@ needs.nano.result = 'success';
 needs['wasm-cluster'].result = 'failure';
 results.failedCluster = vm.runInNewContext(jobs['publish-github'].if.slice(3, -2),
   {inputs:{build_only:false, preview_platforms:false}, needs, always:()=>true, cancelled:()=>false});
+needs['wasm-cluster'].result = 'success';
+results.failedScan = {};
+for (const [check, publisher] of [['check-server-image', 'publish-docker'], ['check-client-image', 'publish-client-image']]) {
+  needs[check].result = 'failure';
+  results.failedScan[publisher] = vm.runInNewContext(jobs[publisher].if.slice(3, -2),
+    {inputs:{build_only:false, preview_platforms:false}, needs});
+  needs[check].result = 'success';
+}
+results.unpublishedImages = [true, false].map(build_only => vm.runInNewContext(
+  jobs['check-unpublished-images'].if.slice(3, -2), {inputs:{build_only, preview_platforms:false}, needs}));
 process.stdout.write(JSON.stringify(results));
 """
         result = subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['jobs']),
@@ -178,7 +188,10 @@ process.stdout.write(JSON.stringify(results));
         self.assertFalse(modes['missingFirmware'])
         self.assertTrue(modes['false']['publish-nano'])
         self.assertFalse(modes['failedCluster'])
-        self.assertTrue(modes['false']['publish-docker'])
+        for job in ('build-server-image', 'publish-docker', 'build-client-image', 'publish-client-image'):
+            self.assertTrue(modes['false'][job], job)
+        self.assertEqual(modes['failedScan'], {'publish-docker': False, 'publish-client-image': False})
+        self.assertEqual(modes['unpublishedImages'], [True, False])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
@@ -209,14 +222,72 @@ for (const [channel, root] of Object.entries({
         self.assertEqual(jobs['rc-build-linux']['needs'], ['rc-plan'])
         self.assertEqual(jobs['rc-publish-github']['needs'], ['rc-plan', 'rc-build-linux'])
         self.assertEqual(jobs['rc-publish-npm']['needs'], ['rc-plan', 'rc-publish-github'])
-        for image, publisher in [('server', 'publish-docker'), ('client', 'publish-client-image'),
-                                 ('staging', 'staging-image')]:
+        for image, builder in [('server', 'build-server-image'), ('client', 'build-client-image'),
+                               ('staging', 'staging-image')]:
             check = jobs[f'check-{image}-image']
-            self.assertEqual(check['needs'], publisher)
+            self.assertEqual(check['needs'], builder)
             self.assertEqual(check['permissions'], {'contents': 'read'})
             step = check['steps'][-1]
             self.assertEqual(step['uses'], './.github/actions/check-images')
-            self.assertIn(f'needs.{publisher}.outputs.digest', step['with']['image'])
+            self.assertIn(f'needs.{builder}.outputs.digest', step['with']['image'])
+
+    def test_release_image_tags_wait_for_the_scan(self):
+        jobs = RELEASE['jobs']
+        for image, publisher, suffix in [('server', 'publish-docker', ''),
+                                         ('client', 'publish-client-image', '-client')]:
+            with self.subTest(image=image):
+                build, publish = jobs[f'build-{image}-image'], jobs[publisher]
+                push = next(s for s in build['steps'] if s.get('id') == 'build')
+                self.assertEqual(push['with']['tags'],
+                                 'ghcr.io/${{ github.repository }}%s:candidate-${{ github.sha }}' % suffix)
+                self.assertNotIn('id-token', build['permissions'])
+                self.assertTrue({f'build-{image}-image', f'check-{image}-image'} <= set(publish['needs']))
+                self.assertEqual(publish['env']['DIGEST'], '${{ needs.build-%s-image.outputs.digest }}' % image)
+                self.assertEqual(publish['env']['TAGS'], '${{ needs.build-%s-image.outputs.tags }}' % image)
+
+    def test_build_only_checks_the_release_images_without_a_registry(self):
+        jobs = RELEASE['jobs']
+        job = jobs['check-unpublished-images']
+        self.assertEqual(job['needs'], ['platforms', 'build-static'])
+        self.assertEqual(job['permissions'], {'contents': 'read'})
+        self.assertNotRegex(json.dumps(job), r'login-action|build-push-action|ghcr\.io|secrets\.|--push|type=registry')
+        steps = {step.get('name'): step.get('run', '') for step in job['steps']}
+        for image in ('server', 'client'):
+            push = next(s for s in jobs[f'build-{image}-image']['steps'] if s.get('id') == 'build')
+            self.assertIn(f"{image}:{push['with']['file'].removeprefix('docker/')}", steps['Build the images to local files'])
+        self.assertIn('scripts/check_images.py', steps['Scan every image with the release rule'])
+        self.assertFalse([step for step in job['steps'] if step.get('continue-on-error')])
+
+    @unittest.skipIf(os.name == 'nt', 'The release step runs in Linux Bash')
+    def test_promotion_signs_first_and_rejects_a_moved_digest(self):
+        step = RELEASE['jobs']['publish-docker']['steps'][-1]['run']
+        self.assertEqual(step, RELEASE['jobs']['publish-client-image']['steps'][-1]['run'])
+        fake = '#!/bin/bash\necho "$(basename "$0") $*" >> "$LOG"\n'
+        inspect = '[[ "$*" != *inspect* ]] || printf %s "$PUBLISHED"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, body in [('cosign', 'exit "${COSIGN_EXIT:-0}"\n'), ('docker', inspect)]:
+                (root / name).write_text(fake + body)
+                (root / name).chmod(0o755)
+            log = root / 'log'
+
+            def promote(**env):
+                log.write_text('')
+                result = subprocess.run(['bash', '-e', '-c', step], text=True, capture_output=True, env={
+                    **os.environ, 'PATH': f'{root}:{os.environ["PATH"]}', 'LOG': str(log),
+                    'IMAGE': 'r/i', 'DIGEST': 'sha256:a', 'TAGS': 'r/i:v1\nr/i:latest', 'PUBLISHED': 'sha256:a', **env})
+                return result.returncode, log.read_text().splitlines()
+
+            code, calls = promote()
+            self.assertEqual(code, 0)
+            self.assertEqual(calls[:2], [
+                'cosign sign --yes r/i@sha256:a',
+                'docker buildx imagetools create --tag r/i:v1 --tag r/i:latest r/i@sha256:a'])
+            self.assertEqual([call.split()[-1] for call in calls[2:]], ['r/i:v1', 'r/i:latest'])
+            self.assertNotEqual(promote(PUBLISHED='sha256:b')[0], 0)
+            code, calls = promote(COSIGN_EXIT='1')
+            self.assertNotEqual(code, 0)
+            self.assertEqual(len(calls), 1)
 
     def test_sdk_retries_unavailable_tarballs_and_incomplete_optional_installs(self):
         step = RELEASE['jobs']['verify-published-sdk']['steps'][-1]['run']
@@ -381,7 +452,8 @@ npm() {
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])
-        for publisher in ('publish-cargo', 'publish-docker', 'publish-client-image',
+        for publisher in ('publish-cargo', 'build-server-image', 'publish-docker',
+                          'build-client-image', 'publish-client-image',
                           'publish-npm-platforms', 'publish-browser', 'publish-python-wheels'):
             with self.subTest(publisher=publisher):
                 self.assertIn('publish-github', jobs[publisher]['needs'])

@@ -6,12 +6,15 @@ use super::{
 };
 use crate::storage::engine::graph_store::{GraphStore, Namespace, StoredNode};
 use crate::storage::engine::graph_table_index::GraphTableIndex;
+use crate::storage::query::evaluator;
+use reddb_engine::query::runtime::filter::{evaluate_filter_truth, like_matches};
 use reddb_rql::ast::{
-    CompareOp, EdgeDirection, EdgePattern, FieldRef, Filter, GraphPattern, GraphQuery, JoinQuery,
-    JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
+    CompareOp, EdgeDirection, EdgePattern, Expr, FieldRef, Filter, GraphPattern, GraphQuery,
+    JoinQuery, JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
 };
 use reddb_rql::sql_lowering::{
-    effective_graph_filter, effective_graph_projections, effective_path_filter,
+    effective_graph_filter, effective_graph_projections, effective_path_filter, expr_to_filter,
+    filter_to_expr,
 };
 use reddb_types::Value;
 
@@ -313,14 +316,16 @@ impl UnifiedExecutor {
         let effective_filter = effective_graph_filter(query);
         let effective_projections = effective_graph_projections(query);
 
-        let matches = self.match_pattern_on(graph, &query.pattern, &mut stats)?;
+        // Prune only starts that cannot pass the full filter below.
+        let matches =
+            self.match_pattern_on(graph, &query.pattern, effective_filter.as_ref(), &mut stats)?;
 
         for matched in matches {
             self.check_work(1)?;
             if Self::graph_limit_reached(result.records.len(), query.limit) {
                 break;
             }
-            if !self.eval_filter_on_match(&effective_filter, &matched) {
+            if !self.eval_filter_on_match(&effective_filter, &matched)? {
                 continue;
             }
             let record = self.project_match(&matched, &effective_projections);
@@ -439,7 +444,7 @@ impl UnifiedExecutor {
     pub fn execute(&self, query: &QueryExpr) -> Result<UnifiedResult, ExecutionError> {
         match query {
             QueryExpr::Table(q) => self.exec_table(q),
-            QueryExpr::Graph(q) => self.exec_graph(q),
+            QueryExpr::Graph(q) => self.exec_graph_on(&self.graph, q),
             QueryExpr::Join(q) => self.exec_join(q),
             QueryExpr::Path(q) => self.exec_path(q),
             QueryExpr::Vector(_) => {
@@ -562,50 +567,55 @@ impl UnifiedExecutor {
         Ok(UnifiedResult::empty())
     }
 
-    /// Execute a graph query
-    fn exec_graph(&self, query: &GraphQuery) -> Result<UnifiedResult, ExecutionError> {
-        let mut result = UnifiedResult::empty();
-        let mut stats = QueryStats::default();
-
-        // Match the pattern
-        let matches = self.match_pattern(&query.pattern, &mut stats)?;
-
-        let effective_filter = effective_graph_filter(query);
-        let effective_projections = effective_graph_projections(query);
-
-        for matched in matches {
-            self.check_work(1)?;
-            if Self::graph_limit_reached(result.records.len(), query.limit) {
-                break;
-            }
-            if !self.eval_filter_on_match(&effective_filter, &matched) {
-                continue;
-            }
-            let record = self.project_match(&matched, &effective_projections);
-            result.push(record);
-        }
-
-        result.stats = stats;
-        Ok(result)
-    }
-
     fn graph_limit_reached(row_count: usize, limit: Option<u64>) -> bool {
         limit.is_some_and(|limit| row_count as u64 >= limit)
     }
 
-    /// Match a graph pattern
-    fn match_pattern(
+    /// Only a comparison against a literal can be decided from one node.
+    /// Require a fixed chain so a later hop cannot replace the binding or
+    /// report a missing source that pruning would otherwise hide.
+    fn first_node_comparison<'a>(
         &self,
         pattern: &GraphPattern,
-        stats: &mut QueryStats,
-    ) -> Result<Vec<PatternMatch>, ExecutionError> {
-        self.match_pattern_on(self.graph.as_ref(), pattern, stats)
+        filter: Option<&'a Filter>,
+    ) -> Option<(&'a str, &'a CompareOp, &'a Value)> {
+        let Filter::Compare { field, op, value } = filter? else {
+            return None;
+        };
+        let (alias, property) = match field {
+            FieldRef::TableColumn { table, column } => (table, column.as_str()),
+            FieldRef::NodeProperty { alias, property } => (alias, property.as_str()),
+            FieldRef::NodeId { alias } => (alias, "id"),
+            FieldRef::EdgeProperty { .. } => return None,
+        };
+        // Checked calls must retain their original work charges and errors.
+        if self.work_check.is_some()
+            || crate::runtime::masking::any_active_masking()
+            || pattern.edges.is_empty()
+            || pattern.nodes.len() != pattern.edges.len() + 1
+            || alias.is_empty()
+            || alias != &pattern.nodes[0].alias
+        {
+            return None;
+        }
+        for (edge, pair) in pattern.edges.iter().zip(pattern.nodes.windows(2)) {
+            if edge.from != pair[0].alias
+                || edge.to != pair[1].alias
+                || &edge.to == alias
+                || edge.alias.as_ref() == Some(alias)
+                || (edge.min_hops, edge.max_hops) != (1, 1)
+            {
+                return None;
+            }
+        }
+        Some((property, op, value))
     }
 
     fn match_pattern_on(
         &self,
         graph: &GraphStore,
         pattern: &GraphPattern,
+        filter: Option<&Filter>,
         stats: &mut QueryStats,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         if pattern.nodes.is_empty() {
@@ -614,7 +624,8 @@ impl UnifiedExecutor {
 
         // Start with first node pattern
         let first = &pattern.nodes[0];
-        let mut matches = self.find_matching_nodes_on(graph, first, stats)?;
+        let comparison = self.first_node_comparison(pattern, filter);
+        let mut matches = self.find_matching_nodes_on(graph, first, comparison, stats)?;
 
         // Extend matches for each edge pattern
         for edge_pattern in &pattern.edges {
@@ -630,6 +641,7 @@ impl UnifiedExecutor {
         &self,
         graph: &GraphStore,
         pattern: &NodePattern,
+        comparison: Option<(&str, &CompareOp, &Value)>,
         stats: &mut QueryStats,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut matches = Vec::new();
@@ -657,12 +669,25 @@ impl UnifiedExecutor {
                 }
             }
 
-            if match_props {
-                let mut pm = PatternMatch::new();
-                pm.nodes
-                    .insert(pattern.alias.clone(), self.matched_node(&node));
-                matches.push(pm);
+            if !match_props {
+                continue;
             }
+
+            if let Some((property, op, expected)) = comparison {
+                // WHERE resolves built-ins before user properties, unlike
+                // inline pattern filters. Use only the materialized graph.
+                let builtin = Self::node_stored_property_value(&node, property);
+                let actual = builtin
+                    .as_ref()
+                    .or_else(|| self.node_properties.get(&node.id)?.get(property));
+                if !actual.is_some_and(|v| self.compare_values(v, op, expected)) {
+                    continue;
+                }
+            }
+            let mut pm = PatternMatch::new();
+            pm.nodes
+                .insert(pattern.alias.clone(), self.matched_node(&node));
+            matches.push(pm);
         }
 
         Ok(matches)
@@ -831,15 +856,68 @@ impl UnifiedExecutor {
     }
 
     /// Evaluate a filter on a pattern match
-    fn eval_filter_on_match(&self, filter: &Option<Filter>, matched: &PatternMatch) -> bool {
+    fn eval_filter_on_match(
+        &self,
+        filter: &Option<Filter>,
+        matched: &PatternMatch,
+    ) -> Result<bool, ExecutionError> {
         match filter {
-            None => true,
-            Some(f) => self.eval_filter(f, matched),
+            None => Ok(true),
+            Some(f) => Ok(self.eval_filter(f, matched)? == Some(true)),
         }
     }
 
-    /// Evaluate a filter expression
-    fn eval_filter(&self, filter: &Filter, matched: &PatternMatch) -> bool {
+    /// Evaluate a filter with SQL's three-valued logic. `None` is unknown.
+    fn eval_filter(
+        &self,
+        filter: &Filter,
+        matched: &PatternMatch,
+    ) -> Result<Option<bool>, ExecutionError> {
+        evaluate_filter_truth(filter, &|leaf| match leaf {
+            Filter::CompareExpr { lhs, op, rhs } => {
+                self.eval_expression_filter(leaf, lhs, *op, rhs, matched)
+            }
+            _ => Ok(Some(self.eval_filter_leaf(leaf, matched))),
+        })
+    }
+
+    /// Evaluate a condition that is stored as an expression, such as a
+    /// function call, arithmetic, or a text condition of a reused statement.
+    fn eval_expression_filter(
+        &self,
+        filter: &Filter,
+        lhs: &Expr,
+        op: CompareOp,
+        rhs: &Expr,
+        matched: &PatternMatch,
+    ) -> Result<Option<bool>, ExecutionError> {
+        // A reused statement stores `name STARTS WITH 'A'` as
+        // `STARTS_WITH(name, 'A') = TRUE`. Read it as the parser does.
+        let is_true = matches!(
+            rhs,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                ..
+            }
+        );
+        if op == CompareOp::Eq && is_true {
+            let condition = expr_to_filter(lhs);
+            if !matches!(condition, Filter::CompareExpr { .. }) {
+                return self.eval_filter(&condition, matched);
+            }
+        }
+        // A node or edge without the property reads as NULL.
+        let row =
+            |field: &FieldRef| Some(self.get_field_value(field, matched).unwrap_or(Value::Null));
+        match evaluator::evaluate(&filter_to_expr(filter), &row) {
+            Ok(Value::Boolean(truth)) => Ok(Some(truth)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(ExecutionError::new(error.to_string())),
+        }
+    }
+
+    /// Evaluate a condition on stored values
+    fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> bool {
         match filter {
             Filter::Compare { field, op, value } => {
                 let actual = self.get_field_value(field, matched);
@@ -856,21 +934,9 @@ impl UnifiedExecutor {
                     _ => false,
                 }
             }
-            Filter::CompareExpr { .. } => {
-                // The unified graph-level executor doesn't yet carry
-                // the `UnifiedRecord` context that expr_eval needs.
-                // Return false (conservative — the predicate is
-                // treated as unmatched) until the executor is
-                // upgraded in Week 5.
-                false
+            Filter::CompareExpr { .. } | Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+                unreachable!("handled in eval_filter")
             }
-            Filter::And(left, right) => {
-                self.eval_filter(left, matched) && self.eval_filter(right, matched)
-            }
-            Filter::Or(left, right) => {
-                self.eval_filter(left, matched) || self.eval_filter(right, matched)
-            }
-            Filter::Not(inner) => !self.eval_filter(inner, matched),
             Filter::IsNull(field) => self.get_field_value(field, matched).is_none(),
             Filter::IsNotNull(field) => self.get_field_value(field, matched).is_some(),
             Filter::In { field, values } => match self.get_field_value(field, matched) {
@@ -882,7 +948,7 @@ impl UnifiedExecutor {
                 None => false,
             },
             Filter::Like { field, pattern } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => self.match_like(&s, pattern),
+                Some(Value::Text(s)) => like_matches(&s, pattern),
                 _ => false,
             },
             Filter::StartsWith { field, prefix } => match self.get_field_value(field, matched) {
@@ -897,24 +963,6 @@ impl UnifiedExecutor {
                 Some(Value::Text(s)) => s.contains(substring),
                 _ => false,
             },
-        }
-    }
-
-    /// Simple LIKE pattern matching (% and _ wildcards)
-    fn match_like(&self, text: &str, pattern: &str) -> bool {
-        // Simple implementation: convert % to .* and _ to .
-        let regex_pattern = pattern.replace('%', ".*").replace('_', ".");
-
-        // Basic match without regex (for simplicity)
-        if pattern.starts_with('%') && pattern.ends_with('%') {
-            let inner = &pattern[1..pattern.len() - 1];
-            text.contains(inner)
-        } else if let Some(suffix) = pattern.strip_prefix('%') {
-            text.ends_with(suffix)
-        } else if let Some(prefix) = pattern.strip_suffix('%') {
-            text.starts_with(prefix)
-        } else {
-            text == pattern || regex_pattern == text
         }
     }
 
@@ -1313,5 +1361,365 @@ struct PatternMatch {
 impl PatternMatch {
     fn new() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod first_node_tests {
+    use super::*;
+    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+    use crate::{RedDBOptions, RedDBRuntime};
+
+    fn ring(size: usize) -> UnifiedExecutor {
+        let graph = Arc::new(GraphStore::new());
+        let mut properties = HashMap::new();
+        for i in 0..size {
+            let id = format!("p{i}");
+            graph
+                .add_node_with_label(&id, &format!("name{i}"), "person")
+                .unwrap();
+            properties.insert(
+                id,
+                HashMap::from([("rank".into(), Value::Integer(i as i64))]),
+            );
+        }
+        for i in 0..size {
+            graph
+                .add_edge_with_label(
+                    &format!("p{i}"),
+                    &format!("p{}", (i + 1) % size),
+                    "calls",
+                    1.0,
+                )
+                .unwrap();
+        }
+        UnifiedExecutor::new_with_node_properties(
+            graph,
+            Arc::new(GraphTableIndex::new()),
+            properties,
+        )
+    }
+
+    fn graph_query(sql: &str) -> GraphQuery {
+        let QueryExpr::Graph(query) = reddb_rql::modes::parse_multi(sql).unwrap() else {
+            panic!("expected MATCH");
+        };
+        query
+    }
+
+    const ONE: &str = "MATCH (n)-[e:calls]->(m) WHERE n.rank = 0 RETURN m.rank AS r";
+    const TWO: &str =
+        "MATCH (n)-[e:calls]->(m)-[:calls]->(lastnode) WHERE n.rank = 0 RETURN lastnode.rank AS r";
+
+    // The checked path must retain all work charges, so it is also a reference
+    // for ordering, multiplicity and values under post-expansion filtering.
+    fn parity(exec: &mut UnifiedExecutor, query: GraphQuery) -> (UnifiedResult, u64) {
+        let query = QueryExpr::Graph(query);
+        exec.work_check = Some(|_| Ok(()));
+        let reference = exec.execute(&query).unwrap();
+        exec.work_check = None;
+        let actual = exec.execute(&query).unwrap();
+        assert_eq!(actual.stats.nodes_scanned, reference.stats.nodes_scanned);
+        assert_eq!(actual.len(), reference.len());
+        for (a, b) in actual.records.iter().zip(&reference.records) {
+            assert_eq!(a.get("r"), b.get("r"));
+            for (name, node) in &b.nodes {
+                assert_eq!(a.nodes[name].id, node.id);
+            }
+            for (name, edge) in &b.edges {
+                assert_eq!(a.edges[name].weight, edge.weight);
+                assert_eq!(a.edges[name].from, edge.from);
+                assert_eq!(a.edges[name].to, edge.to);
+            }
+        }
+        (actual, reference.stats.edges_scanned)
+    }
+
+    #[test]
+    fn b162b_first_alias_reduces_one_and_two_hop_work_before_limit() {
+        let mut exec = ring(108);
+        for (sql, hops) in [(ONE, 1), (TWO, 2)] {
+            for limit in [None, Some(1), Some(0)] {
+                let mut q = graph_query(sql);
+                q.limit = limit;
+                let (result, baseline) = parity(&mut exec, q);
+                assert_eq!(baseline, 108 * hops);
+                assert_eq!(result.stats.edges_scanned, hops);
+                assert_eq!(result.stats.nodes_scanned, 108);
+                if limit == Some(0) {
+                    assert!(result.is_empty());
+                } else {
+                    assert_eq!(result.len(), 1);
+                    assert_eq!(
+                        result.records[0].get("r"),
+                        Some(&Value::Integer(hops as i64))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b162b_comparisons_preserve_null_missing_mixed_types_and_intrinsics() {
+        let mut exec = ring(6);
+        let props = Arc::make_mut(&mut exec.node_properties);
+        props.get_mut("p1").unwrap().clear();
+        for (id, value) in [
+            ("p2", Value::Null),
+            ("p3", Value::Float(0.0)),
+            ("p4", Value::text("0")),
+        ] {
+            props.get_mut(id).unwrap().insert("rank".into(), value);
+        }
+        for key in ["id", "label", "node_type", "type"] {
+            props
+                .get_mut("p0")
+                .unwrap()
+                .insert(key.into(), Value::text("shadow"));
+        }
+        for sql in [ONE, TWO] {
+            for op in [
+                CompareOp::Eq,
+                CompareOp::Ne,
+                CompareOp::Lt,
+                CompareOp::Le,
+                CompareOp::Gt,
+                CompareOp::Ge,
+            ] {
+                for value in [
+                    Value::Null,
+                    Value::Integer(0),
+                    Value::Float(1.5),
+                    Value::text("0"),
+                ] {
+                    let mut q = graph_query(sql);
+                    q.filter = Some(Filter::compare(FieldRef::node_prop("n", "rank"), op, value));
+                    let (result, baseline) = parity(&mut exec, q);
+                    assert!(result.stats.edges_scanned < baseline); // missing p1
+                }
+            }
+        }
+        // MATCH sees the decoded node type, which can be a legacy label_N
+        // for a custom category. A shadowing property must never win.
+        let stored_type = exec
+            .graph
+            .iter_nodes()
+            .find(|n| n.id == "p0")
+            .unwrap()
+            .node_type;
+        for (field, expected) in [
+            (FieldRef::node_id("n"), "p0"),
+            (FieldRef::column("n", "id"), "p0"),
+            (FieldRef::node_prop("n", "label"), "name0"),
+            (FieldRef::node_prop("n", "node_type"), stored_type.as_str()),
+            (FieldRef::column("n", "type"), stored_type.as_str()),
+        ] {
+            let mut q = graph_query(ONE);
+            q.filter = Some(Filter::compare(field, CompareOp::Eq, Value::text(expected)));
+            let (result, _) = parity(&mut exec, q);
+            assert!(
+                result.records.iter().any(|row| row.nodes["n"].id == "p0"),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn b162b_parallel_edges_and_directions_keep_order_and_multiplicity() {
+        let mut exec = ring(4);
+        exec.graph
+            .add_edge_with_label("p0", "p1", "calls", 2.0)
+            .unwrap();
+        exec.graph
+            .add_edge_with_label("p0", "p2", "calls", 3.0)
+            .unwrap();
+        for (direction, count) in [
+            (EdgeDirection::Outgoing, 3),
+            (EdgeDirection::Incoming, 1),
+            (EdgeDirection::Both, 4),
+        ] {
+            for limit in [None, Some(1)] {
+                let mut q = graph_query(TWO);
+                q.pattern.edges[0].direction = direction;
+                q.limit = limit;
+                let (rows, _) = parity(&mut exec, q);
+                assert_eq!(rows.len(), if limit.is_some() { 1 } else { count });
+            }
+        }
+    }
+
+    #[test]
+    fn b162b_uncertain_bindings_and_work_checks_keep_late_evaluation() {
+        let mut exec = ring(4);
+        let first = graph_query(ONE);
+        let later = Filter::compare(
+            FieldRef::column("m", "rank"),
+            CompareOp::Eq,
+            Value::Integer(1),
+        );
+        for filter in [
+            later.clone(),
+            first.filter.clone().unwrap().or(later),
+            Filter::IsNull(FieldRef::column("n", "missing")),
+            Filter::compare(
+                FieldRef::column("", "rank"),
+                CompareOp::Eq,
+                Value::Integer(0),
+            ),
+            Filter::CompareFields {
+                left: FieldRef::node_prop("n", "rank"),
+                op: CompareOp::Lt,
+                right: FieldRef::node_prop("m", "rank"),
+            },
+        ] {
+            let mut q = first.clone();
+            q.filter = Some(filter);
+            let (result, baseline) = parity(&mut exec, q);
+            assert_eq!(result.stats.edges_scanned, baseline);
+        }
+        let mut rebound = first.clone();
+        rebound.pattern.nodes[1].alias = "n".into();
+        rebound.pattern.edges[0].to = "n".into();
+        let mut collision = first.clone();
+        collision.pattern.edges[0].alias = Some("n".into());
+        let mut variable = first.clone();
+        variable.pattern.edges[0].max_hops = 3;
+        for query in [rebound, collision, variable] {
+            let (result, baseline) = parity(&mut exec, query);
+            assert_eq!(result.stats.edges_scanned, baseline);
+        }
+        let mut broken =
+            graph_query("MATCH (n)-[:calls]->(m) WHERE n.rank = 99 RETURN m.rank AS r");
+        broken.pattern.edges[0].from = "unknown".into();
+        let err = exec.execute(&QueryExpr::Graph(broken)).unwrap_err();
+        assert!(err.to_string().contains("Source node 'unknown' not found"));
+    }
+
+    fn seed(rt: &RedDBRuntime) {
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE GRAPH links",
+            "INSERT INTO links NODE (label,node_type,score) VALUES ('alice','person',0)",
+            "INSERT INTO links NODE (label,node_type,score) VALUES ('bob','person',1)",
+            "INSERT INTO links NODE (label,node_type,score) VALUES ('cara','person',2)",
+            "INSERT INTO links EDGE (label,from,to,visible) VALUES ('calls','alice','bob',true)",
+            "INSERT INTO links EDGE (label,from,to,visible) VALUES ('calls','bob','cara',true)",
+        ] {
+            rt.execute_query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    const READ: &str = "MATCH (n)-[:calls]->(m) WHERE n.score = 0 RETURN m.score AS r";
+
+    #[test]
+    fn b162b_resident_and_paged_reopen_keep_rls_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        let check = |rt: &RedDBRuntime| {
+            let one = rt.execute_query(READ).unwrap().result;
+            assert_eq!(one.stats.edges_scanned, 1);
+            assert_eq!(one.len(), 1);
+            assert_eq!(one.records[0].get("r"), Some(&Value::Integer(1)));
+            let two = rt.execute_query("MATCH (n)-[:calls]->(m)-[:calls]->(lastnode) WHERE n.score < 1 RETURN lastnode.score AS r LIMIT 1").unwrap().result;
+            assert_eq!(two.len(), 1);
+            assert_eq!(two.records[0].get("r"), Some(&Value::Integer(2)));
+            assert_eq!(two.stats.edges_scanned, 2);
+        };
+        let rt = open();
+        seed(&rt);
+        check(&rt);
+        rt.checkpoint().unwrap();
+        drop(rt);
+        let rt = open();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        check(&rt);
+        for sql in [
+            "CREATE POLICY nodes ON NODES OF links USING (properties.score < 1)",
+            "CREATE POLICY edges ON EDGES OF links USING (properties.visible = true)",
+            "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        assert!(rt.execute_query(READ).unwrap().result.is_empty());
+        rt.execute_query("DROP POLICY nodes ON links").unwrap();
+        rt.execute_query("CREATE POLICY nodes ON NODES OF links USING (true)")
+            .unwrap();
+        check(&rt);
+        rt.execute_query("DROP POLICY edges ON links").unwrap();
+        rt.execute_query("CREATE POLICY edges ON EDGES OF links USING (false)")
+            .unwrap();
+        assert!(rt.execute_query(READ).unwrap().result.is_empty());
+    }
+
+    #[test]
+    fn b162b_collection_policy_and_active_masking_precede_expansion() {
+        use crate::auth::{
+            policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
+        };
+        let rt = RedDBRuntime::in_memory().unwrap();
+        seed(&rt);
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..Default::default()
+        }));
+        for (user, extra) in [
+            ("reader", ""),
+            (
+                "restricted",
+                r#",{"effect":"deny","actions":["select"],"resources":["collection:links"]}"#,
+            ),
+        ] {
+            auth.create_user(user, "password", Role::Write).unwrap();
+            let policy = format!(
+                r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}{extra}]}}"#
+            );
+            auth.put_policy(Policy::from_json_str(&policy).unwrap())
+                .unwrap();
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .unwrap();
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        rt.set_auth_store(auth);
+        for (user, count) in [("reader", 1), ("restricted", 0)] {
+            let bundle = SnapshotBundle {
+                auth: Some((user.into(), Role::Write)),
+                auth_principal: Some(UserId::platform(user)),
+                ..Default::default()
+            };
+            let result = with_snapshot_bundle(&bundle, || rt.execute_query(READ))
+                .unwrap()
+                .result;
+            assert_eq!(result.len(), count);
+            assert_eq!(result.stats.edges_scanned, count as u64);
+        }
+
+        let masked = RedDBRuntime::in_memory().unwrap();
+        masked
+            .execute_query("CREATE TABLE contacts (email TEXT MASKED WITH EMAIL)")
+            .unwrap();
+        with_snapshot_bundle(
+            &SnapshotBundle {
+                anonymous: true,
+                ..Default::default()
+            },
+            || {
+                let _guard = crate::runtime::masking::ActiveMaskingGuard::enter(&masked);
+                assert!(crate::runtime::masking::any_active_masking());
+                let (result, baseline) = parity(&mut ring(4), graph_query(ONE));
+                assert_eq!(result.stats.edges_scanned, baseline);
+            },
+        );
     }
 }

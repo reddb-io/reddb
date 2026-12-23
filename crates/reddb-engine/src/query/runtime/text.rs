@@ -29,6 +29,19 @@ pub fn regex_is_match(text: &str, pattern: &str) -> Result<bool, regex::Error> {
     Ok(compile_match_regex(pattern)?.is_match(text))
 }
 
+/// `REGEXP_LIKE` on evaluated arguments. `None` means that the types don't fit.
+pub fn regexp_like(arguments: &[Value]) -> Result<Option<Value>, regex::Error> {
+    match arguments {
+        [Value::Text(text), Value::Text(pattern)] => {
+            regex_is_match(text, pattern).map(|matched| Some(Value::Boolean(matched)))
+        }
+        [Value::Null, Value::Null | Value::Text(_)] | [Value::Text(_), Value::Null] => {
+            Ok(Some(Value::Null))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn compile_match_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     // PostgreSQL's default mode lets a dot match a newline.
     regex_builder(pattern).dot_matches_new_line(true).build()
@@ -79,7 +92,6 @@ pub fn substring_pattern_text(text: &str, pattern: &str) -> Option<String> {
 pub(crate) fn postgres_text_search(name: &str, arguments: &[Value]) -> Option<Value> {
     match arguments {
         [Value::Text(text), Value::Text(pattern)] => match name {
-            "STARTS_WITH" => Some(Value::Boolean(text.starts_with(pattern.as_ref()))),
             "STRPOS" => Some(Value::Integer(position_text(pattern, text))),
             _ => None,
         },

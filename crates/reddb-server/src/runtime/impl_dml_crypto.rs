@@ -8,10 +8,7 @@
 
 use super::*;
 
-/// Sentinel prefix produced by the parser for `PASSWORD('...')` and
-/// `SECRET('...')` literals. The runtime strips this marker and
-/// applies the actual crypto transform during INSERT execution.
-pub(crate) const PLAINTEXT_SENTINEL: &str = "@@plain@@";
+use crate::storage::unified::store::secret_guard::{has_plaintext_marker, PLAINTEXT_SENTINEL};
 
 #[derive(Debug)]
 pub(crate) struct SecretInputReadLimit {
@@ -180,14 +177,34 @@ impl RedDBRuntime {
                     Ok(Value::Secret(bytes))
                 }
             }
+            Value::Array(items) => Ok(Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| self.resolve_crypto_sentinel(item))
+                    .collect::<RedDBResult<_>>()?,
+            )),
             other => Ok(other),
         }
+    }
+
+    /// Encrypt or hash the `SECRET()` and `PASSWORD()` literals of a statement.
+    /// Call it once per statement, before any path that writes the values.
+    pub(crate) fn resolve_crypto_sentinels<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a mut Value>,
+    ) -> RedDBResult<()> {
+        for value in values {
+            if has_plaintext_marker(value) {
+                *value = self.resolve_crypto_sentinel(std::mem::replace(value, Value::Null))?;
+            }
+        }
+        Ok(())
     }
 }
 
 /// Encode an AES-256-GCM ciphertext as `[12-byte nonce][ciphertext||tag]`.
 /// This is the on-disk representation of `Value::Secret`.
-fn encrypt_secret_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+pub(super) fn encrypt_secret_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let nonce_bytes = crate::auth::store::random_bytes(12);
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&nonce_bytes[..12]);

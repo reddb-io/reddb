@@ -330,7 +330,7 @@ pub fn aggregate_morsel_into_with_stats(
         }
     }
 
-    if let Some(s) = stats.as_deref_mut() {
+    if let Some(s) = stats {
         s.hash_fallback_morsels += 1;
     }
     aggregate_hash_fallback(
@@ -400,8 +400,8 @@ pub fn aggregate_dict_column_into(
             }
         }
 
-        for code in 0..card {
-            if !occupied[code] {
+        for (code, &present) in occupied.iter().enumerate() {
+            if !present {
                 continue;
             }
             let base = code * num_specs;
@@ -417,7 +417,7 @@ pub fn aggregate_dict_column_into(
         return;
     }
 
-    if let Some(s) = stats.as_deref_mut() {
+    if let Some(s) = stats {
         s.hash_fallback_morsels += 1;
     }
     for row in start..end {
@@ -539,14 +539,13 @@ fn try_aggregate_dense_int64(
     let mut any_non_null = false;
     let mut any_selected = false;
 
-    for row in start..end {
+    for (row, &v) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
         }
         any_selected = true;
         let valid = validity.and_then(|v| v.get(row).copied()).unwrap_or(true);
         if valid {
-            let v = data[row];
             if !any_non_null {
                 min_k = v;
                 max_k = v;
@@ -597,7 +596,7 @@ fn try_aggregate_dense_int64(
     }
     let mut null_accs: Option<Vec<PartialAggregateState>> = None;
 
-    for row in start..end {
+    for (row, &value) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
         }
@@ -610,7 +609,7 @@ fn try_aggregate_dense_int64(
             }
             continue;
         }
-        let idx = (i128::from(data[row]) - i128::from(min_k)) as usize;
+        let idx = (i128::from(value) - i128::from(min_k)) as usize;
         occupied[idx] = true;
         let base = idx * num_specs;
         for (s_idx, spec) in specs.iter().enumerate() {
@@ -650,14 +649,14 @@ fn aggregate_dense_bool(
     groups: &mut IndexMap<GroupKey, Vec<PartialAggregateState>>,
 ) {
     let mut slots: [Option<Vec<PartialAggregateState>>; 3] = [None, None, None];
-    for row in start..end {
+    for (row, &value) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
         }
         let valid = validity.and_then(|v| v.get(row).copied()).unwrap_or(true);
         let bucket = if !valid {
             2
-        } else if data[row] {
+        } else if value {
             1
         } else {
             0
@@ -704,7 +703,7 @@ fn aggregate_dense_text_dict<'a>(
     let mut null_accs: Option<Vec<PartialAggregateState>> = None;
     let mut spilled_at: Option<usize> = None;
 
-    for row in start..end {
+    for (row, value) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
         }
@@ -717,7 +716,7 @@ fn aggregate_dense_text_dict<'a>(
             }
             continue;
         }
-        let s = data[row].as_str();
+        let s = value.as_str();
         let code = if let Some(&existing) = dict_lookup.get(s) {
             existing
         } else {
@@ -753,13 +752,13 @@ fn aggregate_dense_text_dict<'a>(
     }
 
     if let Some(resume_row) = spilled_at {
-        for row in resume_row..end {
+        for (row, value) in data[..end].iter().enumerate().skip(resume_row) {
             if !row_selected(selection, selection_is_local, start, row) {
                 continue;
             }
             let valid = validity.and_then(|v| v.get(row).copied()).unwrap_or(true);
             let key = if valid {
-                vec![GroupKeyPart::Text(data[row].clone())]
+                vec![GroupKeyPart::Text(value.clone())]
             } else {
                 vec![GroupKeyPart::Null]
             };

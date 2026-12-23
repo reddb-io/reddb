@@ -8,7 +8,9 @@
 //! installs the verified identity into the request context. This route derives
 //! [`McpCapability`] strictly from that verified role (`Admin` -> `Admin`,
 //! `Write` -> `Write`, `Read` -> `ReadOnly`) and defaults unauthenticated
-//! open/dev listeners to `ReadOnly`.
+//! open/dev listeners to `ReadOnly`. The role only decides which tools the
+//! caller sees. Each tool then applies the same permission rules as the
+//! statement or HTTP route that does the same thing.
 
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use crate::json::{from_slice as json_from_slice, Value as JsonValue};
 use crate::mcp::capability::McpCapability;
 use crate::mcp::protocol;
 use crate::mcp::server::McpServer;
+use crate::server::handlers_auth::{resolve_auth_caller, AccountCaller};
 use crate::server::route_catalog::{
     ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
     RouteMethod, RouteRegistry, RouteRequest, RouteStability,
@@ -65,6 +68,14 @@ fn capability_for_http_caller() -> McpCapability {
     }
 }
 
+/// The answer to one JSON-RPC request of an HTTP request that left a
+/// transaction open: nothing it wrote in there was saved.
+fn left_open_error(request: &JsonValue, error: &RedDBError) -> Option<String> {
+    let id = request.get("id")?;
+    let message = error.to_string();
+    Some(protocol::build_error_message(Some(id), -32000, &message))
+}
+
 fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let payload: JsonValue = match json_from_slice(req.body) {
         Ok(value) => value,
@@ -91,26 +102,33 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
             req.headers,
             req.query,
         );
-    let mut mcp = McpServer::from_shared(server.runtime().clone(), auth_store, capability)
+    let caller = AccountCaller::Request(resolve_auth_caller(server, req.headers));
+    let mut mcp = McpServer::from_shared(server.runtime().clone(), auth_store, caller, capability)
         .with_default_format(default_format);
 
     match payload {
-        JsonValue::Object(_) => match mcp.handle_json_rpc(&payload) {
-            Some(response) => Some(HttpResponse {
-                status: 200,
-                content_type: "application/json",
-                body: response.into_bytes().into(),
-                extra_headers: Vec::new(),
-            }),
-            // JSON-RPC notifications (e.g. `notifications/initialized`) return
-            // 202 Accepted per MCP Streamable HTTP 2025-03-26.
-            None => Some(HttpResponse {
-                status: 202,
-                content_type: "application/json",
-                body: Vec::new().into(),
-                extra_headers: Vec::new(),
-            }),
-        },
+        JsonValue::Object(_) => {
+            let mut response = mcp.handle_json_rpc(&payload);
+            if let Err(error) = server.runtime().refuse_open_transaction() {
+                response = left_open_error(&payload, &error);
+            }
+            match response {
+                Some(response) => Some(HttpResponse {
+                    status: 200,
+                    content_type: "application/json",
+                    body: response.into_bytes().into(),
+                    extra_headers: Vec::new(),
+                }),
+                // JSON-RPC notifications (e.g. `notifications/initialized`) return
+                // 202 Accepted per MCP Streamable HTTP 2025-03-26.
+                None => Some(HttpResponse {
+                    status: 202,
+                    content_type: "application/json",
+                    body: Vec::new().into(),
+                    extra_headers: Vec::new(),
+                }),
+            }
+        }
         JsonValue::Array(items) => {
             if items.is_empty() || items.len() > MAX_MCP_HTTP_BATCH {
                 let err_body = protocol::build_error_message(
@@ -130,6 +148,12 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
                 if let Some(resp) = mcp.handle_json_rpc(item) {
                     responses.push(resp);
                 }
+            }
+            if let Err(error) = server.runtime().refuse_open_transaction() {
+                responses = items
+                    .iter()
+                    .filter_map(|item| left_open_error(item, &error))
+                    .collect();
             }
             if responses.is_empty() {
                 Some(HttpResponse {
@@ -303,6 +327,176 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
         );
         assert!(String::from_utf8_lossy(&list_admin.body).contains("reddb_vault_unseal"));
+    }
+
+    /// The text of a tool call, `Err` when the tool refused it.
+    fn call_tool(
+        server: &RedDBServer,
+        token: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<String, String> {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        );
+        let response = post_mcp(server, "/mcp", Some(token), &body);
+        assert_eq!(response.status, 200);
+        let reply: JsonValue = json_from_str(&String::from_utf8_lossy(&response.body)).unwrap();
+        let text = reply["result"]["content"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("text"))
+            .and_then(JsonValue::as_str)
+            .expect("tool text")
+            .to_string();
+        if reply["result"]["isError"].as_bool() == Some(true) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    #[test]
+    fn http_mcp_account_tools_stay_in_the_callers_tenant() {
+        let (server, _, _, root) = authed_server();
+        let store = Arc::clone(server.auth_store().expect("auth store"));
+        store
+            .create_user_in_tenant(Some("acme"), "chief", "pw", Role::Admin)
+            .unwrap();
+        let chief = store
+            .authenticate_in_tenant(Some("acme"), "chief", "pw")
+            .unwrap()
+            .token;
+        let user = r#"{"username":"ann","password":"pw","role":"admin"}"#;
+        let key = |name: &str| format!(r#"{{"username":"{name}","name":"k","role":"admin"}}"#);
+
+        call_tool(&server, &chief, "reddb_auth_create_user", user).expect("own tenant");
+        assert!(store.get_user(Some("acme"), "ann").is_some());
+        assert!(store.get_user(None, "ann").is_none());
+
+        call_tool(&server, &chief, "reddb_auth_create_api_key", &key("admin"))
+            .expect_err("a key of the platform admin");
+        let made = call_tool(&server, &chief, "reddb_auth_create_api_key", &key("ann"))
+            .expect("a key in the own tenant");
+        let made: JsonValue = json_from_str(&made).unwrap();
+        let (owner, _) = store
+            .validate_token_full(made["key"].as_str().expect("key"))
+            .expect("the key works");
+        assert_eq!(owner, crate::auth::UserId::scoped("acme", "ann"));
+
+        let users = call_tool(&server, &chief, "reddb_auth_list_users", "{}").unwrap();
+        assert!(users.contains("chief") && users.contains("ann"), "{users}");
+        assert!(!users.contains("reader"), "{users}");
+
+        let login = r#"{"username":"admin","password":"pw"}"#;
+        call_tool(&server, &chief, "reddb_auth_login", login).expect_err("another tenant");
+        call_tool(
+            &server,
+            &chief,
+            "reddb_auth_login",
+            r#"{"username":"ann","password":"pw"}"#,
+        )
+        .expect("own tenant");
+        call_tool(&server, &root, "reddb_auth_bootstrap", login).expect_err("bootstrap");
+
+        // A platform admin still creates platform users and sees everyone.
+        call_tool(&server, &root, "reddb_auth_create_user", user).expect("platform user");
+        assert!(store.get_user(None, "ann").is_some());
+        call_tool(&server, &root, "reddb_auth_create_api_key", &key("ann")).expect("key");
+        call_tool(&server, &root, "reddb_auth_create_api_key", &key("reader"))
+            .expect_err("a key with more rights than its user");
+        let users = call_tool(&server, &root, "reddb_auth_list_users", "{}").unwrap();
+        assert!(
+            users.contains("chief") && users.contains("reader"),
+            "{users}"
+        );
+    }
+
+    #[test]
+    fn http_mcp_creates_and_drops_only_what_the_caller_may() {
+        use crate::auth::store::PrincipalRef;
+
+        let (server, _, writer, root) = authed_server();
+        let store = Arc::clone(server.auth_store().expect("auth store"));
+        for (id, action, resource, user) in [
+            ("all", "*", "*", "admin"),
+            ("bills", "select", "table:bills", "writer"),
+        ] {
+            let policy = format!(
+                r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["{resource}"]}}]}}"#
+            );
+            store
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).unwrap())
+                .unwrap();
+            store
+                .attach_policy(PrincipalRef::User(crate::auth::UserId::platform(user)), id)
+                .unwrap();
+        }
+        store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let exists = |name: &str| server.runtime().db().store().get_collection(name).is_some();
+
+        let bills = r#"{"name":"bills"}"#;
+        call_tool(&server, &root, "reddb_create_collection", bills).expect("admin creates");
+        assert!(exists("bills"));
+        for (tool, arguments) in [
+            ("reddb_create_collection", r#"{"name":"extra"}"#),
+            ("reddb_drop_collection", bills),
+        ] {
+            let error = call_tool(&server, &writer, tool, arguments).expect_err(tool);
+            assert!(error.contains("permission denied"), "{tool}: {error}");
+        }
+        assert!(exists("bills") && !exists("extra"));
+        for name in ["", "red.extra"] {
+            let arguments = format!(r#"{{"name":"{name}"}}"#);
+            call_tool(&server, &root, "reddb_create_collection", &arguments).expect_err(name);
+        }
+        call_tool(&server, &root, "reddb_drop_collection", bills).expect("admin drops");
+        assert!(!exists("bills"));
+    }
+
+    #[test]
+    fn http_mcp_transaction_must_end_in_its_batch() {
+        let (server, _, write_tok, _) = authed_server();
+        let call = |id: u32, sql: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"reddb_query","arguments":{{"sql":"{sql}"}}}}}}"#
+            )
+        };
+        let post = |body: &str| {
+            let response = post_mcp(&server, "/mcp", Some(&write_tok), body);
+            assert_eq!(response.status, 200);
+            json_from_str::<JsonValue>(&String::from_utf8_lossy(&response.body)).expect("json")
+        };
+        let rows = || {
+            let result = server.runtime().execute_query("SELECT id FROM orders");
+            result.expect("orders").result.records.len()
+        };
+        let refused = |answer: &JsonValue| {
+            let message = answer["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("open transaction"), "{answer:?}");
+        };
+        post(&call(1, "CREATE TABLE orders (id INTEGER)"));
+
+        refused(&post(&call(2, "BEGIN")));
+        post(&call(3, "INSERT INTO orders (id) VALUES (1)"));
+        post(&call(4, "ROLLBACK"));
+        assert_eq!(rows(), 1, "saved outside the refused transaction");
+
+        let insert = "INSERT INTO orders (id) VALUES (2)";
+        let open = post(&format!("[{},{}]", call(5, "BEGIN"), call(6, insert)));
+        let answers = open.as_array().expect("batch answer");
+        assert_eq!(answers.len(), 2);
+        answers.iter().for_each(refused);
+        assert_eq!(rows(), 1, "rolled back");
+
+        post(&format!(
+            "[{},{},{}]",
+            call(7, "BEGIN"),
+            call(8, insert),
+            call(9, "COMMIT")
+        ));
+        assert_eq!(rows(), 2, "a complete batch commits");
     }
 
     #[test]

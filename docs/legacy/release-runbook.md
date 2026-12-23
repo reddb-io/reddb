@@ -351,6 +351,9 @@ variant of each:
 | `red`        | required     | required      | required        | required            |
 | `red_client` | required     | required      | required        | required            |
 
+The macOS files are only built, and only required, when the repository variable
+`ENABLE_MACOS_ARM64` is `true`. It is off by default.
+
 The static musl variants (`linux-x86_64-static`, `linux-aarch64-static`)
 are also required: they back the `-musl` npm platform packages and the thin
 `Dockerfile.client` image.

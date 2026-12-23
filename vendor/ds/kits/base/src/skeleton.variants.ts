@@ -24,6 +24,7 @@ const SHAPE = {
   list: "grid w-full overflow-hidden",
   document: "grid w-full overflow-hidden",
   card: "grid w-full overflow-hidden",
+  detail: "grid w-full overflow-hidden",
 } as const;
 
 export const skeleton = tv({
@@ -32,8 +33,10 @@ export const skeleton = tv({
   variants: {
     shape: SHAPE,
     animated: { true: "motion-safe:animate-pulse reddb-activity-loop motion-reduce:opacity-75", false: "" },
+    // A definite parent bounds it here; an open page is measured by fillSkeleton.
+    fill: { true: "h-full", false: "" },
   },
-  defaultVariants: { shape: "text", animated: true },
+  defaultVariants: { shape: "text", animated: true, fill: false },
 });
 
 export type SkeletonVariants = VariantProps<typeof skeleton>;

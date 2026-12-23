@@ -69,6 +69,57 @@ impl MetadataValue {
     }
 }
 
+/// A [`MetadataValue`] that is not null, borrowed from where it is stored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MetadataValueRef<'a> {
+    String(&'a str),
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl MetadataValue {
+    /// Borrow the value. Null is `None`.
+    pub fn borrowed(&self) -> Option<MetadataValueRef<'_>> {
+        match self {
+            MetadataValue::String(s) => Some(MetadataValueRef::String(s)),
+            MetadataValue::Integer(i) => Some(MetadataValueRef::Integer(*i)),
+            MetadataValue::Float(f) => Some(MetadataValueRef::Float(*f)),
+            MetadataValue::Bool(b) => Some(MetadataValueRef::Bool(*b)),
+            MetadataValue::Null => None,
+        }
+    }
+}
+
+impl<'a> MetadataValueRef<'a> {
+    /// Same order as [`MetadataValue::compare`].
+    pub fn compare(self, other: &MetadataValue) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Self::String(a), MetadataValue::String(b)) => Some(a.cmp(b.as_str())),
+            (Self::Integer(a), MetadataValue::Integer(b)) => Some(a.cmp(b)),
+            (a, b) => compare_metadata_values(&a.into(), b),
+        }
+    }
+
+    fn text(self) -> Option<&'a str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl From<MetadataValueRef<'_>> for MetadataValue {
+    fn from(value: MetadataValueRef<'_>) -> Self {
+        match value {
+            MetadataValueRef::String(s) => MetadataValue::String(s.to_string()),
+            MetadataValueRef::Integer(i) => MetadataValue::Integer(i),
+            MetadataValueRef::Float(f) => MetadataValue::Float(f),
+            MetadataValueRef::Bool(b) => MetadataValue::Bool(b),
+        }
+    }
+}
+
 impl From<String> for MetadataValue {
     fn from(s: String) -> Self {
         MetadataValue::String(s)
@@ -189,19 +240,21 @@ impl MetadataEntry {
 
     /// Get a metadata value by key
     pub fn get(&self, key: &str) -> Option<MetadataValue> {
+        self.get_ref(key).map(MetadataValue::from)
+    }
+
+    /// Borrow a metadata value by key
+    pub fn get_ref(&self, key: &str) -> Option<MetadataValueRef<'_>> {
         if let Some(s) = self.strings.get(key) {
-            return Some(MetadataValue::String(s.clone()));
+            return Some(MetadataValueRef::String(s));
         }
         if let Some(i) = self.integers.get(key) {
-            return Some(MetadataValue::Integer(*i));
+            return Some(MetadataValueRef::Integer(*i));
         }
         if let Some(f) = self.floats.get(key) {
-            return Some(MetadataValue::Float(*f));
+            return Some(MetadataValueRef::Float(*f));
         }
-        if let Some(b) = self.bools.get(key) {
-            return Some(MetadataValue::Bool(*b));
-        }
-        None
+        self.bools.get(key).map(|b| MetadataValueRef::Bool(*b))
     }
 
     /// Check if a key exists
@@ -326,58 +379,52 @@ impl MetadataFilter {
 
     /// Check if a metadata entry matches this filter
     pub fn matches(&self, entry: &MetadataEntry) -> bool {
+        self.matches_with(&|key| entry.get_ref(key))
+    }
+
+    /// Check the filter against the fields that `field` returns, without
+    /// copying them. `None` is a field that is missing or null.
+    pub fn matches_with<'v>(&self, field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>) -> bool {
+        let compare = |key: &str, value: &MetadataValue| field(key).map(|v| v.compare(value));
+        let equal = |v: MetadataValueRef<'_>, value: &MetadataValue| {
+            v.compare(value) == Some(std::cmp::Ordering::Equal)
+        };
         match self {
-            MetadataFilter::Eq(key, value) => {
-                entry.get(key).map(|v| v.matches_eq(value)).unwrap_or(false)
+            MetadataFilter::Eq(key, value) => field(key).is_some_and(|v| equal(v, value)),
+            MetadataFilter::Ne(key, value) => !field(key).is_some_and(|v| equal(v, value)),
+            MetadataFilter::Gt(key, value) => {
+                compare(key, value).flatten() == Some(std::cmp::Ordering::Greater)
             }
-            MetadataFilter::Ne(key, value) => {
-                entry.get(key).map(|v| !v.matches_eq(value)).unwrap_or(true)
+            MetadataFilter::Gte(key, value) => compare(key, value)
+                .flatten()
+                .is_some_and(std::cmp::Ordering::is_ge),
+            MetadataFilter::Lt(key, value) => {
+                compare(key, value).flatten() == Some(std::cmp::Ordering::Less)
             }
-            MetadataFilter::Gt(key, value) => entry
-                .get(key)
-                .and_then(|v| v.compare(value))
-                .map(|ord| ord == std::cmp::Ordering::Greater)
-                .unwrap_or(false),
-            MetadataFilter::Gte(key, value) => entry
-                .get(key)
-                .and_then(|v| v.compare(value))
-                .map(|ord| ord != std::cmp::Ordering::Less)
-                .unwrap_or(false),
-            MetadataFilter::Lt(key, value) => entry
-                .get(key)
-                .and_then(|v| v.compare(value))
-                .map(|ord| ord == std::cmp::Ordering::Less)
-                .unwrap_or(false),
-            MetadataFilter::Lte(key, value) => entry
-                .get(key)
-                .and_then(|v| v.compare(value))
-                .map(|ord| ord != std::cmp::Ordering::Greater)
-                .unwrap_or(false),
-            MetadataFilter::In(key, values) => entry
-                .get(key)
-                .map(|v| values.iter().any(|val| v.matches_eq(val)))
-                .unwrap_or(false),
-            MetadataFilter::NotIn(key, values) => entry
-                .get(key)
-                .map(|v| !values.iter().any(|val| v.matches_eq(val)))
-                .unwrap_or(true),
-            MetadataFilter::Contains(key, needle) => entry
-                .get(key)
-                .map(|v| v.contains_str(needle))
-                .unwrap_or(false),
-            MetadataFilter::StartsWith(key, prefix) => entry
-                .get(key)
-                .map(|v| v.starts_with(prefix))
-                .unwrap_or(false),
+            MetadataFilter::Lte(key, value) => compare(key, value)
+                .flatten()
+                .is_some_and(std::cmp::Ordering::is_le),
+            MetadataFilter::In(key, values) => {
+                field(key).is_some_and(|v| values.iter().any(|value| equal(v, value)))
+            }
+            MetadataFilter::NotIn(key, values) => {
+                !field(key).is_some_and(|v| values.iter().any(|value| equal(v, value)))
+            }
+            MetadataFilter::Contains(key, needle) => {
+                field(key).is_some_and(|v| v.text().is_some_and(|s| s.contains(needle.as_str())))
+            }
+            MetadataFilter::StartsWith(key, prefix) => {
+                field(key).is_some_and(|v| v.text().is_some_and(|s| s.starts_with(prefix.as_str())))
+            }
             MetadataFilter::EndsWith(key, suffix) => {
-                entry.get(key).map(|v| v.ends_with(suffix)).unwrap_or(false)
+                field(key).is_some_and(|v| v.text().is_some_and(|s| s.ends_with(suffix.as_str())))
             }
             MetadataFilter::GeoRadius { .. } => false,
-            MetadataFilter::Exists(key) => entry.contains_key(key),
-            MetadataFilter::NotExists(key) => !entry.contains_key(key),
-            MetadataFilter::And(filters) => filters.iter().all(|f| f.matches(entry)),
-            MetadataFilter::Or(filters) => filters.iter().any(|f| f.matches(entry)),
-            MetadataFilter::Not(filter) => !filter.matches(entry),
+            MetadataFilter::Exists(key) => field(key).is_some(),
+            MetadataFilter::NotExists(key) => field(key).is_none(),
+            MetadataFilter::And(filters) => filters.iter().all(|f| f.matches_with(field)),
+            MetadataFilter::Or(filters) => filters.iter().any(|f| f.matches_with(field)),
+            MetadataFilter::Not(filter) => !filter.matches_with(field),
         }
     }
 }
@@ -404,6 +451,36 @@ mod tests {
             MetadataValue::from(true).compare(&MetadataValue::from("true")),
             None
         );
+    }
+
+    #[test]
+    fn borrowed_values_compare_like_owned_ones() {
+        let values = [
+            MetadataValue::from("a"),
+            MetadataValue::from("é"),
+            MetadataValue::from("5"),
+            MetadataValue::from(5_i64),
+            MetadataValue::from(i64::MAX),
+            MetadataValue::from(5.0_f64),
+            MetadataValue::from(-0.0_f64),
+            MetadataValue::from(f64::NAN),
+            MetadataValue::from(true),
+            MetadataValue::from(false),
+            MetadataValue::Null,
+        ];
+        for left in &values {
+            let Some(borrowed) = left.borrowed() else {
+                assert_eq!(left, &MetadataValue::Null);
+                continue;
+            };
+            for right in &values {
+                assert_eq!(
+                    borrowed.compare(right),
+                    left.compare(right),
+                    "{left:?} {right:?}"
+                );
+            }
+        }
     }
 
     #[test]

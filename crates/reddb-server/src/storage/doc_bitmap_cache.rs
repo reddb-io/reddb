@@ -17,13 +17,13 @@
 //! - **Level 0 (`Dropped`)**: Shed cleanly under tight memory limits.
 //!
 //! Safety invariants:
-//! - Every surviving candidate and every overlay row is always rechecked by the
+//! - Every scan candidate and every overlay row is rechecked by the
 //!   authoritative RDOC filter, MVCC snapshot visibility, RLS/policy, and TTL.
 //! - Corrupt touched leaves still fail integrity verification cleanly; a
 //!   skipped leaf is never substituted for integrity scrubbing.
 //! - Passive repeat/churn admission avoids learning overhead on one-off queries
 //!   or churning generations, and dense predicates (`>= 75%` surviving rows)
-//!   immediately fall back to sequential row scans.
+//!   fall back to sequential scans unless a complete count is proven.
 //! - Charged into `MemoryPool::IndexMemory`, sheds gracefully (`Level 3 -> 2 ->
 //!   1 -> 0`) under memory pressure, and can be disabled independently via
 //!   `REDDB_DISABLE_DOC_BITMAP_CACHE=1`.
@@ -1256,7 +1256,7 @@ impl BitmapExpr {
                         let no = (!bits.present | eq_valid | uncertain) & w.live;
                         return MaybeMask { yes, no };
                     }
-                    let match_valid = match op {
+                    let mut matched = match op {
                         CompareOp::Eq => p.eq_int(*bound),
                         CompareOp::Lt => p.lt(*bound),
                         CompareOp::Le => p.le(*bound),
@@ -1265,14 +1265,22 @@ impl BitmapExpr {
                         CompareOp::Ne => unreachable!(),
                     } & w.live;
                     let mut uncertain = bits.nonnull & !p.valid & w.live;
-                    // Only eliminate a proven non-match. Keep the negative mask
-                    // conservative so NOT and compound expressions stay sound.
-                    if *op == CompareOp::Lt && *bound <= 256 {
-                        uncertain &= !p.bits[7];
+                    // Outside the byte domain, bit 7 proves an integer >= 256.
+                    // Resolve both polarities so negation remains conservative.
+                    if *bound <= 256 {
+                        let wide = uncertain & p.bits[7];
+                        match op {
+                            CompareOp::Lt => uncertain &= !wide,
+                            CompareOp::Ge => {
+                                matched |= wide;
+                                uncertain &= !wide;
+                            }
+                            _ => {}
+                        }
                     }
                     return MaybeMask {
-                        yes: (match_valid | uncertain) & w.live,
-                        no: (!match_valid) & w.live,
+                        yes: matched | uncertain,
+                        no: !matched & w.live,
                     };
                 }
                 if *op == CompareOp::Ne {
@@ -1339,12 +1347,21 @@ struct ResolvedQueryPlan {
     all_h3_present: bool,
 }
 
+/// Learned only on a complete, decoded image without superseded, moderated
+/// or branch-specific rows. A reader still has to prove every creator visible.
+#[derive(Clone, Copy)]
+struct CountCoverage {
+    writer_range: Option<(u64, u64)>,
+    read_limit: usize,
+}
+
 /// Immutable, generation-pinned Frozen RDOC Document Bitmap Index.
 pub struct DocBitmapIndex {
     source: Weak<dyn CollectionRead + Send + Sync>,
     image: (u32, [u8; 32]),
     backing_revision: u64,
     total_entities: u64,
+    count_coverage: Option<CountCoverage>,
     names: Vec<String>,
     numeric: Vec<Option<usize>>,
     geo: Vec<Option<usize>>,
@@ -1377,6 +1394,7 @@ impl DocBitmapIndex {
             image,
             backing_revision,
             total_entities,
+            count_coverage: None,
             names: query.names.clone(),
             numeric: query.numeric.clone(),
             geo: query.geo.clone(),
@@ -1512,6 +1530,7 @@ impl DocBitmapIndex {
             image: self.image,
             backing_revision: self.backing_revision,
             total_entities: self.total_entities,
+            count_coverage: self.count_coverage,
             names,
             numeric,
             geo,
@@ -1839,6 +1858,8 @@ pub struct DocBitmapCache {
     inner: Mutex<CacheInner>,
     bytes_in_use: AtomicU64,
     entries_count: AtomicU64,
+    #[cfg(test)]
+    pub(crate) exact_counts: AtomicU64,
 }
 
 impl Default for DocBitmapCache {
@@ -1865,6 +1886,8 @@ impl DocBitmapCache {
             }),
             bytes_in_use: AtomicU64::new(0),
             entries_count: AtomicU64::new(0),
+            #[cfg(test)]
+            exact_counts: AtomicU64::new(0),
         }
     }
 
@@ -2239,10 +2262,27 @@ fn extract_rdoc_row_fields(
         bloom
     };
 
+    // The row evaluator and borrowed scans can resolve duplicate keys
+    // differently. Never use an ambiguous or unreadable field as a proof.
+    let mut offsets = [None; MAX_BITMAP_FIELDS];
+    let mut duplicate = false;
+    reddb_types::document_body_codec::visit_field_offsets_with_dict(body, None, |name, offset| {
+        if let Some(i) = query.names.iter().position(|key| key == name) {
+            duplicate |= offsets[i].replace(offset).is_some();
+        }
+    })
+    .ok()?;
+    if duplicate {
+        return None;
+    }
     let mut values = Vec::with_capacity(query.names.len());
-    for name in &query.names {
-        let val = crate::document_body::read_body_field(body, name)
-            .or_else(|| row.get_field(name).cloned());
+    for (name, offset) in query.names.iter().zip(offsets) {
+        let val = match offset {
+            Some(offset) => {
+                Some(reddb_types::document_body_codec::decode_value_at_offset(body, offset).ok()?)
+            }
+            None => row.get_field(name).cloned(),
+        };
         if matches!(val, Some(Value::Secret(_))) {
             return None;
         }
@@ -2376,6 +2416,93 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
         )
     })?;
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
+}
+
+/// Count only proven matches, before candidate density can force a row scan.
+/// A mask's live bits describe physical positions, never MVCC visibility.
+pub(crate) fn try_count_document_ge(
+    db: &crate::storage::unified::RedDB,
+    manager: &crate::storage::unified::SegmentManager,
+    table: &str,
+    alias: &str,
+    filter: &Filter,
+    snapshot: &reddb_engine::transaction::read::SnapshotContext,
+) -> Option<u64> {
+    if !doc_bitmap_cache_enabled()
+        || snapshot.serializable_reader.is_some()
+        || snapshot.requires_index_fallback
+        || snapshot.branch.is_some()
+        || !snapshot.own_xids.is_empty()
+        || !matches!(
+            filter,
+            Filter::Compare {
+                op: CompareOp::Ge,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let cache = db.doc_bitmap_cache();
+    let index = cache.inner.lock().slots.get(table)?.index.clone()?;
+    let proof = index.count_coverage?;
+    let query = DocBitmapQuery::compile(filter, table, alias)?;
+    let BitmapExpr::CompareInt {
+        field,
+        op: CompareOp::Ge,
+        bound: ..=256,
+    } = query.expr
+    else {
+        return None;
+    };
+    let plan = index.resolve_query(&query);
+    if plan.level != 3 {
+        return None;
+    }
+
+    // Pin the immutable source at the same cut as the no-overlay and revision
+    // checks. Release the publication fence before doing the bitwise pass.
+    let store = db.store();
+    let fence = store.vault_publication_lock.try_lock()?;
+    if !std::ptr::eq(manager, store.get_collection(table)?.as_ref()) {
+        return None;
+    }
+    let _cut = manager.clean_backing_cut()?;
+    if !index.valid_for(
+        &manager.backing_source()?,
+        manager.backing_revision(),
+        manager.count() as u64,
+    ) || manager.backing_read_bytes_max()? < proof.read_limit
+        || db.collection_has_timed_visibility(table)
+        || proof.writer_range.is_some_and(|(lo, hi)| {
+            !snapshot
+                .manager
+                .snapshot_covers_count(&snapshot.snapshot, lo, hi)
+        })
+    {
+        return None;
+    }
+    drop(fence);
+
+    let mut count = 0u64;
+    for (leaf_idx, leaf) in index.pages.iter().enumerate() {
+        for off in (0..leaf.slots).step_by(64) {
+            let word = leaf.word_start + off / 64;
+            let bits = index.masks[word * index.names.len() + plan.field_slots[field]];
+            let mask = index.evaluate_word(leaf_idx, leaf, off, &plan, &query);
+            // Do not decide mixed types, negative values or absent fields by
+            // subtraction. Let the canonical predicate evaluate the whole scan.
+            if bits.nonnull != live_word_mask(leaf.slots - off) || mask.yes & mask.no != 0 {
+                return None;
+            }
+            count += (mask.yes & !mask.no).count_ones() as u64;
+        }
+    }
+    cache.note_probe_outcome(table, index.backing_revision, &query, true, count as usize);
+    record_query_hit(index.pages.len() as u64, index.total_entities);
+    #[cfg(test)]
+    cache.exact_counts.fetch_add(1, Ordering::Relaxed);
+    Some(count)
 }
 
 /// High-level entry point for SQL `SELECT` and aggregate scans over paged
@@ -2610,6 +2737,10 @@ fn execute_learn_scan(
     let mut resident_iter = resident_ids.into_iter().peekable();
     let mut cursor = source.cursor()?;
 
+    let mut coverage = (index.level == 3).then_some(CountCoverage {
+        writer_range: None,
+        read_limit: limit_bytes,
+    });
     let mut seen_base: u64 = 0;
     let mut current_leaf_page = 0u32;
     let mut current_leaf_total = 0usize;
@@ -2673,6 +2804,17 @@ fn execute_learn_scan(
             counters.decoded += 1;
         }
 
+        if let Some(proof) = &mut coverage {
+            if entity.branch_version().is_some()
+                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, &entity)
+            {
+                coverage = None;
+            } else if entity.xmin != 0 {
+                let (lo, hi) = proof.writer_range.get_or_insert((entity.xmin, entity.xmin));
+                *lo = (*lo).min(entity.xmin);
+                *hi = (*hi).max(entity.xmin);
+            }
+        }
         if learn_valid {
             let slot_in_leaf = current_leaf_total - current_leaf_left;
             if let Some((row_bloom, fields)) = extract_rdoc_row_fields(&entity, query) {
@@ -2731,6 +2873,7 @@ fn execute_learn_scan(
         && index.level() > 0;
 
     if complete {
+        index.count_coverage = coverage;
         index.finish_build();
         Ok(Some(index))
     } else {
@@ -3333,6 +3476,31 @@ mod tests {
     }
 
     #[test]
+    fn b147g_duplicate_score_cannot_prove_a_count() {
+        let docs = vec![(
+            1,
+            vec![("score", Value::Integer(300)), ("score", Value::Integer(1))],
+        )];
+        let (_store, source) = build_sealed_paged_docs(&docs);
+        let filter = Filter::Compare {
+            field: col("score"),
+            op: CompareOp::Ge,
+            value: Value::Integer(10),
+        };
+        let query = DocBitmapQuery::compile(&filter, "docs", "docs").unwrap();
+        assert!(learn_from_frozen_source(
+            &source,
+            &FrozenOverlay::new(),
+            TEST_VERSION,
+            TEST_LIMIT,
+            1,
+            &query,
+            64 * 1024
+        )
+        .is_err());
+    }
+
+    #[test]
     fn b147a_wide_tag_preserves_mixed_type_and_negated_oracles() {
         assert_eq!(size_of::<NumericPlanes>(), 9 * size_of::<u64>());
         let values = [
@@ -3378,7 +3546,14 @@ mod tests {
         .expect("learn numeric planes");
         assert_eq!(index.level(), 3);
         for bound in [i64::MIN, -1, 0, 10, 128, 255, 256, 257, i64::MAX] {
+            let ge = Filter::Compare {
+                field: col("score"),
+                op: CompareOp::Ge,
+                value: Value::Integer(bound),
+            };
             for filter in [
+                ge.clone(),
+                Filter::Not(Box::new(ge)),
                 less(bound),
                 Filter::Not(Box::new(less(bound))),
                 Filter::Or(

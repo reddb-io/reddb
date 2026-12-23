@@ -17,6 +17,7 @@ pub mod hypertable_pruning;
 pub mod index_only;
 pub mod join_dp;
 pub mod partition_pruning;
+pub mod reuse;
 pub mod shape;
 pub mod stats_provider;
 

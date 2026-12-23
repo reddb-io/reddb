@@ -318,10 +318,15 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
     delete_store
         .create_user("alice", "secret", Role::Admin)
         .expect("seed user");
+    let alice = UserId::platform("alice");
+    delete_store
+        .add_user_to_group(&alice, "staff")
+        .expect("seed group");
     delete_store
         .delete_user_with_control_events("alice", &ctx, &ledger, compliance_config())
         .expect_err("failing ledger rejects delete");
     assert!(delete_store.get_user(None, "alice").is_some());
+    assert_eq!(delete_store.user_attributes(&alice).groups, ["staff"]);
 
     let api_create_store = store();
     api_create_store
@@ -361,4 +366,5 @@ fn compliance_mode_rolls_back_user_lifecycle_mutations_when_allowed_event_fails(
         .expect_err("failing ledger rejects bootstrap");
     assert!(bootstrap_store.needs_bootstrap());
     assert!(bootstrap_store.list_users().is_empty());
+    assert!(bootstrap_store.list_policies().is_empty());
 }

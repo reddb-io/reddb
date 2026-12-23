@@ -25,12 +25,14 @@ QUEUE READ notifications CONSUMER app_server_1 COUNT 10
 QUEUE READ notifications CONSUMER mobile_push  COUNT 10
 ```
 
-Read from a WORK queue — messages are distributed across workers:
+Read from a WORK queue — messages are distributed across workers. Create the group once. In
+`QUEUE ACK`, use the `message_id` that `QUEUE READ` returned:
 
 ```sql
+QUEUE GROUP CREATE tasks workers
 QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5
 QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 5
-QUEUE ACK  tasks GROUP workers 'msg-id-123'
+QUEUE ACK  tasks GROUP workers '1039'
 ```
 
 ## Batch delivery and ACK
@@ -54,6 +56,9 @@ success waits for durability; other modes retain their configured guarantees.
 WORK retires messages and their metadata; FANOUT retires only that group's state.
 Inside an explicit transaction, the existing queue transaction behavior applies:
 rollback restores message availability for redelivery, not the old reservation.
+**For now, run `QUEUE ACK` outside a transaction:** after a `ROLLBACK`, messages can be lost,
+and after a crash, messages that a transaction acknowledged can be delivered again. See the
+[known issues](../reference/limitations.md#known-issues).
 Single-message ACK syntax remains supported.
 
 ## Joining queued messages with business data
@@ -120,17 +125,20 @@ CREATE QUEUE tasks WORK
 -- FANOUT mode
 CREATE QUEUE notifications FANOUT
 
--- Bounded queue (stops accepting when full)
+-- Bounded queue (stops accepting when full, see "Size limit")
 CREATE QUEUE tasks MAX_SIZE 10000
 
 -- With message TTL (messages expire after 24 h)
 CREATE QUEUE events WITH TTL 24h
 
--- Priority queue (highest priority dequeued first)
+-- Priority queue (the priority is ignored for now, see "Priority Queues")
 CREATE QUEUE urgent_tasks PRIORITY
 
 -- With dead-letter queue (after 3 failed attempts)
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3
+
+-- Keep deliveries in memory only, see "Deliveries after a restart"
+CREATE QUEUE tasks WORK LEASE_DURABILITY VOLATILE
 
 -- Combined: bounded FANOUT queue with TTL
 CREATE QUEUE updates FANOUT MAX_SIZE 50000 WITH TTL 1h
@@ -261,8 +269,8 @@ QUEUE GROUP CREATE orders fulfillment
 ### Read as a consumer
 
 ```sql
-QUEUE READ orders GROUP billing     CONSUMER invoice-svc COUNT 10
-QUEUE READ orders GROUP fulfillment CONSUMER warehouse-1 COUNT 10
+QUEUE READ orders GROUP billing     CONSUMER invoice_svc COUNT 10
+QUEUE READ orders GROUP fulfillment CONSUMER warehouse_1 COUNT 10
 ```
 
 Messages remain pending until acknowledged. Unacknowledged messages become available again after an idle timeout or a worker crash.
@@ -318,11 +326,63 @@ override that lands on a DLQ promotion or drop) emit a
 `queue/nack/override` audit event so operators see decisions that
 re-shape operational risk.
 
+### Size limit
+
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages that other
+connections are still writing, so with several writers the queue can hold more. Usually that
+is one message more for each other writer. But it is a whole batch, or all messages of an
+open transaction, if that is what the other writer adds.
+
+### Deliveries after a restart
+
+`LEASE_DURABILITY` decides whether the server stores who has received a message
+and how often. Pushed and acknowledged messages are stored in both modes.
+
+| After a restart | `DURABLE` (default) | `VOLATILE` |
+|---|---|---|
+| Messages that were pushed and not acknowledged | kept | kept |
+| Acknowledged messages | stay removed | stay removed |
+| Messages that a worker had received | stay with that worker until its deadline | available to every worker at once |
+| `delivery_count` and `attempts` | continue | start again at 1 |
+
+> [!WARNING]
+> **Use `VOLATILE` only for `WORK` queues for now.** A group of a `FANOUT` queue can
+> miss messages with it, or get one twice without a restart. See the
+> [known issue](../reference/limitations.md#known-issues).
+
+`VOLATILE` saves a write to disk for every delivery. Use it when a message may
+be processed twice, and note that `MAX_ATTEMPTS` starts again too: a message
+that always fails can be delivered more than `MAX_ATTEMPTS` times if the server
+restarts in between.
+
+After a restart, read the messages again. Don't use a `delivery_id` that a
+`VOLATILE` queue issued before.
+
+Choose the setting when you create the queue:
+
+```sql
+CREATE QUEUE jobs WORK MAX_ATTEMPTS 5 LEASE_DURABILITY VOLATILE
+```
+
+If you change it later, messages that a worker has received and not acknowledged
+are treated differently in each direction:
+
+- **From `VOLATILE` to `DURABLE`:** they are delivered again, and an `ACK` for the
+  earlier delivery fails. A message can be processed twice.
+- **From `DURABLE` to `VOLATILE`, on a `WORK` queue:** they are **not delivered
+  again**, not even after a restart. Let the workers finish and acknowledge what they
+  have before you make this change. If it has already happened, change the queue back
+  and wait until the deadline of those messages has passed:
+
+  ```sql
+  ALTER QUEUE jobs SET LEASE_DURABILITY DURABLE
+  ```
+
 ### Pending messages
 
 ```sql
 QUEUE PENDING orders GROUP billing
-QUEUE CLAIM   orders GROUP billing CONSUMER invoice-svc-2 MIN_IDLE 60000
+QUEUE CLAIM   orders GROUP billing CONSUMER invoice_svc_2 MIN_IDLE 60000
 ```
 
 ## Blocking reads — `QUEUE READ … WAIT`
@@ -407,6 +467,13 @@ load-bearing: a worker that gets an empty result knows the queue is simply idle
 and re-reads; a worker that gets a cancellation error knows the server is going
 away and should stop, not retry. `WAIT` always runs a non-blocking probe first,
 so an immediately-available read returns instantly and never parks.
+
+The server checks the reader's rights before every delivery, not only when the
+wait starts. If the reader can no longer read the queue, or its user was deleted,
+disabled or changed, the next message ends the wait with an error. The message
+stays in the queue for other readers, and its attempt count doesn't change. This
+also applies to RedWire queue subscriptions, which end within a few seconds even
+if no message arrives. A subscription doesn't start again on its own.
 
 ### Maximum wait cap
 
@@ -520,11 +587,16 @@ QUEUE PUSH alerts {"level":"info"}     PRIORITY 1
 QUEUE PUSH alerts {"level":"warning"}  PRIORITY 5
 QUEUE PUSH alerts {"level":"critical"} PRIORITY 10
 
--- Returns critical → warning → info
+-- Should return critical → warning → info. See the warning below.
 QUEUE POP alerts
 QUEUE POP alerts
 QUEUE POP alerts
 ```
+
+> [!WARNING]
+> **The priority is ignored for now.** `QUEUE POP`, `READ` and `PEEK` return the
+> messages in the order they arrived. For urgent messages, use a second queue that
+> your workers read first, or put them at the front with `QUEUE LPUSH`.
 
 ## Dead-Letter Queue
 
@@ -549,6 +621,17 @@ LIMIT 50
 
 Queue projection columns are `id`, `payload`, `priority`, `attempts`, `last_error`, `enqueued_at`, `available_at`, `key`, `dlq`, and `tenant`.
 
+> [!WARNING]
+> For now, read the messages, push them to the other queue and then acknowledge them, instead
+> of using `QUEUE MOVE`:
+>
+> - On a primary with replicas, the moved messages are missing on the replicas, and are lost
+>   if one takes over.
+> - On other servers, `QUEUE MOVE` is refused for messages that were stored before the last
+>   checkpoint or restart.
+>
+> See the [known issues](../reference/limitations.md#known-issues).
+
 Use `QUEUE MOVE` to replay a bounded batch from one queue to another:
 
 ```sql
@@ -558,6 +641,38 @@ LIMIT 100
 ```
 
 `QUEUE MOVE` snapshots eligible source messages, applies the optional predicate, then removes from the source and appends to the destination as one replay operation. If the destination cannot accept the selected batch, the source remains unchanged. A `WHERE` clause requires an explicit `LIMIT`; without `WHERE`, the default limit is one message. Each committed move emits a `queue/move` audit event with source, destination, selected count, and committed count.
+
+## Tenancy and row policies
+
+A queue can be shared by several tenants. Name the field of the message that
+holds the tenant:
+
+```sql
+ALTER TABLE jobs ENABLE TENANCY ON (payload.tenant)
+```
+
+Or write [row policies](../security/rls.md) for its messages with
+`CREATE POLICY ... ON jobs` and enable them with
+`ALTER TABLE jobs ENABLE ROW LEVEL SECURITY`.
+
+Every queue command then acts only on messages that the logged-in user may see:
+
+- `PEEK`, `LEN`, `READ`, `POP`, `CLAIM`, `PENDING`, `PURGE` and `MOVE` skip the
+  other messages and leave them in the queue.
+- `ACK`, `NACK` and `EXTEND` on another tenant's delivery answer as if it did
+  not exist.
+- `POP`, `PURGE`, `MOVE` and `ACK` also need the `DELETE` policy, and `PUSH` and
+  the destination of `MOVE` need the `INSERT` policy. `MOVE` moves all of the
+  selected messages or none.
+- With tenancy, `PUSH` adds the user's tenant to an object that lacks the field.
+  It refuses a message of another tenant, and one that is not an object.
+- A `DEDUP` key belongs to its tenant. Two tenants can use the same key.
+- `QUEUE GROUP SEEK` needs an administrator without a tenant.
+- `TRUNCATE QUEUE` removes every message.
+
+**A dead-letter queue needs its own tenancy or policies.** The server moves
+exhausted messages there whatever their tenant, so without them everyone who can
+read the dead-letter queue sees the messages of every tenant.
 
 ## Delivery Guarantees
 

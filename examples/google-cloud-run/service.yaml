@@ -1,3 +1,12 @@
+# WARNING: CLOUD RUN KEEPS THE FILES OF A CONTAINER IN MEMORY.
+# After a restart or a new version, only the copy in the bucket is left.
+# - The official RedDB images don't include S3 and don't start with these settings.
+#   Build your own image with the Cargo feature backend-s3.
+# - The server updates the copy at a normal stop and at a checkpoint. After a crash,
+#   all changes since then are lost. RED_SERVERLESS_WAL_ARCHIVE=true shortens that to
+#   seconds, but you can't turn it off again: docs/legacy/deployment/serverless.md
+# If you can't lose data, use an example with a volume: ../kubernetes/reddb.yaml or ../aws-ecs/.
+#
 # Google Cloud Run reference deploy (PLAN.md Phase 10.1).
 #
 # Apply with:
@@ -18,10 +27,9 @@
 #     --set-secrets=REDDB_CERTIFICATE=reddb-vault-cert:latest
 #
 # Notes:
-# - Cloud Run instances are stateless. Pair with RED_AUTO_RESTORE=true
-#   so each cold start rebuilds /data from a remote backend (GCS via
-#   the S3-compatible interop endpoint, or a custom RED_BACKEND=http
-#   shim).
+# - Cloud Run instances are stateless. Each cold start rebuilds the
+#   database from the copy in the remote backend (GCS via the
+#   S3-compatible interop endpoint, or a custom RED_BACKEND=http shim).
 # - Set min-instances >= 1 for the writer; this preserves the
 #   writer-lease without thrashing the cold-start path.
 # - Replicas can run with min-instances=0 (scale-to-zero) when the
@@ -68,14 +76,7 @@ spec:
               value: "true"
             - name: RED_AUTO_RESTORE
               value: "true"
-            - name: RED_BACKUP_ON_SHUTDOWN
-              value: "true"
-            - name: RED_BACKUP_INTERVAL_SECS
-              value: "300"
-            - name: RED_LOG_FORMAT
-              value: "json"
-            - name: RED_LOG_LEVEL
-              value: "info"
+            # This setup makes no online backups. See docs/legacy/operations/backup.md
             - name: RED_LEASE_REQUIRED
               value: "true"
             # Encrypted-vault key. Out-of-band create:

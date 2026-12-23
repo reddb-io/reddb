@@ -17,14 +17,19 @@ async function files(directory, prefix = './') {
   return names.sort()
 }
 // The SQL playground never opens the documentation's airport sample.
-const assets = (await files(output)).filter(path =>
+const filesToServe = (await files(output)).filter(path =>
   !path.startsWith('./assets/flight-sample.rdb-') && !path.startsWith('./assets/flight-directory-'))
+const assets = filesToServe.filter(path => !path.startsWith('./assets/syntax/'))
+const syntax = filesToServe.filter(path => path.startsWith('./assets/syntax/'))
+const syntaxWorker = (await readFile(new URL('../src/syntax-worker.js', import.meta.url), 'utf8'))
+  .replace('__SYNTAX_FILES__', JSON.stringify(syntax))
 const restWorker = await readFile(new URL('../src/rest-worker.js', import.meta.url), 'utf8')
-const hash = createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).update(restWorker)
+const hash = createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).update(restWorker).update(syntaxWorker)
 for (const path of assets) hash.update(path).update(await readFile(resolve(output, path)))
 const revision = hash.digest('hex').slice(0, 16)
 await writeFile(resolve(output, 'service-worker.js'), `
 ${restWorker}
+${syntaxWorker}
 const prefix = 'reddb-browser-example:' + self.registration.scope + ':'
 const current = prefix + '${revision}'
 const assets = ${JSON.stringify(['./', ...assets])}
@@ -39,6 +44,10 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 })()))
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET' || !event.request.url.startsWith(self.registration.scope)) return
+  if (syntaxFiles.has(event.request.url)) {
+    event.respondWith(readSyntax(event.request, current))
+    return
+  }
   event.respondWith(caches.open(current).then(async cache => await cache.match(event.request, { ignoreSearch: event.request.mode === 'navigate' }) || fetch(event.request)))
 })
 `)

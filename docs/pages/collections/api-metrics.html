@@ -13,6 +13,7 @@
 <p>Within a tenant and namespace, the metric name and labels identify a series. Choose bounded labels such as method, route template and status class. Each distinct combination creates another series. Keep trace IDs and full URLs in a <a href="{{page:collections/streams}}#application-logs">request stream</a>.</p>
 <p>Create a metrics collection, then send samples from a Prometheus remote write client to <code>POST /api/v1/write?collection=sre</code>.</p>
 <pre><code class="language-sql">CREATE METRICS sre RETENTION 30 d;</code></pre>
+<p>Call <code>POST /retention/apply</code> regularly, for example once a day. It deletes the samples that are older than the retention period.</p>
 
 <h2 id="queries">Read throughput, active requests and p95 latency</h2>
 <p>Pass each PromQL expression as the <code>query</code> parameter to <code>GET /api/v1/query</code> for an instant or <code>GET /api/v1/query_range</code> for a chart. A range also needs <code>start</code>, <code>end</code> and <code>step</code>.</p>

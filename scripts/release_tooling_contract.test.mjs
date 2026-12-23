@@ -180,7 +180,7 @@ test("release images keep executable ownership separate from writable state", ()
 
 test("Docker release images publish from GitHub Actions under reddb-io GHCR only", () => {
   const releaseWorkflow = read(".github/workflows/release.yml");
-  const releaseDockerfile = read("docker/Dockerfile.release");
+  const serverDockerfile = read("docker/Dockerfile.musl");
   const dockerHubHost = new RegExp(["docker", "io"].join("\\."));
   const dockerHubSecretPrefix = new RegExp(["DOCKER", "HUB_"].join(""));
   const legacyPersonalGhcrNamespace = new RegExp(["ghcr\\.io/[^\\s'\"]*foratt", "ini"].join(""), "i");
@@ -188,38 +188,40 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
   assert.match(releaseWorkflow, /publish-docker:/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}-client/);
-  assert.match(releaseDockerfile, /COPY .*docker-bin\/\$\{TARGETARCH\}\/red \/usr\/local\/bin\/red/);
-  assert.doesNotMatch(releaseDockerfile, /cargo build/);
+  assert.match(serverDockerfile, /COPY .*docker-bin\/\$\{TARGETARCH\}\/red-static \/usr\/local\/bin\/red/);
+  assert.doesNotMatch(serverDockerfile, /cargo build/);
   assert.doesNotMatch(releaseWorkflow, dockerHubHost);
   assert.doesNotMatch(releaseWorkflow, dockerHubSecretPrefix);
   assert.doesNotMatch(releaseWorkflow, legacyPersonalGhcrNamespace);
 
-  const publishDocker = releaseWorkflow.match(/publish-docker:[\s\S]*?(?=\n  publish-client-image:)/)?.[0] ?? "";
-  const publishClient = releaseWorkflow.match(/publish-client-image:[\s\S]*?(?=\n  publish-python-wheels:)/)?.[0] ?? "";
-  assert.match(publishDocker, new RegExp(`${actionRef("actions/download-artifact", "v8")}[\\s\\S]*name: linux-x86_64`));
-  assert.match(publishDocker, new RegExp(`${actionRef("actions/download-artifact", "v8")}[\\s\\S]*name: linux-aarch64`));
-  for (const cpu of ["x86_64", "aarch64"]) {
-    assert.ok(publishClient.includes('name: linux-' + cpu + '-static\n'));
-    assert.ok(publishClient.includes('/red_client-linux-' + cpu + '-static docker-bin/'));
-    assert.ok(publishDocker.includes('/red-linux-' + cpu + ' docker-bin/'));
+  const jobBlock = (name) => releaseWorkflow.match(new RegExp(`\\n  ${name}:\\n[\\s\\S]*?(?=\\n  [a-z][a-z-]*:\\n)`))?.[0] ?? "";
+  const buildServer = jobBlock("build-server-image");
+  const buildClient = jobBlock("build-client-image");
+  for (const [job, binary] of [[buildServer, "red"], [buildClient, "red_client"]]) {
+    assert.match(job, new RegExp(`uses: ${actionRef("actions/download-artifact", "v8")}`));
+    for (const cpu of ["x86_64", "aarch64"]) {
+      assert.ok(job.includes(`name: linux-${cpu}-static\n`));
+      assert.ok(job.includes(`/${binary}-linux-${cpu}-static docker-bin/`));
+    }
   }
   assert.doesNotMatch(releaseWorkflow, /run: make artifact-size/);
   assert.ok(releaseWorkflow.includes("scripts/artifact-size.sh binary release/red-linux-x86_64-static"));
-  for (const job of ["publish-docker", "publish-client-image"]) {
+  for (const job of ["build-server-image", "build-client-image"]) {
     assert.ok(releaseWorkflow.includes("@" + "${{ needs." + job + ".outputs.digest }}"));
   }
-  assert.match(publishDocker, /file: docker\/Dockerfile\.release/);
+  assert.match(buildServer, /file: docker\/Dockerfile\.musl/);
+  assert.match(releaseWorkflow, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"/);
 
-  for (const [jobName, job, imagePattern] of [
-    ["publish-docker", publishDocker, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}/],
-    ["publish-client-image", publishClient, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}-client/],
+  for (const [jobName, build, imagePattern] of [
+    ["publish-docker", buildServer, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}\n/],
+    ["publish-client-image", buildClient, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}-client\n/],
   ]) {
-    assert.match(job, /id-token: write/, `${jobName} must allow keyless signing`);
-    assert.match(job, new RegExp(`uses: ${actionRef("sigstore/cosign-installer", "v4.1.2")}`), `${jobName} installs Cosign`);
-    assert.match(job, new RegExp(`id: build[\\s\\S]*uses: ${actionRef("docker/build-push-action", "v7")}`), `${jobName} exposes build digest`);
-    assert.match(job, imagePattern, `${jobName} signs the expected GHCR image`);
-    assert.match(job, /DIGEST: \$\{\{ steps\.build\.outputs\.digest \}\}/, `${jobName} signs by digest`);
-    assert.match(job, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"/, `${jobName} signs with Cosign`);
+    const publish = jobBlock(jobName);
+    assert.match(build, new RegExp(`id: build[\\s\\S]*uses: ${actionRef("docker/build-push-action", "v7")}`), `${jobName} promotes a built digest`);
+    assert.match(publish, /id-token: write/, `${jobName} must allow keyless signing`);
+    assert.match(publish, new RegExp(`uses: ${actionRef("sigstore/cosign-installer", "v4.1.2")}`), `${jobName} installs Cosign`);
+    assert.match(publish, imagePattern, `${jobName} signs the expected GHCR image`);
+    assert.match(publish, /^      - [&*]promote-image$/m, `${jobName} signs and promotes the checked digest`);
   }
 });
 

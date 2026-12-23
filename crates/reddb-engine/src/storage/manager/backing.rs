@@ -1163,6 +1163,14 @@ impl SegmentManager {
             .unwrap_or_default()
     }
 
+    /// How many rows [`Self::backing_removed_rows`] lists.
+    pub fn backing_removed_count(&self) -> usize {
+        self.backing
+            .read()
+            .as_ref()
+            .map_or(0, |base| base.removed.len())
+    }
+
     pub fn checkpoint_backing_view(
         &self,
         max_removed: usize,
@@ -1372,6 +1380,28 @@ impl SegmentManager {
             }
         }
         Ok(best.map(|(_, projected)| projected))
+    }
+
+    /// Every row of `key` that `snapshot` sees, with its metadata, newest first.
+    /// The rows are owned, so the caller may test them by reading this or
+    /// another collection.
+    pub fn try_visible_key_entities(
+        &self,
+        key: &str,
+        snapshot: &SnapshotContext,
+    ) -> Result<Vec<(UnifiedEntity, Option<Metadata>)>, StoreError> {
+        let mut rows = loop {
+            if let Some(cursor) = self.try_paged_key_entity_cursor(key, Some(snapshot.clone()))? {
+                break cursor.collect::<Result<Vec<_>, _>>()?;
+            }
+            // Hold the guard, so that no row moves to a backing meanwhile.
+            let backing = self.backing.read();
+            if backing.is_none() {
+                break self.resident_key_entities(key, snapshot);
+            }
+        };
+        rows.sort_by_key(|(entity, _)| std::cmp::Reverse((entity.xmin, entity.id.raw())));
+        Ok(rows)
     }
 
     /// Visit the merged physical view in ID order without hydrating the base.

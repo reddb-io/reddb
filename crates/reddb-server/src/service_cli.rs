@@ -276,7 +276,7 @@ const BACKUP_KIND_META: &str = "red.boot.backup.backend_kind";
 /// the lag-monitor wiring entirely.
 const BACKUP_PAUSE_ON_LAG_META: &str = "red.boot.backup.pause_on_lag_secs";
 
-use crate::api::NO_AUTH_META;
+use crate::api::{NO_AUTH_META, REMOTE_BACKEND_PROBLEM_META};
 
 /// Loud, unmissable warning printed when the operator opts into
 /// anonymous access via `--no-auth` / `--dev`. Goes to stderr (always
@@ -284,6 +284,9 @@ use crate::api::NO_AUTH_META;
 /// logs once telemetry is wired).
 const NO_AUTH_WARNING: &str =
     "⚠ auth disabled (--no-auth) — anonymous access, do NOT use in production";
+
+const OPTIONAL_LOGIN_WARNING: &str =
+    "login is on but not required, so anyone who can reach this server can use every table without logging in, and only row policies and tenancy limit them; start it with --require-auth (or REDDB_REQUIRE_AUTH=true) if the data is private";
 
 /// Keep a writable server's transient files and audit log on its data
 /// volume. The library defaults put both in the system temp dir: embedded
@@ -452,16 +455,24 @@ impl ServerCommandConfig {
         // precedence. On Err, surface the partial-config message so
         // boot exits non-zero with a clear operator message. On
         // Ok(None), fall through to the legacy backend-from-env path.
-        match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
+        let backend = match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
             Err(msg) => {
                 return Err(format!("backup bootstrap: {msg}"));
             }
             Ok(Some(cfg)) => {
                 apply_backup_config(&mut options, &cfg);
+                "s3".to_string()
             }
             Ok(None) => {
                 configure_remote_backend_from_env(&mut options);
+                remote_backend_name()
             }
+        };
+        if options.remote_backend.is_none() && !matches!(backend.as_str(), "none" | "") {
+            options.metadata.insert(
+                REMOTE_BACKEND_PROBLEM_META.to_string(),
+                remote_backend_problem(&backend),
+            );
         }
 
         // A remote backend can be lease-only. Only explicit backup-task
@@ -493,8 +504,8 @@ impl ServerCommandConfig {
                 // Explicit disk residency already creates a native pager. Keep its
                 // single-file selection instead of routing it through the legacy
                 // snapshot factory's operational-directory bootstrap workaround.
-                if !options.bounded_disk_residency
-                    && !(options.automatic_disk_residency && options.supports_disk_residency())
+                if !(options.bounded_disk_residency
+                    || (options.automatic_disk_residency && options.supports_disk_residency()))
                 {
                     options.storage_profile.packaging =
                         crate::storage::StoragePackaging::OperationalDirectory;
@@ -900,6 +911,7 @@ fn spawn_backup_tasks_if_configured(
         let interval = Duration::from_secs(checkpoint_secs);
         thread::Builder::new()
             .name("red-checkpointer".into())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 if runtime.auto_tuning_plan().bg_maintenance_low_priority {
                     let _ = crate::utils::apply_background_thread_priority();
@@ -920,6 +932,7 @@ fn spawn_backup_tasks_if_configured(
         let lag_enabled = pause_on_lag_secs > 0;
         thread::Builder::new()
             .name("red-wal-archiver".into())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 if runtime.auto_tuning_plan().bg_maintenance_low_priority {
                     let _ = crate::utils::apply_background_thread_priority();
@@ -1034,16 +1047,37 @@ fn periodic_loop<F: FnMut()>(
     }
 }
 
+fn remote_backend_name() -> String {
+    env_nonempty("RED_BACKEND")
+        .or_else(|| env_nonempty("REDDB_REMOTE_BACKEND"))
+        .unwrap_or_else(|| "none".to_string())
+        .to_ascii_lowercase()
+}
+
+/// Explain why `backend` was named in the environment but not set up.
+fn remote_backend_problem(backend: &str) -> String {
+    let reason = match backend {
+        "s3" | "minio" | "r2" if cfg!(not(feature = "backend-s3")) => {
+            "this build has no S3 support (Cargo feature `backend-s3`)"
+        }
+        "s3" | "minio" | "r2" => {
+            "RED_S3_ENDPOINT, RED_S3_BUCKET, RED_S3_ACCESS_KEY and RED_S3_SECRET_KEY are required"
+        }
+        "nfs" | "efs" => "RED_NFS_PATH or RED_REMOTE_KEY is required",
+        "fs" | "local" => "RED_FS_PATH or RED_REMOTE_KEY is required",
+        "http" => "RED_HTTP_BACKEND_URL is required",
+        _ => "the supported values are s3, nfs, fs, http and none",
+    };
+    format!("the remote store `{backend}` can't be used: {reason}")
+}
+
 fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
     // PLAN.md (cloud-agnostic) — prefer the new spelling
     // `RED_BACKEND`; accept the legacy `REDDB_REMOTE_BACKEND` for
     // existing dev installs. `none` (default) means standalone — no
     // remote backend, valid for development and on-prem without
     // remote.
-    let backend = env_nonempty("RED_BACKEND")
-        .or_else(|| env_nonempty("REDDB_REMOTE_BACKEND"))
-        .unwrap_or_else(|| "none".to_string())
-        .to_ascii_lowercase();
+    let backend = remote_backend_name();
 
     match backend.as_str() {
         // Universal S3-compatible — covers AWS, R2, MinIO, Ceph,
@@ -1928,6 +1962,10 @@ fn build_runtime_with_bootstrap(
     String,
 > {
     let mut db_options = db_options;
+    db_options.metadata.insert(
+        crate::api::SERVER_METADATA_KEY.to_string(),
+        "true".to_string(),
+    );
     let lease_boot = crate::runtime::lease_loop::prepare_lease_loop_if_required(&mut db_options)
         .map_err(|err| {
             let msg = err.to_string();
@@ -1974,8 +2012,18 @@ fn build_runtime_with_bootstrap(
     // directory; falls back to polling when fanotify is unavailable
     // (non-Linux or unprivileged container).
     if let Some(data_path) = db_options.data_path.as_deref() {
-        let watch_dir = data_path.parent().unwrap_or(data_path);
-        crate::runtime::disk_space_monitor::DiskSpaceMonitor::new(watch_dir, 90).spawn();
+        let watch_dir = data_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        use crate::runtime::disk_space_monitor::{
+            DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
+        };
+        let config = runtime.clone();
+        DiskSpaceMonitor::new(watch_dir, move || {
+            config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+        })
+        .spawn();
     }
 
     // #214 — inotify config hot-reload watcher. Watches the config file
@@ -1999,6 +2047,14 @@ fn build_runtime_with_bootstrap(
         &runtime,
     );
     let telemetry_guard = crate::telemetry::init(merged);
+    // The options are resolved before logging starts, so repeat it here.
+    if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
+        tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
+    }
+    if let Some(warning) = db_options.misplaced_backups() {
+        tracing::warn!(target: "reddb::backup", "{warning}");
+    }
+    runtime.log_backup_schedule();
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",
@@ -2105,6 +2161,16 @@ fn build_runtime_with_bootstrap(
             maybe_apply_policy_break_glass(&auth_store);
         }
     }
+    // With login off the server may never have accounts, so only a change warns.
+    if auth_store.is_enabled() {
+        if let Some(warning) = crate::auth::unsaved_accounts::unsaved_accounts_warning(&auth_store)
+        {
+            tracing::warn!("login is on, but {warning}");
+        }
+        if !auth_store.config().require_auth {
+            tracing::warn!("{OPTIONAL_LOGIN_WARNING}");
+        }
+    }
 
     // Background session purge (every 5 minutes)
     {
@@ -2188,10 +2254,7 @@ pub(crate) const PRESET_PRODUCTION: &str = "production";
 pub(crate) const PRESET_REGULATED: &str = "regulated";
 pub(crate) const PRESET_CLOUD: &str = "cloud";
 
-/// Policy id installed by the `production` preset and attached to the
-/// first admin. Grants `"*"` on `"*"` so the admin has policy-derived
-/// broad authority (acceptance #3) — not an authorization bypass.
-pub(crate) const FIRST_ADMIN_ALLOW_ALL_POLICY: &str = "system.bootstrap.first-admin-allow-all";
+pub(crate) use crate::auth::store::FIRST_ADMIN_ALLOW_ALL_POLICY;
 pub(crate) const REGULATED_PROTECT_MANAGED_POLICY: &str = "system.regulated.protect-managed";
 pub(crate) const CLOUD_PROTECT_MANAGED_POLICY: &str = "system.cloud.protect-managed";
 pub(crate) const CLOUD_CONFIG_NAMESPACE: &str = "red.config.cloud";
@@ -2609,23 +2672,8 @@ fn apply_cloud_preset(
 }
 
 pub(crate) fn install_allow_all_policy(auth_store: &AuthStore) -> Result<(), String> {
-    use crate::auth::policies::Policy;
-
-    let policy = Policy::from_json_str(&format!(
-        r#"{{
-            "id": "{id}",
-            "version": 1,
-            "statements": [{{
-                "effect": "allow",
-                "actions": ["*"],
-                "resources": ["*"]
-            }}]
-        }}"#,
-        id = FIRST_ADMIN_ALLOW_ALL_POLICY
-    ))
-    .map_err(|err| format!("compile allow-all policy: {err}"))?;
     auth_store
-        .put_policy(policy)
+        .put_policy(crate::auth::store::first_admin_allow_all_policy())
         .map_err(|err| format!("install allow-all policy: {err}"))
 }
 
@@ -2864,7 +2912,7 @@ fn persist_bootstrap_state(
 /// config whenever the CLI-derived default diverged from
 /// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
 /// non-TTY `format`) and that silently overrode `--no-log-file`.
-fn merge_telemetry_with_config(
+pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
 ) -> crate::telemetry::TelemetryConfig {
@@ -3410,6 +3458,56 @@ mod tests {
         assert!(ensure_persisted_auth_state(false, true, true).is_ok());
         assert!(ensure_persisted_auth_state(true, false, true).is_ok());
         assert!(ensure_persisted_auth_state(true, true, false).is_ok());
+    }
+
+    /// A database from before v1.48.5 without a vault has no users left. Its
+    /// "bootstrap is complete" must not refuse the start that requires a login.
+    #[test]
+    fn a_database_with_old_settings_starts_with_required_auth() {
+        use crate::storage::{EntityData, EntityId, UnifiedEntity, UnifiedStore};
+        use reddb_types::Value;
+        let _guard = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("old.rdb");
+        {
+            let store = UnifiedStore::open(&path).expect("old store");
+            for (key, value) in [
+                ("system.bootstrap.completed", Value::Boolean(true)),
+                ("my.setting", Value::text("kept")),
+            ] {
+                let mut row =
+                    UnifiedEntity::table_row(EntityId::new(0), "red_config", 1, Vec::new());
+                if let EntityData::Row(data) = &mut row.data {
+                    let named = [("key", Value::text(key)), ("value", value)];
+                    let named = named.map(|(name, value)| (name.to_string(), value));
+                    data.named = Some(Box::new(named.into_iter().collect()));
+                }
+                store.insert_auto("red_config", row).expect("old setting");
+            }
+            store.persist().expect("checkpoint");
+        }
+        let mut read_only = RedDBOptions::persistent(&path).with_read_only(true);
+        drop(RedDBRuntime::with_options(read_only.clone()).expect("a tool may read it"));
+        read_only.auth.require_auth = true;
+        let error = build_runtime_with_telemetry(read_only, None)
+            .err()
+            .expect("a read-only server is refused");
+        assert!(error.contains("read-only server"), "{error}");
+        for start in 1..=2 {
+            let mut options = RedDBOptions::persistent(&path);
+            options.auth.enabled = true;
+            options.auth.require_auth = true;
+            let auth = Arc::new(AuthStore::new(options.auth.clone()));
+            let runtime = RedDBRuntime::with_options(options).expect("open");
+            let store = runtime.db().store();
+            assert_eq!(store.get_config("my.setting"), Some(Value::text("kept")));
+            let completed = store.get_config(BOOTSTRAP_COMPLETED_KEY).is_some();
+            assert!(!completed, "start {start}");
+            ensure_persisted_auth_state(completed, true, auth.needs_bootstrap()).expect("start");
+            apply_preset(&runtime, &auth).expect("preset");
+            auth.bootstrap("root", "local-root").expect("administrator");
+            runtime.flush().expect("checkpoint");
+        }
     }
 
     #[test]
@@ -5102,6 +5200,71 @@ mod tests {
         assert_eq!(readiness.failed.len(), 1);
         assert!(!readiness.failed[0].explicit);
         assert_eq!(readiness.failed[0].bind_addr, addr);
+    }
+
+    #[test]
+    fn b369_a_store_that_cannot_be_used_fails_the_backup() {
+        const KEYS: [&str; 11] = [
+            "RED_BACKEND",
+            "REDDB_REMOTE_BACKEND",
+            "RED_FS_PATH",
+            "REDDB_FS_PATH",
+            "RED_NFS_PATH",
+            "REDDB_NFS_PATH",
+            "RED_REMOTE_KEY",
+            "REDDB_REMOTE_KEY",
+            "RED_HTTP_BACKEND_URL",
+            "REDDB_HTTP_BACKEND_URL",
+            "RED_S3_ENDPOINT",
+        ];
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let clear = || {
+            clear_preset_env();
+            clear_backup_env();
+            for key in KEYS {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe { std::env::remove_var(key) };
+            }
+        };
+        let s3 = if cfg!(feature = "backend-s3") {
+            "RED_S3_ENDPOINT"
+        } else {
+            "this build has no S3 support"
+        };
+        for (backend, expected) in [
+            ("s3", s3),
+            ("R2", s3),
+            ("fs", "RED_FS_PATH"),
+            ("nfs", "RED_NFS_PATH"),
+            ("http", "RED_HTTP_BACKEND_URL"),
+            ("turso", "supported values"),
+        ] {
+            clear();
+            // SAFETY: env serialised by `no_auth_env_lock`.
+            unsafe { std::env::set_var("RED_BACKEND", backend) };
+            let options = no_auth_test_config(true).to_db_options().expect("options");
+            let runtime = RedDBRuntime::with_options(options).expect("the server still starts");
+            let error = runtime.trigger_backup().expect_err(backend).to_string();
+            assert!(
+                error.contains(&format!("`{}`", backend.to_lowercase()))
+                    && error.contains(expected),
+                "{backend}: {error}"
+            );
+            assert_eq!(runtime.backup_status().total_backups, 0, "{backend}");
+        }
+
+        // Without a remote store the local snapshot is still a success.
+        for backend in [None, Some("none")] {
+            clear();
+            if let Some(backend) = backend {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe { std::env::set_var("RED_BACKEND", backend) };
+            }
+            let options = no_auth_test_config(true).to_db_options().expect("options");
+            let runtime = RedDBRuntime::with_options(options).expect("runtime");
+            assert!(!runtime.trigger_backup().expect("snapshot").uploaded);
+        }
+        clear();
     }
 
     #[test]

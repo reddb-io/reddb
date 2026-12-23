@@ -83,11 +83,15 @@ pub fn is_unlock_policy(policy_id: &str) -> bool {
 /// admin-role and platform-scoped so policies with conditions targeting
 /// non-admin or tenant-scoped principals don't match and don't block the
 /// invariant.
+///
+/// The platform owner recovers from the server's own host, so the address is
+/// loopback: a `source_ip` denial for remote networks is allowed, and one that
+/// also covers loopback is a self-lock.
 pub fn synthetic_eval_context() -> EvalContext {
     EvalContext {
         principal_tenant: None,
         current_tenant: None,
-        peer_ip: None,
+        peer_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
         mfa_present: false,
         now_ms: 0,
         principal_is_admin_role: true,
@@ -365,6 +369,28 @@ mod tests {
                 eval_ctx: &eval_ctx,
             };
             store.attach_policy_with_control_events(principal, policy_id, &control)
+        }
+
+        #[test]
+        fn b172_source_ip_denial_is_a_self_lock_only_when_it_covers_loopback() {
+            for (blocks, locked) in [
+                (r#""203.0.113.0/24""#, false),
+                (r#""0.0.0.0/0""#, true),
+                (r#""10.0.0.0/8","127.0.0.1""#, true),
+            ] {
+                let deny = Policy::from_json_str(&format!(
+                    r#"{{"id":"net","version":1,"statements":[{{"effect":"deny",
+                    "actions":["policy:*"],"resources":["*"],
+                    "condition":{{"source_ip":[{blocks}]}}}}]}}"#
+                ))
+                .unwrap();
+                let outcome = check_self_lock_invariant(&[std::sync::Arc::new(deny)]);
+                assert_eq!(
+                    matches!(outcome, InvariantOutcome::Blocked { .. }),
+                    locked,
+                    "{blocks}"
+                );
+            }
         }
 
         #[test]

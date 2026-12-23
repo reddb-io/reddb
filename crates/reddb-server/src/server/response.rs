@@ -92,6 +92,12 @@ pub(crate) fn map_runtime_error(err: &crate::api::RedDBError) -> (u16, String) {
     {
         return (403, "forbidden".to_string());
     }
+    // This one tells the caller what to do instead.
+    if let Query(message) = err {
+        if message.starts_with(crate::runtime::DENIED_COLUMN) {
+            return (403, message.clone());
+        }
+    }
     let msg = err.to_string();
     let status = match err {
         NotFound(_) => 404,

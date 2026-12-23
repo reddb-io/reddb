@@ -93,12 +93,16 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
         let mut request = [0u8; 4096];
         let count = stream.read(&mut request).expect("read HTTP request");
         let request = String::from_utf8_lossy(&request[..count]);
-        let (body, query_complete) = if request.starts_with("GET /health ") {
-            (r#"{"ok":true,"status":"ok"}"#, false)
+        let (status, body, query_complete) = if request.starts_with("GET /health ") {
+            ("200 OK", r#"{"ok":true,"status":"ok"}"#, false)
         } else if request.starts_with("GET /v1/topology?") {
-            ("{}", false)
+            ("200 OK", "{}", false)
+        } else if request.starts_with("GET /cluster/topology ") {
+            // The driver asks this first. A server outside a cluster has no such route.
+            ("404 Not Found", "{}", false)
         } else if request.starts_with("POST /query ") {
             (
+                "200 OK",
                 r#"{"ok":true,"result":{"statement":"select","affected":0,"columns":["source"],"rows":[{"source":"driver-http"}]}}"#,
                 true,
             )
@@ -106,7 +110,7 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
             panic!("unexpected request: {request}");
         };
         let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );

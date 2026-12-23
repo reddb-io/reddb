@@ -24,7 +24,7 @@
     /** Extra classes on the outer region, including caller-owned reserved dimensions. */
     class?: string;
   }
-  let { state, label, height, shape = "rectangle", rows = 5, columns = 4, animated = true,
+  let { state, label, height, shape = "rectangle", rows, columns, animated = true,
     emptyTitle = "No results", emptyDescription, errorMessage = "Could not load content.", announcement,
     retryLabel = "Retry", onretry, children, loading, empty, failure, class: className, style, ...rest }: Props = $props();
   const semantics = $derived(contentStateSemantics(state, label, emptyTitle, announcement));
@@ -34,7 +34,7 @@
 
 {#snippet content()}
   {#if state === "loading"}
-    {#if loading}{@render loading()}{:else}<Skeleton {shape} {rows} {columns} {animated} class="h-full max-w-none" style={reserved === undefined ? undefined : "grid-template-rows:none"} />{/if}
+    {#if loading}{@render loading()}{:else}<Skeleton {shape} rows={rows ?? (reserved === undefined ? undefined : "fill")} {columns} {animated} class="h-full max-w-none" style={reserved === undefined ? undefined : "grid-template-rows:none"} />{/if}
   {:else if state === "empty"}
     {#if empty}{@render empty()}{:else}<EmptyState title={emptyTitle} description={emptyDescription} bordered={false} />{/if}
   {:else if state === "error"}

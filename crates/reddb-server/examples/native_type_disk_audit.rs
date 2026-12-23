@@ -161,8 +161,10 @@ fn main() {
     if arm == "native" && matches!(kind.as_str(), "PASSWORD" | "SECRET") {
         assert_eq!(distinct, n);
     }
+    let ty = format!("{ty:?}");
+    let fingerprint = format!("{:016x}", digest.finish());
     println!(
         "{}",
-        json!({"rows":n,"type":format!("{ty:?}"),"fingerprint":format!("{:016x}",digest.finish()),"distinct":distinct,"portable_field_bytes":bytes.iter().map(Vec::len).sum::<usize>()})
+        json!({"rows":n,"type":ty,"fingerprint":fingerprint,"distinct":distinct,"portable_field_bytes":bytes.iter().map(Vec::len).sum::<usize>()})
     );
 }

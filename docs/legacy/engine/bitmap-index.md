@@ -1,19 +1,17 @@
 # Bitmap Index
 
-Roaring bitmap index for blazing-fast analytical queries on low-cardinality columns. Uses the `roaring` crate for compressed bitmaps.
+Roaring bitmap index for columns with few different values. Uses the `roaring` crate for
+compressed bitmaps.
 
-## When to Use
-
-- Columns with few distinct values: status, role, type, boolean flags, category
-- `GROUP BY` aggregations
-- `COUNT(*)` queries
-- Multi-predicate filters with AND/OR
+> [!NOTE]
+> **Use a `HASH` index instead for now.** In our tests on v1.62.24 with 100,000 rows, a `BITMAP`
+> index made neither `WHERE status = …` nor `COUNT(*)` nor `GROUP BY` faster. The results were
+> correct. See [Make Queries Fast](../query/make-queries-fast.md).
 
 ## Creating
 
 ```sql
 CREATE INDEX idx_status ON orders (status) USING BITMAP
-CREATE INDEX idx_role ON users (role) USING BITMAP
 ```
 
 ## How It Works
@@ -25,18 +23,6 @@ status = "active"   → bitmap {0, 1, 5, 7, 12, ...}
 status = "inactive" → bitmap {2, 8, 9, ...}
 status = "pending"  → bitmap {3, 4, 6, 10, 11, ...}
 ```
-
-`SELECT COUNT(*) WHERE status = 'active'` becomes `bitmap["active"].len()` -- O(1).
-
-`WHERE status = 'active' AND role = 'admin'` becomes `bitmap_and(status_active, role_admin)` -- sub-millisecond on millions of rows.
-
-## Performance
-
-| Query | Without Bitmap | With Bitmap |
-|:------|:--------------|:------------|
-| `COUNT(*) WHERE status = 'active'` | O(n) full scan | **O(1)** |
-| `GROUP BY status` | O(n) scan + hash | **O(k)** k = distinct values |
-| `WHERE a = 'x' AND b = 'y'` | O(n) scan | **O(min(a,b))** bitwise AND |
 
 ## When NOT to Use
 

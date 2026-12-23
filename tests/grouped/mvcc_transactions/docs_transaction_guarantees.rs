@@ -34,7 +34,7 @@ fn transaction_docs_name_supported_table_row_guarantees() {
         "atomic `TxCommitBatch`\nrecovery",
         "Commit recovery boundary",
         "Recovery applies only complete, valid commit batches",
-        "manual `VACUUM`",
+        "Manual `VACUUM` is supported for table-row history",
         "serialization conflict",
         "Serializable Snapshot Isolation",
         "rw-antidependency",

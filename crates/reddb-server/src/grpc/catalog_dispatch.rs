@@ -2,6 +2,7 @@ use super::*;
 use crate::application::{OperationContextFactory, OperationContextInput};
 use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
 use crate::auth::policies::{self, EvalContext, ResourceRef};
+use crate::auth::store::AccountWatch;
 use crate::server::route_catalog::{CommandPolicyEngine, CommandSpec};
 use std::future::Future;
 use std::task::{Context, Poll};
@@ -593,6 +594,9 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
+        // Command policies are evaluated here, before the call's bundle exists.
+        let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
         let authorization = binding_for_path(request.uri().path()).and_then(|binding| {
             // Only the replication bindings accept an mTLS peer certificate as
             // the principal; every other RPC authenticates from metadata, so a
@@ -614,6 +618,7 @@ where
                 let anonymous = context.identity.is_none() && self.runtime.auth_store.is_enabled();
                 let bundle = crate::runtime::execution_context::SnapshotBundle {
                     anonymous,
+                    peer,
                     snapshot: None,
                     auth: context
                         .identity
@@ -697,6 +702,23 @@ fn authorize_binding(
     if binding.auth == GrpcAuthClass::Admin {
         crate::auth::middleware::check_permission(auth, false, true)
             .map_err(Status::permission_denied)?;
+    }
+
+    // Same rule as over HTTP: these work on the files of the server, with the
+    // rows of every tenant.
+    if binding.auth == GrpcAuthClass::Write && binding.command_id.starts_with("physical.") {
+        match &resolved.identity {
+            None if runtime.auth_store.is_enabled() => {
+                return Err(Status::unauthenticated("log in first"))
+            }
+            // Also with OAuth as the only login.
+            Some((user, _)) if user.tenant.is_some() => {
+                return Err(Status::permission_denied(
+                    "this reaches beyond one tenant; only a user without a tenant can do it",
+                ))
+            }
+            _ => {}
+        }
     }
 
     let tenant = resolved
@@ -792,6 +814,22 @@ fn authorize_replication_capability(
             "policy: principal '{principal}' is not allowed to perform '{action}'"
         ))),
     }
+}
+
+/// Address of the socket that carried this call.
+fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
+    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+
+    let extensions = request.extensions();
+    extensions
+        .get::<TcpConnectInfo>()
+        .or_else(|| {
+            extensions
+                .get::<TlsConnectInfo<TcpConnectInfo>>()
+                .map(TlsConnectInfo::get_ref)
+        })
+        .and_then(TcpConnectInfo::remote_addr)
+        .map(|addr| addr.ip())
 }
 
 fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>, Status> {
@@ -904,9 +942,88 @@ pub(super) fn authorized_principal<T>(
         .ok_or_else(|| Status::unauthenticated("authenticated principal missing from dispatch"))
 }
 
+impl GrpcRuntime {
+    /// Follow the user of a call that stays open.
+    pub(super) fn caller_account<T>(&self, request: &Request<T>) -> Option<AccountWatch> {
+        let user = authorized_principal(request).ok()?;
+        self.auth_store
+            .follow_account(user, grpc_token(request.metadata()))
+    }
+}
+
+/// A response stream that ends when its user is removed, disabled or changed.
+struct AccountStream<T> {
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+    rx: tokio::sync::mpsc::Receiver<Result<T, Status>>,
+}
+
+impl<T> tokio_stream::Stream for AccountStream<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.ended.as_mut().poll(cx).is_ready() {
+            let ended = Status::unauthenticated("stream closed: the user was removed or changed");
+            return Poll::Ready(Some(Err(ended)));
+        }
+        self.rx.poll_recv(cx)
+    }
+}
+
+pub(super) fn account_stream<T: Send + 'static>(
+    account: Option<AccountWatch>,
+    rx: tokio::sync::mpsc::Receiver<Result<T, Status>>,
+) -> Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send>> {
+    let ended = Box::pin(async move {
+        match account {
+            Some(mut account) => account.until_ended().await,
+            None => std::future::pending().await,
+        }
+    });
+    Box::pin(AccountStream { ended, rx })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stream_ends_when_its_user_or_api_key_is_removed() {
+        use tokio_stream::StreamExt;
+        let store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let alice = crate::auth::UserId::platform("alice");
+        assert!(store.follow_account(&alice, None).is_none());
+        store.create_user("alice", "secret", Role::Write).unwrap();
+        let key = store
+            .create_api_key("alice", "app", Role::Read)
+            .unwrap()
+            .key;
+        let open = |token: Option<&str>| {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let account = store.follow_account(&alice, token);
+            assert!(account.is_some());
+            (tx, account_stream::<u8>(account, rx))
+        };
+        let (by_password, mut password_stream) = open(None);
+        let (by_key, mut key_stream) = open(Some(&key));
+        by_password.send(Ok(1)).await.unwrap();
+        by_key.send(Ok(1)).await.unwrap();
+        assert_eq!(password_stream.next().await.unwrap().unwrap(), 1);
+        assert_eq!(key_stream.next().await.unwrap().unwrap(), 1);
+
+        let ended = |item: Option<Result<u8, Status>>| {
+            let status = item.expect("status").expect_err("ended");
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        };
+        store.revoke_api_key(&key).unwrap();
+        ended(key_stream.next().await);
+        by_password.send(Ok(2)).await.unwrap();
+        assert_eq!(password_stream.next().await.unwrap().unwrap(), 2);
+        store.delete_user("alice").unwrap();
+        ended(password_stream.next().await);
+    }
 
     /// The guard every gRPC method called by hand before dispatch consumed
     /// the catalog, recovered from `origin/main`'s
@@ -1228,6 +1345,108 @@ mod tests {
             context.identity,
             Some((crate::auth::UserId::scoped("acme", "alice"), Role::Read))
         );
+    }
+
+    #[test]
+    fn work_on_the_stored_files_needs_a_user_without_a_tenant() {
+        let harness = Harness::new();
+        let store = &harness.grpc.auth_store;
+        for role in [Role::Write, Role::Admin] {
+            let name = role.as_str();
+            store
+                .create_user_in_tenant(Some("acme"), name, "p", role)
+                .expect("tenant user");
+            let key = store
+                .create_api_key_in_tenant(Some("acme"), name, "grpc", role)
+                .expect("tenant key")
+                .key;
+            let mut metadata = MetadataMap::new();
+            metadata.insert(
+                "authorization",
+                format!("Bearer {key}").parse().expect("metadata value"),
+            );
+            for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
+                let rpc = binding(rpc);
+                assert_eq!(
+                    outcome(authorize_binding(&harness.grpc, rpc, &metadata, None)),
+                    Outcome::PermissionDenied,
+                    "{name}: {}",
+                    rpc.rpc
+                );
+                assert_eq!(harness.decide(rpc, Principal::Write), Outcome::Allow);
+                assert_eq!(
+                    harness.decide(rpc, Principal::Anonymous),
+                    Outcome::Unauthenticated
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn work_on_the_stored_files_follows_the_same_rule_with_oauth_only() {
+        let mut harness = Harness::new();
+        harness.grpc.auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::default()));
+        let oauth = crate::auth::OAuthValidator::with_verifier(
+            crate::auth::oauth::OAuthConfig {
+                enabled: true,
+                issuer: "https://id.example.com".into(),
+                audience: "reddb".into(),
+                tenant_claim: Some("tenant".into()),
+                ..Default::default()
+            },
+            Box::new(|_, _, _| Ok(())),
+        );
+        oauth.set_jwks(vec![crate::auth::oauth::Jwk {
+            kid: "k1".into(),
+            alg: "RS256".into(),
+            key_bytes: Vec::new(),
+        }]);
+        harness.grpc.oauth_validator = Some(Arc::new(oauth));
+        let ask = |rpc: &str, claims: Option<&str>| {
+            let part = |text: &str| {
+                reddb_types::encoding::base64::Base64::Standard
+                    .encode(text)
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .replace('=', "")
+            };
+            let mut metadata = MetadataMap::new();
+            if let Some(claims) = claims {
+                let claims = format!(
+                    r#"{{"iss":"https://id.example.com","aud":"reddb","sub":"ann","exp":{},{claims}}}"#,
+                    crate::auth::now_ms() / 1000 + 600
+                );
+                let token = format!(
+                    "{}.{}.{}",
+                    part(r#"{"alg":"RS256","kid":"k1"}"#),
+                    part(&claims),
+                    part("signature")
+                );
+                metadata.insert(
+                    "authorization",
+                    format!("Bearer {token}").parse().expect("metadata value"),
+                );
+            }
+            outcome(authorize_binding(
+                &harness.grpc,
+                binding(rpc),
+                &metadata,
+                None,
+            ))
+        };
+        for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
+            for role in ["write", "admin"] {
+                let user = format!(r#""role":"{role}""#);
+                assert_eq!(ask(rpc, Some(&user)), Outcome::Allow, "{role}: {rpc}");
+                let user = format!(r#""role":"{role}","tenant":"acme""#);
+                assert_eq!(
+                    ask(rpc, Some(&user)),
+                    Outcome::PermissionDenied,
+                    "{role}: {rpc}"
+                );
+            }
+            assert_eq!(ask(rpc, None), Outcome::Unauthenticated, "{rpc}");
+        }
     }
 
     fn outcome(result: Result<GrpcDispatchContext, Status>) -> Outcome {

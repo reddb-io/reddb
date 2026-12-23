@@ -33,6 +33,12 @@ EVENTS BACKFILL users TO audit_log;
 EVENTS BACKFILL users WHERE status = 'active' TO audit_log LIMIT 1000;
 ```
 
+> [!WARNING]
+> **`EVENTS BACKFILL` can miss rows.** It only finds rows that are still in memory,
+> so after a restart or a checkpoint it can send nothing, without an error.
+> Compare `matched` in its answer with `SELECT COUNT(*)`. For missing rows, read
+> them with `SELECT` and send them with `QUEUE PUSH`.
+
 Backfill events carry `synthetic: true`, use deterministic event ids so reruns
 do not duplicate queue messages, respect the target subscription's `REDACT`
 clause, and follow the active tenant scope. `EVENTS BACKFILL STATUS <collection>`

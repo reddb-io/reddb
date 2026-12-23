@@ -38,6 +38,9 @@ serverless:
     required: true
 ```
 
+**The official images don't include S3** and don't start with `backend: s3`. Build your own
+image with the Cargo feature `backend-s3`, and set `image.repository` and `image.tag`.
+
 `serverless.lease.required=true` should be used when more than one runtime can
 attach to the same remote key. The selected backend must support CAS/conditional
 writes.
@@ -64,7 +67,17 @@ replica:
 
 The chart renders replicas only when `replica.replicaCount > 0`.
 
+**Don't change `mode` from `standalone` to `primary-replica` on an existing release.** Both
+modes use the same volume, and a primary can't start with the database of a single server.
+Install a new release with `mode: primary-replica` instead, and
+[move the rows](../reference/limitations.md#known-issues), see "A database created by a
+single server can't be started as a primary". We know this from the chart's templates and
+from tests without Kubernetes.
+
 ## Cluster
+
+**A cluster with several writing servers has no login yet.** Run it only in a private network.
+[See the messages](../architecture/cluster-sharding.md).
 
 ```yaml
 mode: cluster
@@ -80,6 +93,14 @@ ownership and sharding contract is documented in
 [Cluster Sharding](../architecture/cluster-sharding.md); this Helm mode should
 not be treated as full production multi-writer serving yet.
 
+In this mode the chart also sets `REDDB_SUPERVISOR_PEERS`. For a primary with
+replicas, that variable [can lose confirmed rows](../reference/limitations.md#known-issues)
+in a failover. We tested cluster mode only briefly: one run on v1.62.23 and one on a
+test build of v1.62.24, each with one member cut off and later restarted. No confirmed
+row was lost. We ran the servers directly, not on Kubernetes. We didn't test a member
+that starts while it is cut off, or several failures at once. The chart doesn't set the
+variable in `primary-replica` mode, so don't add it there.
+
 ## Config File
 
 ```yaml
@@ -87,15 +108,23 @@ config:
   file:
     enabled: true
     inline:
-      red:
-        logging:
-          level: info
-          format: json
+      vcs:
+        default_branch: main
 ```
 
 The file mounts at `/etc/reddb/config.json`, and `REDDB_CONFIG_FILE` points to
-it. RedDB seeds missing keys into `red.config` on boot. Existing rows from a
-prior boot, `SET CONFIG`, or boot defaults are not overwritten.
+it. RedDB only writes settings that are not stored yet. A new database stores
+its own default for most settings, so **the file doesn't set most of them**.
+Don't use it for backups, the log or the durability:
+[see what to use instead](../reference/limitations.md#known-issues).
+
+Set the log level with `config.logLevel`, and the format with an option:
+
+```yaml
+config:
+  logLevel: info
+  extraArgs: ["--log-format", "json"]
+```
 
 Separate boot/topology config from runtime config:
 
@@ -107,8 +136,6 @@ Separate boot/topology config from runtime config:
 - Runtime config lives in `red.config`.
 - Env overrides for config-matrix keys win for the current boot and are not
   persisted.
-
-Use `SET CONFIG` for persistent config changes after first boot.
 
 ## Secrets
 

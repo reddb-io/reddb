@@ -4,9 +4,9 @@ Metrics are named measures in RedDB's Analytics v0 ontology. The metric catalog
 defines what is being measured, where the source data comes from, what unit and
 kind it has, which dimensions are valid, and which role it plays.
 
-RedDB also has a planned Prometheus-compatible observability backend. That
-backend stores and queries operational telemetry while keeping the engine model
-RedDB-native and aligned with the Analytics v0 metric catalog.
+A metrics collection stores operational samples for the Prometheus-compatible
+backend. Use the catalog to describe what a measure means and the collection
+to retain its values.
 
 Metrics are related to [Time-Series](./timeseries.md), but they are not just a
 generic `metric, value, tags, timestamp` collection. A metrics collection adds
@@ -87,27 +87,19 @@ The source profile is catalog metadata in `red.analytics.sources`. Metric
 descriptors can refer to that source, but the raw write target remains the
 backing collection.
 
-## Proposed DDL
-
-The exact syntax is still open, but the product shape is:
+## Create a metrics collection
 
 ```sql
-CREATE METRICS sre
-  RETENTION RAW 15d
-  ROLLUP 1m 30d, 5m 180d, 1h 365d
-  CARDINALITY LIMIT 1000000 SERIES;
+CREATE METRICS sre RETENTION 15 d DOWNSAMPLE 60s:raw:avg;
 ```
 
-This declares a metrics collection with:
+This sets a period of 15 days for raw samples and computes a one-minute average
+from the raw series. Use an average for gauges such as queue depth.
+For counters, compute the rate of change before averaging.
 
-- raw sample retention
-- rollup tiers by resolution
-- a series-cardinality budget
-- metrics-specific ingestion and query behavior
-
-Internally, the implementation should reuse RedDB's time-series chunks,
-hypertable routing, retention daemon, batch-write paths, and continuous
-aggregate machinery where those primitives fit.
+**Expired samples aren't deleted automatically.** Call `POST /retention/apply` regularly,
+for example once a day from a scheduled job. It deletes the raw samples whose own time is
+older than the period.
 
 `CREATE METRICS` declares an operational telemetry collection for the
 Prometheus-compatible backend. It does not create an Analytics v0 metric
@@ -140,6 +132,8 @@ tenant_id + namespace + metric_name + normalized_label_set
 not an ordinary Prometheus label. `namespace` is an operational grouping inside
 a tenant. Labels remain metric dimensions and participate in filtering,
 grouping, and cardinality budgeting.
+
+To separate groups of users in metrics, give each group its own collection or its own tenant.
 
 ## Metric Kinds
 

@@ -9,7 +9,7 @@ The v1 table-row guarantee is the MVCC history-store contract from
 and [PRD #432](https://github.com/reddb-io/reddb/issues/432): SQL
 table rows use stable logical identity, versioned `UPDATE`, tombstone
 `DELETE`, first-committer-wins conflict checks, atomic `TxCommitBatch`
-recovery, and manual `VACUUM` for obsolete history.
+recovery, and later removal of obsolete history.
 
 Non-table models keep their existing documented transaction behavior
 until each path adopts the same history-store resolver. Some paths
@@ -53,6 +53,16 @@ COMMIT;
 If the application crashes or the connection drops before `COMMIT`,
 in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
+
+**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
+transaction is open, even an idle or read-only one, queries on other connections can't
+use indexes and read the whole table. The results stay right.
+[See the measured times](./make-queries-fast.md#keep-transactions-short).
+
+**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
+transaction only where several changes belong together. Check whether your framework or ORM opens
+a transaction for every request.
 
 ## Commit-time observable effects
 
@@ -203,6 +213,11 @@ logical identity instead of physically removing the row immediately:
    after no active transaction, snapshot, VCS pin, or retention horizon
    can still need them.
 
+> [!WARNING]
+> **For now, run queue commands outside a transaction.** On a server that isn't a primary,
+> `ROLLBACK` doesn't bring back messages that were stored before the last checkpoint or
+> restart: they are lost. See the [known issue](../reference/limitations.md#known-issues).
+
 Queue `ACK` (via `QUEUE POP`) inside a transaction keeps its existing
 tombstone-based transaction behavior: the message is not made
 permanently unavailable until the transaction commits. That is not the
@@ -217,8 +232,8 @@ ROLLBACK;
 ```
 
 Autocommit table-row `DELETE` uses the same tombstone/history path as
-explicit transactions. Physical removal is a maintenance concern for
-manual `VACUUM`.
+explicit transactions. A standalone server removes these rows by itself later;
+see the notes about automatic clean-up below.
 
 ## Commit recovery boundary
 

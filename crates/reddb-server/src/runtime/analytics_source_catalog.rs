@@ -6,7 +6,7 @@
 use crate::api::{RedDBError, RedDBResult};
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
-use crate::storage::unified::{EntityData, UnifiedStore};
+use crate::storage::unified::UnifiedStore;
 use crate::utils::json::{parse_json, JsonValue};
 use reddb_types::Value;
 
@@ -52,7 +52,9 @@ pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSo
 }
 
 fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
-    let trimmed = sql.trim().trim_end_matches(';');
+    let sql = reddb_rql::Lexer::try_after_trivia(sql)
+        .map_err(|err| RedDBError::Query(err.to_string()))?;
+    let trimmed = sql.trim_end().trim_end_matches(';');
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() < 3
         || !tokens[0].eq_ignore_ascii_case("CREATE")
@@ -270,32 +272,9 @@ fn take_ident(tokens: &[&str], cursor: &mut usize, label: &str) -> RedDBResult<S
     Ok((*token).to_string())
 }
 
-fn read_latest_registry_json(store: &UnifiedStore) -> Option<String> {
-    let manager = store.get_collection("red.config")?;
-    let mut all = manager.query_all(|_| true);
-    all.sort_by_key(|entity| std::cmp::Reverse(entity.id.raw()));
-    for entity in all {
-        let EntityData::Row(row) = &entity.data else {
-            continue;
-        };
-        let Some(named) = &row.named else { continue };
-        let matches = matches!(
-            named.get("key"),
-            Some(Value::Text(value)) if value.as_ref() == REGISTRY_KEY
-        );
-        if matches {
-            if let Some(Value::Text(value)) = named.get("value") {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn load(store: &UnifiedStore) -> Vec<AnalyticsSourceProfile> {
-    let raw = match read_latest_registry_json(store) {
-        Some(raw) => raw,
-        None => return Vec::new(),
+    let Some(Value::Text(raw)) = store.get_config(REGISTRY_KEY) else {
+        return Vec::new();
     };
     let Ok(parsed) = parse_json(&raw) else {
         return Vec::new();
@@ -402,6 +381,50 @@ mod tests {
     const CREATE: &str = "CrEaTe ANALYTICS SOURCE clicks ON visits TIME FIELD ts EVENT FIELD visit_kind ACTOR FIELD actor_id";
 
     #[test]
+    fn b184_leading_comments_reach_catalog_ddl_and_regular_tables() {
+        let mut failures = Vec::new();
+        for prefix in [
+            "",
+            "/* note */ ",
+            "-- note\n",
+            "-- note\r\n",
+            " \t/* outer /* inner */ tail */-- more\r\n/**/",
+        ] {
+            let rt = crate::RedDBRuntime::in_memory().unwrap();
+            for ddl in [
+                "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
+                CREATE,
+                "CREATE RANKING recent ON visits (ts DESC) TOP 10",
+            ] {
+                let sql = format!("{prefix}{ddl}");
+                if let Err(err) = rt.execute_query(&sql) {
+                    failures.push(format!("{sql:?}: {err}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
+        let rt = crate::RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(
+            "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
+        )
+        .unwrap();
+        for prefix in ["/*", "/* outer /* inner */ "] {
+            let err = rt.execute_query(&format!("{prefix}{CREATE}")).unwrap_err();
+            assert!(
+                err.to_string().contains("Unterminated block comment"),
+                "{err}"
+            );
+        }
+        assert!(parse_create_statement("-- note").unwrap().is_none());
+        assert!(list(&rt.db().store()).is_empty());
+        rt.execute_query(CREATE).unwrap();
+    }
+
+    #[test]
     fn b147f_analytics_recognizer_preserves_results_and_errors() {
         assert!(parse_create_statement(CREATE).unwrap().is_some());
         assert!(parse_create_statement("CREATE ANALYTICS OTHER").is_err());
@@ -426,7 +449,7 @@ mod tests {
                 let sql = format!("{prefix}{statement}");
                 assert_eq!(
                     parse_create_statement(&sql).map_err(|e| e.to_string()),
-                    parse_create_statement_full(&sql).map_err(|e| e.to_string()),
+                    parse_create_statement_full(statement).map_err(|e| e.to_string()),
                     "{sql:?}"
                 );
             }
@@ -490,21 +513,124 @@ mod tests {
             );
         }
 
-        // Compare the virtual view to the catalog it exposes. Check the
-        // persisted registry independently above, even when the view is empty.
-        let expected: Vec<_> = list(&rt.db().store())
-            .into_iter()
-            .map(|entry| Value::text(entry.name))
-            .collect();
-        let sources = rt
-            .execute_query("SELECT name FROM ReD.analytics.sources")
+        assert_sources(&rt, &["clicks"]);
+    }
+
+    fn assert_sources(rt: &crate::RedDBRuntime, expected: &[&str]) {
+        for sql in [
+            "SELECT name FROM red.analytics.sources",
+            "SELECT name FROM ReD.analytics.sources",
+        ] {
+            let rows = rt.execute_query(sql).unwrap().result.records;
+            let mut names: Vec<_> = rows
+                .iter()
+                .map(|row| match row.get("name") {
+                    Some(Value::Text(name)) => name.as_ref(),
+                    other => panic!("unexpected source name: {other:?}"),
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn b165_reopen_preserves_sources_when_creating_another_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("profiles.rdb"));
+        let open = || crate::RedDBRuntime::with_options(options.clone()).unwrap();
+        {
+            let rt = open();
+            rt.execute_query("CREATE TABLE visits (ts INT, visit_kind TEXT, actor_id TEXT)")
+                .unwrap();
+            assert_sources(&rt, &[]);
+            rt.execute_query(CREATE).unwrap();
+            assert_sources(&rt, &["clicks"]);
+            rt.checkpoint().unwrap();
+        }
+        {
+            let rt = open();
+            assert_sources(&rt, &["clicks"]);
+            let err = rt.execute_query(CREATE).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            rt.execute_query(&CREATE.replace("clicks", "views"))
+                .unwrap();
+            assert_sources(&rt, &["clicks", "views"]);
+            rt.checkpoint().unwrap();
+        }
+        assert_sources(&open(), &["clicks", "views"]);
+    }
+
+    #[test]
+    fn b165_source_visibility_follows_tenant_and_backing_table_grants() {
+        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("scoped.rdb"));
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
+        // The statement gate checks the view itself before the catalog
+        // filters individual profiles by SELECT on their backing tables.
+        let grant = |tenant: Option<&str>, table: &str| {
+            auth.grant(
+                &UserId::platform("admin"),
+                Role::Admin,
+                GrantPrincipal::User(UserId::from_parts(tenant, "reader")),
+                Resource::table_from_name(table),
+                vec![Action::Select],
+                false,
+                tenant.map(str::to_owned),
+            )
             .unwrap();
-        let names: Vec<_> = sources
-            .result
-            .records
-            .iter()
-            .map(|row| row.get("name").unwrap().clone())
-            .collect();
-        assert_eq!(names, expected);
+        };
+        for tenant in [None, Some("alpha"), Some("beta")] {
+            auth.create_user_in_tenant(tenant, "reader", "test-password", Role::Read)
+                .unwrap();
+            grant(
+                tenant,
+                crate::runtime::red_schema::ANALYTICS_SOURCES_INTERNAL,
+            );
+        }
+        grant(Some("alpha"), "visits");
+        grant(Some("beta"), "orders");
+        let check = |rt: &crate::RedDBRuntime| {
+            rt.set_auth_store(auth.clone());
+            let reader = |tenant: Option<&str>| SnapshotBundle {
+                auth: Some(("reader".into(), Role::Read)),
+                auth_principal: Some(UserId::from_parts(tenant, "reader")),
+                tenant: tenant.map(str::to_owned),
+                ..Default::default()
+            };
+            let err = with_snapshot_bundle(&reader(None), || {
+                rt.execute_query("SELECT name FROM red.analytics.sources")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("active tenant"), "{err}");
+            for (tenant, source) in [("alpha", "clicks"), ("beta", "purchases")] {
+                with_snapshot_bundle(&reader(Some(tenant)), || assert_sources(rt, &[source]));
+            }
+        };
+        {
+            let rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
+            for table in ["visits", "orders"] {
+                rt.execute_query(&format!(
+                    "CREATE TABLE {table} (ts INT, visit_kind TEXT, actor_id TEXT)"
+                ))
+                .unwrap();
+            }
+            rt.execute_query(CREATE).unwrap();
+            rt.execute_query(
+                &CREATE
+                    .replace("clicks", "purchases")
+                    .replace("visits", "orders"),
+            )
+            .unwrap();
+            assert_sources(&rt, &["clicks", "purchases"]);
+            check(&rt);
+            rt.checkpoint().unwrap();
+        }
+        let reopened = crate::RedDBRuntime::with_options(options).unwrap();
+        check(&reopened);
     }
 }

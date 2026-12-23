@@ -116,6 +116,8 @@ impl RedDBRuntime {
             return Ok(result);
         };
         let snapshot = capture_current_snapshot();
+        let _row_policies =
+            self.prepare_row_policies(graph, &[reddb_rql::ast::PolicyAction::Select])?;
         let role = identity.map(|(_, role)| role.as_str().to_owned());
         let mut names = Vec::new();
         let mut ids = HashMap::new();
@@ -129,7 +131,7 @@ impl RedDBRuntime {
                 let EntityKind::GraphNode(node) = &entity.kind else {
                     return Ok(());
                 };
-                if node_passes_rls(self, graph, role.as_deref(), &mut node_rls, &entity) {
+                if node_passes_rls(self, graph, role.as_deref(), &mut node_rls, &entity)? {
                     ids.insert(entity.logical_id().raw().to_string(), names.len());
                     names.push(node.label.to_string());
                 }
@@ -149,7 +151,7 @@ impl RedDBRuntime {
                 let EntityKind::GraphEdge(edge) = &entity.kind else {
                     return Ok(());
                 };
-                if !edge_passes_rls(self, graph, role.as_deref(), &mut edge_rls, &entity) {
+                if !edge_passes_rls(self, graph, role.as_deref(), &mut edge_rls, &entity)? {
                     return Ok(());
                 }
                 let mut endpoint = |key: &str| -> RedDBResult<Option<usize>> {

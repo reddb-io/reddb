@@ -534,6 +534,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Select, collection)?;
+        let denied = self.check_whole_rows(collection)?;
         let _masking_guard = super::masking::ActiveMaskingGuard::enter(self);
         let store = self.inner.db.snapshot().store();
         let manager = store
@@ -547,23 +548,31 @@ impl RedDBRuntime {
             .clamp(1, 16 * 1024 * 1024);
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot_guard = super::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let (total, items) = manager.try_page_in_id_order_where_at_snapshot(
             Some(&snapshot),
             offset,
             limit,
             read_bytes,
             |entity| {
-                crate::runtime::rls_injection::entity_passes_rls_action(
-                    self,
-                    collection,
-                    PolicyAction::Select,
-                    entity,
+                crate::runtime::rls_injection::admitted(
+                    crate::runtime::rls_injection::entity_passes_rls_action(
+                        self,
+                        collection,
+                        PolicyAction::Select,
+                        entity,
+                    ),
                 )
             },
         )?;
         let end = total.min(offset.saturating_add(limit));
         let next = (end < total).then_some(ScanCursor { offset: end });
         let schema = manager.column_schema();
+        if let Some(denied) = &denied {
+            for entity in &items {
+                denied.check_entity(entity, schema.as_deref().map(Vec::as_slice))?;
+            }
+        }
         let items = items
             .into_iter()
             .map(|entity| {
@@ -599,6 +608,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
         let mask_output = action == reddb_rql::ast::PolicyAction::Select;
+        // Only a read hands out the row. A write looks at it to change it.
+        let denied = match mask_output {
+            true => self.check_whole_rows(collection)?,
+            false => None,
+        };
         let _masking_guard = mask_output.then(|| super::masking::ActiveMaskingGuard::enter(self));
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -629,12 +643,20 @@ impl RedDBRuntime {
             })?;
         }
         manager.restore_owned_row_schemas(entity.iter_mut());
-        let entity = entity.filter(|entity| {
-            crate::runtime::rls_injection::entity_passes_rls_action(
-                self, collection, action, entity,
-            )
-        });
+        let entity = match entity {
+            Some(entity)
+                if crate::runtime::rls_injection::entity_passes_rls_action(
+                    self, collection, action, &entity,
+                )? =>
+            {
+                Some(entity)
+            }
+            _ => None,
+        };
         let schema = manager.column_schema();
+        if let (Some(denied), Some(entity)) = (&denied, &entity) {
+            denied.check_entity(entity, schema.as_deref().map(Vec::as_slice))?;
+        }
         Ok(entity.map(|entity| {
             if mask_output {
                 super::masking::mask_entity_owned(
@@ -690,6 +712,121 @@ impl RedDBRuntime {
             },
             retention,
         ))
+    }
+
+    /// Whether a listing may name `collection` to the current caller: only if
+    /// that caller could read it, the rule `red.collections` follows.
+    pub(crate) fn caller_may_list_collection(&self, collection: &str) -> bool {
+        super::red_schema::catalog_collection_visible(
+            self,
+            super::execution_context::current_tenant().as_deref(),
+            collection,
+        )
+    }
+
+    /// Drop the entries of collections the current caller may not read.
+    /// Entries without a collection describe the database and stay.
+    pub(crate) fn retain_listable<T>(
+        &self,
+        items: &mut Vec<T>,
+        collection: impl Fn(&T) -> Option<&str>,
+    ) {
+        items.retain(|item| {
+            collection(item).is_none_or(|collection| self.caller_may_list_collection(collection))
+        });
+    }
+
+    /// Whether the current caller may see how the whole database is laid out
+    /// on disk: the server itself or an administrator outside any tenant.
+    pub(crate) fn caller_is_platform_admin(&self) -> bool {
+        super::authz::privilege::caller_is_platform_admin()
+    }
+
+    /// [`Self::catalog`] limited to what the current caller may read, with the
+    /// totals of that part.
+    pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
+        let mut catalog = self.catalog();
+        if self.caller_is_platform_admin() {
+            return catalog;
+        }
+        let total = catalog.collections.len();
+        self.retain_listable(&mut catalog.collections, |item| Some(item.name.as_str()));
+        if catalog.collections.len() == total {
+            return catalog;
+        }
+        let visible = catalog
+            .collections
+            .iter()
+            .map(|item| item.name.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let shown =
+            |collection: Option<&str>| collection.is_some_and(|name| visible.contains(name));
+
+        catalog
+            .summary
+            .stats_by_collection
+            .retain(|name, _| visible.contains(name));
+        catalog.summary.total_collections = visible.len();
+        catalog.summary.total_entities = catalog
+            .summary
+            .stats_by_collection
+            .values()
+            .map(|stats| stats.entities)
+            .sum();
+        catalog.indices = Default::default();
+        for indexes in [
+            &mut catalog.declared_indexes,
+            &mut catalog.operational_indexes,
+        ] {
+            indexes.retain(|index| shown(index.collection.as_deref()));
+        }
+        catalog
+            .index_statuses
+            .retain(|status| shown(status.collection.as_deref()));
+
+        // A projection reads its source and a job reads its projection.
+        catalog
+            .graph_projection_statuses
+            .retain(|status| shown(status.source.as_deref()));
+        for projections in [
+            &mut catalog.declared_graph_projections,
+            &mut catalog.operational_graph_projections,
+        ] {
+            projections.retain(|projection| shown(Some(projection.source.as_str())));
+        }
+        let projections = catalog
+            .graph_projection_statuses
+            .iter()
+            .map(|status| status.name.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let runs_on_shown =
+            |projection: Option<&str>| projection.is_some_and(|name| projections.contains(name));
+        for jobs in [
+            &mut catalog.declared_analytics_jobs,
+            &mut catalog.operational_analytics_jobs,
+        ] {
+            jobs.retain(|job| runs_on_shown(job.projection.as_deref()));
+        }
+        catalog
+            .analytics_job_statuses
+            .retain(|status| runs_on_shown(status.projection.as_deref()));
+
+        let indexes = &catalog.index_statuses;
+        catalog.queryable_index_count = indexes.iter().filter(|item| item.queryable).count();
+        catalog.indexes_requiring_rebuild_count =
+            indexes.iter().filter(|item| item.requires_rebuild).count();
+        let projections = &catalog.graph_projection_statuses;
+        catalog.queryable_graph_projection_count =
+            projections.iter().filter(|item| item.queryable).count();
+        catalog.graph_projections_requiring_rematerialization_count = projections
+            .iter()
+            .filter(|item| item.requires_rematerialization)
+            .count();
+        let jobs = &catalog.analytics_job_statuses;
+        catalog.executable_analytics_job_count = jobs.iter().filter(|item| item.executable).count();
+        catalog.analytics_jobs_requiring_rerun_count =
+            jobs.iter().filter(|item| item.requires_rerun).count();
+        catalog
     }
 
     pub fn catalog(&self) -> CatalogModelSnapshot {
@@ -789,27 +926,27 @@ impl RedDBRuntime {
     }
 
     pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {
-        self.inner.db.snapshot().catalog_consistency_report()
+        crate::catalog::consistency_report(&self.catalog_for_caller())
     }
 
     pub fn catalog_attention_summary(&self) -> CatalogAttentionSummary {
-        crate::catalog::attention_summary(&self.catalog())
+        crate::catalog::attention_summary(&self.catalog_for_caller())
     }
 
     pub fn collection_attention(&self) -> Vec<CollectionDescriptor> {
-        crate::catalog::collection_attention(&self.catalog())
+        crate::catalog::collection_attention(&self.catalog_for_caller())
     }
 
     pub fn index_attention(&self) -> Vec<CatalogIndexStatus> {
-        crate::catalog::index_attention(&self.catalog())
+        crate::catalog::index_attention(&self.catalog_for_caller())
     }
 
     pub fn graph_projection_attention(&self) -> Vec<CatalogGraphProjectionStatus> {
-        crate::catalog::graph_projection_attention(&self.catalog())
+        crate::catalog::graph_projection_attention(&self.catalog_for_caller())
     }
 
     pub fn analytics_job_attention(&self) -> Vec<CatalogAnalyticsJobStatus> {
-        crate::catalog::analytics_job_attention(&self.catalog())
+        crate::catalog::analytics_job_attention(&self.catalog_for_caller())
     }
 
     pub fn stats(&self) -> RuntimeStats {
@@ -888,6 +1025,7 @@ mod security_boundary_tests {
 
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -985,6 +1123,7 @@ mod security_boundary_tests {
 
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),
@@ -1099,6 +1238,7 @@ mod security_boundary_tests {
 
                 let admin_scope = SnapshotBundle {
                     anonymous: false,
+                    peer: Default::default(),
                     snapshot: None,
                     auth: Some(("b128_admin".to_string(), Role::Admin)),
                     auth_principal: Some(crate::auth::UserId::platform("b128_admin")),

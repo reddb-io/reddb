@@ -52,7 +52,7 @@ async fn main() -> reddb_client::Result<()> {
 
     let _hits = db
         .query_with(
-            "SEARCH SIMILAR $1 IN embeddings K $2",
+            "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2",
             &[Value::Vector(vec![0.1, 0.2, 0.3]), Value::Int64(5)],
         )
         .await?;
@@ -65,20 +65,15 @@ async fn main() -> reddb_client::Result<()> {
 ## Authentication
 
 ```rust
-use reddb_client::{Reddb, ConnectOptions};
+use reddb_client::Reddb;
 
-let opts = ConnectOptions::builder()
-    .token("sk-abc")                          // bearer
-    // .basic_auth("alice", "hunter2")        // SCRAM (RedWire) / /auth/login (HTTP)
-    // .jwt("<oauth-jwt>")                    // OAuth-JWT
-    .build();
-
-let db = Reddb::connect_with("red://reddb.example.com:5050", opts).await?;
+let db = Reddb::connect("red://alice:hunter2@reddb.example.com:5050").await?;
 ```
 
-Credentials can also ride in the URI: `red://user:pass@host`, `red://host?token=...`.
+A token can be in the URI too: `red://host?token=...`.
 
-For the native RedWire transport, construct the RedWire client directly:
+For the native RedWire transport, you can also construct the client directly. `Auth` has the
+values `Anonymous`, `Bearer(token)` and `Basic { user, pass }`:
 
 ```rust
 use reddb_client::redwire::{Auth, ConnectOptions, RedWireClient};
@@ -125,7 +120,7 @@ let rows = db
 
 The driver pins writes and arbitrary `query()` calls to the primary. Explicit
 read-consistency options enable health-aware replica routing. See [Connection
-Strings — gRPC cluster](../connection-strings.md#grpc-cluster-primary--read-replicas).
+Strings — gRPC cluster](../connection-strings.md#topology-discovery-primary--read-replicas).
 
 ## What's in the crate
 
@@ -147,18 +142,18 @@ cross-driver contract is tracked in
 use reddb_client::{Reddb, Value};
 
 # async fn run(db: Reddb) -> reddb_client::Result<()> {
-// Scalar params: int / text / null
+// Scalar params: int / text
 let rows = db
     .query_with(
-        "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-        &[Value::Int64(42), Value::Text("acme".into()), Value::Null],
+        "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+        &[Value::Int64(42), Value::Text("acme".into())],
     )
     .await?;
 
 // Vector param (HNSW / IVF similarity search):
 let hits = db
     .query_with(
-        "SEARCH SIMILAR $1 IN embeddings K $2",
+        "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2",
         &[Value::Vector(vec![0.1, 0.2, 0.3]), Value::Int64(5)],
     )
     .await?;

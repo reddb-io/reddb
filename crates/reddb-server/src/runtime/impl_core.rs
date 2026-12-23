@@ -3,6 +3,7 @@ use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
+use crate::storage::query::nesting;
 use reddb_rql::ast::TableSource;
 // Authorization surface moved to `super::authz` (issue #1622). Re-export the
 // free IAM/policy-column helpers so this module's remaining dispatch code
@@ -44,11 +45,11 @@ pub(crate) use super::impl_audit_control::{
 };
 // Config/secret free helpers still called unqualified from the dispatch here.
 pub(crate) use super::impl_config_secret::{
-    insert_config_json_path, secret_sql_value_to_string, seed_storage_deploy_config,
-    show_config_json_result,
+    config_sql_value_to_json, insert_config_json_path, secret_sql_value_to_string,
+    seed_storage_deploy_config, show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
-    first_column_values, query_references_outer_scope, relation_scopes_for_query,
+    first_column_values, query_references_outer_scope, OuterScope,
 };
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
@@ -89,10 +90,9 @@ pub(crate) use super::execution_context::{
     config_read_permitted, current_auth_identity, current_config_value, current_kv_value,
     current_role_projected, current_scope_override, current_secret_value,
     current_snapshot_requires_index_fallback, current_user_projected, has_scope_override_active,
-    kv_read_permitted, parse_set_local_tenant, update_current_config_value,
-    update_current_kv_value, update_current_secret_value, xids_visible_under_current_snapshot,
-    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, ScopeOverrideGuard, SecretStoreGuard,
-    TxLocalTenantGuard,
+    parse_set_local_tenant, update_current_config_value, update_current_kv_value,
+    update_current_secret_value, xids_visible_under_current_snapshot, ConfigSnapshotGuard,
+    CurrentSnapshotGuard, KvStoreGuard, ScopeOverrideGuard, SecretStoreGuard, TxLocalTenantGuard,
 };
 
 /// Cheap prefix check for a leading `WITH` keyword. Used to gate the
@@ -192,6 +192,8 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         b"$secret",
         b"$red.secret",
         b"$kv",
+        // Another statement can store an answer at any time.
+        b"semantic_cache_",
     ];
     let bytes = sql.as_bytes();
     let has_dollar = bytes.contains(&b'$');
@@ -229,6 +231,55 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
             has_underscore && contains_ascii_ci(needle)
         }
     })
+}
+
+/// Whether a function in the query answers from the clock or from state that
+/// can change without a write to a collection the query names, or changes such
+/// state itself. Its plan can be cached, its result cannot.
+pub(super) fn query_reads_changing_state(sql: &str) -> bool {
+    const NAMES: &[&[u8]] = &[
+        b"current_date",
+        b"current_time",
+        b"semantic_cache_",
+        b"hypertable_",
+        b"ts_adaptive_",
+    ];
+    const CALLS: &[&[u8]] = &[
+        b"now",
+        b"random",
+        b"uuidv7",
+        b"uuid_v7",
+        b"gen_random_uuid",
+        b"kv",
+        b"ml_classify",
+        b"ml_predict_proba",
+        b"model_register",
+        b"model_drop",
+        b"list_models",
+        b"show_models",
+        b"list_hypertables",
+        b"show_hypertables",
+    ];
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut rest = sql.as_bytes();
+    // One pass over the words, because every cache hit runs this.
+    while let Some(start) = rest.iter().position(is_word) {
+        let from_word = &rest[start..];
+        let end = from_word.iter().position(|byte| !is_word(byte));
+        let (word, after) = from_word.split_at(end.unwrap_or(from_word.len()));
+        rest = after;
+        let begins_with = |name: &&[u8]| {
+            word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name)
+        };
+        // A space or a comment can stand before the parenthesis.
+        if NAMES.iter().any(begins_with)
+            || (CALLS.iter().any(|name| word.eq_ignore_ascii_case(name))
+                && matches!(after.trim_ascii_start().first(), Some(b'(' | b'/' | b'-')))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {
@@ -390,7 +441,7 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.execute_query_inner(query);
+        let result = self.with_definitions(|| self.execute_query_inner(query));
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -437,7 +488,7 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.execute_query_with_params_inner(query, params);
+        let result = self.with_definitions(|| self.execute_query_with_params_inner(query, params));
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -459,7 +510,7 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.execute_bound_query_expr_in_frame(query, expr);
+        let result = self.with_definitions(|| self.execute_bound_query_expr_in_frame(query, expr));
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -541,6 +592,9 @@ impl RedDBRuntime {
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
         if params.is_empty() {
+            if let Some(checked) = self.checked_entity_lookup(query) {
+                return self.execute_query_with_params_inner(&checked, params);
+            }
             if let Some(result) = self.try_fast_kv_command(query) {
                 return result;
             }
@@ -644,7 +698,7 @@ impl RedDBRuntime {
         let _frame_guards = frame.install(self);
         let _log_span = crate::telemetry::span::query_span(query).entered();
 
-        let expr = self.rewrite_view_refs(expr);
+        let expr = self.rewrite_view_refs(expr)?;
         let mode = detect_mode(execution_query);
         let control_event_specs = query_control_event_specs(&expr);
         let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
@@ -999,6 +1053,9 @@ impl RedDBRuntime {
         }
 
         let rewritten_query = super::red_schema::rewrite_virtual_names(query);
+        let rewritten_query = self
+            .checked_entity_lookup(rewritten_query.as_deref().unwrap_or(query))
+            .or(rewritten_query);
         let execution_query = rewritten_query.as_deref().unwrap_or(query);
 
         let frame = super::statement_frame::StatementExecutionFrame::build(
@@ -1094,7 +1151,19 @@ impl RedDBRuntime {
             }
         };
 
-        let query_result = match expr {
+        let changes_accounts = matches!(
+            expr,
+            QueryExpr::Grant(_)
+                | QueryExpr::Revoke(_)
+                | QueryExpr::AlterUser(_)
+                | QueryExpr::CreateUser(_)
+                | QueryExpr::CreateIamPolicy { .. }
+                | QueryExpr::DropIamPolicy { .. }
+                | QueryExpr::AttachPolicy { .. }
+                | QueryExpr::DetachPolicy { .. }
+                | QueryExpr::MigratePolicyMode { dry_run: false, .. }
+        );
+        let mut query_result = match expr {
             QueryExpr::Function(ref command) => self.execute_function(query, command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {
                 self.execute_materialized_graph(query, mode, statement, &expr)
@@ -1104,6 +1173,9 @@ impl RedDBRuntime {
                     table,
                     &frame as &dyn super::statement_frame::ReadFrame,
                 )?;
+                if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
+                    return Err(refusal);
+                }
                 // Table-valued functions (e.g. components(g)) dispatch to a
                 // read-only executor before any catalog/virtual-table routing
                 // (issue #795).
@@ -1310,7 +1382,8 @@ impl RedDBRuntime {
                     })
                 })
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
+                self.resolve_join_subqueries(&mut join, &frame)?;
                 // Fold per-table RLS filters into each `QueryExpr::Table`
                 // leaf of the join tree before executing. Without this
                 // the join executor scans both tables raw and ignores
@@ -1395,6 +1468,17 @@ impl RedDBRuntime {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::null_comparison::matches_through_null(&expr) =>
+            {
+                Err(super::null_comparison::refusal())
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>
+            {
+                Err(super::text_comparison::refuse_write(&self.db(), &expr)
+                    .expect("invariant: the guard found the refusal"))
             }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
@@ -1491,6 +1575,7 @@ impl RedDBRuntime {
                     )));
                 }
                 super::impl_login_protection::validate_config_key_shape(key)?;
+                let json_val = config_sql_value_to_json(value)?;
                 // ADR-0068 §5 clean break: reject the removed AI config keys
                 // (old `default.*` provider/model and per-alias base_url shape)
                 // with a didactic error naming the replacement key.
@@ -1584,21 +1669,14 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
-                        let json_val = match value {
-                            Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
-                            Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
-                            Value::Float(n) => crate::serde_json::Value::Number(*n),
-                            Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
-                            _ => crate::serde_json::Value::String(value.to_string()),
-                        };
-                        store
-                            .try_set_config_tree(key, &json_val)
-                            .map_err(RedDBError::from)?;
+                        self.change_setting(key, &json_val)?;
                         update_current_config_value(key, value.clone());
                         if login_settings {
                             self.reload_login_settings();
                         }
+                        let note = self.backup_settings_written(std::iter::once(key.as_str()));
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
@@ -1635,7 +1713,10 @@ impl RedDBRuntime {
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
-                            &format!("config set: {key}"),
+                            &match note {
+                                Some(note) => format!("config set: {key}; {note}"),
+                                None => format!("config set: {key}"),
+                            },
                             "set",
                         ))
                     }
@@ -1811,6 +1892,7 @@ impl RedDBRuntime {
                 // Sensitive namespaces (secret.*, backup.*, ai.*, …) show
                 // redacted values to non-admins.
                 let reveal = self.may_read_sensitive_config();
+                let engine_keys = self.may_read_engine_config();
                 // Under bounded disk residency a checkpointed row is on disk,
                 // and `query_all` only walks the resident ones: a value set
                 // before the last restart was missing from this listing while
@@ -1835,7 +1917,13 @@ impl RedDBRuntime {
                         } else {
                             named.get("value").cloned().unwrap_or(Value::Null)
                         };
-                        if key_str == super::function_catalog::REGISTRY_KEY {
+                        if key_str == super::function_catalog::REGISTRY_KEY
+                            || (!engine_keys
+                                && super::engine_config_keys::names_engine_objects(
+                                    key_str,
+                                    named.get("value"),
+                                ))
+                        {
                             return true;
                         }
                         if let Some(ref pfx) = prefix {
@@ -2108,11 +2196,8 @@ impl RedDBRuntime {
                                 self.finalize_pending_kv_watch_events(conn_id);
                                 self.finalize_pending_queue_wakes(conn_id);
                                 self.release_pending_claim_locks(conn_id);
-                                self.recover_transactional_replication().map_err(|error| {
-                                    RedDBError::Internal(format!(
-                                        "commit is locally durable; replication publication is pending: {error}"
-                                    ))
-                                })?;
+                                self.recover_transactional_replication()
+                                    .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 if had_writes {
                                     let pace_scope =
@@ -2244,7 +2329,7 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
-                store.set_config_tree(&key, &crate::serde_json::Value::Bool(true));
+                self.change_setting(&key, &crate::serde_json::Value::Bool(true))?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("schema {} created", q.name),
@@ -2262,7 +2347,7 @@ impl RedDBRuntime {
                     )));
                 }
                 // Remove marker from red.config via set to null.
-                store.set_config_tree(&key, &crate::serde_json::Value::Null);
+                self.change_setting(&key, &crate::serde_json::Value::Null)?;
                 let suffix = if q.cascade {
                     " (CASCADE accepted — tables untouched)"
                 } else {
@@ -2278,8 +2363,6 @@ impl RedDBRuntime {
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let start_key = format!("{base}.start");
-                let incr_key = format!("{base}.increment");
-                let curr_key = format!("{base}.current");
                 if store.get_config(&start_key).is_some() {
                     if q.if_not_exists {
                         return Ok(RuntimeQueryResult::ok_message(
@@ -2296,18 +2379,14 @@ impl RedDBRuntime {
                 // Persist start + increment, and set current so the first
                 // nextval returns `start`.
                 let initial_current = q.start - q.increment;
-                store.set_config_tree(
-                    &start_key,
-                    &crate::serde_json::Value::Number(q.start as f64),
-                );
-                store.set_config_tree(
-                    &incr_key,
-                    &crate::serde_json::Value::Number(q.increment as f64),
-                );
-                store.set_config_tree(
-                    &curr_key,
-                    &crate::serde_json::Value::Number(initial_current as f64),
-                );
+                self.change_setting(
+                    &base,
+                    &crate::json!({
+                        "start": q.start as f64,
+                        "increment": q.increment as f64,
+                        "current": initial_current as f64
+                    }),
+                )?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!(
@@ -2328,7 +2407,7 @@ impl RedDBRuntime {
                     )));
                 }
                 for k in ["start", "increment", "current"] {
-                    store.set_config_tree(&format!("{base}.{k}"), &crate::serde_json::Value::Null);
+                    self.change_setting(&format!("{base}.{k}"), &crate::serde_json::Value::Null)?;
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
@@ -2346,6 +2425,20 @@ impl RedDBRuntime {
             // Materialized views additionally allocate a slot in
             // `MaterializedViewCache`; a REFRESH repopulates that slot.
             QueryExpr::CreateView(ref q) => {
+                let owner = if q.materialized {
+                    self.materialized_view_owner()?
+                } else {
+                    None
+                };
+                let redefines = match self.inner.views.read().get(&q.name) {
+                    Some(view) => {
+                        q.or_replace && !super::masking_writes::same_body(&view.query, &q.query)
+                    }
+                    None => true,
+                };
+                if redefines {
+                    self.check_masked_source_stays(&q.name)?;
+                }
                 let mut views = self.inner.views.write();
                 if views.contains_key(&q.name) && !q.or_replace {
                     if q.if_not_exists {
@@ -2360,6 +2453,40 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
+                if !q.materialized && !views.contains_key(&q.name) {
+                    self.refuse_taken_view_name(&q.name)?;
+                }
+                nesting::check_new_view(q, &views).map_err(RedDBError::Query)?;
+                let dependencies = if q.materialized {
+                    collect_table_refs(&q.query)
+                } else {
+                    Vec::new()
+                };
+                if q.materialized {
+                    self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
+                    // Issue #593 slice 9a — persist the descriptor to
+                    // the system catalog so the definition survives a
+                    // restart. Upsert semantics (delete-then-insert by
+                    // name) keep the catalog free of duplicate rows
+                    // across `CREATE OR REPLACE` churn.
+                    //
+                    // Under the lock, with the insertion below: a refresh
+                    // must not pair one definition with the owner of another.
+                    let descriptor =
+                        crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
+                            name: q.name.clone(),
+                            source_sql: query.to_string(),
+                            source_collections: dependencies.clone(),
+                            refresh_every_ms: q.refresh_every_ms,
+                            retention_duration_ms: q.retention_duration_ms,
+                            owner,
+                        };
+                    let store = self.inner.db.snapshot().store();
+                    crate::runtime::continuous_materialized_view::persist_descriptor(
+                        store.as_ref(),
+                        &descriptor,
+                    )?;
+                }
                 views.insert(q.name.clone(), Arc::new(q.clone()));
                 drop(views);
 
@@ -2370,34 +2497,14 @@ impl RedDBRuntime {
                         Some(ms) => RefreshPolicy::Periodic(std::time::Duration::from_millis(ms)),
                         None => RefreshPolicy::Manual,
                     };
-                    let dependencies = collect_table_refs(&q.query);
                     let def = MaterializedViewDef {
                         name: q.name.clone(),
                         query: format!("<parsed view {}>", q.name),
-                        dependencies: dependencies.clone(),
+                        dependencies,
                         refresh,
                         retention_duration_ms: q.retention_duration_ms,
                     };
                     self.inner.materialized_views.write().register(def);
-
-                    // Issue #593 slice 9a — persist the descriptor to
-                    // the system catalog so the definition survives a
-                    // restart. Upsert semantics (delete-then-insert by
-                    // name) keep the catalog free of duplicate rows
-                    // across `CREATE OR REPLACE` churn.
-                    let descriptor =
-                        crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
-                            name: q.name.clone(),
-                            source_sql: query.to_string(),
-                            source_collections: dependencies,
-                            refresh_every_ms: q.refresh_every_ms,
-                            retention_duration_ms: q.retention_duration_ms,
-                        };
-                    let store = self.inner.db.snapshot().store();
-                    crate::runtime::continuous_materialized_view::persist_descriptor(
-                        store.as_ref(),
-                        &descriptor,
-                    )?;
 
                     // Issue #594 slice 9b — provision a Table-shaped
                     // backing collection named after the view. The
@@ -2406,6 +2513,7 @@ impl RedDBRuntime {
                     // resolves to this collection directly. Empty
                     // until REFRESH wires through it in 9c.
                     self.ensure_materialized_view_backing(&q.name)?;
+                    self.definition_changed(&q.name);
                 }
                 // Plan cache may have cached a plan that didn't know about this
                 // view — invalidate so future references pick up the new binding.
@@ -2428,12 +2536,15 @@ impl RedDBRuntime {
                 let mut views = self.inner.views.write();
                 let removed = views.remove(&q.name);
                 let existed = removed.is_some();
-                let removed_materialized =
-                    removed.as_ref().map(|v| v.materialized).unwrap_or(false);
                 drop(views);
                 if q.materialized || existed {
                     // Try the materialised cache too — silent if absent.
                     self.inner.materialized_views.write().remove(&q.name);
+                    // The stored rows go before the record of their owner,
+                    // so nobody can read them without it.
+                    if self.holds_rows_of_a_view(&q.name)? {
+                        self.drop_materialized_view_backing(&q.name)?;
+                    }
                     // Issue #593 slice 9a — remove any persisted
                     // catalog row. Idempotent: a no-op when the view
                     // was never materialized (no row was ever written).
@@ -2442,12 +2553,6 @@ impl RedDBRuntime {
                         store.as_ref(),
                         &q.name,
                     )?;
-                }
-                // Issue #594 slice 9b — drop the backing collection
-                // that was provisioned at CREATE time. Only mat views
-                // ever had one; regular views never did.
-                if removed_materialized || q.materialized {
-                    self.drop_materialized_view_backing(&q.name)?;
                 }
                 // Drop any plan / result cache entries that baked the
                 // view body into their QueryExpr.
@@ -2469,10 +2574,7 @@ impl RedDBRuntime {
             QueryExpr::RefreshMaterializedView(ref q) => {
                 // Look up the view definition, execute its underlying query,
                 // and stash the serialized result in the materialised cache.
-                let view = {
-                    let views = self.inner.views.read();
-                    views.get(&q.name).cloned()
-                };
+                let (view, owner) = self.materialized_view_to_refresh(&q.name)?;
                 let view = match view {
                     Some(v) => v,
                     None => {
@@ -2489,13 +2591,21 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
-                // Execute the underlying query fresh.
                 let started = std::time::Instant::now();
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                match self.execute_query_expr((*view.query).clone()) {
+                if !self.holds_rows_of_a_view(&q.name)? {
+                    let msg = super::impl_materialized_view::rows_of_a_table(&q.name);
+                    self.inner
+                        .materialized_views
+                        .write()
+                        .record_refresh_failure(&q.name, msg.clone(), 0, now_ms);
+                    return Err(RedDBError::Query(msg));
+                }
+                // Execute the underlying query fresh.
+                match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
                         // Issue #595 slice 9c — atomically replace the
                         // backing collection's contents under a single
@@ -2507,11 +2617,28 @@ impl RedDBRuntime {
                             view_records_to_entities(&q.name, &inner_result.result.records);
                         let row_count = entities.len() as u64;
                         let store = self.inner.db.snapshot().store();
-                        let serialized_records = match store.refresh_collection(&q.name, entities) {
+                        // The rows belong to the definition that produced
+                        // them, not to one that replaced it meanwhile.
+                        let views = self.inner.views.read();
+                        let definition = match self.primary_replication() {
+                            Some(_) => super::continuous_materialized_view::load(&store, &q.name)?,
+                            None => None,
+                        };
+                        let refreshed = if views
+                            .get(&q.name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &view))
+                        {
+                            store
+                                .refresh_collection(&q.name, entities)
+                                .map_err(|error| error.to_string())
+                        } else {
+                            Err("the view was replaced or dropped during the refresh".to_string())
+                        };
+                        drop(views);
+                        let serialized_records = match refreshed {
                             Ok(records) => records,
-                            Err(err) => {
+                            Err(msg) => {
                                 let duration_ms = started.elapsed().as_millis() as u64;
-                                let msg = err.to_string();
                                 self.inner
                                     .materialized_views
                                     .write()
@@ -2545,13 +2672,17 @@ impl RedDBRuntime {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            let record = ChangeRecord::for_refresh(
+                            let mut record = ChangeRecord::for_refresh(
                                 lsn,
                                 timestamp,
                                 q.name.clone(),
                                 serialized_records,
                             )
                             .with_term(self.current_replication_term());
+                            // The replica has to know which definition these
+                            // rows came from, and whose they are.
+                            record.metadata =
+                                definition.map(|view| ::serde_json::json!({ "view": view }));
                             self.stage_or_publish_logical_record(record)?;
                         }
 
@@ -2594,6 +2725,9 @@ impl RedDBRuntime {
             QueryExpr::CreatePolicy(ref q) => {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
                     return Err(RedDBError::Query("reserved tenant policy name".into()));
+                }
+                if let Some(refusal) = super::text_comparison::refuse_policy(&self.db(), q, true) {
+                    return Err(refusal);
                 }
                 self.store_rls_policy(q)?;
                 self.invalidate_plan_cache();
@@ -2988,6 +3122,12 @@ impl RedDBRuntime {
                 "unsupported command in runtime dispatcher".to_string(),
             )),
         };
+        if changes_accounts {
+            if let (Ok(result), Some(store)) = (&mut query_result, self.auth_store()) {
+                result.notice = crate::auth::unsaved_accounts::unsaved_change_warning(&store)
+                    .map(str::to_string);
+            }
+        }
 
         if _query_budget.is_some() {
             super::query_budget::charge(0)?;
@@ -3064,7 +3204,7 @@ impl RedDBRuntime {
         // View rewrite (Phase 2.1): substitute any `QueryExpr::Table(tq)`
         // whose `tq.table` matches a registered view with the view's
         // underlying query. Safe to call even when no views are registered.
-        let expr = self.rewrite_view_refs(expr);
+        let expr = self.rewrite_view_refs(expr)?;
 
         self.validate_model_operations_before_auth(&expr)?;
         // Granular RBAC privilege check. Runs before dispatch so a
@@ -3203,19 +3343,29 @@ impl RedDBRuntime {
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
 
+    /// Whether any statement can still grow by a view it names.
+    pub fn has_views(&self) -> bool {
+        let views = self.inner.views.read();
+        views.values().any(|view| !view.materialized)
+    }
+
     /// Walk a `QueryExpr` and replace `QueryExpr::Table(tq)` nodes whose
     /// `tq.table` matches a registered view name with the view's stored
     /// body. Recurses through joins so `SELECT ... FROM t JOIN myview ...`
     /// resolves correctly. Pure operation — no side effects.
-    pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> QueryExpr {
+    pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
+        let views = self.inner.views.read();
         // Fast path: no views registered → return original expression.
-        if self.inner.views.read().is_empty() {
-            return expr;
+        if views.is_empty() {
+            return Ok(expr);
         }
-        self.rewrite_view_refs_inner(expr)
+        // Under the same lock as the rewrite: a view replaced in between could
+        // make it endless.
+        nesting::check_views(&expr, &views).map_err(RedDBError::Query)?;
+        Ok(Self::rewrite_view_refs_inner(&views, expr))
     }
 
-    fn rewrite_view_refs_inner(&self, expr: QueryExpr) -> QueryExpr {
+    fn rewrite_view_refs_inner(views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
         use reddb_rql::ast::{Filter, TableSource};
         match expr {
             QueryExpr::Table(mut tq) => {
@@ -3225,12 +3375,12 @@ impl RedDBRuntime {
                 //    "__subq_NNNN" sentinel) stays as-is so callers that
                 //    read it keep compiling.
                 if let Some(TableSource::Subquery(body)) = &mut tq.source {
-                    **body = self.rewrite_view_refs_inner((**body).clone());
+                    **body = Self::rewrite_view_refs_inner(views, (**body).clone());
                     return QueryExpr::Table(tq);
                 }
                 if let Some(TableSource::SetOperation { left, right, .. }) = &mut tq.source {
-                    **left = self.rewrite_view_refs_inner((**left).clone());
-                    **right = self.rewrite_view_refs_inner((**right).clone());
+                    **left = Self::rewrite_view_refs_inner(views, (**left).clone());
+                    **right = Self::rewrite_view_refs_inner(views, (**right).clone());
                     return QueryExpr::Table(tq);
                 }
                 if matches!(
@@ -3247,11 +3397,7 @@ impl RedDBRuntime {
                 // 2. Restore the source field (took it above for match).
                 // When the source was `None` or `TableSource::Name(_)`, the
                 // real lookup key is `tq.table` — check the view registry.
-                let maybe_view = {
-                    let views = self.inner.views.read();
-                    views.get(&tq.table).cloned()
-                };
-                let Some(view) = maybe_view else {
+                let Some(view) = views.get(&tq.table) else {
                     return QueryExpr::Table(tq);
                 };
 
@@ -3267,7 +3413,7 @@ impl RedDBRuntime {
                 // Recurse into the view body — views may reference other
                 // views. The recursion yields the final QueryExpr we need
                 // to merge the outer's filter / limit / offset into.
-                let inner_expr = self.rewrite_view_refs_inner((*view.query).clone());
+                let inner_expr = Self::rewrite_view_refs_inner(views, (*view.query).clone());
                 if !tq.distinct_on.is_empty() || !tq.grouping_sets.is_empty() {
                     tq.source = Some(TableSource::Subquery(Box::new(inner_expr)));
                     return QueryExpr::Table(tq);
@@ -3319,8 +3465,8 @@ impl RedDBRuntime {
                 }
             }
             QueryExpr::Join(mut jq) => {
-                jq.left = Box::new(self.rewrite_view_refs_inner(*jq.left));
-                jq.right = Box::new(self.rewrite_view_refs_inner(*jq.right));
+                jq.left = Box::new(Self::rewrite_view_refs_inner(views, *jq.left));
+                jq.right = Box::new(Self::rewrite_view_refs_inner(views, *jq.right));
                 QueryExpr::Join(jq)
             }
             // Other variants don't carry nested QueryExpr that can reference
@@ -3395,18 +3541,19 @@ impl RedDBRuntime {
                 return Ok(resolved);
             }
         }
-        let outer_scopes = relation_scopes_for_query(&QueryExpr::Table(table.clone()));
+        let outer = QueryExpr::Table(table.clone());
+        let outer_scopes = OuterScope::of([&outer]);
         for item in &mut table.select_items {
             if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
                 self.qualify_scalar_predicate_columns(&table.table, table.alias.as_deref(), expr)?;
-                if !super::correlated_scalar::is_correlated(expr, &outer_scopes) {
+                if !super::correlated_scalar::is_correlated(expr, &outer_scopes.names) {
                     *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
                 }
             }
         }
         if let Some(where_expr) = table.where_expr.take() {
             table.where_expr =
-                Some(self.resolve_expr_subqueries(where_expr, &outer_scopes, frame)?);
+                Some(self.resolve_where_subqueries(where_expr, &outer_scopes, frame)?);
             table.filter = None;
         }
         if let Some(having_expr) = table.having_expr.take() {
@@ -3646,6 +3793,13 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
         use reddb_rql::ast::{Expr, EXISTS_EXPR};
+        let mut outer = TableQuery::new(relation);
+        outer.source = Some(TableSource::Values {
+            columns: columns.to_vec(),
+            rows: Vec::new(),
+        });
+        let outer = QueryExpr::Table(outer);
+        let outer = OuterScope::of([&outer]);
         super::having_exists::rewrite_expr(expr, &mut |part| {
             let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
             let subquery = match part {
@@ -3693,8 +3847,7 @@ impl RedDBRuntime {
             }
             self.check_query_privilege(&subquery.query)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
-            let mut values =
-                self.execute_expr_subquery_values(subquery, &[relation.to_owned()], frame)?;
+            let mut values = self.execute_expr_subquery_values(subquery, &outer, frame)?;
             if !exists && values.len() > 1 {
                 return Err(RedDBError::Query(
                     "scalar subquery returned more than one row".into(),
@@ -3709,18 +3862,31 @@ impl RedDBRuntime {
         })
     }
 
-    fn resolve_select_expr_subqueries(
+    pub(super) fn resolve_select_expr_subqueries(
         &self,
         expr: QueryExpr,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<QueryExpr> {
         match expr {
-            QueryExpr::Table(table) => self
-                .resolve_table_expr_subqueries(table, frame)
-                .map(QueryExpr::Table),
+            QueryExpr::Table(table) => {
+                let table = self.resolve_table_expr_subqueries(table, frame)?;
+                let mut has_exists = false;
+                super::having_exists::visit_exists(table.where_expr.as_ref(), |_| {
+                    has_exists = true;
+                });
+                // The scan of a nested SELECT has no EXISTS and would keep no row.
+                if has_exists {
+                    return Err(RedDBError::Query(
+                        "NOT_YET_SUPPORTED: EXISTS in the WHERE of a nested SELECT; use IN (SELECT ...) there"
+                            .to_string(),
+                    ));
+                }
+                Ok(QueryExpr::Table(table))
+            }
             QueryExpr::Join(mut join) => {
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
+                self.resolve_join_subqueries(&mut join, frame)?;
                 Ok(QueryExpr::Join(join))
             }
             other => Ok(other),
@@ -3730,7 +3896,7 @@ impl RedDBRuntime {
     pub(super) fn resolve_expr_subqueries(
         &self,
         expr: reddb_rql::ast::Expr,
-        outer_scopes: &[String],
+        outer_scopes: &OuterScope<'_>,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<reddb_rql::ast::Expr> {
         use reddb_rql::ast::Expr;
@@ -3880,16 +4046,17 @@ impl RedDBRuntime {
     fn execute_expr_subquery_values(
         &self,
         subquery: reddb_rql::ast::ExprSubquery,
-        outer_scopes: &[String],
+        outer_scopes: &OuterScope<'_>,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        if query_references_outer_scope(&query, outer_scopes) {
+        if query_references_outer_scope(&query, &outer_scopes.names) {
             return Err(RedDBError::Query(
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
             ));
         }
-        let query = self.rewrite_view_refs(query);
+        let query = self.rewrite_view_refs(query)?;
+        self.refuse_unqualified_outer_columns(&query, outer_scopes, &[])?;
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
@@ -3916,6 +4083,17 @@ impl RedDBRuntime {
         statement: &'static str,
         expr: &QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let QueryExpr::Graph(graph) = expr {
+            use reddb_rql::sql_lowering::{effective_graph_filter, filter_to_expr};
+            if effective_graph_filter(graph).is_some_and(|filter| {
+                super::where_subquery::contains_subquery(&filter_to_expr(&filter))
+            }) {
+                return Err(RedDBError::Query(
+                    "MATCH does not support a subquery in WHERE; run it first and pass its values"
+                        .to_string(),
+                ));
+            }
+        }
         // Apply MVCC visibility + RLS gate while materialising the
         // graph: every node entity is screened against the source
         // collection's policy chain (basic and `Nodes`-targeted)
@@ -3994,6 +4172,9 @@ impl RedDBRuntime {
                     table,
                     &scope as &dyn super::statement_frame::ReadFrame,
                 )?;
+                if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
+                    return Err(refusal);
+                }
                 // Table-valued functions (e.g. components(g)) dispatch to a
                 // read-only executor before any catalog/virtual-table routing
                 // (issue #795).
@@ -4119,8 +4300,9 @@ impl RedDBRuntime {
                     },
                 )
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
                 let scope = self.ai_scope();
+                self.resolve_join_subqueries(&mut join, &scope)?;
                 let Some(join_with_rls) = self.authorize_relational_join_select(
                     join,
                     &scope as &dyn super::statement_frame::ReadFrame,
@@ -4186,6 +4368,17 @@ impl RedDBRuntime {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::null_comparison::matches_through_null(&expr) =>
+            {
+                Err(super::null_comparison::refusal())
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>
+            {
+                Err(super::text_comparison::refuse_write(&self.db(), &expr)
+                    .expect("invariant: the guard found the refusal"))
             }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || {
@@ -4321,18 +4514,6 @@ impl RedDBRuntime {
         Ok(reverted)
     }
 
-    /// `EXPLAIN` is peeled off the statement text before parsing, so the
-    /// planner ran on the inner statement with no privilege check at all:
-    /// a read-only principal could plan any write and read the table's
-    /// column list and row estimate back out of the plan. The plan needs
-    /// exactly the privilege the statement it describes needs.
-    fn check_explain_target_privilege(&self, inner_sql: &str) -> RedDBResult<()> {
-        let parsed =
-            reddb_rql::parser::parse(inner_sql).map_err(|e| RedDBError::Query(e.to_string()))?;
-        self.check_query_privilege(&parsed.query)
-            .map_err(|err| RedDBError::Query(format!("permission denied: {err}")))
-    }
-
     /// Wrap the planner's `RuntimeQueryExplain` as rows on a
     /// `RuntimeQueryResult` so callers over the SQL interface see the
     /// plan tree in the same shape a SELECT produces.
@@ -4341,7 +4522,6 @@ impl RedDBRuntime {
     /// Nodes are walked depth-first; `depth` counts from 0 at the
     /// root so a text renderer can indent without re-walking.
     fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> RedDBResult<RuntimeQueryResult> {
-        self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
 
         let mut columns = vec![
@@ -4609,7 +4789,6 @@ impl RedDBRuntime {
         inner_sql: &str,
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
         let source = match &expr {
             QueryExpr::Table(t) => Some(t.table.as_str()),
@@ -4737,7 +4916,6 @@ impl RedDBRuntime {
         }
 
         self.check_transaction_write()?;
-        self.check_explain_target_privilege(inner_sql)?;
         let explain = self.explain_query(inner_sql)?;
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
@@ -4829,9 +5007,38 @@ fn truncate_sql_for_slow_log(query: &str) -> String {
     format!("{}... [truncated, {} bytes]", &query[..end], query.len())
 }
 
+/// `PASSWORD('x')`, `VERIFY_PASSWORD(pw, 'x')`, `SECRET('x')` and so on. Text
+/// between the name and the parenthesis can only be a space or a comment.
+pub(super) fn calls_password_function(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    let is_call = |mut rest: &[u8]| loop {
+        rest = rest.trim_ascii_start();
+        if rest.starts_with(b"(") {
+            return true;
+        }
+        let end: &[u8] = match rest {
+            [b'/', b'*', ..] => b"*/",
+            [b'-', b'-', ..] => b"\n",
+            _ => return false,
+        };
+        match rest.windows(end.len()).position(|part| part == end) {
+            Some(at) => rest = &rest[at + end.len()..],
+            None => return false,
+        }
+    };
+    ["password", "secret"].iter().any(|name| {
+        bytes.windows(name.len()).enumerate().any(|(at, part)| {
+            part.eq_ignore_ascii_case(name.as_bytes()) && is_call(&bytes[at + name.len()..])
+        })
+    })
+}
+
 fn redact_sql_for_slow_log(query: &str) -> String {
     if contains_ascii_ci(query, b"secret") || contains_ascii_ci(query, b"vault") {
         return "secret statement (SQL redacted)".to_string();
+    }
+    if calls_password_function(query) {
+        return "credential statement (SQL redacted)".to_string();
     }
     let credential_candidate = contains_ascii_ci(query, b"password")
         && contains_ascii_ci(query, b"user")
@@ -5179,11 +5386,25 @@ mod inline_graph_tvf_tests {
 
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
-        // The graph-collection form still materializes the active graph, but
-        // result-cache invalidation is scoped to the named graph argument so
-        // INSERT INTO g NODE/EDGE invalidates cached TVF rows.
+        // The graph-collection form materializes the active graph, so a write
+        // to any collection must invalidate cached TVF rows.
         let scopes = scopes_for("SELECT * FROM components(g)");
         assert!(scopes.contains("g"), "collection form scoped: {scopes:?}");
+        assert!(scopes.contains("\0any"), "every graph scoped: {scopes:?}");
+    }
+
+    #[test]
+    fn universal_source_scopes_every_collection() {
+        for sql in [
+            "SELECT * FROM any",
+            "SELECT * FROM any a JOIN t b ON a.id = b.id",
+            "SELECT * FROM t WHERE id IN (SELECT id FROM any)",
+        ] {
+            let scopes = scopes_for(sql);
+            assert!(scopes.contains("\0any"), "{sql}: {scopes:?}");
+        }
+        assert!(scopes_for("SELECT 1").is_empty());
+        assert!(scopes_for("SELECT CURRENT_TENANT()").is_empty());
     }
 
     #[test]
@@ -5562,6 +5783,11 @@ mod security_gate_tests {
             "EXPLAIN CREATE USER alice PASSWORD 'super-secret' ROLE read",
             "EXPLAIN ALTER USER alice PASSWORD 'super-secret'",
             "ALTER USER alice PASSWORD 'unterminated",
+            "INSERT INTO accounts (id, pw) VALUES (1, PASSWORD('super-secret'))",
+            "UPDATE accounts SET pw = password ('super-secret') WHERE id = 1",
+            "INSERT INTO accounts (pw) VALUES (PASSWORD /* why */ ('super-secret'))",
+            "INSERT INTO accounts (pw) VALUES (PASSWORD -- why\n ('super-secret'))",
+            "SELECT id FROM accounts WHERE VERIFY_PASSWORD(pw, 'super-secret') = TRUE",
         ] {
             let redacted = redact_sql_for_slow_log(sql);
             assert!(!redacted.contains("super-secret"), "leaked from {sql}");
@@ -5571,6 +5797,8 @@ mod security_gate_tests {
             redact_sql_for_slow_log("SELECT password FROM accounts"),
             "SELECT password FROM accounts"
         );
+        let columns = "INSERT INTO accounts (id, password) VALUES (1, $1)";
+        assert_eq!(redact_sql_for_slow_log(columns), columns);
 
         // `B-46b`: oversized bulk mutation SQL is truncated without leaking
         // hundreds of KiB into `SlowQueryStore`, while preserving valid UTF-8.

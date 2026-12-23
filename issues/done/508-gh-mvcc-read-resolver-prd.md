@@ -66,8 +66,8 @@ Run on 2026-05-15:
 - `rtk cargo fmt --all --check` passed.
 - `rtk cargo check -p reddb-io-server` passed.
 - `rtk cargo build --bin red` passed.
-- `rtk pnpm test` skipped because the script looks for `target/debug/red`; this worktree uses `/home/cyber/.cache/cargo-target/debug/red`.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` failed with the two pre-existing JS smoke failures noted by prior work:
+- `rtk pnpm test` skipped because the script looks for `target/debug/red`; this worktree uses `/home/user/.cache/cargo-target/debug/red`.
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` failed with the two pre-existing JS smoke failures noted by prior work:
   - `db helpers exist list and from round trip over stdio`: builder row count expected 1, got 0.
   - `embedded stdio ASK returns the full citation envelope (#406)`: cost default expected 0, got 0.000014.
 - `rtk pnpm typecheck` failed because the root package has no `typecheck` script; it falls through to a `tsc` shim. `package.json` scripts contain `postinstall`, `test`, `changeset`, `release:version`, `release:publish`, and `version`.

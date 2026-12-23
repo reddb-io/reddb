@@ -16,18 +16,31 @@ Every step is a single SQL statement.
 
 ## Prerequisites
 
-Configure the AI provider once:
+Set the API key as an environment variable, and then start the server:
 
-```sql
-SET CONFIG ai.default_provider = 'openai';
-SET CONFIG ai.openai.api_key = 'sk-...';
+```bash
+export REDDB_OPENAI_API_KEY=sk-...
 ```
 
-For Ollama running locally, swap the provider and skip the api_key:
+OpenAI is the default provider, so you don't need another setting.
+
+**Don't save an API key with `SET CONFIG`.** `SHOW CONFIG` shows its values, and RedDB
+doesn't use a key from there.
+
+**Did you save a key with `SET CONFIG` before?** `SHOW CONFIG` shows it, so create a new key
+at your provider and delete the old one there.
+
+`ASK` and `AUTO EMBED` can also use a key from the
+[vault](ask-your-database.md#option-b-store-in-the-reddb-vault-persisted). `EMBED()` in
+the example below only uses the environment variable (measured in v1.62.23).
+
+For Ollama running locally, you don't need a key. Pull the embedding model
+`nomic-embed-text` first. In the example below, write `VECTOR(768)` instead of
+`VECTOR(1536)`, and leave out `USING openai`. Then set the provider and its address:
 
 ```sql
-SET CONFIG ai.default_provider = 'ollama';
-SET CONFIG ai.ollama.api_base = 'http://localhost:11434/v1';
+SET CONFIG ai.default.provider = 'ollama';
+SET CONFIG ai.providers.ollama.base_url = 'http://localhost:11434/v1';
 ```
 
 ## The 20 lines
@@ -117,7 +130,13 @@ FROM   chat_turns;
 serialisation (`LogisticRegression::to_json()`), so you can train
 models in any Rust harness, smoke-test them, and ship the JSON to
 production without a side-car service. `MODEL_DROP(name)` archives
-every version when you're done.
+every version when you're done. On a server with login, both need a
+user with write access; where policies are in force, the `alter` or `drop`
+action on `collection:<model name>`.
+
+The active version of a model is stored in the database and is there after a
+restart. Older versions are not kept. On a read-only server or a replica, a
+model lasts until the next restart.
 
 ## What you get for free
 
@@ -137,8 +156,11 @@ every version when you're done.
   ingest will hit your provider 10M times. Use it when loading (batched
   in the SELECT above) or inside materialised views refreshed on a
   schedule — not on the hot path of analytical queries.
-- **Provider required.** Without `ai.default_provider` configured (or
-  an explicit second arg), `EMBED` returns `NULL`.
+- **Check that the embeddings are there.** If the key is missing or the request
+  to the provider fails, `EMBED` returns `NULL` and there is no error. After the
+  ingest, `SELECT id FROM kb WHERE embedding IS NULL` must return no rows.
+  Otherwise, correct the cause and run
+  `UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL`.
 - **Model registry is in-memory today.** Versions you `register_version`
   via the Rust API survive the process but not yet a restart; durable
   model persistence is a follow-up.
@@ -148,7 +170,6 @@ every version when you're done.
 - [ASK your database](ask-your-database.md) — full semantic search
   tutorial (context indexes, auto-embed columns, natural-language
   questions)
-- [Vector engine](/vectors/engine.md) — indexes, quantisation, ANN
+- [Vector engine](/vectors/hnsw.md) — indexes, quantisation, ANN
   parameters
-- [Semantic cache internals](/data-models/semantic-cache.md) — LRU,
-  TTL, cosine threshold tuning *(coming soon)*
+- [Cache](/data-models/cache.md) — which cache for which job

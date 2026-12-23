@@ -1,11 +1,9 @@
+/* The shared appearance sheet already emits the DS themes and color schemes. */
 @import 'tailwindcss/theme.css' layer(theme);
 @import 'tailwindcss/utilities.css' source(none);
-@import '../../../vendor/ds/theme/theme.css';
-@import '../../../vendor/ds/theme/theme-base.css';
-@import '../../../vendor/ds/theme/theme-marketing.css';
-@import '../../../vendor/ds/theme/scheme-light.css';
+@reference '../../../vendor/ds/theme/theme.css';
 @source '../../../vendor/ds/kits/marketing/src/composites';
 @source '../../../vendor/ds/kits/base/src/button.{variants,spec-recipe}.ts';
 @source '../../../vendor/ds/kits/base/src/{container,stack,heading,text,eyebrow,image,card,grid-list,list}.{variants,spec-recipe}.ts';
 @source '../../../vendor/ds/kits/base/src/Image.svelte';
-@source './DocsGuideCards.svelte';
+@source './{DocsLanding,DocsGuideCards}.svelte';

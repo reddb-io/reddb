@@ -123,7 +123,7 @@ The Table above is the Data Kit's canonical Table. Keep its own `empty` slot
 when headers and filters should stay visible; put ContentState around it when
 the whole region should change. For a metric, keep `state="ready"` for valid
 zero values. Skeleton `shape`, `rows`, `columns` and `animated` configure the
-default loading content. A `loading` snippet replaces it with a whole dashboard.
+default loading content; with a `height` and no `rows`, its rows fill that height. A `loading` snippet replaces it with a whole dashboard.
 The optional `empty` snippet replaces the default zero state. `failure(message)`
 replaces the default error alert and can supply a real retry action. React uses
 render content for loading/empty and a message callback for failure.
@@ -169,7 +169,8 @@ component itself does not impose that policy on product refreshes.
 importing a chart engine. Existing `text`, `rectangle` and `circle` shapes retain
 their defaults. The ready-made shapes are `table`, `kpi`, `bar`, `column`, `line`,
 `area`, `combo`, `pie`, `donut`, `radial`, `candlestick`, `scatter`, `heatmap`,
-`graph`, `list`, `document` and `card`.
+`graph`, `list`, `document`, `card` and `detail`: a page about one thing, with its
+title and action, tabs, cards and facts.
 
 ```svelte
 <script>
@@ -180,7 +181,23 @@ their defaults. The ready-made shapes are `table`, `kpi`, `bar`, `column`, `line
 <Skeleton shape="kpi" label="Loading throughput" />
 <Skeleton shape="area" label="Loading traffic" />
 <Skeleton shape="donut" animated={false} label="Loading usage" />
+<Skeleton shape="detail" rows="fill" label="Loading organization" />
 ```
+
+A silhouette follows the box it gets instead of stretching over it. A text line
+keeps its thickness and stops at a natural length, so a wide page never draws a
+slab; discs, dots and strokes keep their size; and a table drops the columns that
+would become unreadable in a narrow box. It answers to its own width, not the
+window's, so the same skeleton works in a page, a pane or a card.
+
+`rows="fill"` loads a whole page or pane. Rows repeat to the end of the space and
+fade out there, so the page never shows five rows over an empty screen, and never
+gains a scrollbar. Inside a parent with a definite height it is plain
+`height: 100%`. In a page that only scrolls it measures what is left below it once,
+before the first paint, and again when the window changes size; server HTML reserves
+eight rows until then. A table, list, document and detail repeat; charts and a card
+grow, and a KPI keeps its size. Collections take the same value as
+`loadingRows="fill"`.
 
 The same canonical imports and props apply after Sync selects React; use
 `className` in React and `class` in Svelte for local bounds. Geometry and counts
@@ -188,8 +205,8 @@ are shared between both adapters. Bounds follow Density, while circle and
 rectangle keep their existing dimensions for compatibility. Match the final
 content's dimensions with classes to avoid layout shifts.
 
-`rows` defaults to 5 (integers 1–20), `columns` to 4 (integers 1–12). Rows apply
-to table, list and heatmap; columns to table and heatmap. Charts have fixed neutral
+`rows` defaults to 5 (integers 1–20, or `fill`), `columns` to 4 in a table and 12
+in a heatmap (integers 1–12). Counted rows apply to table, list and heatmap; columns to table and heatmap. Charts have fixed neutral
 silhouettes with no real values, legends or percentages. A radial skeleton is
 not a determinate progress indicator. The shapes need no external SVG or fonts.
 
@@ -200,7 +217,7 @@ the pulse; `prefers-reduced-motion` always stops it. Use initial-load skeletons
 only while content is pending. Preserve visible data during background/realtime
 refreshes, and replace completed loads with content, an EmptyState or an error.
 
-The native gallery at `/kit/skeleton` compares all twenty shapes, animation and
+The native gallery at `/kit/skeleton` compares all twenty-one shapes, animation and
 row/column controls under every Theme, Color Scheme and Density.
 
 ## Numeric entry and rich choices
@@ -302,6 +319,41 @@ semantics. Its keyboard-focusable copy affordance composes the canonical Base
 Button and copies that exact source rather than reading normalized markup.
 Language labels and source remain caller content; page layout stays outside
 the component.
+
+`language` labels the block and highlights it. Known languages are `sql`
+(including RedDB's document, graph, vector and queue commands), `json`,
+`typescript`, `javascript`, `bash`, `rust`, `python`, `go`, `xml`, `css`, `yaml`
+and `toml`, each under its usual names too: `ts`, `tsx`, `TypeScript`, `shell`,
+`html`, `svelte`, `yml`. Highlighting happens during render, so prerendered HTML
+already has its colours, and code above 50,000 characters stays plain.
+
+- For a language the DS does not know, pass a `grammar`: `tokenize(code)` returns
+  tokens whose `kind` is `keyword`, `type`, `function`, `string`, `number` or
+  `comment`.
+- For a label that is not the language, pass both:
+  `<CodeBlock language="Policy" grammar={codeGrammar("sql")} … />`.
+- `grammar={false}` keeps the code plain.
+
+CodeBlock and CodeField include SQL and JSON. `rql`, `redql` and `sql`
+select the same grammar. A browser using source or compiled delivery downloads
+the shared highlighter and the requested language only when it needs them.
+Blocks and fields on the page share the download, even across aliases such as
+`js` and `javascript`.
+
+- A block coloured on the server keeps its colours without a request until its
+  source changes. A searchable block loads its grammar to update matches.
+- An editable field requests its language on mount. The native input remains
+  usable while colours arrive. A supplied grammar takes precedence.
+- For offline use, include the shared highlighter and the grammars needed by
+  interactive examples in the page's cache.
+
+ProseHtml, direct calls to `codeGrammar` or `resolveCodeGrammar`, and the
+single-file `bundle` format still include every language. Server-only rendering
+sends no highlighting scripts to the browser.
+
+In development the Kit warns once in the console when a `language` is unknown,
+when the DS stylesheet or the Theme a region names is not loaded, and when
+Tailwind has not generated the token colours.
 
 ```svelte
 <script lang="ts">
@@ -1606,9 +1658,9 @@ announces a polite busy state. Rotation is gated by the platform motion
 preference. The Application Kit's former `LoadingState` duplicate has been
 retired; every consumer receives this Base contract instead.
 
-Skeleton offers twenty placeholder shapes for basic geometry, tables, metrics,
-charts and content (see Loading silhouettes above), while leaving their
-arrangement and final dimensions to the consumer. It is decorative by default;
+Skeleton offers twenty-one placeholder shapes for basic geometry, tables, metrics,
+charts, content and detail pages (see Loading silhouettes above), while leaving
+their arrangement and final dimensions to the consumer. It is decorative by default;
 a caller may give it a label when the placeholder itself owns the polite busy
 announcement. Its pulse is motion-safe and its rectangle height remains a live
 Density role.
@@ -2092,6 +2144,12 @@ and a `surface`:
 - `Prose` styles rendered CommonMark and GFM on the Theme's type roles:
   underlined ink links, visible list markers, and a reading `measure` named by
   the DS. It renders no markdown itself.
+- `ProseHtml` is Prose for a Markdown renderer's output, passed as an `html`
+  string. It highlights the fenced code (`<pre><code class="language-sql">`) and
+  does not sanitise the string. It carries the highlighter, so keep `Prose` for
+  a document written as elements. For a build step or your own renderer,
+  `highlightCodeHtml(html)` does the same to any HTML string. These blocks have
+  no copy button; use CodeBlock where one is needed.
 - `MathExpression` frames inline or `display` mathematics for an engine the
   consumer chooses. It is responsive, and `label` names it for assistive
   technology.

@@ -61,7 +61,7 @@ curl -X POST http://127.0.0.1:5000/collections/offices/rows \
     "fields": {
       "name": "HQ",
       "city": "New York",
-      "position": {"lat": 40.689247, "lon": -74.044502},
+      "position": "40.689247,-74.044502",
       "country": "US"
     }
   }'

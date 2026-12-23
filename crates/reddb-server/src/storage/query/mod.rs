@@ -45,6 +45,7 @@ pub mod batch;
 pub mod binary;
 pub mod engine;
 pub mod executors;
+pub(crate) mod nesting;
 pub mod planner;
 pub mod rag;
 pub mod similarity;

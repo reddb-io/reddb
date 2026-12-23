@@ -981,6 +981,7 @@ impl ServerlessWalArchive {
         let archive = Arc::clone(self);
         let handle = std::thread::Builder::new()
             .name("red-generation".into())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || archive.run_generations(runtime))
             .ok();
         *self
@@ -1559,6 +1560,7 @@ mod tests {
                     })
                     .collect(),
             }),
+            claim_id: None,
         };
         Fixture {
             _root: root,

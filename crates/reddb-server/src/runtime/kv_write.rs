@@ -30,6 +30,22 @@ pub(crate) fn create(
     })
 }
 
+/// [`create`] for a caller that has not checked whether it may write the key.
+pub(crate) fn create_checked(
+    runtime: &RedDBRuntime,
+    input: CreateKvInput,
+) -> RedDBResult<CreateEntityOutput> {
+    let vault = runtime
+        .db()
+        .collection_contract_arc(&input.collection)
+        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
+    if !vault && super::rls_injection::rls_is_enabled(runtime, &input.collection) {
+        super::kv_read::KvReadResolver::for_rest_kv(runtime, &input.collection)?
+            .check_write(&input.key, true)?;
+    }
+    create(runtime, input, None)
+}
+
 /// Insert a multi-row `INSERT INTO <kv> KV (key, value) VALUES ...` batch in a
 /// single `MutationEngine::apply` / `bulk_insert` WAL commit (`B-59`) instead
 /// of issuing one WAL `fdatasync` per row.
@@ -52,6 +68,12 @@ pub(crate) fn create_batch(
         contract.ensure_model(CollectionModel::VAULT)?;
     } else {
         contract.ensure_model(CollectionModel::KV)?;
+        if super::rls_injection::rls_is_enabled(runtime, collection) {
+            let resolver = super::kv_read::KvReadResolver::for_rest_kv(runtime, collection)?;
+            for input in &inputs {
+                resolver.check_write(&input.key, true)?;
+            }
+        }
         let versioned = super::kv_read::is_versioned(runtime, CollectionModel::KV, collection)?;
         let mut seen_keys = std::collections::HashSet::with_capacity(inputs.len());
         let mut has_duplicate_keys = false;
@@ -161,6 +183,8 @@ pub(crate) fn create_batch(
         .collect())
 }
 
+/// Store a new row for the key. The caller has checked that it may write the
+/// key, before removing the row that this one replaces.
 pub(super) fn create_returning_id(
     runtime: &RedDBRuntime,
     input: CreateKvInput,

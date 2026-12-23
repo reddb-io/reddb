@@ -239,11 +239,13 @@ Insert many rows in a single request for better throughput:
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/users/bulk/rows \
   -H 'content-type: application/json' \
-  -d '[
-    {"fields": {"name": "Bob", "email": "bob@example.com", "age": 25}},
-    {"fields": {"name": "Charlie", "email": "charlie@example.com", "age": 35}},
-    {"fields": {"name": "Diana", "email": "diana@example.com", "age": 28}}
-  ]'
+  -d '{
+    "items": [
+      {"fields": {"name": "Bob", "email": "bob@example.com", "age": 25}},
+      {"fields": {"name": "Charlie", "email": "charlie@example.com", "age": 35}},
+      {"fields": {"name": "Diana", "email": "diana@example.com", "age": 28}}
+    ]
+  }'
 ```
 
 ## Scanning
@@ -282,3 +284,4 @@ Rows support all 48 data types in the RedDB type system. Fields are dynamically 
 
 > [!NOTE]
 > Collections are created implicitly on first insert. You can also create them explicitly with `CREATE TABLE` or the DDL API.
+> In a cluster, create the table first and write only with SQL over `POST /query`.

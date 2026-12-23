@@ -129,7 +129,7 @@ The final deliverable is a clean release-readiness ledger where no issue is mere
 
 Starting manifest:
 
-- Evidence report: `reports/github_issues_objective_status.json`
+- Evidence report: created by the script below, not kept in the repository
 - Reproducer: `scripts/issue_code_evidence_report.js`
 - Summary at PRD creation time:
   - Total GitHub issues audited: 311

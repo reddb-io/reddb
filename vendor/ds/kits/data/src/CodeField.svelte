@@ -1,6 +1,6 @@
 <!-- A caller-owned code-aware field whose native control is mirrored by a token highlight layer. -->
 <script module lang="ts">
-  export { variableTokenGrammar } from "./code-field";
+  export { languageFieldGrammar, variableTokenGrammar } from "./code-field";
   export type {
     CodeFieldCompletion,
     CodeFieldCompletionResult,
@@ -13,10 +13,12 @@
 </script>
 
 <script lang="ts">
- import type {CodeFieldContract} from "./core/contracts/codefield";
+  import { codeFieldHtml, fieldSyntax } from "./code-field-html";
+  import type { CodeFieldContract } from "./core/contracts/codefield";
   import { tick } from "svelte";
-  import { CODE_TOKEN_CLASSES } from "@reddb-io/design-system/base";
+  import { CODE_TOKEN_CLASSES, checkCodeColors, codeHighlight, loadCodeEngine } from "@reddb-io/design-system/base";
   import {
+    languageFieldGrammar,
     variableTokenGrammar,
     type CodeFieldCompletion,
     type CodeFieldGrammar,
@@ -36,10 +38,12 @@
 
   let {
     label,
+    labelHidden = false,
     value = $bindable(""),
     onvaluechange,
+    language,
     grammar,
-    resolved = [],
+    resolved,
     suggestions = [],
     gutter = false,
     rows = 5,
@@ -57,7 +61,21 @@
   const inputId = $derived(id ?? `${uid}-input`);
   const helpId = `${uid}-help`;
   const listboxId = `${uid}-suggestions`;
-  const activeGrammar = $derived(grammar ?? variableTokenGrammar(resolved));
+  let version = $state(0);
+  const active = $derived.by(() => {
+    version;
+    return codeHighlight("CodeField", language, grammar ? false : undefined, value);
+  });
+  const languageGrammar = $derived(fieldSyntax(language, active.grammar));
+  $effect(() => {
+    if (!active.pending) return;
+    let mounted = true;
+    void loadCodeEngine(active.pending).then((loaded) => { if (mounted && loaded) version++; });
+    return () => { mounted = false; };
+  });
+  const activeGrammar = $derived(
+    grammar ?? (languageGrammar ? languageFieldGrammar(languageGrammar, resolved) : variableTokenGrammar(resolved)),
+  );
   const tokens = $derived(activeGrammar.tokenize(value));
   const lineNumbers = $derived(Array.from({ length: value.split("\n").length }, (_, index) => index + 1));
   const normalizedSuggestions = $derived(
@@ -80,6 +98,10 @@
     );
   });
   const open = $derived(!disabled && completion !== null && filteredSuggestions.length > 0);
+
+  $effect(() => {
+    if (active.grammar) checkCodeColors("CodeField", highlightElement);
+  });
 
   function optionId(index: number): string {
     return `${uid}-suggestion-${index}`;
@@ -194,7 +216,7 @@
 </script>
 
 <div data-code-field data-mode={gutter ? "gutter" : "single-line"} class={`grid gap-[var(--reddb-spatial-gap-sm)] ${className}`.trim()}>
-  <label for={inputId} class="text-label text-foreground">
+  <label for={inputId} class={labelHidden ? "sr-only" : "text-label text-foreground"}>
     {label}{#if required}<span aria-hidden="true"> *</span>{/if}
   </label>
 
@@ -215,18 +237,13 @@
         </div>
       {/if}
 
+      <!-- svelte-ignore hydration_html_changed (the server knows the grammar before the browser requests it) -->
       <pre
         bind:this={highlightElement}
         data-code-highlight
         aria-hidden="true"
         class={`pointer-events-none absolute inset-0 m-0 box-border overflow-hidden whitespace-pre ${gutter ? "" : "border border-transparent"} ${paddingClass} ${lineClass}`}
-      >{#each tokens as token, index (`${token.start}:${token.end}:${index}`)}<span
-            data-code-token
-            data-token-kind={token.kind}
-            data-token-state={token.state}
-            class={tokenClass(token.kind, token.state)}
-          >{token.value}</span>{/each}</pre
-      >
+      >{@html codeFieldHtml(tokens, tokenClass)}</pre>
 
       {#if gutter}
         <!--

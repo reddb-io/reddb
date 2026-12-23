@@ -2,6 +2,7 @@ use crate::ast::{
     BinOp, CompareOp, DeleteQuery, Expr, FieldRef, Filter, GraphQuery, InsertQuery, JoinQuery,
     PathQuery, Projection, SelectItem, Span, TableQuery, UnaryOp, UpdateQuery, VectorQuery,
 };
+use crate::projection_literal::{decode_projection_literal, projection_of, typed_literal};
 use reddb_types::types::{DataType, Value};
 use reddb_types::vector_metadata::MetadataFilter;
 
@@ -111,7 +112,15 @@ pub fn is_sql_temporal_function(name: &str) -> bool {
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
-        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE" | "TS_ADAPTIVE_WINDOW"
+        "ASCII"
+            | "CHR"
+            | "TRANSLATE"
+            | "SPLIT_PART"
+            | "LIKE"
+            | "ILIKE"
+            | "STARTS_WITH"
+            | "ENDS_WITH"
+            | "TS_ADAPTIVE_WINDOW"
     ) || reddb_types::sql_array::is_array_function(name)
         || array_agg_order(name).is_some()
         || is_sql_json_function(name)
@@ -593,12 +602,22 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                     }
                 }
             }
-            if matches!(name.as_str(), "__SECRET_LITERAL" | "__TYPED_LITERAL") {
+            if let Some(value) = typed_literal(projection) {
+                return Some((Expr::lit(value.clone()), alias));
+            }
+            if name == "__TYPED_LITERAL" {
+                return None;
+            }
+            if name == "__SECRET_LITERAL" {
                 let [Projection::Expression(filter, None)] = args.as_slice() else {
                     return None;
                 };
                 let Filter::CompareExpr {
-                    lhs: lhs @ Expr::Literal { value, .. },
+                    lhs:
+                        lhs @ Expr::Literal {
+                            value: Value::Secret(_),
+                            ..
+                        },
                     op: CompareOp::Eq,
                     rhs:
                         Expr::Literal {
@@ -609,14 +628,7 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                 else {
                     return None;
                 };
-                return match (name.as_str(), value) {
-                    ("__SECRET_LITERAL", Value::Secret(_))
-                    | (
-                        "__TYPED_LITERAL",
-                        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_),
-                    ) => Some((lhs.clone(), alias)),
-                    _ => None,
-                };
+                return Some((lhs.clone(), alias));
             }
             if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
                 return Some((
@@ -679,7 +691,7 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
 }
 
 fn projection_column_to_expr(column: &str) -> Expr {
-    if let Some(value) = projection_literal_value(column) {
+    if let Some(value) = decode_projection_literal(column) {
         return Expr::Literal {
             value,
             span: Span::synthetic(),
@@ -693,20 +705,6 @@ fn projection_column_to_expr(column: &str) -> Expr {
         },
         span: Span::synthetic(),
     }
-}
-
-fn projection_literal_value(column: &str) -> Option<Value> {
-    let literal = column.strip_prefix("LIT:")?;
-    if literal.is_empty() {
-        return Some(Value::Null);
-    }
-    if let Ok(value) = literal.parse::<i64>() {
-        return Some(Value::Integer(value));
-    }
-    if let Ok(value) = literal.parse::<f64>() {
-        return Some(Value::Float(value));
-    }
-    Some(Value::text(literal.to_string()))
 }
 
 pub fn projection_to_select_item(projection: &Projection) -> Option<SelectItem> {
@@ -945,7 +943,7 @@ pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
         Expr::FunctionCall { name, .. }
             if matches!(
                 name.as_str(),
-                "ILIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
+                "LIKE" | "ILIKE" | "REGEXP_LIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
             ) =>
         {
             Some((lhs, *expected))
@@ -1112,26 +1110,17 @@ pub fn filter_to_expr(filter: &Filter) -> Expr {
 
 pub fn projection_from_literal(value: &Value) -> Option<Projection> {
     match value {
-        Value::Integer(n) => Some(Projection::Column(format!("LIT:{n}"))),
-        Value::Text(s) => Some(Projection::Column(format!("LIT:{s}"))),
         // Scalar subqueries return typed encrypted values. Carry the literal
         // in the existing expression payload instead of rendering it as text.
         Value::Secret(_) => Some(Projection::Function(
             "__SECRET_LITERAL".into(),
             vec![case_condition_projection(Expr::lit(value.clone()))],
         )),
-        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_) => Some(Projection::Function(
-            "__TYPED_LITERAL".into(),
-            vec![case_condition_projection(Expr::lit(value.clone()))],
-        )),
         Value::Boolean(_) => Some(boolean_expr_projection(Expr::Literal {
             value: value.clone(),
             span: Span::synthetic(),
         })),
-        _ => Some(Projection::Column(format!(
-            "LIT:{}",
-            render_projection_literal(value)
-        ))),
+        _ => Some(projection_of(value)),
     }
 }
 
@@ -1548,18 +1537,12 @@ fn split_projection_function_alias(name: &str) -> (String, Option<String>) {
     }
 }
 
-fn render_projection_literal(value: &Value) -> String {
+pub(crate) fn render_projection_literal(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Integer(v) => v.to_string(),
         Value::UnsignedInteger(v) => v.to_string(),
-        Value::Float(v) => {
-            if v.fract().abs() < f64::EPSILON {
-                (*v as i64).to_string()
-            } else {
-                v.to_string()
-            }
-        }
+        Value::Float(v) => v.to_string(),
         Value::Text(v) => v.to_string(),
         Value::Boolean(true) => "true".to_string(),
         Value::Boolean(false) => "false".to_string(),
@@ -1622,22 +1605,6 @@ fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<F
     ) {
         match lhs {
             Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
-                if matches!(
-                    args.as_slice(),
-                    [
-                        _,
-                        Expr::Literal {
-                            value: Value::Null,
-                            ..
-                        }
-                    ]
-                ) {
-                    return Some(Filter::CompareExpr {
-                        lhs: Expr::lit(Value::Null),
-                        op: CompareOp::Eq,
-                        rhs: Expr::lit(Value::Boolean(true)),
-                    });
-                }
                 return string_predicate_from_function_call(name, args);
             }
             // Parameterized `col BETWEEN $1 AND $2` and `col IN ($1, $2)` are
@@ -1735,6 +1702,22 @@ fn flipped_compare_op(op: CompareOp) -> CompareOp {
 fn literal_expr_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal { value, .. } => Some(value.clone()),
+        // `IN (-5)` is a list of values like `IN (5)`.
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::Literal {
+                value: Value::Integer(number),
+                ..
+            } => number.checked_neg().map(Value::Integer),
+            Expr::Literal {
+                value: Value::Float(number),
+                ..
+            } => Some(Value::Float(-number)),
+            _ => None,
+        },
         _ => None,
     }
 }

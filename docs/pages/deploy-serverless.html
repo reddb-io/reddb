@@ -3,9 +3,10 @@
 <h2 id="lifecycle">Cold start and shutdown</h2>
 <p>On cold start, a writer restores the published generation and eligible WAL from the configured backend. With a required writer lease, the backend must support conditional writes. That lets an instance claim the writer role and fences a stale instance from publishing over a newer generation. Readiness includes the ability to serve the intended work after recovery.</p>
 <p>During graceful shutdown the configured writer can flush and publish pending state before releasing its lease. An abrupt termination follows the recovery path; recovery depends on what reached durable storage. Local files can speed up a warm start. Give a successor the <strong data-emphasis="underline">same remote database key</strong> to recover its predecessor’s data.</p>
+<p><code>POST /admin/shutdown</code> leaves the process running on purpose. Only a stop signal, such as <code>docker stop</code>, ends the process. Stop your applications first: the server still accepts writes until its process ends.</p>
 <h2 id="cold-start">Try a cold start locally</h2>
 <p>This POSIX shell exercise uses the filesystem backend to simulate remote storage. The named volume retains the backend under <code>/data/red</code>. Each container gets a fresh working file under <code>/tmp</code>. Wait for the <strong data-emphasis="underline">first writer to stop</strong> before starting its replacement.</p>
-<pre><code>docker pull ghcr.io/reddb-io/reddb:latest
+<pre><code class="language-bash">docker pull ghcr.io/reddb-io/reddb:latest
 start_writer() {
   docker run -d --name "$1" --network none -v reddb-guide-backend:/data \
     -e REDDB_TOPOLOGY=serverless -e REDDB_STORAGE_PRESET=serverless \
@@ -15,7 +16,7 @@ start_writer() {
 }
 start_writer guide-writer-1</code></pre>
 <p>Once the instance accepts connections, create a row and stop it gracefully. Then launch the new instance and query the same row. Seeing <code>LIS</code> on the second writer exercises recovery from the backend.</p>
-<pre><code>docker exec guide-writer-1 /usr/local/bin/red connect --query "CREATE TABLE airports (code TEXT)" 127.0.0.1:55055
+<pre><code class="language-bash">docker exec guide-writer-1 /usr/local/bin/red connect --query "CREATE TABLE airports (code TEXT)" 127.0.0.1:55055
 docker exec guide-writer-1 /usr/local/bin/red connect --query "INSERT INTO airports (code) VALUES ('LIS')" 127.0.0.1:55055
 docker stop -t 30 guide-writer-1
 start_writer guide-writer-2
@@ -23,7 +24,7 @@ docker exec guide-writer-2 /usr/local/bin/red connect --query "SELECT code FROM 
 docker stop -t 30 guide-writer-2</code></pre>
 <h2 id="storage">Configure storage and verify readiness</h2>
 <p>The repository’s local Compose example builds with <code>backend-s3</code> and uses an S3-compatible emulator. It provisions a bucket, supplies its endpoint and credentials, and mounts <code>/data</code> for the working database. The following settings identify the database and request restore, publication and writer fencing.</p>
-<pre><code>REDDB_TOPOLOGY=serverless
+<pre><code class="language-bash">REDDB_TOPOLOGY=serverless
 REDDB_STORAGE_PRESET=serverless
 RED_BACKEND=s3
 RED_S3_BUCKET=reddb-serverless
@@ -33,11 +34,11 @@ RED_BACKUP_ON_SHUTDOWN=true
 RED_LEASE_REQUIRED=true</code></pre>
 <h3 id="nfs">Use a shared NFS mount</h3>
 <p>For NFS or EFS, mount the same share on each potential writer. Replace the S3 backend and bucket settings above with the following pair. Keep the remote key, restore and lease settings. The server joins the mount path and key to locate the database.</p>
-<pre><code>RED_BACKEND=nfs
+<pre><code class="language-bash">RED_BACKEND=nfs
 RED_NFS_PATH=/mnt/efs/reddb</code></pre>
 <p>Verify that the service account can create files and the share enforces exclusive file creation for writer fencing. Repeat the cold start with a second instance and verify the original row before accepting traffic.</p>
 <h3 id="check-s3">Check the S3 Compose example</h3>
 <p>Inspect the rendered profile from a release checkout. For a running instance using that profile, the second command checks the serverless readiness gates on its published HTTP port.</p>
-<pre><code>docker compose -f examples/docker-compose.serverless.yml config
+<pre><code class="language-bash">docker compose -f examples/docker-compose.serverless.yml config
 curl http://127.0.0.1:5030/ready/serverless</code></pre>
 <p>A self-hosted operator supplies the storage backend, credentials and lifecycle management. For managed hosting, visit <a href="https://reddb.io/">RedDB Cloud</a>. For a self-hosted sandbox, use the <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.serverless.yml">complete serverless example</a>.</p>

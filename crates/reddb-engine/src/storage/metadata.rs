@@ -1,31 +1,10 @@
-//! Type-Aware Metadata Storage
+//! Metadata storage
 //!
-//! Provides efficient, normalized metadata storage inspired by ChromaDB's
-//! approach of using separate columns for each data type.
-//!
-//! # Type-Aware Pattern
-//!
-//! Instead of a single variant column that wastes space:
-//! ```text
-//! | id | key | string_val | int_val | float_val | bool_val |
-//! | 1  | "name" | "Alice" | NULL | NULL | NULL |
-//! | 1  | "age" | NULL | 25 | NULL | NULL |
-//! ```
-//!
-//! We store in type-specific B-trees:
-//! ```text
-//! string_values: (entity_id, key) → String
-//! int_values: (entity_id, key) → i64
-//! float_values: (entity_id, key) → f64
-//! bool_values: (entity_id, key) → bool
-//! ```
-//!
-//! Benefits:
-//! - No NULL storage overhead
-//! - Type-specific indexing (range queries on ints)
-//! - Efficient filtering
+//! The fields of one entity are stored together, sorted by key. Nearly every
+//! read wants the fields of one known entity: the filter of a vector search
+//! asks for them once per candidate, so that must be one lookup.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::entity::EntityId;
 use reddb_types::Value;
@@ -414,30 +393,27 @@ pub enum TypedColumn {
     Timestamp(BTreeMap<(EntityId, String), u64>),
 }
 
-/// Type-aware metadata storage
-///
-/// Uses separate B-trees for each type, enabling:
-/// - Efficient range queries on numeric types
-/// - No NULL storage overhead
-/// - Type-specific indexing
+/// The metadata fields of one entity, sorted by key.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataFields(Box<[(Box<str>, MetadataValue)]>);
+
+impl MetadataFields {
+    /// Get a field
+    pub fn get(&self, key: &str) -> Option<&MetadataValue> {
+        let at = self.position(key).ok()?;
+        Some(&self.0[at].1)
+    }
+
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(name, _)| (**name).cmp(key))
+    }
+}
+
+/// Metadata of the entities of a segment
 #[derive(Debug, Default)]
 pub struct MetadataStorage {
-    /// Boolean values
-    bool_values: BTreeMap<(EntityId, String), bool>,
-    /// Integer values
-    int_values: BTreeMap<(EntityId, String), i64>,
-    /// Float values
-    float_values: BTreeMap<(EntityId, String), f64>,
-    /// String values
-    string_values: BTreeMap<(EntityId, String), String>,
-    /// Bytes values
-    bytes_values: BTreeMap<(EntityId, String), Vec<u8>>,
-    /// Timestamp values
-    timestamp_values: BTreeMap<(EntityId, String), u64>,
-    /// Complex values (arrays, objects, geo) - less common
-    complex_values: HashMap<(EntityId, String), MetadataValue>,
-    /// Track which keys exist for each entity
-    entity_keys: HashMap<EntityId, HashSet<String>>,
+    /// Entities without metadata have no entry.
+    entities: HashMap<EntityId, MetadataFields>,
 }
 
 impl MetadataStorage {
@@ -449,229 +425,112 @@ impl MetadataStorage {
     /// Set a metadata value for an entity
     pub fn set(&mut self, entity_id: EntityId, key: impl Into<String>, value: MetadataValue) {
         let key = key.into();
-
-        // Remove old value if exists (might be different type)
-        self.remove_value(&entity_id, &key);
-
-        // Track key for entity
-        self.entity_keys
-            .entry(entity_id)
-            .or_default()
-            .insert(key.clone());
-
-        // Store in appropriate type-specific map
-        match value {
-            MetadataValue::Null => {
-                // Don't store nulls, just track the key
-            }
-            MetadataValue::Bool(b) => {
-                self.bool_values.insert((entity_id, key), b);
-            }
-            MetadataValue::Int(i) => {
-                self.int_values.insert((entity_id, key), i);
-            }
-            MetadataValue::Float(f) => {
-                self.float_values.insert((entity_id, key), f);
-            }
-            MetadataValue::String(s) => {
-                self.string_values.insert((entity_id, key), s);
-            }
-            MetadataValue::Bytes(b) => {
-                self.bytes_values.insert((entity_id, key), b);
-            }
-            MetadataValue::Timestamp(t) => {
-                self.timestamp_values.insert((entity_id, key), t);
-            }
-            complex @ (MetadataValue::Array(_)
-            | MetadataValue::Object(_)
-            | MetadataValue::Geo { .. }
-            | MetadataValue::Reference(_)
-            | MetadataValue::References(_)) => {
-                self.complex_values.insert((entity_id, key), complex);
+        let fields = self.entities.entry(entity_id).or_default();
+        match fields.position(&key) {
+            Ok(at) => fields.0[at].1 = value,
+            Err(at) => {
+                let mut all = std::mem::take(&mut fields.0).into_vec();
+                all.insert(at, (key.into_boxed_str(), value));
+                fields.0 = all.into_boxed_slice();
             }
         }
     }
 
     /// Get a metadata value for an entity
     pub fn get(&self, entity_id: EntityId, key: &str) -> Option<MetadataValue> {
-        let key_tuple = (entity_id, key.to_string());
+        self.fields(entity_id)?.get(key).cloned()
+    }
 
-        // Check each type-specific map
-        if let Some(b) = self.bool_values.get(&key_tuple) {
-            return Some(MetadataValue::Bool(*b));
-        }
-        if let Some(i) = self.int_values.get(&key_tuple) {
-            return Some(MetadataValue::Int(*i));
-        }
-        if let Some(f) = self.float_values.get(&key_tuple) {
-            return Some(MetadataValue::Float(*f));
-        }
-        if let Some(s) = self.string_values.get(&key_tuple) {
-            return Some(MetadataValue::String(s.clone()));
-        }
-        if let Some(b) = self.bytes_values.get(&key_tuple) {
-            return Some(MetadataValue::Bytes(b.clone()));
-        }
-        if let Some(t) = self.timestamp_values.get(&key_tuple) {
-            return Some(MetadataValue::Timestamp(*t));
-        }
-        if let Some(c) = self.complex_values.get(&key_tuple) {
-            return Some(c.clone());
-        }
-
-        // Check if key exists but value is null
-        if self
-            .entity_keys
-            .get(&entity_id)
-            .is_some_and(|keys| keys.contains(key))
-        {
-            return Some(MetadataValue::Null);
-        }
-
-        None
+    /// Borrow all metadata of an entity. `None` when it has none.
+    pub fn fields(&self, entity_id: EntityId) -> Option<&MetadataFields> {
+        self.entities.get(&entity_id)
     }
 
     /// Get all metadata for an entity
     pub fn get_all(&self, entity_id: EntityId) -> Metadata {
-        let mut metadata = Metadata::new();
-
-        if let Some(keys) = self.entity_keys.get(&entity_id) {
-            for key in keys {
-                if let Some(value) = self.get(entity_id, key) {
-                    metadata.set(key.clone(), value);
-                }
-            }
-        }
-
-        metadata
+        let fields = self.fields(entity_id).map(|fields| {
+            fields
+                .0
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect()
+        });
+        Metadata::with_fields(fields.unwrap_or_default())
     }
 
     /// Set all metadata for an entity
     pub fn set_all(&mut self, entity_id: EntityId, metadata: &Metadata) {
-        // Clear existing
-        self.remove_all(entity_id);
-
-        // Set new values
-        for (key, value) in metadata.iter() {
-            self.set(entity_id, key.clone(), value.clone());
+        if metadata.is_empty() {
+            self.remove_all(entity_id);
+            return;
         }
+        let mut fields: Box<[(Box<str>, MetadataValue)]> = metadata
+            .iter()
+            .map(|(key, value)| (key.as_str().into(), value.clone()))
+            .collect();
+        fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.entities.insert(entity_id, MetadataFields(fields));
     }
 
     /// Remove all metadata for an entity
     pub fn remove_all(&mut self, entity_id: EntityId) {
-        if let Some(keys) = self.entity_keys.remove(&entity_id) {
-            for key in keys {
-                self.remove_value(&entity_id, &key);
-            }
-        }
+        self.entities.remove(&entity_id);
     }
 
-    /// Remove a specific value
-    fn remove_value(&mut self, entity_id: &EntityId, key: &str) {
-        let key_tuple = (*entity_id, key.to_string());
-        self.bool_values.remove(&key_tuple);
-        self.int_values.remove(&key_tuple);
-        self.float_values.remove(&key_tuple);
-        self.string_values.remove(&key_tuple);
-        self.bytes_values.remove(&key_tuple);
-        self.timestamp_values.remove(&key_tuple);
-        self.complex_values.remove(&key_tuple);
+    /// Entities whose field `key` passes `test`, in the order of their IDs.
+    fn filter(&self, key: &str, test: impl Fn(&MetadataValue) -> bool) -> Vec<EntityId> {
+        let mut results: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|(_, fields)| fields.get(key).is_some_and(&test))
+            .map(|(id, _)| *id)
+            .collect();
+        results.sort_unstable();
+        results
     }
 
     /// Find entities matching int range
     pub fn filter_int_range(&self, key: &str, min: Option<i64>, max: Option<i64>) -> Vec<EntityId> {
-        let mut results = Vec::new();
-
-        for ((entity_id, k), value) in &self.int_values {
-            if k == key {
-                let in_range = match (min, max) {
-                    (Some(lo), Some(hi)) => *value >= lo && *value <= hi,
-                    (Some(lo), None) => *value >= lo,
-                    (None, Some(hi)) => *value <= hi,
-                    (None, None) => true,
-                };
-                if in_range {
-                    results.push(*entity_id);
-                }
-            }
-        }
-
-        results
+        self.filter(key, |value| {
+            matches!(value, MetadataValue::Int(value)
+                if min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max))
+        })
     }
 
     /// Find entities matching string prefix
     pub fn filter_string_prefix(&self, key: &str, prefix: &str) -> Vec<EntityId> {
-        let mut results = Vec::new();
-
-        for ((entity_id, k), value) in &self.string_values {
-            if k == key && value.starts_with(prefix) {
-                results.push(*entity_id);
-            }
-        }
-
-        results
+        self.filter(
+            key,
+            |value| matches!(value, MetadataValue::String(value) if value.starts_with(prefix)),
+        )
     }
 
     /// Find entities where key equals value
     pub fn filter_eq(&self, key: &str, value: &MetadataValue) -> Vec<EntityId> {
-        let mut results = Vec::new();
-
-        match value {
-            MetadataValue::Bool(target) => {
-                for ((entity_id, k), v) in &self.bool_values {
-                    if k == key && v == target {
-                        results.push(*entity_id);
-                    }
-                }
+        self.filter(key, |stored| match (stored, value) {
+            (MetadataValue::Float(stored), MetadataValue::Float(value)) => {
+                (stored - value).abs() < f64::EPSILON
             }
-            MetadataValue::Int(target) => {
-                for ((entity_id, k), v) in &self.int_values {
-                    if k == key && v == target {
-                        results.push(*entity_id);
-                    }
-                }
+            // As before, these have no equality search here.
+            (MetadataValue::Null | MetadataValue::Bytes(_) | MetadataValue::Timestamp(_), _) => {
+                false
             }
-            MetadataValue::Float(target) => {
-                for ((entity_id, k), v) in &self.float_values {
-                    if k == key && (v - target).abs() < f64::EPSILON {
-                        results.push(*entity_id);
-                    }
-                }
-            }
-            MetadataValue::String(target) => {
-                for ((entity_id, k), v) in &self.string_values {
-                    if k == key && v == target {
-                        results.push(*entity_id);
-                    }
-                }
-            }
-            _ => {
-                // For complex types, do full scan
-                for ((entity_id, k), v) in &self.complex_values {
-                    if k == key && v == value {
-                        results.push(*entity_id);
-                    }
-                }
-            }
-        }
-
-        results
+            (stored, value) => stored == value,
+        })
     }
 
     /// Number of entities with metadata
     pub fn entity_count(&self) -> usize {
-        self.entity_keys.len()
+        self.entities.len()
     }
 
-    /// Total number of key-value pairs
+    /// Total number of key-value pairs that are not null
     pub fn value_count(&self) -> usize {
-        self.bool_values.len()
-            + self.int_values.len()
-            + self.float_values.len()
-            + self.string_values.len()
-            + self.bytes_values.len()
-            + self.timestamp_values.len()
-            + self.complex_values.len()
+        self.entities
+            .values()
+            .flat_map(|fields| fields.0.iter())
+            .filter(|(_, value)| *value != MetadataValue::Null)
+            .count()
     }
 }
 
@@ -744,6 +603,47 @@ mod tests {
             storage.get(entity_id, "active"),
             Some(MetadataValue::Bool(true))
         );
+    }
+
+    #[test]
+    fn fields_are_replaced_kept_apart_and_removed() {
+        let mut storage = MetadataStorage::new();
+        let (first, second) = (EntityId::new(1), EntityId::new(2));
+        storage.set(second, "b", MetadataValue::Int(2));
+        let mut all = Metadata::new();
+        for key in ["c", "a", "b", "é"] {
+            all.set(key, MetadataValue::String(key.to_string()));
+        }
+        all.set("gone", MetadataValue::Null);
+        storage.set_all(first, &all);
+        assert_eq!(storage.get_all(first).fields, all.fields);
+        let fields = storage.fields(first).expect("fields");
+        for (key, value) in all.iter() {
+            assert_eq!(fields.get(key), Some(value));
+        }
+        assert_eq!(fields.get("d"), None);
+
+        // A field can change its type, and a new one finds its place.
+        storage.set(first, "b", MetadataValue::Int(7));
+        storage.set(first, "aa", MetadataValue::Bool(true));
+        assert_eq!(storage.get(first, "b"), Some(MetadataValue::Int(7)));
+        assert_eq!(storage.get(first, "aa"), Some(MetadataValue::Bool(true)));
+        assert_eq!(
+            storage.get(first, "c"),
+            Some(MetadataValue::String("c".into()))
+        );
+        assert_eq!(storage.value_count(), 6);
+        assert_eq!(
+            storage.filter_int_range("b", Some(2), None),
+            [first, second]
+        );
+
+        storage.set_all(first, &Metadata::new());
+        assert_eq!(storage.entity_count(), 1);
+        assert!(storage.fields(first).is_none());
+        assert_eq!(storage.get(second, "b"), Some(MetadataValue::Int(2)));
+        storage.remove_all(second);
+        assert_eq!((storage.entity_count(), storage.value_count()), (0, 0));
     }
 
     #[test]

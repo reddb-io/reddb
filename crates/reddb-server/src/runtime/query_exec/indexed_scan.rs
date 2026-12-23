@@ -19,6 +19,9 @@ type CandidateResult = crate::RedDBResult<Option<HashCandidates>>;
 
 /// None permits a source scan for an unsupported shape. Admission failures are
 /// authoritative: callers must not turn them into a second, unbudgeted attempt.
+///
+/// With a `limit` the lookup can stop before it has seen every candidate. The
+/// caller has to check `lookup_stopped_too_early` after filtering them.
 pub(crate) fn try_sorted_index_lookup(
     filter: &Filter,
     table: &str,
@@ -54,11 +57,7 @@ pub(crate) fn try_sorted_index_lookup(
             field: FieldRef::TableColumn { column, .. },
             values,
         } => {
-            let keys: Vec<_> = values
-                .iter()
-                .filter_map(super::super::index_store::value_to_sorted_key)
-                .collect();
-            if !keys.is_empty() {
+            if let Some(keys) = in_list_keys(values) {
                 if let Some(ids) = idx_store.sorted_in_candidates(
                     table,
                     column,
@@ -94,9 +93,11 @@ pub(crate) fn try_sorted_index_lookup(
                         .map(Some)
                 }
                 (Some(ids), None) | (None, Some(ids)) => Ok(Some(ids)),
-                (None, None) => match try_sorted_index_lookup(left, table, idx_store, limit)? {
+                // One side is only a part of the condition, so the LIMIT of the
+                // whole condition must not cut its candidates.
+                (None, None) => match try_sorted_index_lookup(left, table, idx_store, None)? {
                     Some(ids) => Ok(Some(ids)),
-                    None => match try_sorted_index_lookup(right, table, idx_store, limit)? {
+                    None => match try_sorted_index_lookup(right, table, idx_store, None)? {
                         Some(ids) => Ok(Some(ids)),
                         None => {
                             try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
@@ -107,6 +108,27 @@ pub(crate) fn try_sorted_index_lookup(
         }
         _ => Ok(None),
     }
+}
+
+/// The index keys of an `IN` list. A value without a key can still be equal to
+/// a row, so then the index does not answer. NULL is equal to nothing.
+fn in_list_keys(values: &[Value]) -> Option<Vec<reddb_types::CanonicalKey>> {
+    let keys: Vec<_> = values
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(super::super::index_store::value_to_sorted_key)
+        .collect::<Option<_>>()?;
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// Whether a lookup stopped at `limit` candidates and too few of them `passed`.
+///
+/// `LIMIT` counts the rows of the answer, but a candidate can still drop out:
+/// the index checks only a part of the condition, or this statement can't see
+/// the row. More rows can then match behind the cut, so the caller has to look
+/// up every candidate.
+pub(crate) fn lookup_stopped_too_early(candidates: usize, limit: usize, passed: usize) -> bool {
+    candidates == limit && passed < limit
 }
 
 fn range_filter_candidates(
@@ -187,7 +209,7 @@ fn try_composite_and_lookup(
         &[prefix],
         low,
         high,
-        limit.unwrap_or(200_000),
+        limit.unwrap_or(usize::MAX),
     )
 }
 
@@ -1338,13 +1360,9 @@ pub(crate) fn try_sorted_index_filtered_by_set(
         values,
     } = range_filter
     {
-        let keys: Vec<_> = values
-            .iter()
-            .filter_map(super::super::index_store::value_to_sorted_key)
-            .collect();
-        if keys.is_empty() {
+        let Some(keys) = in_list_keys(values) else {
             return Ok(None);
-        }
+        };
         return idx_store.sorted_in_candidates(table, column, keys, limit, Some(filter_set));
     }
     range_filter_candidates(range_filter, table, idx_store, limit, Some(filter_set))
@@ -1627,6 +1645,40 @@ mod tests {
             .expect("candidate admission")
             .expect("should use sorted index with limit even when total > 200K");
         assert_eq!(limited.len(), 100);
+    }
+
+    /// UPDATE and DELETE use the same lookup, so a cut would leave rows behind.
+    #[test]
+    fn b410_a_two_column_index_returns_every_candidate() {
+        const ROWS: u64 = 200_500;
+        let idx_store = IndexStore::new();
+        let entities: Vec<(EntityId, Vec<(String, Value)>)> = (1..=ROWS)
+            .map(|i| {
+                let fields = vec![
+                    ("d".to_string(), Value::Integer(1)),
+                    ("a".to_string(), Value::Integer(i as i64)),
+                ];
+                (EntityId::new(i), fields)
+            })
+            .collect();
+        idx_store
+            .sorted
+            .build_composite("t", &["d".to_string(), "a".to_string()], &entities);
+        let compare = |column: &str, op, value| {
+            Box::new(Filter::Compare {
+                field: FieldRef::column("t", column),
+                op,
+                value: Value::Integer(value),
+            })
+        };
+        let filter = Filter::And(
+            compare("d", CompareOp::Eq, 1),
+            compare("a", CompareOp::Ge, 0),
+        );
+        let ids = try_sorted_index_lookup(&filter, "t", &idx_store, None)
+            .expect("candidate admission")
+            .expect("two-column index");
+        assert_eq!(ids.len() as u64, ROWS);
     }
 
     #[test]

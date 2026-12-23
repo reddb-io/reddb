@@ -3,7 +3,8 @@
 //! Caches `(prompt, response)` pairs keyed by the prompt's embedding
 //! vector. A lookup returns the cached response when any entry has
 //! cosine similarity to the query embedding ≥ the caller's threshold
-//! **and** has not expired.
+//! **and** has not expired. Only entries of the same scope count: the
+//! caller of `lookup` and `insert` says whose entry it is.
 //!
 //! This is a linear-scan implementation — fine for caches up to
 //! ~10k entries. A future sprint swaps the scan for the existing
@@ -24,6 +25,8 @@ use crate::json::{Map, Value as JsonValue};
 /// One cached entry.
 #[derive(Debug, Clone)]
 pub struct SemanticCacheEntry {
+    /// Whose entry it is. Only a lookup with the same scope finds it.
+    pub scope: String,
     pub prompt: String,
     pub response: String,
     pub embedding: Vec<f32>,
@@ -181,9 +184,10 @@ impl SemanticCache {
         Ok(loaded)
     }
 
-    /// Look up by embedding. Returns the cached response on hit;
-    /// updates `last_hit_ms` and hit counter as a side-effect.
-    pub fn lookup(&self, embedding: &[f32]) -> Option<String> {
+    /// Look up by embedding among the entries of `scope`. Returns the
+    /// cached response on hit; updates `last_hit_ms` and hit counter as a
+    /// side-effect.
+    pub fn lookup(&self, scope: &str, embedding: &[f32]) -> Option<String> {
         if embedding.is_empty() {
             return None;
         }
@@ -200,6 +204,9 @@ impl SemanticCache {
 
         let mut best: Option<(usize, f32)> = None;
         for (idx, entry) in guard.entries.iter().enumerate() {
+            if entry.scope != scope {
+                continue;
+            }
             let score = cosine_similarity(embedding, &entry.embedding);
             if score >= self.config.similarity_threshold {
                 match best {
@@ -231,10 +238,11 @@ impl SemanticCache {
         }
     }
 
-    /// Insert `(prompt, response)` keyed by `embedding`.
+    /// Insert `(prompt, response)` keyed by `embedding`, for `scope` only.
     /// If `ttl_ms_override` is `None` the config default applies.
     pub fn insert(
         &self,
+        scope: impl Into<String>,
         prompt: impl Into<String>,
         response: impl Into<String>,
         embedding: Vec<f32>,
@@ -247,6 +255,7 @@ impl SemanticCache {
         let ttl = ttl_ms_override.unwrap_or(self.config.default_ttl_ms);
         let expires_at_ms = if ttl == 0 { 0 } else { now.saturating_add(ttl) };
         let entry = SemanticCacheEntry {
+            scope: scope.into(),
             prompt: prompt.into(),
             response: response.into(),
             embedding,
@@ -344,19 +353,19 @@ impl SemanticCache {
     }
 }
 
-/// Deterministic key per entry — the inserted_at timestamp plus the
-/// first 16 bytes of the prompt gives a collision-resistant, sortable
+/// Deterministic key per entry — the inserted_at timestamp plus a hash of
+/// the scope and the prompt gives a collision-resistant, sortable
 /// identifier without pulling sha2 into the ML module.
 fn cache_key(entry: &SemanticCacheEntry) -> String {
-    // Hash the prompt with a small FNV-1a so the key is stable across
+    // Hash both with a small FNV-1a so the key is stable across
     // processes. Avoids depending on `sha2` here; collisions between
-    // two distinct prompts inserted in the exact same millisecond are
+    // two distinct entries inserted in the exact same millisecond are
     // acceptable (the second insert overwrites the first).
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
     let mut h = FNV_OFFSET;
-    for b in entry.prompt.as_bytes() {
-        h ^= *b as u64;
+    for b in entry.scope.bytes().chain([0]).chain(entry.prompt.bytes()) {
+        h ^= b as u64;
         h = h.wrapping_mul(FNV_PRIME);
     }
     format!("{:020}-{:016x}", entry.inserted_at_ms, h)
@@ -384,6 +393,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 fn encode_entry(entry: &SemanticCacheEntry) -> String {
     let mut obj = Map::new();
+    obj.insert("scope".to_string(), JsonValue::String(entry.scope.clone()));
     obj.insert(
         "prompt".to_string(),
         JsonValue::String(entry.prompt.clone()),
@@ -421,6 +431,8 @@ fn decode_entry(raw: &str) -> Option<SemanticCacheEntry> {
     let parsed = crate::json::parse_json(raw).ok()?;
     let value = JsonValue::from(parsed);
     let obj = value.as_object()?;
+    // An entry that doesn't say whose it is belongs to nobody.
+    let scope = obj.get("scope")?.as_str()?.to_string();
     let prompt = obj.get("prompt")?.as_str()?.to_string();
     let response = obj.get("response")?.as_str()?.to_string();
     let embedding = obj
@@ -433,6 +445,7 @@ fn decode_entry(raw: &str) -> Option<SemanticCacheEntry> {
     let last_hit_ms = obj.get("last_hit")?.as_i64()? as u64;
     let inserted_at_ms = obj.get("inserted_at")?.as_i64()? as u64;
     Some(SemanticCacheEntry {
+        scope,
         prompt,
         response,
         embedding,
@@ -475,7 +488,7 @@ mod tests {
     #[test]
     fn miss_returns_none_and_increments_miss_counter() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));
-        assert!(c.lookup(&[1.0, 0.0]).is_none());
+        assert!(c.lookup("me", &[1.0, 0.0]).is_none());
         assert_eq!(c.stats().misses, 1);
         assert_eq!(c.stats().hits, 0);
     }
@@ -483,8 +496,8 @@ mod tests {
     #[test]
     fn inserted_entry_is_found_on_identical_vector() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));
-        c.insert("p", "hello world", vec![1.0, 0.0, 0.0], None);
-        let got = c.lookup(&[1.0, 0.0, 0.0]).unwrap();
+        c.insert("me", "p", "hello world", vec![1.0, 0.0, 0.0], None);
+        let got = c.lookup("me", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(got, "hello world");
         assert_eq!(c.stats().hits, 1);
     }
@@ -492,17 +505,17 @@ mod tests {
     #[test]
     fn below_threshold_is_a_miss() {
         let c = SemanticCache::new(cfg(0.99, 100, 0));
-        c.insert("p", "r", vec![1.0, 0.0, 0.0], None);
+        c.insert("me", "p", "r", vec![1.0, 0.0, 0.0], None);
         // Cosine of [1,0,0] vs [0.8, 0.6, 0] = 0.8 < 0.99
-        assert!(c.lookup(&[0.8, 0.6, 0.0]).is_none());
+        assert!(c.lookup("me", &[0.8, 0.6, 0.0]).is_none());
     }
 
     #[test]
     fn expired_entries_are_skipped_and_evicted() {
         let c = SemanticCache::new(cfg(0.9, 100, 1));
-        c.insert("p", "r", vec![1.0, 0.0], None);
+        c.insert("me", "p", "r", vec![1.0, 0.0], None);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(c.lookup(&[1.0, 0.0]).is_none());
+        assert!(c.lookup("me", &[1.0, 0.0]).is_none());
         let stats = c.stats();
         assert_eq!(stats.entries, 0);
         assert!(stats.expired_evictions >= 1);
@@ -511,23 +524,26 @@ mod tests {
     #[test]
     fn capacity_limit_evicts_oldest_inserted() {
         let c = SemanticCache::new(cfg(0.9, 2, 0));
-        c.insert("first", "r1", vec![1.0, 0.0], None);
+        c.insert("me", "first", "r1", vec![1.0, 0.0], None);
         std::thread::sleep(std::time::Duration::from_millis(2));
-        c.insert("second", "r2", vec![0.0, 1.0], None);
+        c.insert("me", "second", "r2", vec![0.0, 1.0], None);
         std::thread::sleep(std::time::Duration::from_millis(2));
-        c.insert("third", "r3", vec![1.0, 1.0], None);
+        c.insert("me", "third", "r3", vec![1.0, 1.0], None);
         assert_eq!(c.stats().entries, 2);
         assert!(c.stats().capacity_evictions >= 1);
         // first should have been evicted
-        assert!(c.lookup(&[1.0, 0.0]).is_none() || c.lookup(&[1.0, 0.0]) != Some("r1".to_string()));
+        assert!(
+            c.lookup("me", &[1.0, 0.0]).is_none()
+                || c.lookup("me", &[1.0, 0.0]) != Some("r1".to_string())
+        );
     }
 
     #[test]
     fn best_candidate_wins_when_multiple_match() {
         let c = SemanticCache::new(cfg(0.5, 100, 0));
-        c.insert("lo", "LO", vec![0.7, 0.7, 0.1], None);
-        c.insert("hi", "HI", vec![1.0, 0.0, 0.0], None);
-        let got = c.lookup(&[1.0, 0.0, 0.0]).unwrap();
+        c.insert("me", "lo", "LO", vec![0.7, 0.7, 0.1], None);
+        c.insert("me", "hi", "HI", vec![1.0, 0.0, 0.0], None);
+        let got = c.lookup("me", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(got, "HI");
     }
 
@@ -535,15 +551,16 @@ mod tests {
     fn backend_round_trips_entry() {
         let backend: Arc<dyn MlPersistence> = Arc::new(InMemoryMlPersistence::new());
         let c1 = SemanticCache::with_backend(cfg(0.9, 100, 0), Arc::clone(&backend));
-        c1.insert("prompt one", "response one", vec![1.0, 0.0], None);
+        c1.insert("me", "prompt one", "response one", vec![1.0, 0.0], None);
         let c2 = SemanticCache::with_backend(cfg(0.9, 100, 0), backend);
-        let got = c2.lookup(&[1.0, 0.0]).unwrap();
+        let got = c2.lookup("me", &[1.0, 0.0]).unwrap();
         assert_eq!(got, "response one");
     }
 
     #[test]
     fn encode_decode_entry_round_trips() {
         let e = SemanticCacheEntry {
+            scope: "me".to_string(),
             prompt: "why".to_string(),
             response: "because".to_string(),
             embedding: vec![0.1, 0.2, -0.3],
@@ -552,6 +569,7 @@ mod tests {
             inserted_at_ms: 10,
         };
         let back = decode_entry(&encode_entry(&e)).unwrap();
+        assert_eq!(back.scope, e.scope);
         assert_eq!(back.prompt, e.prompt);
         assert_eq!(back.response, e.response);
         assert_eq!(back.embedding.len(), e.embedding.len());
@@ -562,10 +580,36 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_finds_only_entries_of_its_scope() {
+        let backend: Arc<dyn MlPersistence> = Arc::new(InMemoryMlPersistence::new());
+        let c = SemanticCache::with_backend(cfg(0.5, 100, 0), Arc::clone(&backend));
+        c.insert("mine", "p", "MINE", vec![0.8, 0.6], None);
+        // The better match belongs to someone else.
+        c.insert("theirs", "p", "THEIRS", vec![1.0, 0.0], None);
+        let reopened = SemanticCache::with_backend(cfg(0.5, 100, 0), backend);
+        for cache in [c, reopened] {
+            assert_eq!(cache.lookup("mine", &[1.0, 0.0]).as_deref(), Some("MINE"));
+            assert_eq!(
+                cache.lookup("theirs", &[1.0, 0.0]).as_deref(),
+                Some("THEIRS")
+            );
+            assert_eq!(cache.lookup("", &[1.0, 0.0]), None);
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_scope_is_not_loaded() {
+        let stored = r#"{"prompt":"p","response":"r","embedding":[1.0],"expires_at":0,"last_hit":1,"inserted_at":1}"#;
+        assert!(decode_entry(stored).is_none());
+        let owned = stored.replacen('{', r#"{"scope":"me","#, 1);
+        assert_eq!(decode_entry(&owned).expect("entry").scope, "me");
+    }
+
+    #[test]
     fn stats_entries_reflect_live_set() {
         let c = SemanticCache::new(cfg(0.9, 100, 0));
-        c.insert("a", "1", vec![1.0, 0.0], None);
-        c.insert("b", "2", vec![0.0, 1.0], None);
+        c.insert("me", "a", "1", vec![1.0, 0.0], None);
+        c.insert("me", "b", "2", vec![0.0, 1.0], None);
         assert_eq!(c.stats().entries, 2);
     }
 }

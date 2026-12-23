@@ -607,6 +607,7 @@ struct ForwardedContextGuard {
     prev_tenant: Option<String>,
     _read_ctx: ClusterReadContextGuard,
     _masking: crate::runtime::masking::ActiveMaskingGuard,
+    _peer: crate::runtime::execution_context::RequestPeerGuard,
 }
 
 impl ForwardedContextGuard {
@@ -615,6 +616,7 @@ impl ForwardedContextGuard {
         verified_identity: Option<(crate::auth::UserId, crate::auth::Role)>,
         anonymous_request: bool,
         tenant: Option<String>,
+        client_ip: Option<std::net::IpAddr>,
         preference: ClusterReadPreference,
         read_only: bool,
     ) -> Self {
@@ -644,6 +646,7 @@ impl ForwardedContextGuard {
             prev_tenant,
             _read_ctx: read_ctx,
             _masking: masking,
+            _peer: crate::runtime::execution_context::RequestPeerGuard::install(client_ip),
         }
     }
 }
@@ -683,6 +686,7 @@ struct ForwardedIdentitySnapshot {
     anonymous_request: bool,
     read_preference: String,
     max_lag_ms: u64,
+    client_ip: String,
 }
 
 impl ForwardedIdentitySnapshot {
@@ -695,6 +699,7 @@ impl ForwardedIdentitySnapshot {
         req.anonymous_request = self.anonymous_request;
         req.read_preference = self.read_preference.clone();
         req.max_lag_ms = self.max_lag_ms;
+        req.client_ip = self.client_ip.clone();
     }
 }
 
@@ -6851,7 +6856,7 @@ impl LiveClusterCoordinator {
         // Distribute all `k + m` shards in parallel to distinct data nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
-        for (shard, peer) in shards.into_iter().zip(target_peers.into_iter()) {
+        for (shard, peer) in shards.into_iter().zip(target_peers) {
             let coord = Arc::clone(self);
             let coll = collection.to_string();
             let aid = archive_id.clone();
@@ -8458,7 +8463,7 @@ impl LiveClusterCoordinator {
                 if in_transaction {
                     self.txn_aborted.lock().insert(connection_id);
                 }
-                return Err(RedDBError::InvalidOperation(reason));
+                Err(RedDBError::InvalidOperation(reason))
             }
             ClusterStatement::Ddl {
                 collection,
@@ -8683,7 +8688,12 @@ impl LiveClusterCoordinator {
                     return Ok(Some(res));
                 }
 
-                let operation = if in_transaction {
+                // A transaction in READ COMMITTED has no common snapshot, so its
+                // owner can answer a read by key, as it does for a whole table.
+                let snapshot_read = (!is_write)
+                    .then(|| Self::active_cluster_snapshot_isolation(runtime))
+                    .flatten();
+                let operation = if in_transaction && (is_write || snapshot_read.is_some()) {
                     RequestOperation::Transaction
                 } else {
                     RequestOperation::SafePointOp
@@ -8755,6 +8765,17 @@ impl LiveClusterCoordinator {
                         let catalog = self.catalog.read();
                         catalog.plan_route(&self.local_identity, &routed, &policy)
                     };
+                    let elsewhere = matches!(
+                        decision,
+                        RouteDecision::Forward { .. } | RouteDecision::Redirect { .. }
+                    );
+                    if let Some(isolation) = snapshot_read.filter(|_| elsewhere && !local_only) {
+                        return Err(self.reject_cluster_snapshot_read(
+                            connection_id,
+                            isolation,
+                            &collection,
+                        ));
+                    }
 
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
@@ -8836,17 +8857,6 @@ impl LiveClusterCoordinator {
                             res
                         }
                         RouteDecision::Forward { ref hint } => {
-                            if !is_write && !local_only {
-                                if let Some(isolation) =
-                                    Self::active_cluster_snapshot_isolation(runtime)
-                                {
-                                    return Err(self.reject_cluster_snapshot_read(
-                                        connection_id,
-                                        isolation,
-                                        &collection,
-                                    ));
-                                }
-                            }
                             let forwarded = if is_eligible_single_key_read {
                                 if let Some(sf_key) =
                                     build_sf_key(hint.range_id().value(), hint.epoch().value())
@@ -9285,6 +9295,33 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Whether the connection is in a transaction that no error has ended.
+    pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
+        runtime.transaction_characteristics().is_some()
+            && !self
+                .txn_aborted
+                .lock()
+                .contains(&crate::runtime::execution_context::current_connection_id())
+    }
+
+    /// Whether this server has a complete copy of `collection`. A name without
+    /// a placement can be a view over other collections, so it doesn't count.
+    pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
+        let Ok(id) = CollectionId::new(collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let mut ranges = catalog.ranges_for(&id).peekable();
+        ranges.peek().is_some()
+            && ranges.all(|range| {
+                matches!(
+                    range.role_of(&self.local_identity),
+                    RangeRole::Owner | RangeRole::Replica
+                )
+            })
+            && !self.collection_install_incomplete(collection)
+    }
+
     /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
     /// reads that require scanning or forwarding to remote cluster owners without
     /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to
@@ -9301,7 +9338,7 @@ impl LiveClusterCoordinator {
         };
         self.txn_aborted.lock().insert(connection_id);
         RedDBError::InvalidOperation(format!(
-            "unsupported in cluster transaction: {label} read on distributed collection `{collection}` across remote/sharded owners requires a distributed MVCC snapshot cut; use READ COMMITTED or autocommit"
+            "unsupported in a cluster: a {label} transaction can't read `{collection}` here, because the rows are on more than one server. Read it outside a transaction, or start the transaction with BEGIN ISOLATION LEVEL READ COMMITTED (a plain BEGIN uses REPEATABLE READ)"
         ))
     }
 
@@ -10147,6 +10184,9 @@ impl LiveClusterCoordinator {
                     snap.principal_tenant = uid.tenant.unwrap_or_default();
                 } else {
                     snap.principal = proj_user;
+                }
+                if let Some(peer) = crate::runtime::execution_context::current_peer_ip() {
+                    snap.client_ip = peer.to_string();
                 }
             }
             if let Some(tenant) = crate::runtime::execution_context::current_tenant() {
@@ -14424,7 +14464,8 @@ impl LiveClusterCoordinator {
         let has_identity_fields = !req.principal.is_empty()
             || !req.role.is_empty()
             || !req.tenant.is_empty()
-            || !req.principal_tenant.is_empty();
+            || !req.principal_tenant.is_empty()
+            || !req.client_ip.is_empty();
         if has_identity_fields && !peer_authenticated {
             return ClusterForwardReply {
                 error: "forwarded client identity requires authenticated supervisor channel (shared secret or mTLS)".into(),
@@ -14467,6 +14508,19 @@ impl LiveClusterCoordinator {
                 None
             };
         let forwarded_tenant = (!req.tenant.is_empty()).then(|| req.tenant.clone());
+        // Older ingress nodes send no address, which leaves it unknown.
+        let client_ip = match req.client_ip.as_str() {
+            "" => None,
+            raw => match raw.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    return ClusterForwardReply {
+                        error: "invalid forwarded client address".into(),
+                        ..Default::default()
+                    };
+                }
+            },
+        };
         let effective_read_only = req.read_only
             || read_pref.uses_mirrors()
             || verified_identity
@@ -14729,6 +14783,7 @@ impl LiveClusterCoordinator {
                 verified_identity.clone(),
                 req.anonymous_request,
                 forwarded_tenant.clone(),
+                client_ip,
                 read_pref,
                 effective_read_only,
             )
@@ -18800,11 +18855,9 @@ fn extract_single_chunk_bucket_from_where(
                                     reddb_rql::ast::BinOp::Le => {
                                         *upper = Some(upper.map_or(ts, |v| v.min(ts)));
                                     }
-                                    reddb_rql::ast::BinOp::Lt => {
-                                        if ts > 0 {
-                                            let v = ts - 1;
-                                            *upper = Some(upper.map_or(v, |cur| cur.min(v)));
-                                        }
+                                    reddb_rql::ast::BinOp::Lt if ts > 0 => {
+                                        let v = ts - 1;
+                                        *upper = Some(upper.map_or(v, |cur| cur.min(v)));
                                     }
                                     _ => {}
                                 }
@@ -32460,27 +32513,35 @@ mod tests {
             }
         };
 
+        // A write to the indexes during a read makes the server read again, and
+        // the counters then add up. Every read must return the right number of
+        // documents, but only one that ran once shows how many it checked.
+        let lookup = |doc_id: i64, documents: usize| {
+            let sql =
+                format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {doc_id}");
+            for _ in 0..20 {
+                let _ = take_last_cluster_scatter_read_outcome();
+                let read = coord
+                    .intercept_query(&sql, &[], None, 0, true)
+                    .expect("scatter")
+                    .expect("handled by scatter");
+                let outcome = take_last_cluster_scatter_read_outcome();
+                assert!(outcome.enforced, "private scatter scope must enforce");
+                assert!(
+                    outcome.hash_index_probes >= 1,
+                    "expected HASH index probe on scatter leg, got {outcome:?}"
+                );
+                assert_eq!(read.result.records.len(), documents, "{outcome:?}");
+                if outcome.entities_checked == 1 {
+                    return (read, outcome);
+                }
+            }
+            panic!("no read of doc_id {doc_id} checked exactly one HASH candidate");
+        };
+
         // 1. Owned document equality lookup uses HASH index in O(1) without exposing body.
-        let _ = take_last_cluster_scatter_read_outcome();
-        let owned_sql =
-            format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {owned_doc_id}");
-        let owned_res = coord
-            .intercept_query(&owned_sql, &[], None, 0, true)
-            .expect("owned scatter")
-            .expect("handled by scatter");
-        let outcome = take_last_cluster_scatter_read_outcome();
-        assert!(outcome.enforced, "private scatter scope must enforce");
-        assert!(
-            outcome.hash_index_probes >= 1,
-            "expected HASH index probe on scatter leg, got {outcome:?}"
-        );
-        assert!(
-            outcome.entities_checked <= 2,
-            "expected O(1) HASH candidate check (<=2), scanned {} entities",
-            outcome.entities_checked
-        );
+        let (owned_res, outcome) = lookup(owned_doc_id, 1);
         assert_eq!(outcome.entities_accepted, 1);
-        assert_eq!(owned_res.result.records.len(), 1);
         assert_no_private_leak(&owned_res, &["doc_id", "region", "score"]);
         assert_eq!(
             owned_res.result.records[0]
@@ -32491,26 +32552,8 @@ mod tests {
         );
 
         // 2. Non-owner mirror lookup also probes HASH index in O(1) and returns 0 rows.
-        let mirror_sql = format!(
-            "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {mirrored_doc_id}"
-        );
-        let mirror_res = coord
-            .intercept_query(&mirror_sql, &[], None, 0, true)
-            .expect("mirror scatter")
-            .expect("handled by scatter");
-        let mirror_outcome = take_last_cluster_scatter_read_outcome();
-        assert!(mirror_outcome.enforced);
-        assert!(
-            mirror_outcome.hash_index_probes >= 1,
-            "expected HASH index probe on mirror leg, got {mirror_outcome:?}"
-        );
-        assert!(
-            mirror_outcome.entities_checked <= 2,
-            "mirror leg should only check O(1) HASH candidate, checked {}",
-            mirror_outcome.entities_checked
-        );
+        let (_, mirror_outcome) = lookup(mirrored_doc_id, 0);
         assert_eq!(mirror_outcome.entities_accepted, 0);
-        assert!(mirror_res.result.records.is_empty());
 
         // 3. BTREE range lookup preserves sorted index probe & filters to owned rows only.
         let btree_res = coord
@@ -39279,6 +39322,100 @@ mod tests {
                     !read_write.ok,
                     "forwarded Role::Read must never execute writes: {read_write:?}"
                 );
+
+                // 3e2 (B-172). `source_ip` policies on the owner use the address the
+                //     ingress node saw, sent only over the authenticated channel.
+                {
+                    use crate::auth::{policies::Policy, store::PrincipalRef, UserId};
+                    use crate::runtime::execution_context::RequestPeerGuard;
+
+                    for rt in &rts_bg {
+                        let store = rt.auth_store().expect("auth store");
+                        store
+                            .create_user_in_tenant(Some("acme"), "alice", "secret", Role::Read)
+                            .expect("user");
+                        store
+                            .put_policy(
+                                Policy::from_json_str(
+                                    r#"{"id":"b172-net","version":1,"statements":[
+                                    {"effect":"allow","actions":["*"],"resources":["*"]},
+                                    {"effect":"deny","actions":["select"],"resources":["*"],
+                                     "condition":{"source_ip":["203.0.113.0/24"]}}]}"#,
+                                )
+                                .expect("policy"),
+                            )
+                            .expect("install policy");
+                        store
+                            .attach_policy(
+                                PrincipalRef::User(UserId::scoped("acme", "alice")),
+                                "b172-net",
+                            )
+                            .expect("attach policy");
+                    }
+                    let sql = format!(
+                        "SELECT id FROM b118b_secret_orders WHERE id = {remote_acme_id}"
+                    );
+                    set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
+                    set_current_tenant("acme".to_string());
+                    set_anonymous_request(false);
+                    for (peer, allowed) in
+                        [("10.0.0.7", true), ("203.0.113.9", false), ("10.0.0.7", true)]
+                    {
+                        let _peer = RequestPeerGuard::install(Some(peer.parse().unwrap()));
+                        let snap = coords_bg[0].capture_forwarded_identity_snapshot();
+                        assert_eq!(snap.client_ip, peer);
+                        let seen = exec(0, &sql).is_ok_and(|r| r.result.records.len() == 1);
+                        assert_eq!(seen, allowed, "{peer}");
+                    }
+                    let owner = coords_bg
+                        .iter()
+                        .find(|coord| {
+                            let key = value_to_shard_key_bytes_bucketed(
+                                &Value::Integer(remote_acme_id),
+                                None,
+                            );
+                            coord
+                                .catalog
+                                .read()
+                                .route_shard_key(&coll, &key)
+                                .is_some_and(|r| r.owner() == &coord.local_identity)
+                        })
+                        .expect("owner");
+                    let forward = |client_ip: &str, authenticated| {
+                        owner.handle_forward_query_with_auth(
+                            ClusterForwardRequest {
+                                sql: sql.clone(),
+                                collection: "b118b_secret_orders".into(),
+                                principal: "alice".into(),
+                                principal_tenant: "acme".into(),
+                                role: "read".into(),
+                                tenant: "acme".into(),
+                                client_ip: client_ip.into(),
+                                hop: 1,
+                                ..Default::default()
+                            },
+                            authenticated,
+                        )
+                    };
+                    // The owner's own request address must not stand in for the client's.
+                    let _peer = RequestPeerGuard::install(Some("10.0.0.7".parse().unwrap()));
+                    let inside = forward("10.0.0.7", true);
+                    assert!(inside.ok, "{inside:?}");
+                    for (client_ip, authenticated, error) in [
+                        ("203.0.113.9", true, "denied"),
+                        ("", true, "denied"),
+                        ("not-an-address", true, "invalid forwarded client address"),
+                        ("10.0.0.7", false, "authenticated supervisor channel"),
+                    ] {
+                        let reply = forward(client_ip, authenticated);
+                        assert!(
+                            !reply.ok && reply.error.contains(error),
+                            "{client_ip:?} {authenticated}: {reply:?}"
+                        );
+                    }
+                    clear_current_auth_identity();
+                    clear_current_tenant();
+                }
 
                 // 3f. Cluster WITHOUT shared_secret MUST STILL fail closed on ingress for
                 //     authenticated protected-collection queries touching remote ranges (`B-103`).

@@ -57,7 +57,7 @@ CREATE TIMESERIES cpu_metrics RETENTION 90 d
 INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, {"host": "srv1"})
 
 -- 📦 Hypertables (logs, events, telemetry)
-CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d'
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d'
 
 -- 📑 Append-only (audit, ledger, immutable)
 CREATE TABLE audit_log (id BIGINT, action TEXT) APPEND ONLY
@@ -83,7 +83,7 @@ Want to use RedDB as your log store? Start with the
 
 ```sql
 -- Semantic search without managing vectors yourself
-SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING groq
+SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING openai
 
 -- Auto-embed on insert — vectors are created automatically
 INSERT INTO articles (title, body) VALUES ('AI Safety', 'Alignment research...')
@@ -140,7 +140,7 @@ ASK 'summarize alerts' USING anthropic
 Set a default provider so you can drop `USING` from every query:
 
 ```bash
-# Set default provider -- no more USING on every query
+# Set default provider -- no more USING on every query. Needs a vault: red server --vault
 curl -X POST http://127.0.0.1:5000/ai/credentials \
   -d '{"provider":"groq","api_key":"gsk_xxx","default":true}'
 ```
@@ -183,17 +183,17 @@ FILTER DELETE active_sessions 'session_abc'
 
 ## 🗂️ Advanced Indexes
 
-Beyond B-tree. Pick the right index for your access pattern.
+Pick the right index for your access pattern. See [Make Queries Fast](docs/legacy/query/make-queries-fast.md).
 
 ```sql
 -- Hash: O(1) exact-match lookups
 CREATE INDEX idx_email ON users (email) USING HASH
 
--- Bitmap: analytical queries on low-cardinality columns
-CREATE INDEX idx_status ON orders (status) USING BITMAP
+-- B-tree, the default: ranges
+CREATE INDEX idx_created ON orders (created_at)
 
--- R-Tree: spatial & geographic queries
-CREATE INDEX idx_loc ON sites (location) USING RTREE
+-- H3: spatial & geographic queries
+CREATE INDEX idx_loc ON sites (location) USING H3
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50
 SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
 ```
@@ -260,14 +260,11 @@ APPLY MIGRATION *
 CREATE MIGRATION backfill_display_names BATCH 5000 ROWS AS
   UPDATE users SET display_name = email WHERE display_name IS NULL;
 
--- Undo an applied migration (VCS revert under the hood)
-ROLLBACK MIGRATION add_users_index
-
 -- Inspect what a migration will do
 EXPLAIN MIGRATION backfill_display_names
 ```
 
-Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). Rollback reverts that commit automatically — no rollback scripts to maintain. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
+Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). To undo a migration, write a new one that reverses the change. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
 
 → [Native Migrations docs](./docs/legacy/migrations/overview.md)
 
@@ -292,24 +289,26 @@ Not just `TEXT` and `INTEGER`. RedDB understands your domain — validation on w
 
 ## 💾 Backup & Recovery
 
-Built-in backup scheduler, WAL archiving, CDC, and Point-in-Time Recovery — no sidecars required:
+**Stop the server and copy its whole data folder.** This works for every kind of
+database. Never copy only the `.rdb` file, because the newest rows can be in the
+files next to it.
 
 ```bash
-# Poll real-time changes
-curl 'localhost:5000/changes?since_lsn=0'
-
-# Trigger manual backup
-curl -X POST localhost:5000/backup/trigger
-
-# Check backup status
-curl localhost:5000/backup/status
+sudo systemctl stop reddb
+sudo cp -a /var/lib/reddb /backups/reddb-2026-12-22
+sudo systemctl start reddb
 ```
 
-Remote backends: S3, R2, DigitalOcean Spaces, GCS, Turso, Cloudflare D1, local filesystem.
+A database in a single file without a vault can also be backed up while the
+server runs, to a folder or an HTTP store. S3 needs your own build with
+`backend-s3`. You can go back to the moment of a backup, but not yet to any
+moment in between. See [Back up and restore](./docs/legacy/operations/backup.md).
 
-For concrete RTO/RPO numbers per failure mode (process crash, disk loss,
-PITR rollback, replica promotion), see
-[`docs/legacy/operations/rto-rpo.md`](./docs/legacy/operations/rto-rpo.md).
+Your application can also follow every change:
+
+```bash
+curl 'localhost:5000/changes?since_lsn=0'
+```
 
 ---
 
@@ -408,26 +407,14 @@ Seven layers of protection — tested and proven against power loss, torn writes
 
 ## 🔀 Eventual Consistency
 
-RedDB supports per-field eventual consistency via an append-only transaction log with periodic consolidation. Inspired by CRDT principles (commutative, associative reducers), it enables high-throughput write patterns while guaranteeing convergence.
+RedDB has counters that collect amounts in a log and add them to a field later. **They are not ready for data on a server yet:** they can't change rows created with SQL or over HTTP, documents or keys, and answer such a request with an error. To count something, use `UPDATE`. It is atomic, so increments from several clients at the same time all count:
 
 ```bash
-# Track clicks with async consolidation (returns instantly)
-curl -X POST localhost:5000/ec/urls/clicks/add -d '{"id": 1, "value": 1}'
-
-# Check consolidated + pending value
-curl localhost:5000/ec/urls/clicks/status?id=1
+curl -X POST localhost:5000/query -H 'Content-Type: application/json' \
+  -d '{"query": "UPDATE urls SET clicks = clicks + 1 WHERE slug = '"'"'home'"'"'"}'
 ```
 
-| Feature | Description |
-|:--------|:------------|
-| **6 reducers** | Sum, Max, Min, Count, Average, Last (last-write-wins) |
-| **Sync mode** | Consolidates immediately (strong consistency) |
-| **Async mode** | Background worker consolidates periodically (high throughput) |
-| **Transaction log** | Immutable append-only audit trail per field |
-| **SET checkpoint** | Resets base value, discards prior operations |
-| **All modes** | Works in server, embedded (Rust API), and serverless |
-
-See the [Eventual Consistency Guide](https://reddb-io.github.io/reddb/#/guides/eventual-consistency) for the theory (CAP theorem, CRDTs, convergence) and full API reference.
+The [Eventual Consistency Guide](./docs/legacy/guides/eventual-consistency.md) explains what the counters can do today in the embedded Rust API.
 
 ---
 
@@ -437,11 +424,11 @@ Built-in geo functions with no external dependencies. Supports both spherical (H
 
 ```sql
 -- Distance from each store to a point (in km)
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores ORDER BY dist
 
 -- Vincenty for sub-millimeter accuracy
-SELECT name, GEO_DISTANCE_VINCENTY(location, POINT(40.71, -74.00)) AS dist
+SELECT name, GEO_DISTANCE_VINCENTY(location, 40.71, -74.00) AS dist
 FROM airports
 ```
 
@@ -460,7 +447,7 @@ curl -X POST localhost:5000/geo/distance -d '{
 | `GEO_BEARING` | Compass direction (degrees) |
 | `GEO_MIDPOINT` | Great-circle midpoint |
 
-Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](https://reddb-io.github.io/reddb/#/guides/geo-operations).
+Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](./docs/legacy/guides/geo-operations.md).
 
 ---
 
@@ -480,7 +467,7 @@ curl -X POST localhost:5000/vectors/cluster -d '{
 }'
 ```
 
-K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](https://reddb-io.github.io/reddb/#/guides/vector-clustering).
+K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](./docs/legacy/guides/vector-clustering.md).
 
 ---
 
@@ -492,14 +479,14 @@ One connection-string API, multiple languages. Same `connect(uri)` everywhere �
 |-------------------|------------------|--------------------------------|-------------------------------------|
 | Rust              | `reddb-io-client` | `cargo add reddb-io-client`   | embedded ✅ · gRPC ✅ · HTTP ✅      |
 | Node / Bun / Deno | `@reddb-io/sdk` (npm) | `pnpm add @reddb-io/sdk`  | stdio subprocess ✅                 |
-| Python            | `reddb` (PyPI)   | `pip install reddb` *(soon)*   | embedded ✅ · gRPC ✅ · wire ✅      |
+| Python            | `reddb`          | not published yet, [install from source](docs/legacy/clients/drivers/python.md#install) | embedded ✅ · gRPC ✅ · wire ✅      |
 
 All drivers accept the same URIs:
 
 ```
 memory://                   ephemeral in-memory
 file:///absolute/path       embedded engine on disk
-grpc://host:port            remote server (planned — tracked in PLAN_DRIVERS.md)
+grpc://host:port            remote server
 ```
 
 Example — the same app in three languages:
@@ -528,8 +515,7 @@ with reddb.connect("memory://") as db:
 ```
 
 Driver docs live in `crates/reddb-client/README.md`, `drivers/js/README.md`, and
-`drivers/python/README.md`. The full protocol spec and roadmap are in
-[`PLAN_DRIVERS.md`](./PLAN_DRIVERS.md).
+`drivers/python/README.md`. See also [which calls work in which driver](./docs/legacy/clients/drivers.md).
 
 For JavaScript and TypeScript, RedDB ships three packages under the
 `@reddb-io/` scope. Pick the one that matches your scenario — see the
@@ -631,7 +617,7 @@ RedDB ships as a Cargo workspace:
 
 | Resource | Purpose |
 |:---------|:---------|
-| 📖 [Documentation](https://reddb-io.github.io/reddb) | Full guides, API reference, tutorials |
+| 📖 [Documentation](https://docs.reddb.io) | Full guides, API reference, tutorials |
 | 🐙 [GitHub](https://github.com/reddb-io/reddb) | Source code, issues, discussions |
 | 📦 [npm CLI](https://www.npmjs.com/package/@reddb-io/cli) | Install & run via `npx` |
 | 📤 [npm Drivers](https://www.npmjs.com/package/@reddb-io/sdk) | Node/Bun/Deno SDK |

@@ -697,7 +697,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let node_id = body
         .get("node_id")
@@ -745,7 +745,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
             topology["rebalance_status"] = crate::json::Value::String(status.into());
             Some(json_response(200, topology))
         }
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
@@ -758,7 +758,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -790,7 +790,7 @@ fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -806,7 +806,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     } else {
         match serde_json::from_slice(req.body) {
             Ok(v) => v,
-            Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+            Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
         }
     };
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
@@ -825,7 +825,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -841,7 +841,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(500, &err.to_string())),
+        Err(err) => Some(json_error(500, err.to_string())),
     }
 }
 
@@ -857,7 +857,7 @@ fn admin_cluster_range_backup(
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let collection = body
         .get("collection")
@@ -912,7 +912,7 @@ fn admin_cluster_range_backup(
                     crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
                 ))
             }
-            Err(err) => Some(json_error(400, &err.to_string())),
+            Err(err) => Some(json_error(400, err.to_string())),
         };
     }
 
@@ -952,7 +952,7 @@ fn admin_cluster_range_backup(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -968,7 +968,7 @@ fn admin_cluster_range_restore(
     };
     let body: serde_json::Value = match serde_json::from_slice(req.body) {
         Ok(v) => v,
-        Err(err) => return Some(json_error(400, &format!("invalid JSON body: {err}"))),
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
     };
     let target_node_id = body
         .get("target_node_id")
@@ -1031,7 +1031,7 @@ fn admin_cluster_range_restore(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -1050,7 +1050,7 @@ fn admin_cluster_tiering_policy(
         Err(err) => {
             return Some(json_error(
                 400,
-                &format!("invalid tiering policy JSON: {err}"),
+                format!("invalid tiering policy JSON: {err}"),
             ))
         }
     };
@@ -1065,7 +1065,7 @@ fn admin_cluster_tiering_policy(
                 crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
             ))
         }
-        Err(err) => Some(json_error(400, &err.to_string())),
+        Err(err) => Some(json_error(400, err.to_string())),
     }
 }
 
@@ -1128,7 +1128,11 @@ fn admin_policies_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<
 
 fn admin_policies_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let id = req.matched.params.get("id")?;
-    Some(server.handle_iam_policy_put(req.headers, id, req.body.to_vec()))
+    Some(server.warn_unsaved_accounts(server.handle_iam_policy_put(
+        req.headers,
+        id,
+        req.body.to_vec(),
+    )))
 }
 
 fn admin_policies_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1138,7 +1142,7 @@ fn admin_policies_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 
 fn admin_policies_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let id = req.matched.params.get("id")?;
-    Some(server.handle_iam_policy_delete(req.headers, id))
+    Some(server.warn_unsaved_accounts(server.handle_iam_policy_delete(req.headers, id)))
 }
 
 fn admin_policies_simulate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1171,13 +1175,13 @@ fn admin_users_effective_permissions(
 fn admin_users_groups_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let group = req.matched.params.get("group")?;
-    Some(server.handle_iam_add_user_group(user, group))
+    Some(server.warn_unsaved_accounts(server.handle_iam_add_user_group(user, group)))
 }
 
 fn admin_users_groups_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let group = req.matched.params.get("group")?;
-    Some(server.handle_iam_remove_user_group(user, group))
+    Some(server.warn_unsaved_accounts(server.handle_iam_remove_user_group(user, group)))
 }
 
 fn admin_users_policies_attach(
@@ -1186,7 +1190,7 @@ fn admin_users_policies_attach(
 ) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let policy = req.matched.params.get("policy")?;
-    Some(server.handle_iam_attach_user(req.headers, user, policy))
+    Some(server.warn_unsaved_accounts(server.handle_iam_attach_user(req.headers, user, policy)))
 }
 
 fn admin_users_policies_detach(
@@ -1195,7 +1199,7 @@ fn admin_users_policies_detach(
 ) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let policy = req.matched.params.get("policy")?;
-    Some(server.handle_iam_detach_user(req.headers, user, policy))
+    Some(server.warn_unsaved_accounts(server.handle_iam_detach_user(req.headers, user, policy)))
 }
 
 fn admin_groups_policies_attach(
@@ -1204,7 +1208,7 @@ fn admin_groups_policies_attach(
 ) -> Option<HttpResponse> {
     let group = req.matched.params.get("group")?;
     let policy = req.matched.params.get("policy")?;
-    Some(server.handle_iam_attach_group(req.headers, group, policy))
+    Some(server.warn_unsaved_accounts(server.handle_iam_attach_group(req.headers, group, policy)))
 }
 
 fn admin_groups_policies_detach(
@@ -1213,7 +1217,7 @@ fn admin_groups_policies_detach(
 ) -> Option<HttpResponse> {
     let group = req.matched.params.get("group")?;
     let policy = req.matched.params.get("policy")?;
-    Some(server.handle_iam_detach_group(req.headers, group, policy))
+    Some(server.warn_unsaved_accounts(server.handle_iam_detach_group(req.headers, group, policy)))
 }
 
 fn admin_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {

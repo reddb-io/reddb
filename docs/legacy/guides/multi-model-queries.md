@@ -9,10 +9,10 @@ You are building an employee directory for a small company. The data lives in th
 | Structure | What it holds |
 |:----------|:--------------|
 | **Table rows** | Employee records (name, email, department, title) |
-| **Graph edges** | Reporting relationships (`REPORTS_TO`) |
+| **Graph** | One node for each employee and the reporting relationships (`REPORTS_TO`) |
 | **Vectors** | Skill embeddings auto-generated from job descriptions |
 
-By the end of this guide you will insert employees as rows, link them with graph edges, embed their skills as vectors, and run cross-structure queries that combine all three.
+By the end of this guide you will insert employees as rows, build a graph of who reports to whom, embed their skills as vectors, and run cross-structure queries that combine all three.
 
 ## Step 1: Insert Employees as Rows
 
@@ -44,13 +44,11 @@ curl -X POST http://127.0.0.1:5000/collections/company/rows \
   -d '{"fields":{"name":"Frank Yao","email":"frank@co.com","department":"Engineering","title":"Staff Engineer"}}'
 ```
 
-Each call returns the new item `rid`. The values used below are examples;
-retrieve real RedDB IDs with `RETURNING rid` or from the HTTP response rather
-than assuming sequential assignment.
+The `email` is the value that connects a row with its node in the graph below.
 
-## Step 2: Create Graph Relationships
+## Step 2: Build the Org Chart as a Graph
 
-Add `REPORTS_TO` edges so the org chart looks like this:
+The graph has one node for each employee and one `REPORTS_TO` edge for each manager:
 
 ```
 Alice (VP)
@@ -62,31 +60,21 @@ Alice (VP)
 Dan (Product Manager) ── reports to Alice
 ```
 
-```bash
-# Bob reports to Alice
-curl -X POST http://127.0.0.1:5000/collections/company/edges \
-  -H 'content-type: application/json' \
-  -d '{"label":"REPORTS_TO","from_rid":103,"to_rid":102,"properties":{"since":"2024-01"}}'
+```sql
+INSERT INTO org NODE (label, node_type, email) VALUES
+  ('alice', 'employee', 'alice@co.com'),
+  ('bob', 'employee', 'bob@co.com'),
+  ('carol', 'employee', 'carol@co.com'),
+  ('dan', 'employee', 'dan@co.com'),
+  ('eva', 'employee', 'eva@co.com'),
+  ('frank', 'employee', 'frank@co.com');
 
-# Carol reports to Alice
-curl -X POST http://127.0.0.1:5000/collections/company/edges \
-  -H 'content-type: application/json' \
-  -d '{"label":"REPORTS_TO","from_rid":104,"to_rid":102,"properties":{"since":"2024-03"}}'
-
-# Dan reports to Alice
-curl -X POST http://127.0.0.1:5000/collections/company/edges \
-  -H 'content-type: application/json' \
-  -d '{"label":"REPORTS_TO","from_rid":105,"to_rid":102,"properties":{"since":"2024-06"}}'
-
-# Eva reports to Bob
-curl -X POST http://127.0.0.1:5000/collections/company/edges \
-  -H 'content-type: application/json' \
-  -d '{"label":"REPORTS_TO","from_rid":106,"to_rid":103,"properties":{"since":"2024-09"}}'
-
-# Frank reports to Alice
-curl -X POST http://127.0.0.1:5000/collections/company/edges \
-  -H 'content-type: application/json' \
-  -d '{"label":"REPORTS_TO","from_rid":107,"to_rid":102,"properties":{"since":"2024-02"}}'
+INSERT INTO org EDGE (label, from, to, since) VALUES
+  ('REPORTS_TO', 'bob', 'alice', '2024-01'),
+  ('REPORTS_TO', 'carol', 'alice', '2024-03'),
+  ('REPORTS_TO', 'dan', 'alice', '2024-06'),
+  ('REPORTS_TO', 'eva', 'bob', '2024-09'),
+  ('REPORTS_TO', 'frank', 'alice', '2024-02');
 ```
 
 ## Step 3: Auto-Embed Job Descriptions
@@ -117,12 +105,13 @@ INSERT INTO skills (employee_id, description) VALUES (6, 'System design, Kuberne
 > `WITH AUTO EMBED` requires a configured AI provider. Set one up before running these inserts:
 > ```bash
 > curl -X POST http://127.0.0.1:5000/ai/credentials \
->   -d '{"provider":"groq","api_key":"gsk_xxx","default":true}'
+>   -d '{"provider":"openai","api_key":"sk-xxx","default":true}'
 > ```
+> The provider must offer embeddings. Groq and Anthropic don't.
 
 ## Step 4: Cross-Structure Queries
 
-Now that you have rows, edges, and vectors in the same database, you can query across all of them.
+Now that you have rows, a graph, and vectors in the same database, you can query across all of them.
 
 ### Find everyone in Engineering (table query)
 
@@ -135,10 +124,16 @@ This returns Alice, Bob, Carol, Eva, and Frank as table rows.
 ### Find who reports to Alice (graph traversal)
 
 ```sql
-GRAPH NEIGHBORHOOD '1' DEPTH 2 DIRECTION incoming
+GRAPH NEIGHBORHOOD 'alice' DEPTH 2 DIRECTION incoming
 ```
 
-Returns Bob, Carol, Dan, Frank (depth 1) and Eva (depth 2, through Bob).
+Returns Alice (depth 0), Bob, Carol, Dan and Frank (depth 1), and Eva (depth 2, through Bob).
+
+To get only the direct reports, with their email and start date:
+
+```sql
+MATCH (a)-[r:REPORTS_TO]->(b) WHERE b.label = 'alice' RETURN a.label, a.email, r.since
+```
 
 ### Find employees with ML skills (semantic search)
 
@@ -151,10 +146,10 @@ RedDB embeds the query text automatically and returns the closest skill descript
 ### Find everything about Alice across all structures
 
 ```sql
-SEARCH CONTEXT 'Alice Chen' DEPTH 2
+SEARCH CONTEXT 'alice@co.com' DEPTH 2
 ```
 
-Returns Alice's table row, her graph edges (direct reports), any vectors or documents mentioning her, and the connections between those entities.
+Returns Alice's table row, her node in the graph, and the people around her, up to two steps away.
 
 ### Ask a natural-language question combining all data
 
@@ -164,32 +159,29 @@ ASK 'who are the senior engineers that report to Alice and have ML experience?'
 
 RedDB searches context across tables, graphs, and vectors, builds a structured prompt from the results, and sends it to the configured LLM. The answer cites which collections and entities it used.
 
-## Step 5: Expand Results Across Structures
+## Step 5: Use a Graph Result in a Table Query
 
-Use `WITH EXPAND GRAPH` to enrich table query results with graph neighbors:
-
-```sql
-SELECT * FROM company WHERE department = 'Engineering' WITH EXPAND GRAPH DEPTH 1
-```
-
-Instead of returning only the matching rows, the response includes each employee plus their immediate graph neighbors. For Alice this means her row and all direct reports. For Eva this means her row and Bob (her manager).
-
-You can also expand via cross-references:
+First ask the graph for the emails of the direct reports:
 
 ```sql
-SELECT * FROM company WHERE name = 'Alice Chen' WITH EXPAND ALL
+MATCH (a)-[r:REPORTS_TO]->(b) WHERE b.label = 'alice' RETURN a.email
 ```
 
-`EXPAND ALL` adds both graph neighbors and cross-referenced entities from other collections, giving you a complete picture of Alice across every structure in one query.
+Then use them to read the rows:
+
+```sql
+SELECT name, title FROM company
+WHERE email IN ('bob@co.com', 'carol@co.com', 'dan@co.com', 'frank@co.com')
+```
 
 ## What You Built
 
 You now have a multi-model employee directory where:
 
 - **Table rows** hold structured employee data you can filter and sort with SQL.
-- **Graph edges** encode reporting relationships you can traverse with `GRAPH NEIGHBORHOOD`, `GRAPH SHORTEST_PATH`, and `MATCH`.
+- **The graph** holds reporting relationships you can traverse with `GRAPH NEIGHBORHOOD`, `GRAPH SHORTEST_PATH`, and `MATCH`.
 - **Vectors** capture semantic skill profiles you can search with natural language.
-- **Cross-structure queries** (`SEARCH CONTEXT`, `ASK`, `WITH EXPAND`) pull results from all three in a single request.
+- **Cross-structure queries** (`SEARCH CONTEXT`, `ASK`) pull results from all three in a single request.
 
 ## Next Steps
 

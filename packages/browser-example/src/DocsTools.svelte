@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Input } from '@reddb-io/design-system/base'
+  import { Button, Input, Skeleton } from '@reddb-io/design-system/base'
   import { label, select } from '@reddb-io/design-system/base/recipes'
   import { onMount, tick, type ComponentProps } from 'svelte'
   import { List, Terminal } from '@lucide/svelte'
@@ -17,8 +17,6 @@
   import { bindFareTransaction, formatFare } from './fare-transaction'
   import { bindRouteLab, openRouteLab } from './route-lab'
 
-  import CodeField from '@reddb-io/design-system/data/CodeField'
-  import { sqlGrammar } from './sql-grammar'
 
   type DeveloperRequest = ComponentProps<typeof DeveloperRequestInspector>['requests'][number]
   type RequestPhase = NonNullable<DeveloperRequest['phases']>[number]
@@ -80,7 +78,7 @@
     if (busy) return
     busy = true; cloudError = ''
     try {
-      await engine.connect(label => cloudNote = label, true)
+      await engine.connect(label => cloudNote = label ?? '', true)
       if (!engine.databaseName().startsWith('reddb-docs-samples-')) {
         cloudError = 'Choose the documentation sample before signing in. Restored files stay offline.'
         return
@@ -124,9 +122,12 @@
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
-  const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
+  const report: engine.Progress = (label, fraction) => { progress = label === undefined ? undefined : { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
+  // Article code is already highlighted at build time. Load editing grammars on demand.
+  let CodeField = $state.raw<typeof import('@reddb-io/design-system/data/CodeField').default>()
+  let editorUnavailable = $state(false)
   let editor = $state<HTMLFormElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
@@ -332,6 +333,9 @@
     }
     if (!editor?.isConnected) panelVersion++
     composing = true; drawerOpen = false; consoleOpen = true
+    editorUnavailable = false
+    try { CodeField ??= (await import('@reddb-io/design-system/data/CodeField')).default }
+    catch { editorUnavailable = true; return }
     await tick()
     editor?.querySelector('textarea')?.focus()
   }
@@ -439,7 +443,7 @@
         <div class="tools-row console-controls">
           {@render outcomeFilter()}
           <span>{history.length} {history.length === 1 ? 'query' : 'queries'} this session</span>
-          <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => composing = !composing}>SQL editor</Button>
+          <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => { if (composing) composing = false; else void editEntry() }}>SQL editor</Button>
         </div>
         {#if cloudEnabled}
           <div class="cloud-ask tools-form">
@@ -464,7 +468,13 @@
             {/if}
           </div>
         {/if}
-        {#if composing}
+        {#if composing && !CodeField}
+          {#if editorUnavailable}
+            <p role="alert">Could not load the SQL editor. Reopen it to retry.</p>
+          {:else}
+            <div class="tools-form"><Skeleton shape="rectangle" label="Loading SQL editor" /></div>
+          {/if}
+        {:else if composing && CodeField}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
           <form class="tools-form" bind:this={editor} onsubmit={e => {
             e.preventDefault()
@@ -472,7 +482,7 @@
           }} onkeydown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.currentTarget.requestSubmit() }
           }}>
-            <CodeField label="SQL editor" bind:value={sql} grammar={sqlGrammar} gutter rows={2}
+            <CodeField label="SQL editor" bind:value={sql} language="sql" gutter rows={2}
               onvaluechange={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }}/>
             <div class="tools-row">{#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
               {:else if mode}<span>{mode}</span><Button type="button" size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}

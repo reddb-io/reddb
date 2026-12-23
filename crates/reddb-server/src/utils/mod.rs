@@ -26,3 +26,9 @@ pub use oom_rescue::{
     StatementCondemnationGuard, StatementCondemnationToken,
 };
 pub use time::{now_unix_millis, now_unix_nanos, now_unix_secs};
+
+/// Stack for a background thread that runs checkpoints, backups or queries, or
+/// that applies the records of a primary.
+/// They can need more than Rust's 2 MiB default, and an overflow aborts the
+/// server.
+pub(crate) const BACKGROUND_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;

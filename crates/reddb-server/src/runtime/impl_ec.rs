@@ -71,9 +71,12 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         let config = self.ec_config_or_default(collection, field);
         let tx_collection = config.tx_collection_name();
+        let store = self.inner.db.snapshot().store();
+        consolidation::counter_row(store.as_ref(), &config, target_id)
+            .map_err(RedDBError::Query)?;
 
         let id = create_transaction(
-            self.inner.db.snapshot().store().as_ref(),
+            store.as_ref(),
             &tx_collection,
             target_id,
             field,
@@ -85,12 +88,13 @@ impl RedDBRuntime {
 
         // Sync mode: consolidate immediately
         if config.mode == EcMode::Sync {
-            consolidation::consolidate(
-                self.inner.db.snapshot().store().as_ref(),
-                &config,
-                Some(target_id),
-            )
-            .map_err(RedDBError::Internal)?;
+            let result = self.ec_consolidate(collection, field, Some(target_id))?;
+            if let Some(error) = result.error {
+                return Err(RedDBError::Internal(format!(
+                    "the amount is saved as transaction {} but not applied yet: {error}",
+                    id.raw()
+                )));
+            }
         }
 
         Ok(id.raw())
@@ -103,12 +107,16 @@ impl RedDBRuntime {
         target_id: Option<u64>,
     ) -> RedDBResult<consolidation::ConsolidationResult> {
         let config = self.ec_config_or_default(collection, field);
-        consolidation::consolidate(
+        let result = consolidation::consolidate(
             self.inner.db.snapshot().store().as_ref(),
             &config,
             target_id,
         )
-        .map_err(RedDBError::Internal)
+        .map_err(RedDBError::Internal)?;
+        if result.records_consolidated > 0 {
+            self.invalidate_result_cache_for_table(collection);
+        }
+        Ok(result)
     }
 
     pub fn ec_status(
@@ -142,7 +150,7 @@ impl RedDBRuntime {
         let mut statuses = Vec::new();
         for config in configs {
             let tx_collection = config.tx_collection_name();
-            let pending = crate::ec::transactions::query_pending_transactions(
+            let pending = consolidation::pending_for_status(
                 self.inner.db.snapshot().store().as_ref(),
                 &tx_collection,
                 None,

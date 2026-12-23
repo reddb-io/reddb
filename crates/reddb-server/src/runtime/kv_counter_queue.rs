@@ -180,7 +180,9 @@ mod tests {
                 .into_iter()
                 .map(|t| t.join().expect("writer"))
                 .collect();
-            let events = runtime.kv_watch_events_since("rate", "token", 0, 128);
+            let events = runtime
+                .kv_watch_events_since("rate", "token", 0, 128)
+                .expect("watch events");
             if fail {
                 assert!(results.iter().all(Result::is_err));
                 assert_eq!(events.len(), 1);
@@ -410,8 +412,8 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
         }
         projected
     };
-    if let (Some(lsn), Err(detail)) = (lsn, projected) {
-        return Err(RedDBError::CommitUncertain { lsn, detail });
+    if let (Some(lsn), Err(cause)) = (lsn, projected) {
+        return Err(RedDBRuntime::stored_but_not_replicated_at(lsn, cause));
     }
     result
 }

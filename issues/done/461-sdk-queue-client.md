@@ -22,11 +22,11 @@ Verification:
 - `node --test test/*.test.mjs` in `drivers/js-client`
 - `cargo test -q -p reddb-io-server test_parse_queue_control_and_group_command_forms --lib -- --test-threads=1`
 - `cargo build -q --bin red`
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red node --input-type=module <queue stdio smoke>`
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red node --input-type=module <queue stdio smoke>`
 - `cargo check -q -p reddb-io-server`
 - `git diff --check`
 
 Notes:
 
-- The full `drivers/js/test/smoke.test.mjs` was also run with `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red`. The queue smoke passed, then an unrelated ASK assertion failed later: expected default cost `0`, got `0.000014`.
+- The full `drivers/js/test/smoke.test.mjs` was also run with `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red`. The queue smoke passed, then an unrelated ASK assertion failed later: expected default cost `0`, got `0.000014`.
 - GitHub issue `#461` does not exist in `reddb-io/reddb`; no remote comment or close was possible.

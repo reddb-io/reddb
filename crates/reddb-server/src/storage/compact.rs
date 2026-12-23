@@ -1346,6 +1346,10 @@ fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()
             copy_compaction_support(&support, &f::support_dir_for(destination), 0, false)?;
         }
     }
+    copy_operational_directory(source, destination)
+}
+
+pub(crate) fn copy_operational_directory(source: &Path, destination: &Path) -> Result<()> {
     let old = source.with_file_name(format!("{}.ops", f::data_file_name(source)));
     let new = destination.with_file_name(format!("{}.ops", f::data_file_name(destination)));
     if old.exists() {
@@ -1353,6 +1357,53 @@ fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()
         copy_directory(&old, &new, 0)?;
     }
     Ok(())
+}
+
+/// Write the live records of `copy`, a changed copy of the database `original`,
+/// into a new folder. Opening the copy started new audit logs and tokens, so
+/// those come from the original. Its slow log and other files stay behind.
+pub(crate) fn compact_server_copy(copy: &Path, original: &Path, destination: &Path) -> Result<()> {
+    for log in audit_log_family(copy)? {
+        std::fs::remove_file(log)?;
+    }
+    let support = f::support_dir_for(copy);
+    if support.exists() {
+        std::fs::remove_dir_all(&support)?;
+    }
+    let output = destination.join(copy.file_name().ok_or("source filename is missing")?);
+    match f::EmbeddedRdbArtifact::try_open_with_snapshot(copy) {
+        Ok((single_file, snapshot)) => {
+            ensure(
+                single_file.manifest.wal_live_bytes == 0,
+                "the copy is not checkpointed",
+            )?;
+            f::host::create_private_dir(destination)?;
+            f::EmbeddedRdbArtifact::create_with_snapshot(&output, &snapshot.unwrap_or_default())?;
+            copy_operational_directory(copy, &output)?;
+        }
+        Err(_) => {
+            compact_paged(copy, destination)?;
+        }
+    }
+    copy_audit_log_family(original, &output)?;
+    let old = f::support_dir_for(original);
+    let new = f::support_dir_for(&output);
+    let logs = f::layout::audit_log_path_in(&old);
+    if logs.parent().is_some_and(Path::exists) {
+        for log in audit_log_family_at(logs)? {
+            let to = new.join(log.strip_prefix(&old)?);
+            f::host::create_private_dir(to.parent().ok_or("audit log parent is missing")?)?;
+            copy_file_verified(&log, &to)?;
+        }
+    }
+    let tokens = f::layout::credential_registry_path(original);
+    if tokens.exists() {
+        f::host::create_private_dir(&new)?;
+        copy_directory(&tokens, &f::layout::credential_registry_path(&output), 1)?;
+    }
+    // Old versions kept a second copy of some rows, which nobody changed.
+    f::OperationalManifest::for_db_path(&output).remove_old_row_copies()?;
+    sync_directory(destination)
 }
 
 fn detach_recovery_audit_logs(source: &Path, stage: &Path) -> Result<Option<PathBuf>> {
@@ -1804,6 +1855,10 @@ fn sync_directory(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(_path)?.sync_all()?;
     Ok(())
+}
+pub(crate) fn sync_parent_directory(path: &Path) -> Result<()> {
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    sync_directory(parent.unwrap_or(Path::new(".")))
 }
 fn ensure(condition: bool, message: &str) -> Result<()> {
     if condition {

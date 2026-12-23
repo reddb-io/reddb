@@ -489,6 +489,13 @@ pub(super) fn queue_pending_snapshot(
         if !seen_pending.insert((queue.clone(), group.clone(), message_id)) {
             continue;
         }
+        if !runtime.queue_message_admitted(
+            &queue,
+            EntityId::new(message_id),
+            &[reddb_rql::ast::PolicyAction::Select],
+        ) {
+            continue;
+        }
         let kind = row_text(row, "kind").unwrap_or_default();
         let consumer = row_text(row, "consumer").unwrap_or_default();
 

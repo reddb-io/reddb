@@ -248,6 +248,8 @@ impl RedDBRuntime {
         mutation: Option<PolicyAction>,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
         let mut query = relation.query();
+        // The policy for the change must not limit other reads of the table.
+        let _masking = super::masking::ActiveMaskingGuard::enter(self);
         // A target read used only for its internal row identity requires
         // the mutation privilege. User-visible target columns and the
         // source relation require the ordinary SELECT checks.
@@ -264,10 +266,11 @@ impl RedDBRuntime {
         if let Some(action) = mutation {
             if super::rls_injection::rls_is_enabled(self, &relation.table) {
                 let Some(policy) =
-                    super::rls_injection::rls_policy_filter(self, &relation.table, action)
+                    super::rls_injection::rls_policy_filter(self, &relation.table, action)?
                 else {
                     return Ok(Vec::new());
                 };
+                let policy = super::masking::keep_row_policy(&relation.table, policy);
                 query.filter = Some(match query.filter.take() {
                     Some(existing) => Filter::And(Box::new(existing), Box::new(policy)),
                     None => policy,

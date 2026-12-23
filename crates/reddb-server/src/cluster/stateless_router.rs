@@ -36,8 +36,9 @@ use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_PARAMS,
 };
 use reddb_wire::redwire::{
-    build_hello_ack_frame, choose_hello_minor_version, read_frame_async, write_frame_async, Frame,
-    Hello, MessageKind, RedWireIoError, FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
+    build_dispatch_reply_frame, build_hello_ack_frame, choose_hello_minor_version,
+    read_frame_async, write_frame_async, Frame, Hello, MessageKind, RedWireIoError,
+    FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
 use reddb_wire::routing::hash_shard_key_to_slot;
 use reddb_wire::{decode_moved_redirect, MovedRedirect};
@@ -209,6 +210,8 @@ struct Caller {
     username: String,
     tenant: String,
     role: Option<crate::auth::Role>,
+    /// Address of the client socket, never taken from a header.
+    client_ip: Option<std::net::IpAddr>,
 }
 
 impl Caller {
@@ -240,6 +243,7 @@ impl Caller {
             username: username.to_owned(),
             tenant,
             role: Some(role),
+            client_ip: None,
         })
     }
 }
@@ -358,7 +362,11 @@ impl StatelessRouterNode {
         ))
     }
 
-    async fn http_caller(&self, headers: &HeaderMap) -> Result<Caller, StatelessRouterError> {
+    async fn http_caller(
+        &self,
+        headers: &HeaderMap,
+        extensions: &axum::http::Extensions,
+    ) -> Result<Caller, StatelessRouterError> {
         use StatelessRouterError::Unauthorized;
         for name in [
             "x-reddb-read-only",
@@ -394,7 +402,11 @@ impl StatelessRouterNode {
             (None, None) => None,
             _ => return Err(Unauthorized),
         };
-        self.authenticate(token).await
+        let mut caller = self.authenticate(token).await?;
+        caller.client_ip = extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        Ok(caller)
     }
 
     fn evict_channel(&self, raw_addr: &str) {
@@ -761,6 +773,12 @@ impl StatelessRouterNode {
                 anonymous_request: caller.role.is_none(),
                 read_preference: target.read_preference.clone(),
                 max_lag_ms: max_lag_ms.unwrap_or(0),
+                // Only an authenticated caller has policies to evaluate.
+                client_ip: caller
+                    .client_ip
+                    .filter(|_| caller.role.is_some())
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
             };
             let reply = match tokio::time::timeout(
                 self.config.rpc_timeout,
@@ -845,9 +863,12 @@ impl StatelessRouterNode {
     /// Serve the stateless HTTP surface on a pre-bound `TcpListener`.
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         let app = self.build_http_router();
-        axum::serve(listener, app)
-            .await
-            .map_err(|err| format!("stateless router HTTP server: {err}"))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|err| format!("stateless router HTTP server: {err}"))
     }
 
     /// Serve the stateless RedWire v1 surface on a pre-bound `TcpListener`.
@@ -1239,6 +1260,7 @@ struct HttpQueryPayload {
 async fn http_query(
     State(router): State<Arc<StatelessRouterNode>>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     bytes: axum::body::Bytes,
 ) -> Response {
     let body = match serde_json::from_slice::<HttpQueryPayload>(&bytes) {
@@ -1247,7 +1269,7 @@ async fn http_query(
             return router_error_response(StatelessRouterError::InvalidRequest(err.to_string()))
         }
     };
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1295,11 +1317,12 @@ async fn http_kv_get(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1336,6 +1359,7 @@ async fn http_kv_put(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     bytes: axum::body::Bytes,
 ) -> Response {
     let body = match serde_json::from_slice::<HttpKvPutPayload>(&bytes) {
@@ -1347,7 +1371,7 @@ async fn http_kv_put(
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1380,11 +1404,12 @@ async fn http_kv_delete(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1463,7 +1488,7 @@ fn redwire_param_to_json(param: &RedWireParamValue) -> JsonValue {
 async fn handle_redwire_connection(
     router: Arc<StatelessRouterNode>,
     mut socket: TcpStream,
-    _peer: SocketAddr,
+    peer: SocketAddr,
 ) -> Result<(), String> {
     let mut preamble = [0u8; 2];
     socket
@@ -1536,7 +1561,7 @@ async fn handle_redwire_connection(
         Ok(token) => router.authenticate(token.as_deref()).await,
         Err(_) => Err(StatelessRouterError::Unauthorized),
     };
-    let Ok(caller) = result else {
+    let Ok(mut caller) = result else {
         let failure = reddb_wire::redwire::build_auth_fail_frame(
             auth_frame.correlation_id,
             "authentication failed",
@@ -1544,6 +1569,7 @@ async fn handle_redwire_connection(
         .map_err(|err| err.to_string())?;
         return write_redwire_frame(&mut socket, &failure).await;
     };
+    caller.client_ip = Some(peer.ip());
     let auth_ok_body = reddb_wire::redwire::build_auth_ok_payload(
         &format!("router-{}", router.config.node_id),
         if caller.role.is_some() {
@@ -1560,7 +1586,7 @@ async fn handle_redwire_connection(
     );
     write_redwire_frame(
         &mut socket,
-        &Frame::new(MessageKind::AuthOk, auth_frame.correlation_id, auth_ok_body),
+        &build_dispatch_reply_frame(auth_frame.correlation_id, MessageKind::AuthOk, auth_ok_body),
     )
     .await?;
 
@@ -1570,7 +1596,11 @@ async fn handle_redwire_connection(
             MessageKind::Ping => {
                 write_redwire_frame(
                     &mut socket,
-                    &Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new()),
+                    &build_dispatch_reply_frame(
+                        frame.correlation_id,
+                        MessageKind::Pong,
+                        Vec::new(),
+                    ),
                 )
                 .await?;
             }
@@ -1589,9 +1619,9 @@ async fn handle_redwire_connection(
                                 (req.sql, pj, req.options.commit_policy)
                             }
                             Err(err) => {
-                                let err_frame = Frame::new(
-                                    MessageKind::Error,
+                                let err_frame = build_dispatch_reply_frame(
                                     frame.correlation_id,
+                                    MessageKind::Error,
                                     format!("invalid QueryWithParams payload: {err}").into_bytes(),
                                 );
                                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1602,9 +1632,9 @@ async fn handle_redwire_connection(
                         match String::from_utf8(frame.payload) {
                             Ok(s) => (s, Vec::new(), None),
                             Err(err) => {
-                                let err_frame = Frame::new(
-                                    MessageKind::Error,
+                                let err_frame = build_dispatch_reply_frame(
                                     frame.correlation_id,
+                                    MessageKind::Error,
                                     format!("invalid UTF-8 query: {err}").into_bytes(),
                                 );
                                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1629,11 +1659,10 @@ async fn handle_redwire_connection(
                 {
                     Ok(reply) => {
                         let body = serde_json::to_vec(&reply).map_err(|err| err.to_string())?;
-                        Frame::new(MessageKind::Result, frame.correlation_id, body)
+                        build_dispatch_reply_frame(frame.correlation_id, MessageKind::Result, body)
                     }
                     Err(StatelessRouterError::Moved(moved)) => {
-                        let body = reddb_wire::encode_moved_redirect(&moved);
-                        Frame::new(MessageKind::MovedRedirect, frame.correlation_id, body)
+                        reddb_wire::build_moved_redirect_frame(frame.correlation_id, &moved)
                     }
                     Err(StatelessRouterError::ReadOnly(msg)) => {
                         let body = serde_json::to_vec(&json!({
@@ -1641,25 +1670,25 @@ async fn handle_redwire_connection(
                             "message": format!("read-only: {msg}"),
                         }))
                         .unwrap_or_default();
-                        Frame::new(MessageKind::Error, frame.correlation_id, body)
+                        build_dispatch_reply_frame(frame.correlation_id, MessageKind::Error, body)
                     }
-                    Err(StatelessRouterError::Unavailable(_)) => Frame::new(
-                        MessageKind::Error,
+                    Err(StatelessRouterError::Unavailable(_)) => build_dispatch_reply_frame(
                         frame.correlation_id,
+                        MessageKind::Error,
                         b"cluster unavailable".to_vec(),
                     ),
-                    Err(err) => Frame::new(
-                        MessageKind::Error,
+                    Err(err) => build_dispatch_reply_frame(
                         frame.correlation_id,
+                        MessageKind::Error,
                         err.to_string().into_bytes(),
                     ),
                 };
                 write_redwire_frame(&mut socket, &reply_frame).await?;
             }
             other => {
-                let err_frame = Frame::new(
-                    MessageKind::Error,
+                let err_frame = build_dispatch_reply_frame(
                     frame.correlation_id,
+                    MessageKind::Error,
                     format!("stateless router does not support frame kind {other:?}").into_bytes(),
                 );
                 write_redwire_frame(&mut socket, &err_frame).await?;
@@ -1677,6 +1706,7 @@ mod tests {
         RedDbSupervisor, RedDbSupervisorServer,
     };
     use reddb_grpc_proto::supervisor::*;
+    use reddb_wire::redwire::build_request_frame;
     use tokio::io::AsyncWriteExt;
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::{Response as TonicResponse, Status, Streaming};
@@ -2187,9 +2217,9 @@ mod tests {
         sock.write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
             .await
             .unwrap();
-        let hello = Frame::new(
-            MessageKind::Hello,
+        let hello = build_request_frame(
             1,
+            MessageKind::Hello,
             serde_json::to_vec(&json!({
                 "versions": [1],
                 "auth_methods": ["anonymous"],
@@ -2198,13 +2228,14 @@ mod tests {
                 "client_name": "b118e-test"
             }))
             .unwrap(),
-        );
+        )
+        .unwrap();
         write_redwire_frame(&mut sock, &hello).await.unwrap();
         let ack = read_redwire_frame(&mut sock).await.unwrap().unwrap();
         assert_eq!(ack.kind, MessageKind::HelloAck);
         write_redwire_frame(
             &mut sock,
-            &Frame::new(MessageKind::AuthResponse, 2, Vec::new()),
+            &build_request_frame(2, MessageKind::AuthResponse, Vec::new()).unwrap(),
         )
         .await
         .unwrap();
@@ -2214,11 +2245,12 @@ mod tests {
         // SELECT routes to hot mirror over private gRPC!
         write_redwire_frame(
             &mut sock,
-            &Frame::new(
-                MessageKind::Query,
+            &build_request_frame(
                 3,
+                MessageKind::Query,
                 b"SELECT * FROM orders WHERE id = 42".to_vec(),
-            ),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -2232,11 +2264,12 @@ mod tests {
         // INSERT on read-only RedWire session returns READ_ONLY Error without touching owner!
         write_redwire_frame(
             &mut sock,
-            &Frame::new(
-                MessageKind::Query,
+            &build_request_frame(
                 4,
+                MessageKind::Query,
                 b"INSERT INTO orders VALUES (9)".to_vec(),
-            ),
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -2256,6 +2289,7 @@ mod tests {
             State(router.clone()),
             Path(("orders".into(), "tenant-1".into())),
             headers.clone(),
+            Default::default(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2269,12 +2303,48 @@ mod tests {
         assert_eq!(last.role, "admin");
         assert!(!last.anonymous_request);
         assert!(last.read_only);
+        assert_eq!(last.client_ip, "", "no socket address is known here");
+
+        // B-172: over a real socket the data node receives the socket address,
+        // not the one a client claims in a header.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
+        let mut http = TcpStream::connect(http_addr).await.expect("connect http");
+        http.write_all(
+            [
+                "GET /kv/orders/tenant-1 HTTP/1.1",
+                "host: router",
+                "connection: close",
+                &format!("authorization: Bearer {token}"),
+                "x-reddb-read-only: true",
+                "x-forwarded-for: 203.0.113.9",
+                "\r\n",
+            ]
+            .join("\r\n")
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut reply = Vec::new();
+        http.read_to_end(&mut reply).await.unwrap();
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert_eq!(
+            mirror_forwards.lock().last().unwrap().client_ip,
+            "127.0.0.1"
+        );
+        http_task.abort();
         let forwarded = mirror_forwards.lock().len();
         headers.insert("authorization", "Bearer invalid".parse().unwrap());
         let denied = http_kv_get(
             State(router.clone()),
             Path(("orders".into(), "tenant-1".into())),
             headers,
+            Default::default(),
         )
         .await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);

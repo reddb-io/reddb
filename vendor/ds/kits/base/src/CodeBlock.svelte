@@ -1,8 +1,12 @@
 <!-- Preformatted source with a canonical Button copy affordance. -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import { copyCodeSource, observeCodeOverflow } from "./core/code-block";
+  import { codeHighlight, isCodeColoured, loadCodeEngine } from "./core/code-highlight";
+  import { codeBlockHtml } from "./core/code-html";
+  import { checkCodeColors, checkStyles } from "./core/development";
   import {
     CODE_TOKEN_CLASSES,
     codeBlock,
@@ -16,14 +20,20 @@
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class"> {
     /** Exact source shown and copied; whitespace is never normalised. */
     code: string;
-    /** Optional human-readable language label. */
+    /**
+     * The code's language, shown in the toolbar and used to highlight it: `sql` (with RedDB's own
+     * commands), `json`, `typescript`, `javascript`, `bash`, `rust`, `python`, `go`, `xml`, `css`, `yaml`
+     * or `toml`, or a common name for one (`ts`, `TypeScript`, `shell`, `html`). Any other label
+     * shows as written over plain text. SQL and JSON are built in; a browser
+     * downloads the others only when it has to colour one the server did not.
+     */
     language?: string;
     /**
-     * A synchronous tokenizer (a Data Kit `CodeFieldGrammar` fits) that highlights the code into
-     * token spans during render — on the server too, so the prerendered HTML is already highlighted.
-     * Omitted, the code renders as plain text.
+     * A synchronous tokenizer of your own (a Data Kit `CodeFieldGrammar` fits), for a language the DS
+     * does not highlight; it wins over `language`. Highlighting happens during render, on the server too,
+     * so the prerendered HTML is already highlighted. `false` keeps the code plain whatever its label.
      */
-    grammar?: CodeTokenizer;
+    grammar?: CodeTokenizer | false;
     /** Show non-selectable, decorative line numbers in the faint ink. */
     lineNumbers?: boolean;
     /** Draw no frame and no radius, for a block that fills a well whose ground and edges are already drawn. */
@@ -61,7 +71,7 @@
     lineNumbers = false,
     flush = false,
     toolbar = true,
-    query = "",
+    query,
     highlight,
     currentMatch,
     copyLabel = "Copy code",
@@ -76,9 +86,19 @@
   let request = 0;
   const copyText = $derived(copyState === "copied" ? copiedLabel : copyState === "failed" ? copyErrorLabel : copyLabel);
   const slots = $derived(codeBlock({ flush, toolbar }));
-  const tokens = $derived(codeTokens(code, grammar));
-  const ranges = $derived(highlight ?? codeMatchRanges(code, query));
-  const marked = $derived(markCodeTokens(tokens, ranges, currentMatch));
+  let version = $state(0);
+  const active = $derived.by(() => {
+    version;
+    return codeHighlight("CodeBlock", language, grammar, code);
+  });
+  const initialLanguage = untrack(() => active.pending);
+  const tokens = $derived(codeTokens(code, active.grammar));
+  const ranges = $derived(highlight ?? codeMatchRanges(code, query ?? ""));
+  const html = $derived(codeBlockHtml(
+    markCodeTokens(tokens, ranges, currentMatch),
+    !active.grammar && !ranges.length,
+    (kind, current) => slots.match({ class: [CODE_TOKEN_CLASSES[kind], current ? slots.current() : undefined] }),
+  ));
   const lineNumbersText = $derived(code.split("\n").map((_, index) => index + 1).join("\n"));
 
   // A block wider than its column scrolls, and a keyboard user can only scroll
@@ -90,6 +110,23 @@
   let overflowing = $state(false);
   const name = $derived(regionLabel ?? (language ? `${language} code` : "Code sample"));
 
+  // SQL and JSON are built in; the other languages arrive when a block needs
+  // them. One the server already coloured needs nothing until it changes, and
+  // one that can be searched will, so it asks ahead.
+  $effect(() => {
+    html;
+    if (!active.pending || (active.pending === initialLanguage && isCodeColoured(pre) && query === undefined && !highlight)) return;
+    let mounted = true;
+    void loadCodeEngine(active.pending).then((loaded) => { if (mounted && loaded) version++; });
+    return () => { mounted = false; };
+  });
+
+  $effect(() => {
+    tokens;
+    checkStyles("CodeBlock", pre);
+    checkCodeColors("CodeBlock", pre?.querySelector("code"));
+  });
+
   $effect(() => {
     code;
     copyState = "idle";
@@ -99,7 +136,7 @@
 
   $effect(() => {
     code;
-    grammar;
+    active;
     const element = pre;
     if (!element) return;
     return observeCodeOverflow(element, value => { overflowing = value; });
@@ -145,6 +182,7 @@
       </Button>
     </div>
   {/if}
+  <!-- svelte-ignore hydration_html_changed (the server knows every language; its colours stay until the code changes) -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (an overflowing block is a named region that must be keyboard-scrollable) -->
   <pre
     bind:this={pre}
@@ -152,5 +190,5 @@
     tabindex={overflowing ? 0 : undefined}
     role={overflowing ? "region" : undefined}
     aria-label={overflowing ? name : undefined}
-    data-code-block-overflowing={overflowing ? "true" : undefined}>{#if lineNumbers}<span aria-hidden="true" class={slots.gutter()}>{lineNumbersText}</span>{/if}<code class={slots.code()}>{#if grammar || ranges.length}{#each marked as token, index (index)}{#if token.match !== undefined}<mark data-code-token={token.kind} data-code-match={token.match} data-code-match-current={token.current ? "" : undefined} class={slots.match({ class: [CODE_TOKEN_CLASSES[token.kind], token.current ? slots.current() : undefined] })}>{token.value}</mark>{:else}<span data-code-token={token.kind} class={CODE_TOKEN_CLASSES[token.kind]}>{token.value}</span>{/if}{/each}{:else}{code}{/if}</code></pre>
+    data-code-block-overflowing={overflowing ? "true" : undefined}>{#if lineNumbers}<span aria-hidden="true" class={slots.gutter()}>{lineNumbersText}</span>{/if}<code class={slots.code()}>{@html html}</code></pre>
 </div>

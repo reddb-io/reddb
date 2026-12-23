@@ -39,5 +39,5 @@ Record focused test commands and known unrelated failures before moving this iss
 - `rtk cargo check -p reddb-io-server` passes.
 - `rtk cargo build --bin red` passes.
 - `rtk pnpm test` skips without `REDDB_BINARY_PATH` because `target/debug/red` is absent.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.
 - `rtk pnpm typecheck` exits 1 while reporting `TypeScript: No errors found`.

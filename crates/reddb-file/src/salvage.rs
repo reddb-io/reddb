@@ -54,6 +54,12 @@ impl StorageSalvageReport {
             "Salvage completed in {mode} mode: {} skipped region(s).",
             self.skipped_regions.len()
         )];
+        for region in &self.skipped_regions {
+            lines.push(format!(
+                "skipped {} ({}): {}",
+                region.zone_kind, region.physical_identity, region.reason
+            ));
+        }
         for collection in &self.collections {
             lines.push(format!(
                 "{}: recovered {} entity artifact(s), skipped {}.",
@@ -119,8 +125,26 @@ pub fn salvage_embedded_store(
     } else {
         Vec::new()
     };
+    let lost_commits = match (open.wal_damaged_at, open.ignored_wal_tail) {
+        (Some(offset), _) => Some(format!(
+            "damaged at file offset {offset}: every commit from there on was left out"
+        )),
+        (None, Some(tail)) => Some(tail.to_string()),
+        (None, None) => None,
+    };
+    if let Some(reason) = lost_commits {
+        skipped_regions.push(StorageSalvageSkippedRegion {
+            zone_kind: "wal".to_string(),
+            physical_identity: "embedded-wal".to_string(),
+            reason,
+            collection: Some("embedded_snapshot".to_string()),
+        });
+    }
     EmbeddedRdbArtifact::create_with_snapshot(destination, &snapshot)?;
     if !wal_payloads.is_empty() {
+        // The source log may be larger than the one a new file starts with.
+        let wal_bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&wal_payloads)?;
+        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(destination, &snapshot, wal_bytes)?;
         EmbeddedRdbArtifact::append_wal_payloads(destination, &wal_payloads)?;
     }
 
