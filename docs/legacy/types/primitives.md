@@ -157,6 +157,8 @@ VALUES ('boarding');
 SELECT stage FROM demo_stages;
 ```
 
+Don't compare an `ENUM` column in a `WHERE` yet: `stage = 'boarding'` finds nothing and `stage <> 'boarding'` matches every row. See the [known issues](../reference/limitations.md#known-issues).
+
 ## Array
 
 Read both **seat numbers** with one booking. The output <mark>[12, 14]</mark> keeps the selection order. Swap the numbers and compare. Use separate rows when seats need independent updates.
