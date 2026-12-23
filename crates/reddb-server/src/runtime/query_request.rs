@@ -872,7 +872,7 @@ impl RedDBRuntime {
 }
 
 /// The statement that the runtime executes for `sql`, with its CTEs inlined.
-fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
+pub(super) fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
     if super::impl_core::has_with_prefix(sql) {
         reddb_rql::parser::parse(sql)
             .ok()
