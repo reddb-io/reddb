@@ -444,6 +444,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Create the tables and indexes before the import.** If you already imported without
   them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
   it.
+- **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
+  v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
+  database, bring them back yourself before users can reach it. Follow
+  [these steps](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+
+  It also returns the default of a `DATE` column without quotes, as in
+  `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
+  `DEFAULT = '2025-01-01'`.
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
@@ -962,6 +970,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   doesn't set it.
 - **Priority queues ignore the priority.** Messages come in the order they arrived.
   For urgent messages, use [a second queue or `QUEUE LPUSH`](../data-models/queues.md#priority-queues).
+- **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
+  in v1.62.24). The change is stored, and there is no error:
+  - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
+  - an inserted graph node;
+  - `KV DELETE`.
+
+  Later `UPDATE` and `DELETE` statements on documents and graph nodes do send events. A
+  second `KV PUT` on the same key sends an `insert` event, although the key already
+  existed. Tables aren't affected.
+
+  Until this is fixed, let the program that inserts a document also put a message in the
+  queue:
+
+  ```sql
+  INSERT INTO people DOCUMENT VALUES ({"no": 1, "name": "Ada"});
+  QUEUE PUSH changes {"op": "insert", "collection": "people", "after": {"no": 1, "name": "Ada"}};
+  ```
+
+  These are two separate statements. If the second one fails, the document is stored
+  without a message. Your own message also has no `event_id`, so your reader can't use
+  that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an
   error. [Compare the counts](../query/events.md).
 - After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their

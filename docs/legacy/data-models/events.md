@@ -125,6 +125,11 @@ Consumers should order by `lsn` within a collection and deduplicate by
 
 ## Operations
 
+> [!WARNING]
+> **Some changes send no event yet:** an inserted document, an inserted graph node, and
+> `KV DELETE`. The change itself is stored. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 | Operation | Event behavior |
 |---|---|
 | `INSERT` | One `insert` event per inserted entity. |
