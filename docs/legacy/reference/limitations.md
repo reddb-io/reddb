@@ -41,15 +41,19 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
-- **A `BTREE` or `UNIQUE` index can miss rows that were written after
-  `CREATE INDEX`** (v1.60.6 to v1.62.23). There is no error, and a `DELETE` can
-  remove rows that it should keep: with an index on `users.state`,
+- **After `CREATE INDEX`, conditions on the indexed column can miss rows until
+  the server restarts** (`BTREE` and `UNIQUE`, v1.60.6 to v1.62.23). There is no
+  error, and a `DELETE` can remove rows that it should keep: with an index on
+  `users.state`,
   **`DELETE FROM files WHERE owner NOT IN (SELECT id FROM users WHERE state >= 1)`
   also deletes files of users with state 1 who were added after the index**,
   because the inner `SELECT` doesn't find them. An index on one column is
-  affected, from `CREATE INDEX` until the server restarts:
+  affected:
   - `<`, `>`, `>=`, `BETWEEN`, `IN` and `OR` on that column miss rows that were
     inserted or updated since `CREATE INDEX`, in `SELECT`, `UPDATE` and `DELETE`;
+  - they also miss older rows that are on disk but not in memory, as after a
+    restart or in a large table: in a test with 50,000 rows, `v >= 0` returned
+    5,000;
   - a `SELECT` can return a row by a value that it no longer has.
 
   The stored rows are right. So are `v = 10`, `HASH` indexes, primary keys and
