@@ -761,7 +761,21 @@ mod tests {
         };
         assert!(due());
         // As the changes of the primary arrive on a replica.
-        run(&runtime, "DELETE FROM t WHERE v = 1");
+        let store = db.store();
+        let mut old = Vec::new();
+        let manager = store.get_collection("t").expect("collection");
+        manager
+            .try_for_each_entity(usize::MAX, |row| {
+                let v = row.data.as_row().and_then(|row| row.get_field("v"));
+                if v == Some(&Value::Integer(1)) {
+                    old.push(row.id);
+                }
+                true
+            })
+            .expect("rows");
+        assert_eq!(old.len(), 1);
+        let deleted = runtime.delete_rows_of_chunks(&store, "t", old, now() / 1_000_000);
+        assert_eq!(deleted.expect("delete"), 1);
         save_marks(&db, "t", &[]).expect("clear");
         work(&runtime, now(), || chunks(&runtime) == 1);
         assert!(!due());
