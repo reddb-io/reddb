@@ -283,7 +283,7 @@ fn the_answer_and_the_status_say_what_is_deleted() {
     ] {
         run(&runtime, sql);
     }
-    assert_eq!(status_of(&runtime, "log"), day(3, "stored"));
+    assert_eq!(status_of(&runtime, "log"), day(3, "active"));
     assert_eq!(status_of(&runtime, "visits"), day(9, "active"));
     assert_eq!(status_of(&runtime, "samples"), day(30, "stored"));
     assert_eq!(status_of(&runtime, "news"), day(2, "active"));

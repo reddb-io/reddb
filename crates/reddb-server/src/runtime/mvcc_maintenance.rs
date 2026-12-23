@@ -102,6 +102,14 @@ impl RedDBRuntime {
         total_reclaimed
     }
 
+    /// The deletion of expired rows used up its share of the next checkpoint.
+    /// A table that gets no statements would never get one.
+    pub(super) fn deletion_waits_for_checkpoint(&self, collection: &str) {
+        if let Some(mut state) = self.inner.mvcc_maintenance.try_lock() {
+            state.waiting.get_or_insert_with(|| collection.to_string());
+        }
+    }
+
     /// Takes the checkpoint that reclaim of a large table waits for.
     ///
     /// Statements ask for one once they changed enough rows. A table that got
@@ -512,6 +520,60 @@ mod tests {
             record.get("s").unwrap().display_string(),
             (STATEMENTS * PER_STATEMENT).to_string()
         );
+    }
+
+    #[test]
+    fn a_large_deletion_of_expired_chunks_takes_the_checkpoints_it_waits_for() {
+        use crate::storage::unified::store::{
+            MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+        };
+        const EXPIRED: usize = 2 * MAINTENANCE_ROWS_PER_CHECKPOINT;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("expired.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE HYPERTABLE expired TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '2h'")
+            .unwrap();
+        let kept = MAINTENANCE_PACED_FROM_ROWS as usize + 1_232;
+        let now = crate::utils::now_unix_nanos();
+        for (count, time) in [(EXPIRED, now - 9 * 3_600_000_000_000), (kept, now)] {
+            for start in (0..count).step_by(512) {
+                let values = (start..count.min(start + 512))
+                    .map(|v| format!("({time}, {v})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!("INSERT INTO expired (ts, v) VALUES {values}"))
+                    .unwrap();
+            }
+        }
+        runtime.checkpoint().unwrap();
+
+        let left = || {
+            let count = runtime.execute_query("SELECT COUNT(*) AS n FROM expired");
+            count.unwrap().result.records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        // No statement changes the table from here on.
+        let started = Instant::now();
+        while left() != kept.to_string() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{} left",
+                left()
+            );
+            runtime.expire_chunks_tick_at(crate::utils::now_unix_millis());
+            runtime.inner.mvcc_maintenance.lock().next_checkpoint = None;
+            runtime.db().store().expire_heavy_sorted_cooldown_for_test();
+            runtime.checkpoint_for_waiting_reclaim();
+        }
     }
 
     /// Reclaim of a large table waits for a checkpoint once it used up its

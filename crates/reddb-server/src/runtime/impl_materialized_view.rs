@@ -434,6 +434,7 @@ impl RedDBRuntime {
             // checkpoint: see `maintenance_allowance`.
             let allowance = store.maintenance_allowance(name);
             if allowance == 0 {
+                self.deletion_waits_for_checkpoint(name);
                 continue;
             }
 

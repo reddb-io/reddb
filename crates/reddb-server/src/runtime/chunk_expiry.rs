@@ -487,6 +487,7 @@ impl RedDBRuntime {
             BATCH
         };
         if allowance == 0 {
+            self.deletion_waits_for_checkpoint(table);
             return Ok(false);
         }
 
