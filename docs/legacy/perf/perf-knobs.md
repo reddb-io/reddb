@@ -106,7 +106,7 @@ It also leaves the raw `perf.data` next to the SVG so you can re-run
 
 The bench load that drives the server during the 30-second `perf
 record` window comes from
-`/home/cyber/Work/reddb.io/rdb-benchmark` (separate repo). If the
+`rdb-benchmark` (separate repo). If the
 single bench-runner pass finishes before the 30-second window (small
 `--items`), open another terminal and re-run the bench loop until
 `perf record` exits — the recorder samples whatever the server is
