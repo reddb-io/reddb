@@ -408,10 +408,7 @@ pub fn fill_document_body_fields(
     };
     if let Some(fields) = &all {
         let mut text = String::new();
-        if reddb_types::document_body_codec::fields_to_json(fields)
-            .write_compact_to(&mut text)
-            .is_ok()
-        {
+        if reddb_types::document_body_codec::write_fields_text(fields, &mut text).is_ok() {
             record.set("body", Value::Json(text.into_bytes()));
         }
     }

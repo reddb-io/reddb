@@ -335,6 +335,9 @@ fn write_value_json(buf: &mut String, value: &Value) {
             buf.push('"');
         }
         Value::Json(bytes) => {
+            if let Some(text) = reddb_types::json_text::canonical(bytes) {
+                return buf.push_str(text);
+            }
             // A document body may be the native binary container (PRD-1398);
             // decode it to JSON for the gRPC wire.
             match crate::document_body::decode_container_to_json(bytes)

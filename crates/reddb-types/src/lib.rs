@@ -46,6 +46,7 @@ pub mod encoding;
 pub mod function_catalog;
 pub mod index_hint;
 pub mod json;
+pub mod json_text;
 pub mod key_dictionary;
 pub mod knowledge;
 pub mod numeric;

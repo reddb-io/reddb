@@ -25,7 +25,9 @@
 //! query path.  Behaviour cutover happens in a later PRD-1398 slice.
 
 use crate::json::{Map, Value as JsonValue};
+use crate::json_text;
 use crate::key_dictionary::KeyDictionary;
+use crate::serde_json::{write_i64, write_quoted_string};
 use crate::types::{read_varint, DataType, Value, ValueError};
 use crate::value_codec;
 
@@ -49,6 +51,36 @@ pub fn fields_to_json(fields: &[(String, Value)]) -> JsonValue {
         map.insert(key.clone(), json);
     }
     JsonValue::Object(map)
+}
+
+/// Write the text of [`fields_to_json`] without building its tree.
+pub fn write_fields_text<W: std::fmt::Write + ?Sized>(
+    fields: &[(String, Value)],
+    out: &mut W,
+) -> std::fmt::Result {
+    let mut sorted: Vec<&(String, Value)> = fields.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return fields_to_json(fields).write_compact_to(out);
+    }
+    out.write_char('{')?;
+    for (index, (name, value)) in sorted.into_iter().enumerate() {
+        if index > 0 {
+            out.write_char(',')?;
+        }
+        write_quoted_string(out, name)?;
+        out.write_char(':')?;
+        match value {
+            Value::Integer(n) => write_i64(out, *n)?,
+            Value::Text(text) => write_quoted_string(out, text)?,
+            Value::Json(bytes) => match json_text::canonical(bytes) {
+                Some(text) => out.write_str(text)?,
+                None => value.to_json().write_compact_to(out)?,
+            },
+            other => other.to_json().write_compact_to(out)?,
+        }
+    }
+    out.write_char('}')
 }
 
 /// Magic bytes at the start of every document body container.
@@ -858,6 +890,56 @@ mod tests {
                     assert_eq!(seen, names);
                 }
                 Err(_) => assert!(result.is_err(), "cut at {cut}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_of_the_fields_is_the_text_of_their_tree() {
+        let json = |text: &str| Value::Json(text.as_bytes().to_vec());
+        let mut nested = Vec::new();
+        encode(&[("z", &Value::Integer(1))], &mut nested).expect("encode");
+        let values = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(2.0),
+            Value::Float(0.1),
+            Value::Float(f64::NAN),
+            Value::Boolean(true),
+            Value::text(
+                "line
+\"quoted\" é",
+            ),
+            Value::Secret(vec![1, 2]),
+            Value::Uuid([7; 16]),
+            json(r#"{"a":[1,2.5],"b":"x"}"#),
+            json(r#"{"b": 1.0, "a": 2}"#),
+            json("broken"),
+            Value::Json(nested),
+            Value::Array(vec![Value::Integer(1), json(r#"{"b":1,"a":2}"#)]),
+        ];
+        let text = |fields: &[(String, Value)]| {
+            let mut out = String::new();
+            write_fields_text(fields, &mut out).map(|()| out)
+        };
+        let tree = |fields: &[(String, Value)]| {
+            let mut out = String::new();
+            fields_to_json(fields)
+                .write_compact_to(&mut out)
+                .map(|()| out)
+        };
+        assert_eq!(text(&[]).as_deref(), Ok("{}"));
+        for (i, first) in values.iter().enumerate() {
+            for second in &values {
+                for names in [("b", "a"), ("a", "b"), ("a", "a"), ("\"", "é")] {
+                    let fields = [
+                        (names.0.to_string(), first.clone()),
+                        (names.1.to_string(), second.clone()),
+                        (format!("c{i}"), Value::Null),
+                    ];
+                    assert_eq!(text(&fields), tree(&fields), "{fields:?}");
+                }
             }
         }
     }
