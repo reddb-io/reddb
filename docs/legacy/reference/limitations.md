@@ -796,6 +796,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     WHERE docs.body.deep.org NOT IN ('globex', 'umbra'))
   ```
 
+  From v1.62.24, an `UPDATE` with the first subquery changes every such document too. Up to
+  v1.62.23, it changes nothing.
+
   `JSON` columns in tables have the same problem in a `JOIN`. Write only the table name or
   alias there, without `body.`: `orders.info.city`.
 
@@ -830,6 +833,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     JOIN stores t ON t.id = s.store_id
     WHERE d.body.deep.org NOT IN ('globex', 'umbra'))
   ```
+
+  From v1.62.24, an `UPDATE` with this subquery changes every such document too. Up to
+  v1.62.23, it changes nothing.
 
   **Take the field out of the object before the `JOIN`:**
 
