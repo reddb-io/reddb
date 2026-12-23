@@ -35,6 +35,10 @@ The primary should always expose gRPC because replica streaming depends on it.
 
 ## 2. Start the replica
 
+If your primary already has several MB of rows, both servers need a setting and enough free
+memory. First read
+[Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
 In another terminal:
 
 ```bash

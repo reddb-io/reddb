@@ -39,6 +39,22 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Bulk insert > 100K entities | Use bulk endpoints, not individual inserts |
 | WAL accumulation | Force periodic checkpoints in long-running servers |
 
+## Size of a statement
+
+One SQL statement can have at most 8,192 words, values and punctuation marks. A longer
+one fails with `parser token limit exceeded` and changes nothing. In v1.62.23,
+`IN (...)` with 4,000 values worked, and with 4,200 it didn't. You can split a long
+`IN` list into several statements.
+
+**Don't split a `NOT IN` list into several `DELETE`s or `UPDATE`s.** Each one also changes
+the rows that only the other lists name. `DELETE ... WHERE id NOT IN (1, 2)` followed by
+`DELETE ... WHERE id NOT IN (3, 4)` deletes every row. Read the IDs first, choose the rows
+to delete in your application, and use `IN` with those.
+
+An `INSERT` with three columns works up to about 1,000 rows between `BEGIN` and `COMMIT`.
+Without `BEGIN`, 10,000 rows in one `INSERT` worked. See also
+[the limits of the parser](../security/parser-limits.md).
+
 ## Known Issues
 
 **Before a `DELETE` or `UPDATE` with a condition from this list, choose the rows by
@@ -124,6 +140,33 @@ when `id` has a `BTREE` or `UNIQUE` index.
   If you already wrote rows, restart now. That corrects the answers for them too. For up
   to 30 seconds after the restart, an identical query can still repeat its old answer.
 
+- **`AS OF` is ignored inside a subquery or a `WITH` query, so a `DELETE` can remove
+  rows that it should keep** (measured in v1.62.23, not fixed in v1.62.24). The inner
+  query reads the current rows, and there is no error. This statement should delete only
+  rows that existed at the tag `v1`, but it also deletes rows that were added later:
+
+  ```sql
+  DELETE FROM users WHERE id IN (SELECT id FROM users AS OF TAG 'v1');
+  ```
+
+  With `NOT IN`, it deletes nothing. An `UPDATE` is affected too: in v1.62.23, it changed
+  every row with `NOT IN`, and none with `IN`. In the same way,
+  `SELECT email FROM (SELECT email FROM users AS OF TAG 'v1') u` returns the current
+  values, and so does `AS OF` in a subquery in the select list.
+
+  **Use `AS OF` only in a query that reads one table directly.** To change or delete rows,
+  read the old values first, and write them into a second statement:
+
+  ```sql
+  SELECT id FROM users AS OF TAG 'v1';     -- returns 1 and 3
+  DELETE FROM users WHERE id IN (1, 3);
+  ```
+
+  A long list can be [too long for one statement](#size-of-a-statement). Don't split a
+  `NOT IN` list: each part would delete the rows of the other parts.
+
+  In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
+  error too, and inserts nothing.
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
@@ -223,6 +266,48 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `SHOW CONFIG` shows the saved value, not the active mode. The option of a table,
   `WITH (durability = '...')`, is separate.
+- **A primary can stop answering when several clients write at the same time** (measured
+  in v1.62.23). This affects a server started with `--role primary`, with or without a
+  replica, when two or more clients mix `INSERT`, `UPDATE` and `DELETE`. Usually after
+  about 2,000 writes since the start, almost every request ends with a `503` after 30
+  seconds, and the primary doesn't recover by itself. With four clients this happened in
+  every run, and with two clients in two of three.
+
+  A standalone server didn't have this problem. Neither did a primary with one client,
+  or with only one kind of write at a time.
+
+  **Stop the process and start it again.** After 9 of 9 restarts, no confirmed write was
+  missing or wrong. With the same load it stops again, so **send all writes from one
+  client** until the fix.
+
+  **To notice it, check `/health/ready`, not `/health/live`.** `/health/live` still
+  answers `200`. `/health/ready` answers `503`, but only after requests have timed out.
+- **With the default settings, a new replica only starts while the primary is small**
+  (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
+  10 MB or more it stopped with
+  `encoded message length too large: found … bytes, the limit is: 33554432 bytes`.
+  This also affects a replica that you build again with an empty folder.
+
+  **With up to 700 MB of rows,** set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the
+  primary and on the new replica, and restart the primary once before you start the
+  replica. While the primary sends the copy, it needs free memory of about 11 times the
+  size of the rows. If it doesn't have that much, the operating system can stop it. See
+  [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
+  **With more than 700 MB of rows,** we don't advise building a new replica until this is
+  fixed. With 1 GB it failed in 2 of 2 tries, also with this setting.
+- **Don't copy the primary's data folder to make a replica** (measured in v1.62.23). Rows
+  that were deleted can come back on it, without an error. Start a new replica with an
+  empty folder instead. This is only about replicas: a
+  [stopped copy](../operations/backup.md) is still the right backup of a single server.
+- **On a replica, a read of a large table can miss a few rows while `UPDATE`s arrive from
+  the primary** (measured in v1.62.23, not fixed in v1.62.24). In a table with 100,000
+  rows, 3 of 30 reads missed one to four rows, without an error. The table itself was
+  complete, and a later read showed all rows. `COUNT(*)` was right every time.
+
+  We didn't see this with 200 or 5,000 rows, and never on a primary or a standalone
+  server. **Read from the primary when every row matters,** for example for an export or
+  for bills.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
@@ -354,6 +439,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     5,000;
   - a `SELECT` can return a row by a value that it no longer has.
 
+  In our tests on v1.62.23, a primary and folders from v1.60.4 didn't have this problem.
+  The query in the next entry shows whether your database can have it.
+
   The stored rows are right. So are `v = 10`, `HASH` indexes, primary keys and
   indexes on two columns, and `UNIQUE` still refuses duplicates. Creating the index
   after the rows doesn't help, because later rows are still missed. Until the fix,
@@ -361,6 +449,79 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - restart the server after every `CREATE INDEX`;
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
+- **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
+  v1.62.23, not fixed in v1.62.24). This query returns `1` if your database is affected,
+  and `0` if not:
+
+  ```sql
+  SELECT value FROM red.stats
+  WHERE collection = 'red.memory_budget' AND metric = 'bounded_disk_residency';
+  ```
+
+  It works over HTTP and the PostgreSQL port. If your server requires a login, run it as
+  the first administrator; in our test, other users got an error.
+
+  **Affected are standalone databases that v1.60.6 or later created,** and older ones that
+  were opened with `--bounded-disk-residency`. Folders from v1.52.0 and v1.60.4 stayed
+  fast after an upgrade to v1.62.23, and so did a primary.
+
+  Once the table is on disk, each new row reads the whole table. With about 39,000 rows,
+  an `INSERT` of 500 rows took more than 20 seconds. In a table with a million rows, an
+  `INSERT` of one row takes about 1.5 seconds, so smaller `INSERT`s don't solve it. A
+  `PRIMARY KEY` column isn't affected, but other `UNIQUE` columns in the same table are.
+
+  After 30 seconds, an HTTP client gets `request deadline expired during engine execution`.
+  **The server continues, and all rows can still be saved.** Check whether they are there
+  before you send them again.
+
+  **Create a `HASH` index on the column:**
+
+  ```sql
+  CREATE UNIQUE INDEX users_email ON users (email) USING HASH;
+  ```
+
+  This also works for a table that is already slow, without a restart. In our tests,
+  `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
+  out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
+- **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
+  the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
+  error, and `ON CONFLICT` then stores a second row or document. This affects document
+  fields, and table columns that were created with quotes, such as `"key"`.
+
+  Affected names, as far as we tested: `k`, `key`, `mode`, `level`, `priority`, `text`,
+  `data`, `path`, `format` and `order`. These work: `type`, `name`, `email`, `status` and
+  `user`.
+
+  **Write the name in quotes when you create the index:**
+
+  ```sql
+  CREATE UNIQUE INDEX tokens_key ON tokens ("key") USING HASH;
+  ```
+
+  If you already have an index made without quotes:
+
+  1. Look for duplicates:
+     `SELECT key, COUNT(*) AS n FROM tokens GROUP BY key HAVING COUNT(*) > 1`.
+  2. Remove the rows or documents that you don't want to keep.
+  3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
+     quotes. While there are duplicates, this gives an error that names two of the rows.
+- **`red restore` reports success when the tables don't exist, but the new tables have
+  no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
+  have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
+  types. They accept duplicates, compare dates as text, and `SUM` on a `DECIMAL` column
+  returns `NULL`.
+
+  **Create the tables and indexes before the import.** If you already imported without
+  them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
+  it.
+- **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
+  v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
+  database, bring them back yourself before users can reach it. Follow
+  [these steps](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+
+  It also returns the default of a `DATE` column without quotes, as in
+  `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
+  `DEFAULT = '2025-01-01'`.
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
@@ -476,6 +637,32 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
     `DECIMAL`, `NUMERIC` and `MONEY` are right.
   - A window function with `ORDER BY` on a `MONEY` column doesn't sort it.
+- **A `DELETE` can remove every document when its condition uses a field inside an
+  object. The documents are lost** (measured in v1.62.23). In a document collection,
+  `DELETE` and `UPDATE` read such a field as empty, but `SELECT` reads it correctly. For
+  documents like `{"deep": {"org": "globex"}}`, this statement deletes **all** documents,
+  also those of `globex` and `umbra`:
+
+  ```sql
+  DELETE FROM docs WHERE deep.org NOT IN ('globex', 'umbra');
+  ```
+
+  `NOT (deep.org = 'globex')`, `NOT LIKE` and `IS NULL` do the same, and an `UPDATE` with
+  these conditions changes every document. With `=`, `<>`, `IN`, `LIKE` and `IS NOT NULL`,
+  nothing is deleted or changed, and there is no error.
+
+  **Write `body.` in front of the field:**
+
+  ```sql
+  DELETE FROM docs WHERE body.deep.org NOT IN ('globex', 'umbra');
+  ```
+
+  Use this form only if your documents don't have their own field called `body`.
+
+  In our tests, `SELECT`, `UPDATE` and `DELETE` then used the right documents with all of
+  these conditions. **Running a `SELECT` with `deep.org` first is not a safe check:** it
+  shows the right documents, and the `DELETE` still removes all of them. Fields at the
+  top level of a document aren't affected, and neither are JSON columns in tables.
 - **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
   `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
   subquery never runs, and there is no error. This statement deletes every user with
@@ -682,6 +869,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - `NOT (stauts = ...)`, and `NOT` with `>`, `IN` or `BETWEEN`;
   - the same conditions after `AND`, such as `id > 0 AND stauts NOT IN (...)`.
 
+  It also happens inside a subquery. This statement deletes every user (measured in
+  v1.62.23), because the subquery finds nothing:
+
+  ```sql
+  DELETE FROM users WHERE NOT (id IN (SELECT user_id FROM orders WHERE stauts = 'open'));
+  ```
+
   `stauts = ...` and `stauts <> ...` match no row. `SELECT id, stauts` shows `NULL`
   without an error, so a column that is `NULL` in every row can be a wrong name.
   Until the fix, check the names in a `DELETE` or `UPDATE` against the table.
@@ -765,12 +959,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   After the `UPDATE`, queries no longer show the values, but they can stay in the
-  database file until the `VACUUM`. Two places still keep them:
+  database file until the `VACUUM`. Some values can stay in the file after that too, so
+  treat the folder and its backups as still containing them. Two places still keep them:
   - **Backups** from before. Delete those yourself.
   - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
-    they stay in the file, also after `VACUUM FULL` and `red compact`. To remove
-    them, run `ALTER TABLE users SET VERSIONED = false` before the steps above.
-    **The table then loses its history.**
+    they stay in the file, also after `VACUUM FULL` and `red compact`. To hide them
+    from `AS OF`, run `ALTER TABLE users SET VERSIONED = false` before the steps above.
+    `AS OF` then gives an error for this table. **This doesn't delete the history: if
+    you turn `VERSIONED` on again, `AS OF` can show the old values again** (measured in
+    v1.62.23, not fixed in v1.62.24). We have no tested way to delete them.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
@@ -843,6 +1040,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   doesn't set it.
 - **Priority queues ignore the priority.** Messages come in the order they arrived.
   For urgent messages, use [a second queue or `QUEUE LPUSH`](../data-models/queues.md#priority-queues).
+- **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
+  in v1.62.24). The change is stored, and there is no error:
+  - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
+  - an inserted graph node;
+  - `KV DELETE`.
+
+  Later `UPDATE` and `DELETE` statements on documents and graph nodes do send events. A
+  second `KV PUT` on the same key sends an `insert` event, although the key already
+  existed. Tables aren't affected.
+
+  Until this is fixed, let the program that inserts a document also put a message in the
+  queue:
+
+  ```sql
+  INSERT INTO people DOCUMENT VALUES ({"no": 1, "name": "Ada"});
+  QUEUE PUSH changes {"op": "insert", "collection": "people", "after": {"no": 1, "name": "Ada"}};
+  ```
+
+  These are two separate statements. If the second one fails, the document is stored
+  without a message. Your own message also has no `event_id`, so your reader can't use
+  that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an
   error. [Compare the counts](../query/events.md).
 - After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their

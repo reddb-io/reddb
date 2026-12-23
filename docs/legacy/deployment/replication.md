@@ -32,6 +32,58 @@ red server \
   --http-bind 0.0.0.0:5000
 ```
 
+### Before you start a new replica
+
+**Only do this with up to 700 MB of rows on the primary.** With more rows, we don't
+advise building a new replica until this is fixed.
+
+To estimate the size, multiply the number of rows by the usual size of the values in one
+row. All rows in our tests had about 1,000 characters. We didn't test many small rows, and
+the limit can be lower with them.
+
+> **Don't copy the primary's data folder to make a replica.** Rows that were deleted can
+> come back on it, without an error. This is only about replicas: a
+> [stopped copy](../operations/backup.md) is still the right backup of a single server.
+
+**Check the free memory first.** While the primary sends the copy, it needs about 11
+times the size of the rows. If it doesn't have that much free memory, the operating
+system can stop it. We measured this with v1.62.23 on Windows, with both servers on one
+computer:
+
+| Rows | Time | Peak memory, primary | Peak memory, new replica |
+|------|------|----------------------|--------------------------|
+| 200 MB | 19 s | 2.3 GB | 1.5 GB |
+| 400 MB | 26 s | 4.5 GB | 2.4 GB |
+| 700 MB | 46 s | 7.5 GB | 4.2 GB |
+| 900 MB | 77 s | 9.7 GB | 5.1 GB |
+
+**Then set this on the primary and on the new replica:**
+
+```bash
+REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000
+```
+
+If the primary is already running, restart it once with this setting. Then start the
+replica.
+
+A new replica gets the whole database from the primary in one message. By default, a
+message can have 32 MiB. This message is about twice as large as the data. Don't go by
+the size of `data.rdb`: the newest rows can still be in the files next to it.
+
+Without the setting, a new replica of v1.62.23 started with up to 8 MB of rows on the
+primary. With 10 MB or more, it stopped with this error:
+
+```text
+encoded message length too large: found … bytes, the limit is: 33554432 bytes
+```
+
+**Both servers need the setting.** If only the primary has it, the replica stops with
+`decoded message length too large`.
+
+With the setting, it worked in our tests with up to 900 MB of rows. With 1 GB it failed in
+2 of 2 tries, with `h2 protocol error: error reading a body from connection`. The setting
+also raises the limit for [a single row or document](#binary-wal-data-plane).
+
 ### Replica
 
 ```bash
