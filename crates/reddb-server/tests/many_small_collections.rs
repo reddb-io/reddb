@@ -82,6 +82,9 @@ fn verify_healthy(runtime: &RedDBRuntime) {
 }
 
 fn close_and_scrub(runtime: RedDBRuntime, path: &Path) {
+    // The last checkpoint of a shutdown keeps vector inserts in the log, which the
+    // scrub refuses. An ordinary checkpoint first writes them elsewhere.
+    runtime.checkpoint().expect("checkpoint");
     let report = runtime.graceful_shutdown(false).expect("shutdown");
     assert!(report.final_checkpoint, "the last checkpoint did not run");
     drop(runtime);
