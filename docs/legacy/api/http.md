@@ -1119,13 +1119,16 @@ curl http://127.0.0.1:5000/recovery/restore-points
 You can enable and tune backups and CDC through the runtime configuration endpoint:
 
 ```bash
-# Enable scheduled backups
+# Enable one online backup a day. Restart the server after this.
 curl -X PUT localhost:5000/config/backup.enabled -d '{"value": true}'
-curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 3600}'
+curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 
 # CDC is enabled by default
 curl localhost:5000/config/cdc
 ```
+
+The server never removes old backups, and each one is a full copy. See
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 The log archive doesn't let you restore to a chosen time yet. You can only go
 back to the moment of a backup.

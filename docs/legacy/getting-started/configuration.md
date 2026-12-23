@@ -552,7 +552,9 @@ the way to change it.
 ### Backup & Recovery (`backup.*`, `wal.*`, `cdc.*`)
 
 Scheduled backups are [online backups](../operations/backup.md#online-backup).
-They only work for a database in a single file without a vault.
+They only work for a database in a single file without a vault. Set `backup.enabled` and
+`backup.interval_secs` with `PUT /config`, then restart the server. See
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 | Key | Default | Description |
 |:----|:--------|:------------|

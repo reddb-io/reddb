@@ -377,7 +377,7 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 | Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). Investigate primary integrity. |
 | Replica `apply_health == stalled_gap` | Replica is behind the primary's oldest available WAL. | Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). |
 | `429 rate limited` from `/admin/*` | Per-caller quota exhausted. | Inspect `reddb_quota_rejected_total{principal=…}`; raise `RED_MAX_QPS_PER_CALLER` or shed load. |
-| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Increase `RED_BACKUP_INTERVAL_SECS` so snapshots are fresher → fewer WAL segments to replay. |
+| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Make [online backups](backup.md#make-online-backups-regularly) more often, so that fewer WAL segments are replayed. `RED_BACKUP_INTERVAL_SECS` has no effect. |
 
 ---
 

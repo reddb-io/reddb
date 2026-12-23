@@ -18,6 +18,12 @@ below.
 > With our Docker image, the wrong folder is on the data volume.
 > [Check your online backups](#check-where-your-online-backups-are) now.
 
+> [!WARNING]
+> **`RED_BACKUP_INTERVAL_SECS` has no effect.** If you relied on it, you have no regular
+> backups. Check the date of your newest `.snapshot` file, and
+> [turn on regular online backups](#make-online-backups-regularly) or copy the stopped server
+> regularly.
+
 ## Make a backup
 
 ### With systemd or a plain binary
@@ -183,6 +189,38 @@ This concerns every server with `RED_BACKEND=fs` or `nfs` and an absolute `RED_F
 6. Make a backup, and check that a new file is in
    `/mnt/backups/reddb/clusters/dev/snapshots`. Delete the files in the start folder only
    after that.
+
+### Make online backups regularly
+
+The server can repeat the online backup by itself, but only in a setup where an online backup
+works. **First make one with `POST /admin/backup` and check where it is.** Then turn on one
+backup a day (86400 seconds):
+
+```bash
+curl -X PUT http://127.0.0.1:5000/config/backup.enabled -d '{"value": true}'
+curl -X PUT http://127.0.0.1:5000/config/backup.interval_secs -d '{"value": 86400}'
+```
+
+**Restart the server after that.** The settings have no effect before. Then
+`curl http://127.0.0.1:5000/backup/status` must show `"running":true` and
+`"interval_secs":86400`.
+
+- **The first backup is made one whole interval after the start.** Each restart begins the
+  wait again. A server that restarts every night never makes a daily backup this way: call
+  `POST /admin/backup` from your own job instead.
+- **Watch `total_failures` in `/backup/status`.** A failed backup is counted there, and the
+  server tries again only after the next interval.
+- **The server never removes old backups, and each one is a full copy.** They fill the disk if
+  you don't delete them. Use your own daily job. This one keeps the newest 14:
+
+  ```bash
+  cd /mnt/backups/reddb/clusters/dev/snapshots &&
+    ls -t *.snapshot | tail -n +15 |
+    while read -r f; do rm -- "$f" "$f.manifest.json"; done
+  ```
+
+The environment variable `RED_BACKUP_INTERVAL_SECS` has no effect.
+`SET CONFIG backup.interval_secs` doesn't change the interval either: use `PUT /config`.
 
 ### Restore an online backup
 

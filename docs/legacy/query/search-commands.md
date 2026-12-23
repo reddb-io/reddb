@@ -378,7 +378,8 @@ curl -X POST http://127.0.0.1:5000/ai/credentials \
 
 ## SET CONFIG / SHOW CONFIG
 
-Manage runtime configuration directly from the query engine. Changes take effect immediately without restart.
+Manage runtime configuration directly from the query engine. Most changes take effect without a restart. Scheduled backups need one: see
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 ### SET CONFIG
 
@@ -388,7 +389,6 @@ SET CONFIG ai.default.provider = 'groq'
 SET CONFIG ai.default.model = 'llama-3.3-70b-versatile'
 SET CONFIG storage.hnsw.ef_search = 100
 SET CONFIG search.rag.graph_depth = 3
-SET CONFIG backup.enabled = true
 ```
 
 ### SHOW CONFIG

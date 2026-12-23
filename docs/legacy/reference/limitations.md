@@ -1237,6 +1237,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   folder to a safe place and set `REDDB_LOCAL_BACKEND_ROOT=/`. Windows paths with a drive
   letter aren't affected. See
   [Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
+- **You have no regular backups if you relied on `RED_BACKUP_INTERVAL_SECS`** (not new:
+  measured in v1.62.23 and v1.62.24). This variable has no effect, although several of our
+  examples used it. Check the date of your newest `.snapshot` file. Where an online backup
+  works, [turn on regular backups with two settings](../operations/backup.md#make-online-backups-regularly).
+  Everywhere else, copy the stopped server regularly. The server never removes old online
+  backups, and each one is a full copy, so delete old ones yourself before they fill the disk.
 - Use a [stopped copy of the whole data folder](../operations/backup.md) as your
   backup, never only the `.rdb` file: such a copy can open without an error and
   have fewer rows. Online backup works only for a single file without a vault,
