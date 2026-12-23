@@ -1,0 +1,4 @@
+tracepoint:sched:sched_switch /pid == PID/ { @off[tid] = nsecs; @state[tid] = args->prev_state; }
+tracepoint:sched:sched_wakeup /args->pid > 0 && @off[args->pid]/ { @woken[args->pid] = nsecs; @by[args->pid] = tid; }
+kprobe:finish_task_switch* /pid == PID && @off[tid]/ { $d = nsecs - @off[tid]; @n[comm, tid, @state[tid], ustack(16)] = count(); @ns[comm, tid, @state[tid], ustack(16)] = sum($d); if (@woken[tid] > @off[tid]) { @late[comm, tid] = sum(nsecs - @woken[tid]); @waker[comm, tid, @by[tid]] = count(); } delete(@off[tid]); }
+END { clear(@off); clear(@state); clear(@woken); clear(@by); }

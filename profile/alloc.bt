@@ -1,0 +1,3 @@
+uprobe:RED:mi_malloc, uprobe:RED:mi_malloc_aligned, uprobe:RED:mi_zalloc_aligned, uprobe:RED:mi_zalloc /pid == PID/ { @calls[probe] = count(); @bytes[probe] = sum(arg0); @n[usym(*(uint64 *)reg("sp")), ustack(14)] = count(); @b[usym(*(uint64 *)reg("sp")), ustack(14)] = sum(arg0); @size = hist(arg0); @by_thread[comm, tid] = count(); }
+uprobe:RED:mi_realloc_aligned, uprobe:RED:mi_realloc /pid == PID/ { @calls[probe] = count(); @bytes[probe] = sum(arg1); @rn[usym(*(uint64 *)reg("sp")), ustack(14)] = count(); @rb[usym(*(uint64 *)reg("sp")), ustack(14)] = sum(arg1); }
+uprobe:RED:mi_free /pid == PID/ { @calls[probe] = count(); }
