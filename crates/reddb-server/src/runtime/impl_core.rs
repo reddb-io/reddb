@@ -2191,11 +2191,8 @@ impl RedDBRuntime {
                                 self.finalize_pending_kv_watch_events(conn_id);
                                 self.finalize_pending_queue_wakes(conn_id);
                                 self.release_pending_claim_locks(conn_id);
-                                self.recover_transactional_replication().map_err(|error| {
-                                    RedDBError::Internal(format!(
-                                        "commit is locally durable; replication publication is pending: {error}"
-                                    ))
-                                })?;
+                                self.recover_transactional_replication()
+                                    .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 if had_writes {
                                     let pace_scope =
