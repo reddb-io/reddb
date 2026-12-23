@@ -97,6 +97,29 @@ fn reads_text(target: DataType) -> bool {
             | DataType::Subnet
             | DataType::Latitude
             | DataType::Longitude
+            | DataType::Boolean
+            | DataType::Uuid
+            | DataType::Blob
+            | DataType::Color
+            | DataType::ColorAlpha
+    )
+}
+
+/// Whether a column of this type holds text in one spelling, such as `br` as
+/// `BR`. Any other text can still be compared with it, as in `email < 'm'`.
+fn has_one_spelling(target: DataType) -> bool {
+    matches!(
+        target,
+        DataType::Email
+            | DataType::Url
+            | DataType::MacAddr
+            | DataType::GeoPoint
+            | DataType::Country2
+            | DataType::Country3
+            | DataType::Lang2
+            | DataType::Lang5
+            | DataType::Currency
+            | DataType::AssetCode
     )
 }
 
@@ -106,6 +129,9 @@ fn reads_text(target: DataType) -> bool {
 ///
 /// Text without a time zone is UTC, and a date alone is its midnight.
 pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
+    if target == DataType::Blob || has_one_spelling(target) {
+        return crate::coerce::coerce(text, target, None).ok();
+    }
     if !reads_text(target) {
         return None;
     }
@@ -129,10 +155,92 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
     }
 }
 
-/// Whether a comparison of a column of this type with this text has no answer.
-pub fn is_unreadable_text(text: &str, target: DataType) -> bool {
-    // `10:00:00.5` is no TIME, but its text sorts among the others.
-    target != DataType::Time && reads_text(target) && text_as_type(text, target).is_none()
+/// Whether a comparison of a column of this type with this literal has no
+/// answer: `created < 'yesterday'`, or a MONEY next to a number without a
+/// currency.
+pub fn is_unreadable(literal: &Value, target: DataType) -> bool {
+    match literal {
+        // `10:00:00.5` is no TIME, but its text sorts among the others.
+        Value::Text(text) => {
+            target != DataType::Time && reads_text(target) && text_as_type(text, target).is_none()
+        }
+        number => {
+            let compares_with_numbers = matches!(
+                target,
+                DataType::Integer
+                    | DataType::UnsignedInteger
+                    | DataType::BigInt
+                    | DataType::Float
+                    | DataType::Decimal
+                    | DataType::DecimalText
+                    | DataType::Date
+                    | DataType::Timestamp
+                    | DataType::TimestampMs
+                    | DataType::Duration
+                    | DataType::Port
+                    | DataType::Latitude
+                    | DataType::Longitude
+            );
+            !compares_with_numbers
+                && reads_text(target)
+                && numeric_value_text(number)
+                    .is_some_and(|number| text_as_type(&number, target).is_none())
+        }
+    }
+}
+
+/// A number next to a column of this type, as a value of the type.
+pub fn number_as_type(number: &Value, target: DataType) -> Option<Value> {
+    if number.data_type() == target {
+        return None;
+    }
+    match (target, number) {
+        (DataType::BigInt, Value::Integer(number)) => Some(Value::BigInt(*number)),
+        // Dates and times need the unit of the number, see `number_as_moment`.
+        (DataType::Date | DataType::Timestamp | DataType::TimestampMs, _) => None,
+        // Text next to a decimal is read as one, see `compare_by_type`.
+        (DataType::Text, Value::Decimal(_) | Value::DecimalText(_)) => None,
+        (DataType::Text, _) => numeric_value_text(number).map(Value::text),
+        _ => text_as_type(&numeric_value_text(number)?, target),
+    }
+}
+
+/// A whole number next to a column of moments, as a value that is equal to the
+/// same rows. Its size tells the unit, see `nanoseconds`.
+pub fn number_as_moment(number: i64, target: DataType) -> Option<Value> {
+    let unit = unit_of_size(number.unsigned_abs());
+    match target {
+        DataType::Timestamp => Some(Value::Timestamp(number)),
+        DataType::TimestampMs if unit == MILLISECOND => Some(Value::TimestampMs(number)),
+        // Only each row can tell the unit. A decimal has no key in an index, so
+        // every row is read.
+        DataType::TimestampMs => Some(Value::DecimalText(number.to_string())),
+        DataType::Date => {
+            let moment = nanoseconds(&Value::Integer(number), &Value::Date(0))?;
+            (moment % DAY == 0)
+                .then(|| i32::try_from(moment / DAY).ok().map(Value::Date))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// A number that equal values share, for a join of two columns with different
+/// types: the value of a number, or the time of a moment. `target` is the type
+/// that text is read as. The caller still compares the values themselves.
+pub fn shared_number(value: &Value, target: DataType) -> Option<f64> {
+    let typed = match value {
+        Value::Text(text) => Some(text_as_type(text, target)?),
+        _ => None,
+    };
+    let value = typed.as_ref().unwrap_or(value);
+    let other = match target {
+        DataType::Date => Value::Date(0),
+        DataType::Timestamp => Value::Timestamp(0),
+        DataType::TimestampMs => Value::TimestampMs(0),
+        _ => return numeric_value_text(value)?.parse().ok(),
+    };
+    nanoseconds(value, &other).map(|moment| moment as f64)
 }
 
 const DAY_MS: i64 = 86_400_000;
@@ -165,7 +273,11 @@ fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
     if !reads_text(target)
         || matches!(
             target,
-            DataType::Integer | DataType::UnsignedInteger | DataType::BigInt | DataType::Float
+            DataType::Integer
+                | DataType::UnsignedInteger
+                | DataType::BigInt
+                | DataType::Float
+                | DataType::Boolean
         )
     {
         return None;
@@ -199,6 +311,11 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         (Value::Semver(left), Value::Semver(right)) => left.cmp(right),
         (Value::Phone(left), Value::Phone(right)) => left.cmp(right),
         (Value::Port(left), Value::Port(right)) => left.cmp(right),
+        (Value::Blob(left), Value::Blob(right)) => left.cmp(right),
+        (Value::Color(left), Value::Color(right)) => left.cmp(right),
+        (Value::ColorAlpha(left), Value::ColorAlpha(right)) => left.cmp(right),
+        // The order in which the type lists its values.
+        (Value::EnumValue(left), Value::EnumValue(right)) => left.cmp(right),
         (Value::Latitude(left), Value::Latitude(right))
         | (Value::Longitude(left), Value::Longitude(right)) => left.cmp(right),
         (Value::Ipv4(left), Value::Ipv4(right)) => left.cmp(right),
@@ -213,9 +330,25 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         (Value::Subnet(left, left_mask), Value::Subnet(right, right_mask)) => {
             (left, left_mask).cmp(&(right, right_mask))
         }
-        _ => return compare_moments(left, right).or_else(|| compare_numbers(left, right)),
+        _ => {
+            return compare_moments(left, right)
+                .or_else(|| compare_numbers(left, right))
+                .or_else(|| compare_with_number(left, right));
+        }
     };
     Some(Some(order))
+}
+
+/// A number next to a type without numbers reads like the same text: `USD 5`
+/// has no order next to `7`.
+fn compare_with_number(left: &Value, right: &Value) -> Option<Option<Ordering>> {
+    match (numeric_value_text(left), numeric_value_text(right)) {
+        (None, Some(number)) => compare_with_text(left, &number),
+        (Some(number), None) => {
+            compare_with_text(right, &number).map(|order| order.map(Ordering::reverse))
+        }
+        _ => None,
+    }
 }
 
 fn compare_moments(left: &Value, right: &Value) -> Option<Option<Ordering>> {
@@ -233,34 +366,60 @@ fn compare_moments(left: &Value, right: &Value) -> Option<Option<Ordering>> {
     ))
 }
 
+const MILLISECOND: i128 = 1_000_000;
+const SECOND: i128 = 1_000 * MILLISECOND;
+const DAY: i128 = 86_400 * SECOND;
+
+/// The unit of a time since 1970 that is written as a plain number: seconds up
+/// to the year 2286, milliseconds from April 1970 to the year 11476, and
+/// microseconds and nanoseconds from 1979.
+fn unit_of_size(size: u64) -> i128 {
+    match size {
+        0..=9_999_999_999 => SECOND,
+        0..=299_999_999_999_999 => MILLISECOND,
+        0..=299_999_999_999_999_999 => 1_000,
+        _ => 1,
+    }
+}
+
 /// Nanoseconds since 1970 of a moment, or of a number next to one.
 ///
 /// A number has no unit. Next to a TIMESTAMP it is seconds. Next to the others
 /// its size tells the unit, as it did while both were compared as text:
 /// `created_at > NOW()` works with seconds, milliseconds and nanoseconds.
 fn nanoseconds(value: &Value, other: &Value) -> Option<i128> {
-    const SECOND: i128 = 1_000_000_000;
-    let number = match value {
+    let (number, literal) = match value {
         Value::Timestamp(seconds) => return Some(i128::from(*seconds) * SECOND),
-        Value::TimestampMs(ms) => return Some(i128::from(*ms) * 1_000_000),
-        Value::Date(days) => return Some(i128::from(*days) * 86_400 * SECOND),
-        Value::Integer(number) | Value::BigInt(number) => i128::from(*number),
-        Value::UnsignedInteger(number) => i128::from(*number),
+        Value::TimestampMs(ms) => return Some(i128::from(*ms) * MILLISECOND),
+        Value::Date(days) => return Some(i128::from(*days) * DAY),
+        Value::Integer(number) | Value::BigInt(number) => (i128::from(*number), false),
+        Value::UnsignedInteger(number) => (i128::from(*number), false),
+        // `number_as_moment` marks the numbers of a statement like this.
+        Value::DecimalText(number) => (i128::from(number.parse::<i64>().ok()?), true),
+        Value::Float(number) if number.is_finite() => {
+            let unit = unit_next_to(other, number.abs() as u64, false);
+            return Some((number * unit as f64) as i128);
+        }
         _ => return None,
     };
-    let unit = match (other, number.unsigned_abs()) {
-        (Value::Timestamp(_), _) => SECOND,
-        (Value::Date(_), 0..=9_999_999) => 86_400 * SECOND,
-        // Seconds stored in a column of milliseconds, next to seconds.
-        (Value::TimestampMs(ms), 0..=99_999_999_999) if ms.unsigned_abs() < 10_000_000_000 => {
-            1_000_000
+    let size = u64::try_from(number.unsigned_abs()).unwrap_or(u64::MAX);
+    Some(number * unit_next_to(other, size, literal))
+}
+
+fn unit_next_to(other: &Value, size: u64, literal: bool) -> i128 {
+    let unit = unit_of_size(size);
+    match other {
+        Value::Timestamp(_) => SECOND,
+        Value::Date(_) if size < 10_000_000 => DAY,
+        // A column of milliseconds that holds another unit, next to that unit.
+        // Small stored numbers, such as `created_at`, are seconds in any case.
+        Value::TimestampMs(ms)
+            if unit_of_size(ms.unsigned_abs()) == unit && (literal || unit != SECOND) =>
+        {
+            MILLISECOND
         }
-        (_, 0..=99_999_999_999) => SECOND,
-        (_, 0..=99_999_999_999_999) => 1_000_000,
-        (_, 0..=99_999_999_999_999_999) => 1_000,
-        _ => 1,
-    };
-    Some(number * unit)
+        _ => unit,
+    }
 }
 
 fn compare_numbers(left: &Value, right: &Value) -> Option<Option<Ordering>> {
@@ -724,7 +883,10 @@ mod tests {
                 Some(expected),
                 "{text} as {target}"
             );
-            assert!(!is_unreadable_text(text, target), "{text} as {target}");
+            assert!(
+                !is_unreadable(&Value::text(text), target),
+                "{text} as {target}"
+            );
         }
         for (text, target) in [
             ("yesterday", DataType::Timestamp),
@@ -733,10 +895,100 @@ mod tests {
             ("NaN", DataType::Float),
             ("50", DataType::Money),
         ] {
-            assert!(is_unreadable_text(text, target), "{text} as {target}");
+            assert!(
+                is_unreadable(&Value::text(text), target),
+                "{text} as {target}"
+            );
         }
-        assert!(!is_unreadable_text("10:00:00.5", DataType::Time));
-        assert!(!is_unreadable_text("anything", DataType::Text));
+        assert!(!is_unreadable(&Value::text("10:00:00.5"), DataType::Time));
+        assert!(!is_unreadable(&Value::text("anything"), DataType::Text));
+    }
+
+    #[test]
+    fn a_number_is_read_as_the_type_of_the_column() {
+        for (number, target, expected) in [
+            (Value::Integer(7), DataType::BigInt, Value::BigInt(7)),
+            (Value::Integer(7), DataType::Float, Value::Float(7.0)),
+            (Value::Integer(7), DataType::Decimal, Value::Decimal(70_000)),
+            (Value::Float(7.0), DataType::Integer, Value::Integer(7)),
+            (Value::Integer(443), DataType::Port, Value::Port(443)),
+            (Value::Integer(7), DataType::Text, Value::text("7")),
+        ] {
+            assert_eq!(number_as_type(&number, target), Some(expected), "{target}");
+            assert!(!is_unreadable(&number, target), "{target}");
+        }
+        for target in [
+            DataType::Money,
+            DataType::Uuid,
+            DataType::Ipv4,
+            DataType::Semver,
+        ] {
+            assert!(is_unreadable(&Value::Integer(7), target), "{target}");
+        }
+        // A price without a currency has no place among prices.
+        assert_eq!(
+            compare_by_type(&Value::money("USD", 5, 0), &Value::Integer(7)),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_number_literal_finds_the_moments_of_its_unit() {
+        let day_1960 = -315_619_200_000; // 1960-01-01, in milliseconds
+        let day_1985 = 473_385_600_000;
+        let day_2000 = 946_684_800_000;
+        for (column, literal, order) in [
+            (day_1985, 1_748_736_000_000, Ordering::Less),
+            (day_1960, 473_385_600_000, Ordering::Less),
+            (day_2000, 999_999_999_000, Ordering::Less),
+            (1_748_736_000_000, 10_000_000_000_000, Ordering::Less),
+            (day_1960, -315_619_200_000, Ordering::Equal),
+            (day_1960, -315_619_200, Ordering::Equal),
+            (day_1985, 473_385_600, Ordering::Equal),
+            (253_402_300_799_000, 253_402_300_799_000, Ordering::Equal),
+            (9_000, 9_000, Ordering::Equal),
+            (10_000, 9_000, Ordering::Greater),
+        ] {
+            let bound = number_as_moment(literal, DataType::TimestampMs).expect("a value");
+            assert_eq!(
+                compare_by_type(&Value::TimestampMs(column), &bound),
+                Some(Some(order)),
+                "{column} and {literal}"
+            );
+        }
+        // Next to a TIMESTAMP a number is always seconds.
+        assert_eq!(
+            number_as_moment(1_748_736_000, DataType::Timestamp),
+            Some(Value::Timestamp(1_748_736_000))
+        );
+    }
+
+    #[test]
+    fn equal_values_of_different_types_share_a_number() {
+        use DataType::*;
+        let day = Value::Date(20_240);
+        let second = Value::Timestamp(1_748_736_000);
+        let millisecond = Value::TimestampMs(1_748_736_000_000);
+        for (left, right, target) in [
+            (Value::Integer(7), Value::Decimal(70_000), Decimal),
+            (
+                Value::Float(7.0),
+                Value::DecimalText("7.00".into()),
+                DecimalText,
+            ),
+            (Value::Integer(7), Value::text("7"), Integer),
+            (Value::Decimal(75_000), Value::text("7.50"), Decimal),
+            (day.clone(), second.clone(), Date),
+            (day.clone(), millisecond.clone(), TimestampMs),
+            (second, millisecond.clone(), TimestampMs),
+            (day, Value::text("2025-06-01"), Date),
+            (Value::Integer(1_748_736_000), millisecond, TimestampMs),
+        ] {
+            let shared = shared_number(&left, target);
+            assert!(shared.is_some(), "{left:?}");
+            assert_eq!(shared, shared_number(&right, target), "{left:?}, {right:?}");
+        }
+        assert_eq!(shared_number(&Value::text("many"), Integer), None);
     }
 
     #[test]

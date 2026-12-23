@@ -140,38 +140,44 @@ pub(crate) fn extract_entity_ids_in_from_filter(
 /// and BigInt compare numerically but need not have the same physical hash key.
 /// Text next to a date or a decimal is read as one here, once per statement.
 pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
-    use crate::runtime::text_comparison::{literal_as, ColumnTypes};
+    use crate::runtime::text_comparison::ColumnTypes;
     use reddb_types::DataType;
     let columns = ColumnTypes::new(db, table, alias);
-    let column_type = |field: &FieldRef| columns.get(field);
-    fn bind(value: &mut Value, ty: Option<DataType>) {
-        if let Some(bound) = ty.and_then(|ty| literal_as(value, ty)) {
+    fn bind(value: &mut Value, field: &FieldRef, columns: &ColumnTypes<'_>) {
+        if let Some(bound) = columns.literal(field, value) {
             *value = bound;
         }
     }
-    fn visit(filter: &mut Filter, column_type: &impl Fn(&FieldRef) -> Option<DataType>) {
-        match filter {
-            Filter::Compare { field, value, .. }
-                if matches!(
-                    value,
-                    Value::Text(_)
-                        | Value::Integer(_)
-                        | Value::BigInt(_)
-                        | Value::UnsignedInteger(_)
-                        | Value::Float(_)
-                ) =>
-            {
-                bind(value, column_type(field));
+    // An expression keeps its lists: `NOT IN (SELECT ...)` after its subquery ran.
+    fn visit_lists(expr: &mut Expr, columns: &ColumnTypes<'_>) {
+        match expr {
+            Expr::InList { target, values, .. } => {
+                if let Expr::Column { field, .. } = target.as_ref() {
+                    for value in values {
+                        if let Expr::Literal { value, .. } = value {
+                            bind(value, field, columns);
+                        }
+                    }
+                }
             }
+            Expr::UnaryOp { operand, .. } => visit_lists(operand, columns),
+            Expr::BinaryOp { lhs, rhs, .. } => {
+                visit_lists(lhs, columns);
+                visit_lists(rhs, columns);
+            }
+            _ => {}
+        }
+    }
+    fn visit(filter: &mut Filter, columns: &ColumnTypes<'_>) {
+        match filter {
+            Filter::Compare { field, value, .. } => bind(value, field, columns),
             Filter::Between { field, low, high } => {
-                let ty = column_type(field);
-                bind(low, ty);
-                bind(high, ty);
+                bind(low, field, columns);
+                bind(high, field, columns);
             }
             Filter::In { field, values } => {
-                let ty = column_type(field);
                 for value in values {
-                    bind(value, ty);
+                    bind(value, field, columns);
                 }
             }
             Filter::CompareExpr {
@@ -183,7 +189,7 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                         target: DataType::Uuid,
                         ..
                     },
-            } if column_type(field) == Some(DataType::Uuid) => {
+            } if columns.get(field) == Some(DataType::Uuid) => {
                 if let Expr::Literal {
                     value: Value::Text(text),
                     ..
@@ -202,19 +208,22 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
             Filter::CompareExpr { lhs, rhs, .. } => match (lhs, rhs) {
                 (Expr::Column { field, .. }, Expr::Literal { value, .. })
                 | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
-                    bind(value, column_type(field));
+                    bind(value, field, columns);
                 }
-                _ => {}
+                (lhs, rhs) => {
+                    visit_lists(lhs, columns);
+                    visit_lists(rhs, columns);
+                }
             },
             Filter::And(left, right) | Filter::Or(left, right) => {
-                visit(left, column_type);
-                visit(right, column_type);
+                visit(left, columns);
+                visit(right, columns);
             }
-            Filter::Not(inner) => visit(inner, column_type),
+            Filter::Not(inner) => visit(inner, columns),
             _ => {}
         }
     }
-    visit(filter, &column_type);
+    visit(filter, &columns);
 }
 
 pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {

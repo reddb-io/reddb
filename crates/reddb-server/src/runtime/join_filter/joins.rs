@@ -55,14 +55,64 @@ pub(crate) fn execute_runtime_nested_loop_join(
         );
     }
 
+    // Columns of different types: only the rows that share a key can be equal.
+    let target = typed_join_target(
+        (
+            left_records,
+            left_join_field,
+            left_table_name,
+            left_table_alias,
+        ),
+        (
+            right_records,
+            right_join_field,
+            right_table_name,
+            right_table_alias,
+        ),
+    )?;
+    let key =
+        |record: &UnifiedRecord, field: &FieldRef, table: Option<&str>, alias: Option<&str>| {
+            resolve_runtime_field(record, field, table, alias)
+                .and_then(|value| typed_join_key(&value, target?))
+        };
+    let mut typed_index: HashMap<RuntimeJoinKey, Vec<usize>> = HashMap::new();
+    if target.is_some() {
+        for (index, record) in right_records.iter().enumerate() {
+            crate::runtime::function_budget::charge(1)?;
+            if let Some(key) = key(
+                record,
+                right_join_field,
+                right_table_name,
+                right_table_alias,
+            ) {
+                typed_index.entry(key).or_default().push(index);
+            }
+        }
+    }
+    let every_index: Vec<usize> = (0..right_records.len()).collect();
+
     let mut matched_right = vec![false; right_records.len()];
     let mut records = Vec::new();
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
-        for (index, right_record) in right_records.iter().enumerate() {
+        let candidates: &[usize] = if target.is_some() {
+            key(
+                left_record,
+                left_join_field,
+                left_table_name,
+                left_table_alias,
+            )
+            .and_then(|key| typed_index.get(&key))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        } else {
+            &every_index
+        };
+        for &index in candidates {
             crate::runtime::function_budget::charge(1)?;
+            let right_record = &right_records[index];
             if join_condition_matches(
                 left_record,
                 left_table_name,

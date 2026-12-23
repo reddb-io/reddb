@@ -1,5 +1,5 @@
 //! Runtime value comparison and coercion helpers.
-use reddb_rql::ast::{CompareOp, FieldRef};
+use reddb_rql::ast::{CompareOp, Expr, FieldRef};
 use reddb_types::Value;
 use std::cmp::Ordering;
 
@@ -31,6 +31,31 @@ pub fn compare_runtime_values(
         CompareOp::Ge => runtime_partial_cmp(left, right, secret_input)
             .is_some_and(|ord| matches!(ord, Ordering::Greater | Ordering::Equal)),
     }
+}
+
+/// A quoted number next to the result of an expression, as a number:
+/// `n + 1 > '9'`. Text that is no number has no order next to one.
+///
+/// A column alone keeps the comparison of its own type, and a document can hold
+/// text and numbers in one field.
+pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value)) -> Value {
+    let (expression, number) = other;
+    let is_number = matches!(
+        number,
+        Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) | Value::Float(_)
+    );
+    let read = match (literal, &value) {
+        (Expr::Literal { .. }, Value::Text(text))
+            if is_number && !matches!(expression, Expr::Column { .. }) =>
+        {
+            Some(
+                reddb_types::value_compare::text_as_type(text, number.data_type())
+                    .unwrap_or(Value::Null),
+            )
+        }
+        _ => None,
+    };
+    read.unwrap_or(value)
 }
 
 /// Evaluate SQL equality against a one-dimensional array, including NULL elements.

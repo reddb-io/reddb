@@ -169,16 +169,23 @@ RedDB v0.1 (Beta) has the following known limitations:
   wrong for `MONEY`, `PORT`, `PHONE`, `SEMVER`, `LATITUDE`, `LONGITUDE`, IP
   addresses and networks. Don't use them in a `DELETE` or `UPDATE` there.
 
+  **A `JOIN` finds no match between columns of different types**, such as
+  `DECIMAL` and `INT`, `DATE` and `TIMESTAMP`, or `UUID` and `TEXT`. So
+  `LEFT JOIN b ON a.v = b.v WHERE b.id IS NULL` returns every row of `a`, and
+  `DELETE FROM a WHERE id IN (...)` with that query deletes all of them. Give both
+  columns the same type first. `INT`, `BIGINT` and `FLOAT` are right with each
+  other.
+
   **Versions after v1.62.23** read the text as a value of the column's type, also
   in `NOT IN`, for `ENUM` columns and in a join of two columns with different
   types. Text without a time zone is UTC, and a date alone is its midnight. Text
   that the type cannot hold, such as `created < 'yesterday'`, is an error. The
   `CAST` in the table above stays right.
 
-  A plain number next to `TIMESTAMP` is always seconds. Next to `TIMESTAMPTZ`,
-  `TIMESTAMP_MS` and `DATE`, its size tells the unit: a number below
-  10,000,000,000 is seconds, a larger one milliseconds. To compare with
-  milliseconds from before 26 April 1970, use `CAST` with a date.
+  A plain number next to `TIMESTAMP` is always seconds. Next to `TIMESTAMPTZ` and
+  `TIMESTAMP_MS`, its size tells the unit: below 10,000,000,000 it is seconds, then
+  milliseconds, and from 300,000,000,000,000 on microseconds or nanoseconds. For
+  milliseconds from September 1969 to April 1970, use `CAST` with a date.
 
   Still open in those versions:
 

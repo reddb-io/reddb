@@ -12,9 +12,11 @@
 use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
+use crate::runtime::join_filter::refuse_unnamed_variant;
 use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
+use crate::runtime::text_comparison::bind_join_filter;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -233,7 +235,7 @@ pub(crate) fn execute_runtime_canonical_join_node(
     match node.operator.as_str() {
         "filter" => {
             let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
-            if let Some(filter) = effective_join_filter(query).as_ref() {
+            if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
                 let mut result = Ok(());
                 records.retain(|record| {
                     if result.is_err() {
@@ -1296,8 +1298,28 @@ pub(crate) fn execute_runtime_canonical_join_base(
             }
         }
     }
+    // The keys of the other strategies differ between types, where `7` has to
+    // find `7.0`. The nested loop makes its own keys for them.
+    let join_strategy = if !matches!(join_strategy, CanonicalJoinStrategy::GraphLookupJoin)
+        && typed_join_target(
+            (
+                &left_records,
+                &left_join_field,
+                left_table_name,
+                left_table_alias,
+            ),
+            (
+                &right_records,
+                &right_join_field,
+                right_table_name,
+                right_table_alias,
+            ),
+        )?
+        .is_some()
+    {
+        CanonicalJoinStrategy::NestedLoop
     // Auto-upgrade to hash join for large datasets
-    let join_strategy = if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
+    } else if matches!(join_strategy, CanonicalJoinStrategy::NestedLoop)
         && left_records.len() * right_records.len() > 10_000
     {
         CanonicalJoinStrategy::HashJoin
@@ -2456,7 +2478,7 @@ fn try_execute_direct_table_join_aggregate(
 
     let mut left_preds = Vec::new();
     let mut right_preds = Vec::new();
-    if let Some(filter) = effective_join_filter(query).as_ref() {
+    if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
         if !collect_direct_preds(filter, &resolve_side_col, &mut left_preds, &mut right_preds) {
             return Ok(None);
         }
@@ -3316,7 +3338,7 @@ fn try_evaluate_runtime_join_filter_with_db(
                 )),
             };
         }
-        Ok(Some(evaluate_runtime_join_filter_leaf(
+        evaluate_runtime_join_filter_leaf(
             db,
             record,
             filter,
@@ -3324,7 +3346,8 @@ fn try_evaluate_runtime_join_filter_with_db(
             left_table_alias,
             right_table_name,
             right_table_alias,
-        )))
+        )
+        .map(Some)
     })
     .map(|truth| truth == Some(true))
 }
@@ -3337,31 +3360,31 @@ fn evaluate_runtime_join_filter_leaf(
     left_table_alias: Option<&str>,
     right_table_name: Option<&str>,
     right_table_alias: Option<&str>,
-) -> bool {
-    match filter {
-        Filter::Compare { field, op, value } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(|candidate| evaluate_metadata_field_compare(field, candidate, *op, value))
-        .or_else(|| {
-            resolve_runtime_join_field(
+) -> RedDBResult<bool> {
+    let compare = |left: &Value, right: &Value, op: CompareOp| -> RedDBResult<bool> {
+        refuse_unnamed_variant(left, right)?;
+        Ok(compare_runtime_values(left, right, op))
+    };
+    Ok(match filter {
+        Filter::Compare { field, op, value } => {
+            let candidate = resolve_runtime_join_field(
                 record,
                 field,
                 left_table_name,
                 left_table_alias,
                 right_table_name,
                 right_table_alias,
-            )
-            .as_ref()
-            .map(|candidate| compare_runtime_values(candidate, value, *op))
-        })
-        .unwrap_or(false),
+            );
+            match candidate {
+                Some(candidate) => {
+                    match evaluate_metadata_field_compare(field, &candidate, *op, value) {
+                        Some(verdict) => verdict,
+                        None => compare(&candidate, value, *op)?,
+                    }
+                }
+                None => false,
+            }
+        }
         Filter::CompareFields { left, op, right } => {
             let left_val = resolve_runtime_join_field(
                 record,
@@ -3380,7 +3403,7 @@ fn evaluate_runtime_join_filter_leaf(
                 right_table_alias,
             );
             match (left_val, right_val) {
-                (Some(l), Some(r)) => compare_runtime_values(&l, &r, *op),
+                (Some(l), Some(r)) => compare(&l, &r, *op)?,
                 _ => false,
             }
         }
@@ -3405,7 +3428,11 @@ fn evaluate_runtime_join_filter_leaf(
                 left_table_alias,
             );
             match (l, r) {
-                (Some(lv), Some(rv)) => compare_runtime_values(&lv, &rv, *op),
+                (Some(lv), Some(rv)) => {
+                    let lv = literal_beside_number(lhs, lv, (rhs, &rv));
+                    let rv = literal_beside_number(rhs, rv, (lhs, &lv));
+                    compare(&lv, &rv, *op)?
+                }
                 _ => false,
             }
         }
@@ -3432,35 +3459,45 @@ fn evaluate_runtime_join_filter_leaf(
         )
         .map(|value| value != Value::Null)
         .unwrap_or(false),
-        Filter::In { field, values } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .is_some_and(|candidate| {
-            evaluate_metadata_field_in(field, candidate, values).unwrap_or_else(|| {
-                values
-                    .iter()
-                    .any(|value| compare_runtime_values(candidate, value, CompareOp::Eq))
-            })
-        }),
-        Filter::Between { field, low, high } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .is_some_and(|candidate| {
-            compare_runtime_values(candidate, low, CompareOp::Ge)
-                && compare_runtime_values(candidate, high, CompareOp::Le)
-        }),
+        Filter::In { field, values } => {
+            let candidate = resolve_runtime_join_field(
+                record,
+                field,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            );
+            let Some(candidate) = candidate else {
+                return Ok(false);
+            };
+            if let Some(verdict) = evaluate_metadata_field_in(field, &candidate, values) {
+                return Ok(verdict);
+            }
+            for value in values {
+                if compare(&candidate, value, CompareOp::Eq)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        Filter::Between { field, low, high } => {
+            let candidate = resolve_runtime_join_field(
+                record,
+                field,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            );
+            match candidate {
+                Some(candidate) => {
+                    compare(&candidate, low, CompareOp::Ge)?
+                        && compare(&candidate, high, CompareOp::Le)?
+                }
+                None => false,
+            }
+        }
         Filter::Like { field, pattern } => resolve_runtime_join_field(
             record,
             field,
@@ -3505,7 +3542,7 @@ fn evaluate_runtime_join_filter_leaf(
         .as_ref()
         .and_then(runtime_value_text)
         .is_some_and(|value| value.contains(substring)),
-    }
+    })
 }
 
 pub(crate) fn compare_runtime_join_order(

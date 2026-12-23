@@ -6,13 +6,14 @@
 //! place in the order of its values, and `NOT` would match every row.
 
 use crate::catalog::CollectionModel;
-use crate::physical::CollectionContract;
-use crate::{RedDB, RedDBError};
+use crate::physical::{CollectionContract, DeclaredColumnContract};
+use crate::{RedDB, RedDBError, RedDBResult};
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, Filter, OnConflictAction, QueryExpr, TableQuery, UnaryOp,
+    BinOp, Expr, FieldRef, Filter, JoinQuery, OnConflictAction, QueryExpr, TableQuery, TableSource,
+    UnaryOp,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
-use reddb_types::value_compare::{is_unreadable_text, text_as_type};
+use reddb_types::value_compare::{is_unreadable, number_as_moment, number_as_type, text_as_type};
 use reddb_types::{DataType, Value};
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -36,23 +37,88 @@ impl<'a> ColumnTypes<'a> {
     }
 
     pub(super) fn get(&self, field: &FieldRef) -> Option<DataType> {
-        let FieldRef::TableColumn { table, column } = field else {
-            return None;
-        };
-        if !table.is_empty() && table != self.table && table != self.alias {
-            return None;
-        }
-        let contract = self
-            .contract
-            .get_or_init(|| self.db.collection_contract_arc(self.table))
-            .as_ref()?;
-        match contract.declared_columns.iter().find(|c| c.name == *column) {
+        let column = self.name_of(field)?;
+        match self.declared(column) {
             Some(declared) => DataType::from_sql_name(&declared.data_type)
                 .or_else(|| reddb_types::knowledge::resolve_type_name(&declared.data_type)),
             None => self
-                .is_time_column(&contract.declared_model, column)
+                .is_time_column(&self.contract()?.declared_model, column)
                 .then_some(DataType::TimestampMs),
         }
+    }
+
+    /// The column, if the field belongs to this table.
+    fn name_of<'f>(&self, field: &'f FieldRef) -> Option<&'f str> {
+        match field {
+            FieldRef::TableColumn { table, column }
+                if table.is_empty() || table == self.table || table == self.alias =>
+            {
+                Some(column)
+            }
+            _ => None,
+        }
+    }
+
+    fn declared(&self, column: &str) -> Option<&DeclaredColumnContract> {
+        let columns = &self.contract()?.declared_columns;
+        columns.iter().find(|declared| declared.name == column)
+    }
+
+    /// The literal as a value of the column's type, if that says the same. An
+    /// index has only keys of that type.
+    pub(super) fn literal(&self, field: &FieldRef, value: &Value) -> Option<Value> {
+        let target = self.get(field)?;
+        if target == DataType::Enum {
+            return self.variant(field, value);
+        }
+        let typed = match value {
+            Value::Text(text) => text_as_type(text, target),
+            number => number_as_type(number, target),
+        };
+        let number = match typed.as_ref().unwrap_or(value) {
+            Value::Integer(number) | Value::BigInt(number) => *number,
+            Value::UnsignedInteger(number) => i64::try_from(*number).ok()?,
+            _ => return typed,
+        };
+        let is_moment = matches!(
+            target,
+            DataType::Date | DataType::Timestamp | DataType::TimestampMs
+        );
+        if is_moment && self.stores_moments(field) {
+            return number_as_moment(number, target).or(typed);
+        }
+        typed
+    }
+
+    /// The name of a variant as its place in the list, which is what a row holds.
+    fn variant(&self, field: &FieldRef, value: &Value) -> Option<Value> {
+        let name = match value {
+            Value::Null | Value::EnumValue(_) => return None,
+            Value::Text(name) => name.to_string(),
+            other => other.display_string(),
+        };
+        let variants = &self.declared(self.name_of(field)?)?.enum_variants;
+        reddb_types::coerce::coerce(&name, DataType::Enum, Some(variants.as_slice())).ok()
+    }
+
+    fn contract(&self) -> Option<&CollectionContract> {
+        self.contract
+            .get_or_init(|| self.db.collection_contract_arc(self.table))
+            .as_deref()
+    }
+
+    /// Whether the rows hold values of the declared type. The pruning of
+    /// hypertable chunks needs the plain number.
+    fn stores_moments(&self, field: &FieldRef) -> bool {
+        self.name_of(field)
+            .is_some_and(|column| self.declared(column).is_some() && !self.is_time_axis(column))
+    }
+
+    fn is_time_axis(&self, column: &str) -> bool {
+        self.db
+            .hypertables()
+            .get(self.table)
+            .is_some_and(|spec| spec.time_column == column)
     }
 
     /// Columns that hold a moment as a plain number, without a declared type.
@@ -66,41 +132,15 @@ impl<'a> ColumnTypes<'a> {
             CollectionModel::TimeSeries(_) => {
                 built_in || matches!(column, "timestamp" | "timestamp_ns" | "time")
             }
-            CollectionModel::Table(_) => {
-                built_in
-                    || self
-                        .db
-                        .hypertables()
-                        .get(self.table)
-                        .is_some_and(|spec| spec.time_column == column)
-            }
+            CollectionModel::Table(_) => built_in || self.is_time_axis(column),
             // A document has its own fields under these names.
             _ => false,
         }
     }
 }
 
-/// The literal as a value of the column's type, if that says the same.
-pub(super) fn literal_as(value: &Value, target: DataType) -> Option<Value> {
-    let exact = |number: String| reddb_types::coerce::coerce(&number, target, None).ok();
-    match (target, value) {
-        (DataType::Uuid, Value::Text(text)) => reddb_types::coerce::coerce(text, target, None).ok(),
-        (_, Value::Text(text)) => text_as_type(text, target),
-        (DataType::BigInt, Value::Integer(number)) => Some(Value::BigInt(*number)),
-        (DataType::BigInt, Value::UnsignedInteger(number)) => {
-            i64::try_from(*number).ok().map(Value::BigInt)
-        }
-        (DataType::Decimal, Value::Integer(number) | Value::BigInt(number)) => {
-            exact(number.to_string())
-        }
-        (DataType::Decimal, Value::UnsignedInteger(number)) => exact(number.to_string()),
-        (DataType::Decimal, Value::Float(number)) => exact(number.to_string()),
-        _ => None,
-    }
-}
-
-/// The refusal of a write whose own condition compares a column with text that
-/// is no value of its type. The row policies of the table are not read here.
+/// The refusal of a write whose own condition compares a column with a literal
+/// that is no value of its type.
 pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBError> {
     let (table, condition, filter) = match statement {
         // With another table in the statement, the expression evaluator tests
@@ -129,6 +169,7 @@ pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBErr
 }
 
 /// The same for a read. `=` and `<>` keep their answer: no value equals the text.
+/// An ENUM refuses them too, because its rows hold no text to compare with.
 pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> {
     if query.source.is_some() {
         return None;
@@ -141,6 +182,33 @@ pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> 
         query.filter.as_ref(),
         true,
     )
+}
+
+/// The condition of a join, with its literals as values of the columns' types.
+pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Option<Filter>> {
+    fn bind(db: &RedDB, side: &QueryExpr, filter: &mut Filter) -> RedDBResult<()> {
+        match side {
+            QueryExpr::Table(table)
+                if matches!(table.source, None | Some(TableSource::Name(_))) =>
+            {
+                let alias = table.alias.as_deref().unwrap_or(&table.table);
+                super::query_exec::bind_typed_filter(db, &table.table, alias, filter);
+                let columns = ColumnTypes::new(db, &table.table, alias);
+                unreadable(&columns, None, Some(&*filter), true).map_or(Ok(()), Err)
+            }
+            QueryExpr::Join(join) => {
+                bind(db, &join.left, filter)?;
+                bind(db, &join.right, filter)
+            }
+            _ => Ok(()),
+        }
+    }
+    let Some(mut filter) = query.filter.clone() else {
+        return Ok(None);
+    };
+    bind(db, &query.left, &mut filter)?;
+    bind(db, &query.right, &mut filter)?;
+    Ok(Some(filter))
 }
 
 fn unreadable(
@@ -158,13 +226,14 @@ fn unreadable(
 
 fn find(columns: &ColumnTypes<'_>, expr: &Expr, only_order: bool) -> Option<RedDBError> {
     let next = |expr: &Expr| find(columns, expr, only_order);
-    let pair = |column: &Expr, text: &Expr| refusal(columns, column, text);
+    let pair = |column: &Expr, literal: &Expr| refusal(columns, column, literal, false);
+    let equal = |column: &Expr, literal: &Expr| refusal(columns, column, literal, only_order);
     match expr {
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 pair(lhs, rhs).or_else(|| pair(rhs, lhs))
             }
-            BinOp::Eq | BinOp::Ne if !only_order => pair(lhs, rhs).or_else(|| pair(rhs, lhs)),
+            BinOp::Eq | BinOp::Ne => equal(lhs, rhs).or_else(|| equal(rhs, lhs)),
             BinOp::And | BinOp::Or => next(lhs).or_else(|| next(rhs)),
             _ => None,
         },
@@ -176,32 +245,53 @@ fn find(columns: &ColumnTypes<'_>, expr: &Expr, only_order: bool) -> Option<RedD
         Expr::Between {
             target, low, high, ..
         } => pair(target, low).or_else(|| pair(target, high)),
-        Expr::InList { target, values, .. } if !only_order => {
-            values.iter().find_map(|value| pair(target, value))
-        }
+        Expr::InList { target, values, .. } => values.iter().find_map(|value| equal(target, value)),
+        Expr::FunctionCall { name, args, .. } => match (name.as_str(), args.as_slice()) {
+            (
+                "LIKE" | "STARTS_WITH" | "ENDS_WITH" | "CONTAINS",
+                [Expr::Column { field, .. }, _],
+            ) if columns.get(field) == Some(DataType::Enum) => Some(RedDBError::Query(format!(
+                "{name} cannot search an ENUM column. Compare it with its values"
+            ))),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn refusal(columns: &ColumnTypes<'_>, column: &Expr, text: &Expr) -> Option<RedDBError> {
-    let (
-        Expr::Column { field, .. },
-        Expr::Literal {
-            value: Value::Text(text),
+fn refusal(
+    columns: &ColumnTypes<'_>,
+    column: &Expr,
+    literal: &Expr,
+    only_enum: bool,
+) -> Option<RedDBError> {
+    let literal = match literal {
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
             ..
-        },
-    ) = (column, text)
+        } => operand,
+        literal => literal,
+    };
+    let (Expr::Column { field, .. }, Expr::Literal { value: literal, .. }) = (column, literal)
     else {
         return None;
     };
     let target = columns.get(field)?;
-    let FieldRef::TableColumn { column, .. } = field else {
-        return None;
+    let column = columns.name_of(field)?;
+    let is_refused = if target == DataType::Enum {
+        !matches!(literal, Value::Null | Value::EnumValue(_))
+            && columns.variant(field, literal).is_none()
+    } else {
+        !only_enum && is_unreadable(literal, target)
     };
-    is_unreadable_text(text, target).then(|| {
-        let shown: String = text.chars().take(64).collect();
+    is_refused.then(|| {
+        let shown = match literal {
+            Value::Text(text) => format!("'{}'", text.chars().take(64).collect::<String>()),
+            number => number.to_string(),
+        };
         RedDBError::Query(format!(
-            "column '{column}' cannot be compared with '{shown}', which is not a value of type \
+            "column '{column}' cannot be compared with {shown}, which is not a value of type \
              {target}"
         ))
     })

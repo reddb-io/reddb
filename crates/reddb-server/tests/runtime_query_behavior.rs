@@ -4325,6 +4325,805 @@ fn a_column_compares_by_the_meaning_of_its_type() {
     }
 }
 
+/// `UPDATE` and `DELETE` look up a value in an index, where another type has
+/// another key. They have to find the rows that a scan finds (B-402).
+#[test]
+fn writes_find_the_same_rows_with_every_index() {
+    let millisecond = ["9000", "999999999000", "1748736000000", "10000000000000"];
+    // The type, four values in order, and spellings of each of them.
+    let types: &[(&str, [&str; 4], [&[&str]; 4])] = &[
+        (
+            "INT",
+            ["-100", "7", "50", "1000"],
+            [
+                &["-100", "'-100'"],
+                &["7", "7.0", "'7'", "'7.0'"],
+                &["50", "'50'"],
+                &["1000"],
+            ],
+        ),
+        (
+            "BIGINT",
+            ["-100", "7", "50", "9007199254740993"],
+            [
+                &["-100", "'-100'"],
+                &["7", "7.0", "'7'"],
+                &["50"],
+                &["9007199254740993", "'9007199254740993'"],
+            ],
+        ),
+        (
+            "FLOAT",
+            ["-9.5", "7", "50.25", "1000"],
+            [
+                &["-9.5", "'-9.5'"],
+                &["7", "7.0", "'7'"],
+                &["50.25"],
+                &["1000", "'1000'"],
+            ],
+        ),
+        (
+            "DECIMAL",
+            ["-9.5", "7", "50.25", "1000"],
+            [
+                &["-9.5", "'-9.5'"],
+                &["7", "7.00", "'7.00'"],
+                &["50.25"],
+                &["1000", "'1000'"],
+            ],
+        ),
+        (
+            "DATE",
+            [
+                "'1960-01-01'",
+                "'1985-01-01'",
+                "'2000-01-01'",
+                "'2025-06-01'",
+            ],
+            [
+                &["'1960-01-01'"],
+                &["'1985-01-01'", "'1985-01-01T00:00:00Z'"],
+                &["'2000-01-01'"],
+                &["'2025-06-01'", "1748736000", "20240"],
+            ],
+        ),
+        (
+            "TIMESTAMP",
+            [
+                "'1960-01-01 00:00:00'",
+                "'1985-01-01 00:00:00'",
+                "'2000-01-01 00:00:00'",
+                "'2025-06-01 00:00:00'",
+            ],
+            [
+                &["'1960-01-01'", "-315619200"],
+                &["'1985-01-01'", "473385600"],
+                &["'2000-01-01'", "946684800"],
+                &["'2025-06-01'", "1748736000", "'1748736000'"],
+            ],
+        ),
+        (
+            "TIMESTAMPTZ",
+            [
+                "'1960-01-01T00:00:00Z'",
+                "'1985-01-01T00:00:00Z'",
+                "'2000-01-01T00:00:00Z'",
+                "'2025-06-01T00:00:00Z'",
+            ],
+            [
+                &["'1960-01-01'", "-315619200000", "-315619200"],
+                &["'1985-01-01'", "473385600000", "473385600"],
+                &["'2000-01-01'", "946684800000"],
+                &["'2025-06-01'", "1748736000000", "1748736000"],
+            ],
+        ),
+        (
+            "TIMESTAMP_MS",
+            millisecond,
+            [
+                &["9000"],
+                &["999999999000"],
+                &["1748736000000", "'1748736000000'"],
+                &["10000000000000"],
+            ],
+        ),
+        (
+            "MONEY",
+            ["'USD 9'", "'USD 10'", "'USD 50'", "'USD 100'"],
+            [
+                &["'USD 9'"],
+                &["'USD 10'", "'USD 10.00'"],
+                &["'50.00 USD'"],
+                &["'USD 100'"],
+            ],
+        ),
+        (
+            "UUID",
+            [
+                "'00000001-0000-4000-8000-000000000000'",
+                "'00000002-0000-4000-8000-000000000000'",
+                "'00000003-0000-4000-8000-000000000000'",
+                "'00000004-0000-4000-8000-00000000000a'",
+            ],
+            [
+                &["'00000001-0000-4000-8000-000000000000'"],
+                &["'00000002-0000-4000-8000-000000000000'"],
+                &["'00000003-0000-4000-8000-000000000000'"],
+                &["'00000004-0000-4000-8000-00000000000A'"],
+            ],
+        ),
+        // In the order of the list, not of the alphabet.
+        (
+            "ENUM('new', 'paid', 'sent', 'lost')",
+            ["'new'", "'paid'", "'sent'", "'lost'"],
+            [&["'new'"], &["'paid'", "'PAID'"], &["'sent'"], &["'lost'"]],
+        ),
+        (
+            "COLOR",
+            ["'#000001'", "'#0000ff'", "'#00ff00'", "'#ff0000'"],
+            [
+                &["'#000001'"],
+                &["'#0000ff'", "'#0000FF'"],
+                &["'#00ff00'"],
+                &["'#ff0000'"],
+            ],
+        ),
+        (
+            "EMAIL",
+            ["'a@x.com'", "'b@x.com'", "'c@x.com'", "'d@x.com'"],
+            [
+                &["'a@x.com'"],
+                &["'b@x.com'", "'B@x.com'"],
+                &["'c@x.com'"],
+                &["'d@x.com'"],
+            ],
+        ),
+    ];
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let ids = |sql: &str| -> Vec<i64> {
+        let result = run(sql);
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect()
+    };
+    // The value of a literal as a driver sends it.
+    let parameter = |literal: &str| match literal.strip_prefix('\'') {
+        Some(text) => Value::text(text.trim_end_matches('\'')),
+        None => literal
+            .parse()
+            .map(Value::Integer)
+            .unwrap_or_else(|_| Value::Float(literal.parse().expect("a number"))),
+    };
+    for (position, (kind, values, spellings)) in types.iter().enumerate() {
+        for (method, index) in ["", "USING BTREE", "USING HASH", "UNIQUE"]
+            .into_iter()
+            .enumerate()
+        {
+            let t = format!("w{position}_{method}");
+            run(&format!(
+                "CREATE TABLE {t} (id INT, v {kind}, kind INT, hit INT)"
+            ));
+            match index {
+                "" => {}
+                "UNIQUE" => drop(run(&format!("CREATE UNIQUE INDEX i_{t} ON {t} (v)"))),
+                method => drop(run(&format!("CREATE INDEX i_{t} ON {t} (v) {method}"))),
+            }
+            run(&format!("CREATE INDEX k_{t} ON {t} (kind) USING HASH"));
+            let insert = |id: usize| {
+                run(&format!(
+                    "INSERT INTO {t} (id, v, kind, hit) VALUES ({id}, {}, 1, 0)",
+                    values[id]
+                ));
+            };
+            (0..4).for_each(insert);
+            let mut step = 0;
+            for (id, literal) in spellings
+                .iter()
+                .enumerate()
+                .flat_map(|(id, literals)| literals.iter().map(move |literal| (id, *literal)))
+            {
+                let this = vec![id as i64];
+                let below: Vec<i64> = (0..id as i64).collect();
+                let above: Vec<i64> = (id as i64 + 1..4).collect();
+                let others: Vec<i64> = (0..4).filter(|other| *other != id as i64).collect();
+                for (condition, expected) in [
+                    ("v = $1", &this),
+                    ("v IN ($1)", &this),
+                    ("v = $1 AND kind = 1", &this),
+                    ("v < $1", &below),
+                    ("kind = 1 AND v > $1", &above),
+                    ("v BETWEEN $1 AND $1", &this),
+                    ("v <> $1", &others),
+                    ("v NOT IN ($1)", &others),
+                    ("NOT (v = $1)", &others),
+                ] {
+                    let what = format!("{kind} {index}: {condition} with {literal}");
+                    let plain = condition.replace("$1", literal);
+                    let select = format!("SELECT id FROM {t} WHERE {plain} ORDER BY id");
+                    assert_eq!(&ids(&select), expected, "{what}");
+                    let prepared = rt
+                        .execute_query_with_params(
+                            &format!("SELECT id FROM {t} WHERE {condition} ORDER BY id"),
+                            &[parameter(literal)],
+                        )
+                        .unwrap_or_else(|error| panic!("SELECT {what}: {error}"));
+                    let found: Vec<i64> = (0..prepared.result.records.len())
+                        .map(|row| int_at(&prepared, row, "id"))
+                        .collect();
+                    assert_eq!(&found, expected, "{what}, as a value");
+                    let count = run(&format!("SELECT COUNT(*) AS c FROM {t} WHERE {plain}"));
+                    assert_eq!(uint_at(&count, 0, "c"), expected.len() as u64, "{what}");
+                    step += 1;
+                    run(&format!("UPDATE {t} SET hit = {step} WHERE {plain}"));
+                    let hit = format!("SELECT id FROM {t} WHERE hit = {step} ORDER BY id");
+                    assert_eq!(&ids(&hit), expected, "UPDATE {what}");
+
+                    let left: Vec<i64> = (0..4).filter(|id| !expected.contains(id)).collect();
+                    for sent in ["in the text", "as a value"] {
+                        let sql = format!("DELETE FROM {t} WHERE ");
+                        if sent == "as a value" {
+                            rt.execute_query_with_params(
+                                &format!("{sql}{condition}"),
+                                &[parameter(literal)],
+                            )
+                            .unwrap_or_else(|error| panic!("DELETE {what}: {error}"));
+                        } else {
+                            run(&format!("{sql}{plain}"));
+                        }
+                        let all = format!("SELECT id FROM {t} ORDER BY id");
+                        assert_eq!(ids(&all), left, "DELETE {what}, {sent}");
+                        expected.iter().for_each(|id| insert(*id as usize));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Noon is no `DATE`, so the index on two columns has no key for it (B-402).
+#[test]
+fn an_index_on_two_columns_answers_only_for_its_own_types() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE visits (id INT, shop TEXT, day DATE)");
+    run("CREATE INDEX visits_shop_day ON visits (shop, day)");
+    run(
+        "INSERT INTO visits (id, shop, day) VALUES (1, 'a', '1985-01-01'), \
+         (2, 'a', '2025-06-01'), (3, 'a', '2025-06-02'), (4, 'b', '2025-06-01')",
+    );
+    for (condition, expected) in [
+        ("shop = 'a' AND day < '2025-06-01T12:00:00Z'", vec![1, 2]),
+        ("day >= '2025-06-01T12:00:00Z' AND shop = 'a'", vec![3]),
+        ("shop = 'a' AND day <= '2025-06-01'", vec![1, 2]),
+        (
+            "shop = 'a' AND day BETWEEN '2025-06-01' AND '2025-06-01T12:00:00Z'",
+            vec![2],
+        ),
+    ] {
+        let result = run(&format!(
+            "SELECT id FROM visits WHERE {condition} ORDER BY id"
+        ));
+        let ids: Vec<i64> = (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect();
+        assert_eq!(ids, expected, "{condition}");
+    }
+}
+
+/// A driver sends the values of a list as text or as their own type. A `DELETE`
+/// with `NOT IN` took the rows that the list names as well (B-402).
+#[test]
+fn a_list_of_parameters_keeps_the_rows_that_it_names() {
+    let id = |last: char| format!("00000000-0000-4000-8000-00000000000{last}");
+    let (first, second, third) = (id('a'), id('b'), id('c'));
+    // The type, and the text of three values. The list names the first two.
+    let types: &[(&str, [&str; 3])] = &[
+        ("INT", ["7", "50", "700"]),
+        ("BIGINT", ["7", "9007199254740993", "9007199254740992"]),
+        ("FLOAT", ["7", "50.25", "700"]),
+        ("DECIMAL", ["7.00", "50.25", "700"]),
+        ("NUMERIC(10, 2)", ["7", "50.250", "700"]),
+        ("MONEY", ["USD 7", "USD 50.00", "USD 700"]),
+        ("DATE", ["1985-01-01", "2025-06-01", "2031-01-01"]),
+        ("TIME", ["09:00:00", "10:30:00", "23:00:00"]),
+        (
+            "TIMESTAMP",
+            [
+                "1985-01-01 00:00:00",
+                "2025-06-01 12:00:00",
+                "2031-01-01 00:00:00",
+            ],
+        ),
+        (
+            "TIMESTAMPTZ",
+            [
+                "1985-01-01T00:00:00Z",
+                "2025-06-01T12:00:00Z",
+                "2031-01-01T00:00:00Z",
+            ],
+        ),
+        ("UUID", [&first, &second, &third]),
+        ("EMAIL", ["a@x.com", "b@x.com", "c@x.com"]),
+        ("URL", ["https://a.com", "https://b.com", "https://c.com"]),
+        (
+            "PHONE",
+            ["+5511999990001", "+5511999990002", "+5511999990003"],
+        ),
+        ("PORT", ["80", "443", "5432"]),
+        ("SEMVER", ["1.2.3", "1.10.0", "2.0.0"]),
+        ("IPV4", ["10.0.0.1", "10.0.0.2", "10.0.0.10"]),
+        ("INET", ["10.0.0.1", "10.0.0.2", "10.0.0.10"]),
+        ("CIDR", ["10.0.0.0/8", "10.1.0.0/16", "10.2.0.0/16"]),
+        (
+            "MACADDR",
+            [
+                "aa:bb:cc:dd:ee:01",
+                "aa:bb:cc:dd:ee:02",
+                "aa:bb:cc:dd:ee:03",
+            ],
+        ),
+        ("COUNTRY2", ["BR", "US", "DE"]),
+        ("CURRENCY", ["BRL", "USD", "EUR"]),
+        ("LANG2", ["pt", "en", "de"]),
+        ("COLOR", ["#ff0000", "#00ff00", "#0000ff"]),
+        ("BLOB", ["a", "b", "c"]),
+        ("LATITUDE", ["10.5", "20.5", "30.5"]),
+        ("BOOLEAN", ["true", "true", "false"]),
+        ("TEXT", ["a", "b", "c"]),
+        ("ENUM('new', 'paid', 'sent')", ["new", "paid", "sent"]),
+    ];
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str, values: &[Value]| {
+        rt.execute_query_with_params(sql, values)
+            .unwrap_or_else(|error| panic!("{sql} with {values:?}: {error}"))
+    };
+    let ids = |sql: &str, values: &[Value]| -> Vec<i64> {
+        let result = run(sql, values);
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect()
+    };
+    for (position, (kind, values)) in types.iter().enumerate() {
+        for index in ["", "BTREE", "HASH"] {
+            let t = format!("list{position}{index}");
+            run(
+                &format!("CREATE TABLE {t} (id INT, v {kind}, hit INT)"),
+                &[],
+            );
+            if !index.is_empty() {
+                run(&format!("CREATE INDEX i_{t} ON {t} (v) USING {index}"), &[]);
+            }
+            let quoted = matches!(*kind, "INT" | "BIGINT" | "FLOAT" | "PORT" | "LATITUDE");
+            let literal = |value: &str| match (quoted, *kind) {
+                (true, _) | (_, "BOOLEAN") => value.to_owned(),
+                _ => format!("'{value}'"),
+            };
+            let rows: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(id, value)| format!("({id}, {}, 0)", literal(value)))
+                .collect();
+            let fill = format!("INSERT INTO {t} (id, v, hit) VALUES {}", rows.join(", "));
+            run(&fill, &[]);
+            let stored = run(&format!("SELECT v FROM {t} WHERE id < 2 ORDER BY id"), &[]);
+            let own: Vec<Value> = (0..2)
+                .map(|row| stored.result.records[row].get("v").cloned().expect("v"))
+                .collect();
+            let text = vec![Value::text(values[0]), Value::text(values[1])];
+            let mixed = vec![own[0].clone(), text[1].clone()];
+
+            let mut conditions = vec!["v NOT IN ($1, $2)", "NOT (v IN ($1, $2))"];
+            // The name of a variant means nothing without the column.
+            if !kind.starts_with("ENUM") {
+                conditions.push("COALESCE(v, v) NOT IN ($1, $2)");
+            }
+            let cast = format!("v NOT IN (CAST($1 AS {kind}), CAST($2 AS {kind}))");
+            for (sent, list) in [("text", &text), ("its own type", &own), ("both", &mixed)] {
+                // The advice for older versions. A TIMESTAMP reads only seconds.
+                if sent == "text" && !kind.starts_with("ENUM") && *kind != "TIMESTAMP" {
+                    conditions.push(&cast);
+                } else {
+                    conditions.retain(|condition| *condition != cast);
+                }
+                for condition in &conditions {
+                    let what = format!("{kind} {index}, sent as {sent}: {condition}");
+                    let select = format!("SELECT id FROM {t} WHERE {condition}");
+                    assert_eq!(ids(&select, list), [2], "SELECT, {what}");
+                    run(&format!("UPDATE {t} SET hit = 1 WHERE {condition}"), list);
+                    let hit = format!("SELECT id FROM {t} WHERE hit = 1");
+                    assert_eq!(ids(&hit, &[]), [2], "UPDATE, {what}");
+                    run(&format!("DELETE FROM {t} WHERE {condition}"), list);
+                    let all = format!("SELECT id FROM {t} ORDER BY id");
+                    assert_eq!(ids(&all, &[]), [0, 1], "DELETE, {what}");
+                    run(&format!("DELETE FROM {t}"), &[]);
+                    run(&fill, &[]);
+                }
+            }
+        }
+    }
+}
+
+/// An `ENUM` row holds the place of its value in the list of the type. Compared
+/// with the text of the statement, no row was equal and `<>` found all (B-402).
+#[test]
+fn an_enum_compares_with_the_names_of_its_values() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let ids = |sql: &str| -> Vec<i64> {
+        let result = run(sql);
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect()
+    };
+    run("CREATE TABLE orders (id INT, status ENUM('new', 'paid', 'sent'), hit INT)");
+    run("CREATE TABLE parts (id INT, order_id INT, status TEXT)");
+    run("CREATE TABLE states (id INT, status ENUM('new', 'paid', 'sent'))");
+    run("CREATE VIEW all_orders AS SELECT id, status FROM orders");
+    run("INSERT INTO parts (id, order_id, status) VALUES (1, 1, 'new'), (2, 2, 'paid')");
+    run("INSERT INTO states (id, status) VALUES (1, 'new'), (2, 'paid')");
+    let fill = || {
+        run(
+            "INSERT INTO orders (id, status, hit) VALUES (1, 'new', 0), (2, 'paid', 0), \
+             (3, 'sent', 0)",
+        )
+    };
+    fill();
+    let joined = "SELECT o.id AS id FROM orders o JOIN parts p ON o.id = p.order_id";
+    for (condition, expected) in [
+        ("status <> 'paid'".to_owned(), vec![1, 3]),
+        ("NOT (status = 'paid')".to_owned(), vec![1, 3]),
+        ("'paid' <> status".to_owned(), vec![1, 3]),
+        ("status NOT IN ('new', 'paid')".to_owned(), vec![3]),
+        (
+            "status NOT IN (SELECT status FROM parts)".to_owned(),
+            vec![3],
+        ),
+        (
+            "status NOT IN (SELECT status FROM states)".to_owned(),
+            vec![3],
+        ),
+        (
+            "status IN (SELECT status FROM parts)".to_owned(),
+            vec![1, 2],
+        ),
+        ("status > 'new' AND status <= 'sent'".to_owned(), vec![2, 3]),
+        (
+            format!("id IN ({joined} WHERE o.status <> 'paid')"),
+            vec![1],
+        ),
+        (
+            format!("id IN ({joined} WHERE o.status NOT IN ('new'))"),
+            vec![2],
+        ),
+        (
+            "id IN (SELECT o.id FROM orders o LEFT JOIN states s ON o.status = s.status \
+             WHERE s.id IS NULL)"
+                .to_owned(),
+            vec![3],
+        ),
+    ] {
+        let select = format!("SELECT id FROM orders WHERE {condition} ORDER BY id");
+        assert_eq!(ids(&select), expected, "{condition}");
+        run(&format!("DELETE FROM orders WHERE {condition}"));
+        let left: Vec<i64> = (1..4).filter(|id| !expected.contains(id)).collect();
+        assert_eq!(
+            ids("SELECT id FROM orders ORDER BY id"),
+            left,
+            "DELETE WHERE {condition}"
+        );
+        run("DELETE FROM orders");
+        fill();
+    }
+    assert_eq!(ids("SELECT id FROM orders ORDER BY status DESC"), [3, 2, 1]);
+    run("INSERT INTO states (id, status) VALUES (3, 'sent')");
+    run("CREATE UNIQUE INDEX one_state ON states (status)");
+    run("INSERT INTO states (id, status) VALUES (9, 'paid') \
+         ON CONFLICT (status) DO UPDATE SET id = 9 WHERE states.status <> 'paid'");
+    assert_eq!(ids("SELECT id FROM states ORDER BY id"), [1, 2, 3]);
+
+    // Without the table of the column nobody knows the names, and a name that is
+    // not in the list has no place in it. Both would match every row.
+    for condition in [
+        "status <> 'late'",
+        "status = 1",
+        "status NOT IN ('paid', 'late')",
+        "status NOT LIKE 'pa%'",
+        "COALESCE(status, status) <> 'paid'",
+        "COALESCE(status, status) NOT IN ('paid')",
+        "id IN (SELECT q.id FROM (SELECT id, status FROM orders) q WHERE q.status <> 'paid')",
+        "id IN (SELECT o.id FROM orders o LEFT JOIN parts p ON o.status = p.status \
+         WHERE p.id IS NULL)",
+        "id IN (SELECT o.id FROM orders o JOIN parts p ON o.id = p.order_id \
+         WHERE o.status <> 'late')",
+    ] {
+        for sql in [
+            format!("DELETE FROM orders WHERE {condition}"),
+            format!("UPDATE orders SET hit = 1 WHERE {condition}"),
+            format!("SELECT id FROM orders WHERE {condition}"),
+        ] {
+            assert!(rt.execute_query(&sql).is_err(), "{sql}");
+        }
+        assert_eq!(ids("SELECT id FROM orders WHERE hit = 0"), [1, 2, 3]);
+    }
+    for sql in [
+        "SELECT * FROM all_orders WHERE status <> 'paid'",
+        "SELECT status, COUNT(*) AS c FROM orders GROUP BY status HAVING status <> 'paid'",
+        "DELETE FROM orders USING parts WHERE orders.id = parts.order_id \
+         AND orders.status NOT IN ('paid')",
+    ] {
+        assert!(rt.execute_query(sql).is_err(), "{sql}");
+    }
+    assert_eq!(ids("SELECT id FROM orders"), [1, 2, 3]);
+}
+
+/// `NOT IN` and an outer join select the rows without a partner. A partner of
+/// another type was not found, so a `DELETE` took every row (B-402).
+#[test]
+fn a_partner_of_another_type_is_found() {
+    let numbers: &[(&str, &str, &str)] = &[
+        ("INT", "7", "50"),
+        ("BIGINT", "7", "50"),
+        ("FLOAT", "7.0", "50"),
+        ("DECIMAL", "7", "50"),
+        ("NUMERIC(10, 2)", "7.00", "50"),
+        ("DECIMAL_TEXT", "'7.0'", "'50'"),
+    ];
+    let texts: &[(&str, &str, &str)] = &[("INT", "7", "50"), ("TEXT", "'7'", "'50'")];
+    let decimal_texts: &[(&str, &str, &str)] =
+        &[("DECIMAL", "7", "50"), ("TEXT", "'7.00'", "'50'")];
+    let moments: &[(&str, &str, &str)] = &[
+        ("DATE", "'2025-06-01'", "'2025-06-03'"),
+        (
+            "TIMESTAMP",
+            "'2025-06-01 00:00:00'",
+            "'2025-06-03 00:00:00'",
+        ),
+        (
+            "TIMESTAMPTZ",
+            "'2025-06-01T00:00:00Z'",
+            "'2025-06-03T00:00:00Z'",
+        ),
+        ("TEXT", "'2025-06-01T00:00:00Z'", "'2025-06-03T00:00:00Z'"),
+    ];
+    let one = "'00000000-0000-4000-8000-00000000000a'";
+    let two = "'00000000-0000-4000-8000-00000000000b'";
+    let uuids: &[(&str, &str, &str)] = &[("UUID", one, two), ("TEXT", one, two)];
+    let money: &[(&str, &str, &str)] = &[("MONEY", "'USD 7'", "'USD 50'")];
+
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let ids = |sql: &str| -> Vec<i64> {
+        let result = run(sql);
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect()
+    };
+    let mut table = 0;
+    for group in [numbers, texts, decimal_texts, moments, uuids, money] {
+        for (kind, first, second) in group {
+            for (other, partner, _) in group {
+                if kind == other && *kind == "TEXT" {
+                    continue;
+                }
+                table += 1;
+                let (t, p) = (format!("t{table}"), format!("p{table}"));
+                let what = format!("{kind} next to {other}");
+                run(&format!("CREATE TABLE {t} (id INT, v {kind})"));
+                run(&format!("CREATE TABLE {p} (id INT, v {other})"));
+                run(&format!("CREATE TABLE copy_{t} (id INT)"));
+                run(&format!("INSERT INTO {p} (id, v) VALUES (1, {partner})"));
+                let fill = || {
+                    run(&format!(
+                        "INSERT INTO {t} (id, v) VALUES (1, {first}), (2, {second})"
+                    ))
+                };
+                fill();
+                let without = format!(
+                    "SELECT o.id AS id FROM {t} o LEFT JOIN {p} n ON o.v = n.v WHERE n.id IS NULL"
+                );
+                let with = format!("SELECT o.id AS id FROM {t} o JOIN {p} n ON o.v = n.v");
+                assert_eq!(ids(&with), [1], "JOIN, {what}");
+                assert_eq!(ids(&without), [2], "LEFT JOIN, {what}");
+                run(&format!("INSERT INTO copy_{t} (id) {without}"));
+                assert_eq!(
+                    ids(&format!("SELECT id FROM copy_{t}")),
+                    [2],
+                    "INSERT, {what}"
+                );
+                for (condition, left) in [
+                    (format!("v NOT IN (SELECT v FROM {p})"), 1),
+                    (format!("NOT (v IN (SELECT v FROM {p}))"), 1),
+                    (format!("v IN (SELECT v FROM {p})"), 2),
+                    (format!("id IN ({without})"), 1),
+                    (format!("id IN ({with})"), 2),
+                ] {
+                    run(&format!("DELETE FROM {t} WHERE {condition}"));
+                    assert_eq!(
+                        ids(&format!("SELECT id FROM {t}")),
+                        [left],
+                        "DELETE WHERE {condition}, {what}"
+                    );
+                    run(&format!("DELETE FROM {t}"));
+                    fill();
+                }
+            }
+        }
+    }
+
+    // Both sides of a full join keep their rows, and NULL finds no partner.
+    run("CREATE TABLE a (id INT, v INT)");
+    run("CREATE TABLE b (id INT, v DECIMAL)");
+    run("INSERT INTO a (id, v) VALUES (1, 7), (2, 8), (3, NULL)");
+    run("INSERT INTO b (id, v) VALUES (4, 7.0), (5, 9.5), (6, NULL)");
+    let pairs = run("SELECT a.id AS x, b.id AS y FROM a FULL OUTER JOIN b ON a.v = b.v");
+    let mut pairs: Vec<_> = pairs
+        .result
+        .records
+        .iter()
+        .map(|record| (record.get("x").cloned(), record.get("y").cloned()))
+        .map(|(x, y)| {
+            let id = |value: Option<Value>| match value {
+                Some(Value::Integer(id)) => id,
+                _ => 0,
+            };
+            (id(x), id(y))
+        })
+        .collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, [(0, 5), (0, 6), (1, 4), (2, 0), (3, 0)]);
+}
+
+/// An expression has no declared type. A quoted number next to its result is a
+/// number, and a list keeps the rows that it names (B-402).
+#[test]
+fn expressions_compare_quoted_numbers_as_numbers() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE n (id INT, i INT, f FLOAT, d DECIMAL, day DATE, t TEXT)");
+    let fill = || {
+        run(
+            "INSERT INTO n (id, i, f, d, day, t) VALUES (1, 7, 7, 7, '1985-01-01', 'a'), \
+             (2, 50, 50.5, 50.5, '2025-06-01', 'b'), (3, 700, 700, 700, '2031-01-01', 'c')",
+        )
+    };
+    fill();
+    for (condition, expected) in [
+        ("COALESCE(i, 0) > '9'", vec![2, 3]),
+        ("COALESCE(f, f) < '100'", vec![1, 2]),
+        ("COALESCE(d, d) < '100'", vec![1, 2]),
+        ("'100' > i + 0", vec![1, 2]),
+        ("NOT (ABS(i) > '9')", vec![1]),
+        ("i + 0 < 'many'", vec![]),
+        ("COALESCE(day, day) < '2025-06-01'", vec![1]),
+        ("COALESCE(i, 0) NOT IN ('7', '50.0')", vec![3]),
+        ("COALESCE(f, f) NOT IN ('7', 50.5)", vec![3]),
+        ("COALESCE(d, d) NOT IN ('7.0', '50.50')", vec![3]),
+        (
+            "COALESCE(day, day) NOT IN ('1985-01-01', '2031-01-01')",
+            vec![2],
+        ),
+        // The select list wrote the text with its quotes.
+        (
+            "t NOT IN (SELECT CAST(t AS TEXT) FROM n WHERE id = 1)",
+            vec![2, 3],
+        ),
+        ("COALESCE(i, 0) BETWEEN '9' AND '100'", vec![2]),
+        ("NOT (COALESCE(i, 0) BETWEEN '9' AND '100')", vec![1, 3]),
+    ] {
+        let selected = run(&format!("SELECT id FROM n WHERE {condition} ORDER BY id"));
+        let selected: Vec<i64> = (0..selected.result.records.len())
+            .map(|row| int_at(&selected, row, "id"))
+            .collect();
+        assert_eq!(selected, expected, "{condition}");
+        run(&format!("DELETE FROM n WHERE {condition}"));
+        let left = uint_at(&run("SELECT COUNT(*) AS c FROM n"), 0, "c");
+        assert_eq!(left, 3 - expected.len() as u64, "DELETE WHERE {condition}");
+        run("DELETE FROM n");
+        fill();
+    }
+}
+
+/// Rows, indexes and a `CHECK` rule from v1.62.23, opened by this version. The
+/// file was written by `red-windows-x86_64.exe` of that release (B-402).
+#[test]
+fn typed_columns_of_an_older_version_compare_by_value() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("typed.rdb");
+    let fixture = include_bytes!("fixtures/typed-columns-1.62.23.rdb.gz");
+    let mut source = flate2::read::GzDecoder::new(&fixture[..]);
+    std::io::copy(
+        &mut source,
+        &mut std::fs::File::create(&path).expect("create"),
+    )
+    .expect("unpack");
+    let boot =
+        || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime boots");
+    let mut rt = boot();
+    for state in ["first start", "second start"] {
+        let run = |sql: &str| {
+            rt.execute_query(sql)
+                .unwrap_or_else(|error| panic!("{state}, {sql}: {error}"))
+        };
+        let ids = |sql: &str| -> Vec<i64> {
+            let result = run(sql);
+            (0..result.result.records.len())
+                .map(|row| int_at(&result, row, "id"))
+                .collect()
+        };
+        // The same rows without an index, with BTREE, HASH and UNIQUE.
+        for t in ["old_none", "old_btree", "old_hash", "old_unique"] {
+            for (condition, expected) in [
+                ("made < '2025-06-01'", vec![1, 2, 3]),
+                ("made = '2025-06-01'", vec![4]),
+                ("made = 1748736000", vec![4]),
+                ("made IN ('1985-01-01', 1748736000)", vec![2, 4]),
+                ("seen >= '2000-01-01'", vec![3, 4, 5]),
+                ("seen = 1748736000000", vec![4]),
+                ("seen < 473385600000", vec![1]),
+                ("born <= '1985-01-01'", vec![1, 2]),
+                ("born = '2000-01-01'", vec![3]),
+                ("price > 9", vec![2, 3, 4, 5]),
+                ("price = '10.50'", vec![2]),
+                ("price NOT IN (7, 10.5)", vec![3, 4, 5]),
+                ("n < '50'", vec![1, 2]),
+                ("n = '50'", vec![3]),
+                ("cost >= 'USD 50'", vec![3, 4, 5]),
+            ] {
+                let select = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+                assert_eq!(ids(&select), expected, "{state}, {t}: {condition}");
+                run(&format!("UPDATE {t} SET hit = 0"));
+                run(&format!("UPDATE {t} SET hit = 1 WHERE {condition}"));
+                let hit = format!("SELECT id FROM {t} WHERE hit = 1 ORDER BY id");
+                assert_eq!(ids(&hit), expected, "{state}, UPDATE {t}: {condition}");
+            }
+            let by_day = format!("SELECT id FROM {t} ORDER BY made DESC LIMIT 2");
+            assert_eq!(ids(&by_day), [5, 4], "{state}, {t}");
+        }
+        // CHECK (n > 9) and CHECK (code NOT IN (10, 100)). The old version took
+        // the code 10 of the first row, because a list did not find decimals.
+        assert_eq!(ids("SELECT id FROM old_check WHERE code = 10"), [1]);
+        for values in ["(9, 8, 5)", "(9, 50, 100)"] {
+            let sql = format!("INSERT INTO old_check (id, n, code) VALUES {values}");
+            let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("CHECK constraint violated"), "{error}");
+        }
+        run("INSERT INTO old_check (id, n, code) VALUES (9, 50, 7)");
+        run("DELETE FROM old_check WHERE id = 9");
+        if state == "first start" {
+            rt.checkpoint().expect("checkpoint");
+            drop(rt);
+            rt = boot();
+        }
+    }
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for t in ["old_none", "old_btree", "old_hash", "old_unique"] {
+        run(&format!("DELETE FROM {t} WHERE made < '2025-06-01'"));
+        run(&format!("DELETE FROM {t} WHERE seen = 1748736000000"));
+        let left = run(&format!("SELECT id FROM {t}"));
+        assert_eq!(left.result.records.len(), 1, "{t}");
+        assert_eq!(int_at(&left, 0, "id"), 5, "{t}");
+    }
+}
+
 #[test]
 fn text_that_is_no_value_of_the_column_type_is_refused() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -4332,8 +5131,12 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         rt.execute_query(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
     };
-    run("CREATE TABLE orders (id INT PRIMARY KEY, created TIMESTAMP, price DECIMAL, n INT)");
-    run("INSERT INTO orders (id, created, price, n) VALUES (1, '2025-01-01 00:00:00', 9, 1)");
+    run(
+        "CREATE TABLE orders (id INT PRIMARY KEY, created TIMESTAMP, price DECIMAL, cost MONEY, \
+         n INT)",
+    );
+    run("INSERT INTO orders (id, created, price, cost, n) \
+         VALUES (1, '2025-01-01 00:00:00', 9, 'USD 9', 1)");
     let count = || uint_at(&run("SELECT COUNT(*) AS n FROM orders WHERE n = 1"), 0, "n");
     for condition in [
         "created < 'yesterday'",
@@ -4344,6 +5147,8 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "created BETWEEN '2025-01-01' AND 'soon'",
         "NOT (price = 'cheap')",
         "n < 'many'",
+        "NOT (cost > 5)",
+        "cost <> -5",
     ] {
         for sql in [
             format!("DELETE FROM orders WHERE {condition}"),

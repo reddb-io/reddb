@@ -202,6 +202,7 @@ fn legacy_precision() {
 fn cast_fast_paths() {
     for (input, target, expected) in [
         (Value::Integer(42), DataType::Text, Value::text("42")),
+        (Value::text("a'b"), DataType::Text, Value::text("a'b")),
         (Value::Integer(42), DataType::BigInt, Value::BigInt(42)),
         (Value::Integer(42), DataType::Float, Value::Float(42.0)),
         (

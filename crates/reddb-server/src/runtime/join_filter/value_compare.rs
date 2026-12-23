@@ -1,11 +1,11 @@
 //! Native comparison entry points retain ambient secret admission.
 use super::*;
+pub(in crate::runtime) use reddb_engine::query::runtime::values::{
+    literal_beside_number, runtime_value_number, runtime_value_text, runtime_value_text_cow,
+    runtime_value_text_str, runtime_values_equal, table_column_name,
+};
 pub(in crate::runtime::join_filter) use reddb_engine::query::runtime::values::{
     runtime_exact_integer_cmp, value_as_i64, value_as_u64,
-};
-pub(in crate::runtime) use reddb_engine::query::runtime::values::{
-    runtime_value_number, runtime_value_text, runtime_value_text_cow, runtime_value_text_str,
-    runtime_values_equal, table_column_name,
 };
 
 pub(in crate::runtime) fn compare_runtime_values(
@@ -19,6 +19,23 @@ pub(in crate::runtime) fn compare_runtime_values(
         op,
         &crate::runtime::execution_context::secret_query_input,
     )
+}
+
+/// A row of an ENUM column holds a place in the list of its type, and only its
+/// table knows the names. Without them `<>` and NOT would accept every row.
+pub(in crate::runtime) fn refuse_unnamed_variant(
+    left: &Value,
+    right: &Value,
+) -> crate::RedDBResult<()> {
+    let is_variant = |value: &Value| matches!(value, Value::EnumValue(_));
+    if is_variant(left) == is_variant(right) || left.is_null() || right.is_null() {
+        return Ok(());
+    }
+    Err(crate::RedDBError::Query(
+        "an ENUM column can be compared with text only in the WHERE of a query on its own table, \
+         not on the result of a view, a subquery or GROUP BY"
+            .into(),
+    ))
 }
 
 /// Decode each encrypted layer under the read allowance, without recursion.
@@ -69,6 +86,7 @@ pub(in crate::runtime) fn try_compare_runtime_values(
     } else {
         Cow::Borrowed(right)
     };
+    refuse_unnamed_variant(&left, &right)?;
     Ok(reddb_engine::query::runtime::values::compare_runtime_values(&left, &right, op, &Some))
 }
 /// The order that `ORDER BY`, `MIN` and `MAX` use.

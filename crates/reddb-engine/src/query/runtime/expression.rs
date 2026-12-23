@@ -454,6 +454,8 @@ fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
         }
+        // The display form of a text has quotes.
+        (Value::Text(_), DT::Text) => src.clone(),
         (v, DT::Text) => Value::text(
             reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
         ),

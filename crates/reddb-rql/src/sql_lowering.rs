@@ -1735,6 +1735,22 @@ fn flipped_compare_op(op: CompareOp) -> CompareOp {
 fn literal_expr_value(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Literal { value, .. } => Some(value.clone()),
+        // `IN (-5)` is a list of values like `IN (5)`.
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::Literal {
+                value: Value::Integer(number),
+                ..
+            } => number.checked_neg().map(Value::Integer),
+            Expr::Literal {
+                value: Value::Float(number),
+                ..
+            } => Some(Value::Float(-number)),
+            _ => None,
+        },
         _ => None,
     }
 }
