@@ -240,3 +240,429 @@ fn b321_dump_of_a_missing_database_fails() {
     );
     assert_eq!(fs::read_dir(fixture.0.path()).expect("list").count(), 0);
 }
+
+fn definitions(dump: &Path) -> Value {
+    fs::read_to_string(dump)
+        .expect("dump")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .find_map(|line| line.get("definitions").cloned())
+        .expect("definitions")
+}
+
+/// The same dump with other definitions, or with none.
+fn with_definitions(dump: &Path, output: &Path, definitions: Option<&Value>) {
+    let mut lines = String::new();
+    for line in fs::read_to_string(dump).expect("dump").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("JSON line");
+        let map = line.as_object_mut().expect("object");
+        if map.remove("definitions").is_some() {
+            if let Some(definitions) = definitions {
+                map.insert("definitions".to_string(), definitions.clone());
+            }
+        }
+        lines.push_str(&format!("{line}\n"));
+    }
+    fs::write(output, lines).expect("write dump");
+}
+
+fn restore(database: &Path, dump: &Path, args: &[&str]) -> Output {
+    let dump = dump.to_str().expect("UTF-8 path");
+    red("restore", database, &[&["-i", dump][..], args].concat())
+}
+
+#[test]
+fn b510_restore_makes_the_tables_that_the_dump_describes() {
+    let fixture = Fixture::new();
+    let (source, restored) = (fixture.path("source.rdb"), fixture.path("restored.rdb"));
+    run(
+        &source,
+        &[
+            "CREATE TABLE parents (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, up INT, \
+             CONSTRAINT up_key FOREIGN KEY (up) REFERENCES parents (id))",
+            "INSERT INTO parents (name) VALUES ('one'), ('two'), ('three')",
+            "UPDATE parents SET up = 3 WHERE id = 1",
+            "DELETE FROM parents WHERE id = 2",
+            // Its name comes before the one of its parent.
+            "CREATE TABLE children (id INT GENERATED ALWAYS AS IDENTITY, parent INT, made DATE \
+             DEFAULT '2026-01-02', size INT CHECK (size > 0), code TEXT, \
+             CONSTRAINT parent_key FOREIGN KEY (parent) REFERENCES parents (id) ON DELETE CASCADE)",
+            "CREATE UNIQUE INDEX one_code ON children (code) USING HASH",
+            "INSERT INTO children (parent, size, code) VALUES (3, 1, 'a'), (NULL, 2, 'b')",
+            "CREATE TABLE times (id INT) WITH (timestamps = true)",
+            "INSERT INTO times (id) VALUES (1)",
+            "CREATE TABLE people (id INT, org TEXT, email TEXT MASKED WITH EMAIL) TENANT BY (org)",
+            "CREATE POLICY low ON people FOR SELECT USING (id < 5)",
+            "ALTER TABLE people ENABLE ROW LEVEL SECURITY",
+            "INSERT INTO people (id, org, email) VALUES (1, 'acme', 'ana@example.com')",
+            "CREATE DOCUMENT logs",
+            "INSERT INTO logs DOCUMENT VALUES ({\"level\": \"info\", \"org\": \"acme\"})",
+            "INSERT INTO logs DOCUMENT VALUES ({\"level\": \"warn\"})",
+            "CREATE UNIQUE INDEX one_level ON logs (level) USING HASH",
+            "ALTER TABLE logs ENABLE TENANCY ON (org)",
+            "ALTER TABLE logs ADD COLUMN mail TEXT MASKED WITH EMAIL",
+            "CREATE KV settings",
+            "KV PUT settings.color = 'red'",
+            "INSERT INTO undeclared (a, b) VALUES (1, 'x')",
+            "CREATE INDEX by_a ON undeclared (a) USING HASH",
+            "CREATE TABLE no_rows (id INT PRIMARY KEY)",
+            "CREATE MATERIALIZED VIEW seen AS SELECT id FROM times",
+            "REFRESH MATERIALIZED VIEW seen",
+            "CREATE QUEUE jobs",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    let output = dump(&source, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    for restored_or_dumped in [stderr(&output), {
+        let output = restore(&restored, &file, &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        stderr(&output)
+    }] {
+        for name in ["users and their rights", "view seen", "jobs"] {
+            assert!(restored_or_dumped.contains(name), "{restored_or_dumped}");
+        }
+    }
+
+    let again = fixture.path("again.jsonl");
+    let output = dump(&restored, &again, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        definitions(&again)["collections"],
+        definitions(&file)["collections"]
+    );
+    let rows_only = |file: &Path| {
+        let mut lines = lines(file);
+        for line in &mut lines {
+            line.as_object_mut().expect("object").remove("definitions");
+        }
+        lines
+    };
+    assert_eq!(rows_only(&again), rows_only(&file));
+
+    run(
+        &restored,
+        &[
+            "INSERT INTO parents (name) VALUES ('four')",
+            "INSERT INTO children (size, code) VALUES (1, 'c')",
+        ],
+    );
+    let last = |table: &str| rows(&restored, &format!("SELECT MAX(id) AS id FROM {table}"));
+    assert_eq!(last("parents")[0]["id"], 4);
+    assert_eq!(last("children")[0]["id"], 3);
+    for refused in [
+        "INSERT INTO parents (name) VALUES ('one')",
+        "INSERT INTO children (parent, size) VALUES (99, 1)",
+        "INSERT INTO children (size) VALUES (0)",
+        "INSERT INTO children (size, code) VALUES (1, 'a')",
+        "INSERT INTO logs DOCUMENT VALUES ({\"level\": \"info\"})",
+    ] {
+        assert!(
+            !red("query", &restored, &[refused]).status.success(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn b510_restore_names_the_rows_without_a_parent() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE parents (id INT PRIMARY KEY)",
+            "INSERT INTO parents (id) VALUES (1), (2)",
+            "CREATE TABLE children (id INT, parent INT, \
+             CONSTRAINT parent_key FOREIGN KEY (parent) REFERENCES parents (id))",
+            "INSERT INTO children (id, parent) VALUES (10, 1), (11, 2), (12, NULL), (13, 2)",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &[]).status.success());
+    let text = fs::read_to_string(&file).expect("dump");
+    let shorter: String = text
+        .lines()
+        .filter(|line| !line.starts_with(r#"{"collection":"parents","fields":{"id":2}"#))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(shorter.len(), text.len());
+    fs::write(&file, shorter).expect("write dump");
+
+    let target = fixture.path("target.rdb");
+    let output = restore(&target, &file, &[]);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    for part in [
+        "2 row(s) of 'children'",
+        "(id = 11, parent = 2)",
+        "(id = 13, parent = 2)",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    let find = error
+        .split_once("To find them: ")
+        .and_then(|(_, rest)| rest.split_once(". Rows:"))
+        .expect("a query")
+        .0;
+    assert_eq!(rows(&target, find).len(), 2);
+    run(
+        &target,
+        &[
+            &find.replacen("SELECT *", "DELETE", 1),
+            "INSERT INTO children (id, parent) VALUES (14, 1)",
+        ],
+    );
+    assert_eq!(rows(&target, "SELECT id FROM children").len(), 3);
+}
+
+#[test]
+fn b510_rows_keep_their_expiry_time() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE sessions (id INT)",
+            "INSERT INTO sessions (id) VALUES (1) WITH TTL 1 h",
+            "INSERT INTO sessions (id) VALUES (2) WITH EXPIRES AT 4102444800000",
+            "INSERT INTO sessions (id) VALUES (3)",
+            "CREATE TABLE short (id INT) WITH TTL 1 h",
+            "INSERT INTO short (id) VALUES (1)",
+            "INSERT INTO short (id) VALUES (2)",
+            "INSERT INTO short (id) VALUES (3)",
+            "CREATE DOCUMENT logs",
+            "INSERT INTO logs DOCUMENT VALUES ({\"n\": 1}) WITH TTL 1 h",
+            "CREATE KV cache",
+            "KV PUT cache.a = 'x' EXPIRE 1 h",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &[]).status.success());
+    let of = |file: &Path, collection: &str| {
+        let lines = lines(file).into_iter();
+        lines
+            .filter(|line| line["collection"] == collection)
+            .map(|line| (line["expires_at_ms"].clone(), line["ttl_ms"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(&file, "sessions")[1].0, 4_102_444_800_000_u64);
+    assert_eq!(of(&file, "sessions")[2], (Value::Null, Value::Null));
+    let collections = ["sessions", "short", "logs", "cache"];
+    for collection in collections {
+        let first = &of(&file, collection)[0];
+        assert!(first.0.is_u64(), "{collection}: {first:?}");
+        assert_eq!(first.1, 3_600_000, "{collection}");
+    }
+
+    let restored = fixture.path("restored.rdb");
+    let output = restore(&restored, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let again = fixture.path("again.jsonl");
+    assert!(dump(&restored, &again, &[]).status.success());
+    for collection in collections {
+        assert_eq!(of(&again, collection), of(&file, collection));
+    }
+
+    // One row of `short` expired after the dump, one never expires, and one
+    // expires soon.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_millis() as u64;
+    let soon = now_ms + 5_000;
+    let mut edited = String::new();
+    for line in fs::read_to_string(&file).expect("dump").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("JSON line");
+        if line["collection"] == "short" {
+            line["expires_at_ms"] = match line["fields"]["id"].as_u64() {
+                Some(1) => 1_000.into(),
+                Some(2) => Value::Null,
+                _ => soon.into(),
+            };
+            line.as_object_mut().expect("object").remove("ttl_ms");
+        }
+        edited.push_str(&format!("{line}\n"));
+    }
+    fs::write(&file, edited).expect("write dump");
+    let later = fixture.path("later.rdb");
+    let output = restore(&later, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let note = stderr(&output);
+    assert!(note.contains("1 row(s) expired since the dump"), "{note}");
+    let left = std::time::UNIX_EPOCH + std::time::Duration::from_millis(soon + 500);
+    std::thread::sleep(
+        left.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    );
+    let ids = rows(&later, "SELECT id FROM short");
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(ids[0]["id"], 2);
+}
+
+#[test]
+fn b510_restore_writes_nothing_without_a_usable_definition() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE notes (id INT PRIMARY KEY, at DATE)",
+            "INSERT INTO notes (id, at) VALUES (1, '2026-01-02')",
+            "CREATE TABLE more (id INT)",
+            "INSERT INTO more (id) VALUES (1)",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &[]).status.success());
+    let good = definitions(&file);
+
+    let mut broken = good.clone();
+    broken["collections"][1]["statements"][0] = "CREATE TABLE notes (id NO_SUCH_TYPE)".into();
+    let mut other = good.clone();
+    other["collections"][1]["statements"][0] = "DELETE FROM more".into();
+    let mut wrong_target = good.clone();
+    wrong_target["collections"][1]["statements"][0] = "CREATE TABLE elsewhere (id INT)".into();
+    let edited = fixture.path("edited.jsonl");
+    for (number, (definitions, expected)) in [
+        (None, "more, notes"),
+        (Some(&broken), "NO_SUCH_TYPE"),
+        (Some(&other), "DELETE FROM more"),
+        (Some(&wrong_target), "elsewhere"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        with_definitions(&file, &edited, definitions);
+        let target = fixture.path(&format!("target{number}.rdb"));
+        run(&target, &["CREATE TABLE before (id INT)"]);
+        let output = restore(&target, &edited, &[]);
+        assert!(!output.status.success(), "{expected}");
+        let error = stderr(&output);
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("No row was restored"), "{error}");
+        let after = fixture.path("after.jsonl");
+        assert!(dump(&target, &after, &[]).status.success());
+        assert_eq!(lines(&after).len(), 0, "{expected}");
+    }
+
+    with_definitions(&file, &edited, None);
+    let target = fixture.path("untyped.rdb");
+    let output = restore(&target, &edited, &["--without-definitions"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
+}
+
+#[test]
+fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE people (id INT, org TEXT, email TEXT MASKED WITH EMAIL) TENANT BY (org)",
+            "CREATE POLICY low ON people FOR SELECT USING (id < 5)",
+            "ALTER TABLE people ENABLE ROW LEVEL SECURITY",
+            "INSERT INTO people (id, org, email) VALUES (1, 'acme', 'ana@example.com')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &["--collection", "people"])
+        .status
+        .success());
+
+    let target = fixture.path("target.rdb");
+    run(
+        &target,
+        &["CREATE TABLE people (id INT, org TEXT, email TEXT)"],
+    );
+    let output = restore(&target, &file, &[]);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    for missing in [
+        "mask on email",
+        "tenancy by org",
+        "row policy low",
+        "row level security",
+    ] {
+        assert!(error.contains(missing), "{missing}: {error}");
+    }
+    assert_eq!(rows(&target, "SELECT id FROM people").len(), 0);
+    let output = restore(&target, &file, &["--without-definitions"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // The protections are there, and the rest differs.
+    let target = fixture.path("protected.rdb");
+    run(
+        &target,
+        &[
+            "CREATE TABLE people (id BIGINT, org TEXT, email TEXT MASKED WITH EMAIL) \
+             TENANT BY (org)",
+            "CREATE POLICY low ON people FOR SELECT USING (id < 5)",
+            "ALTER TABLE people ENABLE ROW LEVEL SECURITY",
+        ],
+    );
+    let output = restore(&target, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let note = stderr(&output);
+    assert!(
+        note.contains("'people' exists and its definition differs"),
+        "{note}"
+    );
+}
+
+#[test]
+fn b510_restore_can_rename_the_table_and_read_a_dump_without_rows() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT UNIQUE)",
+            "CREATE INDEX by_body ON notes (body) USING HASH",
+            "INSERT INTO notes (id, body) VALUES (1, 'one')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &["--collection", "notes"])
+        .status
+        .success());
+    let target = fixture.path("target.rdb");
+    let output = restore(&target, &file, &["--collection", "copies"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let twice = "INSERT INTO copies (id, body) VALUES (2, 'one')";
+    assert!(!red("query", &target, &[twice]).status.success());
+
+    run(
+        &source,
+        &["CREATE POLICY p ON notes FOR SELECT USING (id = 1)"],
+    );
+    assert!(dump(&source, &file, &["--collection", "notes"])
+        .status
+        .success());
+    let output = restore(
+        &fixture.path("other.rdb"),
+        &file,
+        &["--collection", "copies"],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("can't rename"),
+        "{}",
+        stderr(&output)
+    );
+
+    let only_definitions = fixture.path("only.jsonl");
+    fs::write(
+        &only_definitions,
+        format!(
+            "{}\n",
+            serde_json::json!({"kind": "reddb.definitions.v1", "definitions": definitions(&file)})
+        ),
+    )
+    .expect("write dump");
+    let target = fixture.path("empty.rdb");
+    let output = restore(&target, &only_definitions, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(rows(&target, "SELECT id FROM notes").len(), 0);
+}

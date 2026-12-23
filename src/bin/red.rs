@@ -1716,6 +1716,7 @@ fn canonical_restored_config_key(key: &str) -> Result<&str, String> {
 // config keys rather than dump rows.
 fn restored_config_key_winners<R: Read>(
     reader: R,
+    contents: &mut dump::Contents,
 ) -> std::io::Result<std::collections::HashMap<String, String>> {
     use std::collections::hash_map::Entry;
 
@@ -1725,6 +1726,7 @@ fn restored_config_key_winners<R: Read>(
         let Ok(reddb::json::Value::Object(record)) = reddb::json::from_str(line.trim()) else {
             continue;
         };
+        contents.see(&record);
         let Some(collection) = record.get("collection").and_then(|value| value.as_str()) else {
             continue;
         };
@@ -2618,6 +2620,10 @@ fn run_cli() {
                     summary.masked
                 );
             }
+            eprintln!(
+                "note: not in this dump: {}",
+                summary.not_included.join("; ")
+            );
             if json_mode {
                 let path = summary.path.as_ref().map_or_else(String::new, |path| {
                     format!("\"path\":\"{}\",", json_escape(path))
@@ -2665,8 +2671,9 @@ fn run_cli() {
                 std::process::exit(1);
             });
 
+            let mut contents = dump::Contents::default();
             let config_key_winners = std::fs::File::open(&input_path)
-                .and_then(restored_config_key_winners)
+                .and_then(|input| restored_config_key_winners(input, &mut contents))
                 .unwrap_or_else(|error| {
                     if json_mode {
                         json_error("restore", &format!("read failed: {error}"));
@@ -2683,8 +2690,28 @@ fn run_cli() {
                 std::process::exit(1);
             });
 
+            let notes = contents
+                .prepare(
+                    &rt,
+                    override_collection.as_deref(),
+                    flag_bool(&result.flags, "without-definitions"),
+                )
+                .unwrap_or_else(|err| {
+                    let err = format!("{err}. No row was restored.");
+                    if json_mode {
+                        json_error("restore", &err);
+                    }
+                    eprintln!("restore error: {err}");
+                    std::process::exit(1);
+                });
+            for note in &notes {
+                eprintln!("note: {note}");
+            }
+
+            let mut identities = std::collections::HashMap::<String, Vec<(String, i64)>>::new();
             let mut restored = 0usize;
             let mut errors = 0usize;
+            let mut expired = 0usize;
             let mut restored_secret_keys = 0usize;
             let mut auth_store: Option<std::sync::Arc<reddb::auth::AuthStore>> = None;
             for (line_no, line) in restore_input_lines(input).enumerate() {
@@ -2709,9 +2736,11 @@ fn run_cli() {
                     }
                 };
                 if let reddb::json::Value::Object(map) = &parsed {
-                    if map.get("kind").and_then(|value| value.as_str())
-                        == Some("reddb.vault_entries.v1")
-                    {
+                    let kind = map.get("kind").and_then(|value| value.as_str());
+                    if kind == Some(dump::DEFINITIONS_KIND) {
+                        continue;
+                    }
+                    if kind == Some("reddb.vault_entries.v1") {
                         let imported = (|| -> Result<usize, String> {
                             if auth_store.is_none() {
                                 auth_store = attach_cli_vault(&rt, true)?;
@@ -2839,8 +2868,16 @@ fn run_cli() {
                         continue;
                     }
                 }
-                let (collection, entity_type, fields) = match &parsed {
+                let (collection, entity_type, fields, expiry) = match &parsed {
                     reddb::json::Value::Object(map) => {
+                        let expiry = match dump::expiry(map) {
+                            Ok(expiry) => expiry,
+                            Err(error) => {
+                                errors += 1;
+                                eprintln!("line {}: {error}", line_no + 1);
+                                continue;
+                            }
+                        };
                         let entity_type = match dump::entity_type(map) {
                             Ok(entity_type) => entity_type,
                             Err(error) => {
@@ -2864,7 +2901,7 @@ fn run_cli() {
                         };
                         let fields = map.get("fields").cloned();
                         match (coll, fields) {
-                            (Some(c), Some(f)) => (c, entity_type, f),
+                            (Some(c), Some(f)) => (c, entity_type, f, expiry),
                             _ => {
                                 errors += 1;
                                 continue;
@@ -2924,6 +2961,24 @@ fn run_cli() {
                     );
                     continue;
                 }
+                let identity = identities
+                    .entry(collection.clone())
+                    .or_insert_with(|| rt.identity_values(&collection).unwrap_or_default());
+                for (column, last) in identity {
+                    let value = cols.iter().position(|name| name == column);
+                    if let Some(value) = value.and_then(|at| values[at].as_integer()) {
+                        *last = value.max(*last);
+                    }
+                }
+                let own_expiry = expiry.is_some();
+                let expiry = expiry.unwrap_or_default();
+                if expiry
+                    .expires_at_ms
+                    .is_some_and(|deadline_ms| deadline_ms <= reddb::utils::now_unix_millis())
+                {
+                    expired += 1;
+                    continue;
+                }
                 let insert = reddb_rql::ast::InsertQuery {
                     table: collection,
                     entity_type,
@@ -2933,19 +2988,34 @@ fn run_cli() {
                     source: None,
                     on_conflict: None,
                     returning: None,
-                    ttl_ms: None,
-                    expires_at_ms: None,
+                    ttl_ms: expiry.ttl_ms,
+                    expires_at_ms: expiry.expires_at_ms,
                     with_metadata: Vec::new(),
                     auto_embed: None,
                     suppress_events: false,
                 };
-                match rt.import_dump_row(insert) {
+                match rt.import_dump_row(insert, own_expiry) {
                     Ok(_) => restored += 1,
                     Err(e) => {
                         errors += 1;
                         eprintln!("line {}: {}", line_no + 1, e);
                     }
                 }
+            }
+            if expired > 0 {
+                eprintln!("note: {expired} row(s) expired since the dump and weren't restored");
+            }
+            for (collection, columns) in &identities {
+                for (column, last) in columns {
+                    if let Err(err) = rt.advance_identity(collection, column, *last) {
+                        errors += 1;
+                        eprintln!("identity column {column} of '{collection}': {err}");
+                    }
+                }
+            }
+            if let Err(err) = rt.check_imported_references() {
+                errors += 1;
+                eprintln!("check of the foreign keys: {err}");
             }
             if let Err(err) = rt.checkpoint() {
                 errors += 1;
@@ -6668,8 +6738,11 @@ mod tests {
 
     #[test]
     fn restore_config_collision_scan_fails_closed_on_read_error() {
-        let error = restored_config_key_winners(OneConfigLineThenError { emitted: false })
-            .expect_err("a partial collision scan must not permit restore writes");
+        let error = restored_config_key_winners(
+            OneConfigLineThenError { emitted: false },
+            &mut dump::Contents::default(),
+        )
+        .expect_err("a partial collision scan must not permit restore writes");
 
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert_eq!(error.to_string(), "synthetic restore read failure");

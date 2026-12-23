@@ -59,7 +59,7 @@ class DumpRestore(unittest.TestCase):
         source.write_text('{"collection":"accepted","fields":{"id":1}}\nnot JSON\n', encoding="utf-8")
         for flags in [[], ["--json"]]:
             result = self.cli("restore", "--path", self.root / f"partial{len(flags)}.rdb",
-                              "-i", source, *flags, success=False)
+                              "-i", source, "--without-definitions", *flags, success=False)
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("line 2", result.stderr)
             if flags:
@@ -70,7 +70,7 @@ class DumpRestore(unittest.TestCase):
         source.write_text(json.dumps({"collection": "rows; DROP TABLE protected",
                                       "fields": {"id": 1}}) + "\n", encoding="utf-8")
         result = self.cli("restore", "--path", self.root / "identifiers.rdb", "-i", source,
-                          success=False)
+                          "--without-definitions", success=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsupported collection identifier", result.stderr)
 
@@ -81,7 +81,7 @@ class DumpRestore(unittest.TestCase):
         source = self.root / "numbers.jsonl"
         source.write_text(json.dumps({"collection": "exact_numbers", "fields": fields}) + "\n", encoding="utf-8")
         target = self.root / "numbers.rdb"
-        self.cli("restore", "--path", target, "-i", source)
+        self.cli("restore", "--path", target, "-i", source, "--without-definitions")
         _, records = self.dump(target, "numbers-restored.jsonl")
         self.assertEqual([r["fields"] for r in records if r.get("collection") == "exact_numbers"],
                          [fields])
