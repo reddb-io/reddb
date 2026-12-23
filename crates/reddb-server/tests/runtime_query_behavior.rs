@@ -1925,6 +1925,86 @@ fn match_where_filters_nodes_by_label_property() {
 }
 
 #[test]
+fn match_where_gives_the_same_answer_on_every_run() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    for sql in [
+        // The result cache would repeat the first answer.
+        "SET CONFIG runtime.result_cache.enabled = false",
+        "INSERT INTO people NODE (label, name, age) VALUES ('p1', 'Zeca', 10)",
+        "INSERT INTO people NODE (label, name, age) VALUES ('p2', 'Zelia', 20)",
+        "INSERT INTO people NODE (label, name, age) VALUES ('p3', 'Ana', 30)",
+        "INSERT INTO people NODE (label, name) VALUES ('p4', 'Bia')",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+
+    for (condition, expected) in [
+        // Text conditions, twice in the same form with another value.
+        ("n.name STARTS WITH 'Ze'", vec!["Zeca", "Zelia"]),
+        ("n.name STARTS WITH 'An'", vec!["Ana"]),
+        ("n.name ENDS WITH 'ca'", vec!["Zeca"]),
+        ("n.name CONTAINS 'el'", vec!["Zelia"]),
+        ("n.name LIKE 'Ze%'", vec!["Zeca", "Zelia"]),
+        ("NOT n.name STARTS WITH 'Ze'", vec!["Ana", "Bia"]),
+        ("n.age > 15 AND n.name STARTS WITH 'Ze'", vec!["Zelia"]),
+        ("n.name STARTS WITH 'An' OR n.age = 10", vec!["Ana", "Zeca"]),
+        ("n.age BETWEEN 15 AND 35", vec!["Ana", "Zelia"]),
+        // Expressions.
+        ("LOWER(n.name) = 'zeca'", vec!["Zeca"]),
+        ("NOT LOWER(n.name) = 'zeca'", vec!["Ana", "Bia", "Zelia"]),
+        ("LENGTH(n.name) > 3", vec!["Zeca", "Zelia"]),
+        ("n.name ILIKE 'ze%'", vec!["Zeca", "Zelia"]),
+        ("n.name || 'x' = 'Anax'", vec!["Ana"]),
+        ("10 = n.age", vec!["Zeca"]),
+        ("n.age + 1 > 20", vec!["Ana", "Zelia"]),
+        // Without an age the condition is unknown, also after NOT.
+        ("NOT n.age + 1 > 20", vec!["Zeca"]),
+        ("COALESCE(n.age, 0) = 0", vec!["Bia"]),
+        ("n.age IS DISTINCT FROM 10", vec!["Ana", "Bia", "Zelia"]),
+    ] {
+        let sql = format!("MATCH (n) WHERE {condition} RETURN n.name");
+        for run in 1..=3 {
+            let result = rt.execute_query(&sql).expect(&sql);
+            let mut names: Vec<String> = result
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("n.name") {
+                    Some(Value::Text(name)) => name.to_string(),
+                    other => panic!("expected n.name text, got {other:?}"),
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, expected, "{sql}, run {run}");
+        }
+    }
+}
+
+#[test]
+fn match_where_reports_a_condition_it_cannot_test() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
+    rt.execute_query("INSERT INTO people NODE (label, name) VALUES ('p1', 'Zeca')")
+        .expect("insert");
+    rt.execute_query("CREATE TABLE names (name TEXT)")
+        .expect("table");
+    for (condition, message) in [
+        ("n.name + 1 > 2", "operator Add not defined"),
+        (
+            "n.name IN (SELECT name FROM names)",
+            "does not support a subquery",
+        ),
+        (
+            "NOT n.name IN (SELECT name FROM names)",
+            "does not support a subquery",
+        ),
+    ] {
+        let sql = format!("MATCH (n) WHERE {condition} RETURN n.name");
+        let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+        assert!(error.contains(message), "{sql}: {error}");
+    }
+}
+
+#[test]
 fn match_return_property_projects_actual_values() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('a', 'Alice')")

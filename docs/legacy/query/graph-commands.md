@@ -18,6 +18,11 @@ MATCH (node_alias[:label])-[edge_alias[:label]]->(node_alias[:label])
 RETURN expressions
 ```
 
+`WHERE` accepts the conditions of a `SELECT`: comparisons, `AND`, `OR`, `NOT`,
+`LIKE`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, functions and arithmetic. A node
+or edge without a property reads as `NULL`. A subquery is refused with an error:
+run it first and pass its values.
+
 ### Examples
 
 ```sql
@@ -26,6 +31,9 @@ MATCH (a:alice)-[r]->(b) RETURN b.label, r.label
 
 -- Find incoming edges
 MATCH (a)<-[r:FOLLOWS]-(b:person) WHERE a.label = 'bob' RETURN b.name
+
+-- Use a function in the condition
+MATCH (a:person) WHERE LOWER(a.name) = 'alice' RETURN a.name, a.age
 
 -- Multi-hop pattern
 MATCH (a:person)-[:WORKS_AT]->(c:company)-[:LOCATED_IN]->(city)

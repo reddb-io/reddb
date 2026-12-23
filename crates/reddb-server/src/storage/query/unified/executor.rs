@@ -6,12 +6,15 @@ use super::{
 };
 use crate::storage::engine::graph_store::{GraphStore, Namespace, StoredNode};
 use crate::storage::engine::graph_table_index::GraphTableIndex;
+use crate::storage::query::evaluator;
+use reddb_engine::query::runtime::filter::evaluate_filter_truth;
 use reddb_rql::ast::{
-    CompareOp, EdgeDirection, EdgePattern, FieldRef, Filter, GraphPattern, GraphQuery, JoinQuery,
-    JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
+    CompareOp, EdgeDirection, EdgePattern, Expr, FieldRef, Filter, GraphPattern, GraphQuery,
+    JoinQuery, JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
 };
 use reddb_rql::sql_lowering::{
-    effective_graph_filter, effective_graph_projections, effective_path_filter,
+    effective_graph_filter, effective_graph_projections, effective_path_filter, expr_to_filter,
+    filter_to_expr,
 };
 use reddb_types::Value;
 
@@ -322,7 +325,7 @@ impl UnifiedExecutor {
             if Self::graph_limit_reached(result.records.len(), query.limit) {
                 break;
             }
-            if !self.eval_filter_on_match(&effective_filter, &matched) {
+            if !self.eval_filter_on_match(&effective_filter, &matched)? {
                 continue;
             }
             let record = self.project_match(&matched, &effective_projections);
@@ -853,15 +856,68 @@ impl UnifiedExecutor {
     }
 
     /// Evaluate a filter on a pattern match
-    fn eval_filter_on_match(&self, filter: &Option<Filter>, matched: &PatternMatch) -> bool {
+    fn eval_filter_on_match(
+        &self,
+        filter: &Option<Filter>,
+        matched: &PatternMatch,
+    ) -> Result<bool, ExecutionError> {
         match filter {
-            None => true,
-            Some(f) => self.eval_filter(f, matched),
+            None => Ok(true),
+            Some(f) => Ok(self.eval_filter(f, matched)? == Some(true)),
         }
     }
 
-    /// Evaluate a filter expression
-    fn eval_filter(&self, filter: &Filter, matched: &PatternMatch) -> bool {
+    /// Evaluate a filter with SQL's three-valued logic. `None` is unknown.
+    fn eval_filter(
+        &self,
+        filter: &Filter,
+        matched: &PatternMatch,
+    ) -> Result<Option<bool>, ExecutionError> {
+        evaluate_filter_truth(filter, &|leaf| match leaf {
+            Filter::CompareExpr { lhs, op, rhs } => {
+                self.eval_expression_filter(leaf, lhs, *op, rhs, matched)
+            }
+            _ => Ok(Some(self.eval_filter_leaf(leaf, matched))),
+        })
+    }
+
+    /// Evaluate a condition that is stored as an expression, such as a
+    /// function call, arithmetic, or a text condition of a reused statement.
+    fn eval_expression_filter(
+        &self,
+        filter: &Filter,
+        lhs: &Expr,
+        op: CompareOp,
+        rhs: &Expr,
+        matched: &PatternMatch,
+    ) -> Result<Option<bool>, ExecutionError> {
+        // A reused statement stores `name STARTS WITH 'A'` as
+        // `STARTS_WITH(name, 'A') = TRUE`. Read it as the parser does.
+        let is_true = matches!(
+            rhs,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                ..
+            }
+        );
+        if op == CompareOp::Eq && is_true {
+            let condition = expr_to_filter(lhs);
+            if !matches!(condition, Filter::CompareExpr { .. }) {
+                return self.eval_filter(&condition, matched);
+            }
+        }
+        // A node or edge without the property reads as NULL.
+        let row =
+            |field: &FieldRef| Some(self.get_field_value(field, matched).unwrap_or(Value::Null));
+        match evaluator::evaluate(&filter_to_expr(filter), &row) {
+            Ok(Value::Boolean(truth)) => Ok(Some(truth)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(ExecutionError::new(error.to_string())),
+        }
+    }
+
+    /// Evaluate a condition on stored values
+    fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> bool {
         match filter {
             Filter::Compare { field, op, value } => {
                 let actual = self.get_field_value(field, matched);
@@ -878,21 +934,9 @@ impl UnifiedExecutor {
                     _ => false,
                 }
             }
-            Filter::CompareExpr { .. } => {
-                // The unified graph-level executor doesn't yet carry
-                // the `UnifiedRecord` context that expr_eval needs.
-                // Return false (conservative — the predicate is
-                // treated as unmatched) until the executor is
-                // upgraded in Week 5.
-                false
+            Filter::CompareExpr { .. } | Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
+                unreachable!("handled in eval_filter")
             }
-            Filter::And(left, right) => {
-                self.eval_filter(left, matched) && self.eval_filter(right, matched)
-            }
-            Filter::Or(left, right) => {
-                self.eval_filter(left, matched) || self.eval_filter(right, matched)
-            }
-            Filter::Not(inner) => !self.eval_filter(inner, matched),
             Filter::IsNull(field) => self.get_field_value(field, matched).is_none(),
             Filter::IsNotNull(field) => self.get_field_value(field, matched).is_some(),
             Filter::In { field, values } => match self.get_field_value(field, matched) {
