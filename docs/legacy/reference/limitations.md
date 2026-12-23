@@ -1349,6 +1349,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an
   error. [Compare the counts](../query/events.md).
+- **Over RedWire, a `QueryBinary` request can miss rows on a server without a login**
+  (measured in v1.52.0 and v1.62.23, not fixed in v1.62.24). It can happen to:
+  - rows that you inserted one at a time with a column left out, after the next restart
+  - rows that you inserted after `DROP COLUMN` and `ADD COLUMN`
+
+  `SELECT ... WHERE id = 2` then finds nothing, although the row exists. After
+  `DROP COLUMN` and `ADD COLUMN`, a query can also return the wrong rows if the table has
+  an index on two columns and the query has a condition on a third column and sorts by it
+  with `DESC`. We saw this on an in-memory server.
+
+  The stored data is right. Use HTTP or `QueryWithParams` requests, as the current
+  JavaScript client does. Rebuilding the index or restarting the server doesn't help.
 - After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
   IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
