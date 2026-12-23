@@ -12,6 +12,7 @@ import dev.reddb.redwire.ValueCodec;
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -112,40 +113,32 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
 
     @Override
     public void insert(String collection, Object payload) {
-        ObjectNode body = MAPPER.createObjectNode();
-        body.put("collection", collection);
-        body.set("payload", MAPPER.valueToTree(payload));
-        post("/insert", body, true);
+        post(collectionPath(collection) + "/rows", MAPPER.valueToTree(payload), true);
     }
 
     @Override
     public void bulkInsert(String collection, List<?> rows) {
         ObjectNode body = MAPPER.createObjectNode();
-        body.put("collection", collection);
-        body.set("payloads", MAPPER.valueToTree(rows));
-        post("/bulk_insert", body, true);
+        body.set("rows", MAPPER.valueToTree(rows));
+        post(collectionPath(collection) + "/bulk/rows", body, true);
     }
 
     @Override
     public byte[] get(String collection, String id) {
-        ObjectNode body = MAPPER.createObjectNode();
-        body.put("collection", collection);
-        body.put("id", id);
-        return post("/get", body, true);
+        String path = entityPath(collection, id);
+        return send(path, HttpRequest.newBuilder(URI.create(baseUrl + path)).GET(), true);
     }
 
     @Override
     public void delete(String collection, String id) {
-        ObjectNode body = MAPPER.createObjectNode();
-        body.put("collection", collection);
-        body.put("id", id);
-        post("/delete", body, true);
+        String path = entityPath(collection, id);
+        send(path, HttpRequest.newBuilder(URI.create(baseUrl + path)).DELETE(), true);
     }
 
     @Override
     public void ping() {
-        // GET /admin/health — anything 2xx counts as healthy.
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + "/admin/health"))
+        // GET /health/live — anything 2xx counts as healthy.
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + "/health/live"))
             .timeout(timeout)
             .header("accept", "application/json")
             .GET();
@@ -187,14 +180,21 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
     }
 
     /** POST a JSON body and return the raw response bytes. */
-    private byte[] post(String path, ObjectNode body, boolean requireAuthHeader) {
+    private byte[] post(String path, JsonNode body, boolean requireAuthHeader) {
+        byte[] payload;
         try {
-            byte[] payload = MAPPER.writeValueAsBytes(body);
-            HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path))
-                .timeout(timeout)
-                .header("content-type", "application/json")
-                .header("accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(payload));
+            payload = MAPPER.writeValueAsBytes(body);
+        } catch (IOException e) {
+            throw new RedDBException.ProtocolError(path + " body: " + e.getMessage(), e);
+        }
+        return send(path, HttpRequest.newBuilder(URI.create(baseUrl + path))
+            .header("content-type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofByteArray(payload)), requireAuthHeader);
+    }
+
+    private byte[] send(String path, HttpRequest.Builder b, boolean requireAuthHeader) {
+        try {
+            b = b.timeout(timeout).header("accept", "application/json");
             if (requireAuthHeader && token != null) {
                 b = b.header("authorization", "Bearer " + token);
             }
@@ -215,6 +215,18 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             Thread.currentThread().interrupt();
             throw new RedDBException.ProtocolError(path + " interrupted", e);
         }
+    }
+
+    private static String collectionPath(String collection) {
+        return "/collections/" + encode(collection);
+    }
+
+    private static String entityPath(String collection, String id) {
+        return collectionPath(collection) + "/entities/" + encode(id);
+    }
+
+    private static String encode(String segment) {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static String stripTrailingSlash(String s) {

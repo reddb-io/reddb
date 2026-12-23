@@ -93,7 +93,7 @@ type Conn interface {
 	// Delete removes one row by id.
 	Delete(ctx context.Context, collection, id string) error
 	// Ping is a cheap keepalive that round-trips a Ping/Pong frame (or hits
-	// /admin/health for HTTP transports).
+	// /health/live for HTTP transports).
 	Ping(ctx context.Context) error
 	// Close releases the underlying socket / connection pool. Safe to call
 	// multiple times; subsequent calls return nil.

@@ -42,9 +42,9 @@ pub const HttpClient = struct {
         self.token = if (token) |t| try self.allocator.dupe(u8, t) else null;
     }
 
-    /// GET /admin/health → raw body.
+    /// GET /health/live → raw body.
     pub fn getHealth(self: *HttpClient) ![]u8 {
-        return self.request(.GET, "/admin/health", null);
+        return self.request(.GET, "/health/live", null);
     }
 
     /// POST /auth/login {username,password} → response body
@@ -100,7 +100,7 @@ pub const HttpClient = struct {
     pub fn get(self: *HttpClient, collection: []const u8, id: []const u8) ![]u8 {
         const path = try std.fmt.allocPrint(
             self.allocator,
-            "/collections/{s}/{s}",
+            "/collections/{s}/entities/{s}",
             .{ collection, id },
         );
         defer self.allocator.free(path);
@@ -110,7 +110,7 @@ pub const HttpClient = struct {
     pub fn delete(self: *HttpClient, collection: []const u8, id: []const u8) ![]u8 {
         const path = try std.fmt.allocPrint(
             self.allocator,
-            "/collections/{s}/{s}",
+            "/collections/{s}/entities/{s}",
             .{ collection, id },
         );
         defer self.allocator.free(path);

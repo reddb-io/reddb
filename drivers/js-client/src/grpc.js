@@ -292,9 +292,17 @@ function encodeQueryVector(values) {
   return bytesField(1, packed)
 }
 
-/** The server reads the columns of a row from `fields`. */
+const ROW_REQUEST_KEYS = new Set(['fields', 'metadata', 'links', 'ttl', 'ttl_ms', 'expires_at'])
+
+/**
+ * The server reads the columns of a row from `fields`. Earlier versions of this
+ * client left that to the caller, so a row in this form is sent as it is.
+ */
 function encodeRow(row) {
-  return JSON.stringify({ fields: serializeJsonValue(row ?? {}) })
+  const { fields } = row ?? {}
+  const isRequest = fields !== null && typeof fields === 'object' && !Array.isArray(fields)
+    && Object.keys(row).every((key) => ROW_REQUEST_KEYS.has(key))
+  return JSON.stringify(serializeJsonValue(isRequest ? row : { fields: row ?? {} }))
 }
 
 function encodeJsonCreateRequest(collection, payload) {

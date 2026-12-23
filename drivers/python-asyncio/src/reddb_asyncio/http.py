@@ -7,7 +7,7 @@ top-level ``Reddb`` facade can route either way without callers
 caring.
 
 The primary endpoint mapping matches what the JS driver speaks
-(``drivers/js/src/http.js``):
+(``drivers/js-client/src/http.js``):
 
 ==========================  =================================================
 Method                      Endpoint
@@ -16,8 +16,8 @@ Method                      Endpoint
 ``insert``                  ``POST /collections/{name}/rows``
 ``bulk_insert``             ``POST /collections/{name}/bulk/rows``
 ``scan``                    ``GET  /collections/{name}/scan?limit=...``
-``get``                     ``GET  /collections/{name}/{id}``
-``delete``                  ``DELETE /collections/{name}/{id}``
+``get``                     ``GET  /collections/{name}/entities/{id}``
+``delete``                  ``DELETE /collections/{name}/entities/{id}``
 ``ping`` / health           ``GET  /health``
 ``login``                   ``POST /auth/login``
 ==========================  =================================================
@@ -120,11 +120,11 @@ class HttpClient:
         )
 
     async def get(self, collection: str, doc_id: str) -> dict[str, Any]:
-        url = f"/collections/{quote(collection)}/{quote(str(doc_id))}"
+        url = f"/collections/{quote(collection)}/entities/{quote(str(doc_id))}"
         return await self._request("GET", url)
 
     async def delete(self, collection: str, doc_id: str) -> dict[str, Any]:
-        url = f"/collections/{quote(collection)}/{quote(str(doc_id))}"
+        url = f"/collections/{quote(collection)}/entities/{quote(str(doc_id))}"
         return await self._request("DELETE", url)
 
     async def kv_watch(

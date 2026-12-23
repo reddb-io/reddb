@@ -8,9 +8,9 @@
  *   query        → POST /query
  *   insert       → POST /collections/{name}/rows
  *   bulk_insert  → POST /collections/{name}/bulk/rows
- *   get          → GET  /collections/{name}/{id}
- *   delete       → DELETE /collections/{name}/{id}
- *   ping         → GET  /admin/health
+ *   get          → GET  /collections/{name}/entities/{id}
+ *   delete       → DELETE /collections/{name}/entities/{id}
+ *   ping         → GET  /health/live
  *   auth.login   → POST /auth/login
  *
  * Auto-login: when {@see Options} carries username + password but
@@ -148,7 +148,7 @@ final class HttpClient implements Conn, \Reddb\TopologySource
     {
         return $this->request(
             'GET',
-            '/collections/' . rawurlencode($collection) . '/' . rawurlencode($id),
+            '/collections/' . rawurlencode($collection) . '/entities/' . rawurlencode($id),
             null,
         );
     }
@@ -157,14 +157,14 @@ final class HttpClient implements Conn, \Reddb\TopologySource
     {
         $this->request(
             'DELETE',
-            '/collections/' . rawurlencode($collection) . '/' . rawurlencode($id),
+            '/collections/' . rawurlencode($collection) . '/entities/' . rawurlencode($id),
             null,
         );
     }
 
     public function ping(): void
     {
-        $this->request('GET', '/admin/health', null);
+        $this->request('GET', '/health/live', null);
     }
 
     public function topology(string $protocol): ?array

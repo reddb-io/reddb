@@ -309,7 +309,7 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
@@ -356,15 +356,18 @@ jobs:
         env:
           RED_BIN: ${{ github.workspace }}/target/debug/red
         run: node scripts/test-remote-cache.mjs
-      - name: Run Rust driver conformance over RedWire
+      - name: Run Rust driver conformance over RedWire, HTTP and gRPC
         env:
           RED_BIN: ${{ github.workspace }}/target/debug/red
-        run: cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
+        run: cargo test --locked -p reddb-io-client --features redwire,http,grpc --test conformance redwire
       - name: Run Rust client router, remote routing, causal fail-closed, and topology E2E regressions
         run: |
           cargo test --locked -p reddb-io-wire --lib sql_routing
           cargo test --locked -p reddb-io-client --all-features --lib router
           cargo test --locked -p reddb-io-client --all-features --test remote_routing --test causal_fail_closed --test topology_e2e --test b68_kv_replica_routing
+      - uses: ./.github/actions/test-client-calls
+        with:
+          red-binary: ${{ github.workspace }}/target/debug/red
 
   docs-matrix:
     # Issue #568 — public docs (README, docs/legacy/query/*.md, driver READMEs) are

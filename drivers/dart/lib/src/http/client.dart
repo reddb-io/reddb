@@ -99,20 +99,20 @@ class HttpConn implements Conn, TopologySource {
   @override
   Future<Uint8List> get(String collection, String id) async {
     final path =
-        '/collections/${Uri.encodeComponent(collection)}/${Uri.encodeComponent(id)}';
+        '/collections/${Uri.encodeComponent(collection)}/entities/${Uri.encodeComponent(id)}';
     return _request('GET', path);
   }
 
   @override
   Future<Uint8List> delete(String collection, String id) async {
     final path =
-        '/collections/${Uri.encodeComponent(collection)}/${Uri.encodeComponent(id)}';
+        '/collections/${Uri.encodeComponent(collection)}/entities/${Uri.encodeComponent(id)}';
     return _request('DELETE', path);
   }
 
   @override
   Future<void> ping() async {
-    await _request('GET', '/admin/health');
+    await _request('GET', '/health/live');
   }
 
   @override

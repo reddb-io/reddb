@@ -1,5 +1,6 @@
 package dev.reddb.http
 
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
@@ -12,13 +13,15 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.get
 import io.ktor.client.request.header
-import io.ktor.client.request.post
+import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.readBytes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import kotlin.time.Duration
 
@@ -109,40 +112,27 @@ public class HttpConn internal constructor(
     }
 
     override suspend fun insert(collection: String, payload: Any) {
-        val body = MAPPER.createObjectNode().apply {
-            put("collection", collection)
-            set<com.fasterxml.jackson.databind.JsonNode>("payload", MAPPER.valueToTree(payload))
-        }
-        post("/insert", body, requireAuthHeader = true)
+        post("${collectionPath(collection)}/rows", MAPPER.valueToTree(payload), requireAuthHeader = true)
     }
 
     override suspend fun bulkInsert(collection: String, rows: List<Any?>) {
         val body = MAPPER.createObjectNode().apply {
-            put("collection", collection)
-            set<com.fasterxml.jackson.databind.JsonNode>("payloads", MAPPER.valueToTree(rows))
+            set<JsonNode>("rows", MAPPER.valueToTree(rows))
         }
-        post("/bulk_insert", body, requireAuthHeader = true)
+        post("${collectionPath(collection)}/bulk/rows", body, requireAuthHeader = true)
     }
 
     override suspend fun get(collection: String, id: String): ByteArray {
-        val body = MAPPER.createObjectNode().apply {
-            put("collection", collection)
-            put("id", id)
-        }
-        return post("/get", body, requireAuthHeader = true)
+        return send(HttpMethod.Get, entityPath(collection, id), body = null, requireAuthHeader = true)
     }
 
     override suspend fun delete(collection: String, id: String) {
-        val body = MAPPER.createObjectNode().apply {
-            put("collection", collection)
-            put("id", id)
-        }
-        post("/delete", body, requireAuthHeader = true)
+        send(HttpMethod.Delete, entityPath(collection, id), body = null, requireAuthHeader = true)
     }
 
     override suspend fun ping() {
         try {
-            val resp: HttpResponse = client.get("$baseUrl/admin/health") {
+            val resp: HttpResponse = client.get("$baseUrl/health/live") {
                 header(HttpHeaders.Accept, "application/json")
                 if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
             }
@@ -177,16 +167,21 @@ public class HttpConn internal constructor(
     public fun isClosed(): Boolean = closed
 
     /** POST a JSON body and return the raw response bytes. */
-    private suspend fun post(path: String, body: ObjectNode, requireAuthHeader: Boolean): ByteArray {
+    private suspend fun post(path: String, body: JsonNode, requireAuthHeader: Boolean): ByteArray =
+        send(HttpMethod.Post, path, body, requireAuthHeader)
+
+    private suspend fun send(method: HttpMethod, path: String, body: JsonNode?, requireAuthHeader: Boolean): ByteArray {
         try {
-            val payload = MAPPER.writeValueAsBytes(body)
-            val resp: HttpResponse = client.post("$baseUrl$path") {
-                contentType(ContentType.Application.Json)
+            val resp: HttpResponse = client.request("$baseUrl$path") {
+                this.method = method
                 header(HttpHeaders.Accept, "application/json")
                 if (requireAuthHeader && token != null) {
                     header(HttpHeaders.Authorization, "Bearer $token")
                 }
-                setBody(payload)
+                if (body != null) {
+                    contentType(ContentType.Application.Json)
+                    setBody(MAPPER.writeValueAsBytes(body))
+                }
             }
             val sc = resp.status.value
             val respBody = resp.readBytes()
@@ -204,6 +199,14 @@ public class HttpConn internal constructor(
             throw RedDBException.ProtocolError("$path I/O: ${e.message}", e)
         }
     }
+
+    private fun collectionPath(collection: String): String = "/collections/${encode(collection)}"
+
+    private fun entityPath(collection: String, id: String): String =
+        "${collectionPath(collection)}/entities/${encode(id)}"
+
+    private fun encode(segment: String): String =
+        URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20")
 
     private fun stripTrailingSlash(s: String): String =
         if (s.endsWith("/")) s.substring(0, s.length - 1) else s

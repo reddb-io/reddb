@@ -42,6 +42,6 @@ public interface IConn : IAsyncDisposable
     /// <summary>Delete one row by id.</summary>
     ValueTask DeleteAsync(string collection, string id, CancellationToken cancellationToken = default);
 
-    /// <summary>Round-trip a Ping → Pong (RedWire) or GET /admin/health (HTTP). Throws on protocol errors.</summary>
+    /// <summary>Round-trip a Ping → Pong (RedWire) or GET /health/live (HTTP). Throws on protocol errors.</summary>
     ValueTask PingAsync(CancellationToken cancellationToken = default);
 }

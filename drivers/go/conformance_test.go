@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -672,5 +673,71 @@ func TestConformance_wire_probabilistic_hll_round_trip(t *testing.T) {
 	s := string(body)
 	if !strings.Contains(s, "count") && !strings.Contains(s, "cardinality") {
 		t.Fatalf("expected count/cardinality column in: %s", s)
+	}
+}
+
+// Insert, BulkInsert, Get and Delete store and remove rows over every transport.
+func TestConformance_basic_calls_over_every_transport(t *testing.T) {
+	e := startConfEngine(t)
+	ctx := context.Background()
+	for _, scheme := range []string{"red", "http"} {
+		t.Run(scheme, func(t *testing.T) {
+			c, err := Connect(ctx, scheme+strings.TrimPrefix(e.uri, "red"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := c.Ping(ctx); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+			table := "calls_" + scheme
+			query := func(sql string) string {
+				t.Helper()
+				body, err := c.Query(ctx, sql)
+				if err != nil {
+					t.Fatalf("%s: %v", sql, err)
+				}
+				return string(body)
+			}
+			names := func() string {
+				body := query("SELECT name FROM " + table + " ORDER BY id")
+				found := regexp.MustCompile(`"name" *: *"(ann|bob|cid)"`).FindAllStringSubmatch(body, -1)
+				var names []string
+				for _, match := range found {
+					names = append(names, match[1])
+				}
+				return strings.Join(names, " ")
+			}
+			query("CREATE TABLE " + table + " (id INT, name TEXT)")
+			if err := c.Insert(ctx, table, map[string]any{"id": 1, "name": "ann"}); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+			rows := []any{map[string]any{"id": 2, "name": "bob"}, map[string]any{"id": 3, "name": "cid"}}
+			if out, err := c.BulkInsert(ctx, table, rows); err != nil || out.Affected != 2 {
+				t.Fatalf("bulk insert: %+v, %v", out, err)
+			}
+			if got := names(); got != "ann bob cid" {
+				t.Fatalf("stored rows: %q", got)
+			}
+
+			row := query("SELECT rid FROM " + table + " WHERE id = 1")
+			rid := regexp.MustCompile(`"rid" *: *"?([0-9]+)`).FindStringSubmatch(row)
+			if rid == nil {
+				t.Fatalf("no rid in %s", row)
+			}
+			want := `"found":true`
+			if scheme == "http" {
+				want = `"ann"`
+			}
+			if got, err := c.Get(ctx, table, rid[1]); err != nil || !strings.Contains(string(got), want) {
+				t.Fatalf("get: %s, %v", got, err)
+			}
+			if err := c.Delete(ctx, table, rid[1]); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if got := names(); got != "bob cid" {
+				t.Fatalf("rows after the delete: %q", got)
+			}
+		})
 	}
 }

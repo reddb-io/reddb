@@ -5,6 +5,9 @@ Mirrors :mod:`test_redwire_smoke` but speaks REST. Same skip rules.
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 
 from reddb_asyncio import HttpClient, connect
@@ -35,27 +38,24 @@ async def test_query_via_http(running_server):
             pytest.skip(f"http /query disagrees with this build: {exc}")
 
 
-async def test_insert_get_delete_via_http(running_server):
-    base = running_server["http_url"]
-    async with await connect(base) as db:
-        try:
-            await db.query(
-                "CREATE TABLE smoke_http (id TEXT PRIMARY KEY, name TEXT)"
-            )
-        except Exception:
-            pass
+@pytest.mark.parametrize("scheme", ["red", "http"])
+async def test_insert_bulk_insert_get_delete(running_server, scheme):
+    """Every call stores or removes rows. A refused call is a failure, not a skip."""
+    table = f"calls_{scheme}"
+    async with await connect(f"{scheme}://{running_server['host']}:{running_server['port']}") as db:
 
-        try:
-            await db.insert("smoke_http", {"id": "h1", "name": "alice"})
-        except Exception as exc:
-            pytest.skip(f"http /collections insert unsupported in this build: {exc}")
+        async def names():
+            body = json.dumps(await db.query(f"SELECT name FROM {table} ORDER BY id"))
+            return re.findall(r'"name": "(ann|bob|cid)"', body)
 
-        try:
-            await db.get("smoke_http", "h1")
-        except Exception:
-            pass
+        await db.query(f"CREATE TABLE {table} (id INTEGER, name TEXT)")
+        await db.insert(table, {"id": 1, "name": "ann"})
+        await db.bulk_insert(table, [{"id": 2, "name": "bob"}, {"id": 3, "name": "cid"}])
+        assert await names() == ["ann", "bob", "cid"]
 
-        try:
-            await db.delete("smoke_http", "h1")
-        except Exception:
-            pass
+        row = json.dumps(await db.query(f"SELECT rid FROM {table} WHERE id = 1"))
+        rid = re.search(r'"rid": "?([0-9]+)', row)[1]
+        got = json.dumps(await db.get(table, rid))
+        assert ('"found": true' if scheme == "red" else '"ann"') in got
+        await db.delete(table, rid)
+        assert await names() == ["bob", "cid"]

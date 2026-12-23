@@ -19,9 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <regex>
 #include <string>
 #include <thread>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -146,4 +148,34 @@ TEST(Smoke, FullRoundTrip) {
     EXPECT_NE(vector_got.find("\"record_count\":1"), std::string::npos) << vector_got;
 
     conn->close();
+
+    // insert, bulk_insert, get and del store and remove rows over every transport.
+    std::vector<std::string> schemes = {"red"};
+#if REDDB_HAS_CURL
+    schemes.push_back("http");
+#endif
+    for (const auto& scheme : schemes) {
+        SCOPED_TRACE(scheme);
+        auto db = wait_for_connect(scheme + "://127.0.0.1:" + port);
+        ASSERT_NE(db, nullptr);
+        std::string table = "calls_" + scheme;
+        auto names = [&] { return db->query("SELECT name FROM " + table + " ORDER BY id"); };
+        db->query("CREATE TABLE " + table + " (id INT, name TEXT)");
+        db->insert(table, R"({"id":1,"name":"ann"})");
+        db->bulk_insert(table, {R"({"id":2,"name":"bob"})", R"({"id":3,"name":"cid"})"});
+        auto stored = names();
+        for (const char* name : {"\"ann\"", "\"bob\"", "\"cid\""})
+            EXPECT_NE(stored.find(name), std::string::npos) << name << " in " << stored;
+
+        auto row = db->query("SELECT rid FROM " + table + " WHERE id = 1");
+        std::smatch rid;
+        ASSERT_TRUE(std::regex_search(row, rid, std::regex("\"rid\" *: *\"?([0-9]+)"))) << row;
+        auto got = db->get(table, rid[1]);
+        EXPECT_NE(got.find(scheme == "red" ? "\"found\":true" : "\"ann\""), std::string::npos) << got;
+        db->del(table, rid[1]);
+        auto left = names();
+        EXPECT_EQ(left.find("\"ann\""), std::string::npos) << left;
+        EXPECT_NE(left.find("\"bob\""), std::string::npos) << left;
+        db->close();
+    }
 }

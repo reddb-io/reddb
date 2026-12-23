@@ -9,8 +9,8 @@
 //!   query              → POST /query
 //!   insert             → POST /collections/:name/rows
 //!   bulk_insert        → POST /collections/:name/bulk/rows
-//!   get                → GET  /collections/:name/{id}
-//!   delete             → DELETE /collections/:name/{id}
+//!   get                → GET  /collections/:name/entities/{id}
+//!   delete             → DELETE /collections/:name/entities/{id}
 //!   health             → GET  /health
 //!   version            → GET  /admin/version
 //!   auth.login         → POST /auth/login
@@ -278,13 +278,24 @@ impl HttpClient {
 
     pub async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let url_path = format!("/collections/{}/rows", urlencoded(collection),);
-        let value = self
-            .send_json(
-                Method::POST,
-                &url_path,
-                &serde_json::json!({"fields": json_value_to_serde(payload)}),
-            )
-            .await?;
+        let row = json_value_to_serde(payload);
+        // The server reads the columns from `fields`. Earlier versions of this
+        // client left that to the caller, so a row in this form is sent as it is.
+        let is_request = row.get("fields").is_some_and(Value::is_object)
+            && row.as_object().is_some_and(|row| {
+                row.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "fields" | "metadata" | "links" | "ttl" | "ttl_ms" | "expires_at"
+                    )
+                })
+            });
+        let body = if is_request {
+            row
+        } else {
+            serde_json::json!({ "fields": row })
+        };
+        let value = self.send_json(Method::POST, &url_path, &body).await?;
         let affected = value
             .as_object()
             .and_then(|o| o.get("affected"))
@@ -342,7 +353,11 @@ impl HttpClient {
     }
 
     pub async fn delete(&self, collection: &str, id: &str) -> Result<u64> {
-        let url_path = format!("/collections/{}/{}", urlencoded(collection), urlencoded(id),);
+        let url_path = format!(
+            "/collections/{}/entities/{}",
+            urlencoded(collection),
+            urlencoded(id),
+        );
         let url = format!("{}{}", self.base_url, url_path);
         let resp = self
             .inner
@@ -351,12 +366,13 @@ impl HttpClient {
             .send()
             .await
             .map_err(net_err)?;
-        let value = decode_envelope(resp).await?;
-        Ok(value
-            .as_object()
-            .and_then(|o| o.get("affected"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0))
+        let missing = resp.status() == StatusCode::NOT_FOUND;
+        match decode_envelope(resp).await {
+            Ok(_) => Ok(1),
+            // A missing row is no error, as over RedWire.
+            Err(error) if missing && error.message.contains("entity not found") => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn watch_kv(

@@ -77,6 +77,37 @@ void main() {
       await db.close();
     }
   }, timeout: const Timeout(Duration(seconds: 30)));
+
+  for (final scheme in ['red', 'http']) {
+    test('insert, bulkInsert, get and delete over $scheme', () async {
+      final db = await connect('$scheme://127.0.0.1:$port');
+      final table = 'calls_$scheme';
+      Future<List<String?>> names() async {
+        final body = utf8.decode(await db.query('SELECT name FROM $table ORDER BY id'));
+        return RegExp('"name" *: *"(ann|bob|cid)"').allMatches(body).map((m) => m[1]).toList();
+      }
+
+      try {
+        await db.ping();
+        await db.query('CREATE TABLE $table (id INT, name TEXT)');
+        await db.insert(table, {'id': 1, 'name': 'ann'});
+        await db.bulkInsert(table, [
+          {'id': 2, 'name': 'bob'},
+          {'id': 3, 'name': 'cid'},
+        ]);
+        expect(await names(), ['ann', 'bob', 'cid']);
+
+        final row = utf8.decode(await db.query('SELECT rid FROM $table WHERE id = 1'));
+        final rid = RegExp('"rid" *: *"?([0-9]+)').firstMatch(row)![1]!;
+        final got = utf8.decode(await db.get(table, rid));
+        expect(got, contains(scheme == 'red' ? '"found":true' : '"ann"'));
+        await db.delete(table, rid);
+        expect(await names(), ['bob', 'cid']);
+      } finally {
+        await db.close();
+      }
+    }, timeout: const Timeout(Duration(seconds: 30)));
+  }
 }
 
 Future<int> _freePort() async {

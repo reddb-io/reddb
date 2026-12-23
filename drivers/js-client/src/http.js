@@ -12,8 +12,8 @@
  *   query / explain     → POST /query, POST /query/explain
  *   insert              → POST /collections/:name/rows
  *   bulk_insert         → POST /collections/:name/bulk/rows
- *   get                 → GET  /collections/:name/{id}      (entity scan + filter)
- *   delete              → DELETE /collections/:name/{id}
+ *   get                 → GET  /collections/:name/entities/:id
+ *   delete              → DELETE /collections/:name/entities/:id
  *   health              → GET  /health
  *   version             → GET  /admin/version
  *   auth.login          → POST /auth/login
@@ -90,6 +90,7 @@ export class HttpRpcClient {
       // `result`, which is all the generic unwrap below would return.
       return normalizeQueryResult(await parseResponse(response, { envelope: true }))
     }
+    if (method === 'delete') return deleteResult(response)
     return parseResponse(response)
   }
 
@@ -301,6 +302,17 @@ async function readInputTerminal(response) {
   return end
 }
 
+/** `{ affected }`, as over the other transports: a missing row is no error. */
+async function deleteResult(response) {
+  try {
+    const body = await parseResponse(response)
+    return { ...body, affected: 1 }
+  } catch (error) {
+    if (response.status === 404 && /^entity not found/.test(error.message)) return { affected: 0 }
+    throw error
+  }
+}
+
 async function parseResponse(response, { envelope = false } = {}) {
   const text = await response.text()
   let body = null
@@ -373,11 +385,11 @@ const ROUTES = {
     },
   }),
   get: (base, { collection, id }) => ({
-    url: `${base}/collections/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+    url: `${base}/collections/${encodeURIComponent(collection)}/entities/${encodeURIComponent(id)}`,
     init: { method: 'GET' },
   }),
   delete: (base, { collection, id }) => ({
-    url: `${base}/collections/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+    url: `${base}/collections/${encodeURIComponent(collection)}/entities/${encodeURIComponent(id)}`,
     init: { method: 'DELETE' },
   }),
   'auth.login': (base, { username, password }) => ({

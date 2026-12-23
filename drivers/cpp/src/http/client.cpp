@@ -60,6 +60,10 @@ size_t header_to_map(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return total;
 }
 
+std::string collection_path(const std::string& collection) {
+    return "/collections/" + url_encode(collection);
+}
+
 } // namespace
 
 struct HttpClient::Impl {
@@ -144,7 +148,7 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
     return out;
 }
 
-HttpResponse HttpClient::health() { return request("GET", "/admin/health", "", {}, 5); }
+HttpResponse HttpClient::health() { return request("GET", "/health/live", "", {}, 5); }
 
 HttpResponse HttpClient::login(const std::string& username, const std::string& password) {
     std::string body = "{\"username\":\"";
@@ -164,7 +168,7 @@ HttpResponse HttpClient::query(std::string_view sql, std::span<const reddb::Valu
 }
 
 HttpResponse HttpClient::insert(const std::string& collection, const std::string& json_payload) {
-    return request("POST", "/insert?collection=" + url_encode(collection), json_payload);
+    return request("POST", collection_path(collection) + "/rows", json_payload);
 }
 
 HttpResponse HttpClient::bulk_insert(const std::string& collection,
@@ -175,21 +179,19 @@ HttpResponse HttpClient::bulk_insert(const std::string& collection,
         body += json_rows[i];
     }
     body += "]}";
-    return request("POST", "/bulk_insert?collection=" + url_encode(collection), body);
+    return request("POST", collection_path(collection) + "/bulk/rows", body);
 }
 
 HttpResponse HttpClient::scan(const std::string& collection) {
-    return request("GET", "/scan?collection=" + url_encode(collection));
+    return request("GET", collection_path(collection) + "/scan");
 }
 
 HttpResponse HttpClient::get(const std::string& collection, const std::string& id) {
-    return request("GET", "/get?collection=" + url_encode(collection) +
-                          "&id=" + url_encode(id));
+    return request("GET", collection_path(collection) + "/entities/" + url_encode(id));
 }
 
 HttpResponse HttpClient::del(const std::string& collection, const std::string& id) {
-    return request("DELETE", "/delete?collection=" + url_encode(collection) +
-                              "&id=" + url_encode(id));
+    return request("DELETE", collection_path(collection) + "/entities/" + url_encode(id));
 }
 
 #else // REDDB_HAS_CURL == 0
@@ -205,7 +207,7 @@ HttpResponse HttpClient::request(const std::string&, const std::string&,
                                  const std::string&, const std::map<std::string, std::string>&, long) {
     throw RedDBError(ErrorCode::Network, "HTTP transport disabled at build time");
 }
-HttpResponse HttpClient::health() { return request("GET", "/admin/health", "", {}, 5); }
+HttpResponse HttpClient::health() { return request("GET", "/health/live", "", {}, 5); }
 HttpResponse HttpClient::login(const std::string&, const std::string&) { return request("POST", ""); }
 HttpResponse HttpClient::query(const std::string&) { return request("POST", ""); }
 HttpResponse HttpClient::query(std::string_view, std::span<const reddb::Value>) { return request("POST", ""); }

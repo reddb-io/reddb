@@ -132,9 +132,9 @@ func (c *Client) Login(ctx context.Context, username, password string) (*LoginRe
 	return out, nil
 }
 
-// Health hits /admin/health (or /health for older builds — we try both).
+// Health hits /health/live (or /health for older servers — we try both).
 func (c *Client) Health(ctx context.Context) (any, error) {
-	for _, path := range []string{"/admin/health", "/health"} {
+	for _, path := range []string{"/health/live", "/health"} {
 		resp, err := c.do(ctx, http.MethodGet, path, nil)
 		if err != nil {
 			return nil, err
@@ -225,7 +225,7 @@ func (c *Client) Scan(ctx context.Context, params map[string]any) (any, error) {
 // Get fetches one record by id.
 func (c *Client) Get(ctx context.Context, collection, id string) (any, error) {
 	resp, err := c.do(ctx, http.MethodGet,
-		fmt.Sprintf("/collections/%s/%s",
+		fmt.Sprintf("/collections/%s/entities/%s",
 			url.PathEscape(collection), url.PathEscape(id)),
 		nil)
 	if err != nil {
@@ -238,7 +238,7 @@ func (c *Client) Get(ctx context.Context, collection, id string) (any, error) {
 // engine supplies it).
 func (c *Client) Delete(ctx context.Context, collection, id string) (any, error) {
 	resp, err := c.do(ctx, http.MethodDelete,
-		fmt.Sprintf("/collections/%s/%s",
+		fmt.Sprintf("/collections/%s/entities/%s",
 			url.PathEscape(collection), url.PathEscape(id)),
 		nil)
 	if err != nil {

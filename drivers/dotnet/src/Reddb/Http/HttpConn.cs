@@ -121,42 +121,32 @@ public sealed class HttpConn : IConn, ITopologySource
 
     public async ValueTask InsertAsync(string collection, object payload, CancellationToken cancellationToken = default)
     {
-        var body = new JsonObject
-        {
-            ["collection"] = collection,
-            ["payload"] = JsonSerializer.SerializeToNode(payload, payload?.GetType() ?? typeof(object), JsonOpts),
-        };
-        await PostAsync("/insert", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
+        JsonNode? row = JsonSerializer.SerializeToNode(payload, payload?.GetType() ?? typeof(object), JsonOpts);
+        await PostAsync(CollectionPath(collection) + "/rows", row, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask BulkInsertAsync(string collection, IReadOnlyList<object> rows, CancellationToken cancellationToken = default)
     {
         var arr = new JsonArray();
         foreach (var row in rows) arr.Add(JsonSerializer.SerializeToNode(row, row?.GetType() ?? typeof(object), JsonOpts));
-        var body = new JsonObject
-        {
-            ["collection"] = collection,
-            ["payloads"] = arr,
-        };
-        await PostAsync("/bulk_insert", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
+        var body = new JsonObject { ["rows"] = arr };
+        await PostAsync(CollectionPath(collection) + "/bulk/rows", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<ReadOnlyMemory<byte>> GetAsync(string collection, string id, CancellationToken cancellationToken = default)
     {
-        var body = new JsonObject { ["collection"] = collection, ["id"] = id };
-        return await PostAsync("/get", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
+        return await SendAsync(HttpMethod.Get, EntityPath(collection, id), content: null, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask DeleteAsync(string collection, string id, CancellationToken cancellationToken = default)
     {
-        var body = new JsonObject { ["collection"] = collection, ["id"] = id };
-        await PostAsync("/delete", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
+        await SendAsync(HttpMethod.Delete, EntityPath(collection, id), content: null, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask PingAsync(CancellationToken cancellationToken = default)
     {
-        // GET /admin/health — anything 2xx counts as healthy.
-        using var req = new HttpRequestMessage(HttpMethod.Get, _baseUrl + "/admin/health");
+        // GET /health/live — anything 2xx counts as healthy.
+        using var req = new HttpRequestMessage(HttpMethod.Get, _baseUrl + "/health/live");
         if (_token is not null)
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
         req.Headers.Accept.ParseAdd("application/json");
@@ -191,14 +181,16 @@ public sealed class HttpConn : IConn, ITopologySource
     }
 
     /// <summary>POST a JSON body; return the raw response bytes.</summary>
-    private async ValueTask<ReadOnlyMemory<byte>> PostAsync(string path, JsonNode body, bool requireAuth, CancellationToken cancellationToken)
+    private ValueTask<ReadOnlyMemory<byte>> PostAsync(string path, JsonNode? body, bool requireAuth, CancellationToken cancellationToken)
     {
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(body, JsonOpts);
-        using var req = new HttpRequestMessage(HttpMethod.Post, _baseUrl + path)
-        {
-            Content = new ByteArrayContent(payload),
-        };
-        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, JsonOpts));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        return SendAsync(HttpMethod.Post, path, content, requireAuth, cancellationToken);
+    }
+
+    private async ValueTask<ReadOnlyMemory<byte>> SendAsync(HttpMethod method, string path, HttpContent? content, bool requireAuth, CancellationToken cancellationToken)
+    {
+        using var req = new HttpRequestMessage(method, _baseUrl + path) { Content = content };
         req.Headers.Accept.ParseAdd("application/json");
         if (requireAuth && _token is not null)
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
@@ -222,6 +214,11 @@ public sealed class HttpConn : IConn, ITopologySource
             throw new RedDBException.ProtocolError($"{path} I/O: {ex.Message}", ex);
         }
     }
+
+    private static string CollectionPath(string collection) => "/collections/" + Uri.EscapeDataString(collection);
+
+    private static string EntityPath(string collection, string id) =>
+        CollectionPath(collection) + "/entities/" + Uri.EscapeDataString(id);
 
     private static string StripTrailingSlash(string s)
     {

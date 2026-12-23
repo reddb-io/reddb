@@ -33,7 +33,7 @@ public interface Conn : AutoCloseable {
     /** Delete one row by id. */
     public suspend fun delete(collection: String, id: String)
 
-    /** Round-trip a Ping → Pong (or GET /admin/health on HTTP). Throws on protocol errors. */
+    /** Round-trip a Ping → Pong (or GET /health/live on HTTP). Throws on protocol errors. */
     public suspend fun ping()
 
     /** Idempotent close — second call is a no-op. */

@@ -13,6 +13,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -24,8 +27,11 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfEnvironmentVariable(named = "RED_SMOKE", matches = "1")
 class SmokeTest {
 
-    @Test
-    void runsAgainstRealEngine() throws Exception {
+    private interface Body {
+        void run(int port) throws Exception;
+    }
+
+    private static void withServer(Body body) throws Exception {
         File repoRoot = findRepoRoot();
         Path dataDir = Files.createTempDirectory("reddb-java-smoke-");
         int port = freePort();
@@ -35,6 +41,54 @@ class SmokeTest {
         pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         Process proc = pb.start();
         try {
+            body.run(port);
+        } finally {
+            proc.destroy();
+            if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+            }
+        }
+    }
+
+    /** insert, bulkInsert, get and delete store and remove rows over every transport. */
+    @Test
+    void basicCallsWorkOverEveryTransport() throws Exception {
+        withServer(port -> {
+            for (String scheme : List.of("red", "http")) {
+                String table = "calls_" + scheme;
+                try (Conn conn = waitForConnect(scheme + "://127.0.0.1:" + port, Duration.ofSeconds(60))) {
+                    conn.query("CREATE TABLE " + table + " (id INT, name TEXT)");
+                    conn.insert(table, Map.of("id", 1, "name", "ann"));
+                    conn.bulkInsert(table, List.of(Map.of("id", 2, "name", "bob"), Map.of("id", 3, "name", "cid")));
+                    assertEquals(List.of("ann", "bob", "cid"), names(conn, table), scheme);
+
+                    String row = text(conn.query("SELECT rid FROM " + table + " WHERE id = 1"));
+                    Matcher rid = Pattern.compile("\"rid\" *: *\"?([0-9]+)").matcher(row);
+                    assertTrue(rid.find(), scheme + ": " + row);
+                    String got = text(conn.get(table, rid.group(1)));
+                    assertTrue(got.contains(scheme.equals("red") ? "\"found\":true" : "\"ann\""), scheme + ": " + got);
+                    conn.delete(table, rid.group(1));
+                    assertEquals(List.of("bob", "cid"), names(conn, table), scheme);
+                }
+            }
+        });
+    }
+
+    private static List<String> names(Conn conn, String table) {
+        String body = text(conn.query("SELECT name FROM " + table + " ORDER BY id"));
+        List<String> names = new ArrayList<>();
+        Matcher found = Pattern.compile("\"name\" *: *\"(ann|bob|cid)\"").matcher(body);
+        while (found.find()) names.add(found.group(1));
+        return names;
+    }
+
+    private static String text(byte[] body) {
+        return new String(body, StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void runsAgainstRealEngine() throws Exception {
+        withServer(port -> {
             try (Conn conn = waitForConnect("red://127.0.0.1:" + port, Duration.ofSeconds(60))) {
                 conn.ping();
                 conn.query("CREATE TABLE smoke_params (id INT, name TEXT)");
@@ -56,12 +110,7 @@ class SmokeTest {
                 String preparedBody = new String(preparedResult, StandardCharsets.UTF_8);
                 assertTrue(preparedBody.contains("alice"), "expected prepared alice in: " + preparedBody);
             }
-        } finally {
-            proc.destroy();
-            if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-            }
-        }
+        });
     }
 
     private static List<String> redCommand(Path dataPath, int port) {

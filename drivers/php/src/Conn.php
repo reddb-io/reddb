@@ -39,7 +39,7 @@ interface Conn
     /** Delete one row by id. */
     public function delete(string $collection, string $id): void;
 
-    /** Round-trip a Ping → Pong (or HTTP /admin/health). Throws on protocol errors. */
+    /** Round-trip a Ping → Pong (or HTTP /health/live). Throws on protocol errors. */
     public function ping(): void;
 
     /** Idempotent close. Safe to call multiple times. */

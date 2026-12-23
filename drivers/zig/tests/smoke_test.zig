@@ -61,6 +61,37 @@ test "live red server parameterized query smoke" {
     );
     defer t.allocator.free(selected);
     try t.expect(std.mem.indexOf(u8, selected, "alice") != null);
+
+    // insert, bulkInsert, get and delete store and remove rows over HTTP.
+    // The RedWire connection of this driver has only `query`.
+    var http = try reddb.http.Client.init(t.allocator, "http://127.0.0.1:5597", null);
+    defer http.deinit();
+    t.allocator.free(try http.getHealth());
+    t.allocator.free(try http.query("CREATE TABLE calls_http (id INT, name TEXT)"));
+    t.allocator.free(try http.insert("calls_http", "{\"id\":1,\"name\":\"ann\"}"));
+    t.allocator.free(try http.bulkInsert("calls_http", "[{\"id\":2,\"name\":\"bob\"},{\"id\":3,\"name\":\"cid\"}]"));
+    const names = "SELECT name FROM calls_http ORDER BY id";
+    const stored = try http.query(names);
+    defer t.allocator.free(stored);
+    for ([_][]const u8{ "\"ann\"", "\"bob\"", "\"cid\"" }) |name| {
+        try t.expect(std.mem.indexOf(u8, stored, name) != null);
+    }
+
+    const row = try http.query("SELECT rid FROM calls_http WHERE id = 1");
+    defer t.allocator.free(row);
+    const start = (std.mem.indexOf(u8, row, "\"rid\":") orelse return error.NoRid) + 6;
+    const end = std.mem.indexOfNonePos(u8, row, start, "0123456789") orelse row.len;
+    const got = try http.get("calls_http", row[start..end]);
+    defer t.allocator.free(got);
+    try t.expect(std.mem.indexOf(u8, got, "\"ann\"") != null);
+    t.allocator.free(try http.delete("calls_http", row[start..end]));
+    const left = try http.query(names);
+    defer t.allocator.free(left);
+    try t.expect(std.mem.indexOf(u8, left, "\"ann\"") == null);
+    try t.expect(std.mem.indexOf(u8, left, "\"bob\"") != null);
+    // `zig build test` names no tests, and CI must see that this one ran.
+    std.debug.print("Zig client calls ran
+", .{});
 }
 
 fn waitForConnect(allocator: std.mem.Allocator, port: u16) !*reddb.Conn {

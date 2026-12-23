@@ -166,6 +166,13 @@ test(
             [9, 1n],
           ], `${scheme}: bulkInsert() values`)
           assert.deepEqual(await conn.bulkInsert(`${table}_many`, []), { affected: 0, rids: [], ids: [] })
+
+          assert.ok(await conn.get(`${table}_many`, many.ids[0]), `${scheme}: get()`)
+          assert.equal((await conn.delete(`${table}_many`, many.ids[0])).affected, 1, `${scheme}: delete()`)
+          const again = await conn.delete(`${table}_many`, many.ids[0])
+          assert.equal(again.affected, 0, `${scheme}: delete() of a missing row`)
+          const left = await conn.query(`SELECT id FROM ${table}_many`)
+          assert.deepEqual(left.rows.map((row) => row.id), [9], `${scheme}: rows after delete()`)
         } finally {
           await conn.close()
         }

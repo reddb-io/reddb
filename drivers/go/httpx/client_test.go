@@ -25,7 +25,7 @@ func fakeServer(t *testing.T) (*httptest.Server, *recorder) {
 			"result": map[string]any{"token": "tok-abc"},
 		})
 	})
-	mux.HandleFunc("/admin/health", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/health/live", func(w http.ResponseWriter, r *http.Request) {
 		rec.path = r.URL.Path
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":     true,
@@ -218,7 +218,7 @@ func TestClient_Insert_GetDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	obj, ok := out.(map[string]any)
-	if !ok || !strings.HasSuffix(obj["id"].(string), "users/abc-123") {
+	if !ok || !strings.HasSuffix(obj["id"].(string), "users/entities/abc-123") {
 		t.Errorf("get returned %v", out)
 	}
 

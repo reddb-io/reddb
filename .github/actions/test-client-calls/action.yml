@@ -1,0 +1,81 @@
+name: Test client calls
+description: Run insert, bulk insert, get and delete of each client library against a real server.
+inputs:
+  red-binary:
+    description: Absolute path to the built red program.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      with:
+        version: '0.14.1'
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      with:
+        go-version: '1.26'
+        cache-dependency-path: drivers/go/go.sum
+    - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+      with:
+        dotnet-version: '8.0.x'
+    - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+      with:
+        sdk: stable
+        problem-matcher: false
+    - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+      with:
+        php-version: '8.3'
+        extensions: curl, ffi, hash, json, openssl
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.12'
+    # One step for all, so one failing client does not hide the others. Without
+    # RED_SMOKE these tests skip themselves; this step fails if one did not run.
+    - name: Client calls against a real server
+      env:
+        RED_SMOKE: '1'
+        RED_BIN: ${{ inputs.red-binary }}
+      shell: bash
+      run: |
+        test -x "$RED_BIN"
+        failed=()
+        client() {
+          local name=$1 folder=$2 ran=$3; shift 3
+          echo "::group::$name"
+          local output="$RUNNER_TEMP/client-$folder.txt"
+          if ! (cd "drivers/$folder" && "$@") 2>&1 | tee "$output" || ! grep -qE "$ran" "$output"; then
+            failed+=("$name")
+          fi
+          echo "::endgroup::"
+        }
+        set -o pipefail
+        client JavaScript js-client 'ok .*connect\(grpc' \
+          node --test --test-reporter=tap test/redwire-result.test.mjs test/grpc.test.mjs
+        client Python python-asyncio 'test_insert_bulk_insert_get_delete\[http\] PASSED' \
+          bash -c "python -m pip install -q '.[test]' && python -m pytest -v tests/test_http_smoke.py tests/test_redwire_smoke.py"
+        client Go go 'PASS: TestConformance_basic_calls_over_every_transport/http' \
+          go test -v -run TestConformance_basic_calls_over_every_transport .
+        client PHP php 'OK \(' \
+          bash -c 'composer install --no-interaction --no-progress && vendor/bin/phpunit --filter SmokeTest'
+        client Dart dart 'All tests passed' \
+          bash -c 'dart pub get && dart test test/smoke_test.dart'
+        client Zig zig 'Zig client calls ran' \
+          zig build test --summary all
+        client Java java 'basicCallsWorkOverEveryTransport\(\) PASSED' \
+          ./gradlew cleanTest test --tests dev.reddb.SmokeTest
+        client Kotlin kotlin 'basicCallsWorkOverEveryTransport\(\) PASSED' \
+          ./gradlew cleanTest test --tests dev.reddb.SmokeTest
+        client .NET dotnet 'Passed! .*Passed: +2,' \
+          dotnet test tests/Reddb.Tests/Reddb.Tests.csproj --filter FullyQualifiedName~SmokeTests
+        client C++ cpp 'tests passed' \
+          bash -c 'cmake -S . -B "$RUNNER_TEMP/cpp" -DCMAKE_BUILD_TYPE=Release && cmake --build "$RUNNER_TEMP/cpp" --target smoke_test -j4 && ctest --test-dir "$RUNNER_TEMP/cpp" -R "^smoke_test$" --no-tests=error --output-on-failure'
+        if [ ${#failed[@]} -gt 0 ]; then
+          echo "::error::Failed or did not run: ${failed[*]}"
+          exit 1
+        fi
