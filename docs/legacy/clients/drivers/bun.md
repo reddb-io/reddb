@@ -20,6 +20,7 @@ import { connect as connectSdk } from '@reddb-io/sdk'
 import { connect as connectNative } from '@reddb-io/client-bun'
 
 const db = await connectSdk('memory://')
+await db.insert('users', { name: 'Alice' })
 
 const rows = await db.query(
   'SELECT * FROM users WHERE name = $1',
@@ -30,6 +31,7 @@ console.log(rows.rows)
 await db.close()
 
 const conn = await connectNative('127.0.0.1:5050')
+await conn.query('INSERT INTO users (name) VALUES ($1)', 'Alice')
 const json = await conn.query('SELECT * FROM users WHERE name = $1', 'Alice')
 console.log(JSON.parse(json))
 
@@ -57,7 +59,7 @@ const rows = await db.query(
 )
 
 const hits = await db.query(
-  'SEARCH SIMILAR $1 IN embeddings K 5',
+  'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
   [Float32Array.from([0.1, 0.2, 0.3])],
 )
 

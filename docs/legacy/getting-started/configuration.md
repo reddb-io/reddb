@@ -256,7 +256,7 @@ red replica \
 Check replication status:
 
 ```bash
-red status --bind primary-host:55055
+curl http://primary-host:5000/replication/status
 ```
 
 ## Global CLI Flags

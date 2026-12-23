@@ -38,6 +38,22 @@ transaction pinning, consistency options, and the scope of driver support.
 > *Preview* — feature-complete for the documented transports but the public surface may still shift in minor releases; pin the version in production.
 > *Planned* — scaffold + tracking issue; not usable yet.
 
+### Which calls work
+
+**Use `query()` with SQL.** It works in every driver and over every transport. The other calls
+have limits today:
+
+| Call | RedWire | HTTP | gRPC |
+|---|---|---|---|
+| `query` | ✅ | ✅ | ✅ |
+| `insert` | ✅ | only in some drivers | refused |
+| bulk insert | ✅ | refused | refused |
+| `get` by ID | tells only whether the item exists | refused | refused |
+| `delete` by ID | ✅ | refused | only in some drivers |
+
+A refused call returns an error and stores nothing. In a cluster, use only `query()`, see
+[Known Issues](../reference/limitations.md#known-issues).
+
 ### Deployment modes are a separate contract
 
 The transport table above does **not** establish support for the four RedDB

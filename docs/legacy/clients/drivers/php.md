@@ -83,11 +83,11 @@ The cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352):
 
 ```php
-// Scalar params: int / text / null
+// Scalar params: int / text
 $rows = json_decode(
     $conn->query(
-        'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3',
-        [42, 'acme', null],
+        'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL',
+        [42, 'acme'],
     ),
     true,
 );
@@ -95,7 +95,7 @@ $rows = json_decode(
 // Vector param (HNSW / IVF similarity search):
 $hits = json_decode(
     $conn->query(
-        'SEARCH SIMILAR $1 IN embeddings K 5',
+        'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
         [[0.1, 0.2, 0.3]],
     ),
     true,

@@ -1432,10 +1432,21 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
   Missing default values and duplicates stay, and new rows can still break the rules.
-- **In a cluster, the first `INSERT` into a table that nobody created can lose rows** (not new:
-  measured in v1.62.23 and v1.62.24; a fix is planned). The server answers ok, but some of the
-  rows can't be found afterwards. Always run `CREATE TABLE` first in a cluster. Single servers
-  and replicas are not affected.
+- **In a cluster, some writes can be lost, although the server answers with success** (not new;
+  a fix is planned). Create the table first with `CREATE TABLE`. Then write only with SQL over
+  `POST /query`, or with `query()` of our clients. Other writes can be lost or change only a
+  part of the rows:
+  - `psql` and other PostgreSQL tools, and `COPY`;
+  - `insert`, `bulkInsert` and `inputStream` of the clients;
+  - the `/collections/…` addresses;
+  - the first `INSERT` into a table that was not created before.
+
+  If this happened to you, stop writing to that table and copy the data folders of all servers.
+  Single servers, and a primary with replicas, are not affected.
+- **Some driver calls are refused** (not new; a fix is planned). Over gRPC and HTTP, `insert`,
+  bulk insert, `get` and `delete` by ID can return an error, depending on the driver. Nothing is
+  stored in that case. Use `query()` with SQL, or RedWire. `get` over RedWire tells only whether
+  the item exists. [See the table](../clients/drivers.md#which-calls-work).
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
