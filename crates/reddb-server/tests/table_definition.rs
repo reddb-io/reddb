@@ -204,6 +204,103 @@ fn a_hypertable_stays_a_hypertable() {
     run(&rt, "DROP TABLE plain");
     run(&rt, "CREATE TABLE plain (id INT)");
     assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
+    run(&rt, "INSERT INTO plain (id) VALUES (7)");
+    assert_eq!(text(&rt, "SELECT id FROM plain", "id"), "7");
+}
+
+#[test]
+fn a_dropped_hypertable_stays_dropped_after_a_restart() {
+    let folder = tempfile::tempdir().expect("folder");
+    let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
+    {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        run(
+            &rt,
+            "CREATE HYPERTABLE plain TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+        );
+        run(&rt, "INSERT INTO plain (ts, v) VALUES (3600000000000, 1)");
+        run(&rt, "DROP TABLE plain");
+        run(&rt, "CREATE TABLE plain (id INT)");
+        run(&rt, "INSERT INTO plain (id) VALUES (7)");
+        rt.checkpoint().expect("checkpoint");
+    }
+    let rt = RedDBRuntime::with_options(options).expect("restart");
+    assert!(rt.db().hypertables().get("plain").is_none());
+    assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
+    assert_eq!(text(&rt, "SELECT id FROM plain", "id"), "7");
+}
+
+#[test]
+fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
+    let folder = tempfile::tempdir().expect("folder");
+    let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
+    let hypertable = |rt: &RedDBRuntime, name: &str| rt.db().hypertables().get(name).is_some();
+    {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        for name in ["dropped", "replaced", "altered", "kept", "kept_altered"] {
+            run(
+                &rt,
+                &format!("CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1d'"),
+            );
+        }
+        run(&rt, "ALTER TABLE kept_altered ADD COLUMN host TEXT");
+        run(&rt, "ALTER TABLE kept_altered SET APPEND_ONLY = false");
+        for name in ["dropped", "replaced", "altered"] {
+            let spec = rt.db().hypertables().get(name).expect("a hypertable");
+            run(&rt, &format!("DROP TABLE {name}"));
+            // Earlier versions left the entry behind.
+            rt.db().hypertables().register(spec);
+        }
+        for name in ["replaced", "altered"] {
+            run(&rt, &format!("CREATE TABLE {name} (ts BIGINT, id INT)"));
+            for hour in 1..=5_i64 {
+                run(
+                    &rt,
+                    &format!(
+                        "INSERT INTO {name} (ts, id) VALUES ({}, {hour})",
+                        hour * 3_600_000_000_000
+                    ),
+                );
+            }
+        }
+        run(&rt, "ALTER TABLE altered ADD COLUMN note TEXT");
+        rt.checkpoint().expect("checkpoint");
+    }
+    for _ in 0..2 {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("restart");
+        assert!(!hypertable(&rt, "dropped"));
+        assert!(!hypertable(&rt, "replaced"));
+        // This one could be a hypertable that got its columns later.
+        assert!(hypertable(&rt, "altered"));
+        assert!(hypertable(&rt, "kept"));
+        assert!(hypertable(&rt, "kept_altered"));
+        for name in ["replaced", "altered"] {
+            let sql = format!("SELECT COUNT(*) AS n, SUM(id) AS total FROM {name}");
+            assert_eq!(text(&rt, &sql, "n"), "5", "{name}");
+            assert_eq!(text(&rt, &sql, "total"), "15", "{name}");
+            let sql = format!("SELECT id FROM {name} WHERE ts = 7200000000000");
+            assert_eq!(text(&rt, &sql, "id"), "2", "{name}");
+        }
+        run(&rt, "CREATE TABLE IF NOT EXISTS dropped (id INT)");
+        assert_eq!(script(&rt, "dropped"), "CREATE TABLE dropped (id INT);");
+        rt.checkpoint().expect("checkpoint");
+    }
+}
+
+#[test]
+fn a_new_hypertable_does_not_keep_the_chunks_of_a_dropped_one() {
+    let rt = runtime();
+    for drop in ["DROP TABLE h", "DROP HYPERTABLE h"] {
+        run(
+            &rt,
+            "CREATE HYPERTABLE h TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+        );
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0, "{drop}");
+        run(&rt, "INSERT INTO h (ts, v) VALUES (3600000000000, 1)");
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 1, "{drop}");
+        run(&rt, drop);
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0, "{drop}");
+    }
 }
 
 #[test]
