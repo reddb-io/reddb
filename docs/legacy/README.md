@@ -177,11 +177,11 @@ FILTER DELETE sessions 'sess_abc'
 
 ## Advanced indexes
 
-Hash, Bitmap, H3, and Bloom filter -- the optimizer picks the right one:
+Choose the index for your query. See [Make Queries Fast](./query/make-queries-fast.md):
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH       -- O(1) exact match
-CREATE INDEX idx_status ON orders (status) USING BITMAP   -- instant COUNT/GROUP BY
+CREATE INDEX idx_created ON orders (created_at)           -- ranges
 CREATE INDEX idx_loc ON sites (location) USING H3         -- geo queries
 
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location

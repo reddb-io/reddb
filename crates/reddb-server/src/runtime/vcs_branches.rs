@@ -696,7 +696,8 @@ pub(super) fn stage_head(
 }
 
 pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) -> RedDBResult<()> {
-    let snapshot = runtime.snapshot_manager().fresh_read_snapshot();
+    // Without the numbers reserved for later inserts: those are no transactions.
+    let snapshot = runtime.snapshot_manager().fresh_snapshot_of_active();
     if !snapshot.in_progress.is_empty() {
         return Err(RedDBError::InvalidOperation(
             "finish active transactions before moving branch history".into(),

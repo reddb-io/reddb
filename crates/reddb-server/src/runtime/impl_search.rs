@@ -4374,20 +4374,26 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-        let expired = manager.query_all(|entity| {
-            entity
+        // Entries are in the order of time, so the first one that stays ends the
+        // search: every `ASK` comes through here.
+        let mut expired = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let ts = entity
                 .data
                 .as_row()
                 .and_then(|row| row.get_field("ts"))
-                .and_then(storage_value_i128)
-                .is_some_and(|ts| ts < cutoff)
-        });
-        for entity in expired {
+                .and_then(storage_value_i128);
+            if ts.is_some_and(|ts| ts < cutoff) {
+                expired.push(entity.id);
+            }
+            ts.is_none_or(|ts| ts < cutoff)
+        })?;
+        for id in expired {
             self.inner
                 .db
                 .snapshot()
                 .store()
-                .delete(ASK_AUDIT_COLLECTION, entity.id)
+                .delete(ASK_AUDIT_COLLECTION, id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         Ok(())
@@ -7143,7 +7149,9 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_audit_retention_purge_deletes_rows_older_than_setting() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let directory = tempfile::tempdir().expect("temporary database");
+        let options = crate::RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("runtime");
         rt.execute_query("SET CONFIG ask.audit.retention_days = 1")
             .expect("set retention");
         rt.ensure_ask_audit_collection().expect("audit collection");
@@ -7187,6 +7195,11 @@ mod citation_wedge_tests {
             rt.insert_ask_audit_row(row).expect("insert audit row");
         }
 
+        // After a restart the entries are only on disk.
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let rt = crate::runtime::RedDBRuntime::with_options(options).expect("runtime");
+
         rt.purge_ask_audit_retention(172_800_000_000_000)
             .expect("purge audit retention");
 
@@ -7195,7 +7208,13 @@ mod citation_wedge_tests {
             .store()
             .get_collection(ASK_AUDIT_COLLECTION)
             .expect("audit collection");
-        let rows = manager.query_all(|entity| entity.data.as_row().is_some());
+        let mut rows = Vec::new();
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                rows.push(entity.clone());
+                true
+            })
+            .expect("read the audit rows");
         assert_eq!(rows.len(), 1);
         let row = rows[0].data.as_row().expect("audit row");
         assert!(matches!(

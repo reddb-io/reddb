@@ -3008,6 +3008,29 @@ impl UnifiedStore {
         self.resident.unindex_cross_refs_fast_path_hits()
     }
 
+    /// Visit every row of a collection with its metadata, on disk and in memory,
+    /// old versions included. Writers wait only while the view is taken, not
+    /// while a large collection is read from disk.
+    pub(crate) fn for_each_stored_row(
+        &self,
+        manager: &SegmentManager,
+        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        let publication = self.vault_publication_lock.lock();
+        let Some(rows) = manager.try_paged_physical_cursor()? else {
+            manager.for_each_entity_with_metadata_in_id_order(visit);
+            return Ok(());
+        };
+        drop(publication);
+        for row in rows {
+            let (entity, metadata) = row?;
+            if !visit(&entity, metadata) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Query across all collections with a filter
     pub fn query_all<F>(&self, filter: F) -> Vec<(String, UnifiedEntity)>
     where

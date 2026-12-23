@@ -12,7 +12,7 @@ pub(crate) fn create_row_reply(
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
     let input =
-        crate::application::entity_payload::parse_create_row_input(request.collection, &payload)
+        crate::application::entity_payload::parse_client_row_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
 
     runtime
@@ -172,6 +172,7 @@ pub(crate) fn create_kv_reply(
     runtime
         .runtime
         .check_write(crate::runtime::write_gate::WriteKind::Dml)
+        .and_then(|()| runtime.runtime.check_direct_write())
         .map_err(entity_error_to_status)?;
     ops.set_with_tags(&request.collection, &key, value, None, &tags, false)
         .map(|(_, id)| EntityReply {
@@ -205,7 +206,7 @@ pub(crate) fn bulk_create_rows_fast(
     for payload_json in request.payload_json {
         let payload = parse_json_payload(&payload_json)?;
         rows.push(
-            crate::application::entity_payload::parse_create_row_input(
+            crate::application::entity_payload::parse_client_row_input(
                 collection.clone(),
                 &payload,
             )

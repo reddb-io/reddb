@@ -1589,6 +1589,7 @@ struct RuntimeInner {
     /// (`LogicalChangeApplier`) reaches into the store directly and
     /// bypasses the gate by construction.
     write_gate: Arc<crate::runtime::write_gate::WriteGate>,
+    commit_settings: crate::replication::commit_policy::CommitSettings,
     /// Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle
     /// Contract). Drives `/health/live`, `/health/ready`,
     /// `/health/startup`, and `POST /admin/shutdown` so any
@@ -2274,6 +2275,7 @@ mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
+pub(crate) mod lease_files;
 pub mod lease_lifecycle;
 pub mod lease_loop;
 pub mod lease_timer_wheel;
