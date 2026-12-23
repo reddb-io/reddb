@@ -3841,6 +3841,11 @@ fn unreadable_config_blocks_materialization_even_with_unvisited_expression_branc
         .iter()
         .map(|query| observe(&runtime, query))
         .collect();
+    // Only a limit that is set has to be read: the key index alone proves
+    // that a setting is missing.
+    runtime
+        .execute_query("SET CONFIG stream.executor.max_materialized_rows = 1000")
+        .expect("set the limit");
     runtime.db().store().persist().expect("publish lazy config");
     install_indexed_cold(&runtime, "red.config", 1);
     assert!(runtime.db().store().try_get_config("fixture.flag").is_err());
