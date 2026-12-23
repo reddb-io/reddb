@@ -780,7 +780,7 @@ Make one policy and one group for each tenant, and put only users of that tenant
 group. An administrator without a tenant runs both commands. The user has the role `write`.
 
 - **`orders` stands for a shared table.** List each one by name, and only tables with
-  `TENANT BY`.
+  `TENANT BY`. Give each tenant its own graph, with a name that starts with `acme_`.
 - **`acme_` is the start of the tenant's own names.** Choose the prefixes so that none is the
   beginning of another. No table of the server or of another tenant starts with it.
 - Name the queue actions one by one, as here.
