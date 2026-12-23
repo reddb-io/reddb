@@ -2803,3 +2803,123 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod kv_function_tests {
+    use crate::runtime::execution_context::{
+        clear_current_connection_id, set_current_connection_id,
+    };
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+    use std::sync::Arc;
+
+    fn select(rt: &RedDBRuntime, sql: &str) -> Value {
+        let result = rt
+            .execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(result.result.records.len(), 1, "{sql}");
+        result.result.records[0].get("v").expect("v").clone()
+    }
+
+    const NEW: &str = "SELECT KV('items', 'fresh') AS v";
+    const OLD: &str = "SELECT KV('items', 'prior') AS v";
+    const DEFAULT: &str = "SELECT KV('items', 'fresh', 'missing') AS v";
+
+    #[test]
+    fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query("CREATE KV items").unwrap();
+        rt.execute_query("KV PUT items.prior = 'committed'")
+            .unwrap();
+        set_current_connection_id(901);
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query("KV PUT items.fresh = 'new'").unwrap();
+        rt.execute_query("KV PUT items.prior = 'updated'").unwrap();
+        assert_eq!(select(&rt, NEW), Value::text("new"));
+        assert_eq!(select(&rt, OLD), Value::text("updated"));
+        assert_eq!(select(&rt, DEFAULT), Value::text("new"));
+
+        // Join the reader before ending the transaction. No timing assumptions.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    set_current_connection_id(902);
+                    assert_eq!(select(&rt, NEW), Value::Null);
+                    assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
+                    assert_eq!(select(&rt, OLD), Value::text("committed"));
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+        });
+        rt.execute_query("ROLLBACK").unwrap();
+        clear_current_connection_id();
+        assert_eq!(select(&rt, NEW), Value::Null);
+        assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
+        assert_eq!(select(&rt, OLD), Value::text("committed"));
+    }
+
+    #[test]
+    fn kv_function_expired_rows_are_hidden_resident_reopened_and_under_an_overlay() {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::storage::engine::BTree;
+        use crate::storage::unified::{Metadata, MetadataValue};
+        use reddb_engine::storage::collection_read::PagedCollection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("keys.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        let open = || {
+            let mut rt = RedDBRuntime::with_options(options.clone()).unwrap();
+            rt.stop_background_tasks_for_test();
+            rt
+        };
+        let check = |rt: &RedDBRuntime| {
+            assert_eq!(select(rt, NEW), Value::Null);
+            assert_eq!(select(rt, DEFAULT), Value::text("missing"));
+            assert_eq!(select(rt, OLD), Value::text("live"));
+        };
+        {
+            let rt = open();
+            rt.execute_query("CREATE KV items").unwrap();
+            rt.execute_query("KV PUT items.prior = 'live'").unwrap();
+            rt.execute_query("KV PUT items.fresh = 'expired'").unwrap();
+            // Warm both SQL shapes before setting a past deadline without a
+            // query-level invalidation, just as time passing would do.
+            assert_eq!(select(&rt, NEW), Value::text("expired"));
+            assert_eq!(select(&rt, DEFAULT), Value::text("expired"));
+            let (_, id) = rt.get_kv("items", "fresh").unwrap().unwrap();
+            let mut metadata = Metadata::new();
+            metadata.set("_expires_at", MetadataValue::Timestamp(1));
+            rt.db().store().set_metadata("items", id, metadata).unwrap();
+            check(&rt);
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        check(&rt);
+        let store = rt.db().store();
+        let manager = store.get_collection("items").unwrap();
+        let root = store.collection_root_page("items").unwrap();
+        let base = PagedCollection::new(Arc::new(BTree::with_root(
+            Arc::clone(store.pager().unwrap()),
+            root,
+        )));
+        manager.install_backing(
+            Arc::new(base),
+            root,
+            store.format_version(),
+            128 * 1024,
+            manager.count() as u64,
+        );
+        rt.invalidate_result_cache();
+        check(&rt);
+        rt.execute_query("KV PUT items.fresh = 'replacement'")
+            .unwrap();
+        assert_eq!(
+            rt.get_kv("items", "fresh").unwrap().unwrap().0,
+            Value::text("replacement")
+        );
+        assert_eq!(select(&rt, DEFAULT), Value::text("replacement"));
+        assert_eq!(select(&rt, OLD), Value::text("live"));
+    }
+}
