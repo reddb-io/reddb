@@ -24,6 +24,23 @@ pub(crate) struct ParsedPatchPayload {
     pub dry_run: bool,
 }
 
+impl ParsedPatchPayload {
+    pub(crate) fn entity_operations(&self) -> Vec<PatchEntityOperation> {
+        self.operations
+            .iter()
+            .map(|operation| PatchEntityOperation {
+                op: match operation.op {
+                    PatchOperationType::Set => PatchEntityOperationType::Set,
+                    PatchOperationType::Replace => PatchEntityOperationType::Replace,
+                    PatchOperationType::Unset => PatchEntityOperationType::Unset,
+                },
+                path: operation.path.clone(),
+                value: operation.value.clone(),
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct PatchValidationError {
     pub op_index: Option<usize>,
     pub pointer: Option<String>,

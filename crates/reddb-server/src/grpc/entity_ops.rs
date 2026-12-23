@@ -121,13 +121,19 @@ pub(crate) fn create_document_reply(
         .get("body")
         .cloned()
         .unwrap_or_else(|| payload.clone());
+    let metadata = payload
+        .get("metadata")
+        .map(crate::application::entity_payload::parse_metadata_object)
+        .transpose()
+        .map_err(Status::invalid_argument)?
+        .unwrap_or_default();
 
     runtime
         .entity_use_cases()
         .create_document(crate::application::CreateDocumentInput {
             collection: request.collection,
             body,
-            metadata: Vec::new(),
+            metadata,
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
@@ -145,28 +151,10 @@ pub(crate) fn create_kv_reply(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Status::invalid_argument("field 'key' must be a string"))?
         .to_string();
-    let value = match payload.get("value") {
-        Some(crate::serde_json::Value::String(s)) => reddb_types::Value::text(s.clone()),
-        Some(crate::serde_json::Value::Number(n)) => {
-            if n.fract().abs() < f64::EPSILON {
-                reddb_types::Value::Integer(*n as i64)
-            } else {
-                reddb_types::Value::Float(*n)
-            }
-        }
-        Some(crate::serde_json::Value::Bool(b)) => reddb_types::Value::Boolean(*b),
-        _ => reddb_types::Value::Null,
-    };
-    let tags = payload
-        .get("tags")
-        .and_then(|value| value.as_array())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_str().map(ToOwned::to_owned))
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
+    let value = crate::application::entity_payload::parse_kv_value(&payload)
+        .map_err(entity_error_to_status)?;
+    let tags = crate::application::entity_payload::json_string_array_field(&payload, "tags")
+        .map_err(Status::invalid_argument)?;
 
     let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime.runtime);
     runtime
@@ -271,13 +259,20 @@ pub(crate) fn patch_entity_reply(
     request: UpdateEntityRequest,
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
+    let patch = crate::server::patch_support::parse_patch_payload(&payload)
+        .map_err(|error| Status::invalid_argument(error.message))?;
+    if patch.dry_run {
+        return Err(Status::invalid_argument(
+            "'dry_run' works only over HTTP. Nothing was changed",
+        ));
+    }
     runtime
         .entity_use_cases()
         .patch(PatchEntityInput {
             collection: request.collection,
             id: EntityId::new(request.id),
             payload,
-            operations: Vec::new(),
+            operations: patch.entity_operations(),
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)
