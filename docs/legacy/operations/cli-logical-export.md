@@ -81,8 +81,12 @@ unambiguously repaired: regenerate them from the original database.
    default, put the date in quotes first: `DEFAULT = '2025-01-01'`. Then create a `HASH`
    index for each `UNIQUE` column.
 3. Stop both servers. Export the rows and import them, as shown above.
-4. Start the new server. Bring back tenancy, masks, row policies and views, and then the
-   users and their rights:
+4. Start the new server and **count the rows of each table now**. Compare them with the
+   lines in the file: `grep -c '^{"collection":"users"' rows.jsonl`. Once tenancy or a row
+   policy is on, the administrator can see 0 rows in that table, although they are all
+   there.
+5. Bring back tenancy, masks, row policies and views, and then the users and their
+   rights:
 
    ```sql
    ALTER TABLE orders ENABLE TENANCY ON (tenant_id);
@@ -92,9 +96,9 @@ unambiguously repaired: regenerate them from the original database.
    ```
 
    Create views again [after each restart](../query/views.md), too.
-5. Log in as an ordinary user, with one user for each tenant. Check that each one sees
+6. Log in as an ordinary user, with one user for each tenant. Check that each one sees
    the same rows and the same masked values as in the old database.
-6. Only then open the new database to your users.
+7. Only then open the new database to your users.
 
 ## What the export leaves out
 
