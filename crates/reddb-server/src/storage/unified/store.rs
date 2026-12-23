@@ -431,6 +431,9 @@ pub struct UnifiedStore {
     /// Ephemeral guards for COUNT projections being built by this process.
     /// Queries use them only to avoid waiting on that build's publication.
     count_builds: RwLock<HashMap<String, std::sync::Weak<()>>>,
+    /// Collections known to have one open version per row at most: see
+    /// `try_superseded_open_versions`.
+    single_versions: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Bounded visibility postings recovered while a legacy catalog already
     /// requires a complete identity scan. The next checkpoint consumes them.
     count_projection_seeds: parking_lot::Mutex<HashMap<String, count_index::CountProjectionSeed>>,
