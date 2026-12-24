@@ -700,7 +700,7 @@ impl UnifiedStore {
                 // Commit directly through the WAL coordinator for every mode
                 // (avoiding redundant `flush_paged_state()` rewrites in
                 // `DurabilityMode::Strict` while still strictly fsyncing the
-                // WAL batch â€” `B-47`).
+                // WAL batch — `B-47`).
                 let mode = self.effective_durability_mode();
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
