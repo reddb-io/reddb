@@ -1,4 +1,5 @@
 use super::*;
+use crate::vfs::fsync_parent_dir;
 use serde_json::{Map, Value as JsonValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,15 +207,6 @@ fn remove_file_if_exists(path: &Path) -> RdbFileResult<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
-    }
-}
-
-pub(crate) fn fsync_parent_dir(_path: &Path) {
-    // POSIX-only: see `Vfs::sync_dir`. Already best-effort, but on
-    // Windows it can only ever fail, so do not pretend to try.
-    #[cfg(not(windows))]
-    if let Some(parent) = _path.parent() {
-        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
 }
 
