@@ -37,10 +37,10 @@ with their `TTL` and `RETENTION`. `SERIAL` and identity columns go on after thei
 number, and each row keeps its expiry time. Rows that have expired since the dump aren't
 imported.
 
-**Import with the same version of `red`, or a newer one.** v1.62.24 and earlier can't read
+**Import with the same version of `red`, or a newer one.** v1.62.25 and earlier can't read
 the definitions and the expiry times. They create the missing tables without column types,
-keys and row policies, import the rows, and end with exit code 1. v1.62.24 also says
-`unknown model "table definitions, which need red v1.62.25 or later"`.
+keys and row policies, import the rows, and end with exit code 1. v1.62.24 and v1.62.25 also say
+`unknown model "table definitions, which need red v1.62.26 or later"`.
 
 **Going back to one of these versions with a new dump?** Exit code 1 is then expected. Create
 the tables before the import, with their columns, keys, indexes, masks, tenancy and row

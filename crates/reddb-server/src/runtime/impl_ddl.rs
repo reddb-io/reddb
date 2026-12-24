@@ -2019,6 +2019,7 @@ impl RedDBRuntime {
             ));
         }
         let snapshots = self.snapshot_manager();
+        let max_rows = materialization_limit::max_materialized_rows(&self.inner.db.snapshot())?;
         let mut entities = Vec::new();
         let mut failure = None;
         manager.try_for_each_entity(usize::MAX, |entity| {
@@ -2031,10 +2032,10 @@ impl RedDBRuntime {
                 )));
                 return false;
             }
-            if let Err(error) = materialization_limit::guard(
-                &self.inner.db.snapshot(),
+            if let Err(error) = materialization_limit::check(
                 "ALTER TABLE column default backfill",
                 entities.len().saturating_add(1),
+                max_rows,
             ) {
                 failure = Some(error);
                 return false;
@@ -4182,9 +4183,10 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     if store.get_collection(queue).is_some() {
         return Ok(());
     }
-    store
-        .create_collection(queue)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let db = runtime.inner.db.snapshot();
+    if !polymorphic_resolver::create_if_missing(&db, queue, CollectionModel::Queue)? {
+        return Ok(());
+    }
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner

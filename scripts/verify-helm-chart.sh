@@ -62,6 +62,7 @@ helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
 
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" --set probes.type=exec >"${TMP}/exec.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/primary-replica-values.yaml" >"${TMP}/primary-replica.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
@@ -130,6 +131,9 @@ for mode_yaml in standalone serverless primary-replica cluster; do
   assert_grep 'path: /health/ready' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/live' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/startup' "${TMP}/${mode_yaml}.yaml"
+  # A long recovery and a long last save must be able to finish.
+  assert_grep 'failureThreshold: 360' "${TMP}/${mode_yaml}.yaml"
+  assert_grep 'terminationGracePeriodSeconds: 600' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'kind: NetworkPolicy' "${TMP}/${mode_yaml}.yaml"
 done
 
@@ -415,6 +419,12 @@ def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool =
 
 # Validate all 4 rendered Helm topologies + optional stateless router tier (`B-118e`)
 check_k8s_docs("helm:standalone", tmp_dir / "standalone.yaml")
+exec_docs = yaml.safe_load_all((tmp_dir / "exec.yaml").read_text(encoding="utf-8"))
+workload = next(d for d in exec_docs if d and d.get("kind") in ("Deployment", "StatefulSet"))
+container = next(c for c in workload["spec"]["template"]["spec"]["containers"] if "readinessProbe" in c)
+for probe, args in [("startupProbe", []), ("livenessProbe", []), ("readinessProbe", ["ready"])]:
+    command = container[probe]["exec"]["command"]
+    assert command == ["/usr/local/bin/red", "health", *args, "--http", "--bind", "127.0.0.1:5000"], (probe, command)
 check_k8s_docs("helm:serverless", tmp_dir / "serverless.yaml")
 check_k8s_docs("helm:primary-replica", tmp_dir / "primary-replica.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
 check_k8s_docs("helm:cluster", tmp_dir / "cluster.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)

@@ -279,6 +279,18 @@ impl TurboCollectionState {
         Ok(())
     }
 
+    /// Put a stored vector that was added or changed into the index. An
+    /// index that isn't built yet will read it from the collection.
+    pub(crate) fn refresh(&self, id: EntityId, dense: &[f32]) {
+        if dense.len() != self.dim {
+            return;
+        }
+        let mut index = self.index.write();
+        if self.populated.load(std::sync::atomic::Ordering::Acquire) {
+            index.insert_slice(id, dense);
+        }
+    }
+
     /// Capture the current in-memory index state and dump it to the
     /// configured `.tv` path on a worker thread (#674). The next
     /// caller (typically the next WAL checkpoint cycle) blocks on the

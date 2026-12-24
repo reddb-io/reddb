@@ -1,4 +1,4 @@
-//! Before v1.62.25, a `VECTOR(n)` column accepted vectors of every length.
+//! Before v1.62.26, a `VECTOR(n)` column accepted vectors of every length.
 //! `red restore` keeps such rows as they are and counts them.
 
 use std::collections::{BTreeMap, HashMap};

@@ -977,10 +977,12 @@ fn commit_statement_kind(
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok((false, false));
     }
-    if prepared.is_none() && super::impl_fast_path::is_strict_fast_literal_batch_insert(inner) {
-        #[cfg(test)]
-        TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+    // The first word is enough here, however long the values behind it are.
+    if super::statement_frame::statement_is_write(inner) {
         return Ok((true, false));
+    }
+    if super::statement_frame::statement_is_vector_search(inner) {
+        return Ok((false, false));
     }
     let parsed = if prepared.is_some() {
         None
@@ -990,7 +992,6 @@ fn commit_statement_kind(
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
         || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
-        || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.
         || expr.is_none();
@@ -1572,8 +1573,69 @@ mod fast_classify_tests {
     }
 
     #[test]
+    fn a_vector_search_is_known_by_its_first_words() {
+        let same_as_the_full_parser = [
+            ("VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT 3", true),
+            (
+                "-- COMMIT
+ vector /* a */ search v similar to [1, 2] where a = 'COMMIT'",
+                true,
+            ),
+            (
+                "WITHIN TENANT 'acme' VECTOR SEARCH v SIMILAR TO [1, 2]",
+                true,
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2] WHERE a = 'x;y' LIMIT 3",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2];", false),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2]; DELETE FROM t WHERE id = 1",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2]; COMMIT", false),
+            ("VECTORS", false),
+            ("VECTOR", false),
+            ("CREATE VECTOR v DIM 2", false),
+            ("EXPLAIN VECTOR SEARCH v SIMILAR TO [1, 2]", false),
+        ];
+        for (sql, short) in same_as_the_full_parser {
+            let inner = sql.trim_start_matches("WITHIN TENANT 'acme'");
+            assert_eq!(
+                super::super::statement_frame::statement_is_vector_search(inner),
+                short,
+                "{sql}"
+            );
+            assert_eq!(
+                commit_statement_kind(sql, None, 0).expect("short way"),
+                slow_commit_statement_kind(sql).expect("full way"),
+                "{sql}"
+            );
+        }
+        // A wrong text is refused before anything happens, whatever its kind.
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
+            .expect("collection");
+        for sql in [
+            "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
+            "VECTOR SEARCH v SIMILAR TO [1, 2] DELETE FROM v",
+            "VECTOR SEARCH",
+        ] {
+            let kind = commit_statement_kind(sql, None, 0).expect("kind");
+            assert_eq!(kind, (false, false), "{sql}");
+            let error = runtime.execute_query(sql).expect_err(sql).to_string();
+            assert!(error.contains("Parse error"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
     fn fast_pk_select_on_published_8kib_overflow_rows_borrows_overflow_pages_with_zero_extra_clones(
     ) {
+        if crate::runtime::ran_page_counter_test_in_child() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m14-overflow-e2e.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
@@ -1697,8 +1759,7 @@ mod fast_classify_tests {
     fn b114a_single_pass_batch_insert_skips_double_parse_and_preserves_policy_auth_rls_readonly_fallback(
     ) {
         use super::super::impl_fast_path::{
-            b114a_batch_insert_counters, is_strict_fast_literal_batch_insert,
-            reset_b114a_batch_insert_counters,
+            b114a_batch_insert_counters, reset_b114a_batch_insert_counters,
         };
 
         // 1. Classifier oracle parity on valid, WITHIN-wrapped, and adversarial inputs.
@@ -1723,10 +1784,28 @@ mod fast_classify_tests {
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a'); DROP TABLE bulk_t",
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') -- comment",
             "INSERT INTO kv_s KV (key, value) VALUES ('k', 'v')",
+            "INSERT INTO d DOCUMENT (body) VALUES ({\"a\": \"COMMIT\"})",
+            "-- COMMIT\nINSERT INTO bulk_t (id) VALUES (1)",
+            "/* note */ UPDATE bulk_t SET payload = 'a' WHERE id = 1",
+            "WITHIN TENANT 'acme' DELETE FROM bulk_t WHERE id = 1",
+            "INSERT INTO bulk_t (id, payload) VALUES (",
+            "insert into bulk_t (id) values (1); commit",
+            "COMMIT; INSERT INTO bulk_t (id) VALUES (1)",
+            "WITH one AS (SELECT 1 AS id) INSERT INTO bulk_t (id) SELECT id FROM one",
+            "EXPLAIN INSERT INTO bulk_t (id) VALUES (1)",
+            "INSERT INTO bulk_t (payload) VALUES (?x) :y",
+            "UPDATE",
+            "DELETE nothing at all",
+            "TRUNCATE TABLE bulk_t",
+            "MERGE 'work'",
+            "KV PUT s.k = 'COMMIT'",
+            "KV GET s.k",
+            "BEGIN",
             "COMMIT",
+            "  commit;",
+            "END",
         ];
         for sql in non_strict {
-            assert!(!is_strict_fast_literal_batch_insert(sql));
             assert_eq!(
                 commit_statement_kind(sql, None, 0).expect("fallback kind"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
@@ -1838,11 +1917,6 @@ mod fast_classify_tests {
                 ))
                 .expect("rls allowed row");
             assert_eq!(rls_ok.statement_type, "insert");
-            assert_eq!(
-                b114a_bind_fast_batch_insert_hits(),
-                1,
-                "zero-alloc strict insert classifier should still skip parse_multi under auth"
-            );
             assert_eq!(
                 b114a_batch_insert_counters(),
                 (0, 0),

@@ -9,7 +9,7 @@
 //!   200 once drain complete. Soft pre-shutdown step.
 //! - `GET  /health/live` — process responsive (always cheap).
 //! - `GET  /health/ready` — accepts queries (WAL replay + restore done).
-//! - `GET  /health/startup` — same logic as ready, K8s-style longer
+//! - `GET  /health/startup` — the server itself has started, K8s-style longer
 //!   timeout window.
 
 use super::*;
@@ -1040,8 +1040,9 @@ impl RedDBServer {
     }
 
     /// `GET /health/startup` — Kubernetes startup probe variant.
-    /// Same readiness logic as `/health/ready`; orchestrator gives
-    /// it a longer grace window before failing the pod.
+    /// Answers 200 once the server itself has started. A failed probe restarts
+    /// the server, which doesn't help a copy, a replica that must be made
+    /// again, or a missing quorum. `/health/ready` reports those.
     pub(crate) fn handle_health_startup(&self) -> HttpResponse {
         self.health_ready_response("startup")
     }
@@ -1076,7 +1077,22 @@ impl RedDBServer {
             );
         }
 
-        let execution_ready = self.runtime.execution_watchdog().is_ready();
+        let startup = probe == "startup";
+        // A late statement occupies one place. The server is only out of
+        // service when late statements occupy all of them.
+        let watchdog = self.runtime.execution_watchdog();
+        let mut execution_ready = true;
+        if !watchdog.is_ready() {
+            let overdue = watchdog.overdue_executions();
+            execution_ready =
+                startup || overdue.0 < self.runtime.execution_admission().active_max();
+            if overdue.0 > 0 {
+                object.insert(
+                    "overdue_executions".to_string(),
+                    overdue_executions_json(overdue),
+                );
+            }
+        }
 
         // B-08: Distinct replica readiness/apply/resync/halted telemetry so
         // probes and load balancers never route traffic to a permanently halted
@@ -1135,15 +1151,15 @@ impl RedDBServer {
             );
             object.insert("replication".to_string(), JsonValue::Object(rep_obj));
 
-            if halted {
+            if halted && !startup {
                 replica_halted_reason = Some(format!("replica_{state}"));
             }
         }
 
         // B-09: True cluster readiness covering quorum lease, catalog recovery,
-        // range awareness, and local snapshot install completeness. Startup
-        // probes require local data completeness without blocking ordered
-        // StatefulSet peer bootstrap on quorum lease.
+        // range awareness, and the copies of the start. Requests for a range
+        // that is copied later go to another server, so such a copy doesn't
+        // take this one out of service.
         let mut cluster_unready_reason: Option<&'static str> = None;
         if let Some(coord) = self.runtime.cluster_coordinator() {
             let snap = coord.readiness_snapshot();
@@ -1179,9 +1195,11 @@ impl RedDBServer {
             );
             object.insert("cluster".to_string(), JsonValue::Object(cluster_obj));
 
-            if !snap.data_complete {
+            if startup {
+                // Peers start one after the other and need no lease for that.
+            } else if !snap.start_copies_done {
                 cluster_unready_reason = Some("cluster_snapshot_install_in_progress");
-            } else if probe != "startup" && !snap.has_quorum_lease {
+            } else if !snap.has_quorum_lease {
                 cluster_unready_reason = Some("cluster_quorum_lease_unavailable");
             }
         }
@@ -1213,10 +1231,6 @@ impl RedDBServer {
                     "reason".to_string(),
                     JsonValue::String("handler_deadline_exceeded".to_string()),
                 );
-                object.insert(
-                    "overdue_executions".to_string(),
-                    overdue_executions_json(self.runtime.execution_watchdog()),
-                );
             } else if let Some(reason) = replica_halted_reason {
                 object.insert("reason".to_string(), JsonValue::String(reason));
             } else if let Some(reason) = cluster_unready_reason {
@@ -1240,6 +1254,8 @@ impl RedDBServer {
     }
 }
 
+/// `relay_error` isn't one: the replica couldn't store the last changes and
+/// tries again by itself. Meanwhile it lags, and a replica that lags is ready.
 fn is_replica_halted_state(state: &str) -> bool {
     matches!(
         state,
@@ -1248,7 +1264,6 @@ fn is_replica_halted_state(state: &str) -> bool {
             | "stale_term_fenced"
             | "authority_divergence"
             | "apply_error"
-            | "relay_error"
             | "cursor_error"
             | "reclone_required"
             | "rebootstrap_required"
@@ -1263,13 +1278,15 @@ fn is_replica_resyncing_state(state: &str) -> bool {
     )
 }
 
-/// What is holding readiness down: how many executions outlived their
-/// deadline, and where the longest-running ones came from. Statement text
-/// stays in the `reddb::watchdog` log; this probe is public.
+/// How many executions outlived their deadline, and where the longest-running
+/// ones came from. Statement text stays in the `reddb::watchdog` log; this
+/// probe is public.
 fn overdue_executions_json(
-    watchdog: &crate::runtime::execution_watchdog::ExecutionWatchdog,
+    (count, listed): (
+        usize,
+        Vec<crate::runtime::execution_watchdog::OverdueExecution>,
+    ),
 ) -> JsonValue {
-    let (count, listed) = watchdog.overdue_executions();
     let mut object = Map::new();
     object.insert("count".to_string(), JsonValue::Number(count as f64));
     object.insert(
@@ -2132,5 +2149,72 @@ mod tests {
             body["replication"]["consistent_reads_ready"],
             JsonValue::Bool(false)
         );
+        // A restart doesn't repair it, so the startup probe accepts it.
+        assert_eq!(server.handle_health_startup().status, 200);
+
+        // 4. A replica that couldn't store the last changes tries again. It lags
+        // and still answers reads.
+        store
+            .publish_replica_control(
+                None,
+                &crate::json!({
+                    "state": "relay_error",
+                    "last_error": "replica stage WAL error",
+                    "last_applied_lsn": 120,
+                    "last_seen_primary_lsn": 125
+                }),
+            )
+            .expect("seed replica with a storage error");
+        let resp = server.handle_health_ready();
+        assert_eq!(resp.status, 200);
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        assert_eq!(
+            body["replication"]["state"],
+            JsonValue::String("relay_error".into())
+        );
+        assert_eq!(body["replication"]["halted"], JsonValue::Bool(false));
+        assert_eq!(
+            body["replication"]["consistent_reads_ready"],
+            JsonValue::Bool(false)
+        );
+    }
+
+    /// A late statement keeps its place in the answer. Only when every place is
+    /// taken by one, the server is out of service.
+    #[test]
+    fn late_statements_take_the_server_out_only_when_no_place_is_free() {
+        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("in-memory runtime");
+        let server =
+            crate::server::RedDBServer::new(runtime.clone()).with_http_execution_workers(3);
+        let answer = |response: HttpResponse| {
+            let body: JsonValue = crate::json::from_slice(&response.body).expect("json");
+            (response.status, body)
+        };
+        let (status, body) = answer(server.handle_health_ready());
+        assert_eq!(status, 200);
+        assert_eq!(body["overdue_executions"], JsonValue::Null);
+
+        let tickets: Vec<_> = (0..3)
+            .map(|_| runtime.execution_watchdog().start())
+            .collect();
+        for (late, ticket) in (1..).zip(&tickets) {
+            assert!(ticket.mark_timed_out());
+            let (status, body) = answer(server.handle_health_ready());
+            assert_eq!(status, if late < 3 { 200 } else { 503 }, "{late} late");
+            assert_eq!(
+                body["overdue_executions"]["count"],
+                JsonValue::Integer(late),
+                "{body:?}"
+            );
+            assert_eq!(server.handle_health_startup().status, 200, "{late} late");
+        }
+        let (_, body) = answer(server.handle_health_ready());
+        assert_eq!(
+            body["reason"],
+            JsonValue::String("handler_deadline_exceeded".into())
+        );
+        drop(tickets[0].completion());
+        assert_eq!(server.handle_health_ready().status, 200);
     }
 }

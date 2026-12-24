@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -15,7 +15,10 @@ use crate::{
     GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBServer, ServerOptions, StorageMode,
 };
 
+mod health_check;
 mod server_bootstrap;
+mod starting_port;
+pub use health_check::{check_health, HealthCheck};
 pub use server_bootstrap::{bootstrap_server, run_server, transport_set, BootedNode};
 
 pub const DEFAULT_ROUTER_BIND_ADDR: &str = "127.0.0.1:5050";
@@ -1388,7 +1391,8 @@ fn systemd_quoted(value: &str) -> String {
 ///
 /// Returns whether the service was started. With a login and no certificate file
 /// it isn't: the server opens its vault with that file, see
-/// [`SystemdServiceConfig::first_start_steps`].
+/// [`SystemdServiceConfig::first_start_steps`]. A service that runs already is
+/// restarted, so that it uses the new unit. Without that file it stays as it is.
 #[cfg(target_os = "linux")]
 pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, String> {
     ensure_root()?;
@@ -1398,6 +1402,17 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
     ensure_command_available("useradd")?;
     ensure_command_available("install")?;
     ensure_executable(&config.binary_path)?;
+
+    let unit = format!("{}.service", config.service_name);
+    let waits_for_certificate = config.first_start_steps().is_some();
+    if waits_for_certificate && !service_is_stopped(&service_state(&unit)?) {
+        return Err(format!(
+            "{unit} is running, and the certificate file is missing or empty. Nothing was changed. \
+             Save the certificate of this server's vault in that file, then run the command again. \
+             A database without a vault can't get one this way: create a new database with a login \
+             and move the data."
+        ));
+    }
 
     if !command_success("getent", ["group", config.run_group.as_str()])? {
         run_command("groupadd", ["--system", config.run_group.as_str()])?;
@@ -1439,14 +1454,53 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, St
         .map_err(|err| format!("failed to write systemd unit: {err}"))?;
 
     run_command("systemctl", ["daemon-reload"])?;
-    let unit = format!("{}.service", config.service_name);
-    if config.first_start_steps().is_some() {
-        run_command("systemctl", ["enable", unit.as_str()])?;
+    run_command("systemctl", ["enable", unit.as_str()])?;
+    if waits_for_certificate {
         return Ok(false);
     }
-    run_command("systemctl", ["enable", "--now", unit.as_str()])?;
+    // Also starts a stopped service. `enable --now` leaves a running one alone.
+    run_command("systemctl", ["restart", unit.as_str()])?;
+    let started = service_state(&unit)?;
+    std::thread::sleep(SERVICE_START_CHECK);
+    if service_stays_up(&started, &service_state(&unit)?) {
+        return Ok(true);
+    }
+    Err(format!(
+        "{unit} is installed with the new options, but the server stopped within {} seconds. \
+         The reason: journalctl -u {unit} -n 50",
+        SERVICE_START_CHECK.as_secs()
+    ))
+}
 
-    Ok(true)
+/// How long a started service must keep running before it counts as started.
+/// systemd starts one that stopped again after 2 seconds.
+pub const SERVICE_START_CHECK: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn service_state(unit: &str) -> Result<String, String> {
+    let output = Command::new("systemctl")
+        .args(["show", "--property=ActiveState,MainPID", unit])
+        .output()
+        .map_err(|err| format!("failed to run systemctl: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("systemctl show failed: {}", detail.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// One that systemd is about to start again isn't stopped.
+#[cfg(any(target_os = "linux", test))]
+fn service_is_stopped(state: &str) -> bool {
+    state
+        .lines()
+        .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
+}
+
+/// The same process still runs.
+#[cfg(any(target_os = "linux", test))]
+fn service_stays_up(started: &str, later: &str) -> bool {
+    started == later && later.lines().any(|line| line == "ActiveState=active")
 }
 
 /// Non-Linux fallback — systemd is Linux-specific. Keep the signature
@@ -1568,15 +1622,13 @@ fn render_systemd_exec_start(config: &SystemdServiceConfig) -> String {
     parts.join(" ")
 }
 
-pub fn probe_listener(target: &str, timeout: Duration) -> bool {
-    let addresses: Vec<SocketAddr> = match target.to_socket_addrs() {
-        Ok(addresses) => addresses.collect(),
-        Err(_) => return false,
-    };
-
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, timeout).is_ok())
+/// Serve the connections that came in while the server was starting.
+async fn serve_kept_connections(server: RedDBServer, kept: Vec<TcpStream>) {
+    for stream in kept {
+        if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
+            tokio::spawn(server.clone().serve_edge_one(stream));
+        }
+    }
 }
 
 /// Bind a TCP listener for a transport at startup and record the
@@ -3437,6 +3489,28 @@ mod tests {
         assert_eq!(config.first_start_steps(), None);
         config.login_certificate_file = None;
         assert_eq!(config.first_start_steps(), None);
+    }
+
+    #[test]
+    fn a_started_service_must_keep_its_process() {
+        let active = "MainPID=41\nActiveState=active\n";
+        assert!(service_stays_up(active, active));
+        for later in [
+            "MainPID=42\nActiveState=active\n",
+            "MainPID=0\nActiveState=activating\n",
+            "MainPID=0\nActiveState=failed\n",
+        ] {
+            assert!(!service_stays_up(active, later), "{later}");
+            assert!(!service_stays_up(later, active), "{later}");
+        }
+        let waiting = "MainPID=0\nActiveState=activating\n";
+        assert!(!service_stays_up(waiting, waiting));
+        assert!(!service_is_stopped(waiting) && !service_is_stopped(active));
+        for state in ["inactive", "failed"] {
+            assert!(service_is_stopped(&format!(
+                "MainPID=0\nActiveState={state}\n"
+            )));
+        }
     }
 
     #[test]

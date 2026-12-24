@@ -56,6 +56,39 @@ pub(super) struct SortedRows<'a> {
     /// the last one.
     pruned: bool,
     next_position: usize,
+    left_key: Option<(&'a str, String)>,
+}
+
+/// Only a bare, qualified left column survives merging without evaluation.
+/// If its value is absent, the merged record can use the other side's value.
+fn left_order_key(query: &JoinQuery) -> Option<(&str, String)> {
+    let [clause] = query.order_by.as_slice() else {
+        return None;
+    };
+    let (QueryExpr::Table(left), QueryExpr::Table(right)) =
+        (query.left.as_ref(), query.right.as_ref())
+    else {
+        return None;
+    };
+    let FieldRef::TableColumn { table, column } = &clause.field else {
+        return None;
+    };
+    if query.limit.is_none()
+        || clause.expr.is_some()
+        || !matches!(query.join_type, JoinType::Inner)
+        || table.is_empty()
+        || column.starts_with('_')
+        || column.contains('.')
+        || table != left.alias.as_ref().unwrap_or(&left.table)
+        || table == right.alias.as_ref().unwrap_or(&right.table)
+        || !matches!(
+            reddb_rql::sql_lowering::effective_table_projections(left).as_slice(),
+            [] | [Projection::All]
+        )
+    {
+        return None;
+    }
+    Some((column.as_str(), format!("{table}.{column}")))
 }
 
 impl<'a> SortedRows<'a> {
@@ -70,6 +103,7 @@ impl<'a> SortedRows<'a> {
             rows: Vec::new(),
             pruned: false,
             next_position: 0,
+            left_key: left_order_key(query),
         }
     }
 
@@ -117,6 +151,33 @@ impl<'a> SortedRows<'a> {
 }
 
 impl JoinOutput for SortedRows<'_> {
+    fn can_skip_pair(&self, left: &UnifiedRecord, right: &UnifiedRecord) -> bool {
+        let Some((column, qualified)) = &self.left_key else {
+            return false;
+        };
+        if !self.pruned || left.contains_column(qualified) || right.contains_column(qualified) {
+            return false;
+        }
+        let Some(value @ (Value::Integer(_) | Value::BigInt(_))) = left.get(column) else {
+            return false;
+        };
+        let Some(worst @ (Value::Integer(_) | Value::BigInt(_))) =
+            self.rows[self.keep - 1].keys[0].as_ref()
+        else {
+            return false;
+        };
+        let clause = &self.query.order_by[0];
+        // Ties still need the identity and position of the merged record.
+        reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+            &Some,
+            Some(value),
+            Some(worst),
+            clause.ascending,
+            clause.nulls_first,
+        )
+        .is_gt()
+    }
+
     fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()> {
         if self.keep == 0 {
             return Ok(());
@@ -242,6 +303,32 @@ mod tests {
                 assert!(places == expected, "{sql}");
             }
         }
+    }
+
+    #[test]
+    fn skip_only_pairs_strictly_beyond_the_limit_and_offset() {
+        let runtime = runtime();
+        let query =
+            join_query("SELECT a.id FROM a JOIN b ON a.g = b.g ORDER BY a.id LIMIT 2 OFFSET 1");
+        let db = runtime.db();
+        let mut rows = SortedRows::new(&db, &query);
+        let row = |id| {
+            let mut record = UnifiedRecord::new();
+            record.set("id", Value::Integer(id));
+            record
+        };
+        let right = UnifiedRecord::new();
+        assert!(!rows.can_skip_pair(&row(3), &right));
+        for id in 0..1200 {
+            rows.push(row(id)).unwrap();
+        }
+        assert!(rows.can_skip_pair(&row(3), &right));
+        assert!(!rows.can_skip_pair(&row(2), &right));
+        assert!(!rows.can_skip_pair(&row(1), &right));
+        assert!(!rows.can_skip_pair(&UnifiedRecord::new(), &row(4)));
+        let mut other = row(5);
+        other.set("a.id", Value::Integer(1));
+        assert!(!rows.can_skip_pair(&row(3), &other));
     }
 
     #[test]
