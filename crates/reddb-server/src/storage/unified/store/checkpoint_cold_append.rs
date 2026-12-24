@@ -369,6 +369,24 @@ struct PreparedSecondaryTree {
 }
 
 impl UnifiedStore {
+    fn sparse_delta_trees(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, Arc<BTree>>> {
+        #[cfg(test)]
+        if let Some(ready) = lock_order_tests::AT_TREES.take() {
+            assert!(
+                self.btree_indices.try_read().is_none(),
+                "publisher must own the tree map"
+            );
+            ready.send(()).unwrap();
+            // Bound the real lock wait so a regression releases the versions
+            // guard on unwind and lets the publishing thread finish.
+            return self
+                .btree_indices
+                .try_read_for(lock_order_tests::LIMIT)
+                .expect("sparse preparation blocked publication while waiting for the tree map");
+        }
+        self.btree_indices.read()
+    }
+
     /// Prepare off-lock pre-verified WAL images and pre-sorted, tree-checked
     /// index postings for an already-published collection whose sparse delta
     /// fits within `CHECKPOINT_MUTATIONS_MAX`.
@@ -428,6 +446,9 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
+            // Match publication's lock order. It holds the tree map for writing
+            // while it replaces checkpoint versions.
+            let trees = self.sparse_delta_trees();
             let versions = self.checkpoint_versions.read();
             let Some(previous) = versions.get(collection) else {
                 return Ok(None);
@@ -440,7 +461,6 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
-            let trees = self.btree_indices.read();
             let Some(data_tree) = trees
                 .get(collection)
                 .filter(|t| t.has_page_proofs() && t.root_page_id() != 0)
@@ -1732,6 +1752,76 @@ impl UnifiedStore {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod lock_order_tests {
+    use crate::{api::DurabilityMode, RedDBOptions, RedDBRuntime};
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    pub(super) const LIMIT: Duration = Duration::from_secs(10);
+    thread_local! {
+        pub(super) static AT_TREES: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn sparse_preparation_does_not_block_publication_while_waiting_for_trees() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("overlap.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_auto_checkpoint(0)
+                .with_durability_mode(DurabilityMode::Strict),
+        )
+        .unwrap();
+        runtime.stop_background_tasks_for_test();
+        runtime.execute_query("CREATE DOCUMENT docs").unwrap();
+        let insert = |start| {
+            let docs = (start..start + 500)
+                .map(|id| format!(r#"({{"id":{id}}})"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("INSERT INTO docs DOCUMENT VALUES {docs}");
+            assert_eq!(runtime.execute_query(&sql).unwrap().affected_rows, 500);
+        };
+        for start in (0..3000).step_by(500) {
+            insert(start);
+        }
+        runtime.checkpoint().unwrap();
+        insert(3000);
+
+        let store = runtime.db().store();
+        let docs = store.get_collection("docs").unwrap();
+        assert!(docs.has_backing());
+        let (start, go) = mpsc::channel();
+        let (at_trees, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                go.recv_timeout(LIMIT).expect("publication did not start");
+                AT_TREES.set(Some(at_trees));
+                let _ = store
+                    .prepare_sparse_cold_delta("docs", &docs, 8 << 20)
+                    .unwrap();
+                assert!(
+                    AT_TREES.take().is_none(),
+                    "preparation skipped the tree map"
+                );
+            });
+            // Publication owns the tree map. Let it replace the versions only
+            // once the reader has reached the same map.
+            super::super::set_checkpoint_hook(move || {
+                start.send(()).unwrap();
+                waiting
+                    .recv_timeout(LIMIT)
+                    .expect("reader never reached the tree map");
+            });
+            runtime.checkpoint().unwrap();
+            reader.join().unwrap();
+        });
     }
 }
 
