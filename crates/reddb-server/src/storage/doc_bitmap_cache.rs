@@ -1157,6 +1157,19 @@ impl WordEvalCtx<'_> {
 }
 
 impl BitmapExpr {
+    /// Whether the numeric planes alone decide this condition. A row that they
+    /// leave open then holds a number outside `0..=255`.
+    fn compares_only_integers(&self) -> bool {
+        match self {
+            Self::CompareInt { .. } | Self::BetweenInt { .. } => true,
+            Self::Not(inner) => inner.compares_only_integers(),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.compares_only_integers() && right.compares_only_integers()
+            }
+            _ => false,
+        }
+    }
+
     fn eval_mask(&self, w: &WordEvalCtx<'_>) -> MaybeMask {
         match self {
             Self::Uncertain => w.uncertain(),
@@ -2596,11 +2609,7 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     let Some(mut query) = DocBitmapQuery::compile(filter, table_name, table_alias) else {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     };
-    query.prefer_borrowed = borrowed_fallback
-        && matches!(
-            query.expr,
-            BitmapExpr::CompareInt { .. } | BitmapExpr::BetweenInt { .. }
-        );
+    query.prefer_borrowed = borrowed_fallback && query.expr.compares_only_integers();
     let cache = db.doc_bitmap_cache();
     let outcome = manager.try_with_pinned_backing(|view| {
         try_scan_pinned_document_backing(
