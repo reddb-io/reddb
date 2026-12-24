@@ -31,6 +31,7 @@ Required env minimum:
 | `RED_BACKEND` | `fs`, `nfs`, `http` or `none`; `s3` only in your own build with `backend-s3` |
 | `RED_BACKEND` keys | `RED_S3_*` / `RED_FS_PATH` / `RED_HTTP_BACKEND_URL` per backend |
 | `RED_AUTO_RESTORE` | `true` to fetch the newest [online backup](backup.md#online-backup) into an empty volume |
+| `RED_RESTORE_INCOMPLETE` | `true` to start even if [a part of that backup is missing](backup.md#if-a-part-of-the-backup-is-missing) |
 | `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final online backup on SIGTERM, where the setup supports it |
 
 Sensitive values use the `_FILE` companion convention (Kubernetes Secret, Docker secrets, systemd `LoadCredential`):
