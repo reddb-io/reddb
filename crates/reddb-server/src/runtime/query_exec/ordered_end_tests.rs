@@ -294,6 +294,55 @@ fn an_open_transaction_sees_its_own_rows() {
 }
 
 #[test]
+fn a_cursor_after_reopen_tracks_commits_and_rollbacks() {
+    let directory = tempfile::tempdir().expect("directory");
+    drop(table_with_times(&directory, 24_000));
+    let open_again = || {
+        let runtime = open(&directory);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        runtime
+    };
+    let runtime = open_again();
+    // The stored keys end at 79, with 300 rows sharing each key.
+    let cursor = "SELECT id, at FROM t WHERE at < 81 ORDER BY at DESC LIMIT 10";
+    let check = |db: &RedDBRuntime, sql: &str, first: i64, state: &str| {
+        let (page, used) = same(db, sql, state);
+        assert_eq!(page.len(), 10, "{state}");
+        assert_eq!(page[0].0, Some(Value::Integer(first)), "{state}");
+        used
+    };
+    assert!(check(&runtime, NEWEST, 23_700, "first read after reopen"));
+    assert!(check(&runtime, cursor, 23_700, "cursor before insert"));
+    run(
+        &runtime,
+        "INSERT INTO t (id, kind, at) VALUES (90000, 1, 80)",
+    );
+    check(&runtime, cursor, 90_000, "committed insert");
+    run(&runtime, "BEGIN");
+    run(&runtime, "DELETE FROM t WHERE id = 90000");
+    run(
+        &runtime,
+        "INSERT INTO t (id, kind, at) VALUES (90001, 1, 81)",
+    );
+    check(&runtime, NEWEST, 90_001, "own insert");
+    check(
+        &runtime,
+        cursor,
+        23_700,
+        "strict upper bound and own delete",
+    );
+    run(&runtime, "ROLLBACK");
+    check(&runtime, NEWEST, 90_000, "rolled back insert");
+    check(&runtime, cursor, 90_000, "rolled back delete");
+    runtime.flush().expect("checkpoint after rollback");
+    drop(runtime);
+    let runtime = open_again();
+    assert!(check(&runtime, cursor, 90_000, "cursor after restart"));
+    let end = "SELECT id, at FROM t WHERE at < 0 ORDER BY at DESC LIMIT 10";
+    assert!(same(&runtime, end, "end of range").0.is_empty());
+}
+
+#[test]
 fn every_tenant_gets_its_own_newest_rows() {
     let directory = tempfile::tempdir().expect("directory");
     let runtime = open(&directory);
