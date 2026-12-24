@@ -243,6 +243,9 @@ fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
         | Filter::Between { .. }
         | Filter::IsNull(_)
         | Filter::IsNotNull(_) => true,
+        Filter::CompareExpr { lhs, op, rhs } => {
+            super::filter_compiled::GeoTest::recognize(lhs, *op, rhs).is_some()
+        }
         Filter::And(left, right) | Filter::Or(left, right) => {
             aggregate_filter_can_repeat(left) && aggregate_filter_can_repeat(right)
         }
@@ -331,12 +334,38 @@ fn indexed_aggregate_rows<'a>(
             ids.len()
                 <= (manager.count() / INDEXED_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN)
         })
+        .or_else(|| geo_index_rows(db, query, &filter, manager.count()))
         .map(|ids| IndexedAggregateRows {
             index_store,
             ids,
             generation,
             groups_rows: None,
         }))
+}
+
+/// The rows that an H3 index names for the points of `filter`, in ascending
+/// order, unless they are too many for reads of single rows.
+fn geo_index_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    count: usize,
+) -> Option<crate::storage::unified::hash_index::HashCandidates> {
+    use crate::storage::geo_envelope::{geo_envelope_enabled, record_h3_reuse};
+
+    if !geo_envelope_enabled() {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let ids = runtime.existing_h3_filter_candidate_ids(&query.table, alias, filter)?;
+    // A walk tests each point, so an index pays for more rows than it does
+    // for a plain comparison.
+    if ids.len() > (count / GEO_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN) {
+        return None;
+    }
+    record_h3_reuse(0);
+    Some(ids.into())
 }
 
 #[cfg(test)]
@@ -350,6 +379,8 @@ thread_local! {
 /// range read through a paged index has.
 const INDEXED_AGGREGATE_SELECTIVITY: usize = 32;
 const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
+/// The same for the rows an H3 index names.
+const GEO_AGGREGATE_SELECTIVITY: usize = 4;
 
 /// Execute a query with aggregate functions (COUNT, AVG, SUM, MIN, MAX, GROUP BY).
 ///

@@ -972,7 +972,12 @@ fn visit_index_candidates(
             }
         }
     } else {
-        manager.try_for_each_id(ids, usize::MAX, visit)?;
+        // Neighbours in the index are often in the same page.
+        if ids.is_sorted() {
+            manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
+        } else {
+            manager.try_for_each_id(ids, usize::MAX, visit)?;
+        }
     }
     Ok(())
 }
@@ -1417,6 +1422,8 @@ fn execute_geo_candidate_scan(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let stored = StoredRows::of(db, table_name);
     let schema = manager.column_schema();
+    let compiled =
+        super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias);
     let mut records = Vec::new();
     let mut scan = |rows: GeoRows| {
         records.clear();
@@ -1456,6 +1463,16 @@ fn execute_geo_candidate_scan(
                     hydrated,
                     schema.as_deref().map(Vec::as_slice),
                 );
+                // Most candidates that do not match need no record. Only the
+                // full filter, below, knows the metadata of a vector.
+                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
+                    && matches!(
+                        compiled.try_evaluate(hydrated.as_ref()),
+                        Ok(super::CompiledEntityFilterDecision::Reject)
+                    )
+                {
+                    return true;
+                }
                 let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                     return true;
                 };
