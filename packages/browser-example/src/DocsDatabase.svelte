@@ -24,7 +24,7 @@
       await fn()
       await refresh()
       if (switched) changed(deleted, names.length === 0)
-      message = success
+      if (success) message = success
     } catch (e) { error = e instanceof Error ? e.message : String(e) }
     finally { name = engine.databaseName(); busy = false }
   }
@@ -35,6 +35,11 @@
     link.href = url; link.download = engine.databaseName() + '.rdb'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  async function persist() {
+    message = await navigator.storage.persist()
+      ? 'Persistent storage granted. Keep a backup of important data.'
+      : 'The browser did not grant persistent storage. Download a backup to keep your data.'
   }
 </script>
 <div class="db-tools">
@@ -50,13 +55,21 @@
     {/if}
   </dl>
   <div class="tools-row">
-    {#if !name}<Button disabled={busy} onclick={openExplorer}>Open Data Explorer</Button>{/if}
+    <Button disabled={busy} onclick={() => action(engine.createEmpty, 'Empty database opened.', true)}>New empty database</Button>
+    <Button variant="secondary" disabled={busy} onclick={openExplorer}>Open Data Explorer</Button>
     {#if names.length}<label class={label()}>Database <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} value={name} disabled={busy} onchange={e => { const selected = e.currentTarget.value; if (selected) void action(() => engine.selectFile(selected), 'Database opened.', true) }}>
       <option value="" disabled>Select a file</option>{#each names as file}<option value={file}>{file}</option>{/each}
     </select></label>{/if}
     <Button variant="secondary" disabled={busy || !name} onclick={() => action(download, 'Backup downloaded.')}>Download backup</Button>
+    {#if name}
+      <Button variant="secondary" disabled={busy} onclick={() => action(engine.closeFile, 'Database closed.', true)}>Close database</Button>
+      {#if typeof navigator.storage?.persist === 'function'}
+        <Button variant="secondary" disabled={busy} onclick={() => action(persist, '')}>Request persistent storage</Button>
+      {/if}
+    {/if}
     <Button variant="secondary" icon="trash" disabled={busy || !name} onclick={() => deleting = true}>Delete database</Button>
   </div>
+  {#if name}<p>Use COMMIT or ROLLBACK before closing or switching files. Your database stays in this browser profile.</p>{/if}
   <FileInput label="Restore backup as a new database" accept=".rdb" bind:files={upload} disabled={busy} onfileschange={files => {
     const file = files?.[0]
     upload = null
