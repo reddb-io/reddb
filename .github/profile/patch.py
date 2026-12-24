@@ -48,17 +48,45 @@ for name, count in [
     ("upsert_in_leaf", None),
 ]:
     mark(impl_rs, name, count, required=False)
-mark(engine / "pager.rs", "write_page_inner", "COUNT::add(4, 1);")
+mark(engine / "pager.rs", "write_page_inner", "COUNT::page(page_id);")
 mark(engine / "pager.rs", "capture_page_before_write")
 mark(engine / "btree/value_layout.rs", "encode")
 mark(engine / "btree/reference_dictionary.rs", "pack_existing")
 store = server / "storage/unified/store"
-mark(store / "commit.rs", "capture_page_image", "COUNT::add(5, 1);")
+mark(store / "commit.rs", "capture_page_image", "COUNT::image();")
 mark(store / "checkpoint_wal.rs", "checkpoint_row_matches", "COUNT::add(8, 1);")
 mark(store / "checkpoint_delta.rs", "apply_sparse_checkpoint_tree_with", "let _row_phase = COUNT::row_phase();")
 mark(store / "checkpoint_cold_append.rs", "prepare_sparse_cold_delta")
 mark(store / "impl_pages.rs", "serialize_entity_record")
 mark(server / "runtime/impl_catalog_accessors.rs", "checkpoint_local_with_options")
+
+# Which tree each page belongs to.
+cold = store / "checkpoint_cold_append.rs"
+text = cold.read_text(encoding="utf-8")
+
+
+def swap(old, new):
+    global text
+    assert text.count(old) == 1, (old, text.count(old))
+    text = text.replace(old, new)
+
+
+swap("for mut bucket in self.buckets {", f"for mut bucket in self.buckets {{\n            let _tree = {COUNT}::tree(Arc::as_ptr(bucket.tree) as usize);")
+swap("timing.inserted += bucket.added.len();", f"{COUNT}::entries(&bucket.added, &bucket.removed);\n            timing.inserted += bucket.added.len();")
+swap("if applied.is_some() {", f'if applied.is_some() {{\n                            let old_versions = {COUNT}::label("rows, old versions");')
+swap(
+    "let updating_indexes = std::time::Instant::now();",
+    f"""drop(old_versions);
+                            {COUNT}::name_tree(Arc::as_ptr(&keys.tree) as usize, "row key");
+                            for (name, index) in keys.secondary.iter() {{
+                                {COUNT}::name_tree(Arc::as_ptr(&index.tree) as usize, name);
+                            }}
+                            let updating_indexes = std::time::Instant::now();""",
+)
+if limit != "same":
+    text, n = re.subn(r"16 \* 1024 \* 1024", "64 * 1024 * 1024", text)
+    assert n == 2, n
+cold.write_text(text, encoding="utf-8")
 
 wal = store / "checkpoint_wal.rs"
 text = wal.read_text(encoding="utf-8")
@@ -83,3 +111,8 @@ if limit != "same":
     old = "pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;"
     assert text.count(old) == 1
     segment.write_text(text.replace(old, old.replace("16_384", limit)), encoding="utf-8")
+    delta = store / "checkpoint_delta.rs"
+    text = delta.read_text(encoding="utf-8")
+    old = "const POSTING_CHANGES_MAX: usize = 131_072;"
+    assert text.count(old) == 1
+    delta.write_text(text.replace(old, old.replace("131_072", "524_288")), encoding="utf-8")

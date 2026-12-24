@@ -6,7 +6,6 @@ use reddb_engine::storage::profile_counts as counts;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const ROWS: u64 = 200_000;
 const WRITERS: u64 = 4;
 
 fn mix(mut x: u64) -> u64 {
@@ -19,7 +18,35 @@ fn row(id: u64) -> String {
     let text: String = (0..13)
         .map(|k| format!("{:016x}", mix(id * 1_000 + k)))
         .collect();
-    format!("({id}, {}, {}, '{}')", id % 100, id % 1_000, &text[..200])
+    format!(
+        "({id}, {}, {}, '{}', {}, '{:012x}', {})",
+        id % 100,
+        id % 1_000,
+        &text[..200],
+        mix(id) % 1_000_000_000,
+        mix(id + 7) >> 16,
+        1_700_000_000 + id
+    )
+}
+
+/// CPU seconds by thread name, and the bytes this process gave to `write`.
+fn used() -> (std::collections::BTreeMap<String, f64>, u64) {
+    let mut threads = std::collections::BTreeMap::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        let (name, rest) = stat.split_once('(').unwrap().1.rsplit_once(')').unwrap();
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let ticks = fields[11].parse::<f64>().unwrap() + fields[12].parse::<f64>().unwrap();
+        *threads.entry(name.to_owned()).or_default() += ticks / 100.0;
+    }
+    let io = std::fs::read_to_string("/proc/self/io").unwrap();
+    let written = io
+        .lines()
+        .find_map(|line| line.strip_prefix("wchar: "))
+        .unwrap();
+    (threads, written.parse().unwrap())
 }
 
 #[test]
@@ -27,6 +54,16 @@ fn row(id: u64) -> String {
 fn checkpoint_profile() {
     let tables: u64 = std::env::var("PROFILE_TABLES").unwrap().parse().unwrap();
     let seconds: u64 = std::env::var("PROFILE_SECONDS").unwrap().parse().unwrap();
+    // `mixed`: 3 updates of `amount` to 2 inserts. `plain`: only updates of
+    // `amount`, which has no index. `indexed`: only updates of `a`.
+    let load = std::env::var("PROFILE_LOAD").unwrap();
+    let load = load.as_str();
+    let rows: u64 = std::env::var("PROFILE_ROWS").unwrap().parse().unwrap();
+    let four_indexes = std::env::var("PROFILE_INDEXES").unwrap() == "4";
+    println!(
+        "CASE load={load} rows={rows} four_indexes={four_indexes} list={}",
+        reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+    );
     let directory = tempfile::tempdir_in("/dev/shm").unwrap();
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("profile.rdb"))
@@ -40,15 +77,22 @@ fn checkpoint_profile() {
     let run = |sql: &str| runtime.execute_query(sql).expect("statement");
     for t in 0..tables {
         run(&format!(
-            "CREATE TABLE t{t} (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL)"
+            "CREATE TABLE t{t} (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, a INTEGER NOT NULL, c TEXT NOT NULL, d INTEGER NOT NULL)"
         ));
-        let ids: Vec<u64> = (0..ROWS).filter(|id| id % tables == t).collect();
+        let ids: Vec<u64> = (0..rows).filter(|id| id % tables == t).collect();
         for ids in ids.chunks(500) {
             let rows: Vec<_> = ids.iter().map(|id| row(*id)).collect();
             run(&format!(
-                "INSERT INTO t{t} (id, grp, amount, note) VALUES {}",
+                "INSERT INTO t{t} (id, grp, amount, note, a, c, d) VALUES {}",
                 rows.join(",")
             ));
+        }
+        if four_indexes {
+            for column in ["grp", "a", "c", "d"] {
+                run(&format!(
+                    "CREATE INDEX t{t}_{column} ON t{t} ({column}) USING BTREE"
+                ));
+            }
         }
     }
     runtime.checkpoint().unwrap();
@@ -61,29 +105,33 @@ fn checkpoint_profile() {
     let (updates, inserts) = (AtomicU64::new(0), AtomicU64::new(0));
     let started = Instant::now();
     let _ = counts::take();
+    counts::reset_trees();
+    let (cpu_before, written_before) = used();
+    let mut use_after = None;
     println!("MIXED_START tables={tables}");
     std::thread::scope(|scope| {
         for writer in 0..WRITERS {
             let (runtime, stop, changes) = (&runtime, &stop, &changes);
             let (updates, inserts, table) = (&updates, &inserts, &table);
-            scope.spawn(move || {
+            let work = move || {
                 let mut seed = mix(writer + 1);
-                let mut next = ROWS + writer;
+                let mut next = rows + writer;
                 while !stop.load(Ordering::Relaxed) {
                     for step in 0..5 {
-                        if step < 3 {
+                        if step < 3 || load != "mixed" {
                             seed = mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-                            let id = seed % (ROWS / WRITERS) * WRITERS + writer;
-                            let sql = format!(
-                                "UPDATE {} SET amount = amount + 1 WHERE id = {id}",
-                                table(id)
-                            );
+                            let id = seed % (rows / WRITERS) * WRITERS + writer;
+                            let set = match load {
+                                "indexed" => format!("a = {}", seed % 1_000_000_007),
+                                _ => "amount = amount + 1".to_owned(),
+                            };
+                            let sql = format!("UPDATE {} SET {set} WHERE id = {id}", table(id));
                             assert_eq!(runtime.execute_query(&sql).unwrap().affected_rows, 1);
                             updates.fetch_add(1, Ordering::Relaxed);
                             changes.fetch_add(2, Ordering::Relaxed);
                         } else {
                             let sql = format!(
-                                "INSERT INTO {} (id, grp, amount, note) VALUES {}",
+                                "INSERT INTO {} (id, grp, amount, note, a, c, d) VALUES {}",
                                 table(next),
                                 row(next)
                             );
@@ -94,7 +142,11 @@ fn checkpoint_profile() {
                         }
                     }
                 }
-            });
+            };
+            std::thread::Builder::new()
+                .name("writer".into())
+                .spawn_scoped(scope, work)
+                .unwrap();
         }
         let mut seen = before.checkpoints_total;
         let mut held = before.lock_hold_ms_total;
@@ -116,10 +168,16 @@ fn checkpoint_profile() {
                     changes.load(Ordering::Relaxed),
                     counts::take(),
                 );
+                counts::end_checkpoint();
                 seen = now.checkpoints_total;
                 held = now.lock_hold_ms_total;
             }
         }
+        use_after = Some((
+            used(),
+            updates.load(Ordering::Relaxed),
+            inserts.load(Ordering::Relaxed),
+        ));
         stop.store(true, Ordering::Relaxed);
     });
     let took = started.elapsed().as_secs_f64();
@@ -134,19 +192,44 @@ fn checkpoint_profile() {
         after.lock_hold_ms_total - before.lock_hold_ms_total,
         after.handoff_headroom_waits - before.handoff_headroom_waits,
     );
-    let (mut rows, mut sum) = (0u64, 0u64);
+    counts::end_checkpoint();
+    println!("{}", counts::report(updates).trim_end());
+    let ((cpu, written), measured_updates, measured_inserts) = use_after.unwrap();
+    let statements = (measured_updates + measured_inserts) as f64;
+    println!(
+        "WRITTEN bytes_per_statement={:.0} log_bytes_now={}",
+        (written - written_before) as f64 / statements,
+        store.wal_bytes(),
+    );
+    let mut all = 0.0;
+    for (name, seconds) in &cpu {
+        let spent = seconds - cpu_before.get(name).copied().unwrap_or(0.0);
+        all += spent;
+        if spent >= 0.05 {
+            println!(
+                "CPU thread={name:?} us_per_statement={:.1}",
+                spent * 1e6 / statements
+            );
+        }
+    }
+    println!(
+        "CPU thread=\"all\" us_per_statement={:.1}",
+        all * 1e6 / statements
+    );
+    let (mut found, mut sum) = (0u64, 0u64);
     for t in 0..tables {
         let result = run(&format!("SELECT COUNT(*) AS c, SUM(amount) AS s FROM t{t}")).result;
         let number = |name: &str| {
             let text = result.records[0].get(name).unwrap().display_string();
             text.parse::<f64>().unwrap() as u64
         };
-        rows += number("c");
+        found += number("c");
         sum += number("s");
     }
-    assert_eq!(rows, ROWS + inserts);
+    assert_eq!(found, rows + inserts);
     // Each writer's new IDs are its own start and every fourth one after it.
-    let loaded: u64 = (0..ROWS).map(|id| id % 1_000).sum();
-    assert!(sum >= loaded + updates, "{sum} < {loaded} + {updates}");
-    println!("VERIFIED rows={rows}");
+    let loaded: u64 = (0..rows).map(|id| id % 1_000).sum();
+    let added = if load == "indexed" { 0 } else { updates };
+    assert!(sum >= loaded + added, "{sum} < {loaded} + {added}");
+    println!("VERIFIED rows={found}");
 }
