@@ -923,7 +923,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse: ASK 'question' [USING provider] [MODEL 'model'] [DEPTH n]
-    /// [LIMIT n] [MIN_SCORE x] [COLLECTION col] [PLAN]
+    /// [LIMIT n] [MIN_SCORE x] [COLLECTION col] [PLAN] [STEPS n | EFFORT level]
     pub fn parse_ask_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.parse_ask_query_with_explain(false)
     }
@@ -972,11 +972,12 @@ impl<'a> Parser<'a> {
         let mut cache = AskCacheClause::Default;
         let mut plan_only = false;
         let mut steps = None;
+        let mut effort = None;
         let mut thread = None;
 
         // Parse optional clauses in any order. Loop bound = number of
         // clause kinds, so each can appear at most once.
-        for _ in 0..16 {
+        for _ in 0..17 {
             if self.consume(&Token::Using)? {
                 provider = Some(match &self.current.token {
                     Token::String(_) => self.parse_string()?,
@@ -1064,6 +1065,25 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 thread = Some(self.parse_string()?);
+            } else if self.consume_ident_ci("EFFORT")? {
+                if effort.is_some() {
+                    return Err(ParseError::new(
+                        "ASK EFFORT specified more than once",
+                        self.position(),
+                    ));
+                }
+                let position = self.position();
+                let level = match self.peek() {
+                    Token::String(_) => self.parse_string()?,
+                    _ => self.expect_ident()?,
+                };
+                effort = AskQuery::effort_steps(&level);
+                if effort.is_none() {
+                    return Err(ParseError::new(
+                        "ASK EFFORT expects LOW, MEDIUM, HIGH, XHIGH or XXHIGH",
+                        position,
+                    ));
+                }
             } else if self.consume_ident_ci("STEPS")? {
                 if steps.is_some() {
                     return Err(ParseError::new(
@@ -1084,6 +1104,12 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if steps.is_some() && effort.is_some() {
+            return Err(ParseError::new(
+                "ASK STEPS and EFFORT are mutually exclusive",
+                self.position(),
+            ));
+        }
         Ok(QueryExpr::Ask(AskQuery {
             explain,
             question,
@@ -1101,7 +1127,7 @@ impl<'a> Parser<'a> {
             stream,
             cache,
             plan_only,
-            steps,
+            steps: steps.or(effort),
         }))
     }
 
@@ -2149,6 +2175,36 @@ mod tests {
         assert_eq!(query.steps, Some(5));
         assert_eq!(query.depth, Some(3));
         assert_eq!(query.limit, Some(4));
+    }
+
+    #[test]
+    fn ask_effort_requests_a_named_step_budget() {
+        for (level, steps) in [
+            ("LOW", 1),
+            ("medium", 2),
+            ("'HiGh'", 3),
+            ("XHIGH", 5),
+            ("xxhigh", 7),
+        ] {
+            let query = ask(&format!("ASK $1 STRICT OFF EFFORT {level} PLAN"));
+            assert_eq!(query.question_param, Some(0));
+            assert_eq!(query.steps, Some(steps));
+            assert!(query.plan_only && !query.strict);
+        }
+    }
+
+    #[test]
+    fn ask_rejects_unknown_or_conflicting_effort() {
+        for sql in [
+            "ASK 'q' EFFORT",
+            "ASK 'q' EFFORT 4",
+            "ASK 'q' EFFORT unlimited",
+            "ASK 'q' EFFORT HIGH EFFORT LOW",
+            "ASK 'q' EFFORT LOW STEPS 5",
+            "ASK 'q' STEPS 2 EFFORT HIGH",
+        ] {
+            assert!(make_parser(sql).parse_ask_query().is_err(), "{sql}");
+        }
     }
 
     #[test]

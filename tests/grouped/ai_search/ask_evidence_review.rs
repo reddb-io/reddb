@@ -46,6 +46,8 @@ fn two_reads_combine_independent_sources_and_preserve_the_final_query() {
         Some("final_query_and_review")
     );
     assert_eq!(reasoning["review"]["reads"].as_u64(), Some(2));
+    assert_eq!(reasoning["max_plan_steps"].as_u64(), Some(3));
+    assert_eq!(reasoning["executed_steps"].as_u64(), Some(3));
     let sources = json(record, "sources_flat");
     let rows = sources.as_array().unwrap();
     assert_eq!(rows.len(), 3);
@@ -98,6 +100,51 @@ fn one_step_cannot_read_again_and_invalid_edits_preserve_the_answer() {
     let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 3);
     assert!(bodies[2].contains("Review this factual answer"));
+}
+
+#[test]
+fn effort_controls_planner_rounds_under_the_server_cap() {
+    let _env = env_lock().lock().expect("env lock");
+    let discover = r#"{"intent":"factual","query":null,"tool":{"name":"reddb_find_field","arguments":{"field":"name"}},"rationale":"find the name"}"#;
+    let stub = ScriptedStub::start(vec![
+        discover.into(),
+        discover.into(),
+        PLAN.into(),
+        DRAFT.into(),
+        PLAN.into(),
+        DRAFT.into(),
+        PLAN.into(),
+        DRAFT.into(),
+    ]);
+    let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
+    let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+    let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+    let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
+    let rt = open_rt();
+    configure_planner(&rt);
+    exec(&rt, "SET CONFIG ai.ask.max_plan_steps = 5");
+    exec(&rt, "SET CONFIG ai.ask.effort = 'medium'");
+    exec(
+        &rt,
+        "CREATE TABLE travelers (id INT PRIMARY KEY, name TEXT) WITH CONTEXT INDEX ON (name)",
+    );
+    exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
+
+    // The same proposed discovery is refused at LOW and executed at MEDIUM.
+    let low = rt.execute_query(&format!("{ASK} EFFORT LOW")).unwrap();
+    let record = &low.result.records[0];
+    assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));
+    assert_eq!(record.get("max_plan_steps"), Some(&Value::Integer(1)));
+    assert_eq!(stub.chat_bodies().len(), 1);
+    for (clause, limit, used) in [("", 2, 2), ("EFFORT XXHIGH", 5, 1), ("STEPS 4", 4, 1)] {
+        let result = rt.execute_query(&format!("{ASK} {clause}")).unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(text(record, "answer").as_deref(), Some(DRAFT));
+        let trace = json(record, "reasoning");
+        assert_eq!(trace["max_plan_steps"].as_u64(), Some(limit), "{clause}");
+        assert_eq!(trace["executed_steps"].as_u64(), Some(used), "{clause}");
+    }
+    assert_eq!(stub.chat_bodies().len(), 8);
 }
 
 #[test]

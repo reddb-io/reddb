@@ -283,7 +283,21 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 | `CACHE TTL '5m'` | No | Cache this answer for the supplied TTL |
 | `NOCACHE` | No | Bypass the global ASK cache default |
 | `PLAN` | No | Return the first typed action (metadata tool or candidate query) without executing it and without synthesis |
+| `EFFORT level` | No | Request a named plan budget of `LOW` (1), `MEDIUM` (2), `HIGH` (3), `XHIGH` (5) or `XXHIGH` (7) steps |
 | `STEPS n` | No | Per-query plan-step budget, clamped to `ai.ask.max_plan_steps` in `red.config` |
+
+Use either `EFFORT` or `STEPS` on a question. Both override `ai.ask.effort`.
+Without a recognized default, the planner uses the server ceiling,
+`ai.ask.max_plan_steps` (3 by default). That ceiling applies to every level.
+For example, `XXHIGH` can use all seven steps only when the ceiling is at least 7.
+
+Each retrieval refinement, metadata lookup, exploratory query, final query
+or additional evidence read costs one step. Planning reserves a step for
+the final query. The planner can finish early. A single model response may
+propose several evidence reads, and synthesis uses a separate model call.
+The level controls the plan budget independently of provider reasoning settings.
+Factual answers report the effective limit in `reasoning.max_plan_steps` and
+the actual count in `reasoning.executed_steps`.
 
 > [!NOTE]
 > `EXECUTE` and `AS RQL` were removed (ADR 0068, #1751). Read-only candidates
@@ -293,6 +307,12 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 ### Examples
 
 ```sql
+-- Reserve the sole step for a direct answer
+ASK 'What is the status of order 812?' EFFORT LOW
+
+-- Allow more discovery and evidence reads within the server ceiling
+ASK 'Why did production fall in May?' EFFORT XXHIGH
+
 -- Compare all visible user collections by their authorized row counts
 ASK 'Qual collection tem a maior quantidade de linhas?'
 

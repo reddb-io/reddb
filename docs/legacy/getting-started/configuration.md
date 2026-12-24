@@ -419,7 +419,7 @@ silently re-routes to a different provider.
 | `ai.ask.model` | inference model | ASK model (wins over the provider models block) |
 | `ai.ask.planner` | `true` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
-| `ai.ask.effort` | — | Planner effort hint (e.g. `low`/`medium`/`high`) |
+| `ai.ask.effort` | — | Default ASK plan budget in steps. `low` = 1, `medium` = 2, `high` = 3, `xhigh` = 5, `xxhigh` = 7. A query can override it with either `EFFORT` or `STEPS`. Unset or unrecognized levels use the configured ceiling. |
 | `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK planning, the terminal query and any additional evidence reads |
 | `ai.ask.evidence_review` | `off` | Optional review of factual answers. `chat` uses the synthesis model. `systemone` also scores possible omissions and contradictions with Jev when the selected provider is OpenRouter. See [evidence review](#ask-evidence-review). |
 | `ai.collection_descriptions.auto_enrich` | `false` | Generate missing collection and attribute descriptions after collection DDL; Cloud may enable this for its AI plan |

@@ -93,6 +93,10 @@ export interface AskReasoningStep {
 
 export interface AskReasoning {
   summary: string
+  /** Effective plan budget after applying the server cap. */
+  max_plan_steps?: number
+  /** Includes retrieval refinements, tool calls, the final query and evidence reads. */
+  executed_steps?: number
   evidence_policy: 'final_query_only' | 'final_query_and_review'
   review?: {
     engine: 'chat' | 'systemone'

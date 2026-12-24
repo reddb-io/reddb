@@ -3384,7 +3384,7 @@ where
 }
 
 /// Resolve the ASK planner effort (`ai.ask.effort`) if set.
-/// Inert until the ASK planner slice consumes it.
+/// The planner maps recognized levels to a request under the configured cap.
 pub fn resolve_ask_effort<F>(kv_getter: &F) -> Option<String>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,

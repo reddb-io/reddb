@@ -2441,13 +2441,17 @@ impl RedDBRuntime {
         let planner_provider = parse_provider(&planner_provider_name)?;
         crate::runtime::ai::provider_gate::enforce(self, &planner_provider)?;
 
-        // Plan budget: a per-query `STEPS N` request clamped to the config
-        // cap; total executed plan steps can never exceed it (ADR 0068 Â§4).
+        // STEPS and EFFORT both request a budget. An explicit request wins
+        // over the default effort, but the server cap always applies.
         let max_plan_steps = self.config_u64(
             "ai.ask.max_plan_steps",
             ask_planner::DEFAULT_MAX_PLAN_STEPS as u64,
         ) as usize;
-        let mut budget = ask_planner::PlanBudget::new(ask.steps, max_plan_steps);
+        let requested = ask.steps.or_else(|| {
+            let level = self.config_string("ai.ask.effort", "");
+            reddb_rql::ast::AskQuery::effort_steps(level.trim())
+        });
+        let mut budget = ask_planner::PlanBudget::new(requested, max_plan_steps);
 
         // Stage 1-4 funnel behind a closure seam. The self-critique folds in
         // here: when the first pass grounds nothing, exactly one
@@ -2824,6 +2828,8 @@ impl RedDBRuntime {
             candidate_params,
             final_purpose,
         );
+        reasoning_json["max_plan_steps"] = crate::json!(budget.max_steps());
+        reasoning_json["executed_steps"] = crate::json!(budget.executed_count());
         if let Some(review) = review {
             if review["additional_sources"].as_u64().unwrap_or(0) > 0 {
                 reasoning_json["evidence_policy"] = crate::json!("final_query_and_review");
