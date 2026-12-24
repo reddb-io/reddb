@@ -500,8 +500,8 @@ impl PreparedCollection {
     ///
     /// Returns `Ok(None)` (fail closed to full synchronous rebuild) only if
     /// segment consolidation/overflow invalidated mutation tracking, the
-    /// backing changed concurrently, hidden graph IDs are present, or more than
-    /// `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
+    /// backing changed concurrently, a row references a hidden graph record,
+    /// or more than `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
     pub(super) fn catch_up_in_checkpoint(
         &self,
         store: &UnifiedStore,
@@ -509,7 +509,7 @@ impl PreparedCollection {
         excluded: &HashSet<u64>,
         pending_vault_versions: &HashSet<EntityId>,
         untracked_visibility_revision: u64,
-        hidden_graph_ids: &HashSet<EntityId>,
+        references_hidden: bool,
         version: &mut CheckpointVersion,
     ) -> Result<Option<PreparedCatchUp>, StoreError> {
         let cut_started = std::time::Instant::now();
@@ -518,7 +518,7 @@ impl PreparedCollection {
             let mut t = store.paced_primary_telemetry.lock();
             t.final_cut_lock_hold_us_max = t.final_cut_lock_hold_us_max.max(hold_us);
         };
-        if !hidden_graph_ids.is_empty()
+        if references_hidden
             || self.version != store.format_version()
             || !self.manager.ptr_eq(&Arc::downgrade(manager))
             || self.snapshot_backing_revision != manager.backing_revision()
@@ -940,7 +940,10 @@ impl PreparedCollection {
                 let hidden_graph_ids = store
                     .resident
                     .snapshot_excluded_graph_ids(&pending, &excluded);
-                if !hidden_graph_ids.is_empty()
+                if store
+                    .resident
+                    .collections_referencing_excluded(&hidden_graph_ids, &pending, &excluded)
+                    .contains(&self.collection)
                     || self.version != store.format_version()
                     || !self.manager.ptr_eq(&Arc::downgrade(manager))
                     || self.snapshot_backing_revision != manager.backing_revision()
@@ -1437,9 +1440,11 @@ impl UnifiedStore {
             let hidden_graph_ids = self
                 .resident
                 .snapshot_excluded_graph_ids(&pending, &excluded);
-            if !hidden_graph_ids.is_empty() {
-                return Ok(None);
-            }
+            let references_hidden = self.resident.collections_referencing_excluded(
+                &hidden_graph_ids,
+                &pending,
+                &excluded,
+            );
             let versions = self.checkpoint_versions.read();
             let all_specs = self.secondary_index_specs.read();
             let mut names = self.list_collections();
@@ -1452,6 +1457,7 @@ impl UnifiedStore {
                 };
                 if manager.count() <= CHECKPOINT_BATCH_ROWS
                     || manager.checkpoint_revisions().is_empty()
+                    || references_hidden.contains(&name)
                 {
                     continue;
                 }
