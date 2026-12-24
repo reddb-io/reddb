@@ -116,7 +116,10 @@ The engine's result cache defaults to a 30-second TTL and 1,000 entries, configu
 
 | Method | Path | Description |
 |:-------|:-----|:------------|
-| `GET` | `/health` | Health check |
+| `GET` | `/health` | Health with details. `503` when degraded |
+| `GET` | `/health/live` | Does the process answer? For restarts |
+| `GET` | `/health/ready` | Can the server take requests? For traffic |
+| `GET` | `/health/startup` | Has the start finished? |
 | `GET` | `/ready` | Readiness probe |
 | `GET` | `/ready/query` | Query readiness |
 | `GET` | `/ready/write` | Write readiness |
@@ -1207,6 +1210,8 @@ curl -X POST http://127.0.0.1:5000/graph/jobs \
 | `POST` | `/tick` | Run maintenance/reclaim tick (maintenance, retention, checkpoint) |
 | `POST` | `/retention/apply` | Apply retention policy |
 | `POST` | `/checkpoint` | Force WAL checkpoint |
+
+Call `/checkpoint`, `/snapshot`, `/export`, and `/tick` with `checkpoint`, while no updates are running.
 
 ## Auth
 

@@ -18468,6 +18468,10 @@ where
             };
         }
     }
+    if compares_rows_of_servers(&tq, &shard_col) {
+        // One server answers from its own copy of the whole table, or refuses.
+        return ClusterStatement::LocalOnly;
+    }
     let is_count_star = is_count_star_query(&tq);
     let has_filter = tq.where_expr.is_some() || tq.filter.is_some();
     ClusterStatement::ScatterRead {
@@ -18476,6 +18480,44 @@ where
         has_filter,
         limit: tq.limit,
     }
+}
+
+/// Whether a window function or `DISTINCT` compares rows that can be on
+/// different servers. Rows with the same shard key are on one server, so with
+/// that column in the partition or in the compared columns each server can
+/// answer for its own rows (B-678).
+fn compares_rows_of_servers(tq: &TableQuery, shard_col: &str) -> bool {
+    let is_shard_col = |expr: &Expr| {
+        matches!(expr, Expr::Column { field, .. }
+            if field_ref_column_name(field)
+                .is_some_and(|name| name.eq_ignore_ascii_case(shard_col)))
+    };
+    let selected = || {
+        tq.select_items.iter().filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+    };
+    if !tq.distinct_on.is_empty() {
+        if !tq.distinct_on.iter().any(is_shard_col) {
+            return true;
+        }
+    } else if tq.distinct
+        && !tq.select_items.is_empty()
+        && !tq.select_items.contains(&SelectItem::Wildcard)
+        && !selected().any(is_shard_col)
+    {
+        return true;
+    }
+    let sort_keys = tq.order_by.iter().filter_map(|key| key.expr.as_ref());
+    selected().chain(sort_keys).any(|expr| {
+        let mut found = false;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+            found |= matches!(part, Expr::WindowFunctionCall { window, .. }
+                if !window.partition_by.iter().any(is_shard_col));
+        });
+        found
+    })
 }
 
 fn is_cluster_hypertable_maintenance_select(tq: &TableQuery) -> bool {
