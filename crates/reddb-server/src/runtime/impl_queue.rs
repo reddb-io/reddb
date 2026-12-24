@@ -6130,6 +6130,44 @@ mod redwire_wait_async_tests {
     }
 
     #[test]
+    fn a_group_gets_a_message_that_a_transaction_pushed() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let mut wrong = Vec::new();
+        for acknowledge in [false, true] {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                let result = rt.execute_query(sql);
+                clear_current_connection_id();
+                result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+            };
+            run(1, "CREATE QUEUE q FANOUT");
+            run(1, "QUEUE GROUP CREATE q g");
+            run(1, "BEGIN");
+            run(1, "QUEUE PUSH q 'in the transaction'");
+            for text in ["one", "two", "three"] {
+                run(2, &format!("QUEUE PUSH q '{text}'"));
+            }
+            let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+            assert_eq!(read.result.records.len(), 3);
+            if acknowledge {
+                for record in &read.result.records {
+                    let Some(Value::Text(id)) = record.get("delivery_id") else {
+                        panic!("delivery: {record:?}")
+                    };
+                    run(2, &format!("QUEUE ACK q GROUP g '{id}'"));
+                }
+            }
+            run(1, "COMMIT");
+            let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+            if read.result.records.len() != 1 {
+                wrong.push(format!("acknowledged: {acknowledge}, got {:?}", read.result.records));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
     fn pending_counts_by_group_tracks_live_read_and_ack_lifecycle() {
         let rt = runtime_with_queue("metrics_live_q");
         rt.execute_query("QUEUE GROUP CREATE metrics_live_q workers")
