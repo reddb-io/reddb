@@ -3310,6 +3310,57 @@ fn test_parse_create_table_with_events_options() {
     );
 }
 
+/// The text of a condition is stored as it was written, up to the next clause.
+#[test]
+fn an_event_filter_keeps_its_text() {
+    for (clauses, filter) in [
+        (
+            "TO q WHERE a IN ('x', 'y') AND b > 1",
+            "a IN ('x', 'y') AND b > 1",
+        ),
+        ("WHERE a = 'it''s' TO q", "a = 'it''s'"),
+        (
+            "REDACT (b) WHERE \"Key\" = 1 TO q ON ALL TENANTS",
+            "\"Key\" = 1",
+        ),
+    ] {
+        for sql in [
+            format!("CREATE TABLE t (a TEXT, b INT) WITH EVENTS {clauses}"),
+            format!("ALTER TABLE t ENABLE EVENTS {clauses}"),
+        ] {
+            let subscription = match parse(&sql).expect(&sql) {
+                QueryExpr::CreateTable(table) => table.subscriptions[0].clone(),
+                QueryExpr::AlterTable(table) => match &table.operations[0] {
+                    crate::ast::AlterOperation::EnableEvents(subscription) => subscription.clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(subscription.target_queue, "q", "{sql}");
+            assert_eq!(subscription.where_filter.as_deref(), Some(filter), "{sql}");
+            assert_eq!(
+                subscription.all_tenants,
+                clauses.contains("TENANTS"),
+                "{sql}"
+            );
+            assert_eq!(
+                subscription.redact_fields.len(),
+                clauses.contains("REDACT") as usize
+            );
+            crate::parser::parse_event_filter(filter).expect(filter);
+        }
+    }
+    let QueryExpr::EventsBackfill(backfill) =
+        parse("EVENTS BACKFILL t WHERE a = 'it''s' AND b IN (1, 2) TO q").unwrap()
+    else {
+        panic!("not a backfill")
+    };
+    assert_eq!(
+        backfill.where_filter.as_deref(),
+        Some("a = 'it''s' AND b IN (1, 2)")
+    );
+}
+
 #[test]
 fn test_parse_events_backfill() {
     let query = parse("EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 10").unwrap();

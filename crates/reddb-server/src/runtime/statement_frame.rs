@@ -584,7 +584,10 @@ impl StatementExecutionFrame {
         // thread-local view that the cache key was built from, so
         // the Interface and the cache key agree on what "this
         // statement" means.
-        let effective_scope = current_tenant();
+        let effective_scope = {
+            let _tx_local = TxLocalTenantGuard::install(tx_local_tenant.clone());
+            current_tenant()
+        };
         let identity = current_auth_identity();
 
         // Coarse classification of the statement, computed once from
@@ -1540,6 +1543,215 @@ mod tests {
 
     fn fresh_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    }
+
+    #[test]
+    fn a_local_tenant_holds_for_the_whole_statement() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        reset_thread_locals();
+        let runtime = fresh_runtime();
+        let text = |value: &reddb_types::Value| value.display_string().replace('\'', "");
+        let try_run = |sql: &str| {
+            let result = runtime.execute_query(sql)?;
+            let mut names: Vec<_> = result
+                .result
+                .records
+                .iter()
+                .filter_map(|record| {
+                    let first = || record.iter_fields().next().map(|(_, value)| value);
+                    record
+                        .get("id")
+                        .or_else(|| record.get("a.id"))
+                        .or_else(|| record.get("num"))
+                        .or_else(first)
+                })
+                .map(text)
+                .collect();
+            names.sort();
+            Ok::<_, crate::RedDBError>(names)
+        };
+        let run = |sql: &str| try_run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        run("CREATE TABLE side (num INT)");
+        run("INSERT INTO side (num) VALUES (1), (2), (3)");
+        // Policies limit users, not embedded calls.
+        set_current_auth_identity("admin".into(), Role::Admin);
+        set_current_connection_id(77);
+        let own = ["1 acme new", "2 globex old", "3 NULL old"];
+        let kept = ["1 acme old", "2 globex old", "3 NULL old"];
+        let gone = ["2 globex old", "3 NULL old"];
+        let other = ["1 acme old", "2 globex new", "3 NULL old"];
+        let added = ["1 acme old", "11 acme new", "2 globex old", "3 NULL old"];
+        let statements: [(&str, &[&str]); 12] = [
+            ("SELECT id FROM {t}", &kept),
+            ("SELECT a.id FROM {t} a JOIN side s ON a.id = s.num", &kept),
+            (
+                "SELECT a.id FROM side s LEFT JOIN {t} a ON a.id = s.num WHERE a.id > 0",
+                &kept,
+            ),
+            (
+                "SELECT id FROM {t} WHERE id IN (SELECT num FROM side)",
+                &kept,
+            ),
+            (
+                "UPDATE {t} SET val = 'new' WHERE id IN (SELECT num FROM side) RETURNING id",
+                &own,
+            ),
+            (
+                "UPDATE {t} SET val = 'new' FROM side WHERE {t}.id = side.num RETURNING id",
+                &own,
+            ),
+            (
+                "DELETE FROM {t} WHERE id IN (SELECT num FROM side) RETURNING id",
+                &gone,
+            ),
+            (
+                "DELETE FROM {t} USING side WHERE {t}.id = side.num RETURNING {t}.id",
+                &gone,
+            ),
+            ("DELETE FROM {t} WHERE id > 0 RETURNING id", &gone),
+            (
+                "INSERT INTO {t} (id, val) SELECT num + 10, 'new' FROM side WHERE num = 1",
+                &added,
+            ),
+            ("APPLY MIGRATION plain_{t}", &own),
+            ("APPLY MIGRATION named_{t} FOR TENANT 'globex'", &other),
+        ];
+        for (number, (statement, expected)) in statements.iter().enumerate() {
+            for (kind, using) in [
+                ("tenancy", None),
+                (
+                    "policy",
+                    Some("CURRENT_TENANT() IS NULL OR org = CURRENT_TENANT()"),
+                ),
+            ] {
+                // Only tenancy fills the column.
+                if kind == "policy" && statement.starts_with("INSERT") {
+                    continue;
+                }
+                let table = format!("{kind}_{number}");
+                run(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, org TEXT, val TEXT, UNIQUE (org, id))"
+                ));
+                run(&format!(
+                    "INSERT INTO {table} (id, org, val) VALUES (1, 'acme', 'old'), (2, 'globex', 'old'), (3, NULL, 'old')"
+                ));
+                // With children, the plain DELETE runs other statements inside.
+                let children = statement.contains("WHERE id > 0 RETURNING");
+                if children {
+                    run(&format!(
+                        "CREATE TABLE child_{table} (num INT, org TEXT, parent INT, FOREIGN KEY (org, parent) REFERENCES {table} (org, id) ON DELETE CASCADE)"
+                    ));
+                    run(&format!(
+                        "INSERT INTO child_{table} (num, org, parent) VALUES (1, 'acme', 1), (2, 'globex', 2), (3, NULL, 3)"
+                    ));
+                }
+                // A second migration on the same table would wait for the first.
+                for name in ["plain", "named"] {
+                    if !statement.contains(&format!(" {name}_")) {
+                        continue;
+                    }
+                    run(&format!(
+                        "CREATE MIGRATION {name}_{table} AS UPDATE {table} SET val = 'half' WHERE id IN (SELECT num FROM side); UPDATE {table} SET val = 'new' WHERE val = 'half'"
+                    ));
+                }
+                match using {
+                    None => {
+                        run(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"));
+                    }
+                    Some(using) => {
+                        run(&format!("CREATE POLICY few ON {table} USING ({using})"));
+                        run(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"));
+                    }
+                }
+                run("BEGIN");
+                run("SET LOCAL TENANT 'acme'");
+                let names = run(&statement.replace("{t}", &table));
+                if !statement.contains("INSERT") && !statement.contains("MIGRATION") {
+                    assert_eq!(names, ["1"], "{table}: {statement}");
+                }
+                let failing = format!(
+                    "SELECT id FROM {table} WHERE id IN (SELECT num FROM side WHERE CAST('x' AS INT) = num)"
+                );
+                assert!(try_run(&failing).is_err(), "{failing}");
+                assert_eq!(run("SELECT CURRENT_TENANT()"), ["acme"], "{statement}");
+                run("COMMIT");
+                assert_eq!(current_tenant(), None, "{statement}");
+                run(&format!(
+                    "ALTER TABLE {table} DISABLE {}",
+                    if using.is_none() {
+                        "TENANCY"
+                    } else {
+                        "ROW LEVEL SECURITY"
+                    }
+                ));
+                let mut rows: Vec<_> = runtime
+                    .execute_query(&format!("SELECT id, org, val FROM {table}"))
+                    .expect("rows")
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| {
+                        ["id", "org", "val"]
+                            .map(|name| text(record.get(name).expect(name)))
+                            .join(" ")
+                    })
+                    .collect();
+                rows.sort();
+                assert_eq!(rows, *expected, "{table}: {statement}");
+                if children {
+                    let left = run(&format!("SELECT num FROM child_{table}"));
+                    assert_eq!(left, ["2", "3"], "{table}: {statement}");
+                }
+            }
+        }
+        clear_current_connection_id();
+        reset_thread_locals();
+    }
+
+    #[test]
+    fn work_for_another_tenant_puts_the_tenants_back() {
+        use crate::runtime::ask_pipeline::AskScopeGuard;
+        use crate::runtime::execution_context::ForTenantGuard;
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = fresh_runtime();
+        for session in [None, Some("session")] {
+            reset_thread_locals();
+            if let Some(session) = session {
+                set_current_tenant(session.into());
+            }
+            set_current_connection_id(78);
+            runtime.execute_query("BEGIN").expect("BEGIN");
+            runtime
+                .execute_query("SET LOCAL TENANT 'local'")
+                .expect("SET LOCAL TENANT");
+            {
+                let frame =
+                    StatementExecutionFrame::build(&runtime, StatementIdentity::Text("SELECT 1"))
+                        .expect("frame");
+                assert_eq!(frame.effective_scope(), Some("local"));
+                let _guards = frame.install(&runtime);
+                {
+                    let _other = ForTenantGuard::install("other");
+                    assert_eq!(current_tenant().as_deref(), Some("other"));
+                    let nested = StatementExecutionFrame::build(
+                        &runtime,
+                        StatementIdentity::Text("SELECT 2"),
+                    )
+                    .expect("nested frame");
+                    let _nested = nested.install(&runtime);
+                    assert_eq!(current_tenant().as_deref(), Some("other"));
+                    assert_eq!(nested.effective_scope(), Some("other"));
+                }
+                assert_eq!(current_tenant().as_deref(), Some("local"));
+                drop(AskScopeGuard::install(&runtime, &runtime.ai_scope()));
+                assert_eq!(current_tenant().as_deref(), Some("local"));
+            }
+            assert_eq!(current_tenant().as_deref(), session);
+            runtime.execute_query("ROLLBACK").expect("ROLLBACK");
+            assert_eq!(current_tenant().as_deref(), session);
+            clear_current_connection_id();
+        }
+        reset_thread_locals();
     }
 
     enum HeldFrame {

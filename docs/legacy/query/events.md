@@ -24,6 +24,10 @@ ALTER TABLE users ENABLE EVENTS TO audit_log;
 ALTER TABLE users DISABLE EVENTS;
 ```
 
+The clauses `TO`, `REDACT` and `WHERE` may come in any order. `WHERE` follows the
+rules of `WHERE` in a query. It can't have a subquery or a parameter; such a
+statement is refused.
+
 Existing rows are not emitted automatically when a subscription is created.
 Use `EVENTS BACKFILL` to enqueue synthetic bootstrap events for a subscription
 target:

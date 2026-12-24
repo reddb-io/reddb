@@ -1641,9 +1641,7 @@ impl RedDBRuntime {
                 // Login protection: bounds-checked here so an invalid value is
                 // refused instead of being ignored at the next reload.
                 let login_settings = crate::auth::login_config::setting(key).is_some();
-                if login_settings {
-                    crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
-                }
+                crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 let control_events_retention = key == super::control_events_retention::CONFIG_KEY;
                 if control_events_retention {
                     let raw = match value {
