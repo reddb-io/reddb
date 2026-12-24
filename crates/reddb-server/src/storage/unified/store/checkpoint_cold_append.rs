@@ -154,7 +154,7 @@ impl<'a> PostingPlan<'a> {
         let retained = next_changes
             .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
             .saturating_add(self.payload_bytes);
-        if retained > 16 * 1024 * 1024 {
+        if retained > 2048 * 1024 * 1024 {
             return Ok(super::checkpoint_delta::refused(
                 "the changed index entries exceed 16 MiB",
             ));
