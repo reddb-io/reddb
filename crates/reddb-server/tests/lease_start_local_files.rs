@@ -861,7 +861,12 @@ fn a_kill_during_a_claim_is_not_a_takeover() {
             let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
             assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
             let new = store.run("b", &["rows"]).ok();
-            assert_eq!(new.rows, ["1=start 2=start 3=start"], "{case}");
+            // With the archive, the start above has published every row.
+            let published = match kind {
+                Kind::Archive => ROWS_OF_A,
+                _ => "1=start 2=start 3=start",
+            };
+            assert_eq!(new.rows, [published], "{case}");
             assert!(store.set_aside("b").is_empty(), "{case}");
             // Now it has taken over from the first one.
             store.run("a", &["rows"]).ok();
