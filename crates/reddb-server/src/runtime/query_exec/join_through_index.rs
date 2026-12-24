@@ -246,6 +246,85 @@ fn names(table: &TableQuery, name: &str) -> bool {
     table.alias.as_deref().unwrap_or(&table.table) == name
 }
 
+/// In (orders JOIN customers) JOIN regions, a condition on customers.id
+/// normally reaches the executor after the first join has read every order.
+/// Give that join the same condition. Keep the final check as well.
+pub(super) fn copy_inner_key_condition(runtime: &RedDBRuntime, db: &RedDB, query: &mut JoinQuery) {
+    #[cfg(test)]
+    if tests::OFF.get() {
+        return;
+    }
+    let Some(
+        filter @ Filter::Compare {
+            field: FieldRef::TableColumn { table, column },
+            op: CompareOp::Eq,
+            value,
+        },
+    ) = query.filter.as_ref()
+    else {
+        return;
+    };
+    let (QueryExpr::Join(inner), QueryExpr::Table(last)) =
+        (query.left.as_mut(), query.right.as_ref())
+    else {
+        return;
+    };
+    let (QueryExpr::Table(left), QueryExpr::Table(right)) =
+        (inner.left.as_ref(), inner.right.as_ref())
+    else {
+        return;
+    };
+    if table.is_empty()
+        || names(last, table)
+        || names(left, table) == names(right, table)
+        || !matches!(query.join_type, JoinType::Inner)
+        || !matches!(inner.join_type, JoinType::Inner)
+        || query.lateral
+        || inner.lateral
+        || !query.using_columns.is_empty()
+        || !inner.using_columns.is_empty()
+        || inner.filter.is_some()
+        || !inner.group_by.is_empty()
+        || inner.having.is_some()
+        || !inner.order_by.is_empty()
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || inner.limit_param.is_some()
+        || inner.offset_param.is_some()
+        || !matches!(
+            effective_join_projections(inner).as_slice(),
+            [] | [Projection::All]
+        )
+        || crate::runtime::masking::any_active_masking()
+        || [left, right, last].iter().any(|source| {
+            !matches!(source.source, None | Some(TableSource::Name(_)))
+                || runtime.is_rls_enabled(&source.table)
+        })
+    {
+        return;
+    }
+    // The key is always present. A missing value from an optional column
+    // could resolve to the same name on the third table instead.
+    let source = if names(left, table) { left } else { right };
+    let Some(contract) = db.collection_contract_arc(&source.table) else {
+        return;
+    };
+    if contract.declared_model == CollectionModel::TABLE
+        && !ROW_COLUMNS.contains(&column.as_str())
+        && kind_of_value(value) == Some(Kind::Whole)
+        && contract.declared_columns.iter().any(|c| {
+            c.primary_key
+                && c.name == *column
+                && matches!(
+                    reddb_types::knowledge::resolve_type_name(&c.data_type),
+                    Some(DataType::Integer | DataType::BigInt)
+                )
+        })
+    {
+        inner.filter = Some(filter.clone());
+    }
+}
+
 /// The parts of `filter` that must all be true.
 fn conjuncts(filter: &Filter) -> Box<dyn Iterator<Item = &Filter> + '_> {
     match filter {
