@@ -17,6 +17,7 @@ async function query(text) {
 }
 // Numbers that JSON can't hold exactly arrive as {"$decimal":"1.5"}.
 const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
+  : Array.isArray(value) ? '[' + value.map(show).join(', ') + ']'
   : value.$uint ?? value.$int ?? value.$decimal ?? JSON.stringify(value)
 
 const checks = [...functionChecks]
