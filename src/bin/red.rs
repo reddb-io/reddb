@@ -1389,7 +1389,18 @@ fn run_data_command(
             eprintln!("{command}: failed to build async runtime: {err}");
             std::process::exit(1);
         });
-    let uri = data_connection_uri(flags, args);
+    let uri = data_connection_uri(flags, args).unwrap_or_else(|| {
+        // A query can do without stored data; a stored row can't.
+        if command != "query" {
+            data_usage_error(
+                command,
+                &format!("red {command} needs a database: add --path <file> or --bind <host:port>"),
+                json_mode,
+            );
+        }
+        eprintln!("note: no --path or --bind, so this runs in an empty database that isn't saved");
+        "memory://".to_string()
+    });
     // `--path` resolves the storage profile/packaging flags + env exactly like
     // the pre-driver `open_local_runtime` did; other targets go through the
     // driver's URI connect.
@@ -1452,8 +1463,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "insert",
-                    "Usage: red insert [--path file] <collection> <json>",
-                    "Example: red insert users '{\"name\": \"Alice\"}'",
+                    "Usage: red insert <collection> <json> --path <file>",
+                    "Example: red insert users '{\"name\": \"Alice\"}' --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1509,8 +1520,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "get",
-                    "Usage: red get [--path file] <collection> <id>",
-                    "Example: red get users 42",
+                    "Usage: red get <collection> <id> --path <file>",
+                    "Example: red get users 42 --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1529,8 +1540,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "delete",
-                    "Usage: red delete [--path file] <collection> <id>",
-                    "Example: red delete users 42",
+                    "Usage: red delete <collection> <id> --path <file>",
+                    "Example: red delete users 42 --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1588,18 +1599,19 @@ fn run_data_command(
     }
 }
 
-fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> String {
+/// The database that `--path` or `--bind` names.
+fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> Option<String> {
     if let Some(path) = flag_string(flags, "path").filter(|path| !path.is_empty()) {
-        return format!("file://{path}");
+        return Some(format!("file://{path}"));
     }
     if cli_flag_supplied(args, "bind", 'b') {
         let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
         if bind.contains("://") {
-            return bind;
+            return Some(bind);
         }
-        return format!("http://{bind}");
+        return Some(format!("http://{bind}"));
     }
-    "memory://".to_string()
+    None
 }
 
 fn cli_flag_supplied(args: &[String], long: &str, short: char) -> bool {

@@ -128,6 +128,33 @@ fn delete_removes_the_item_or_fails() {
     assert_eq!(count(), rows[1..]);
 }
 
+/// B-642: an insert into a database in memory said "ok" and stored nothing.
+#[test]
+fn data_commands_without_a_database_fail() {
+    for args in [
+        ["insert", "users", r#"{"name":"Ana"}"#],
+        ["get", "users", "1"],
+        ["delete", "users", "1"],
+    ] {
+        let output = Command::new(red_binary())
+            .args(args)
+            .output()
+            .expect("spawn red");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "red {args:?}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("--path <file> or --bind"), "{stderr}");
+    }
+    let output = Command::new(red_binary())
+        .args(["query", "SELECT 1 AS one", "--format", "json"])
+        .output()
+        .expect("spawn red query");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[{\"one\":1}]
+");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("isn't saved"));
+}
+
 #[test]
 fn explicit_bind_routes_query_through_the_driver_http_adapter() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");

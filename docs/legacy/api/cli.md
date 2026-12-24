@@ -347,8 +347,9 @@ red insert <collection> '<json>' --bind <host:port>
 ```
 
 > [!IMPORTANT]
-> Always give `--path` or `--bind`. Without them, `red insert`, `red get`, `red delete` and
-> `red query` use an empty database in memory, which is gone when the command ends.
+> Always give `--path` or `--bind`. Without them, `red insert`, `red get` and `red delete` stop
+> with an error. `red query` runs in an empty database in memory, which is gone when the
+> command ends, and says so.
 
 | Flag | Short | Description |
 |:-----|:------|:------------|
@@ -372,10 +373,11 @@ red get users 1029 --path ./data.rdb
 
 ## red delete
 
-`red delete` answers `0 rows affected` and doesn't delete the item. Use SQL:
+Delete one item by its `rid`. The flags are the same as for `red insert`. If the collection has
+no item with this `rid`, the command fails.
 
 ```bash
-red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
+red delete users 1029 --path ./data.rdb
 ```
 
 ## red health
