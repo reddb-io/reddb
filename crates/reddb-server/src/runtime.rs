@@ -2297,6 +2297,8 @@ pub(crate) mod memory_buffers;
 pub(crate) mod metric_descriptor_catalog;
 pub(crate) mod mutation;
 #[cfg(test)]
+mod concurrent_end_tests;
+#[cfg(test)]
 mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
