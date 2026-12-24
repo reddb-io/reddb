@@ -588,6 +588,39 @@ fn concat_operator_formats_typed_values_on_either_side_and_in_chains() {
 }
 
 #[test]
+fn concat_operator_preserves_native_column_formatting() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    run("CREATE TABLE assets (token UUID, mac MACADDR, link ROWREF, label TEXT, missing TEXT)");
+    run("INSERT INTO assets (token, mac, link, label, missing) VALUES \
+         ('00112233-4455-6677-8899-aabbccddeeff', '01:23:45:67:89:ab', 'row:other:42', 'item', NULL)");
+    let source = run("SELECT token FROM assets");
+    assert_eq!(
+        source.result.records[0].get("token"),
+        Some(&Value::Uuid(
+            0x00112233445566778899aabbccddeeff_u128.to_be_bytes()
+        ))
+    );
+    for (expr, expected) in [
+        ("label || token", "item00112233-4455-6677-8899-aabbccddeeff"),
+        ("token || label", "00112233-4455-6677-8899-aabbccddeeffitem"),
+        ("mac || '/' || link", "01:23:45:67:89:ab/row:other:42"),
+        (
+            "CONCAT(label, missing, token)",
+            "item00112233-4455-6677-8899-aabbccddeeff",
+        ),
+    ] {
+        let sql = format!("SELECT {expr} AS v FROM assets");
+        assert_eq!(text_at(&run(&sql), 0, "v"), expected, "{sql}");
+    }
+    let null = run("SELECT missing || token AS v FROM assets");
+    assert_eq!(null.result.records[0].get("v"), Some(&Value::Null));
+}
+
+#[test]
 fn concat_operator_handles_bound_values_and_nulls() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     seed_concat_tables(&rt);
@@ -602,6 +635,11 @@ fn concat_operator_handles_bound_values_and_nulls() {
             Value::Date(0),
             Value::Decimal(12_300),
             Value::text("1970-01-01alice1.2300"),
+        ),
+        (
+            Value::Email("a@example.com".into()),
+            Value::Url("https://example.com/".into()),
+            Value::text("a@example.comalicehttps://example.com/"),
         ),
         (Value::Null, Value::Integer(7), Value::Null),
         (Value::Integer(7), Value::Null, Value::Null),

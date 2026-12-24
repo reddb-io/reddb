@@ -356,7 +356,7 @@ fn eval_binary(
     // Logical ops use SQL three-valued logic so we eval both sides
     // and short-circuit on Null *after* type-checking; arithmetic /
     // comparison / concat short-circuit before dispatch.
-    let l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
+    let mut l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
     if op == BinOp::Eq {
         if let Some(array) = rhs.any_array_operand() {
             let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
@@ -374,7 +374,7 @@ fn eval_binary(
             return Ok(result.map_or(Value::Null, Value::Boolean));
         }
     }
-    let r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
+    let mut r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
 
     match op {
         BinOp::And => return three_valued_and(&l, &r),
@@ -420,13 +420,13 @@ fn eval_binary(
         return result;
     }
 
-    // SQL || uses plain text for scalar operands. Keep this conversion local
-    // to concatenation, after NULL propagation and before TEXT || TEXT lookup.
-    let (l, r) = if op == BinOp::Concat {
-        (concat_operand(l), concat_operand(r))
-    } else {
-        (l, r)
-    };
+    // Projected || used CONCAT's plain text conversion before it gained its
+    // own NULL semantics. Convert here, after NULL and before TEXT || TEXT
+    // resolution, without adding implicit casts to unrelated operators.
+    if op == BinOp::Concat {
+        prepare_concat_operand(&mut l);
+        prepare_concat_operand(&mut r);
+    }
 
     let lhs_dt = l.data_type();
     let rhs_dt = r.data_type();
@@ -449,14 +449,11 @@ fn eval_binary(
     dispatch_binop(op, entry, l, r)
 }
 
-fn concat_operand(value: Value) -> Value {
-    use reddb_types::TypeCategory;
-    match value.data_type().category() {
-        TypeCategory::Numeric
-        | TypeCategory::Boolean
-        | TypeCategory::DateTime
-        | TypeCategory::TimeSpan => Value::text(value.plain_text()),
-        _ => value,
+fn prepare_concat_operand(value: &mut Value) {
+    match value {
+        // Reuse existing text. Raw protected inputs still require host handling.
+        Value::Text(_) | Value::Secret(_) | Value::Password(_) => {}
+        _ => *value = Value::text(value.plain_text()),
     }
 }
 
@@ -2190,7 +2187,7 @@ mod tests {
     }
 
     #[test]
-    fn concat_formats_scalars_without_changing_other_operators() {
+    fn concat_formats_values_without_changing_other_operators() {
         for (value, text) in [
             (Value::BigInt(9_007_199_254_740_993), "9007199254740993"),
             (Value::UnsignedInteger(u64::MAX), "18446744073709551615"),
@@ -2198,6 +2195,8 @@ mod tests {
             (Value::Decimal(-12_300), "-1.2300"),
             (Value::Boolean(false), "false"),
             (Value::Date(0), "1970-01-01"),
+            (Value::Blob(vec![1]), "<blob 1 bytes>"),
+            (Value::Array(vec![Value::Integer(7)]), "[7]"),
         ] {
             let expr = binop(
                 BinOp::Concat,
@@ -2211,7 +2210,8 @@ mod tests {
         }
         for (op, value) in [
             (BinOp::Add, Value::Integer(7)),
-            (BinOp::Concat, Value::Blob(vec![1])),
+            (BinOp::Concat, Value::Secret(Vec::new())),
+            (BinOp::Concat, Value::Password(String::new())),
         ] {
             let expr = binop(op, lit(Value::text("x")), lit(value));
             assert!(matches!(
