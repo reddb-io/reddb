@@ -3322,7 +3322,16 @@ impl RedDBRuntime {
             // locks in parallel across cores, holding `row_constraint_lock`
             // ONLY for the ~20 µs hash-probe + segment-append + WAL-enqueue
             // critical section before awaiting coalesced `fdatasync`.
-            if rows_slot.as_ref().is_some_and(|r| r.len() > 1) {
+            // One row of a saved table comes here when only the disk can tell
+            // that its key is new, as for a text key. This writer reads the
+            // disk before it locks.
+            let saved = || {
+                self.db()
+                    .store()
+                    .get_collection(&collection)
+                    .is_some_and(|manager| manager.has_backing())
+            };
+            if rows_slot.as_ref().is_some_and(|r| r.len() > 1) || saved() {
                 let taken_rows = rows_slot.take().expect("rows present");
                 match self.try_create_rows_batch_columnar_parallel(
                     &collection,
@@ -3429,7 +3438,7 @@ impl RedDBRuntime {
         use std::sync::Arc;
 
         let is_primary = self.primary_replication().is_some();
-        if rows.len() <= 1
+        if rows.is_empty()
             || collection.starts_with("red.")
             || self.needs_constraint_publication(collection)
             || self.current_xid().is_some()
@@ -3477,7 +3486,6 @@ impl RedDBRuntime {
         if unique_indexes.len() != 1
             || unique_indexes[0].columns.len() != 1
             || !unique_indexes[0].columns[0].eq_ignore_ascii_case(&pk_rule.columns[0])
-            || idx_store.has_uuid_columns(collection)
             || idx_store.needs_auto_id_index_for_schema(
                 collection,
                 column_names,
@@ -3512,6 +3520,16 @@ impl RedDBRuntime {
         contract_enforcer.ensure_model(crate::catalog::CollectionModel::TABLE)?;
         let mut rows = rows;
         if !contract_enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? {
+            return Ok(ParallelColumnarBatchResult::Fallback(rows));
+        }
+        // The keys below go into the index as they are.
+        if idx_store.has_uuid_columns(collection)
+            && rows.iter().filter_map(|row| row.get(pk_slot)).any(|key| {
+                idx_store
+                    .bind_column_value(collection, &pk_rule.columns[0], key)
+                    .is_some()
+            })
+        {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
 
@@ -3831,6 +3849,10 @@ impl RedDBRuntime {
         // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
         // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+        #[cfg(test)]
+        if let Some(pause) = crate::runtime::SAVED_KEYS_READ.take() {
+            pause();
+        }
 
         if hypertable_ts_col_idx.is_some() {
             crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
@@ -4070,7 +4092,16 @@ impl RedDBRuntime {
                 let stripe = pk_val.map_or(0, |v| {
                     crate::application::collection_contract_enforcer::pk_value_stripe(v)
                 });
-                if let Some(manager) = db.store().get_collection(&plan.table) {
+                let has_index_form = pk_val.is_some_and(|key| {
+                    self.index_store_ref()
+                        .bind_column_value(&plan.table, &pk_spec.rule.columns[0], key)
+                        .is_none()
+                });
+                if let Some(manager) = db
+                    .store()
+                    .get_collection(&plan.table)
+                    .filter(|_| has_index_form)
+                {
                     let mut row_slot = Some(row);
                     let (inserted_count, pending_wal) = {
                         let constraint_lock =
@@ -4111,6 +4142,10 @@ impl RedDBRuntime {
                                 }
                                 Some(Err(err)) => return Err(err),
                                 Some(Ok(None)) => {
+                                    #[cfg(test)]
+                                    if let Some(pause) = crate::runtime::KEY_IS_FREE.take() {
+                                        pause();
+                                    }
                                     let engine = {
                                         let e = self.mutation_engine();
                                         if plan.suppress_events {
