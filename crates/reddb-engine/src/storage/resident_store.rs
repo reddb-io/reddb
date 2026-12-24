@@ -21,6 +21,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// The nodes of one graph by label.
+#[derive(Default)]
+pub struct GraphLabels {
+    pub ids: HashMap<String, Vec<EntityId>>,
+    /// Opening a file adds no nodes here, so that it stays quick. The first
+    /// lookup reads them ([`ResidentStore::complete_graph_labels`]).
+    pub complete: bool,
+}
+
 /// Resident state of one store. This type supplies no durable commit boundary.
 #[doc(hidden)]
 pub struct ResidentStore {
@@ -72,7 +81,7 @@ pub struct ResidentStore {
     /// Graph node label index: (collection, label) → Vec<EntityId>.
     /// O(1) lookup for MATCH (n:Label) graph patterns — avoids full collection scan.
     #[doc(hidden)]
-    pub graph_label_index: RwLock<HashMap<(String, String), Vec<EntityId>>>,
+    pub graph_label_index: RwLock<HashMap<String, GraphLabels>>,
     /// Opaque store-level auxiliary metadata persisted inside the binary dump
     /// (store format V10+). RedDB uses this to carry collection contracts
     /// through the single-file artifact so a collection's `declared_model`
@@ -223,47 +232,74 @@ impl ResidentStore {
     }
 
     pub fn update_graph_label_index(&self, collection: &str, label: &str, entity_id: EntityId) {
-        let key = (collection.to_string(), label.to_string());
         let mut idx = self.graph_label_index.write();
-        idx.entry(key).or_default().push(entity_id);
+        if !idx.contains_key(collection) {
+            idx.insert(collection.to_string(), GraphLabels::default());
+        }
+        let ids = &mut idx.get_mut(collection).expect("inserted above").ids;
+        match ids.get_mut(label) {
+            Some(ids) => ids.push(entity_id),
+            None => {
+                ids.insert(label.to_string(), vec![entity_id]);
+            }
+        }
+    }
+
+    /// Whether the label index has every node of `collection`, also those that
+    /// only the file has.
+    pub fn graph_labels_complete(&self, collection: &str) -> bool {
+        self.graph_label_index
+            .read()
+            .get(collection)
+            .is_some_and(|labels| labels.complete)
+    }
+
+    /// Adds the nodes of `collection` that were read from the file. Nodes that
+    /// were written meanwhile are in the index already.
+    pub fn complete_graph_labels(&self, collection: &str, stored: HashMap<String, Vec<EntityId>>) {
+        let mut idx = self.graph_label_index.write();
+        let labels = idx.entry(collection.to_string()).or_default();
+        // Into the map from the file, usually the larger one: a second copy of
+        // a million labels takes 160 MB.
+        for (label, mut written) in std::mem::replace(&mut labels.ids, stored) {
+            let ids = labels.ids.entry(label).or_default();
+            ids.append(&mut written);
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        labels.complete = true;
     }
 
     pub fn remove_from_graph_label_index(&self, collection: &str, entity_id: EntityId) {
-        let mut idx = self.graph_label_index.write();
-        for ((col, _), ids) in idx.iter_mut() {
-            if col == collection {
-                ids.retain(|&id| id != entity_id);
-            }
-        }
-        // Prune empty entries to keep the index compact
-        idx.retain(|_, ids| !ids.is_empty());
+        self.remove_from_graph_label_index_batch(collection, &[entity_id]);
     }
 
     pub fn remove_from_graph_label_index_batch(&self, collection: &str, entity_ids: &[EntityId]) {
-        if entity_ids.is_empty() || self.graph_label_index.read().is_empty() {
+        if entity_ids.is_empty() || !self.graph_label_index.read().contains_key(collection) {
             return;
         }
         let id_set: std::collections::HashSet<EntityId> = entity_ids.iter().copied().collect();
-        let mut idx = self.graph_label_index.write();
-        for ((col, _), ids) in idx.iter_mut() {
-            if col == collection {
+        if let Some(labels) = self.graph_label_index.write().get_mut(collection) {
+            labels.ids.retain(|_, ids| {
                 ids.retain(|id| !id_set.contains(id));
-            }
+                !ids.is_empty()
+            });
         }
-        idx.retain(|_, ids| !ids.is_empty());
     }
 
     pub fn lookup_graph_nodes_by_label(&self, label: &str) -> Vec<EntityId> {
         let idx = self.graph_label_index.read();
-        idx.iter()
-            .filter(|((_, l), _)| l == label)
-            .flat_map(|(_, ids)| ids.iter().copied())
+        idx.values()
+            .filter_map(|labels| labels.ids.get(label))
+            .flatten()
+            .copied()
             .collect()
     }
 
     pub fn lookup_graph_nodes_by_label_in(&self, collection: &str, label: &str) -> Vec<EntityId> {
         let idx = self.graph_label_index.read();
-        idx.get(&(collection.to_string(), label.to_string()))
+        idx.get(collection)
+            .and_then(|labels| labels.ids.get(label))
             .cloned()
             .unwrap_or_default()
     }
@@ -719,7 +755,7 @@ impl ResidentStore {
         self.entity_cache.retain(|entity_id, (collection, _)| {
             collection != name && !entity_ids.iter().any(|id| id.raw() == entity_id)
         });
-        self.remove_from_graph_label_index_batch(name, &entity_ids);
+        self.graph_label_index.write().remove(name);
         self.mark_paged_registry_dirty();
         Ok(())
     }
