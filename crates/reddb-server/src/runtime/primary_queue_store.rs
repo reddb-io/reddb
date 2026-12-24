@@ -6680,6 +6680,56 @@ mod tests {
         }
     }
 
+    /// The statement that loads the list can be older than a COMMIT that has just
+    /// cleared it.
+    #[test]
+    fn a_list_loaded_by_an_older_statement_has_the_committed_messages() {
+        use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let mut wrong = Vec::new();
+        for kind in ["WORK", "FANOUT"] {
+            for durability in ["DURABLE", "VOLATILE"] {
+                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+                let run = |connection: u64, sql: &str| {
+                    set_current_connection_id(connection);
+                    let result = rt.execute_query(sql);
+                    clear_current_connection_id();
+                    result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+                };
+                run(
+                    2,
+                    &format!("CREATE QUEUE q {kind} LEASE_DURABILITY {durability}"),
+                );
+                run(2, "QUEUE GROUP CREATE q g");
+                run(2, "QUEUE PUSH q 'one'");
+                run(1, "BEGIN");
+                run(1, "QUEUE PUSH q 'two'");
+                let manager = rt.snapshot_manager();
+                let (snapshot, _retention) = manager.fresh_retained_snapshot();
+                run(1, "COMMIT");
+                {
+                    let _older = CurrentSnapshotGuard::install(SnapshotContext {
+                        branch: None,
+                        snapshot,
+                        manager,
+                        own_xids: Default::default(),
+                        requires_index_fallback: true,
+                        hidden_writers_only: false,
+                        serializable_reader: None,
+                    });
+                    let ps = PrimaryQueueStore::new(rt.clone());
+                    ps.ensure_ready_seeded("q");
+                    ps.ensure_volatile_seeded("q");
+                }
+                let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+                if read.result.records.len() != 2 {
+                    wrong.push(format!("{kind} {durability}: {:?}", read.result.records));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn fanout_volatile_multi_group_concurrent_drain_zero_loss_zero_dups() {
         use std::collections::HashSet;

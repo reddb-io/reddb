@@ -2310,6 +2310,8 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+#[cfg(test)]
+mod queue_progress_tests;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
