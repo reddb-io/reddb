@@ -6513,6 +6513,70 @@ mod tests {
     }
 
     #[test]
+    fn b610_reclaiming_a_rolled_back_insert_keeps_its_neighbour_searchable() {
+        for checkpoint_first in [false, true] {
+            let (_directory, mut runtime, _options) = numbers(0);
+            // Advance the real collector ourselves, on either side of the checkpoint.
+            drop(runtime.background_tasks.take());
+            runtime.flush().expect("empty checkpoint");
+            add_numbers(&runtime, 0..1000);
+            let manager = runtime
+                .db()
+                .store()
+                .get_collection("numbers")
+                .expect("numbers");
+            let snapshots = runtime.snapshot_manager();
+            run_all(
+                &runtime,
+                B783,
+                &["BEGIN", "INSERT INTO numbers (id, v) VALUES (2000, 12)"],
+            );
+            let mut inserted = None;
+            manager.for_each_entity(|row| {
+                if snapshots.is_active(row.xmin) {
+                    assert!(inserted.replace(row.id).is_none());
+                }
+                true
+            });
+            let inserted = inserted.expect("the uncommitted insert");
+            let present = || {
+                manager
+                    .try_get(inserted, usize::MAX)
+                    .expect("read row")
+                    .is_some()
+            };
+            let check = |when: &str| {
+                assert_eq!(pairs(&runtime, "v BETWEEN 12 AND 12"), [(12, 12)], "{when}");
+                assert_eq!(
+                    named(&runtime, &v_between(12, 12)),
+                    (Some(1), Some(1)),
+                    "{when}, checkpoint first = {checkpoint_first}"
+                );
+            };
+            run_all(&runtime, B783, &["ROLLBACK"]);
+            assert!(present(), "reclamation has not run");
+            check("after rollback");
+            if checkpoint_first {
+                runtime.flush().expect("checkpoint before reclamation");
+                assert!(present(), "the checkpoint deferred the aborted row");
+                check("after checkpoint");
+            }
+            for _ in 0..64 {
+                runtime.try_reclaim_history_tick();
+                if !present() {
+                    break;
+                }
+            }
+            assert!(!present(), "the aborted row survived collection");
+            check("after reclamation");
+            if !checkpoint_first {
+                runtime.flush().expect("checkpoint after reclamation");
+                check("after checkpoint");
+            }
+        }
+    }
+
+    #[test]
     fn b783_an_ended_transaction_leaves_no_index_entry_of_a_dead_row() {
         for (case, statements, changes) in B783_ENDED {
             let (_directory, runtime, options) = b783_numbers();
