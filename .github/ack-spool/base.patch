@@ -1,0 +1,466 @@
+diff --git a/crates/reddb-server/src/runtime/transactional_replication.rs b/crates/reddb-server/src/runtime/transactional_replication.rs
+--- a/crates/reddb-server/src/runtime/transactional_replication.rs
++++ b/crates/reddb-server/src/runtime/transactional_replication.rs
+@@ -3829,0 +3830,400 @@
++    // Exercise the primary's actual logical spool and the Replica-mode applier.
++    fn compare_fanout_ack_spool(reverse: bool, third: &str, split: bool, fail: bool) {
++        use crate::runtime::impl_queue::{row_text, row_u64};
++        use crate::runtime::primary_queue_store::PrimaryQueueStore;
++        use crate::runtime::queue_storage_index::META_COLLECTION;
++        use reddb_types::Value;
++        const Q: &str = "fifo_acks";
++        const ACK: &str = "queue_acked_lc";
++        const OFFSET: &str = "queue_group_offset_lc";
++        const PENDING: &str = "queue_pending_lc";
++        type Row = (u64, String, String, Option<u64>, Option<u64>, Option<u64>);
++        fn rows(rt: &RedDBRuntime) -> Vec<Row> {
++            let mut result =
++                crate::runtime::vcs_queue::metadata_rows(rt.db().store().as_ref(), |r| {
++                    row_text(r, "queue").as_deref() == Some(Q)
++                        && matches!(row_text(r, "kind").as_deref(), Some(ACK | OFFSET | PENDING))
++                })
++                .unwrap()
++                .into_iter()
++                .map(|(eid, r)| {
++                    (
++                        eid.raw(),
++                        row_text(&r, "group").unwrap(),
++                        row_text(&r, "kind").unwrap(),
++                        row_u64(&r, "message_id"),
++                        row_u64(&r, "committed_position"),
++                        row_u64(&r, "committed_message_id"),
++                    )
++                })
++                .collect::<Vec<_>>();
++            result.sort_unstable();
++            result
++        }
++        fn collect(record: &ChangeRecord, out: &mut Vec<(u64, bool)>) {
++            if record.operation == ChangeOperation::Transaction {
++                for bytes in record
++                    .refresh_records
++                    .as_ref()
++                    .expect("transaction members")
++                {
++                    collect(&ChangeRecord::decode(bytes).unwrap(), out);
++                }
++            } else if record.collection == META_COLLECTION {
++                assert!(matches!(
++                    record.operation,
++                    ChangeOperation::Insert | ChangeOperation::Delete
++                ));
++                out.push((
++                    record.entity_id,
++                    record.operation == ChangeOperation::Insert,
++                ));
++            }
++        }
++        fn replay(
++            primary_rt: &RedDBRuntime,
++            replica_rt: &RedDBRuntime,
++            since: u64,
++        ) -> (u64, Vec<ChangeRecord>) {
++            let primary = primary_rt.primary_replication().unwrap();
++            primary.sync_durable_projections().unwrap();
++            let entries = primary
++                .logical_wal_spool
++                .as_ref()
++                .unwrap()
++                .read_since(since, 1000)
++                .unwrap();
++            let thread = std::thread::current();
++            let case = thread.name().unwrap().rsplit("::").next().unwrap();
++            let path =
++                std::path::PathBuf::from(std::env::var_os("ACK_SPOOL_DIR").unwrap()).join(case);
++            std::fs::create_dir_all(&path).unwrap();
++            let mut decoded = Vec::new();
++            let mut end = since;
++            for (lsn, bytes) in &entries {
++                std::fs::write(path.join(format!("{lsn}.bin")), &bytes[..]).unwrap();
++            }
++            for (lsn, bytes) in entries {
++                let record = ChangeRecord::decode(&bytes).unwrap();
++                let mut events = Vec::new();
++                collect(&record, &mut events);
++                println!("ACK_EMITTED case={case} since={since} lsn={lsn} bytes={} op={:?} collection={} id={} meta={events:?}",bytes.len(),record.operation,record.collection,record.entity_id);
++                let applied = crate::replication::logical::LogicalChangeApplier::apply_record(
++                    &replica_rt.db(),
++                    &record,
++                    crate::replication::logical::ApplyMode::Replica,
++                );
++                println!("ACK_APPLIED case={case} since={since} lsn={lsn} ok={} meta={events:?} state={:?}",applied.is_ok(),rows(replica_rt));
++                applied.expect("apply exact spool entry");
++                end = lsn;
++                decoded.push(record);
++            }
++            (end, decoded)
++        }
++        fn read(rt: &RedDBRuntime, group: &str) -> Vec<(String, String, String)> {
++            let res = rt
++                .execute_query(&format!(
++                    "QUEUE READ fifo_acks GROUP {group} CONSUMER consumer1 COUNT 4"
++                ))
++                .unwrap();
++            res.result
++                .records
++                .iter()
++                .map(|r| {
++                    let text = |key: &str| match r.get(key) {
++                        Some(Value::Text(x)) => x.to_string(),
++                        x => panic!("{key} {x:?}"),
++                    };
++                    (text("message_id"), text("payload"), text("delivery_id"))
++                })
++                .collect()
++        }
++        let dir = tempfile::tempdir().unwrap();
++        let pp = dir.path().join("primary.rdb");
++        let rp = dir.path().join("replica.rdb");
++        let mut opts = RedDBOptions::persistent(&pp)
++            .with_storage_profile(
++                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
++            )
++            .unwrap()
++            .with_replication(crate::replication::ReplicationConfig::primary());
++        if split {
++            opts = opts.with_group_commit_max_wal_bytes(1);
++        }
++        let primary = RedDBRuntime::with_options(opts).unwrap();
++        let replica = b91_open_replica(&rp);
++        primary
++            .execute_query(
++                "CREATE QUEUE fifo_acks FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++            )
++            .unwrap();
++        for group in ["g1", "g2", "g_hold", "g_audit"] {
++            primary
++                .execute_query(&format!("QUEUE GROUP CREATE fifo_acks {group}"))
++                .unwrap();
++        }
++        primary
++            .execute_query("QUEUE PUSH fifo_acks BATCH ('first','second','third')")
++            .unwrap();
++        let data = read(&primary, "g1");
++        assert_eq!(data.len(), 3);
++        let ids = data
++            .iter()
++            .map(|r| r.0.parse::<u64>().unwrap())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            data.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
++            ["first", "second", "third"]
++        );
++        let other = read(&primary, "g2");
++        let hold = read(&primary, "g_hold");
++        for group in [&other, &hold] {
++            assert_eq!(group.len(), 3);
++            assert!(group
++                .iter()
++                .zip(&data)
++                .all(|(a, b)| a.0 == b.0 && a.1 == b.1));
++        }
++        // This group owns one committed offset and two outstanding leases.
++        PrimaryQueueStore::new(primary.clone())
++            .ack_volatile_fanout_batch(Q, "g_hold", &[ids[0]])
++            .unwrap();
++        let lease_ok = |rt: &RedDBRuntime| {
++            let now = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos() as u64;
++            hold[1..].iter().all(|r| {
++                rt.queue_hot_index()
++                    .volatile()
++                    .fanout_resolve_delivery(Q, &r.2, now)
++                    .is_some_and(|l| l.group == "g_hold" && l.message_id.to_string() == r.0)
++            })
++        };
++        assert!(lease_ok(&primary));
++        println!("ACK_START reverse={reverse} third={third} split={split} fail={fail} ids={ids:?} hold_live=true");
++        let (cursor, _) = replay(&primary, &replica, 0);
++        let before = rows(&primary);
++        println!("ACK_SEED primary={before:?} replica={:?}", rows(&replica));
++        assert_eq!(before, rows(&replica));
++        assert_eq!(before.len(), 1);
++        let i = usize::from(reverse);
++        let mut commands = vec![("g1", i), ("g1", 1 - i)];
++        match third {
++            "same" => commands.push(("g1", 2)),
++            "other" => commands.push(("g2", 0)),
++            "none" => (),
++            _ => unreachable!(),
++        }
++        let writers = commands
++            .iter()
++            .map(|&(group, n)| {
++                let ps = PrimaryQueueStore::new(primary.clone());
++                let id = ids[n];
++                move || {
++                    ps.ack_volatile_fanout_batch(Q, group, &[id])
++                        .map_err(|err| err.to_string())
++                }
++            })
++            .collect::<Vec<_>>();
++        let (replies, widths) = primary.db().store().test_fifo_acks(writers, fail);
++        let hold_live = lease_ok(&primary);
++        let persisted = rows(&primary);
++        println!("ACK_WRITERS reverse={reverse} third={third} split={split} fail={fail} widths={widths:?} replies={replies:?} hold_live={hold_live} primary={persisted:?}");
++        let (end, records) = replay(&primary, &replica, cursor);
++        let mut changes = Vec::new();
++        for record in &records {
++            collect(record, &mut changes);
++        }
++        let copied = rows(&replica);
++        let mut expected_changes = persisted
++            .iter()
++            .filter(|r| !before.contains(r))
++            .map(|r| (r.0, true))
++            .chain(
++                before
++                    .iter()
++                    .filter(|r| !persisted.contains(r))
++                    .map(|r| (r.0, false)),
++            )
++            .collect::<Vec<_>>();
++        expected_changes.sort_unstable();
++        let mut actual = changes.clone();
++        actual.sort_unstable();
++        println!("ACK_SPOOL reverse={reverse} third={third} split={split} fail={fail} commands={commands:?} widths={widths:?} replies={replies:?} hold_live={hold_live} lsn={cursor}..{end} emitted={changes:?} expected={expected_changes:?} primary={persisted:?} replica={copied:?}");
++        let propagated = third != "none" && replies[2].is_err();
++        let mut cold_meta_ok = true;
++        primary.checkpoint().unwrap();
++        replica.checkpoint().unwrap();
++        drop(primary);
++        drop(replica);
++        let mut delivery_ok = true;
++        let minimal = fail
++            || (persisted.iter().filter(|r| r.1 == "g1").count() == 1
++                && persisted.iter().any(|r| {
++                    r.1 == "g1"
++                        && r.2 == OFFSET
++                        && r.5 == Some(ids[if third == "same" { 2 } else { 1 }])
++                }));
++        println!(
++            "ACK_CLEAN reverse={reverse} third={third} split={split} fail={fail} minimal={minimal}"
++        );
++        for (role, rt) in [
++            ("primary", b91_open_primary(&pp)),
++            ("replica", b91_open_replica(&rp)),
++        ] {
++            let cold = rows(&rt);
++            cold_meta_ok &= cold == persisted;
++            println!("ACK_REOPEN role={role} rows={cold:?}");
++            for group in ["g1", "g2", "g_hold", "g_audit"] {
++                let expected = data
++                    .iter()
++                    .enumerate()
++                    .filter(|(n, _)| {
++                        !(group == "g_hold" && *n == 0
++                            || commands.iter().zip(&replies).any(|(&(g, index), reply)| {
++                                g == group && index == *n && reply.is_ok()
++                            }))
++                    })
++                    .map(|(_, r)| (r.0.clone(), r.1.clone()))
++                    .collect::<Vec<_>>();
++                let actual = read(&rt, group)
++                    .into_iter()
++                    .map(|(id, value, _)| (id, value))
++                    .collect::<Vec<_>>();
++                println!(
++                    "ACK_READ role={role} group={group} actual={actual:?} expected={expected:?}"
++                );
++                delivery_ok &= actual == expected;
++            }
++        }
++        println!("ACK_RESULT reverse={reverse} third={third} split={split} fail={fail} propagation={propagated} hold_live={hold_live} durable_delivery_ok={delivery_ok} cold_meta_ok={cold_meta_ok}");
++        assert_eq!(replies.len(), commands.len());
++        assert!(replies[0].is_ok());
++        assert_eq!(replies[1].is_err(), fail);
++        if fail {
++            assert!(replies[1]
++                .as_ref()
++                .unwrap_err()
++                .contains("injected row publication failure"));
++        }
++        let expected_widths = if split {
++            vec![1; commands.len() - usize::from(propagated)]
++        } else {
++            vec![commands.len()]
++        };
++        assert_eq!(widths, expected_widths);
++        assert_eq!(
++            actual, expected_changes,
++            "spool disagrees with the net durable ACK writes"
++        );
++        assert_eq!(persisted, copied, "replica metadata");
++        assert!(persisted.contains(&before[0]), "unrelated offset changed");
++        assert!(persisted.iter().all(|r| r.2 != PENDING));
++        if fail {
++            let kept = persisted.iter().filter(|r| r.1 == "g1").collect::<Vec<_>>();
++            assert_eq!(kept.len(), 1);
++            if reverse {
++                assert_eq!((&*kept[0].2, kept[0].3), (ACK, Some(ids[1])));
++            } else {
++                assert_eq!((&*kept[0].2, kept[0].5), (OFFSET, Some(ids[0])));
++            }
++            assert!(changes.contains(&(kept[0].0, true)));
++        }
++        assert!(cold_meta_ok, "cold metadata mismatch");
++        assert!(delivery_ok, "durable delivery mismatch");
++        assert!(hold_live, "unrelated volatile lease was invalidated");
++        assert!(!propagated, "third writer received the prior flush error");
++        assert!(minimal, "superseded metadata remains");
++    }
++
++    #[test]
++    fn fanout_spool_forward_grouped_third_none() {
++        compare_fanout_ack_spool(false, "none", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_grouped_third_same() {
++        compare_fanout_ack_spool(false, "same", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_grouped_third_other() {
++        compare_fanout_ack_spool(false, "other", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_third_none() {
++        compare_fanout_ack_spool(false, "none", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_third_same() {
++        compare_fanout_ack_spool(false, "same", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_third_other() {
++        compare_fanout_ack_spool(false, "other", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_fail_third_none() {
++        compare_fanout_ack_spool(false, "none", true, true);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_fail_third_same() {
++        compare_fanout_ack_spool(false, "same", true, true);
++    }
++
++    #[test]
++    fn fanout_spool_forward_split_fail_third_other() {
++        compare_fanout_ack_spool(false, "other", true, true);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_grouped_third_none() {
++        compare_fanout_ack_spool(true, "none", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_grouped_third_same() {
++        compare_fanout_ack_spool(true, "same", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_grouped_third_other() {
++        compare_fanout_ack_spool(true, "other", false, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_third_none() {
++        compare_fanout_ack_spool(true, "none", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_third_same() {
++        compare_fanout_ack_spool(true, "same", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_third_other() {
++        compare_fanout_ack_spool(true, "other", true, false);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_fail_third_none() {
++        compare_fanout_ack_spool(true, "none", true, true);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_fail_third_same() {
++        compare_fanout_ack_spool(true, "same", true, true);
++    }
++
++    #[test]
++    fn fanout_spool_reverse_split_fail_third_other() {
++        compare_fanout_ack_spool(true, "other", true, true);
++    }
++
+diff --git a/crates/reddb-server/src/storage/unified/store/row_publication.rs b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+--- a/crates/reddb-server/src/storage/unified/store/row_publication.rs
++++ b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+@@ -62,0 +63,2 @@
++    #[cfg(test)]
++    test_ack_flush: parking_lot::Mutex<Option<(bool, Vec<usize>)>>,
+@@ -215,0 +218,40 @@
++    }
++
++    // Hold leader election until all real writers are queued in the requested order.
++    #[cfg(test)]
++    pub(crate) fn test_fifo_acks<T: Send, F: FnOnce() -> T + Send>(
++        &self,
++        writers: Vec<F>,
++        fail_second: bool,
++    ) -> (Vec<T>, Vec<usize>) {
++        let queue = &self.row_publications;
++        *queue.test_ack_flush.lock() = Some((fail_second, Vec::new()));
++        let results = std::thread::scope(|scope| {
++            let mut state = queue.state.lock();
++            assert!(!state.active && state.requests.is_empty());
++            state.active = true;
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
++            let count = writers.len();
++            let mut handles = Vec::new();
++            for writer in writers {
++                handles.push(scope.spawn(writer));
++                while state.requests.len() < handles.len() && std::time::Instant::now() < deadline {
++                    queue.changed.wait_until(&mut state, deadline);
++                }
++                if state.requests.len() != handles.len() {
++                    break;
++                }
++            }
++            let observed = state.requests.len();
++            state.active = false;
++            queue.changed.notify_all();
++            drop(state);
++            let replies = handles
++                .into_iter()
++                .map(|h| h.join().unwrap())
++                .collect::<Vec<_>>();
++            assert_eq!(observed, count, "unexpected FIFO membership");
++            replies
++        });
++        let (_, widths) = queue.test_ack_flush.lock().take().unwrap();
++        (results, widths)
+@@ -401,0 +444,14 @@
++        #[cfg(test)]
++        if rows.iter().any(|row| {
++            row.inserts
++                .iter()
++                .any(|(name, _, _)| name == "red.queue.meta")
++        }) {
++            if let Some((fail, widths)) = self.row_publications.test_ack_flush.lock().as_mut() {
++                widths.push(rows.len());
++                if *fail && widths.len() == 2 {
++                    self.test_fail_deferred_wal_append
++                        .store(true, Ordering::Release);
++                }
++            }
++        }
