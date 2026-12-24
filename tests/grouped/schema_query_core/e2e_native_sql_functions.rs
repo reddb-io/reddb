@@ -307,6 +307,58 @@ impl Drop for ContextGuard {
     }
 }
 
+/// Without parentheses these names read every collection, and the answer had one
+/// row for each stored record.
+#[test]
+fn session_names_without_parentheses_return_one_value() {
+    let _guard = ContextGuard;
+    clear_current_tenant();
+    clear_current_auth_identity();
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE people (id INTEGER, user TEXT)");
+    exec(
+        &rt,
+        "INSERT INTO people (id, user) VALUES (1, 'bob'), (2, 'eve'), (3, 'mallory')",
+    );
+    exec(
+        &rt,
+        "INSERT INTO notes DOCUMENT VALUES ({\"user\": \"trent\"})",
+    );
+    exec(&rt, "SET TENANT 'globex'");
+    set_current_auth_identity("alice".to_string(), Role::Read);
+    for (name, expected) in [
+        ("CURRENT_USER", "alice"),
+        ("current_user", "alice"),
+        ("SESSION_USER", "alice"),
+        ("USER", "alice"),
+        ("CURRENT_ROLE", "read"),
+        ("CURRENT_TENANT", "globex"),
+        ("UPPER(CURRENT_USER)", "ALICE"),
+    ] {
+        assert_eq!(
+            scalar(&rt, &format!("SELECT {name} AS value")),
+            Value::text(expected),
+            "{name}"
+        );
+    }
+    let both = exec(&rt, "SELECT CURRENT_USER, current_role");
+    assert_eq!(both.result.columns, ["CURRENT_USER", "current_role"]);
+    assert_eq!(both.result.records.len(), 1);
+    let user = exec(&rt, "SELECT user");
+    assert_eq!(user.result.columns, ["user"]);
+    assert_eq!(user.result.records.len(), 1);
+
+    // With a source it is the column.
+    assert_eq!(
+        scalar(&rt, "SELECT user AS value FROM people WHERE id = 2"),
+        Value::text("eve")
+    );
+    assert_eq!(
+        scalar(&rt, "SELECT id AS value FROM people WHERE user = 'bob'"),
+        Value::Integer(1)
+    );
+}
+
 #[test]
 fn volatile_session_and_password_functions_use_runtime_context() {
     let _guard = ContextGuard;
