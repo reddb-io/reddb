@@ -1507,13 +1507,22 @@ mod tests {
         let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
         drop(update);
         assert_eq!(new.join().expect("thread").expect("INSERT"), 1, "{when}");
-        assert!(in_between, "{when}: the INSERT waited for the UPDATE");
+        // An `INSERT` that leaves out a column locks the table.
+        let left_out = matches!(since, Since::NewColumn { named: false });
+        assert!(
+            in_between || left_out,
+            "{when}: the INSERT waited for the UPDATE"
+        );
         let check = |runtime: &RedDBRuntime| {
             for n in [3, 7, 20] {
                 assert!(insert(runtime, n).is_err(), "{when}: key {n} again");
             }
             let all = values(runtime, "SELECT name FROM named", "name");
             assert_eq!(all.len(), 21, "{when}");
+            if named {
+                let new = "SELECT name FROM named WHERE extra = 'x'";
+                assert_eq!(values(runtime, new, "name").len(), 1, "{when}");
+            }
         };
         check(&runtime);
         drop(lock);
