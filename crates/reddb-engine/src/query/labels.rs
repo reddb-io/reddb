@@ -47,7 +47,7 @@ fn projection_operator_symbol(name: &str) -> Option<&'static str> {
         "MUL" => Some("*"),
         "DIV" => Some("/"),
         "MOD" => Some("%"),
-        "CONCAT" => Some("||"),
+        "CONCAT" | "||" => Some("||"),
         _ => None,
     }
 }

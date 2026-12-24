@@ -299,14 +299,14 @@ You can read and write configuration directly from the query engine:
 ```sql
 -- Set a config value
 SET CONFIG ai.inference.provider = 'groq';
-SET CONFIG storage.hnsw.ef_search = 100;
+SET CONFIG control_events.retention = '30d';
 
 -- Show all config
 SHOW CONFIG
 
 -- Show config subtree
 SHOW CONFIG ai
-SHOW CONFIG storage.hnsw
+SHOW CONFIG ai.providers
 ```
 
 ### Individual Key API
@@ -431,9 +431,6 @@ silently re-routes to a different provider.
 | `ai.providers.{provider}.models.embeddings` | provider default | Embeddings model for that provider |
 | `ai.providers.{provider}.tokens.{alias}.secret_ref` | — | Optional reference to `red.secret.ai.providers.{provider}.tokens.{alias}` |
 | `ai.max_embedding_inputs` | `256` | Max inputs per embedding batch |
-| `ai.max_prompt_batch` | `256` | Max prompts per batch |
-| `ai.timeout.connect_secs` | `10` | API connection timeout |
-| `ai.timeout.read_secs` | `90` | API read timeout |
 
 `auto_enrich` uses the configured inference provider and runs after successful
 collection DDL. It needs an inference credential; it never requires an embeddings
@@ -446,43 +443,6 @@ For a container environment override, set
 > **Clean break (ADR 0068 §5):** the per-credential base-URL shape
 > `ai.{provider}.{alias}.base_url` was removed. Use
 > `ai.providers.{provider}.base_url` instead.
-
-### Server (`server.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `server.max_scan_limit` | `1000` | Max rows in a single scan |
-| `server.max_body_size` | `1048576` | Max HTTP body size (1 MB) |
-| `server.read_timeout_ms` | `5000` | HTTP read timeout |
-| `server.write_timeout_ms` | `5000` | HTTP write timeout |
-
-### Storage (`storage.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `storage.page_size` | `4096` | Page size in bytes |
-| `storage.page_cache_capacity` | `100000` | Page cache capacity |
-| `storage.auto_checkpoint_pages` | `1000` | Checkpoint after N dirty pages |
-| `storage.snapshot_retention` | `16` | Snapshots to keep |
-| `storage.segment.max_entities` | `100000` | Entities per segment before sealing |
-| `storage.segment.compression_level` | `6` | Compression level (0-9) |
-| `storage.hnsw.m` | `16` | HNSW max connections per node |
-| `storage.hnsw.ef_search` | `50` | HNSW query-time candidate list |
-| `storage.ivf.n_lists` | `100` | IVF Voronoi cells |
-| `storage.ivf.n_probes` | `10` | IVF cells to probe |
-| `storage.bm25.k1` | `1.2` | BM25 TF saturation |
-| `storage.bm25.b` | `0.75` | BM25 length normalization |
-
-### Search & RAG (`search.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `search.rag.max_total_chunks` | `25` | Context chunks for LLM |
-| `search.rag.similarity_threshold` | `0.8` | Vector similarity threshold |
-| `search.rag.graph_depth` | `2` | Graph traversal depth |
-| `search.fusion.vector_weight` | `0.5` | Vector weight in hybrid search |
-| `search.fusion.graph_weight` | `0.3` | Graph weight in hybrid search |
-| `search.fusion.dedup_threshold` | `0.85` | Deduplication similarity |
 
 ### Auth (`auth.*`)
 
@@ -574,31 +534,27 @@ They only work for a database in a single file without a vault. Set `backup.enab
 | `wal.archive.enabled` | `false` | Not used |
 | `wal.archive.retention_hours` | `168` | Not used yet |
 | `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
-| `cdc.enabled` | `true` | Enable change data capture |
-| `cdc.buffer_size` | `100000` | CDC event buffer capacity |
 
-### Query Engine (`query.*`)
+### Settings without an effect
 
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `query.connection_pool.max_connections` | `64` | Max connections |
-| `query.connection_pool.max_idle` | `16` | Max idle connections |
-| `query.max_recursion_depth` | `1000` | Max CTE recursion depth |
+The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them
+(checked in the code of v1.62.26). `SET CONFIG` answers with success and changes nothing.
+
+| Settings | What to use instead |
+|:----|:------------|
+| `server.max_scan_limit`, `server.max_body_size`, `server.read_timeout_ms`, `server.write_timeout_ms` | For long requests, `--http-handler-timeout-ms` of `red server` |
+| `storage.hnsw.*`, `storage.ivf.*` | `MODE EXACT` or `MODE APPROXIMATE` in [`VECTOR SEARCH`](../guides/vector-search.md) |
+| `storage.page_size`, `storage.page_cache_capacity`, `storage.auto_checkpoint_pages`, `storage.snapshot_retention`, `storage.segment.*`, `storage.bm25.*` | — |
+| `search.rag.*`, `search.fusion.*` | `LIMIT` and `DEPTH` in `ASK` and `SEARCH CONTEXT` |
+| `query.connection_pool.*`, `query.max_recursion_depth` | — |
+| `ai.max_prompt_batch`, `ai.timeout.*` | — |
+| `cdc.enabled`, `cdc.buffer_size` | — |
 
 ## Performance Tuning
 
-The keys most relevant to query performance are spread across the storage and query sections above. Here they are in one place for quick reference:
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `storage.hnsw.ef_search` | `50` | HNSW query-time precision (higher = more accurate, slower) |
-| `storage.hnsw.m` | `16` | HNSW max connections (higher = better recall, more memory) |
-| `storage.segment.max_entities` | `100000` | Entities per segment before sealing |
-| `query.connection_pool.max_connections` | `64` | Max concurrent query connections |
-
 ### Automatic Optimizations
 
-The following caches and runtime behaviors are enabled by default and require no configuration. They adapt automatically to workload and hardware.
+These caches and runtime behaviors are on by default and need no configuration.
 
 | Feature | Default | Description |
 |:--------|:--------|:------------|

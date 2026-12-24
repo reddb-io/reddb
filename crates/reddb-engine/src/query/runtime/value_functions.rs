@@ -162,7 +162,8 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             };
             Some(Value::text(trim_text(text, chars, false, true)))
         }
-        "CONCAT" => Some(Value::text(
+        "||" if args.iter().any(Value::is_null) => Some(Value::Null),
+        "||" | "CONCAT" => Some(Value::text(
             args.iter()
                 .filter(|value| !matches!(value, Value::Null))
                 .map(Value::plain_text)

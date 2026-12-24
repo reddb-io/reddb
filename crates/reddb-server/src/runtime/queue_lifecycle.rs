@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::queue_telemetry::QueueTelemetryCounters;
 use crate::storage::queue::lifecycle::{
-    DeliveryId, DlqTarget, MessageId, PendingDeliveryView, QueueSide, QueueStore, QueueStoreError,
-    QueueTxn, Result,
+    BumpedAttempt, DeliveryId, DlqTarget, MessageId, PendingDeliveryView, QueueSide, QueueStore,
+    QueueStoreError, QueueTxn, Result,
 };
 use crate::storage::queue::mode::QueueMode;
 use reddb_types::Value;
@@ -174,75 +174,22 @@ impl<S: QueueStore> QueueLifecycle<S> {
         group: &str,
         count: usize,
     ) -> Result<Vec<Delivery>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let now = self.clock.now();
-        // Lazy reclaim: release any pending row whose lock deadline has
-        // already passed before we scan for available messages. No
-        // sweeper, no timer — every deliver pays its own reclaim cost.
-        // Developer signal only — high-volume routine event, not
-        // paging-grade (slice 10 of issue #527).
-        tracing::debug!(
-            target: "reddb::queue_lifecycle",
-            queue = queue,
-            group = group,
-            "queue lock reclaim sweep"
-        );
-        self.store.reclaim_expired(txn, queue, now)?;
-        let available = match self.config.mode {
-            QueueMode::Work => self.store.available_messages(queue, QueueSide::Left),
-            QueueMode::Fanout => {
-                self.store
-                    .available_messages_for_group(queue, group, QueueSide::Left)
-            }
-        };
-        let mut out = Vec::with_capacity(count.min(available.len()));
-        for message_id in available {
-            if out.len() >= count {
-                break;
-            }
-            if !self.store.admits(queue, message_id)
-                || self.ordering_key_blocked(queue, group, message_id)
-            {
-                continue;
-            }
-            let deadline = now + self.config.lock_duration;
-            let delivery_id = self
-                .store
-                .mark_pending(txn, queue, message_id, group, "", deadline)?;
-            let payload = self
-                .store
-                .read_message(queue, message_id)
-                .ok_or_else(|| QueueStoreError::UnknownQueue(queue.to_string()))?;
-            out.push(Delivery {
-                delivery_id,
-                payload,
-            });
-        }
-        if !out.is_empty() {
-            if let Some(telemetry) = self.telemetry.as_ref() {
-                telemetry.record_delivered(
-                    queue,
-                    group,
-                    self.config.mode.as_str(),
-                    out.len() as u64,
-                );
-            }
-        }
-        Ok(out)
+        let delivered = self.group_read(txn, queue, group, "", count)?;
+        Ok(delivered
+            .into_iter()
+            .map(|message| Delivery {
+                delivery_id: message.delivery_id,
+                payload: message.payload,
+            })
+            .collect())
     }
 
     /// Reserve up to `count` available messages for `(group, consumer)`,
     /// bump each one's `delivery_count`, and return the legacy `GROUP READ`
     /// projection (`message_id, delivery_id, payload, consumer, delivery_count`).
     ///
-    /// This is the delivering counterpart to [`deliver`]: same
-    /// lazy-reclaim-then-reserve flow, but it additionally increments the
-    /// per-message attempt counter (WORK) and surfaces the entity
-    /// `message_id`, opaque `delivery_id`, echoed `consumer`, and `delivery_count` columns
-    /// clients see today, so the eventual call-site flip preserves the
-    /// wire shape exactly. Matches the pre-lifecycle `QUEUE READ` shape:
+    /// Both this method and [`deliver`] count a WORK delivery here, at
+    /// reservation. A NACK must not consume another attempt.
     ///
     /// - WORK: `delivery_count` is the bumped attempt counter; FANOUT:
     ///   each delivery is the group's first, so `delivery_count` is always
@@ -421,7 +368,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
         let max_attempts = self
             .store
             .read_max_attempts(&pending.queue, pending.message_id);
-        let attempts = pending.attempts.saturating_add(1);
+        let attempts = self.deliveries(&pending);
         let outcome: RetirementOutcome;
         if attempts >= max_attempts {
             match &self.config.dlq_target {
@@ -442,23 +389,38 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 }
             }
         } else {
-            let bumped = self.store.bump_attempt(txn, delivery_id)?;
             if let Some(deadline) = retry_deadline {
+                // The message keeps its place until the delay is over. For
+                // FANOUT the end of a lease counts the delivery, so counting
+                // it here too would count it twice.
                 self.store.mark_pending(
                     txn,
-                    &bumped.queue,
-                    bumped.message_id,
-                    &bumped.group,
-                    &bumped.consumer,
+                    &pending.queue,
+                    pending.message_id,
+                    &pending.group,
+                    &pending.consumer,
                     deadline,
                 )?;
             } else {
+                if self.config.mode == QueueMode::Fanout {
+                    self.store.bump_attempt(txn, delivery_id)?;
+                }
                 self.store.release_pending(txn, delivery_id)?;
             }
             outcome = RetirementOutcome::Requeued;
             self.record(outcome.clone());
         }
         Ok(outcome)
+    }
+
+    /// How often the message of an open delivery was delivered, this time
+    /// included. WORK counts when it hands a message over. FANOUT counts when
+    /// a delivery ends without an ACK.
+    pub(crate) fn deliveries(&self, pending: &BumpedAttempt) -> u32 {
+        match self.config.mode {
+            QueueMode::Work => pending.attempts.max(1),
+            QueueMode::Fanout => pending.attempts.saturating_add(1),
+        }
     }
 
     /// Non-mutating peek — returns up to `count` available messages on
@@ -724,12 +686,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .lock()
             .expect("outcomes poisoned")
             .push(outcome);
-    }
-
-    fn ordering_key_blocked(&self, queue: &str, group: &str, message_id: MessageId) -> bool {
-        self.store
-            .read_ordering_key(queue, message_id)
-            .is_some_and(|key| self.store.ordering_key_in_flight(queue, group, &key))
     }
 
     #[cfg(test)]
@@ -1851,13 +1807,10 @@ mod tests {
 
     #[test]
     fn claim_that_exhausts_attempts_retires_delivery() {
-        // max_attempts=1: the first claim's bump_attempt pushes attempts
-        // to 1, which is NOT > max — so the claim succeeds. The second
-        // claim's bump pushes attempts to 2, which IS > max — so it
-        // routes through nack-style retirement (drop, since no DLQ).
+        // One initial delivery and one successful claim use both attempts.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
-        store.seed_max_attempts("q", 1, 1);
+        store.seed_max_attempts("q", 1, 2);
         let lc = lifecycle_with_clock(
             store,
             LifecycleConfig {
@@ -2158,7 +2111,7 @@ mod tests {
             },
             clock.clone(),
         );
-        // Deliver (no bump) then expire so the delivery is claimable.
+        // Expire the initial delivery. The new consumer gets delivery two.
         let _ = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
@@ -2179,7 +2132,7 @@ mod tests {
                 message_id: 1,
                 payload: Value::text("payload"),
                 consumer: "consumer-z".to_string(),
-                delivery_count: 1,
+                delivery_count: 2,
             },
         );
     }
@@ -2216,11 +2169,10 @@ mod tests {
 
     #[test]
     fn claim_delivering_skips_exhausted_delivery() {
-        // max=1: first claim bumps to 1 (returned); second claim bumps to
-        // 2 (> max) → retired (dropped), not returned.
+        // The initial delivery and the first claim consume the budget.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
-        store.seed_max_attempts("q", 1, 1);
+        store.seed_max_attempts("q", 1, 2);
         let lc = lifecycle_with_clock(
             store,
             LifecycleConfig {
@@ -2238,7 +2190,7 @@ mod tests {
             .claim_delivering("q", "cx", 100, &QueueTxn::new())
             .expect("claim-1");
         assert_eq!(c1.len(), 1);
-        assert_eq!(c1[0].delivery_count, 1);
+        assert_eq!(c1[0].delivery_count, 2);
 
         clock.advance(Duration::from_millis(500));
         let c2 = lc

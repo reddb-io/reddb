@@ -150,8 +150,13 @@ impl ParseError {
 
     /// Token budget exceeded during parsing.
     pub fn token_limit(limit_name: &'static str, value: usize, position: Position) -> Self {
+        let advice = match limit_name {
+            "max_values_cells" => "split the VALUES rows into several statements",
+            "max_extra_in_tokens" => "shorten the IN lists or use a subquery",
+            _ => "split the statement, or send long vectors as parameters",
+        };
         Self {
-            message: format!("parser token limit exceeded ({} = {})", limit_name, value),
+            message: format!("parser token limit exceeded ({limit_name} = {value}): {advice}"),
             position,
             expected: Vec::new(),
             kind: ParseErrorKind::TokenLimit { limit_name, value },

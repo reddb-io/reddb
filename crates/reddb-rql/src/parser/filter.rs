@@ -435,11 +435,13 @@ impl<'a> Parser<'a> {
         if self.peek() == &Token::RParen {
             return Ok(values);
         }
+        let words = self.tokens_consumed;
         loop {
             values.push(self.parse_filter_operand_expr()?);
             if !self.consume(&Token::Comma)? {
                 break;
             }
+            self.next_in_item(words)?;
         }
         Ok(values)
     }

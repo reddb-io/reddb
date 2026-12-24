@@ -14,8 +14,11 @@ const restLab = Boolean(document.querySelector('[data-rest-lab]'))
 const restName = 'reddb-docs-rest-lab'
 const selectionKey = restLab ? 'reddb-docs-rest-selected' : 'reddb-docs-selected-database'
 const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
+// Only open personal files by explicit selection. Include the former SDK demo's SQL files.
+const personalName = /^(reddb-docs-local-[0-9a-f-]{36}|reddb-browser-sql-playground-v1|reddb-browser-restored-[0-9a-f-]{36})$/
 let database: Database | undefined
 let scalar: Runtime | undefined
+let memory: Database | undefined
 let selected = ''
 try {
   const saved = sessionStorage.getItem(selectionKey) ?? ''
@@ -33,7 +36,7 @@ function remember(name: string) {
 }
 
 function allowedFile(name: string) {
-  return docsName.test(name) || (restLab && name === restName)
+  return docsName.test(name) || personalName.test(name) || (restLab && name === restName)
 }
 
 function offlineLab() {
@@ -113,7 +116,7 @@ export async function askCloud(question: string) {
 }
 
 async function prepareFile(db: Database, name: string, report?: Progress) {
-  if (name === restName) return
+  if (name === restName || personalName.test(name)) return
   const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
   const hadPrices = names.has('flight_prices')
   if (hadPrices) await migrateFareSeries(db, names)
@@ -206,7 +209,7 @@ async function openExample(report?: Progress, create = false) {
   const names = await files()
   if (selected && !names.includes(selected)) remember('')
   if (restLab && !selected) return prepareExample(await openFile(restName), restName, report)
-  const candidates = selected ? [selected] : names
+  const candidates = selected ? [selected] : names.filter(name => !personalName.test(name))
   let busyFile = false
   for (const name of candidates) {
     report?.('Connecting to your local database…')
@@ -333,6 +336,20 @@ export async function selectFile(name: string) {
   if (selected !== name || !database) await useFile(await openFile(name), name)
 }
 
+export async function createEmpty() {
+  const name = 'reddb-docs-local-' + crypto.randomUUID()
+  const db = await openEmbedded({ name, create: true, worker: databaseWorker(), allowProviderRequests: false })
+  await useFile(db, name)
+}
+
+export async function closeFile() {
+  await pendingFare
+  await database?.close()
+  database = undefined
+  stopRest()
+  remember('')
+}
+
 export async function backup() {
   return (await connect()).exportBackup()
 }
@@ -368,21 +385,28 @@ export async function deleteFile(name: string) {
   remember('')
 }
 
-export async function query(sql: string, report?: Progress) {
+export async function query(sql: string, report?: Progress, params: unknown[] = []) {
   // Scalar queries can run even when a browser denies persistent storage.
   // The Rust parser decides whether the statement needs a stored database.
-  if (!database) {
+  if (!database && !params.length) {
     const runtime = scalar ??= await createRuntime({ worker: databaseWorker() })
     try { return await runtime.executeScalar(sql) }
     catch (error) {
+      // The scalar runtime knows a subset of the functions. The embedded engine has them all and needs no file.
+      if (error instanceof BrowserError && error.message.startsWith('unknown function')) {
+        memory ??= await openEmbedded({ worker: databaseWorker() })
+        return memory.query(sql)
+      }
       if (!(error instanceof BrowserError && error.code === 'QUERY_UNSUPPORTED')) throw error
     }
     await scalar?.close()
+    await memory?.close()
     scalar = undefined
-    database = await connect(report)
+    memory = undefined
   }
+  const db = database ?? await connect(report)
   report?.()
-  const result = await database.query(sql)
+  const result = await db.query(sql, params)
   if (['create', 'drop', 'alter', 'insert', 'update', 'delete'].includes(result.statement)) {
     return { columns: ['affectedRows'], rows: [[result.affected]] }
   }
@@ -392,6 +416,8 @@ export async function query(sql: string, report?: Progress) {
 window.addEventListener('pagehide', () => {
   void database?.close().catch(() => {})
   void scalar?.close().catch(() => {})
+  void memory?.close().catch(() => {})
   database = undefined
   scalar = undefined
+  memory = undefined
 })
