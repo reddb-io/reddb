@@ -2654,8 +2654,6 @@ impl PrimaryQueueStore {
         from_attempts.max(from_pending)
     }
 
-    /// Maximum attempt count recorded across any group for `message_id`
-    /// (used by `SELECT ... FROM queue` views).
     /// Attempts per message of `queue`, for every message delivered at least once.
     pub(crate) fn recorded_attempts(&self, queue: &str) -> HashMap<MessageId, u64> {
         let mut recorded = HashMap::new();

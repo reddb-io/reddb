@@ -5724,6 +5724,8 @@ mod presence_integration_tests {
         for options in [
             RedDBOptions::in_memory(),
             RedDBOptions::persistent(directory.path().join("queue.rdb")),
+            RedDBOptions::persistent(directory.path().join("primary.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
         ] {
             let rt = RedDBRuntime::with_options(options).unwrap();
             rt.execute_query("CREATE QUEUE jobs").unwrap();
@@ -5752,6 +5754,68 @@ mod presence_integration_tests {
             }
             assert_eq!(queue_len(&rt, "jobs"), 500);
         }
+    }
+
+    /// The same with a write that has begun when the reader comes.
+    #[test]
+    fn a_queue_reader_lets_a_write_in_progress_finish() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let persistent = |name: &str| RedDBOptions::persistent(directory.path().join(name));
+        let mut wrong = Vec::new();
+        for (server, options) in [
+            ("in memory", RedDBOptions::in_memory()),
+            ("on disk", persistent("single.rdb")),
+            (
+                "primary",
+                persistent("primary.rdb")
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            ),
+        ] {
+            let rt = RedDBRuntime::with_options(options).unwrap();
+            for (at, read) in [
+                "SELECT id, attempts FROM QUEUE jobs",
+                "QUEUE LEN jobs",
+                "QUEUE MOVE FROM jobs TO others LIMIT 1",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let read = read
+                    .replace("jobs", &format!("jobs{at}"))
+                    .replace("others", &format!("others{at}"));
+                rt.execute_query(&format!("CREATE QUEUE jobs{at}")).unwrap();
+                rt.execute_query(&format!("CREATE QUEUE others{at}"))
+                    .unwrap();
+                rt.execute_query(&format!("QUEUE PUSH jobs{at} 'first'"))
+                    .unwrap();
+                let (finished, wait) = std::sync::mpsc::channel();
+                let (writer, write_finished) = (rt.clone(), finished.clone());
+                let (begun, wait_for_begin) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let store = writer.db().store();
+                    let _write = store.vault_publication_lock.lock();
+                    begun.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    writer
+                        .execute_query(&format!("QUEUE PUSH jobs{at} 'second'"))
+                        .unwrap();
+                    write_finished.send(()).unwrap();
+                });
+                wait_for_begin.recv().unwrap();
+                let (reader, command) = (rt.clone(), read.clone());
+                std::thread::spawn(move || {
+                    reader.execute_query(&command).unwrap();
+                    finished.send(()).unwrap();
+                });
+                let limit = std::time::Duration::from_secs(10);
+                if (0..2).any(|_| wait.recv_timeout(limit).is_err()) {
+                    wrong.push(format!("{server}: {read}"));
+                    // Its lock is never released.
+                    break;
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "blocked forever: {wrong:?}");
     }
 
     /// The attempts that a reader shows are those of the deliveries.
