@@ -1100,29 +1100,22 @@ impl RedDBRuntime {
                             .to_string(),
                     ));
                 }
-                use crate::geo::haversine_km;
-                // Expand rings outward off the H3 disk index until the K-th
-                // nearest candidate is provably closer than any unscanned
-                // cell, then post-filter exactly as the full scan does. When
-                // no H3 index covers the column (or the cover can't be
-                // proven within the ring cap), fall back to the full scan so
-                // results stay byte-identical (PRD #1574 slice 3).
-                let h3_candidates =
-                    self.h3_nearest_candidate_ids(collection, column, *lat, *lon, *k);
-                let store = self.inner.db.snapshot().store();
-                let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
-
-                let mut hits: Vec<(u64, f64)> = Vec::new();
-                let mut geo_values_seen = 0usize;
-                for entity in &entities {
-                    if let Some((elat, elon)) =
-                        self.extract_spatial_column(entity, collection, column)
-                    {
-                        geo_values_seen += 1;
-                        let dist = haversine_km(*lat, *lon, elat, elon);
-                        hits.push((entity.id.raw(), dist));
-                    }
-                }
+                // Without an H3 index, and when its cells near the point hold
+                // too few rows, every row is measured.
+                let mut entities = Vec::new();
+                let mut hits = self
+                    .h3_nearest_hits(collection, column, *lat, *lon, *k)
+                    .unwrap_or_else(|| {
+                        let store = self.inner.db.snapshot().store();
+                        entities = scan_collection_with_candidates(&store, collection, &None);
+                        entities
+                            .iter()
+                            .filter_map(|entity| {
+                                self.spatial_hit(entity, collection, column, *lat, *lon)
+                            })
+                            .collect()
+                    });
+                let geo_values_seen = hits.len();
                 partial_top_k(&mut hits, *k, compare_spatial_hits);
 
                 let mut result =
@@ -1882,64 +1875,87 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Candidate ids for a NEAREST-K query: a superset of every row at most as
-    /// far as the K-th nearest one, ties at that distance included. Expands
-    /// rings until K rows are found, then covers their K-th distance exactly as
-    /// a RADIUS query would. `None` (→ full scan) when the column has no H3
-    /// index, the centre is un-encodable, or the cover exceeds the ring cap
-    /// (e.g. fewer than K rows).
-    fn h3_nearest_candidate_ids(
+    /// Every row at most as far as the `k`-th nearest one, ties included, and
+    /// some rows farther away, each with its distance.
+    ///
+    /// Takes ring after ring around the point until `k` rows are found. The
+    /// other cells that can hold a row as near as the `k`-th are then read once.
+    /// `None` (→ full scan) when the column has no H3 index, the point is
+    /// invalid, or the rings hold fewer than `k` rows.
+    fn h3_nearest_hits(
         &self,
         collection: &str,
         column: &str,
         lat: f64,
         lon: f64,
         k: usize,
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Option<Vec<(u64, f64)>> {
         let resolution = self.h3_index_resolution(collection, column)?;
-        if k == 0 {
-            return None;
-        }
         let center = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-        if center == 0 {
+        if k == 0 || center == 0 {
             return None;
         }
-        // Bound the expansion so an index holding fewer than K points cannot
-        // loop forever; past the cap the exact full scan takes over.
+        let manager = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(collection)?;
+        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+        let mut cells_read = std::collections::HashSet::new();
+        let mut rows_read = std::collections::HashSet::new();
+        let mut hits = Vec::new();
+        let mut read = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
+            cells.retain(|cell| cells_read.insert(*cell));
+            if cells.is_empty() {
+                return Some(());
+            }
+            let mut ids = self.h3_postings(collection, column, &cells)?;
+            // A row that moved can be under two cells.
+            ids.retain(|id| rows_read.insert(*id));
+            ids.sort_unstable();
+            manager
+                .try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
+                    if crate::storage::unified::SegmentManager::scan_entity_visible(
+                        snapshot.as_ref(),
+                        entity,
+                    ) {
+                        hits.extend(self.spatial_hit(entity, collection, column, lat, lon));
+                    }
+                    true
+                })
+                .ok()
+        };
+        // Past this many rings the full scan takes over.
         const MAX_RING: u32 = 64;
-        let store = self.inner.db.snapshot().store();
         let mut ring = 0;
-        while ring <= MAX_RING {
-            let cells = crate::geo::h3::grid_disk(center, ring);
-            let ids = self.h3_cell_candidate_ids(collection, column, &cells)?;
-            if ids.len() < k {
-                ring += 1;
-                continue;
+        while hits.len() < k {
+            if ring > MAX_RING {
+                return None;
             }
-            let candidates = Some(ids);
-            let mut dists: Vec<f64> =
-                scan_collection_with_candidates(&store, collection, &candidates)
-                    .iter()
-                    .filter_map(|e| {
-                        self.extract_spatial_column(e, collection, column)
-                            .map(|(elat, elon)| crate::geo::haversine_km(lat, lon, elat, elon))
-                    })
-                    .collect();
-            if dists.len() < k {
-                ring += 1;
-                continue;
-            }
-            let (_, d_k, _) =
-                dists.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
-            // The K-th distance can only shrink as the ring grows, so the ring
-            // that covers it now also covers the final answer.
-            let cover = crate::geo::h3::radius_cover_ring(*d_k, resolution)?;
-            if ring >= cover {
-                return candidates;
-            }
-            ring = cover;
+            read(crate::geo::h3::grid_disk(center, ring), &mut hits)?;
+            ring += 1;
         }
-        None
+        let mut distances: Vec<f64> = hits.iter().map(|hit| hit.1).collect();
+        let (_, farthest, _) =
+            distances.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
+        let cover = crate::geo::h3::radius_cover_cells(lat, lon, *farthest, resolution)?;
+        read(cover, &mut hits)?;
+        Some(hits)
+    }
+
+    /// The id of a row and the distance from `(lat, lon)` to its point.
+    fn spatial_hit(
+        &self,
+        entity: &UnifiedEntity,
+        collection: &str,
+        column: &str,
+        lat: f64,
+        lon: f64,
+    ) -> Option<(u64, f64)> {
+        let (row_lat, row_lon) = self.extract_spatial_column(entity, collection, column)?;
+        let distance = crate::geo::haversine_km(lat, lon, row_lat, row_lon);
+        Some((entity.id.raw(), distance))
     }
 }
 
@@ -2037,7 +2053,7 @@ mod spatial_cold_reopen_tests {
                 .h3_radius_candidate_ids("places", "loc", -23.42, -46.47, 2.0)
                 .is_some());
             assert!(rt
-                .h3_nearest_candidate_ids("places", "loc", -23.42, -46.47, 3)
+                .h3_nearest_hits("places", "loc", -23.42, -46.47, 3)
                 .is_some());
         }
         rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -2222,7 +2238,7 @@ mod spatial_cold_reopen_tests {
             5,
             "unindexed SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
         );
-        let h3_near_cands = rt.h3_nearest_candidate_ids("places_h3", "loc", -23.42, -46.47, 5);
+        let h3_near_cands = rt.h3_nearest_hits("places_h3", "loc", -23.42, -46.47, 5);
         assert!(
             h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
             "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"
