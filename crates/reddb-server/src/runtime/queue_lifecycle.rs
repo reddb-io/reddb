@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::queue_telemetry::QueueTelemetryCounters;
 use crate::storage::queue::lifecycle::{
-    DeliveryId, DlqTarget, MessageId, PendingDeliveryView, QueueSide, QueueStore, QueueStoreError,
-    QueueTxn, Result,
+    BumpedAttempt, DeliveryId, DlqTarget, MessageId, PendingDeliveryView, QueueSide, QueueStore,
+    QueueStoreError, QueueTxn, Result,
 };
 use crate::storage::queue::mode::QueueMode;
 use reddb_types::Value;
