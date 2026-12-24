@@ -2235,6 +2235,7 @@ mod foreign_key;
 mod function_access;
 mod graph_contract;
 mod hybrid_search;
+pub(crate) use record_search::StoredRows;
 mod impl_index_integrity;
 mod impl_scrub;
 pub use impl_index_integrity::IndexIntegrityFinding;

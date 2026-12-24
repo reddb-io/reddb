@@ -1210,8 +1210,9 @@ impl RedDBRuntime {
             if let Some(limit) = limit {
                 builder = builder.limit(limit);
             }
+            let stored = super::StoredRows::of(&self.inner.db.snapshot(), &collection);
             let found = builder
-                .execute_filtered(&store, snapshot.as_ref(), |entity| {
+                .execute_filtered(&store, snapshot.as_ref(), &stored, |entity| {
                     self.search_entity_allowed(
                         &collection,
                         entity,
@@ -7836,8 +7837,7 @@ mod search_scan_tests {
     fn b326_text_search_finds_rows_on_disk() {
         let directory = tempfile::tempdir().expect("temporary database");
         let path = directory.path().join("search.rdb");
-        // Text search does not look into documents.
-        const MODELS: [&str; 4] = ["faces", "links", "people", "settings"];
+        const MODELS: [&str; 5] = ["faces", "links", "notes", "people", "settings"];
         let check = |runtime: &RedDBRuntime, stage: &str| {
             assert_eq!(
                 collections(text(runtime, "needle", None, 25)),
@@ -7885,7 +7885,7 @@ mod search_scan_tests {
             "UPDATE people SET name = 'needle' WHERE name = 'hay'",
         );
         execute(&runtime, "DELETE FROM links WHERE label = 'needle'");
-        let changed = ["faces", "people", "people", "settings"];
+        let changed = ["faces", "notes", "people", "people", "settings"];
         for stage in ["disk and memory", "on disk again"] {
             assert_eq!(
                 collections(text(&runtime, "needle", None, 25)),
@@ -7937,8 +7937,7 @@ mod search_scan_tests {
                 .map(|found| (collection_of(&runtime, found.entity.id), 0));
             collections(found.collect())
         };
-        // Text search does not look into documents.
-        assert_eq!(search(None, None), ["links", "people", "settings"]);
+        assert_eq!(search(None, None), ["links", "notes", "people", "settings"]);
         assert_eq!(search(None, Some(2)).len(), 2);
         assert_eq!(search(Some(&["graph_node"]), Some(1)), ["links"]);
         for query in [
@@ -7947,8 +7946,50 @@ mod search_scan_tests {
         ] {
             execute(&runtime, query);
         }
-        assert_eq!(search(None, None), ["people", "settings"]);
+        assert_eq!(search(None, None), ["notes", "people", "settings"]);
         assert!(search(Some(&["graph_node"]), Some(1)).is_empty());
+    }
+
+    /// B-344: the text of a document was never searched.
+    #[test]
+    fn b344_text_search_looks_inside_documents() {
+        for binary in [true, false] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            for query in [
+                &format!("SET CONFIG storage.binary_document_body = {binary}"),
+                "CREATE DOCUMENT papers",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"Zebra crossing\",\"n\":1})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"n\":2,\"author\":{\"name\":\"Ana\",\"pets\":[\"zebra\",{\"kind\":\"okapi\"}]}})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"n\":3,\"title\":\"horse\"})",
+                "CREATE TABLE cells (details JSON)",
+                "INSERT INTO cells (details) VALUES ({\"deep\":[\"okapi\"]})",
+            ] {
+                execute(&runtime, query);
+            }
+            let count =
+                |word: &str, collection: &str| text(&runtime, word, Some(&[collection]), 25).len();
+            assert_eq!(count("zebra", "papers"), 2, "{binary}");
+            assert_eq!(count("okapi", "papers"), 1, "{binary}");
+            assert_eq!(count("okapi", "cells"), 1, "{binary}");
+            // The name of a field is not text.
+            assert_eq!(count("author", "papers"), 0, "{binary}");
+        }
+    }
+
+    /// A search would tell what a masked field contains.
+    #[test]
+    fn b344_masked_documents_stay_out_of_a_clients_search() {
+        use crate::runtime::masking::tests::{as_user, setup_auth_runtime, setup_documents};
+        for binary in [true, false] {
+            let (runtime, _auth) = setup_auth_runtime();
+            setup_documents(&runtime, binary);
+            as_user("analyst", crate::auth::Role::Read, || {
+                for word in ["alice", "4111", "Rio"] {
+                    let found = text(&runtime, word, None, 25);
+                    assert!(found.is_empty(), "{binary} {word}: {found:?}");
+                }
+            });
+        }
     }
 
     #[test]

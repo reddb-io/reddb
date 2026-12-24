@@ -131,6 +131,36 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Add the text in `value`, at any depth. A document keeps its fields in one
+/// JSON value. Names of fields are not text, or a common name would match all.
+fn push_text(value: &Value, parts: &mut Vec<String>) {
+    match value {
+        Value::Text(text) => parts.push(text.to_string()),
+        Value::Array(items) => items.iter().for_each(|item| push_text(item, parts)),
+        Value::Json(bytes) => {
+            let json = crate::document_body::decode_container_to_json(bytes)
+                .or_else(|| crate::json::from_slice(bytes).ok());
+            if let Some(json) = json {
+                push_json_text(&json, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_json_text(json: &crate::json::Value, parts: &mut Vec<String>) {
+    match json {
+        crate::json::Value::String(text) => parts.push(text.clone()),
+        crate::json::Value::Array(items) => {
+            items.iter().for_each(|item| push_json_text(item, parts));
+        }
+        crate::json::Value::Object(fields) => {
+            fields.values().for_each(|item| push_json_text(item, parts));
+        }
+        _ => {}
+    }
+}
+
 /// Extract searchable text from an entity
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
@@ -164,17 +194,13 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
         EntityData::Node(node) => {
             for (k, v) in &node.properties {
                 parts.push(k.clone());
-                if let Value::Text(s) = v {
-                    parts.push(s.to_string());
-                }
+                push_text(v, &mut parts);
             }
         }
         EntityData::Edge(edge) => {
             for (k, v) in &edge.properties {
                 parts.push(k.clone());
-                if let Value::Text(s) = v {
-                    parts.push(s.to_string());
-                }
+                push_text(v, &mut parts);
             }
         }
         EntityData::Row(row) => {
@@ -185,16 +211,12 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
             // text search on a freshly-created single row returns no hits.
             if !row.columns.is_empty() {
                 for col in &row.columns {
-                    if let Value::Text(s) = col {
-                        parts.push(s.to_string());
-                    }
+                    push_text(col, &mut parts);
                 }
             } else if let Some(named) = &row.named {
                 for (k, v) in named.iter() {
                     parts.push(k.clone());
-                    if let Value::Text(s) = v {
-                        parts.push(s.to_string());
-                    }
+                    push_text(v, &mut parts);
                 }
             }
         }
