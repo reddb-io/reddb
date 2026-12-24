@@ -468,6 +468,82 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     assert_eq!(ordered_keys(&tree), left);
 }
 
+/// Values that grow stay in their leaf while it has room, and the leaf is
+/// written once. Each one used to be a delete and an insert: two descents
+/// and two writes of the same leaf.
+#[test]
+fn grown_values_write_their_leaf_once() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    for key in (0..4_000_u64).rev() {
+        tree.insert(&key.to_be_bytes(), &[7; 100]).expect("seed");
+    }
+    let leaves = pages.pages.lock().expect("pages").len();
+    let grown: Vec<_> = (0..4_000_u64)
+        .step_by(10)
+        .map(|key| (key.to_be_bytes().to_vec(), vec![8_u8; 110]))
+        .collect();
+    pages.writes.store(0, AtomicOrdering::Relaxed);
+    tree.upsert_batch_sorted(&grown).expect("grow");
+    let writes = pages.writes.load(AtomicOrdering::Relaxed);
+    assert!(writes <= leaves, "{writes} writes for {leaves} pages");
+    assert_eq!(pages.pages.lock().expect("pages").len(), leaves);
+    for key in 0..4_000_u64 {
+        let expected = if key % 10 == 0 {
+            vec![8; 110]
+        } else {
+            vec![7; 100]
+        };
+        assert_eq!(tree.get(&key.to_be_bytes()).expect("get"), Some(expected));
+    }
+}
+
+/// Changing an indexed value removes one entry and adds another. The removed
+/// ones left dead bytes that only a split collected, so an index grew with
+/// the number of changes and not with its entries.
+#[test]
+fn replaced_entries_do_not_make_a_tree_grow() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut keys = BTreeSet::new();
+    while keys.len() < 20_000 {
+        keys.insert(rng.next());
+    }
+    for key in &keys {
+        tree.insert(&key.to_be_bytes(), &[]).expect("seed");
+    }
+    for _ in 0..100 {
+        let old: Vec<u64> = keys
+            .iter()
+            .copied()
+            .filter(|_| rng.below(100) == 0)
+            .collect();
+        let bytes: Vec<_> = old.iter().map(|key| key.to_be_bytes()).collect();
+        let removed: Vec<&[u8]> = bytes.iter().map(|key| key.as_slice()).collect();
+        assert!(tree.delete_sorted_postings(&removed).expect("remove"));
+        let added: BTreeSet<u64> = old.iter().map(|_| rng.next()).collect();
+        let items: Vec<_> = added
+            .iter()
+            .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
+            .collect();
+        tree.insert_sorted(&items).expect("add");
+        keys.retain(|key| old.binary_search(key).is_err());
+        keys.extend(added);
+    }
+    assert_eq!(
+        ordered_keys(&tree),
+        keys.iter().copied().collect::<Vec<_>>()
+    );
+    // 15 bytes for each entry with its slot. Random keys fill about 70%.
+    let pages = pages.pages.lock().expect("pages").len();
+    let full = keys.len() * 15 / PAGE_SIZE + 1;
+    assert!(
+        pages <= 2 * full,
+        "{pages} pages for entries that fill {full}"
+    );
+}
+
 // Deletes and splits over keys of very different lengths must never ask an
 // interior page to hold more than it can. A separator refreshed to a leaf's
 // new first key, a key rotated through the parent, a merge or a split by key
