@@ -33,13 +33,27 @@ pub fn check_health(target: &str, check: HealthCheck) -> Result<(), String> {
 }
 
 async fn probe(target: &str, check: HealthCheck) -> Result<(), String> {
-    if check == HealthCheck::Grpc {
-        // Before the database opens, the gRPC listener only answers the
-        // startup liveness request. Reserve time for that response.
-        if let Ok(Ok(())) = tokio::time::timeout(LIMIT / 2, ask_grpc(target, false)).await {
-            return Ok(());
-        }
+    if check != HealthCheck::Grpc {
+        return probe_port(target, check).await;
     }
+    // During recovery only the temporary listener answers liveness. It may
+    // hand the port to gRPC between these requests. Keep the original RPC
+    // alive until either check succeeds or the shared deadline expires.
+    let rpc = ask_grpc(target, false);
+    tokio::pin!(rpc);
+    match tokio::time::timeout(LIMIT / 4, &mut rpc).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(_)) => return probe_port(target, check).await,
+        Err(_) => {}
+    }
+    tokio::select! {
+        Ok(()) = rpc => Ok(()),
+        Ok(()) = probe_port(target, check) => Ok(()),
+        else => Err("no gRPC health or startup response".into()),
+    }
+}
+
+async fn probe_port(target: &str, check: HealthCheck) -> Result<(), String> {
     let mut stream = connect(target).await?;
     let path = if check == HealthCheck::HttpReady {
         "/health/ready"
@@ -251,6 +265,31 @@ mod tests {
         let closes = port_that_says(b"");
         assert_eq!(check_health(&closes, HealthCheck::AnyPort), Ok(()));
         assert!(check_health(&closes, HealthCheck::Http).is_err());
+    }
+
+    #[test]
+    fn grpc_can_take_over_while_the_liveness_check_is_in_flight() {
+        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
+        let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
+        let tasks = tokio::runtime::Runtime::new().unwrap();
+        tasks.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (rpc, _) = listener.accept().await.unwrap();
+            // The temporary listener has stopped. Reject the second connection
+            // before letting gRPC answer the first one.
+            drop(listener.accept().await.unwrap());
+            grpc.serve_on_with(listener.into_std().unwrap(), vec![rpc.into_std().unwrap()])
+                .await
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(check_health(&address, HealthCheck::Grpc), Ok(()));
+        tasks.shutdown_background();
     }
 
     #[test]
