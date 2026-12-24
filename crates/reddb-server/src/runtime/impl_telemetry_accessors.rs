@@ -444,7 +444,7 @@ impl RedDBRuntime {
         if let Some(repl) = self.primary_replication() {
             repl.flush_dirty_slots();
         }
-        let flush_res = self.db().flush_local_only();
+        let flush_res = self.flush_local_for_shutdown();
         tracing::info!(
             target: "reddb::lifecycle",
             phase = "local_flush",
