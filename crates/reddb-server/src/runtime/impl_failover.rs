@@ -658,7 +658,21 @@ impl RedDBRuntime {
                 reddb_file::promote_rebootstrap_pending_database(&data_path).map_err(|err| {
                     RedDBError::Internal(format!("promote rebootstrap pending database: {err}"))
                 })?;
-                let fresh = open_fresh(&reopen_options)?;
+                let fresh = match open_fresh(&reopen_options) {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        // The old database is still open, but a restart needs
+                        // its files at their own path.
+                        if let Err(undo_err) = reddb_file::undo_rebootstrap_promotion(&data_path) {
+                            tracing::error!(
+                                target: "reddb::replication::rebootstrap",
+                                error = %undo_err,
+                                "cannot put the previous database back after a failed switch"
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 let _old = self.inner.db.install_rebootstrap_arc(Arc::clone(&fresh));
                 let new_store = fresh.store();
                 self.inner
@@ -682,6 +696,21 @@ impl RedDBRuntime {
 
                 let deadline = std::time::Instant::now() + ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT;
                 let mut swapped_fresh: Option<Arc<RedDB>> = None;
+                let mut reopened_old: Option<Arc<RedDB>> = None;
+                // Without the new copy, keep answering from the old database.
+                let reopen_old = || {
+                    // The open would promote the copy again.
+                    let _ = reddb_file::discard_ready_rebootstrap_marker(&data_path);
+                    open_fresh(&reopen_options)
+                        .map_err(|err| {
+                            tracing::error!(
+                                target: "reddb::replication::rebootstrap",
+                                error = %err,
+                                "cannot open the previous database after a failed switch; restart this server"
+                            );
+                        })
+                        .ok()
+                };
                 loop {
                     let result = self.inner.db.try_exclusive_swap(|old_db| {
                         // Its rows are replaced, so don't write them out again.
@@ -690,12 +719,12 @@ impl RedDBRuntime {
                         if let Err(err) =
                             reddb_file::promote_rebootstrap_pending_database(&data_path)
                         {
-                            let fallback = open_fresh(&reopen_options).ok();
+                            reopened_old = reopen_old();
                             return Err((
                                 RedDBError::Internal(format!(
                                     "promote rebootstrap pending database: {err}"
                                 )),
-                                fallback,
+                                reopened_old.clone(),
                             ));
                         }
                         match open_fresh(&reopen_options) {
@@ -703,7 +732,17 @@ impl RedDBRuntime {
                                 swapped_fresh = Some(Arc::clone(&fresh));
                                 Ok(fresh)
                             }
-                            Err(err) => Err((err, None)),
+                            Err(err) => {
+                                match reddb_file::undo_rebootstrap_promotion(&data_path) {
+                                    Ok(()) => reopened_old = reopen_old(),
+                                    Err(undo_err) => tracing::error!(
+                                        target: "reddb::replication::rebootstrap",
+                                        error = %undo_err,
+                                        "cannot put the previous database back after a failed switch"
+                                    ),
+                                }
+                                Err((err, reopened_old.clone()))
+                            }
                         }
                     });
                     match result {
@@ -726,7 +765,10 @@ impl RedDBRuntime {
                             std::thread::sleep(ONLINE_REBOOTSTRAP_RETRY_SLEEP);
                         }
                         Err(ExclusiveSwapError::Failed(err)) => {
-                            let restored_store = self.db().store();
+                            let Some(reopened_old) = reopened_old else {
+                                return Err(err);
+                            };
+                            let restored_store = reopened_old.store();
                             let _ = self
                                 .inner
                                 .result_blob_cache
@@ -735,6 +777,8 @@ impl RedDBRuntime {
                                 .runtime_ledger
                                 .rebind_store(Arc::clone(&restored_store));
                             self.inner.query_audit.rebind_store(restored_store);
+                            // Indexes and catalogs still point to the closed store.
+                            self.rehydrate_after_db_swap(&reopened_old)?;
                             return Err(err);
                         }
                     }
@@ -1121,12 +1165,44 @@ mod tests {
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
-                pending_path,
+                pending_path: pending_path.clone(),
                 checkpoint_lsn: 25,
                 timeline: reddb_file::TimelineId(2),
             },
         )
         .expect("rewrite ready marker");
+
+        // A copy that cannot be opened: the replica keeps answering with its old rows.
+        let good_copy = dir.path().join("good-copy.rdb");
+        std::fs::rename(&pending_path, &good_copy).expect("set the good copy aside");
+        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"not a snapshot")
+            .expect("write a broken copy");
+        runtime
+            .complete_online_rebootstrap(25)
+            .expect_err("a broken copy cannot be opened");
+        let kept_rows = runtime
+            .execute_query("SELECT id, tag FROM items WHERE id = 1")
+            .expect("read after a failed switch");
+        assert_eq!(kept_rows.result.records.len(), 1);
+        assert_eq!(
+            kept_rows.result.records[0].get("tag"),
+            Some(&Value::text("v1-old"))
+        );
+        assert!(runtime.db_causal().is_err());
+        assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
+        assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
+
+        // The next copy is good.
+        std::fs::rename(&good_copy, &pending_path).expect("put the good copy back");
+        reddb_file::write_rebootstrap_ready_marker(
+            &replica_path,
+            &reddb_file::ReplicaRebootstrapReadyMarker {
+                pending_path,
+                checkpoint_lsn: 25,
+                timeline: reddb_file::TimelineId(2),
+            },
+        )
+        .expect("write the marker of the good copy");
 
         // Enter rebootstrap: non-causal reads still see v1, causal reads fail closed!
         runtime.inner.db.begin_rebootstrap();
