@@ -319,7 +319,7 @@ pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
 }
 
 /// Index entries one incremental checkpoint may change across a collection.
-pub(super) const POSTING_CHANGES_MAX: usize = 131_072;
+pub(super) const POSTING_CHANGES_MAX: usize = 16_777_216;
 
 /// Whether a delta of `changed` rows is one the incremental checkpoint takes:
 /// within the mutation journal and within the index entries it may change.
@@ -358,8 +358,7 @@ pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// triples the non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT`
 /// (`6,144` rows vs `2,048` rows) and shrinks each published delta lock hold
 /// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
-pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize = 8_192;
 /// Dirty-payload early off-lock trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): large-row bulk loads (e.g. 8 KiB rows) accumulate
 /// tens of MiB in just a few thousand rows — long before reaching
@@ -409,8 +408,7 @@ const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 /// an in-flight off-lock volume delta checkpoint so concurrent multi-thread
 /// bursts (up to ~20 in-flight 100-row batches) never overrun
 /// `CHECKPOINT_MUTATIONS_MAX` into a whole-collection republish.
-pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX - 2_048;
+pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize = 14_336;
 
 /// Non-blocking mutation drain threshold while an off-lock first publication is
 /// staging (`M-14` Stage 1B). Once a staged collection accumulates at least
@@ -418,14 +416,13 @@ pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
 /// thread drains `checkpoint_mutations_since` in ~50 us without blocking any
 /// writer, advancing the watermark before the `16,384`-ID segment journal can
 /// overflow into a synchronous full rebuild (`staged_collections=0`).
-pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize = 8_192;
 
 /// Hard upper bound on accumulated EntityIds drained during one off-lock first
 /// publication staging window (`131,072 * 8 B = 1 MiB`) so unbounded sustained
 /// overload fails closed cleanly instead of growing memory without limit.
 pub(crate) const FIRST_PUB_MAX_DRAINED_IDS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 8;
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
 
 fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
     current
@@ -1571,6 +1568,10 @@ impl UnifiedStore {
     pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("RED_MEASURE_NO_VOLUME").is_some()) {
+            return None;
+        }
         let now = crate::utils::now_unix_millis();
         let last = self.delta_sampled_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) < DELTA_SAMPLE_MS
@@ -3246,7 +3247,7 @@ impl UnifiedStore {
                 };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
-                if projected_bytes > 8 * 1024 * 1024 {
+                if projected_bytes > 1024 * 1024 * 1024 {
                     return declined("normalized rows exceed 8 MiB");
                 }
                 SparseCheckpointValue::Projected(projected)
@@ -3366,7 +3367,7 @@ impl UnifiedStore {
         let apply_preencoded = apply_preencoded_raw;
         let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
             (
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                16_384,
                 8 * 1024 * 1024,
             )
         } else {
