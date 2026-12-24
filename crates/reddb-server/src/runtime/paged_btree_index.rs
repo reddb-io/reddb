@@ -2091,7 +2091,7 @@ impl RuntimeBtreeIndex {
     ) -> Result<Unfenced, StoreError> {
         let generation = self.generation.load(Ordering::Acquire);
         let Some(index) = self.postings(store, manager, false) else {
-            return Ok(Unfenced::Fenced);
+            { eprintln!("DIAG fenced at {}", line!()); return Ok(Unfenced::Fenced); }
         };
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
         for scope in &range.families {
@@ -2113,7 +2113,7 @@ impl RuntimeBtreeIndex {
                     .next_posting(&mut posting)?
                     .is_some()
                 {
-                    return Ok(Unfenced::Done(None));
+                    { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
                 }
             }
         }
@@ -2132,7 +2132,7 @@ impl RuntimeBtreeIndex {
                         .last_broad_range
                         .store(range.bounds_fingerprint(), Ordering::Relaxed);
                     not_selective.set(true);
-                    return Ok(Unfenced::Done(None));
+                    { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
                 }
                 candidates
                     .try_reserve(1)
@@ -2144,7 +2144,7 @@ impl RuntimeBtreeIndex {
         {
             let overlay = self.overlay.read();
             if !overlay.scan_required.is_empty() {
-                return Ok(Unfenced::Done(None));
+                { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
             }
             for scope in &range.families {
                 let mut family_start = scope.prefix.clone();
@@ -2169,7 +2169,7 @@ impl RuntimeBtreeIndex {
                         .is_some(),
                 };
                 if before || after {
-                    return Ok(Unfenced::Done(None));
+                    { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
                 }
             }
             let mut counted = candidates.len();
@@ -2184,7 +2184,7 @@ impl RuntimeBtreeIndex {
                         .last_broad_range
                         .store(range.bounds_fingerprint(), Ordering::Relaxed);
                     not_selective.set(true);
-                    return Ok(Unfenced::Done(None));
+                    { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
                 }
                 candidates
                     .try_reserve(entity_ids.len())
@@ -2222,10 +2222,10 @@ impl RuntimeBtreeIndex {
         for (position, entity_id) in candidates.into_iter().enumerate() {
             // The walk of the collection reports the cancellation at its start.
             if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
-                return Ok(Unfenced::Done(None));
+                { eprintln!("DIAG none at {}", line!()); return Ok(Unfenced::Done(None)); }
             }
             let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
-                return Ok(Unfenced::Fenced);
+                { eprintln!("DIAG fenced at {}", line!()); return Ok(Unfenced::Fenced); }
             };
             let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
             if required_bytes > read_bytes_max {
@@ -2235,7 +2235,8 @@ impl RuntimeBtreeIndex {
                 });
             }
             if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
-                return Ok(Unfenced::Fenced);
+                eprintln!("DIAG retired row {:?} xmin {} xmax {}", entity.id, entity.xmin, entity.xmax);
+                { eprintln!("DIAG fenced at {}", line!()); return Ok(Unfenced::Fenced); }
             }
             let Some(length) = self.projection.project(&entity, &mut key)? else {
                 continue;
@@ -2247,7 +2248,7 @@ impl RuntimeBtreeIndex {
                     break;
                 }
                 if key.get(scope.prefix.len()) != Some(&scope.family) {
-                    return Ok(Unfenced::Fenced);
+                    { eprintln!("DIAG fenced at {}", line!()); return Ok(Unfenced::Fenced); }
                 }
             }
             if outside || !range.contains(&key[..length]) {
@@ -2361,7 +2362,7 @@ impl RuntimeBtreeIndex {
         if wide {
             // The read below holds the publication lock: too long for a wide range.
             not_selective.set(true);
-            return Ok(None);
+            { eprintln!("DIAG none at {}", line!()); return Ok(None); }
         }
         let mut ids = Vec::new();
         ids.try_reserve_exact(ids_max)
@@ -2381,13 +2382,13 @@ impl RuntimeBtreeIndex {
                 });
                 if broad {
                     not_selective.set(true);
-                    return Ok(None);
+                    { eprintln!("DIAG none at {}", line!()); return Ok(None); }
                 }
                 store.vault_publication_lock.lock()
             }
         };
         let Some(index) = self.postings(&store, &manager, true) else {
-            return Ok(None);
+            { eprintln!("DIAG none at {}", line!()); return Ok(None); }
         };
         let overlay = self.overlay.read();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
@@ -2413,12 +2414,12 @@ impl RuntimeBtreeIndex {
                     .next_posting(&mut key)?
                     .is_some()
                 {
-                    return Ok(None);
+                    { eprintln!("DIAG none at {}", line!()); return Ok(None); }
                 }
             }
         }
         if !overlay.scan_required.is_empty() {
-            return Ok(None);
+            { eprintln!("DIAG none at {}", line!()); return Ok(None); }
         }
         for scope in &range.families {
             let mut family_start = scope.prefix.clone();
@@ -2431,7 +2432,7 @@ impl RuntimeBtreeIndex {
                 .next()
                 .is_some()
             {
-                return Ok(None);
+                { eprintln!("DIAG none at {}", line!()); return Ok(None); }
             }
             let outside_family = match successor(scope.prefix.clone()) {
                 Some(prefix_end) => overlay
@@ -2446,7 +2447,7 @@ impl RuntimeBtreeIndex {
                     .is_some(),
             };
             if outside_family {
-                return Ok(None);
+                { eprintln!("DIAG none at {}", line!()); return Ok(None); }
             }
         }
 
@@ -2476,6 +2477,7 @@ impl RuntimeBtreeIndex {
             // tree before its replacement is present in the runtime overlay.
             // Ignoring that posting would make an incomplete range authoritative.
             if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
+                eprintln!("DIAG retired row {:?} xmin {} xmax {}", entity.id, entity.xmin, entity.xmax);
                 needs_scan.set(true);
                 return Ok(());
             }
@@ -2523,7 +2525,7 @@ impl RuntimeBtreeIndex {
                     .last_broad_range
                     .store(range.bounds_fingerprint(), Ordering::Relaxed);
                 not_selective.set(true);
-                return Ok(None);
+                { eprintln!("DIAG none at {}", line!()); return Ok(None); }
             }
         }
         drop(count);
@@ -2537,7 +2539,7 @@ impl RuntimeBtreeIndex {
                     .last_broad_range
                     .store(range.bounds_fingerprint(), Ordering::Relaxed);
                 not_selective.set(true);
-                return Ok(None);
+                { eprintln!("DIAG none at {}", line!()); return Ok(None); }
             }
         }
         let mut cursor = index.ordered_range(
@@ -2582,7 +2584,7 @@ impl RuntimeBtreeIndex {
             }
         }
         if needs_scan.get() {
-            return Ok(None);
+            { eprintln!("DIAG none at {}", line!()); return Ok(None); }
         }
         if !preserve_index_order {
             ids.sort_unstable();
