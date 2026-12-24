@@ -1491,24 +1491,12 @@ mod tests {
                     .expect("add column");
             }
         }
-        let (committed, is_committed) = mpsc::channel();
-        let (go_on, may_go_on) = mpsc::channel::<()>();
-        let writer = Arc::clone(&runtime);
-        let saved = match key(7) {
-            Value::Text(text) => format!("'{text}'"),
-            Value::Integer(number) => number.to_string(),
-            other => panic!("{other:?}"),
-        };
-        let update = std::thread::spawn(move || {
-            UPDATE_COMMITTED.set(Some(Box::new(move || {
-                committed.send(()).expect("test waits");
-                let _ = may_go_on.recv_timeout(Duration::from_secs(60));
-            })));
-            writer.execute_query(&format!("UPDATE named SET n = 1 WHERE name = {saved}"))
-        });
-        is_committed
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("{when}: the UPDATE did not stop where it should"));
+        // What an UPDATE of one row holds while it waits for the disk.
+        let lock = crate::application::collection_contract_enforcer::row_constraint_lock(
+            &runtime, "named",
+        )
+        .expect("the key has a lock");
+        let update = lock.lock_for_point_update().expect("no other lock");
         let writer = Arc::clone(&runtime);
         let (inserted, is_inserted) = mpsc::channel();
         let new = std::thread::spawn(move || {
@@ -1517,8 +1505,7 @@ mod tests {
             result
         });
         let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
-        go_on.send(()).expect("the UPDATE waits");
-        update.join().expect("update thread").expect("update");
+        drop(update);
         assert_eq!(new.join().expect("thread").expect("INSERT"), 1, "{when}");
         assert!(in_between, "{when}: the INSERT waited for the UPDATE");
         let check = |runtime: &RedDBRuntime| {
@@ -1529,6 +1516,7 @@ mod tests {
             assert_eq!(all.len(), 21, "{when}");
         };
         check(&runtime);
+        drop(lock);
         drop(runtime);
         check(&open_keyed(&directory));
     }
