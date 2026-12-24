@@ -122,6 +122,7 @@ impl<'a> Parser<'a> {
                 self.expect(Token::LParen)?;
                 let row = self.parse_dml_expr_list()?;
                 self.expect(Token::RParen)?;
+                self.count_values_row(row.len())?;
                 if rows.is_empty() && columns.is_empty() {
                     columns = (1..=row.len())
                         .map(|index| format!("column{index}"))

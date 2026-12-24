@@ -39,8 +39,8 @@ pub struct ParserLimits {
     /// identifier token is constructed in the lexer.
     pub max_identifier_chars: usize,
     /// Token budget for a statement. Sibling VALUES rows and IN list
-    /// items reuse the same remaining budget. The input byte limit
-    /// still applies to the entire statement.
+    /// items reuse the same remaining budget. Statement-wide limits
+    /// on input bytes, VALUES cells and repeated IN tokens still apply.
     pub max_tokens: usize,
 }
 
@@ -73,6 +73,15 @@ impl ParserLimits {
 /// Every step that walks a query goes one call deeper for each of them, and
 /// takes about 14 KiB of stack for a join. Statements run on 8 MiB.
 pub const MAX_CHAINED_JOINS: usize = 256;
+
+/// Each cell in a parsed VALUES batch retains both an expression and a
+/// value. Allow a full RedWire batch of one parameter per cell.
+pub(crate) const MAX_VALUES_CELLS: usize = 65_536;
+
+/// Extra tokens allowed across all IN lists in a statement. Expressions
+/// are retained and copied during lowering, so counting only input bytes
+/// would let a short item such as `1+1` consume disproportionate memory.
+pub(crate) const MAX_EXTRA_IN_TOKENS: usize = 32_768;
 
 /// Maximum nesting depth for JSON object literals, validated after
 /// parsing by [`crate::parser::dml::json_literal_depth_check`] using

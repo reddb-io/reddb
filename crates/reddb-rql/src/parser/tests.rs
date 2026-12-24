@@ -7097,6 +7097,53 @@ fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
 }
 
 #[test]
+fn repeated_values_and_in_lists_share_statement_limits() {
+    use crate::limits::{MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
+    let parse = |sql: &str| {
+        super::Parser::new(sql)
+            .unwrap()
+            .parse_with_cte()
+            .map(|_| ())
+            .map_err(|err| err.kind)
+    };
+    let rows = vec!["(1,2)"; MAX_VALUES_CELLS / 2].join(",");
+    let insert = format!("INSERT INTO t (a,b) VALUES {rows}");
+    assert_eq!(parse(&insert), Ok(()));
+    for sql in [
+        format!("{insert},(3,4)"),
+        format!("WITH v AS (VALUES {rows}), w AS (VALUES (3)) SELECT * FROM v"),
+    ] {
+        assert_eq!(
+            parse(&sql),
+            Err(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_values_cells",
+                value: MAX_VALUES_CELLS,
+            })
+        );
+    }
+
+    // The final item stays in the ordinary token budget. Every earlier
+    // expression costs three tokens plus the comma.
+    let items = "1+1,".repeat(MAX_EXTRA_IN_TOKENS / 4);
+    let predicate = format!("a IN ({items}0)");
+    assert_eq!(parse(&format!("SELECT * FROM t WHERE {predicate}")), Ok(()));
+    for sql in [
+        format!("SELECT * FROM t WHERE a IN ({items}0,1)"),
+        format!("SELECT a IN ({items}0,1) FROM t"),
+        format!("SELECT {predicate} FROM t WHERE b NOT IN (0,1)"),
+        format!("SELECT a IN (0, {predicate}) FROM t"),
+    ] {
+        assert_eq!(
+            parse(&sql),
+            Err(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_extra_in_tokens",
+                value: MAX_EXTRA_IN_TOKENS,
+            })
+        );
+    }
+}
+
+#[test]
 fn dos_limit_flat_operator_chain_hits_default_token_budget() {
     let input = format!(
         "SELECT a{} FROM t",

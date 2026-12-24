@@ -166,6 +166,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(Token::RParen)?;
+            self.count_values_row(row_exprs.len())?;
             if row == all_values.len() {
                 all_values.push(Vec::with_capacity(row_exprs.len()));
             }

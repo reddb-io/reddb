@@ -2,4 +2,4 @@
 "@reddb-io/cli": patch
 ---
 
-One `INSERT` can carry as many rows as fit into its text, also with parameters, expressions, vectors, `RETURNING` or a login. Before, a statement stopped with `parser token limit exceeded` at 8,192 words, for example at 1,024 rows of two parameters or 32 vectors of 128 numbers. The limit now counts for one row, or one item of an `IN` list, at a time.
+Large `INSERT` batches now work with parameters, expressions, vectors, `RETURNING` and signed-in users. The parser applies its 8,192-token budget to one `VALUES` row or `IN` item at a time. It also limits the full statement to 1 MiB, 65,536 parsed cells across `VALUES` rows and 32,768 extra tokens across `IN` lists.

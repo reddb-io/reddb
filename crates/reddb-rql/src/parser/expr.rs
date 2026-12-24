@@ -1845,11 +1845,11 @@ impl<'a> Parser<'a> {
             } else if !self.check(&Token::RParen) {
                 let words = self.tokens_consumed;
                 loop {
-                    self.tokens_consumed = words;
                     values.push(self.parse_expr_prec(0)?);
                     if !self.consume(&Token::Comma)? {
                         break;
                     }
+                    self.next_in_item(words)?;
                 }
             }
             self.expect(Token::RParen)?;
