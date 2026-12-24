@@ -1985,12 +1985,16 @@ impl RedDB {
 
     /// Provide a compact catalog snapshot for management/runtime layers.
     pub fn catalog_snapshot(&self) -> CatalogSnapshot {
+        #[cfg(test)]
+        crate::catalog::count_catalog_read_for_test(1, 0);
         let mut stats_by_collection = std::collections::BTreeMap::new();
         for name in self.store.list_collections() {
             if let Some(manager) = self.store.get_collection(&name) {
                 let manager_stats = manager.stats();
                 let mut cross_refs = 0;
                 manager.for_each_entity(|entity| {
+                    #[cfg(test)]
+                    crate::catalog::count_catalog_read_for_test(0, 1);
                     cross_refs += entity.cross_refs().len();
                     true
                 });
@@ -2039,6 +2043,8 @@ impl RedDB {
         &self,
         queue_policies: HashMap<String, crate::catalog::QueuePolicySnapshot>,
     ) -> CatalogModelSnapshot {
+        #[cfg(test)]
+        crate::catalog::count_catalog_read_for_test(1, 0);
         let catalog = self.runtime_index_catalog();
         let contracts = self.collection_contracts();
         let declarations = self
