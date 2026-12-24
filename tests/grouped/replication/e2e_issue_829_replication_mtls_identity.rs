@@ -19,11 +19,10 @@ use rustls::pki_types::CertificateDer;
 use tonic::transport::{Certificate as TonicCertificate, ClientTlsConfig, Endpoint, Identity};
 use tonic::Code;
 
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 async fn wait_for_port(port: u16, max_ms: u64) {
@@ -183,7 +182,7 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         &["cluster:replication:stream", "cluster:replication:ack"],
     );
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -198,7 +197,7 @@ async fn replication_mtls_subject_identity_binds_ack_attribution() {
         store,
     );
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 

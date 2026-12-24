@@ -16,11 +16,10 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 use tonic::Code;
 
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 async fn wait_for_port(port: u16, max_ms: u64) {
@@ -176,7 +175,7 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .attach_policy(PrincipalRef::User(UserId::scoped("acme", "wide")), "p_wide")
         .expect("attach policy");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -187,7 +186,7 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         store,
     );
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
@@ -286,7 +285,7 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         require_auth: false,
         ..AuthConfig::default()
     }));
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -296,7 +295,7 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
@@ -391,7 +390,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         &["cluster:replication:stream", "cluster:replication:ack"],
         "cluster:replication",
     );
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -401,7 +400,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         store,
     );
     let server_task = tokio::spawn(async move {
-        server.serve().await.expect("gRPC server");
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 

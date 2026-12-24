@@ -30,6 +30,10 @@ use reddb_wire::redwire::{decode_frame, encode_frame, supported_client_preface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 const AUDIENCE: &str = "reddb-driver-oauth-smoke";
 
 const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
@@ -274,11 +278,7 @@ async fn start_fixture() -> Fixture {
         key_bytes: Vec::new(),
     }]);
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind redwire");
-    let addr = listener.local_addr().expect("local_addr");
-    drop(listener);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     let cfg = RedWireConfig {
@@ -288,7 +288,9 @@ async fn start_fixture() -> Fixture {
     };
     let issuer = jwks.issuer.clone();
     tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, runtime).await;
+        start_redwire_listener(cfg, runtime)
+            .await
+            .expect("RedWire server");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
