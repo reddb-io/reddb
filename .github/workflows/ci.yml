@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ea1536a364f3c3df51d247634b39fc41b50259d5
+          ref: 18e965e088946dc244535f582adc8adcdc145ef9
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,7 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/finished_ones_are_gone/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/finished_ones_are_gone|a_transaction_pushed/)'
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
