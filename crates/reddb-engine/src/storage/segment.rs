@@ -491,7 +491,7 @@ impl FlatRowHeader {
 }
 
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
-pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
+pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384 * 16;
 
 /// Stable append-only positions, bounded when a scan opens the segment.
 pub struct SegmentScanCursor {

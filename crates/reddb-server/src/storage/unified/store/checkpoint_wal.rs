@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) const ROW_REFERENCES_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
+const REFERENCE_BATCH_BYTES_MAX: usize = 16 * 8 * 1024 * 1024;
 
 /// Both inline (0) and vocabulary-backed (6) table names encode a table row.
 const TABLE_ROW_KINDS: [u8; 2] = [0, 6];
