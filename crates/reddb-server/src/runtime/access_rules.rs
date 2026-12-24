@@ -835,7 +835,7 @@ fn created_at(db: &RedDB, name: &str) -> Option<ChangeRecordJsonValue> {
     Some(u64::try_from(created).unwrap_or(u64::MAX).into())
 }
 
-fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()> {
+pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()> {
     let store = db.store();
     let internal = |error: String| RedDBError::Internal(error);
     materialized_view::remove_by_name(&store, name)?;
