@@ -3445,7 +3445,9 @@ impl RedDBRuntime {
                 // When the source was `None` or `TableSource::Name(_)`, the
                 // real lookup key is `tq.table` — check the view registry.
                 match self.view_body(views, &tq.table) {
-                    Some(body) => super::view_select::select_from_view(tq, body),
+                    Some(body) => super::view_select::select_from_view(tq, body, &|nested| {
+                        self.names_from_around(nested)
+                    }),
                     None => QueryExpr::Table(tq),
                 }
             }
@@ -3461,9 +3463,7 @@ impl RedDBRuntime {
                     };
                     **side = match ((**side).clone(), body) {
                         (QueryExpr::Table(table), Some(body)) => {
-                            let has_policies = matches!(&body, QueryExpr::Table(body)
-                                if self.is_rls_enabled(&body.table));
-                            super::view_select::join_view(table, body, has_policies)
+                            super::view_select::join_view(table, body)
                         }
                         (other, _) => self.rewrite_view_refs_inner(views, other),
                     };

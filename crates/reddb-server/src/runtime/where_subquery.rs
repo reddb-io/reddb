@@ -477,6 +477,15 @@ impl RedDBRuntime {
         names
     }
 
+    /// The names without a table that `query` may read from the row around it:
+    /// all but those that its own FROM has for certain.
+    pub(super) fn names_from_around(&self, query: &QueryExpr) -> BTreeSet<String> {
+        let db = self.inner.db.snapshot();
+        let mut names = unqualified_names(query);
+        names.retain(|name| name != "*" && !is_row_field(name) && !surely_reads(&db, query, name));
+        names
+    }
+
     /// Whether a nested SELECT in `expr` reads the current row of `scopes`.
     pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
         any_part(expr, |part| match part {
@@ -608,6 +617,20 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
             .iter()
             .any(|column| column.name.eq_ignore_ascii_case(name))
     })
+}
+
+/// Whether the FROM of `query` declares a column `name`.
+fn surely_reads(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    match query {
+        QueryExpr::Table(table) => match &table.source {
+            None | Some(TableSource::Name(_)) => declares(db, &table.table, name) == Some(true),
+            _ => false,
+        },
+        QueryExpr::Join(join) => {
+            surely_reads(db, &join.left, name) || surely_reads(db, &join.right, name)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a column `name` can come from the FROM of `query`.

@@ -5,7 +5,7 @@
 //! as they do without the view. Any other view is read like
 //! `FROM (body) AS view`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
@@ -15,11 +15,19 @@ use reddb_rql::ast::{
 use reddb_rql::sql_lowering::{effective_table_projections, expr_to_filter, filter_to_expr};
 
 use super::having_exists::{rewrite_expr, visit_table_exists};
-use super::impl_core_outer_scope::relation_scopes_for_query;
+use super::impl_core_outer_scope::{relation_scopes_for_query, table_scopes};
 use super::query_exec::table_query_is_storage_free;
 
+/// The names without a table that a nested SELECT may take from the row around
+/// it.
+pub(super) type NamesFromAround<'a> = &'a dyn Fn(&QueryExpr) -> BTreeSet<String>;
+
 /// `body` is the SELECT of the view, with the views it reads already replaced.
-pub(super) fn select_from_view(mut outer: TableQuery, body: QueryExpr) -> QueryExpr {
+pub(super) fn select_from_view(
+    mut outer: TableQuery,
+    body: QueryExpr,
+    from_around: NamesFromAround<'_>,
+) -> QueryExpr {
     let whole = selects_all(&outer) && !has_own_steps(&outer);
     let mut body = match body {
         QueryExpr::Table(body) => body,
@@ -27,7 +35,7 @@ pub(super) fn select_from_view(mut outer: TableQuery, body: QueryExpr) -> QueryE
         body => return derived(outer, body),
     };
 
-    let columns = ViewColumns::new(&outer, &body);
+    let columns = ViewColumns::new(&outer, &body, from_around);
     let filters_rows = only_filters_and_projects(&body);
     if filters_rows {
         if let Some(filter) = outer_filter(&outer).and_then(|filter| columns.on_table(&filter)) {
@@ -52,20 +60,16 @@ pub(super) fn select_from_view(mut outer: TableQuery, body: QueryExpr) -> QueryE
 }
 
 /// A view as one side of a join, which knows it by its alias or its name.
-/// With `has_policies`, a row policy may test a column that the view leaves out.
-pub(super) fn join_view(side: TableQuery, body: QueryExpr, has_policies: bool) -> QueryExpr {
+pub(super) fn join_view(side: TableQuery, body: QueryExpr) -> QueryExpr {
     if let QueryExpr::Table(body) = &body {
-        // The join reads the columns of the table, not those of the SELECT.
+        // The join reads every column of the table, also one that a view with a
+        // list leaves out.
         let mut same_rows = selects_all(&side)
-            && (selects_all(body) || !has_policies)
+            && selects_all(body)
             && outer_filter(&side).is_none()
             && !has_window(&side)
             && !changes_rows(body)
-            && !has_window_function(body)
-            && ViewColumns::new(&side, body)
-                .named
-                .iter()
-                .all(|(name, source)| source.as_ref() == Some(&FieldRef::column("", name)));
+            && !has_window_function(body);
         visit_table_exists(body, |_| same_rows = false);
         if same_rows {
             let mut body = body.clone();
@@ -166,22 +170,31 @@ fn move_window(outer: &mut TableQuery, body: &mut TableQuery) -> bool {
 }
 
 /// The columns a view gives, and where each one comes from.
-struct ViewColumns {
+struct ViewColumns<'a> {
     /// The names the outer SELECT may put before a column.
     relation: [String; 2],
+    /// The names of the table behind the view, which the outer SELECT may not
+    /// use.
+    behind: Vec<String>,
+    from_around: NamesFromAround<'a>,
     /// The table column behind a name. `None`: the view computes it.
     named: HashMap<String, Option<FieldRef>>,
     /// The view has every other column of its table too.
     rest: bool,
 }
 
-impl ViewColumns {
-    fn new(outer: &TableQuery, body: &TableQuery) -> Self {
+impl<'a> ViewColumns<'a> {
+    fn new(outer: &TableQuery, body: &TableQuery, from_around: NamesFromAround<'a>) -> Self {
+        let relation = [
+            outer.table.clone(),
+            outer.alias.clone().unwrap_or_else(|| outer.table.clone()),
+        ];
+        let mut behind = table_scopes(body);
+        behind.retain(|name| !relation.contains(name));
         let mut columns = Self {
-            relation: [
-                outer.table.clone(),
-                outer.alias.clone().unwrap_or_else(|| outer.table.clone()),
-            ],
+            relation,
+            behind,
+            from_around,
             named: HashMap::new(),
             rest: selects_all(body),
         };
@@ -275,16 +288,21 @@ impl ViewColumns {
                     || matches!(field, FieldRef::TableColumn { table, column }
                         if table.is_empty() && outputs.contains(column.as_str()));
             }
-            Expr::Subquery { query, .. } => unchanged &= self.nested_unchanged(&query.query),
+            Expr::Subquery { query, .. } => unchanged &= self.nested_unchanged(&query.query, &[]),
             _ => {}
         });
         unchanged
     }
 
     /// A nested SELECT has columns of its own, so only names that mean another
-    /// column of the table count.
-    fn nested_unchanged(&self, query: &QueryExpr) -> bool {
-        let mut unchanged = true;
+    /// column of the table count, and those that only the table has: the row
+    /// around it must not give a column that the view leaves out. `around` are
+    /// the tables of the SELECTs between this one and the view.
+    fn nested_unchanged(&self, query: &QueryExpr, around: &[String]) -> bool {
+        let mut scopes = relation_scopes_for_query(query);
+        scopes.extend_from_slice(around);
+        let left_out = |name: &String| self.source(&FieldRef::column("", name)).is_none();
+        let mut unchanged = self.rest || !(self.from_around)(query).iter().any(left_out);
         visit_query_expr(query, &mut |part| match part {
             Expr::Column { field, .. } => {
                 let FieldRef::TableColumn { table, column } = field else {
@@ -292,9 +310,12 @@ impl ViewColumns {
                 };
                 let may_read_view = self.is_relation(table)
                     || table.is_empty() && self.named.contains_key(column.as_str());
-                unchanged &= !may_read_view || self.is_unchanged(field);
+                let reads_behind = self.behind.contains(table) && !scopes.contains(table);
+                unchanged &= !reads_behind && (!may_read_view || self.is_unchanged(field));
             }
-            Expr::Subquery { query, .. } => unchanged &= self.nested_unchanged(&query.query),
+            Expr::Subquery { query, .. } => {
+                unchanged &= self.nested_unchanged(&query.query, &scopes);
+            }
             _ => {}
         });
         unchanged

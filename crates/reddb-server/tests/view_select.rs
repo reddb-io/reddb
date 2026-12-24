@@ -1,22 +1,25 @@
 //! A SELECT over a view gives the rows that it gives over a table with the same
 //! rows (B-350).
 
+use reddb_server::auth::{
+    enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
+    AuthStore, Role, UserId,
+};
+use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use std::sync::Arc;
 
-/// The rows that `base` and `s` hold.
-const SETUP: &[&str] = &[
-    "CREATE TABLE base (o_id INT, note TEXT, n INT, hidden TEXT)",
-    "INSERT INTO base (o_id, note, n, hidden) VALUES (7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3'), (10, 'b', 3, 'h4')",
-    "CREATE TABLE s (id INT, w INT)",
-    "INSERT INTO s (id, w) VALUES (1, 7), (2, 9), (3, 11)",
-];
+/// The rows that `base` holds, and the one that a test hides.
+const ROWS: &str = "(7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3')";
+const LAST_ROW: &str = "(10, 'b', 3, 'h4')";
 
 /// A name, the columns and rows of the table to compare with, and the view.
 const VIEWS: &[(&str, &str, &str, &str)] = &[
     ("plain", "o_id INT, note TEXT, n INT", "(8, 'a', 2), (9, 'b', 3), (10, 'b', 3)", "SELECT o_id, note, n FROM base WHERE o_id > 7"),
     ("star", "o_id INT, note TEXT, n INT, hidden TEXT", "(7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3'), (10, 'b', 3, 'h4')", "SELECT * FROM base"),
+    ("star_limit", "o_id INT, note TEXT, n INT, hidden TEXT", "(10, 'b', 3, 'h4'), (9, 'b', 3, 'h3')", "SELECT * FROM base ORDER BY o_id DESC LIMIT 2"),
     ("alias", "o_id INT, n INT", "(9, 3), (10, 3)", "SELECT b.o_id, b.n FROM base b WHERE b.n > 2"),
     ("renamed", "o_id INT, n INT", "(1, 7), (2, 8), (3, 9), (3, 10)", "SELECT n AS o_id, o_id AS n FROM base"),
     ("computed", "o_id INT, n INT", "(7, 2), (8, 4), (9, 6), (10, 6)", "SELECT o_id, n * 2 AS n FROM base"),
@@ -116,11 +119,8 @@ const JOINS: &[&str] = &[
 ];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    for sql in SETUP {
-        run(&runtime, sql);
-    }
-    for (name, columns, rows, view) in VIEWS {
+    let runtime = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
+    for (name, columns, rows, _) in VIEWS {
         run(&runtime, &format!("CREATE TABLE t_{name} ({columns})"));
         let names: Vec<&str> = columns
             .split(", ")
@@ -131,9 +131,67 @@ fn runtime() -> RedDBRuntime {
             &runtime,
             &format!("INSERT INTO t_{name} ({names}) VALUES {rows}"),
         );
+    }
+    runtime
+}
+
+/// The views of a `base` with these rows, where `note` is of the type `note`.
+fn views_of(note: &str, rows: &str) -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        format!("CREATE TABLE base (o_id INT, note {note}, n INT, hidden TEXT)").as_str(),
+        format!("INSERT INTO base (o_id, note, n, hidden) VALUES {rows}").as_str(),
+        "CREATE TABLE s (id INT, w INT)",
+        "INSERT INTO s (id, w) VALUES (1, 7), (2, 9), (3, 11)",
+        "CREATE TABLE s2 (x TEXT)",
+        "INSERT INTO s2 (x) VALUES ('h2'), ('h3'), ('h4')",
+    ] {
+        run(&runtime, sql);
+    }
+    for (name, _, _, view) in VIEWS {
         run(&runtime, &format!("CREATE VIEW v_{name} AS {view}"));
     }
     runtime
+}
+
+/// What the user `reader` gets, who may only read.
+fn reader(runtime: &RedDBRuntime, select: &str, sql: &str) -> Result<Vec<String>, String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            clear_current_auth_identity();
+        }
+    }
+    let _reset = Reset;
+    set_current_auth_identity("reader".to_string(), Role::Read);
+    answer(runtime, select, sql, &[])
+}
+
+/// Lets `reader` read everything but the `denied` resource.
+fn add_reader(runtime: &RedDBRuntime, denied: &str) {
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    store.create_user("reader", "p", Role::Read).expect("user");
+    let policy = format!(
+        r#"{{"id":"reader","version":1,"statements":[
+            {{"effect":"allow","actions":["select"],
+              "resources":["database:*","table:*","collection:*"]}},
+            {{"effect":"deny","actions":["select"],"resources":["{denied}"]}}]}}"#
+    );
+    store
+        .put_policy(Policy::from_json_str(&policy).expect("policy"))
+        .expect("store policy");
+    store
+        .attach_policy(PrincipalRef::User(UserId::platform("reader")), "reader")
+        .expect("attach policy");
+    store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+    runtime.set_auth_store(store);
+}
+
+/// Without ORDER BY, LIMIT may keep any rows.
+fn same_rows(select: &str, right: &[String], got: &[String]) -> bool {
+    let any_rows =
+        (select.contains("LIMIT") || select.contains("OFFSET")) && !select.contains("ORDER BY");
+    right == got || any_rows && count(right) == count(got)
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -182,7 +240,7 @@ fn answer(
     Ok(rows)
 }
 
-/// Without ORDER BY, LIMIT may keep any rows.
+/// The names of the columns in each row.
 fn count(rows: &[String]) -> Vec<String> {
     let names = |row: &String| {
         let fields = row.split(' ').map(|field| field.split('=').next());
@@ -214,11 +272,7 @@ fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Ve
             for sql in sources {
                 let got = answer(runtime, select, sql, params);
                 let same = match (&table, &got) {
-                    (Ok(table), Ok(got)) => {
-                        let any_rows = (select.contains("LIMIT") || select.contains("OFFSET"))
-                            && !select.contains("ORDER BY");
-                        table == got || any_rows && count(table) == count(got)
-                    }
+                    (Ok(table), Ok(got)) => same_rows(select, table, got),
                     (Err(_), Err(_)) => true,
                     // EXISTS reads a collection only.
                     (Ok(_), Err(_)) => select.contains("EXISTS (SELECT 1 FROM {}"),
@@ -288,6 +342,127 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
                 .flatten()
                 .any(|row| row.contains("=h") || select.contains("WHERE hidden") && row != "c=0");
             assert!(!found, "{sql}: {rows:?}");
+        }
+        // Not by a nested SELECT that reads the row around it, nor by a JOIN.
+        for select in [
+            "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = hidden)",
+            "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = base.hidden)",
+            "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s2 WHERE s2.x = {}.hidden)",
+            "SELECT n, (SELECT x FROM s2 WHERE s2.x = hidden) AS x FROM {}",
+            "SELECT n, (SELECT x FROM s2 WHERE s2.x = base.hidden) AS x FROM {}",
+            "SELECT s.id, y.hidden AS x FROM s JOIN {} y ON s.id = y.n",
+            "SELECT s.id, hidden AS x FROM s JOIN {} y ON s.id = y.n",
+            "SELECT s.id FROM s JOIN {} y ON s.id = y.n WHERE y.hidden LIKE 'h%'",
+            "SELECT s2.x FROM s2 JOIN {} y ON s2.x = y.hidden",
+            "SELECT * FROM s JOIN {} y ON s.id = y.n",
+        ] {
+            let sql = select.replace("{}", &format!("v_{name}"));
+            let rows = answer(&runtime, &sql, &sql, &[]).unwrap_or_default();
+            let found =
+                match sql.contains(" x FROM ") || sql.contains('*') || sql.contains("s2.x FROM") {
+                    true => rows.iter().any(|row| row.contains("='h")),
+                    false => !rows.is_empty(),
+                };
+            assert!(!found, "{sql}: {rows:?}");
+        }
+    }
+}
+
+/// The policy tests a column that most views leave out and one that a view
+/// gives to another column.
+#[test]
+fn a_view_shows_only_the_rows_that_a_policy_allows() {
+    let allowed = views_of("TEXT", ROWS);
+    let all = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
+    for sql in [
+        "CREATE POLICY few ON base USING (o_id <> 10 AND hidden <> 'h4')",
+        "ALTER TABLE base ENABLE ROW LEVEL SECURITY",
+    ] {
+        run(&all, sql);
+    }
+    let mut wrong = Vec::new();
+    for (name, ..) in VIEWS {
+        for select in SELECTS.iter().chain(JOINS) {
+            let sql = select.replace("{}", &format!("v_{name}"));
+            let right = answer(&allowed, select, &sql, &[]);
+            let got = reader(&all, select, &sql);
+            let same = match (&right, &got) {
+                (Ok(right), Ok(got)) => same_rows(select, right, got),
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            if !same {
+                wrong.push(format!("{sql}\n    right {right:?}\n    got   {got:?}"));
+            }
+        }
+    }
+    assert_none(wrong);
+}
+
+/// Statements that show or test a text column, `{c}`, of a view.
+const PROBES: &[&str] = &[
+    "SELECT * FROM {}",
+    "SELECT {c} AS x FROM {}",
+    "SELECT MIN({c}) AS m FROM {}",
+    "SELECT {c} AS x, COUNT(*) AS c FROM {} GROUP BY {c}",
+    "SELECT DISTINCT {c} AS x FROM {}",
+    "SELECT y.{c} AS x FROM s JOIN {} y ON s.id = y.n",
+    "SELECT * FROM s JOIN {} y ON s.id = y.n",
+    "SELECT n, (SELECT y.{c} FROM {} y ORDER BY y.o_id LIMIT 1) AS x FROM {}",
+];
+const GUESSES: &[&str] = &[
+    "SELECT n FROM {} WHERE {c} = '{g}'",
+    "SELECT COUNT(*) AS c FROM {} WHERE {c} LIKE '{g}%'",
+    "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = n AND {c} = '{g}')",
+    "SELECT s.id FROM s JOIN {} y ON s.id = y.n WHERE y.{c} = '{g}'",
+    "SELECT n FROM {} WHERE CASE WHEN {c} = '{g}' THEN 1 ELSE 0 END = 1",
+];
+
+/// `column` of `base` holds `values`, and `reader` must not learn them.
+fn assert_unreadable(runtime: &RedDBRuntime, column: &str, values: &[&str]) {
+    for (name, ..) in VIEWS {
+        for probe in PROBES {
+            let sql = probe
+                .replace("{}", &format!("v_{name}"))
+                .replace("{c}", column);
+            let rows = reader(runtime, &sql, &sql).unwrap_or_default();
+            let found = values
+                .iter()
+                .any(|value| rows.iter().any(|row| row.contains(&format!("'{value}'"))));
+            assert!(!found, "{sql}: {rows:?}");
+        }
+        for guess in GUESSES {
+            let sql = guess
+                .replace("{}", &format!("v_{name}"))
+                .replace("{c}", column);
+            let right = reader(runtime, &sql, &sql.replace("{g}", values[0]));
+            let wrong = reader(runtime, &sql, &sql.replace("{g}", "zz"));
+            assert_eq!(right, wrong, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_view_does_not_show_a_masked_value() {
+    let runtime = views_of("TEXT MASKED WITH DEFAULT", &format!("{ROWS}, {LAST_ROW}"));
+    add_reader(&runtime, "table:nothing");
+    assert_unreadable(&runtime, "note", &["b", "a", "c"]);
+}
+
+#[test]
+fn a_view_does_not_show_a_denied_column() {
+    let runtime = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
+    add_reader(&runtime, "column:base.hidden");
+    assert_unreadable(&runtime, "hidden", &["h3", "h1", "h2", "h4"]);
+    // A view without the column can be read.
+    for name in ["plain", "alias", "computed", "sorted", "group", "join"] {
+        for select in [
+            "SELECT n FROM {}",
+            "SELECT y.n FROM s JOIN {} y ON s.id = y.n",
+        ] {
+            let sql = select.replace("{}", &format!("v_{name}"));
+            let rows = reader(&runtime, &sql, &sql).expect(&sql);
+            assert!(!rows.is_empty(), "{sql}");
         }
     }
 }
