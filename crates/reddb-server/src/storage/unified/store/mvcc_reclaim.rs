@@ -91,7 +91,36 @@ const RECLAIM_SLICE_CHECK_STRIDE: usize = 64;
 /// Maximum dead versions deleted under a single `maintenance_fence` slice so
 /// `delete_batch_between_walks` cannot stretch a fence hold while idle bursts
 /// still drain up to the full `reclaim_budget` across consecutive slices.
-pub(crate) const RECLAIM_DELETE_BATCH_MAX: usize = 64;
+const RECLAIM_DELETE_BATCH_MAX: usize = 64;
+
+/// How much one call may do. A slice is the time of one fence, for which a
+/// statement can have to wait.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReclaimSlices {
+    pub(crate) slices: usize,
+    /// Dead versions deleted in a slice.
+    pub(crate) rows: usize,
+    /// After this long a slice looks for no more of them.
+    pub(crate) time: std::time::Duration,
+}
+
+impl ReclaimSlices {
+    pub(crate) const ALL: Self = Self {
+        slices: usize::MAX,
+        rows: RECLAIM_DELETE_BATCH_MAX,
+        time: RECLAIM_FENCE_SLICE_MAX,
+    };
+    pub(crate) const ONE: Self = Self {
+        slices: 1,
+        ..Self::ALL
+    };
+    /// On a busy machine every wait adds to those of the statements before.
+    pub(crate) const BUSY: Self = Self {
+        slices: 1,
+        rows: 16,
+        time: std::time::Duration::from_micros(500),
+    };
+}
 
 #[cfg(test)]
 mod slice_test_hooks {
@@ -362,7 +391,7 @@ impl UnifiedStore {
             |_| Ok(cutoff),
             scan_budget,
             reclaim_budget,
-            usize::MAX,
+            ReclaimSlices::ALL,
         )
     }
 
@@ -372,8 +401,8 @@ impl UnifiedStore {
     ///
     /// To prevent multi-thousand-row background scans from stalling foreground
     /// writers behind `vault_publication_lock`, work is sliced into bounded
-    /// lock-hold intervals (`<= RECLAIM_FENCE_SLICE_MAX`, `<= RECLAIM_DELETE_BATCH_MAX`
-    /// deletions per slice). Each slice flushes its own validated deletions,
+    /// lock-hold intervals (`limits.time`, `limits.rows` deletions
+    /// per slice). Each slice flushes its own validated deletions,
     /// drops all generation pins, and releases the fence with `unlock_fair`
     /// before yielding. When no writer contends for the fence, subsequent slices
     /// resume immediately via `try_lock` so idle dead-version drains retain full
@@ -386,7 +415,7 @@ impl UnifiedStore {
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         scan_budget: usize,
         reclaim_budget: usize,
-        slices_max: usize,
+        limits: ReclaimSlices,
     ) -> Result<usize, StoreError> {
         let tick_started = std::time::Instant::now();
         let read_limit = self.mvcc_reclaim_read_limit();
@@ -399,7 +428,7 @@ impl UnifiedStore {
         while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
             if slice_index > 0 {
-                if slice_index >= slices_max
+                if slice_index >= limits.slices
                     || tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX
                 {
                     break;
@@ -430,8 +459,7 @@ impl UnifiedStore {
                 publication.unlock_fair();
                 break;
             }
-            let allowance =
-                self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
+            let allowance = self.maintenance_allowance_up_to(&cursor.collection, limits.rows);
             if allowance == 0 {
                 // The pass ends here: the caller moves on to the next collection
                 // and comes back to this one after the checkpoint.
@@ -439,7 +467,7 @@ impl UnifiedStore {
                 publication.unlock_fair();
                 break;
             }
-            let slice_reclaim_budget = reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX);
+            let slice_reclaim_budget = reclaim_left.min(allowance).min(limits.rows);
             let slice_cutoff = match cutoff(&cursor.collection) {
                 Ok(c) => c,
                 Err(err) => {
@@ -480,7 +508,7 @@ impl UnifiedStore {
                 });
                 if (test_slice_max_rows > 0 && slice_scanned >= test_slice_max_rows)
                     || (slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
-                        && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX)
+                        && slice_started.elapsed() >= limits.time)
                 {
                     slice_budget_hit = true;
                     break;
@@ -602,12 +630,12 @@ impl UnifiedStore {
                                 reclaim.push(id);
                             }
                         }
-                        if slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX {
+                        if slice_started.elapsed() >= limits.time {
                             break;
                         }
                     } else if slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
                         && slice_scanned.is_multiple_of(RECLAIM_SLICE_CHECK_STRIDE)
-                        && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX
+                        && slice_started.elapsed() >= limits.time
                     {
                         break;
                     }
@@ -1182,7 +1210,7 @@ mod tests {
                     |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
                     8_192,
                     1_024,
-                    usize::MAX,
+                    ReclaimSlices::ALL,
                 )
                 .expect("sliced reclaim tick");
             reclaimed_total += reclaimed;
@@ -1443,7 +1471,7 @@ mod tests {
                     |_| Ok(cutoff_read.load(Ordering::SeqCst)),
                     512,
                     512,
-                    usize::MAX,
+                    ReclaimSlices::ALL,
                 )
                 .unwrap();
             slice_test_hooks::reset();

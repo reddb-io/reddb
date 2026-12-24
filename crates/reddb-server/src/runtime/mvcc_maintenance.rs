@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use super::busy_slot::Did;
 use super::RedDBRuntime;
 use crate::storage::profile::DeployProfile;
-use crate::storage::unified::store::{MvccReclaimCursor, RECLAIM_DELETE_BATCH_MAX};
+use crate::storage::unified::store::{MvccReclaimCursor, ReclaimSlices};
 use crate::storage::StoreError;
 
 #[derive(Default)]
@@ -36,7 +36,7 @@ impl RedDBRuntime {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return false;
         };
-        self.reclaim_history_tick_count(&mut state, usize::MAX)
+        self.reclaim_history_tick_count(&mut state, ReclaimSlices::ALL)
             .is_some()
     }
 
@@ -46,8 +46,8 @@ impl RedDBRuntime {
     /// wall-clock and tick cap while honoring `maintenance_allowance` so
     /// checkpoints remain sparse deltas (B-33).
     ///
-    /// Each tick holds the publication fence once, for about two
-    /// milliseconds. Several in a row held a statement for all of them; the
+    /// Each tick holds the publication fence once, for about the time in
+    /// `ReclaimSlices`. Several in a row held a statement for all of them; the
     /// pause lets it through after one (B-516).
     ///
     /// On a busy machine it does little, but goes on: a server busy with its
@@ -59,26 +59,26 @@ impl RedDBRuntime {
         const MAX_EMPTY_SCANS: usize = 16;
         const MAX_BURST_WALL: Duration = Duration::from_millis(150);
         const PAUSE: Duration = Duration::from_millis(10);
-        // A tick shorter than this found next to nothing to read or remove.
-        const PAUSE_AFTER: Duration = Duration::from_millis(1);
         const BUSY_TICKS: usize = 4;
         const BUSY_BURST_WALL: Duration = Duration::from_millis(500);
 
         let busy = self.hardware_governor().should_shed_background();
-        let ticks_max = if busy {
-            BUSY_TICKS
+        let (ticks_max, limits) = if busy {
+            (BUSY_TICKS, ReclaimSlices::BUSY)
         } else {
-            MAX_PRODUCTIVE_TICKS
+            (MAX_PRODUCTIVE_TICKS, ReclaimSlices::ONE)
         };
+        // A tick shorter than this found next to nothing to read or remove.
+        let pause_after = limits.time / 2;
         let tick = || {
             let started = Instant::now();
             // Not held during the pause: statements under memory pressure
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
-            let reclaimed = self.reclaim_history_tick_count(&mut state, 1)?;
-            let did = if reclaimed >= RECLAIM_DELETE_BATCH_MAX / 2 {
+            let reclaimed = self.reclaim_history_tick_count(&mut state, limits)?;
+            let did = if reclaimed >= limits.rows / 2 {
                 Did::AllItCould
-            } else if started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0) {
+            } else if started.elapsed() >= pause_after || (busy && reclaimed > 0) {
                 Did::Work
             } else {
                 Did::Nothing
@@ -196,7 +196,7 @@ impl RedDBRuntime {
     fn reclaim_history_tick_count(
         &self,
         state: &mut MvccMaintenance,
-        slices_max: usize,
+        limits: ReclaimSlices,
     ) -> Option<usize> {
         let db = self.db();
         let options = db.options();
@@ -268,7 +268,7 @@ impl RedDBRuntime {
             },
             scan_budget,
             reclaim_budget,
-            slices_max,
+            limits,
         );
         match result {
             Ok(reclaimed) => {
@@ -471,21 +471,20 @@ mod tests {
         );
     }
 
-    /// With a fixed pause a busy machine removed about 700 old versions a
-    /// second, however many the updates left behind.
+    /// With a fixed pause a busy machine removed 256 old versions and slept,
+    /// however many the updates left behind.
     #[test]
-    fn reclaim_keeps_pace_with_steady_updates_on_a_busy_machine() {
+    fn a_busy_burst_goes_on_while_many_old_versions_wait() {
         const ROWS: usize = 2_000;
-        const PER_STATEMENT: usize = 100;
-        const STATEMENTS: usize = 100;
-        const EVERY: Duration = Duration::from_millis(50);
+        const UPDATES: usize = 2;
         let directory = tempfile::tempdir().unwrap();
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(directory.path().join("busy-steady.rdb"))
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("busy-burst.rdb"))
                 .with_memory_budget(256 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
         .unwrap();
+        drop(runtime.background_tasks.take());
         runtime.hardware_governor().stay_busy_for_test();
         runtime
             .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -497,24 +496,20 @@ mod tests {
             let sql = format!("INSERT INTO busy (id, n) VALUES {}", values.join(","));
             runtime.execute_query(&sql).unwrap();
         }
-        let manager = runtime.db().store().get_collection("busy").unwrap();
-        let started = Instant::now();
-        for statement in 0..STATEMENTS {
-            let from = statement * PER_STATEMENT % ROWS;
-            let sql = format!(
-                "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
-                from + PER_STATEMENT
-            );
-            runtime.execute_query(&sql).unwrap();
-            let next = started + EVERY * (statement as u32 + 1);
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        for _ in 0..UPDATES {
+            runtime.execute_query("UPDATE busy SET n = n + 1").unwrap();
         }
-        let left = manager.count() - ROWS;
-        assert!(
-            left < STATEMENTS * PER_STATEMENT / 2,
-            "{left} old versions left after {:?}",
-            started.elapsed()
-        );
+        let manager = runtime.db().store().get_collection("busy").unwrap();
+        let mut left = manager.count() - ROWS;
+        assert!(left > ROWS, "{left} old versions before the first burst");
+        let mut bursts = 0;
+        while left > 0 && bursts < 40 {
+            runtime.try_reclaim_history_burst();
+            left = manager.count() - ROWS;
+            bursts += 1;
+        }
+        // 256 in each would take 16.
+        assert!(bursts <= 11, "{bursts} bursts, {left} old versions left");
     }
 
     /// Reclaim took a fixed share of each checkpoint. Statements that changed
