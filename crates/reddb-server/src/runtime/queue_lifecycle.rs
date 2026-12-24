@@ -1807,13 +1807,10 @@ mod tests {
 
     #[test]
     fn claim_that_exhausts_attempts_retires_delivery() {
-        // max_attempts=1: the first claim's bump_attempt pushes attempts
-        // to 1, which is NOT > max — so the claim succeeds. The second
-        // claim's bump pushes attempts to 2, which IS > max — so it
-        // routes through nack-style retirement (drop, since no DLQ).
+        // One initial delivery and one successful claim use both attempts.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
-        store.seed_max_attempts("q", 1, 1);
+        store.seed_max_attempts("q", 1, 2);
         let lc = lifecycle_with_clock(
             store,
             LifecycleConfig {
@@ -2114,7 +2111,7 @@ mod tests {
             },
             clock.clone(),
         );
-        // Deliver (no bump) then expire so the delivery is claimable.
+        // Expire the initial delivery. The new consumer gets delivery two.
         let _ = lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .expect("deliver");
@@ -2135,7 +2132,7 @@ mod tests {
                 message_id: 1,
                 payload: Value::text("payload"),
                 consumer: "consumer-z".to_string(),
-                delivery_count: 1,
+                delivery_count: 2,
             },
         );
     }
@@ -2172,11 +2169,10 @@ mod tests {
 
     #[test]
     fn claim_delivering_skips_exhausted_delivery() {
-        // max=1: first claim bumps to 1 (returned); second claim bumps to
-        // 2 (> max) → retired (dropped), not returned.
+        // The initial delivery and the first claim consume the budget.
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "payload")]);
-        store.seed_max_attempts("q", 1, 1);
+        store.seed_max_attempts("q", 1, 2);
         let lc = lifecycle_with_clock(
             store,
             LifecycleConfig {
@@ -2194,7 +2190,7 @@ mod tests {
             .claim_delivering("q", "cx", 100, &QueueTxn::new())
             .expect("claim-1");
         assert_eq!(c1.len(), 1);
-        assert_eq!(c1[0].delivery_count, 1);
+        assert_eq!(c1[0].delivery_count, 2);
 
         clock.advance(Duration::from_millis(500));
         let c2 = lc
