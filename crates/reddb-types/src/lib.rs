@@ -54,6 +54,7 @@ pub mod operator_catalog;
 pub mod parametric;
 pub mod polymorphic;
 pub mod queue_mode;
+pub mod rounding;
 pub mod serde_json;
 pub mod sql_array;
 pub mod table;
