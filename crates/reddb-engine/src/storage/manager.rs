@@ -6888,6 +6888,58 @@ mod tests {
         ticks
     }
 
+    fn check_sequence_after_seal(create_successor_first: bool) {
+        let manager = SegmentManager::new("users");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, vec![]);
+        let mut adopted = row(1);
+        adopted.sequence_id = 999;
+        manager.restore_snapshot_entity(adopted).expect("restore");
+        manager.force_seal().expect("seal");
+        if create_successor_first {
+            manager.get_or_create_growing();
+        }
+
+        let mut changed = manager.get(EntityId::new(1)).expect("sealed row");
+        changed.updated_at += 1;
+        manager.update(changed).expect("change sealed row");
+        manager.insert(row(2)).expect("insert after seal");
+        let first = manager.reserve_sequence_range(3);
+        let batch = (3..=5)
+            .map(|id| {
+                let mut next = row(id);
+                next.sequence_id = first + (id - 3);
+                next
+            })
+            .collect();
+        manager
+            .bulk_insert_preserving_sequence(batch)
+            .expect("insert reserved batch");
+        let sequences: Vec<_> = (1..=5)
+            .map(|id| manager.get(EntityId::new(id)).expect("row").sequence_id)
+            .collect();
+        assert_eq!(
+            manager.with_growing_read(|segment| segment.contains(EntityId::new(1))),
+            Some(false),
+            "the changed row must stay sealed"
+        );
+        assert_eq!(sequences[0], 999);
+        assert!(
+            sequences.windows(2).all(|pair| pair[0] < pair[1]),
+            "reused a sequence after seal: {sequences:?}"
+        );
+        assert_eq!(&sequences[2..], &[first, first + 1, first + 2]);
+    }
+
+    #[test]
+    fn sequence_after_seal_with_an_existing_successor() {
+        check_sequence_after_seal(true);
+    }
+
+    #[test]
+    fn sequence_after_seal_with_a_later_successor() {
+        check_sequence_after_seal(false);
+    }
+
     /// Rows 1 and 2 in one sealed segment, 3 and 4 in another, 5 in the growing one.
     fn rows_in_three_segments() -> SegmentManager {
         let manager = SegmentManager::new("users");
