@@ -807,6 +807,7 @@ fn settings_of(
     for key in [
         format!("collection.{name}.kind"),
         format!("collection_tenants.{name}"),
+        red_schema::creator_key(name),
         format!("durability.collection.{name}"),
     ] {
         if let Some(value) = settings.get(&key) {
@@ -844,6 +845,8 @@ fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()> {
             .map_err(|error| internal(error.to_string()))?;
     }
     db.clear_collection_default_ttl_ms(name);
+    // Also for a collection whose contract never arrived.
+    red_schema::set_collection_tenant(&store, name, None, 0)?;
     if db.collection_contract(name).is_some() {
         db.remove_collection_contract(name)
             .map_err(|error| internal(error.to_string()))?;
@@ -1402,6 +1405,90 @@ mod tests {
         assert!(logs_in(&users, "alice") && logs_in(&users, "bob"));
         let large = "x".repeat(1 << 23);
         users.vault_kv_try_set("large".into(), large).unwrap();
+    }
+
+    /// `GRANT` and `REVOKE` change a grant and its policy. Both are saved at
+    /// once, so a removed right never stays behind a success.
+    #[test]
+    fn a_grant_and_its_policy_are_saved_together() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("rights.rdb");
+        let admin = |runtime: &RedDBRuntime, sql: &str| {
+            set_current_auth_principal(UserId::platform("root"), Role::Admin);
+            let answer = runtime.execute_query(sql);
+            clear_current_auth_identity();
+            answer
+        };
+        let reads = |runtime: &RedDBRuntime, user: &str| {
+            set_current_auth_principal(UserId::platform(user), Role::Read);
+            let answer = runtime.execute_query("SELECT id FROM kept");
+            clear_current_auth_identity();
+            answer.is_ok()
+        };
+        let revoke = "REVOKE SELECT ON TABLE kept FROM alice, bob";
+        {
+            let (runtime, users) = open(&path, ReplicationConfig::standalone());
+            for user in ["alice", "bob"] {
+                users.create_user(user, "secret", Role::Read).unwrap();
+            }
+            admin(&runtime, "CREATE TABLE kept (id INT)").expect("table");
+            let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&saves);
+            users.set_vault_persist_hook(Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let grant = "GRANT SELECT ON TABLE kept TO alice, bob";
+            for (sql, allowed) in [(grant, true), (revoke, false), (grant, true)] {
+                saves.store(0, std::sync::atomic::Ordering::SeqCst);
+                admin(&runtime, sql).expect(sql);
+                assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1, "{sql}");
+                for user in ["alice", "bob"] {
+                    assert_eq!(reads(&runtime, user), allowed, "{sql}: {user}");
+                }
+            }
+            // The policy of an older GRANT that failed halfway goes too.
+            let policies = || users.list_policies().len();
+            let granted = policies();
+            let left = users.list_policies()[0].to_json_string();
+            let mut left = crate::auth::policies::Policy::from_json_str(&left).expect("policy");
+            left.id = "_grant_left_behind".into();
+            users.put_policy_internal(left).unwrap();
+            admin(&runtime, revoke).expect(revoke);
+            let revoked = policies();
+            assert!(users.get_policy("_grant_left_behind").is_none());
+            assert_eq!(granted - revoked, 2, "one for each user");
+            // If one target is refused, the others get nothing either.
+            let mixed = "GRANT SELECT ON TABLE kept TO alice, GROUP staff";
+            assert!(admin(&runtime, mixed).is_err());
+            assert!(!reads(&runtime, "alice"));
+            assert_eq!(policies(), revoked);
+            admin(&runtime, grant).expect(grant);
+            // Too large for a primary, which then cannot save any change.
+            let large = "x".repeat(crate::transport::max_replicated_entity_bytes() / 2);
+            users.vault_kv_try_set("large".into(), large).unwrap();
+        }
+        {
+            let (runtime, users) = open(&path, ReplicationConfig::primary());
+            let policies = || users.list_policies().len();
+            let before = policies();
+            let two = "GRANT SELECT ON TABLE kept, other TO alice, bob";
+            for refused in [revoke, two] {
+                assert!(admin(&runtime, refused).is_err(), "{refused}");
+                assert_eq!(policies(), before, "{refused}");
+            }
+            for user in ["alice", "bob"] {
+                assert!(reads(&runtime, user), "the refused change is undone");
+            }
+            let deletion = users.delete_user("bob").unwrap_err();
+            assert!(deletion.is_unsaved_change(), "{deletion}");
+            let unknown = users.delete_user("nobody").unwrap_err();
+            assert!(!unknown.is_unsaved_change(), "{unknown}");
+            users.vault_kv_try_delete("large").unwrap();
+            admin(&runtime, revoke).expect(revoke);
+            assert!(!reads(&runtime, "alice") && !reads(&runtime, "bob"));
+        }
+        let (runtime, _users) = open(&path, ReplicationConfig::standalone());
+        assert!(!reads(&runtime, "alice") && !reads(&runtime, "bob"));
     }
 
     #[test]

@@ -1,25 +1,26 @@
-use crate::health::{HealthReport, HealthState};
+use crate::health::{HealthIssue, HealthReport, HealthState};
 use crate::json::{Map, Value as JsonValue};
 use crate::storage::unified::devx::PhysicalAuthorityStatus;
 use crate::storage::unified::store::NativeRegistrySummary;
 
 pub(crate) fn health_json(report: &HealthReport) -> JsonValue {
-    let issues = report
-        .issues
-        .iter()
-        .map(|issue| {
-            let mut object = Map::new();
-            object.insert(
-                "component".to_string(),
-                JsonValue::String(issue.component.clone()),
-            );
-            object.insert(
-                "message".to_string(),
-                JsonValue::String(issue.message.clone()),
-            );
-            JsonValue::Object(object)
-        })
-        .collect();
+    let list = |issues: &[HealthIssue]| {
+        issues
+            .iter()
+            .map(|issue| {
+                let mut object = Map::new();
+                object.insert(
+                    "component".to_string(),
+                    JsonValue::String(issue.component.clone()),
+                );
+                object.insert(
+                    "message".to_string(),
+                    JsonValue::String(issue.message.clone()),
+                );
+                JsonValue::Object(object)
+            })
+            .collect()
+    };
 
     let diagnostics = report
         .diagnostics
@@ -39,7 +40,11 @@ pub(crate) fn health_json(report: &HealthReport) -> JsonValue {
             .to_string(),
         ),
     );
-    object.insert("issues".to_string(), JsonValue::Array(issues));
+    object.insert("issues".to_string(), JsonValue::Array(list(&report.issues)));
+    object.insert(
+        "warnings".to_string(),
+        JsonValue::Array(list(&report.warnings)),
+    );
     object.insert("diagnostics".to_string(), JsonValue::Object(diagnostics));
     object.insert(
         "checked_at_unix_ms".to_string(),

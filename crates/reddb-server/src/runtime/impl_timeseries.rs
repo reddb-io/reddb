@@ -122,6 +122,7 @@ impl RedDBRuntime {
         } else {
             timeseries_collection_contract(query)
         };
+        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
@@ -131,12 +132,12 @@ impl RedDBRuntime {
         // active tenant context exists, so typed surfaces like
         // `red.timeseries` can scope rows to the creating tenant just
         // like `red.tables` does for `CREATE TABLE`.
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
+        crate::runtime::set_collection_tenant(
+            &store,
+            &query.name,
+            crate::runtime::impl_core::current_tenant(),
+            created_at,
+        )?;
         save_timeseries_metadata(store.as_ref(), query)?;
 
         let spec = match &query.hypertable {
@@ -1540,6 +1541,60 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
         point.tags = tags;
     }
     std::borrow::Cow::Owned(hydrated)
+}
+
+/// The most series whose tags a thread keeps.
+const KEPT_SERIES_MAX: usize = 4096;
+
+/// The tags of a stored point, which keeps only the number of its series.
+/// `None` when that series is not known. A condition is tested row by row, so
+/// the answers are kept until the list of series changes.
+pub(crate) fn kept_series_tags(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    series_id: u64,
+) -> Option<HashMap<String, String>> {
+    struct Kept {
+        manager: std::sync::Weak<crate::storage::SegmentManager>,
+        revisions: (Vec<(u64, u64)>, u64),
+        collection: String,
+        tags: HashMap<u64, HashMap<String, String>>,
+    }
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+    }
+
+    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
+    // In this order: a checkpoint empties the list first and then raises the
+    // number, both under one lock.
+    let in_memory = manager.checkpoint_revisions();
+    let revisions = (in_memory, manager.backing_revision());
+    let known = KEPT.with_borrow_mut(|kept| {
+        if !kept.as_ref().is_some_and(|kept| {
+            kept.manager.as_ptr() == Arc::as_ptr(&manager)
+                && kept.revisions == revisions
+                && kept.collection == collection
+                && kept.tags.len() < KEPT_SERIES_MAX
+        }) {
+            *kept = Some(Kept {
+                manager: Arc::downgrade(&manager),
+                revisions: revisions.clone(),
+                collection: collection.to_string(),
+                tags: HashMap::new(),
+            });
+        }
+        kept.as_ref()?.tags.get(&series_id).cloned()
+    });
+    if known.is_some() {
+        return known;
+    }
+    let tags = resolve_timeseries_series_tags(store, collection, series_id)?;
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.tags.insert(series_id, tags.clone());
+        }
+    });
+    Some(tags)
 }
 
 /// Load `series_id -> tags` for a single time-series collection in one pass

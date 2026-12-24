@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::mvcc::{
-    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
+    set_current_auth_identity, set_current_auth_principal, set_current_connection_id,
+    set_current_tenant,
 };
 use reddb::{RedDBOptions, RedDBRuntime};
 
@@ -172,6 +174,149 @@ fn ask_gate_records_planner_audit_event_on_deny() {
         !body.contains("ai.credential.resolve"),
         "credential resolver must not run when the gate denied; audit:\n{body}"
     );
+}
+
+// --- EMBED() ------------------------------------------------------------
+
+#[test]
+fn embed_function_uses_the_same_gate() {
+    let (_dir, rt, store) = runtime_with_auth();
+    attach_user_policy(
+        &store,
+        "alice",
+        r#"{
+            "id":"alice-no-openai",
+            "version":1,
+            "statements":[
+                {"effect":"deny","actions":["ai:provider:openai"],"resources":["ai-provider:openai"]}
+            ]
+        }"#,
+    );
+
+    let err = err_text(as_user("alice", Role::Admin, || {
+        rt.execute_query("SELECT EMBED('hello', 'openai') AS e")
+    }));
+    assert!(
+        err.contains(&gate_error_msg("alice", "openai")),
+        "expected gate error, got: {err}"
+    );
+}
+
+/// Another tenant for the statement doesn't change who logged in.
+#[test]
+fn a_deny_also_counts_within_another_tenant() {
+    let (_dir, rt, store) = runtime_with_auth();
+    attach_user_policy(
+        &store,
+        "alice",
+        r#"{
+            "id":"alice-no-openai",
+            "version":1,
+            "statements":[
+                {"effect":"allow","actions":["tenant:assume"],"resources":["*"]},
+                {"effect":"deny","actions":["ai:provider:openai"],"resources":["ai-provider:openai"]}
+            ]
+        }"#,
+    );
+
+    for statement in [
+        "SELECT EMBED('hello', 'openai') AS e",
+        "ASK 'what is going on' USING openai",
+    ] {
+        let within = as_user("alice", Role::Admin, || {
+            rt.execute_query(&format!("WITHIN TENANT 'acme' {statement}"))
+        });
+        let local = as_user("alice", Role::Admin, || {
+            set_current_connection_id(542);
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("SET LOCAL TENANT 'acme'")
+                .expect("set local tenant");
+            let result = rt.execute_query(statement);
+            rt.execute_query("ROLLBACK").expect("rollback");
+            clear_current_connection_id();
+            result
+        });
+        for (how, result) in [("WITHIN", within), ("SET LOCAL", local)] {
+            let err = err_text(result);
+            assert!(
+                err.contains(&gate_error_msg("alice", "openai")),
+                "{how} {statement}: {err}"
+            );
+        }
+    }
+}
+
+/// A provider belongs to no tenant, so its name in a policy needs none.
+#[test]
+fn a_deny_counts_for_a_user_of_a_tenant() {
+    let (_dir, rt, store) = runtime_with_auth();
+    store
+        .create_user_in_tenant(Some("acme"), "tina", "p", Role::Admin)
+        .unwrap();
+    let tina = UserId::from_parts(Some("acme"), "tina");
+    for (id, resource) in [
+        ("exact", "ai-provider:openai"),
+        ("pattern", "ai-provider:open*"),
+    ] {
+        let policy = reddb::auth::policies::Policy::from_json_str(&format!(
+            r#"{{"id":"{id}","version":1,"statements":[
+                {{"effect":"deny","actions":["ai:provider:openai"],"resources":["{resource}"]}}
+            ]}}"#
+        ))
+        .unwrap();
+        store.put_policy(policy).unwrap();
+        let user = reddb::auth::store::PrincipalRef::User(tina.clone());
+        store.attach_policy(user.clone(), id).unwrap();
+        set_current_auth_principal(tina.clone(), Role::Admin);
+        set_current_tenant("acme".to_string());
+        let result = rt.execute_query("SELECT EMBED('hello', 'openai') AS e");
+        clear_current_auth_identity();
+        clear_current_tenant();
+        let err = err_text(result);
+        assert!(
+            err.contains(&gate_error_msg("tina", "openai")),
+            "{id}: {err}"
+        );
+        store.detach_policy(user, id).unwrap();
+    }
+}
+
+/// Only a denial refuses: a policy that allows one provider takes no other
+/// provider away.
+#[test]
+fn an_allow_for_one_provider_refuses_no_other() {
+    let (_dir, rt, store) = runtime_with_auth();
+    store
+        .create_user_in_tenant(Some("acme"), "tina", "p", Role::Admin)
+        .unwrap();
+    let tina = UserId::from_parts(Some("acme"), "tina");
+    let policy = reddb::auth::policies::Policy::from_json_str(
+        r#"{"id":"only-ollama","version":1,"statements":[
+            {"effect":"allow","actions":["ai:provider:ollama"],"resources":["ai-provider:ollama"]}
+        ]}"#,
+    )
+    .unwrap();
+    store.put_policy(policy).unwrap();
+    store
+        .attach_policy(
+            reddb::auth::store::PrincipalRef::User(tina.clone()),
+            "only-ollama",
+        )
+        .unwrap();
+    for provider in ["openai", "ollama"] {
+        set_current_auth_principal(tina.clone(), Role::Admin);
+        set_current_tenant("acme".to_string());
+        let result = rt.execute_query(&format!("ASK 'hello' USING {provider}"));
+        clear_current_auth_identity();
+        clear_current_tenant();
+        if let Err(error) = result {
+            let error = error.to_string();
+            assert!(
+                !error.contains(&gate_error_msg("tina", provider)),
+                "{provider}: {error}"
+            );
+        }
+    }
 }
 
 // --- INSERT ... WITH AUTO EMBED USING -----------------------------------

@@ -1949,21 +1949,8 @@ impl crate::RedDBRuntime {
             )));
         }
 
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return Ok(());
-        };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|subscription| {
-                subscription.enabled
-                    && (subscription.ops_filter.is_empty()
-                        || subscription
-                            .ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Insert))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let subscriptions =
+            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Insert);
         if subscriptions.is_empty() {
             return Ok(());
         }
@@ -1973,10 +1960,13 @@ impl crate::RedDBRuntime {
             let Some(entity) = store.get(collection, id) else {
                 continue;
             };
-            let after = table_row_after_json(&entity);
+            let mut after = table_row_after_json(&entity);
             let item_kind = event_item_kind_for_entity(self, collection, &entity);
+            if item_kind == "document" {
+                show_document_fields(&mut after);
+            }
             for subscription in &subscriptions {
-                if !entity_passes_where_filter(subscription, &entity, collection) {
+                if !subscription.accepts(self, collection, &entity) {
                     continue;
                 }
                 let payload = insert_event_payload(
@@ -1985,10 +1975,10 @@ impl crate::RedDBRuntime {
                     item_kind,
                     lsn,
                     &after,
-                    subscription.redact_fields.as_slice(),
+                    subscription.descriptor.redact_fields.as_slice(),
                 )?;
                 self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
+                    &effective_queue_name(&subscription.descriptor),
                     Value::Json(payload),
                 )?;
             }
@@ -2023,20 +2013,8 @@ impl crate::RedDBRuntime {
             return Ok(());
         }
 
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return Ok(());
-        };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && (s.ops_filter.is_empty()
-                        || s.ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Update))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let subscriptions =
+            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Update);
         if subscriptions.is_empty() {
             return Ok(());
         }
@@ -2046,7 +2024,7 @@ impl crate::RedDBRuntime {
             let after = build_update_after_json(mutation);
             let item_kind = event_item_kind_for_entity(self, collection, &mutation.entity);
             for subscription in &subscriptions {
-                if !entity_passes_where_filter(subscription, &mutation.entity, collection) {
+                if !subscription.accepts(self, collection, &mutation.entity) {
                     continue;
                 }
                 let payload = update_event_payload(
@@ -2056,10 +2034,10 @@ impl crate::RedDBRuntime {
                     lsn,
                     &before,
                     &after,
-                    subscription.redact_fields.as_slice(),
+                    subscription.descriptor.redact_fields.as_slice(),
                 )?;
                 self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
+                    &effective_queue_name(&subscription.descriptor),
                     Value::Json(payload),
                 )?;
             }
@@ -2074,42 +2052,36 @@ impl crate::RedDBRuntime {
         collection: &str,
         deleted_ids: &[EntityId],
         lsns: &[u64],
-        pre_images: &std::collections::HashMap<u64, crate::json::Value>,
+        pre_images: &HashMap<u64, UnifiedEntity>,
     ) -> RedDBResult<()> {
         if deleted_ids.is_empty() {
             return Ok(());
         }
 
-        let Some(contract) = self.db().collection_contract_arc(collection) else {
-            return Ok(());
-        };
-        let subscriptions = contract
-            .subscriptions
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && (s.ops_filter.is_empty()
-                        || s.ops_filter
-                            .contains(&crate::catalog::SubscriptionOperation::Delete))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let subscriptions =
+            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Delete);
         if subscriptions.is_empty() {
             return Ok(());
         }
 
-        let kind = match contract.declared_model {
-            crate::catalog::CollectionModel::Document => "document",
-            crate::catalog::CollectionModel::KV | crate::catalog::CollectionModel::VAULT => "kv",
+        let kind = match self
+            .db()
+            .collection_contract_arc(collection)
+            .map(|contract| contract.declared_model)
+        {
+            Some(crate::catalog::CollectionModel::Document) => "document",
+            Some(crate::catalog::CollectionModel::KV | crate::catalog::CollectionModel::VAULT) => {
+                "kv"
+            }
             _ => "row",
         };
         for (&id, &lsn) in deleted_ids.iter().zip(lsns) {
-            let before = pre_images
-                .get(&id.raw())
-                .cloned()
-                .unwrap_or(crate::json::Value::Null);
+            let Some(deleted) = pre_images.get(&id.raw()) else {
+                continue;
+            };
+            let before = table_row_after_json(deleted);
             for subscription in &subscriptions {
-                if !json_passes_where_filter(subscription, &before) {
+                if !subscription.accepts(self, collection, deleted) {
                     continue;
                 }
                 let payload = delete_event_payload(
@@ -2118,10 +2090,10 @@ impl crate::RedDBRuntime {
                     lsn,
                     kind,
                     &before,
-                    subscription.redact_fields.as_slice(),
+                    subscription.descriptor.redact_fields.as_slice(),
                 )?;
                 self.enqueue_event_payload(
-                    &effective_queue_name(subscription),
+                    &effective_queue_name(&subscription.descriptor),
                     Value::Json(payload),
                 )?;
             }
@@ -2314,6 +2286,18 @@ fn table_row_after_json(entity: &UnifiedEntity) -> JsonValue {
         }
     }
     JsonValue::Object(object)
+}
+
+/// Add the fields of a document next to its `body`, as `SELECT *` shows them.
+fn show_document_fields(value: &mut JsonValue) {
+    let JsonValue::Object(object) = value else {
+        return;
+    };
+    if let Some(JsonValue::Object(body)) = object.get("body").cloned() {
+        for (name, value) in body {
+            object.entry(name).or_insert(value);
+        }
+    }
 }
 
 /// Remove `redact_fields` from one side of an event. A document carries its
@@ -2588,8 +2572,7 @@ fn build_table_entity_shared(
 
 // ── #293: UPDATE / DELETE event helpers ──────────────────────────────────────
 
-/// Convert any entity's row data to a JSON object. Used for DELETE pre-images
-/// and is public within the crate so `execute_delete_inner` can call it.
+/// Convert any entity's row data to a JSON object.
 pub(crate) fn entity_row_json(entity: &UnifiedEntity) -> JsonValue {
     table_row_after_json(entity)
 }
@@ -2858,144 +2841,6 @@ fn collection_dropped_event_payload(
     crate::json::to_vec(&JsonValue::Object(object)).map_err(|err| {
         RedDBError::Internal(format!("encode collection_dropped event payload: {err}"))
     })
-}
-
-// ── #297: WHERE filter evaluation ────────────────────────────────────────────
-
-/// Parse a raw SQL WHERE predicate string into an AST `Filter`.
-/// Returns `None` on parse error — callers treat that as "pass all rows".
-fn parse_where_filter(sql: &str) -> Option<reddb_rql::ast::Filter> {
-    reddb_rql::Parser::new(sql)
-        .ok()
-        .and_then(|mut p| p.parse_filter().ok())
-}
-
-/// `true` when `entity` satisfies the subscription's `where_filter`.
-/// Always `true` when no filter is configured.
-fn entity_passes_where_filter(
-    sub: &crate::catalog::SubscriptionDescriptor,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-    collection: &str,
-) -> bool {
-    let Some(sql) = &sub.where_filter else {
-        return true;
-    };
-    let Some(filter) = parse_where_filter(sql) else {
-        return true;
-    };
-    crate::runtime::query_exec::evaluate_entity_filter(entity, &filter, collection, collection)
-}
-
-/// `true` when the JSON pre-image satisfies the subscription's `where_filter`.
-/// Used for DELETE events where we only have the serialised row snapshot.
-/// Always `true` when no filter is configured.
-fn json_passes_where_filter(
-    sub: &crate::catalog::SubscriptionDescriptor,
-    json: &JsonValue,
-) -> bool {
-    let Some(sql) = &sub.where_filter else {
-        return true;
-    };
-    let Some(filter) = parse_where_filter(sql) else {
-        return true;
-    };
-    eval_filter_against_json(json, &filter)
-}
-
-fn eval_filter_against_json(json: &JsonValue, filter: &reddb_rql::ast::Filter) -> bool {
-    use reddb_rql::ast::Filter as F;
-    match filter {
-        F::Compare { field, op, value } => {
-            let col = ast_field_col_name(field);
-            let json_val = json_object_field(json, col);
-            compare_json_to_store_value(json_val, value, *op)
-        }
-        F::And(a, b) => eval_filter_against_json(json, a) && eval_filter_against_json(json, b),
-        F::Or(a, b) => eval_filter_against_json(json, a) || eval_filter_against_json(json, b),
-        F::Not(f) => !eval_filter_against_json(json, f),
-        F::IsNull(field) => json_object_field(json, ast_field_col_name(field))
-            .is_none_or(|jv| matches!(jv, JsonValue::Null)),
-        F::IsNotNull(field) => json_object_field(json, ast_field_col_name(field))
-            .is_some_and(|jv| !matches!(jv, JsonValue::Null)),
-        // CompareFields, CompareExpr, In, Between, Like, StartsWith, EndsWith,
-        // Contains — permissive (let the row through).
-        _ => true,
-    }
-}
-
-fn ast_field_col_name(field: &reddb_rql::ast::FieldRef) -> &str {
-    use reddb_rql::ast::FieldRef;
-    match field {
-        FieldRef::TableColumn { column, .. } => column.as_str(),
-        FieldRef::NodeProperty { property, .. } => property.as_str(),
-        FieldRef::EdgeProperty { property, .. } => property.as_str(),
-        FieldRef::NodeId { alias } => alias.as_str(),
-    }
-}
-
-fn json_object_field<'a>(json: &'a JsonValue, col: &str) -> Option<&'a JsonValue> {
-    if let JsonValue::Object(map) = json {
-        map.get(col)
-    } else {
-        None
-    }
-}
-
-/// Compare a JSON field value against a storage `Value` using `op`.
-/// `json` is `None` when the field is absent from the object (treated as Null).
-fn compare_json_to_store_value(
-    json: Option<&JsonValue>,
-    rhs: &Value,
-    op: reddb_rql::ast::CompareOp,
-) -> bool {
-    use reddb_rql::ast::CompareOp;
-    use std::cmp::Ordering;
-
-    let lhs: Value = match json {
-        None | Some(JsonValue::Null) => Value::Null,
-        Some(JsonValue::Bool(b)) => Value::Boolean(*b),
-        Some(JsonValue::Integer(n)) => Value::Integer(*n),
-        Some(JsonValue::Number(n)) => {
-            let n = *n;
-            if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-                Value::Integer(n as i64)
-            } else {
-                Value::Float(n)
-            }
-        }
-        Some(JsonValue::Decimal(n)) => Value::DecimalText(n.clone()),
-        Some(JsonValue::String(s)) => Value::text(s.clone()),
-        Some(JsonValue::Array(_) | JsonValue::Object(_)) => return false,
-    };
-
-    match op {
-        CompareOp::Eq => lhs == *rhs,
-        CompareOp::Ne => lhs != *rhs,
-        _ => {
-            fn val_to_f64(v: &Value) -> Option<f64> {
-                match v {
-                    Value::Integer(i) => Some(*i as f64),
-                    Value::UnsignedInteger(u) => Some(*u as f64),
-                    Value::Float(f) => Some(*f),
-                    _ => None,
-                }
-            }
-            let Some(lf) = val_to_f64(&lhs) else {
-                return false;
-            };
-            let Some(rf) = val_to_f64(rhs) else {
-                return false;
-            };
-            let ord = lf.partial_cmp(&rf).unwrap_or(Ordering::Equal);
-            match op {
-                CompareOp::Lt => ord == Ordering::Less,
-                CompareOp::Le => ord != Ordering::Greater,
-                CompareOp::Gt => ord == Ordering::Greater,
-                CompareOp::Ge => ord != Ordering::Less,
-                _ => false,
-            }
-        }
-    }
 }
 
 fn delete_event_payload(

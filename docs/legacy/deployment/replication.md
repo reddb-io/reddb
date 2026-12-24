@@ -123,7 +123,8 @@ Recommended topology:
 
 ### Authenticated replication
 
-For authenticated primaries, create a dedicated platform principal with only
+For authenticated primaries, create a dedicated platform principal (a user
+without a tenant; a user of a tenant can't replicate) with only
 `cluster:replication:stream` and `cluster:replication:ack` on
 `cluster:replication`. Supply its API key and principal name to the replica with
 `REDDB_REPLICATION_API_KEY` and `REDDB_REPLICATION_USERNAME`, or the corresponding
