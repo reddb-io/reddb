@@ -33,6 +33,14 @@ fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called once in a duplicate check of this thread, after the index gave
+    /// the versions that hold the key and before the first of them is read.
+    static KEY_HOLDERS_FOUND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl RedDBRuntime {
     fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
         // Match the physical writer exactly, including legacy numeric encodings.
@@ -173,8 +181,11 @@ impl RedDBRuntime {
     ///   (1 read lock, 0 heap allocations).
     /// - `Some(Ok(Some(id)))` on a live MVCC conflict.
     /// - `Some(Err(err))` on storage/index error.
-    /// - `None` when the pocket became paged or missing and the caller should
-    ///   fall back to the general path.
+    /// - `None` when the caller must take the general path, which holds the
+    ///   exclusive constraint lock: the pocket became paged or missing, or it
+    ///   has the key but no version that reserves it. A point UPDATE runs
+    ///   beside this caller, so the version that replaced the ones seen here
+    ///   may be committed and not in the pocket yet.
     pub(crate) fn try_unique_conflict_for_single_pk_pocket(
         &self,
         collection: &str,
@@ -203,7 +214,13 @@ impl RedDBRuntime {
             .unique_indexes(collection)
             .into_iter()
             .find(|idx| matches_target(idx, Some(&target)))?;
-        Some(self.unique_key_conflict(&index, &key, None))
+        match self.unique_key_holder(&index, &key, None) {
+            // The stale entries stay: removing them would show an empty pocket
+            // to the next INSERT of this key.
+            Ok((None, _)) => None,
+            Ok((conflict, _)) => Some(Ok(conflict)),
+            Err(err) => Some(Err(err)),
+        }
     }
 
     /// Single-column value conflict probe for non-columnar single-row paths.
@@ -236,12 +253,35 @@ impl RedDBRuntime {
 
     /// A row other than `exclude` that reserves `key` in `index`. `exclude` is
     /// the version an UPDATE replaces: it never conflicts with its successor.
+    ///
+    /// The caller holds the exclusive constraint lock until the row it admits
+    /// is in the index.
     fn unique_key_conflict(
         &self,
         index: &RegisteredIndex,
         key: &[u8],
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
+        let (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
+        // Aborted/obsolete physical entries must not reject a replacement.
+        let pocket = index.hash_lookup_name();
+        for id in stale {
+            self.index_store_ref()
+                .hash
+                .remove(&index.collection, &pocket, key, id)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        Ok(conflict)
+    }
+
+    /// The row other than `exclude` that reserves `key` in `index`, and the
+    /// entries met before it whose versions reserve nothing any more.
+    fn unique_key_holder(
+        &self,
+        index: &RegisteredIndex,
+        key: &[u8],
+        exclude: Option<EntityId>,
+    ) -> RedDBResult<(Option<EntityId>, Vec<EntityId>)> {
         let store = self.db().store();
         let snapshots = self.snapshot_manager();
         let own_xids = self.own_transaction_xids();
@@ -269,13 +309,17 @@ impl RedDBRuntime {
                     true
                 })?;
             }
-            return Ok(conflict);
+            return Ok((conflict, Vec::new()));
         }
         let pocket = index.hash_lookup_name();
         let candidates = self
             .index_store_ref()
             .hash_lookup(&index.collection, &pocket, key)
             .map_err(RedDBError::Internal)?;
+        #[cfg(test)]
+        if let Some(pause) = KEY_HOLDERS_FOUND.take() {
+            pause();
+        }
         let read_workspace = if !candidates.is_empty() {
             match store.get_collection(&index.collection) {
                 Some(manager) if manager.has_backing() => Some(self.reserve_index_scan(&manager)?),
@@ -287,6 +331,7 @@ impl RedDBRuntime {
         let read_bytes_max = read_workspace
             .as_ref()
             .map_or(usize::MAX, |(_, limit)| *limit);
+        let mut stale = Vec::new();
         for id in candidates {
             if exclude == Some(id) {
                 continue;
@@ -299,18 +344,12 @@ impl RedDBRuntime {
                             index.name, entity.xmin
                         )));
                     }
-                    return Ok(Some(id));
+                    return Ok((Some(id), stale));
                 }
             }
-            // Aborted/obsolete physical entries must not reject a replacement.
-            // The collection constraint gate is held through this cleanup and
-            // the eventual insertion by all row mutation callers.
-            self.index_store_ref()
-                .hash
-                .remove(&index.collection, &pocket, key, id)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            stale.push(id);
         }
-        Ok(None)
+        Ok((None, stale))
     }
 
     /// A row in the disk base that reserves a declared `PRIMARY KEY`/`UNIQUE`
@@ -761,8 +800,12 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::super::impl_dml_batch::UPDATE_COMMITTED;
+    use super::KEY_HOLDERS_FOUND;
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     /// A table whose rows all live in the disk base, like after a restart.
     fn cold_table(ddl: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
@@ -971,5 +1014,191 @@ mod tests {
             values(&runtime, "SELECT id FROM members ORDER BY id", "id").len(),
             3
         );
+    }
+
+    // An `INSERT` asks the index who holds its key and then reads those rows.
+    // An `UPDATE` by key runs beside it. It replaces the version the index
+    // named, and the version that holds the key now was not named (B-803).
+
+    const INSERT_KEYED: &str = "INSERT INTO keyed (id, val, n) VALUES ($1, $2, $3)";
+    const FAST_UPDATE: &str = "UPDATE keyed SET n = n + 1 WHERE id = 7";
+    // Without arithmetic the text goes the normal way, with the same lock.
+    const NORMAL_UPDATE: &str = "UPDATE keyed SET n = 1 WHERE id = 7";
+
+    fn open_keyed(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("keyed.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("open runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+    }
+
+    fn keyed_table(saved: bool) -> (tempfile::TempDir, Arc<RedDBRuntime>) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let runtime = open_keyed(&directory);
+        runtime
+            .execute_query("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)")
+            .expect("create table");
+        for id in 0..20 {
+            let row = [Value::Integer(id), Value::text("first"), Value::Integer(0)];
+            let result = runtime
+                .execute_query_with_params(INSERT_KEYED, &row)
+                .expect("row");
+            assert_eq!(result.engine, "runtime-dml-fast");
+        }
+        if saved {
+            runtime.checkpoint().expect("publish the table");
+            runtime.checkpoint().expect("publish its index");
+        }
+        let store = runtime.db().store();
+        let manager = store.get_collection("keyed").expect("collection");
+        assert_eq!(manager.has_backing(), saved);
+        (directory, Arc::new(runtime))
+    }
+
+    fn insert_seven(runtime: &RedDBRuntime) -> Result<(), String> {
+        let row = [Value::Integer(7), Value::text("again"), Value::Integer(100)];
+        runtime
+            .execute_query_with_params(INSERT_KEYED, &row)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// What is wrong after one `UPDATE` of row 7 and these `INSERT`s of its key.
+    fn wrong_with_seven(
+        directory: &tempfile::TempDir,
+        runtime: Arc<RedDBRuntime>,
+        inserts: Vec<Result<(), String>>,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (number, insert) in inserts.into_iter().enumerate() {
+            match insert {
+                Err(error) if error.contains("duplicate") || error.contains("primary key") => {}
+                other => wrong.push(format!("INSERT {}: {other:?}", number + 1)),
+            }
+        }
+        let mut check = |runtime: &RedDBRuntime, when: &str| {
+            for sql in [
+                "SELECT id, n FROM keyed WHERE id = 7",
+                "SELECT id, n FROM keyed",
+            ] {
+                let records = runtime.execute_query(sql).expect(sql).result.records;
+                let found: Vec<_> = records
+                    .iter()
+                    .filter(|row| {
+                        matches!(row.get("id"), Some(Value::Integer(7) | Value::BigInt(7)))
+                    })
+                    .map(|row| row.get("n").cloned())
+                    .collect();
+                if !matches!(
+                    found.as_slice(),
+                    [Some(Value::Integer(1) | Value::BigInt(1))]
+                ) {
+                    wrong.push(format!("{when}, {sql}: row 7 has n {found:?}"));
+                }
+            }
+        };
+        check(&runtime, "running");
+        drop(runtime);
+        check(&open_keyed(directory), "after a restart");
+        wrong
+    }
+
+    /// The `INSERT` stops after it asked the index, and the `UPDATE` runs.
+    fn insert_stops_for_an_update(saved: bool, update: &'static str, engine: &str) {
+        let (directory, runtime) = keyed_table(saved);
+        let (to_test, from_pause) = mpsc::channel();
+        let writer = Arc::clone(&runtime);
+        KEY_HOLDERS_FOUND.set(Some(Box::new(move || {
+            let (finished, is_finished) = mpsc::channel();
+            let update = std::thread::spawn(move || {
+                let result = writer.execute_query(update);
+                let _ = finished.send(());
+                result
+            });
+            // An `INSERT` with the lock of the whole table keeps the `UPDATE`
+            // out. It then goes on alone, which is right as well.
+            let in_between = is_finished.recv_timeout(Duration::from_secs(3)).is_ok();
+            to_test.send((update, in_between)).expect("test waits");
+        })));
+        let insert = insert_seven(&runtime);
+        let (update, in_between) = from_pause
+            .try_recv()
+            .expect("the INSERT did not stop where this test needs it");
+        let updated = update.join().expect("update thread").expect("update");
+        assert_eq!((updated.engine, updated.affected_rows), (engine, 1));
+        // A table that was never saved lets both run. Otherwise this shows nothing.
+        assert!(in_between || saved, "the UPDATE had to wait");
+        let wrong = wrong_with_seven(&directory, runtime, vec![insert]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The `UPDATE` stops after its commit and before it changes the index,
+    /// and two `INSERT`s of the key run.
+    fn update_stops_for_two_inserts(saved: bool) {
+        let (directory, runtime) = keyed_table(saved);
+        let (committed, is_committed) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let writer = Arc::clone(&runtime);
+        let update = std::thread::spawn(move || {
+            UPDATE_COMMITTED.set(Some(Box::new(move || {
+                committed.send(()).expect("test waits");
+                let _ = may_go_on.recv_timeout(Duration::from_secs(60));
+            })));
+            writer.execute_query(NORMAL_UPDATE)
+        });
+        is_committed
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the UPDATE did not stop where this test needs it");
+        let inserts: Vec<_> = (0..2)
+            .map(|_| {
+                let writer = Arc::clone(&runtime);
+                let (finished, is_finished) = mpsc::channel();
+                let insert = std::thread::spawn(move || {
+                    let result = insert_seven(&writer);
+                    let _ = finished.send(());
+                    result
+                });
+                // One after the other, unless it waits for the `UPDATE`.
+                let _ = is_finished.recv_timeout(Duration::from_secs(3));
+                insert
+            })
+            .collect();
+        go_on.send(()).expect("the UPDATE waits");
+        let updated = update.join().expect("update thread").expect("update");
+        assert_eq!((updated.engine, updated.affected_rows), ("runtime-dml", 1));
+        let inserts = inserts
+            .into_iter()
+            .map(|insert| insert.join().expect("insert thread"))
+            .collect();
+        let wrong = wrong_with_seven(&directory, runtime, inserts);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_insert_beside_a_fast_update_of_its_key_is_refused() {
+        insert_stops_for_an_update(false, FAST_UPDATE, "runtime-dml-fast");
+    }
+
+    #[test]
+    fn an_insert_beside_a_normal_update_of_its_key_is_refused() {
+        insert_stops_for_an_update(false, NORMAL_UPDATE, "runtime-dml");
+    }
+
+    #[test]
+    fn two_inserts_beside_an_update_that_committed_are_refused() {
+        update_stops_for_two_inserts(false);
+    }
+
+    #[test]
+    fn inserts_beside_updates_of_a_saved_table_are_refused() {
+        insert_stops_for_an_update(true, FAST_UPDATE, "runtime-dml-fast");
+        insert_stops_for_an_update(true, NORMAL_UPDATE, "runtime-dml");
+        update_stops_for_two_inserts(true);
     }
 }
