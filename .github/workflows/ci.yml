@@ -5,15 +5,15 @@ permissions:
   contents: read
 jobs:
   exposure:
-    name: Newest state, v1.62.26 only
+    name: Restart on the same disk, v1.62.26 only
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Rows after an empty disk
+      - name: Rows after a kill
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v1.62.26 -R "$GITHUB_REPOSITORY" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D $RUNNER_TEMP/old
           old=$RUNNER_TEMP/old/red-linux-x86_64; sha256sum $old; cat $old.sha256; chmod +x $old
-          timeout 900 python3 .github/validation/newest_state.py $old
+          timeout 900 python3 .github/validation/same_disk.py $old
