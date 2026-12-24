@@ -1,9 +1,10 @@
 //! Paced table-history maintenance for standalone embedded runtimes.
 use std::time::{Duration, Instant};
 
+use super::busy_slot::Did;
 use super::RedDBRuntime;
 use crate::storage::profile::DeployProfile;
-use crate::storage::unified::store::MvccReclaimCursor;
+use crate::storage::unified::store::{MvccReclaimCursor, RECLAIM_DELETE_BATCH_MAX};
 use crate::storage::StoreError;
 
 #[derive(Default)]
@@ -51,7 +52,8 @@ impl RedDBRuntime {
     ///
     /// On a busy machine it does little, but goes on: a server busy with its
     /// own updates stayed busy, reclaimed nothing and only got slower. It takes
-    /// turns with the deletion of expired rows (`BusySlot`).
+    /// turns with the deletion of expired rows (`BusySlot`), and does more as
+    /// long as the slices find more old versions than they can remove.
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
         const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
@@ -60,6 +62,7 @@ impl RedDBRuntime {
         // A tick shorter than this found next to nothing to read or remove.
         const PAUSE_AFTER: Duration = Duration::from_millis(1);
         const BUSY_TICKS: usize = 4;
+        const BUSY_BURST_WALL: Duration = Duration::from_millis(500);
 
         let busy = self.hardware_governor().should_shed_background();
         let ticks_max = if busy {
@@ -73,8 +76,14 @@ impl RedDBRuntime {
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
             let reclaimed = self.reclaim_history_tick_count(&mut state, 1)?;
-            let worked = started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
-            Some((reclaimed, worked))
+            let did = if reclaimed >= RECLAIM_DELETE_BATCH_MAX / 2 {
+                Did::AllItCould
+            } else if started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0) {
+                Did::Work
+            } else {
+                Did::Nothing
+            };
+            Some((reclaimed, did))
         };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
@@ -84,18 +93,20 @@ impl RedDBRuntime {
             let done = if busy {
                 self.inner.busy_slot.run(|| {
                     let done = tick();
-                    (done, done.is_some_and(|(_, worked)| worked))
+                    (done, done.map_or(Did::Nothing, |(_, did)| did))
                 })
             } else {
                 tick()
             };
-            let Some((reclaimed, worked)) = done else {
+            let Some((reclaimed, did)) = done else {
                 break;
             };
+            let worked = did != Did::Nothing;
+            let behind = busy && did == Did::AllItCould && started.elapsed() < BUSY_BURST_WALL;
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
             if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
-                if productive_ticks >= ticks_max {
+                if productive_ticks >= ticks_max && !behind {
                     break;
                 }
             } else {
@@ -457,6 +468,52 @@ mod tests {
         assert_eq!(
             record.get("s").unwrap().display_string(),
             (STATEMENTS * PER_STATEMENT).to_string()
+        );
+    }
+
+    /// With a fixed pause a busy machine removed about 700 old versions a
+    /// second, however many the updates left behind.
+    #[test]
+    fn reclaim_keeps_pace_with_steady_updates_on_a_busy_machine() {
+        const ROWS: usize = 2_000;
+        const PER_STATEMENT: usize = 100;
+        const STATEMENTS: usize = 100;
+        const EVERY: Duration = Duration::from_millis(50);
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("busy-steady.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.hardware_governor().stay_busy_for_test();
+        runtime
+            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(500) {
+            let values: Vec<_> = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect();
+            let sql = format!("INSERT INTO busy (id, n) VALUES {}", values.join(","));
+            runtime.execute_query(&sql).unwrap();
+        }
+        let manager = runtime.db().store().get_collection("busy").unwrap();
+        let started = Instant::now();
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % ROWS;
+            let sql = format!(
+                "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
+                from + PER_STATEMENT
+            );
+            runtime.execute_query(&sql).unwrap();
+            let next = started + EVERY * (statement as u32 + 1);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        let left = manager.count() - ROWS;
+        assert!(
+            left < STATEMENTS * PER_STATEMENT / 2,
+            "{left} old versions left after {:?}",
+            started.elapsed()
         );
     }
 

@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use super::busy_slot::Did;
 use super::retention_filter::resolve_timestamp_column;
 use super::RedDBRuntime;
 use crate::storage::timeseries::hypertable::{HypertableSpec, RowTime};
@@ -413,7 +414,7 @@ impl RedDBRuntime {
             let more = self.inner.busy_slot.run(|| {
                 let more =
                     self.expire_chunks_for(&db, table, now_ms, state, BUSY_BATCH, BUSY_SLICE);
-                (more, true)
+                (more, if more { Did::AllItCould } else { Did::Work })
             });
             if more {
                 expiry.next = next + 1;
@@ -953,7 +954,7 @@ mod tests {
         let started = Instant::now();
         runtime.expire_chunks_tick_at(now() / 1_000_000);
         assert!(
-            started.elapsed() >= BusySlot::PAUSE,
+            started.elapsed() >= BusySlot::PAUSE / 4,
             "no pause between slices"
         );
         assert!(left("t") < after_step && left("u") <= ROWS, "both go on");

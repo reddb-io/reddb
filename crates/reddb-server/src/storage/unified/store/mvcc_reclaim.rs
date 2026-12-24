@@ -91,7 +91,7 @@ const RECLAIM_SLICE_CHECK_STRIDE: usize = 64;
 /// Maximum dead versions deleted under a single `maintenance_fence` slice so
 /// `delete_batch_between_walks` cannot stretch a fence hold while idle bursts
 /// still drain up to the full `reclaim_budget` across consecutive slices.
-const RECLAIM_DELETE_BATCH_MAX: usize = 64;
+pub(crate) const RECLAIM_DELETE_BATCH_MAX: usize = 64;
 
 #[cfg(test)]
 mod slice_test_hooks {
