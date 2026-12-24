@@ -972,7 +972,10 @@ impl<'a> Parser<'a> {
             self.parse_table_clauses(&mut query)?;
         }
         if !has_from {
-            lower_session_names(&mut query, self.lexer.source(), self.depth.depth == 1);
+            // One level for the statement and one for its `SELECT`. The parts
+            // of a `UNION` have to agree, so none of them counts.
+            let outermost = self.depth.depth <= 2 && self.select_set_operator().is_none();
+            lower_session_names(&mut query, self.lexer.source(), outermost);
             lower_json_array_text_projection(&mut query);
         }
 
@@ -1955,6 +1958,14 @@ mod tests {
             "SELECT COUNT(user)",
         ] {
             assert!(reads_a_field(sql), "{sql}");
+        }
+        // A subquery and the parts of a `UNION` keep the field.
+        for sql in [
+            "SELECT * FROM (SELECT user) AS s",
+            "SELECT user UNION ALL SELECT user",
+        ] {
+            let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
+            assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
         }
 
         let table = parse_table("SELECT user");
