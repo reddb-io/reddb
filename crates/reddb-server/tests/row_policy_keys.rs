@@ -7,6 +7,7 @@ use reddb_server::runtime::mvcc::{
     set_current_tenant,
 };
 use reddb_server::runtime::RuntimeQueryResult;
+use reddb_server::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
@@ -353,11 +354,31 @@ fn one_tenant_cannot_read_or_change_the_keys_of_another() {
 /// row of each.
 fn duplicated(before: &[&str]) -> RedDBRuntime {
     let runtime = runtime(before);
+    root(&runtime, &["KV PUT cache.n = 100 TAGS [theirs]"]);
+    // No command adds a second row to a key. An older server could.
+    let store = runtime.db().store();
+    let rows = store.get_collection("cache").expect("rows");
+    let mut second = UnifiedEntity::new(
+        EntityId::new(0),
+        EntityKind::TableRow {
+            table: "cache".into(),
+            row_id: 0,
+        },
+        EntityData::Row(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(
+                [("key", Value::text("n")), ("value", Value::Integer(1))]
+                    .map(|(name, value)| (name.to_string(), value))
+                    .into(),
+            )),
+            schema: None,
+        }),
+    );
+    second.set_xmin(rows.query_all(|_| true)[0].xmin);
+    store.insert_auto("cache", second).expect("second row");
     root(
         &runtime,
         &[
-            "KV PUT cache.n = 100 TAGS [theirs]",
-            "INSERT INTO cache KV (key, value) VALUES ('n', 1)",
             "CREATE POLICY own_values ON cache USING \
              ((CURRENT_TENANT() = 'acme' AND value < 100) \
               OR (CURRENT_TENANT() = 'globex' AND value >= 100))",

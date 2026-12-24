@@ -4535,6 +4535,41 @@ mod receipt_tests {
         }
     }
 
+    /// With an event subscription a statement logs all its rows at its end.
+    #[test]
+    fn a_replaced_key_has_one_row_on_the_replica_too() {
+        for events in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = b91_open_primary(&dir.path().join("primary.rdb"));
+            let replica = b91_open_replica(&dir.path().join("replica.rdb"));
+            primary.execute_query("CREATE KV sample").unwrap();
+            if events {
+                primary
+                    .execute_query("ALTER TABLE sample ENABLE EVENTS (INSERT) TO sample_events")
+                    .unwrap();
+            }
+            let mut cursor = 0;
+            for (statement, expected) in [
+                ("('a', 1)", &[("a", 1)][..]),
+                ("('a', 2)", &[("a", 2)]),
+                ("('a', 3), ('b', 3)", &[("a", 3), ("b", 3)]),
+                ("('b', 4), ('b', 5)", &[("a", 3), ("b", 5)]),
+            ] {
+                let statement = format!("INSERT INTO sample KV (key, value) VALUES {statement}");
+                primary.execute_query(&statement).unwrap();
+                cursor = b91_apply_spool_to_replica(&primary, &replica, cursor).0;
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(key, value)| (*key, reddb_types::Value::Integer(*value)))
+                    .collect();
+                for (server, runtime) in [("primary", &primary), ("replica", &replica)] {
+                    let place = format!("{server}, events {events}, {statement}");
+                    b91_assert_kv_state_parity(runtime, "sample", &expected, &[], &place);
+                }
+            }
+        }
+    }
+
     #[test]
     fn b91_tx_savepoint_rollback_and_versioned_kv_controls() {
         let dir = tempfile::tempdir().unwrap();
