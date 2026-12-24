@@ -436,6 +436,9 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
+            // Match publication's lock order. It holds the tree map for writing
+            // while it replaces checkpoint versions.
+            let trees = self.btree_indices.read();
             let versions = self.checkpoint_versions.read();
             let Some(previous) = versions.get(collection) else {
                 return Ok(None);
@@ -448,7 +451,6 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
-            let trees = self.btree_indices.read();
             let Some(data_tree) = trees
                 .get(collection)
                 .filter(|t| t.has_page_proofs() && t.root_page_id() != 0)
