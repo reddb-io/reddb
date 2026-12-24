@@ -3404,13 +3404,14 @@ impl RedDBRuntime {
         }
         let mut compiled_plan = self.compile_update_plan(query)?;
         compiled_plan.post_image_policy = post_image_policy;
-        // Autocommit table-row UPDATE replaces an MVCC version even when its
-        // assignments are constants. Resolve the current pre-image under the
-        // RMW lock. Explicit transactions keep their statement snapshot and
-        // first-committer-wins conflict detection.
-        let autocommit_table_update =
-            matches!(query.target, UpdateTarget::Rows) && self.current_xid().is_none();
-        let needs_rmw_lock = autocommit_table_update || update_needs_rmw_lock(query);
+        // An autocommit UPDATE of table rows or documents replaces an MVCC
+        // version even when its assignments are constants. Resolve the current
+        // pre-image under the RMW lock. Explicit transactions keep their
+        // statement snapshot and first-committer-wins conflict detection.
+        let autocommit_row_update =
+            matches!(query.target, UpdateTarget::Rows | UpdateTarget::Documents)
+                && self.current_xid().is_none();
+        let needs_rmw_lock = autocommit_row_update || update_needs_rmw_lock(query);
         let claim_model = update_model_name(update_target_model(query.target));
         if query.claim_limit.is_some() {
             self.inner
@@ -3451,7 +3452,8 @@ impl RedDBRuntime {
         } else {
             None
         };
-        let single_pk_lookup_spec: Option<(String, &Value)> = if autocommit_table_update
+        let single_pk_lookup_spec: Option<(String, &Value)> = if autocommit_row_update
+            && matches!(query.target, UpdateTarget::Rows)
             && query.claim_limit.is_none()
             && query.order_by.is_empty()
             && query.limit.is_none()
@@ -3559,7 +3561,7 @@ impl RedDBRuntime {
             // the scan or after selection, before we read its logical ID.
             // Select committed row versions under the table lock instead.
             // Keep the transaction's own writes and the pinned view of a branch.
-            let refresh_rows = autocommit_table_update
+            let refresh_rows = autocommit_row_update
                 || (needs_rmw_lock
                     && query.target == UpdateTarget::Rows
                     && crate::runtime::impl_core::capture_current_snapshot()
@@ -3591,7 +3593,7 @@ impl RedDBRuntime {
                 // the fresh snapshot and force a scan for the targets. It takes
                 // milliseconds; the scan takes far longer.
                 // An explicit transaction can itself be one of those writers.
-                if autocommit_table_update {
+                if autocommit_row_update {
                     ctx.manager
                         .await_real_writers_of(&query.table, std::time::Duration::from_millis(100));
                 }
@@ -3632,7 +3634,7 @@ impl RedDBRuntime {
         } else {
             ordered_update_target_ids(&manager, &ids_to_update, &query.order_by, order_limit)?
         };
-        let mut ids_to_update = if query.claim_limit.is_some() || autocommit_table_update {
+        let mut ids_to_update = if query.claim_limit.is_some() || autocommit_row_update {
             self.filter_claim_locked_target_ids(&query.table, ids_to_update)?
         } else {
             ids_to_update
@@ -5172,15 +5174,29 @@ mod tests {
 
     #[test]
     fn concurrent_constant_updates_leave_one_visible_row_per_logical_id() {
+        concurrent_constant_updates(&[
+            "CREATE TABLE capabilities (id TEXT, observed_at TEXT)",
+            "INSERT INTO capabilities (id, observed_at) VALUES ('A', 'initial')",
+        ]);
+    }
+
+    #[test]
+    fn concurrent_constant_updates_of_a_document_all_succeed() {
+        concurrent_constant_updates(&[
+            "CREATE DOCUMENT capabilities",
+            "INSERT INTO capabilities DOCUMENT VALUES ({\"id\":\"A\",\"observed_at\":\"initial\"})",
+        ]);
+    }
+
+    fn concurrent_constant_updates(setup: &[&str]) {
         use std::sync::{Arc, Barrier};
 
         const WRITERS: usize = 3;
         const ROUNDS: usize = 8;
         let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-        rt.execute_query("CREATE TABLE capabilities (id TEXT, observed_at TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO capabilities (id, observed_at) VALUES ('A', 'initial')")
-            .unwrap();
+        for sql in setup {
+            rt.execute_query(sql).unwrap();
+        }
         let barrier = Arc::new(Barrier::new(WRITERS));
         let handles: Vec<_> = (0..WRITERS)
             .map(|writer| {
