@@ -1572,6 +1572,9 @@ mod fast_classify_tests {
     #[test]
     fn fast_pk_select_on_published_8kib_overflow_rows_borrows_overflow_pages_with_zero_extra_clones(
     ) {
+        if crate::runtime::ran_page_counter_test_in_child() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m14-overflow-e2e.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
