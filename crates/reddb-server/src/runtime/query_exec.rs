@@ -56,7 +56,8 @@ pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 use aggregate::has_aggregate_projections;
 use table::{
     execute_runtime_canonical_table_node, execute_runtime_canonical_table_query_indexed,
-    take_last_segment_scan_stats, RuntimeTableExecutionContext,
+    take_last_segment_scan_stats, universal_collection_may_have_fields,
+    RuntimeTableExecutionContext,
 };
 
 use reddb_engine::query::runtime::aggregation::aggregate_value_to_f64;

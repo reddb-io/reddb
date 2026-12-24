@@ -5217,7 +5217,11 @@ fn is_universal_runtime_field(field: &str) -> bool {
     )
 }
 
-fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[String]) -> bool {
+pub(super) fn universal_collection_may_have_fields(
+    db: &RedDB,
+    collection: &str,
+    fields: &[String],
+) -> bool {
     use crate::catalog::{CollectionModel, SchemaMode};
 
     // Only a closed table schema can prove absence. Resident entities miss
