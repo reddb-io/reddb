@@ -18,7 +18,7 @@ jobs:
   stop:
     name: Stop ${{ matrix.side }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +34,8 @@ jobs:
           if [ '${{ matrix.side }}' = before ]; then
             # The same tests, but the stop saves as it did.
             sed -i 's/let flush_res = self.flush_local_for_shutdown();/let flush_res = self.db().flush_local_only();/' crates/reddb-server/src/runtime/impl_telemetry_accessors.rs
+            sed -i '/self.inner.write_gate.begin_stop();/d' crates/reddb-server/src/runtime/impl_telemetry_accessors.rs
+            [ "$(git diff --numstat | cut -f1,2 | tr '	' ' ')" = '1 2' ]
             git diff --stat
             ! git diff --quiet
           fi
@@ -50,10 +52,13 @@ jobs:
         with:
           tool: nextest
       - name: The small stop
-        run: cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --retries 0 --failure-output immediate --success-output immediate -E 'test(a_stop_defers_a_table)'
-      - name: Everything near the stop
+        run: cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --retries 0 --failure-output immediate --success-output immediate -E 'test(a_stop_defers_a_table) | test(a_stopped_server_refuses)'
+      - name: All unit tests
         if: always() && matrix.side == 'fix'
-        run: cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --profile ci -E 'test(shutdown) | test(reader_deferral) | test(checkpoint) | test(lifecycle) | test(background_tasks) | test(cold_keyed) | test(publication_faults)'
+        run: cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --profile ci
+      - name: Integration tests that stop a server
+        if: always() && matrix.side == 'fix'
+        run: cargo nextest run --locked -p reddb-io-server --no-fail-fast --profile ci --test checkpoint_hidden_rows --test checkpoint_index_removals --test cross_model_crash_recovery --test durability_mode_change --test generation_thread_stack --test graph_cold_endpoint --test index_integrity_recovery --test lease_start_local_files --test many_small_collections --test offline_compaction --test queue_transaction_recovery --test serverless_wal_archive_takeover --test sql_table_projection --test versioned_transaction_updates
       - name: Clippy
         if: always() && matrix.side == 'fix'
         run: |
