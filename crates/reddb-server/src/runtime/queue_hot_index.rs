@@ -398,6 +398,15 @@ impl QueueHotIndex {
             .insert(queue.to_string());
     }
 
+    /// ROLLBACK TO a savepoint: the transaction goes on, and its queues can
+    /// have messages again.
+    pub(crate) fn invalidate_txn_dirty(&self, conn_id: u64) {
+        let queues = self.txn_dirty_queues.read().get(&conn_id).cloned();
+        for queue in queues.into_iter().flatten() {
+            self.invalidate_queue(&queue);
+        }
+    }
+
     /// Flush and invalidate every queue touched by `conn_id`'s transaction.
     pub(crate) fn flush_txn_dirty(&self, conn_id: u64) {
         let Some(queues) = self.txn_dirty_queues.write().remove(&conn_id) else {

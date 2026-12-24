@@ -847,7 +847,7 @@ SIMULATE svc_email_worker ACTION update ON 'consumer-group:jobs/email_workers';
 ## 13. Policy Administrator Without Data Access
 
 Intent: an operator can manage policy documents and attachments, but cannot
-read application data.
+read application data. Policies and groups are managed by an administrator of the server.
 
 Status:
 

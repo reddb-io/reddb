@@ -30,7 +30,8 @@ Without an index, the server reads the whole table for each query:
 
 - **`HASH` is for `=` and `IN`.** It doesn't help with `<`, `>` and `BETWEEN`.
 - **`BTREE`, the default, is for ranges,** and also works for `=`. After you create it, call
-  `POST /checkpoint` once. Until then, a range can read the whole table.
+  `POST /checkpoint` once while no updates are running. Until then, a range can read the
+  whole table.
 - **An index helps when the query needs a small part of the rows.** A range over 5% of the rows
   took 340 ms with and without an index.
 - **A `BITMAP` index made none of these queries faster** in our tests, so use `HASH` for a
@@ -153,7 +154,9 @@ a transaction for every request.
 
 We used the default durability, so each answer came after the write to disk.
 
-For a large import, [use at most 10,000 rows per `INSERT`](./insert.md#large-imports).
+How many rows fit in one `INSERT` [depends on the number of columns](./insert.md#multiple-rows):
+100 rows fit in tables with up to 25 columns. For a large import,
+[use bulk requests](./insert.md#large-imports).
 
 **A `UNIQUE` column other than the primary key needs a `HASH` index.** Otherwise, inserts into a
 large table [get slow](../reference/limitations.md#known-issues):

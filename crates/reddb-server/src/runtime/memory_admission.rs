@@ -987,7 +987,7 @@ impl crate::RedDBRuntime {
         self.checkpoint_local_with(deferral, None)
     }
 
-    pub(super) fn checkpoint_for_volume_delta(
+    pub(crate) fn checkpoint_for_volume_delta(
         &self,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {

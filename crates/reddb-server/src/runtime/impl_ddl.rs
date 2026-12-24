@@ -3135,7 +3135,9 @@ impl RedDBRuntime {
             // As for a table, TRUNCATE has a permission of its own and removes
             // every message, whatever the row policies say.
             return super::queue_policies::as_server(|| {
-                self.execute_queue_command(raw_query, &purge)
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_queue_command(raw_query, &purge)
+                })
             });
         }
 
@@ -4180,9 +4182,10 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     if store.get_collection(queue).is_some() {
         return Ok(());
     }
-    store
-        .create_collection(queue)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let db = runtime.inner.db.snapshot();
+    if !polymorphic_resolver::create_if_missing(&db, queue, CollectionModel::Queue)? {
+        return Ok(());
+    }
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner

@@ -2416,6 +2416,222 @@ mod tests {
         task.abort();
     }
 
+    fn create_logged_rows(runtime: &RedDBRuntime) {
+        let rows: Vec<String> = (0..100)
+            .map(|id| format!("({id}, {id}, 'v-{id}', 0)"))
+            .collect();
+        for sql in [
+            "CREATE TABLE logged (id BIGINT PRIMARY KEY, grp BIGINT, val TEXT, n BIGINT)",
+            "CREATE INDEX logged_grp ON logged (grp) USING BTREE",
+            "CREATE INDEX logged_val ON logged (val) USING HASH",
+            &format!(
+                "INSERT INTO logged (id, grp, val, n) VALUES {}",
+                rows.join(",")
+            ),
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.checkpoint().expect("publish the table");
+    }
+
+    /// Call `during` while an update of row 8 is logged and not yet committed.
+    fn during_a_logged_update(runtime: &RedDBRuntime, during: impl FnOnce()) {
+        use crate::runtime::MutationTestPhase;
+        use std::sync::{mpsc, Mutex};
+        let wait = Duration::from_secs(60);
+        let (logged, is_logged) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        let hooks = runtime.index_store_ref();
+        hooks.set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+            if phase == MutationTestPhase::LoggedBeforeCommit {
+                logged.send(()).expect("test waits");
+                let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+            }
+        })));
+        std::thread::scope(|scope| {
+            let writer = scope
+                .spawn(|| runtime.execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'"));
+            is_logged.recv_timeout(wait).expect("the update is logged");
+            during();
+            go_on.send(()).expect("writer waits");
+            let result = writer.join().expect("writer").expect("update");
+            // A primary never takes the shorter way of a one-row update.
+            assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 1));
+        });
+        hooks.set_mutation_test_hook(None);
+    }
+
+    /// Every row is there once, and each index finds row 8 with one of `allowed`.
+    fn check_logged_rows(runtime: &RedDBRuntime, allowed: &[i64], when: &str) {
+        for (condition, rows) in [
+            ("", 100),
+            ("WHERE id = 8", 1),
+            ("WHERE grp = 8", 1),
+            ("WHERE val = 'v-8'", 1),
+        ] {
+            let sql = format!("SELECT id, n FROM logged {condition}");
+            let found = runtime.execute_query(&sql).expect(&sql).result.records;
+            assert_eq!(found.len(), rows, "{when}: {sql}");
+            for row in found {
+                let number = |name: &str| match row.get(name) {
+                    Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+                    other => panic!("{when}: {sql}: {other:?}"),
+                };
+                let right = if number("id") == 8 { allowed } else { &[0] };
+                assert!(right.contains(&number("n")), "{when}: {sql}: {row:?}");
+            }
+        }
+    }
+
+    fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("folder");
+        for entry in std::fs::read_dir(from).expect("list files") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy");
+            }
+        }
+    }
+
+    /// The log record is cut by the checkpoint, so the files need the row (B-739).
+    #[test]
+    fn a_checkpoint_saves_a_logged_update_of_a_primary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |folder: &std::path::Path| {
+            let options = RedDBOptions::persistent(folder.join("data.rdb"))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+                .with_replication(ReplicationConfig::primary());
+            let mut runtime = RedDBRuntime::with_options(options).expect("primary");
+            runtime.stop_background_tasks_for_test();
+            runtime
+        };
+        let (live, killed) = (dir.path().join("live"), dir.path().join("killed"));
+        std::fs::create_dir_all(&live).expect("folder");
+        let primary = open(&live);
+        create_logged_rows(&primary);
+        during_a_logged_update(&primary, || {
+            primary.checkpoint().expect("checkpoint in between");
+            // The files as a kill at this moment would leave them.
+            copy_folder(&live, &killed);
+        });
+        check_logged_rows(&primary, &[1], "running primary");
+        check_logged_rows(&open(&killed), &[1], "primary after a kill");
+    }
+
+    /// The copy may have the update or not. The log brings it again, or for
+    /// the first time (B-739).
+    #[test]
+    fn a_replica_made_during_a_logged_update_gets_it_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            RedDBOptions::persistent(folder.join("data.rdb"))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary").with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        create_logged_rows(&primary);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let io = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio");
+        io.spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
+
+        let mut made = None;
+        during_a_logged_update(&primary, || {
+            let config = ReplicationConfig::replica(format!("http://{address}"));
+            let replica = RedDBRuntime::with_options(options("replica").with_replication(config))
+                .expect("bootstrap replica");
+            check_logged_rows(&replica, &[0, 1], "new replica");
+            made = Some(replica);
+        });
+        let replica = made.expect("replica");
+        let catch_up = || {
+            let head = primary.primary_logical_head_lsn();
+            let start = std::time::Instant::now();
+            while replica.config_u64("replication.last_applied_lsn", 0) < head {
+                let error = replica.config_string("replication.last_error", "");
+                assert!(start.elapsed().as_secs() < 30, "replica is behind: {error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        catch_up();
+        check_logged_rows(&primary, &[1], "primary");
+        check_logged_rows(&replica, &[1], "replica");
+        primary
+            .execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'")
+            .expect("next update");
+        catch_up();
+        check_logged_rows(&replica, &[2], "replica after the next update");
+        replica.checkpoint().expect("replica checkpoint");
+        check_logged_rows(&replica, &[2], "replica after its checkpoint");
+    }
+
+    /// An online backup exists for a single file only.
+    #[test]
+    fn a_backup_made_during_a_logged_update_has_every_row() {
+        use crate::storage::{backend::LocalBackend, wal::PointInTimeRecovery};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            folder
+        };
+        let remote = folder("remote");
+        let snapshots = format!("{}/", remote.join("snapshots").display());
+        let wal = format!("{}/", remote.join("wal").display());
+        let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+            .with_remote_backend(
+                Arc::new(LocalBackend),
+                remote.join("head.rdb").to_string_lossy(),
+            )
+            .with_metadata("red.config.backup.snapshot_prefix", &snapshots)
+            .with_metadata("red.config.wal.archive.prefix", &wal)
+            .with_metadata(
+                "red.config.backup.head_key",
+                remote.join("HEAD.json").to_string_lossy(),
+            );
+        let runtime = RedDBRuntime::with_options(options).expect("source");
+        create_logged_rows(&runtime);
+        let restore_a_backup = |name: &str, allowed: &[i64]| {
+            let backup = runtime.trigger_backup().expect("backup");
+            assert!(backup.uploaded, "{name}");
+            let path = folder(name).join("data.rdb");
+            PointInTimeRecovery::new(Arc::new(LocalBackend), &snapshots, &wal)
+                .restore_to(0, &path)
+                .expect("restore");
+            let restored =
+                RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+            check_logged_rows(&restored, allowed, name);
+        };
+        during_a_logged_update(&runtime, || restore_a_backup("during", &[0, 1]));
+        restore_a_backup("after", &[1]);
+    }
+
     #[test]
     fn replica_relay_control_records_store_raw_blob_and_read_legacy_hex() {
         let dir = tempfile::tempdir().expect("tempdir");

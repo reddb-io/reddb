@@ -138,6 +138,22 @@ if [[ ! -x "$BINARY_PATH" ]]; then
   exit 1
 fi
 
+service_state() {
+  systemctl show --property=ActiveState,MainPID "${SERVICE_NAME}.service"
+}
+
+WAITS_FOR_CERTIFICATE=""
+if [[ -n "$CERTIFICATE_FILE" && ! -s "$CERTIFICATE_FILE" ]]; then
+  WAITS_FOR_CERTIFICATE="yes"
+  STATE="$(service_state)"
+  if [[ ! "$STATE" =~ ActiveState=(inactive|failed) ]]; then
+    echo "${SERVICE_NAME}.service is running, and the certificate file is missing or empty. Nothing was changed." >&2
+    echo "Save the certificate of this server's vault in that file, then run this script again." >&2
+    echo "A database without a vault can't get one this way: create a new database with a login and move the data." >&2
+    exit 1
+  fi
+fi
+
 DATA_DIR="$(dirname "$DATA_PATH")"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
@@ -184,8 +200,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-if [[ -n "$CERTIFICATE_FILE" && ! -s "$CERTIFICATE_FILE" ]]; then
-  systemctl enable "${SERVICE_NAME}.service"
+systemctl enable "${SERVICE_NAME}.service"
+if [[ -n "$WAITS_FOR_CERTIFICATE" ]]; then
   cat <<EOF
 Installed ${SERVICE_NAME}.service. It isn't started yet, because the certificate file is missing or empty.
 Create the database with its first administrator, then start the service:
@@ -200,7 +216,16 @@ Then remove it from this shell: unset certificate
 EOF
   exit 0
 fi
-systemctl enable --now "${SERVICE_NAME}.service"
+# Also starts a stopped service. "enable --now" leaves a running one alone.
+systemctl restart "${SERVICE_NAME}.service"
+STARTED="$(service_state)"
+sleep 5
+STATE="$(service_state)"
+if [[ "$STATE" != "$STARTED" || "$STATE" != *ActiveState=active* ]]; then
+  echo "${SERVICE_NAME}.service is installed with the new options, but the server stopped within 5 seconds." >&2
+  echo "The reason: journalctl -u ${SERVICE_NAME}.service -n 50" >&2
+  exit 1
+fi
 
-echo "Installed and started ${SERVICE_NAME}.service"
+echo "Installed ${SERVICE_NAME}.service. It has been running with these options for 5 seconds."
 echo "Status: systemctl status ${SERVICE_NAME}.service"
