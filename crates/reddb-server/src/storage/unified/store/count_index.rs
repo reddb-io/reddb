@@ -630,7 +630,12 @@ impl UnifiedStore {
         collection: &str,
         snapshot: Option<&SnapshotContext>,
     ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
-        let _publication = self.vault_publication_lock.lock();
+        let manager = self.get_collection(collection)?;
+        // A table with rows on disk has no such count: do not wait to learn it.
+        if manager.has_backing() {
+            return None;
+        }
+        let _publication = self.lock_for_saved_answer(manager.count())?;
         self.get_collection(collection)?
             .resident_row_count(snapshot)
     }
@@ -658,7 +663,16 @@ impl UnifiedStore {
         {
             return Ok(None);
         }
-        let _publication = self.vault_publication_lock.lock();
+        let Some(rows) = self
+            .get_collection(collection)
+            .filter(|manager| manager.backing_root_page().is_some())
+            .map(|manager| manager.count())
+        else {
+            return Ok(None);
+        };
+        let Some(_publication) = self.lock_for_saved_answer(rows) else {
+            return Ok(None);
+        };
         let Some(manager) = self.get_collection(collection) else {
             return Ok(None);
         };

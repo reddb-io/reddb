@@ -6396,8 +6396,15 @@ fn columnar_range_state(
     if let Some(revision) = proof.backing_revision {
         // This proof covers a clean immutable base only. Pin its identity
         // while checking the revision, visibility and absence of an overlay.
+        // A changed table needs no lock to be refused. For an unchanged one,
+        // reading the rows is the way out when the lock is not free in time.
+        if manager.clean_backing_cut().is_none() {
+            return Ok(None);
+        }
         let store = db.store();
-        let _publication = store.vault_publication_lock.lock();
+        let Some(_publication) = store.lock_for_saved_answer(manager.count()) else {
+            return Ok(None);
+        };
         let Some(_pin) = manager.clean_backing_cut() else {
             return Ok(None);
         };
@@ -13113,5 +13120,138 @@ mod b111_single_seg_group_by_tests {
             );
             assert_eq!(got, expected, "cold reopen backed parity mismatch");
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_lock_tests {
+    use super::*;
+    use crate::RedDBRuntime;
+
+    /// The answer of `sql` on another thread, while this thread holds the
+    /// publication lock, as a long statement or a checkpoint does.
+    fn read_beside_the_publication_lock(
+        rt: &RedDBRuntime,
+        sql: &str,
+    ) -> (crate::runtime::RuntimeQueryResult, table_scan::Stats) {
+        let store = rt.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        let (send, answer) = std::sync::mpsc::channel();
+        let (reader, sql) = (rt.clone(), sql.to_string());
+        let reader = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                // Not the connection of the test, whose transaction may be open.
+                crate::runtime::execution_context::set_current_connection_id(838);
+                let (result, stats) = table_scan::observe(|| reader.execute_query(&sql));
+                let _ = send.send((result.expect("read"), stats));
+            });
+        drop(reader.expect("reader thread"));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a read must not wait for the publication lock")
+    }
+
+    #[test]
+    fn b838_an_aggregate_does_not_wait_for_the_publication_lock() {
+        const SQL: &str = "SELECT COUNT(*) AS c, SUM(v) AS s FROM t";
+        const ROWS: &str = "SELECT COUNT(*) AS c FROM t";
+        for bounded in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let opts = crate::RedDBOptions::persistent(dir.path().join("b838.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(bounded)
+                .with_auto_checkpoint(0);
+            let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT)")
+                .expect("create");
+            for start in (0..5_000i64).step_by(500) {
+                let rows: Vec<_> = (start..start + 500).map(|i| format!("({i}, 1)")).collect();
+                rt.execute_query(&format!("INSERT INTO t (id, v) VALUES {}", rows.join(",")))
+                    .expect("insert");
+            }
+            rt.checkpoint().expect("checkpoint");
+            let check = |result: &crate::runtime::RuntimeQueryResult, sum: i64| {
+                let row = &result.result.records[0];
+                assert_eq!(row.get("c"), Some(&Value::Integer(5_000)), "{bounded}");
+                assert_eq!(row.get("s"), Some(&Value::Integer(sum)), "{bounded}");
+            };
+            let check_rows = || {
+                let (held, _) = read_beside_the_publication_lock(&rt, ROWS);
+                let count = held.result.records[0].get("c").cloned();
+                assert_eq!(count, Some(Value::Integer(5_000)), "{bounded}");
+            };
+
+            // Only a table on disk has saved columns here.
+            let check_reason = |stats: &table_scan::Stats, reason: &str| {
+                assert!(!bounded || stats.reason == reason, "{}", stats.reason);
+            };
+
+            // The lock is free: the saved columns answer.
+            let (free, stats) = table_scan::observe(|| rt.execute_query(SQL).expect("read"));
+            check(&free, 5_000);
+            assert!(!bounded || stats.plan == "columnar", "{}", stats.reason);
+
+            // Another statement holds it: the rows answer.
+            let (held, stats) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 5_000);
+            check_reason(&stats, "publication lock is busy");
+            check_rows();
+
+            // A changed table never asks for the lock, and a change that is
+            // not committed does not show.
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("UPDATE t SET v = 2 WHERE id < 1000")
+                .expect("update");
+            let (held, stats) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 5_000);
+            check_reason(&stats, "missing or stale generation");
+            check_rows();
+            rt.execute_query("COMMIT").expect("commit");
+            let (held, _) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 6_000);
+            check_rows();
+        }
+    }
+
+    #[test]
+    fn b838_a_hypertable_range_does_not_wait_for_the_publication_lock() {
+        const SECOND: u64 = 1_000_000_000;
+        const BASE: u64 = 1_700_000_000 * SECOND;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = crate::RedDBOptions::persistent(dir.path().join("b838_ts.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("CREATE HYPERTABLE h TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+            .expect("create hypertable");
+        let rows: Vec<_> = (0..200u64)
+            .map(|i| format!("({}, 0.5)", BASE + i * SECOND / 100))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO h (ts, value) VALUES {}",
+            rows.join(",")
+        ))
+        .expect("insert");
+        assert_eq!(rt.seal_hypertable_chunks("h").expect("seal"), 2);
+        rt.checkpoint().expect("checkpoint");
+        assert!(
+            rt.db()
+                .hypertables()
+                .sql_projection("h")
+                .is_some_and(|proof| proof.backing_revision.is_some()),
+            "the blocks must describe the saved table"
+        );
+
+        let sql = format!("SELECT COUNT(*) AS c, SUM(value) AS s FROM h WHERE ts >= {BASE}");
+        let (held, _) = read_beside_the_publication_lock(&rt, &sql);
+        let row = &held.result.records[0];
+        assert_eq!(row.get("c"), Some(&Value::Integer(200)));
+        assert_eq!(row.get("s"), Some(&Value::Float(100.0)));
     }
 }
