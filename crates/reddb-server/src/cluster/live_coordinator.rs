@@ -359,6 +359,11 @@ fn collection_cut_is_complete(cuts: &[LegRangeCut]) -> bool {
     cursor == PRODUCTION_HASH_SLOT_COUNT
 }
 
+/// Whether a server with this role has the rows of the range.
+fn is_copy(role: RangeRole) -> bool {
+    matches!(role, RangeRole::Owner | RangeRole::Replica)
+}
+
 fn is_pure_local_read(expr: Option<&QueryExpr>) -> bool {
     matches!(
         expr,
@@ -8293,6 +8298,119 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         local_only: bool,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        let result = self.route_query_with_expr(
+            sql,
+            params,
+            preparsed_expr,
+            requested_commit_policy,
+            incoming_hops,
+            local_only,
+        )?;
+        if result.is_none() && !in_cluster_local_exec() {
+            // The runtime of this server executes the whole statement.
+            let runtime = self.runtime_ref()?;
+            self.check_every_row_is_here(&runtime.tables_of_statement(sql, preparsed_expr)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Refuse a statement for which this server would need every row of one of
+    /// `tables`, but has only a part of them (B-676). A name without a
+    /// placement has its rows on every server.
+    fn check_every_row_is_here(&self, tables: &[String]) -> RedDBResult<()> {
+        let catalog = self.catalog.read();
+        for table in tables {
+            let Ok(id) = CollectionId::new(table) else {
+                continue;
+            };
+            if catalog
+                .ranges_for(&id)
+                .any(|range| !is_copy(range.role_of(&self.local_identity)))
+            {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "unsupported in a cluster: this statement needs every row of `{table}` on one server, and the table has fewer copies than the cluster has servers. Read each table with its own SELECT and combine the rows in your application"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse the part of a statement that this server answers for its own rows
+    /// of `collection` when a subquery reads rows that only another server has
+    /// (B-676). `answers` tells for which ranges this server answers.
+    fn check_rows_of_subqueries_are_here(
+        &self,
+        collection: &CollectionId,
+        expr: Option<&QueryExpr>,
+        answers: impl Fn(RangeRole) -> bool,
+    ) -> RedDBResult<()> {
+        let Some(expr) = expr else {
+            return Ok(());
+        };
+        let runtime = self.runtime_ref()?;
+        let tables = runtime.tables_of_subqueries(expr)?;
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let refused = self.check_every_row_is_here(&tables);
+        if refused.is_ok() {
+            return refused;
+        }
+        let rest =
+            crate::runtime::statement_tables::without_conditions_on_the_same_key(expr, &|table| {
+                self.key_placed_with(runtime, collection, table, &answers)
+            });
+        self.check_every_row_is_here(&runtime.tables_of_subqueries(&rest)?)
+    }
+
+    /// The key that places the rows of `table`, if this server has all rows of
+    /// it that are placed like those of `collection` that it answers for.
+    fn key_placed_with(
+        &self,
+        runtime: &RedDBRuntime,
+        collection: &CollectionId,
+        table: &str,
+        answers: &impl Fn(RangeRole) -> bool,
+    ) -> Option<crate::runtime::statement_tables::PlacingKey> {
+        let id = CollectionId::new(table).ok()?;
+        let contract = runtime.db().collection_contract_arc(table)?;
+        let column = self.shard_column_for(table);
+        let declared = contract
+            .declared_columns
+            .iter()
+            .find(|declared| declared.name == column)?;
+        if self.time_bucket_ns_for(table).is_some() {
+            return None;
+        }
+        let catalog = self.catalog.read();
+        let role = |range: &RangeOwnership| range.role_of(&self.local_identity);
+        let same_servers = catalog
+            .ranges_for(collection)
+            .filter(|range| answers(role(range)))
+            .all(|own| {
+                let mut others = catalog.ranges_for(&id).peekable();
+                others.peek().is_some()
+                    && others.all(|other| {
+                        other.shard_key_mode() == own.shard_key_mode()
+                            && (is_copy(role(other)) || !other.bounds().overlaps(own.bounds()))
+                    })
+            });
+        same_servers.then(|| crate::runtime::statement_tables::PlacingKey {
+            column,
+            data_type: declared.data_type.clone(),
+            primary: declared.primary_key,
+        })
+    }
+
+    fn route_query_with_expr(
+        self: &Arc<Self>,
+        sql: &str,
+        params: &[Value],
+        preparsed_expr: Option<&QueryExpr>,
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
         if in_cluster_local_exec() {
             return Ok(None);
         }
@@ -8390,6 +8508,9 @@ impl LiveClusterCoordinator {
                 if let Some(expr) = parsed_expr.as_ref() {
                     let refs = crate::runtime::impl_core::collect_table_refs(expr);
                     if !refs.is_empty() && is_pure_local_read(Some(expr)) {
+                        self.check_every_row_is_here(
+                            &runtime.tables_of_statement(sql, Some(expr))?,
+                        )?;
                         let max_wait = if local_only || in_transaction {
                             Duration::ZERO
                         } else {
@@ -9356,6 +9477,9 @@ impl LiveClusterCoordinator {
         requested_commit_policy: Option<CommitPolicy>,
     ) -> RedDBResult<RuntimeQueryResult> {
         let runtime = self.runtime_ref()?;
+        self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), |role| {
+            role == RangeRole::Owner
+        })?;
         if !is_write {
             let generation = self.collection_read_generation(coll_id.as_str());
             let check_owner = || {
@@ -10251,6 +10375,7 @@ impl LiveClusterCoordinator {
             Ok(())
         };
         check_mirror()?;
+        self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), is_copy)?;
         let _guard = LocalExecGuard::enter();
         let result = match parsed_expr {
             Some(expr) => runtime.execute_prepared_query(sql, expr),
@@ -10779,6 +10904,9 @@ impl LiveClusterCoordinator {
             Ok(())
         };
         let execute_local_leg = || -> RedDBResult<RuntimeQueryResult> {
+            self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), |role| {
+                role == RangeRole::Owner
+            })?;
             let generation = self.collection_read_generation(coll_name);
             let shadow_proposal = shadow_eq_pred.as_ref().map(|(eq_col, eq_bytes)| {
                 let cuts = self.owned_range_cuts_now(coll_id);
@@ -12982,6 +13110,7 @@ impl LiveClusterCoordinator {
         if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
+        self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), is_copy)?;
         let allowed_ids: BTreeSet<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
         let _guard = LocalExecGuard::enter();
         let source = scatter_shard_field(&shard_col);
@@ -18339,6 +18468,10 @@ where
             };
         }
     }
+    if compares_rows_of_servers(&tq, &shard_col) {
+        // One server answers from its own copy of the whole table, or refuses.
+        return ClusterStatement::LocalOnly;
+    }
     let is_count_star = is_count_star_query(&tq);
     let has_filter = tq.where_expr.is_some() || tq.filter.is_some();
     ClusterStatement::ScatterRead {
@@ -18347,6 +18480,44 @@ where
         has_filter,
         limit: tq.limit,
     }
+}
+
+/// Whether a window function or `DISTINCT` compares rows that can be on
+/// different servers. Rows with the same shard key are on one server, so with
+/// that column in the partition or in the compared columns each server can
+/// answer for its own rows (B-678).
+fn compares_rows_of_servers(tq: &TableQuery, shard_col: &str) -> bool {
+    let is_shard_col = |expr: &Expr| {
+        matches!(expr, Expr::Column { field, .. }
+            if field_ref_column_name(field)
+                .is_some_and(|name| name.eq_ignore_ascii_case(shard_col)))
+    };
+    let selected = || {
+        tq.select_items.iter().filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+    };
+    if !tq.distinct_on.is_empty() {
+        if !tq.distinct_on.iter().any(is_shard_col) {
+            return true;
+        }
+    } else if tq.distinct
+        && !tq.select_items.is_empty()
+        && !tq.select_items.contains(&SelectItem::Wildcard)
+        && !selected().any(is_shard_col)
+    {
+        return true;
+    }
+    let sort_keys = tq.order_by.iter().filter_map(|key| key.expr.as_ref());
+    selected().chain(sort_keys).any(|expr| {
+        let mut found = false;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+            found |= matches!(part, Expr::WindowFunctionCall { window, .. }
+                if !window.partition_by.iter().any(is_shard_col));
+        });
+        found
+    })
 }
 
 fn is_cluster_hypertable_maintenance_select(tq: &TableQuery) -> bool {

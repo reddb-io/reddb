@@ -103,7 +103,8 @@ curl -s -X POST http://127.0.0.1:5999/query \
 ## Online backup
 
 `POST /admin/backup` copies the database to a remote store while the server
-runs. It needs a remote store and a database in a single file.
+runs. It needs a remote store and a database in a single file. Make it while no updates are running.
+If you can't pause them, use a [stopped copy](#make-a-backup).
 
 | Setup | Online backup |
 |---|---|
@@ -208,6 +209,8 @@ curl -X PUT http://127.0.0.1:5000/config/backup.interval_secs -d '{"value": 8640
 - **The first backup is made one whole interval after the start.** Each restart begins the
   wait again. A server that restarts every night never makes a daily backup this way: call
   `POST /admin/backup` from your own job instead.
+- **Choose a time without updates.** The interval counts from the start of the server. If that
+  isn't exact enough, pause the updates and call `POST /admin/backup` from your own job.
 - **Watch `total_failures` in `/backup/status`.** A failed backup is counted there, and the
   server tries again only after the next interval.
 - **The server never removes old backups, and each one is a full copy.** They fill the disk if
@@ -249,6 +252,6 @@ It brings a database back to its latest state, not to a chosen time.
 
 ## `red dump` is not a backup
 
-It exports rows and the definitions of their tables, without users, rights, views
-and secrets. See
-[CLI logical JSON export](cli-logical-export.md).
+It exports rows only, without table definitions, indexes, users, secrets, `TTL` and
+`RETENTION`. See
+[CLI logical JSON export](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md).

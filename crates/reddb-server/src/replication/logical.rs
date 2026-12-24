@@ -1364,6 +1364,11 @@ impl LogicalChangeApplier {
                     });
                 }
             };
+            if let Some(manager) = snapshot_manager {
+                for &xid in &tx_xids {
+                    manager.note_logged(xid);
+                }
+            }
             // Release `vault_publication_lock` and index topology guards before
             // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
             // hot-mirror range streams and local owner writes share ONE fsync!
@@ -1383,6 +1388,11 @@ impl LogicalChangeApplier {
                         source: RedDBError::Internal(error.to_string()),
                     });
                 }
+            }
+            #[cfg(test)]
+            if let Some(rt) = &runtime {
+                rt.index_store_ref()
+                    .mutation_test_hook("", crate::runtime::MutationTestPhase::LoggedBeforeCommit);
             }
             if let Some(manager) = snapshot_manager {
                 for xid in tx_xids {
@@ -3601,6 +3611,123 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    /// A replica logs a transaction, and commits its xid a moment later. A
+    /// checkpoint in between cuts the log, and must save the rows (B-739).
+    #[test]
+    fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
+        use crate::runtime::MutationTestPhase;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |path: &std::path::Path| {
+            crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(path)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_auto_checkpoint(0)
+                    .with_replication(crate::replication::ReplicationConfig::replica(
+                        "http://127.0.0.1:1",
+                    ))
+                    .with_replica_loop_enabled(false),
+            )
+            .expect("replica")
+        };
+        let replica = open(&dir.path().join("replica.rdb"));
+        let insert = |lsn: u64, id: u64, key: &str, value: &str| {
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(id),
+                EntityKind::TableRow {
+                    table: Arc::from("cache"),
+                    row_id: id,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::text(key), Value::text(value)],
+                    vec!["key".into(), "value".into()],
+                )),
+            );
+            entity.created_at = 100 + lsn;
+            entity.updated_at = 100 + lsn;
+            entity.sequence_id = lsn;
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                ChangeOperation::Insert,
+                "cache",
+                "kv",
+                &entity,
+                replica.db().store().format_version(),
+                None,
+            )
+        };
+        let applier = Arc::new(LogicalChangeApplier::new(0));
+        applier
+            .apply(
+                replica.db().as_ref(),
+                &insert(1, 400, "alpha", "old"),
+                ApplyMode::Replica,
+            )
+            .expect("first value");
+        replica.checkpoint().expect("save the first value");
+        let mut replace = ChangeRecord::for_refresh(
+            2,
+            102,
+            "",
+            vec![
+                delete_record(2, "cache", 400).encode_compact(),
+                insert(2, 401, "alpha", "new").encode_compact(),
+            ],
+        );
+        replace.operation = ChangeOperation::Transaction;
+        replace.entity_kind = "transaction".into();
+        // A batch of one record commits before it gives back the lock.
+        let batch = [replace, insert(3, 402, "beta", "second")];
+
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let may_go_on = std::sync::Mutex::new(may_go_on);
+        replica
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+                if phase == MutationTestPhase::LoggedBeforeCommit {
+                    logged.send(()).expect("test waits");
+                    let wait = std::time::Duration::from_secs(60);
+                    let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                }
+            })));
+        let copy = tempfile::tempdir().expect("copy directory");
+        std::thread::scope(|scope| {
+            let writer =
+                scope.spawn(|| applier.apply_replica_batch(replica.db().as_ref(), &batch, None));
+            is_logged
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the transaction is logged");
+            replica.checkpoint().expect("checkpoint in between");
+            copy_files(dir.path(), copy.path());
+            go_on.send(()).expect("writer waits");
+            writer.join().expect("writer").expect("transaction");
+        });
+        replica.index_store_ref().set_mutation_test_hook(None);
+        for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
+            let rows = runtime
+                .execute_query("SELECT value FROM cache ORDER BY key")
+                .expect("read")
+                .result
+                .records;
+            let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
+            assert_eq!(
+                values,
+                [Some(Value::text("new")), Some(Value::text("second"))]
+            );
+        }
+    }
+
+    /// The files as a kill at this moment would leave them.
+    fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+        for file in std::fs::read_dir(from).expect("list files") {
+            let file = file.expect("file");
+            if file.file_type().expect("file type").is_file() {
+                std::fs::copy(file.path(), to.join(file.file_name())).expect("copy");
+            }
+        }
     }
 
     #[test]

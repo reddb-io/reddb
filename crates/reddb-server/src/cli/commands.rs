@@ -766,6 +766,13 @@ fn service_flags() -> Vec<FlagSchema> {
         FlagSchema::boolean("http").with_description("Install an HTTP service"),
         FlagSchema::new("grpc-bind").with_description("Explicit gRPC bind address (host:port)"),
         FlagSchema::new("http-bind").with_description("Explicit HTTP bind address (host:port)"),
+        FlagSchema::boolean("vault").with_description(
+            "Keep users in the encrypted vault. For a login, use it with --require-auth and --certificate-file",
+        ),
+        FlagSchema::boolean("require-auth").with_description("Require a login"),
+        FlagSchema::new("certificate-file").with_description(
+            "Full path of the file with the vault certificate. The unit contains only the path",
+        ),
     ]
 }
 

@@ -1559,6 +1559,9 @@ impl RedDBRuntime {
                         },
                     ) {
                         Ok(Some((mut pending, actions))) => {
+                            if let Some(update) = &item.autocommit_update {
+                                self.snapshot_manager().note_logged(update.xid);
+                            }
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
@@ -1591,6 +1594,11 @@ impl RedDBRuntime {
                                 }
                                 return Err(crate::RedDBError::Internal(error.to_string()));
                             }
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                collection,
+                                crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                            );
                             if let Some(update) = &item.autocommit_update {
                                 crate::runtime::mvcc_lifecycle::publish_autocommit_update(
                                     self, item, update,

@@ -495,6 +495,12 @@ secret never appears in `docker history`.
 
 ## 9. Kubernetes
 
+For a complete setup, use the
+[standalone example](../../../examples/kubernetes/standalone/README.md). It creates the
+administrator at the first start and keeps the vault passphrase in a Secret. For a vault with
+a certificate, follow the steps at the top of
+[reddb.yaml](../../../examples/kubernetes/reddb.yaml).
+
 ### Plain Secret + envFrom
 
 ```yaml
@@ -506,59 +512,18 @@ type: Opaque
 stringData:
   REDDB_CERTIFICATE: "4b7d1e2c3f5a6b8d9e1f2a3c5b7d9e1f2a3c5b7d9e1f2a3c5b7d9e1f2a3c5b7d"
   RED_ADMIN_TOKEN: "rdb_k_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: reddb
+```
+
+In the pod template of the StatefulSet:
+
+```yaml
 spec:
-  serviceName: reddb
-  replicas: 1
-  selector:
-    matchLabels: { app: reddb }
-  template:
-    metadata:
-      labels: { app: reddb }
-    spec:
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile: { type: RuntimeDefault }
-      containers:
-      - name: reddb
-        image: ghcr.io/reddb-io/reddb:latest
-        args:
-          - server
-          - --path=/data/data.rdb
-          - --auth
-          - --require-auth
-          - --vault
-          - --http-bind=0.0.0.0:5000
-        envFrom:
-          - secretRef:
-              name: reddb-vault
-        ports:
-          - { name: http, containerPort: 5000 }
-          - { name: wire, containerPort: 5050 }
-        volumeMounts:
-          - { name: data, mountPath: /data }
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities: { drop: ["ALL"] }
-        livenessProbe:
-          httpGet: { path: /health, port: http }
-          initialDelaySeconds: 15
-        readinessProbe:
-          httpGet: { path: /health, port: http }
-          initialDelaySeconds: 5
-  volumeClaimTemplates:
-    - metadata: { name: data }
-      spec:
-        accessModes: ["ReadWriteOnce"]
-        resources: { requests: { storage: 10Gi } }
+  containers:
+  - name: reddb
+    image: ghcr.io/reddb-io/reddb:latest
+    envFrom:
+      - secretRef:
+          name: reddb-vault
 ```
 
 ### Projected volume + `*_FILE` (preferred)
@@ -979,11 +944,11 @@ generated:
 ### Rotation procedure
 
 A database keeps its certificate for life. To get a new one, create a new
-database and move the tables. Settings, users, rights, views, API keys and secrets don't
-move with them. Neither do graph properties and
-connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
+database and move the rows. Table definitions, indexes, tenancy, masks, policies,
+settings, users, API keys and secrets don't move with them. Neither do graph properties and
+connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#what-the-export-leaves-out).
 
-Use the same current version of `red` for all steps. Exports from v1.61.0 to v1.62.23 can
+Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
 miss rows.
 
 ```bash
@@ -994,20 +959,25 @@ miss rows.
 REDDB_CERTIFICATE_FILE=old-cert.txt \
   red dump --path ./copy/data.rdb -o all.jsonl
 
-# 3. Leave out the old settings and the old vault
-grep -v -e '^{"blob"' -e '^{"collection":"red\.' all.jsonl > rows.jsonl
+# 3. Keep only your own tables, for example customers and orders. The other
+#    lines are the old settings and the old vault.
+jq -c 'select(.collection == "customers" or .collection == "orders")' \
+  all.jsonl > rows.jsonl
 
 # 4. Create the new database, and save its certificate
 red bootstrap --path ./new/data.rdb --vault --username admin \
   --password-stdin --print-certificate < admin-password.txt > new-cert.txt
 
-# 5. Import the tables and their rows
+# 5. Start a server on it. Create the tables and indexes again, and then
+#    tenancy, masks and row policies. Then stop it.
+
+# 6. Import the rows
 REDDB_CERTIFICATE_FILE=new-cert.txt \
   red restore --path ./new/data.rdb -i rows.jsonl
 
-# 6. Start the new database, and set your changed settings again.
+# 7. Start the new database, and set your changed settings again.
 #    Compare the row counts with the old one, and create the users, their rights,
-#    views, API keys and secrets again. Check with one ordinary user, and only then
+#    API keys and secrets again. Check with one ordinary user, and only then
 #    switch your applications over.
 ```
 

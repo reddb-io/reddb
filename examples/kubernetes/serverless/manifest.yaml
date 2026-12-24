@@ -1,6 +1,6 @@
 # WARNING: ALL DATA IS LOST WHEN KUBERNETES REPLACES THE POD.
 # /data is an emptyDir, and RedDB makes no copy elsewhere in this setup. Use this
-# example only to try RedDB out. To keep data, use ../reddb.yaml, which has a volume.
+# example only to try RedDB out. To keep data, use ../standalone/, which has a volume.
 #
 # RedDB Serverless — Deployment + Bounded Memory + Fast Shutdown + Client Service + NetworkPolicy
 ---
@@ -109,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: reddb
-          image: ghcr.io/reddb-io/reddb:1.62.20
+          image: ghcr.io/reddb-io/reddb:1.62.24
           imagePullPolicy: IfNotPresent
           args:
             - server

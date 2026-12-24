@@ -488,7 +488,11 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| self.execute_query_with_params_inner(query, params));
+        let result = self.with_definitions(|| {
+            self.in_statement_scope(query, |query| {
+                self.execute_query_with_params_inner(query, params)
+            })
+        });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -510,8 +514,30 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| self.execute_bound_query_expr_in_frame(query, expr));
+        let result = self.with_definitions(|| {
+            self.in_statement_scope(query, |query| {
+                self.execute_bound_query_expr_in_frame(query, expr)
+            })
+        });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
+    }
+
+    /// Run a statement in the scope that its `WITHIN` prefix names, for this
+    /// call only. `run` gets the statement without the prefix.
+    fn in_statement_scope<T>(
+        &self,
+        query: &str,
+        run: impl FnOnce(&str) -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        match crate::runtime::within_clause::try_strip_within_prefix(query) {
+            Ok(Some((scope, inner))) => {
+                self.check_scope_override_privilege(&scope)?;
+                let _scope_guard = ScopeOverrideGuard::install(scope);
+                self.in_statement_scope(inner, run)
+            }
+            Ok(None) => run(query),
+            Err(message) => Err(RedDBError::Query(message)),
+        }
     }
 
     fn finish_query_lifecycle(
