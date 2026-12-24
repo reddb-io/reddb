@@ -195,6 +195,31 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
+    def test_a_tag_push_starts_and_shares_its_queue_with_a_manual_release(self):
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const {group, 'cancel-in-progress': cancel} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+function start(inputs, ref = 'refs/tags/v1.2.3') {
+  const run = expression => vm.runInNewContext(expression, {inputs, github: {ref}});
+  return {group: group.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => run(expression) ?? ''),
+          cancel: run(cancel.slice(3, -2))};
+}
+const manual = {channel: 'stable', version: '1.2.3', publish_cargo: true};
+const tag = start({});
+// GitHub ends the run before its first job unless this is a boolean.
+assert.equal(tag.cancel, false);
+// Two publishers of one tag run one after the other, and none stops the other.
+assert.deepEqual(start({...manual, preview_platforms: false, build_only: false}), tag);
+assert.notEqual(start({}, 'refs/tags/v1.2.4').group, tag.group);
+for (const flag of ['preview_platforms', 'build_only']) {
+  const check = start({...manual, preview_platforms: false, build_only: false, [flag]: true});
+  assert.equal(check.cancel, true);
+  assert.notEqual(check.group, tag.group);
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['concurrency']), text=True, check=True)
+
     def test_candidate_channels_are_manual_and_isolated(self):
         jobs = RELEASE['jobs']
         roots = {key: job['if'] for key, job in jobs.items() if 'needs' not in job}
