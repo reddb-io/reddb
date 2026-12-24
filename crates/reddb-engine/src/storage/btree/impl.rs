@@ -1271,13 +1271,13 @@ impl<P: PageStore> BTree<P> {
         // Bound corrupt child cycles before looping indefinitely.
         for _ in 0..64 {
             enum Step {
-                Leaf(Box<Page>),
+                Leaf(Page),
                 Child(u32),
             }
             let step =
                 self.pager
                     .with_read_page(current_id, |page| match page.page_type()? {
-                        PageType::BTreeLeaf => Ok(Step::Leaf(Box::new(page.clone()))),
+                        PageType::BTreeLeaf => Ok(Step::Leaf(page.clone())),
                         PageType::BTreeInterior => Ok(Step::Child(find_child(page, key)?)),
                         other => Err(BTreeError::Corrupted(format!(
                             "Unexpected page type in B-tree: {:?}",
@@ -1285,7 +1285,7 @@ impl<P: PageStore> BTree<P> {
                         ))),
                     })??;
             match step {
-                Step::Leaf(page) => return Ok((current_id, *page)),
+                Step::Leaf(page) => return Ok((current_id, page)),
                 Step::Child(child_id) => current_id = child_id,
             }
         }

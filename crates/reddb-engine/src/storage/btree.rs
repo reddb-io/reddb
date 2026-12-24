@@ -198,7 +198,7 @@ pub struct BTreeCursor<P: PageStore> {
     /// Published collection generations are immutable. Retain at most one
     /// leaf while walking them; mutable-tree cursors keep re-reading pages.
     immutable: bool,
-    immutable_leaf: Option<Box<Page>>,
+    immutable_leaf: Option<Page>,
     /// PostgreSQL-style `256 KiB` `BulkRead` scan ring preventing sequential
     /// full-table and multi-leaf range scans from evicting hot OLTP pages.
     /// Activated immediately for `cursor_first()` and lazily on the second leaf
@@ -447,7 +447,7 @@ impl<P: PageStore> BTreeCursor<P> {
                     "cursor reached a non-leaf page".into(),
                 ));
             }
-            self.immutable_leaf = Some(Box::new(page));
+            self.immutable_leaf = Some(page);
         }
         if self.position
             < usize::from(
@@ -479,7 +479,7 @@ impl<P: PageStore> BTreeCursor<P> {
                 "leaf chain does not advance its key range".into(),
             ));
         }
-        **self.immutable_leaf.as_mut().expect("loaded immutable leaf") = next_page;
+        *self.immutable_leaf.as_mut().expect("loaded immutable leaf") = next_page;
         self.leaf_page_id = next;
         self.position = 0;
         self.prefetched_next = false;

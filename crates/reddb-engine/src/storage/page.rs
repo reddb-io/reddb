@@ -400,12 +400,10 @@ impl std::error::Error for PageError {}
 /// This is the core data structure for the storage engine.
 #[derive(Clone)]
 pub struct Page {
-    // Several pages can be live across nested B-tree calls. Keep their
-    // buffers off the ESP-IDF task stack, where they can exhaust it on INSERT.
-    #[cfg(target_os = "espidf")]
+    // Behind a pointer: a page passes through many calls and results on its
+    // way between file, cache and tree, and each could copy all of it. The
+    // buffers of nested B-tree calls would also exhaust an ESP-IDF task stack.
     data: Box<[u8; PAGE_SIZE]>,
-    #[cfg(not(target_os = "espidf"))]
-    data: [u8; PAGE_SIZE],
     /// Cached full-image BLAKE3 digest of `data`, populated lazily on first
     /// verified read and unconditionally invalidated by every `&mut self`
     /// mutator. Omitted on `espidf` to keep embedded page footprint minimal.
