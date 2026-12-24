@@ -51,7 +51,9 @@ fn integer(v: &Value) -> Option<i64> {
     }
 }
 
-fn bounds(f: &Filter) -> Option<(&FieldRef, i64, i64)> {
+/// The one column a filter limits, with the lowest and highest integer it
+/// admits. Every bound is below 2^53, or the end of `i64` for an open side.
+pub(super) fn bounds(f: &Filter) -> Option<(&FieldRef, i64, i64)> {
     match f {
         Filter::Between { field, low, high } => Some((field, integer(low)?, integer(high)?)),
         Filter::Compare { field, op, value } => {

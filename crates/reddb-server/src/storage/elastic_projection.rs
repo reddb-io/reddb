@@ -212,6 +212,59 @@ impl CompactProjRow {
     }
 }
 
+/// One integer condition on a projected slot: `low <= value <= high`.
+///
+/// `low` and `high` are below 2^53, or the end of `i64` for an open side, so
+/// comparing an integer that was read as `f64` gives the exact answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectedRange {
+    pub slot: usize,
+    pub low: i64,
+    pub high: i64,
+}
+
+impl ProjectedRange {
+    /// NULL never matches.
+    #[inline]
+    pub fn admits_projected(&self, value: Option<f64>) -> bool {
+        value.is_some_and(|value| value >= self.low as f64 && value <= self.high as f64)
+    }
+
+    /// `None` when the value is no integer: only the full reader compares those.
+    #[inline]
+    pub fn admits_value(&self, value: Option<&Value>) -> Option<bool> {
+        match value {
+            None | Some(Value::Null) => Some(false),
+            Some(Value::Integer(n) | Value::BigInt(n)) => Some(self.low <= *n && *n <= self.high),
+            Some(_) => None,
+        }
+    }
+
+    /// `None` when the stored value is no exact integer.
+    #[inline]
+    pub fn admits_row(&self, row: &CompactProjRow) -> Option<bool> {
+        if !row.agg_is_valid(self.slot) {
+            return Some(false);
+        }
+        if !row.agg_is_int(self.slot) {
+            return None;
+        }
+        let value = row.val_bits[self.slot] as i64;
+        Some(self.low <= value && value <= self.high)
+    }
+}
+
+/// Whether a row meets every condition. `None` asks for the full reader.
+#[inline]
+pub fn row_in_ranges(row: &CompactProjRow, ranges: &[ProjectedRange]) -> Option<bool> {
+    for range in ranges {
+        if !range.admits_row(row)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 #[inline]
 fn tile_row_at(tile: &ElasticTile, slot: usize) -> CompactProjRow {
     let offset = slot * COMPACT_PROJ_ROW_BYTES;
@@ -409,7 +462,21 @@ struct PendingObservation {
 struct CacheState {
     entries: HashMap<SqlProjectionKey, CachedProjectionEntry>,
     observations: HashMap<SqlProjectionKey, PendingObservation>,
+    /// Projections that a query is building now. Other queries read the table
+    /// meanwhile instead of building the same projection again.
+    building: HashSet<SqlProjectionKey>,
     access_clock: u64,
+}
+
+struct BuildTurn<'a> {
+    cache: &'a ElasticSqlProjectionCache,
+    key: SqlProjectionKey,
+}
+
+impl Drop for BuildTurn<'_> {
+    fn drop(&mut self) {
+        self.cache.state.lock().building.remove(&self.key);
+    }
 }
 
 /// Exact reason an accelerated SQL projection request fell back to the exact
@@ -600,6 +667,7 @@ impl ElasticSqlProjectionCache {
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
                 observations: HashMap::new(),
+                building: HashSet::new(),
                 access_clock: 0,
             }),
             min_observations_to_build: AtomicU64::new(DEFAULT_MIN_OBSERVATIONS_TO_BUILD as u64),
@@ -1031,6 +1099,10 @@ impl ElasticSqlProjectionCache {
                 if let Some(old) = retired_prev {
                     self.retire_generation(old);
                 }
+                let Some(_turn) = self.take_build_turn(&key) else {
+                    self.record_fallback(FallbackReason::WarmingObservations);
+                    return Ok(None);
+                };
                 let build_started = Instant::now();
                 let built = manager.try_with_pinned_backing(|view| {
                     self.build_generation_pinned(manager, view, &key, request)
@@ -1078,6 +1150,18 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
+    }
+
+    /// `None` when another query builds this projection or has just built it.
+    fn take_build_turn(&self, key: &SqlProjectionKey) -> Option<BuildTurn<'_>> {
+        let mut state = self.state.lock();
+        if state.entries.contains_key(key) || !state.building.insert(key.clone()) {
+            return None;
+        }
+        Some(BuildTurn {
+            cache: self,
+            key: key.clone(),
+        })
     }
 
     fn install_generation(
@@ -1743,6 +1827,8 @@ impl ElasticSqlProjectionCache {
         manager: &SegmentManager,
         snapshot: Option<&SnapshotContext>,
         request: &ElasticProjectionRequest<'_>,
+        sum_slots: usize,
+        ranges: &[ProjectedRange],
         workers: usize,
         allow_parallel: bool,
         max_groups: usize,
@@ -1767,7 +1853,6 @@ impl ElasticSqlProjectionCache {
         }
 
         let scan_started = Instant::now();
-        let agg_slots = request.agg_col_names.len();
         let can_parallel = !cfg!(target_family = "wasm")
             && allow_parallel
             && workers > 1
@@ -1781,7 +1866,8 @@ impl ElasticSqlProjectionCache {
                     &gen,
                     snapshot,
                     covered,
-                    agg_slots,
+                    sum_slots,
+                    ranges,
                     effective_workers,
                     max_groups,
                     cancel,
@@ -1796,7 +1882,13 @@ impl ElasticSqlProjectionCache {
             }
         }
 
-        let outcome = Self::scan_generation_serial(&gen, snapshot, covered, agg_slots, visit)?;
+        let outcome = Self::scan_generation_serial(
+            &gen,
+            snapshot,
+            covered,
+            request.agg_col_names.len(),
+            visit,
+        )?;
         self.last_scan_us
             .store(scan_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.last_effective_workers.store(1, Ordering::Relaxed);
@@ -1864,11 +1956,15 @@ impl ElasticSqlProjectionCache {
         Ok(ElasticProjectionScanOutcome::Handled(()))
     }
 
+    /// Every value in `gen` is an exact integer or NULL, so each condition has
+    /// an answer here.
+    #[allow(clippy::too_many_arguments)]
     fn fold_generation_parallel_exact_int(
         gen: &SqlProjectionGeneration,
         snapshot: Option<&SnapshotContext>,
         covered_by_snapshot: bool,
         agg_slots: usize,
+        ranges: &[ProjectedRange],
         effective_workers: usize,
         max_groups: usize,
         cancel: &crate::runtime::query_budget::QueryCancellationHandle,
@@ -1911,7 +2007,7 @@ impl ElasticSqlProjectionCache {
                             } else {
                                 row_visible_at_snapshot(snapshot, &row)
                             };
-                            if !visible {
+                            if !visible || row_in_ranges(&row, ranges) != Some(true) {
                                 continue;
                             }
                             let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
@@ -1980,7 +2076,7 @@ impl ElasticSqlProjectionCache {
                 } else {
                     row_visible_at_snapshot(snapshot, &row)
                 };
-                if !visible {
+                if !visible || row_in_ranges(&row, ranges) != Some(true) {
                     continue;
                 }
                 let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
