@@ -318,6 +318,12 @@ impl<'a> PostingPlan<'a> {
     }
 }
 
+/// Fewer pages than this are logged by the checkpoint itself.
+const PAGES_AHEAD_MIN: usize = 64;
+/// Pages logged ahead of a checkpoint behind one sync: a commit that arrives
+/// meanwhile waits for at most these 2 MiB.
+const PAGES_AHEAD_BATCH: usize = 128;
+
 /// Off-lock pre-verified, pre-projected sparse delta for one already-published
 /// collection (`M-14` `c3`).
 ///
@@ -645,30 +651,7 @@ impl UnifiedStore {
                 return Ok(());
             }
             if guard.epoch.is_none() {
-                // Brief metadata-only lock (~50 us, zero disk I/O) to claim a
-                // clean ownership epoch only when no other pager mutator or
-                // background count build is active.
-                let opened = {
-                    let _pub_guard = self.vault_publication_lock.lock();
-                    let _ownership = pager.lock_ownership_mutations();
-                    if self.ownership_active_epoch.load(Ordering::Acquire) == 0
-                        && self.volume_deltas.is_prewrite_idle()
-                        && self.count_builds.read().is_empty()
-                    {
-                        let epoch = commit
-                            .next_page_ownership_epoch(self)
-                            .map_err(StoreError::Io)?;
-                        commit
-                            .begin_page_ownership_epoch(self, epoch)
-                            .map_err(StoreError::Io)?;
-                        let started = self.volume_deltas.begin_prewrite_streaming(epoch);
-                        debug_assert!(started);
-                        Some(epoch)
-                    } else {
-                        None
-                    }
-                };
-                match opened {
+                match self.open_prewrite_epoch(pager, commit)? {
                     Some(epoch) => guard.epoch = Some(epoch),
                     None => {
                         *disabled = true;
@@ -1071,6 +1054,58 @@ impl UnifiedStore {
         }
         let verify_ms = prep_started.elapsed().as_millis() as u64;
 
+        let logging = std::time::Instant::now();
+        let mut logged_pages = 0;
+        if let Some(mut changed) = manager.checkpoint_mutations_since(&previous_segments) {
+            changed.extend(manager.backing_removed_rows());
+            changed.sort_unstable();
+            changed.dedup();
+            let leaves = self.leaves_to_change(
+                manager,
+                &changed,
+                &data_tree,
+                keys_indexed.then_some(&keys_tree),
+                &secondary_handles
+                    .iter()
+                    .map(|(_, _, tree, _, projector)| (tree, projector.as_ref()))
+                    .collect::<Vec<_>>(),
+            )?;
+            if leaves.len() >= PAGES_AHEAD_MIN {
+                if prewrite_guard.epoch.is_none() {
+                    prewrite_guard.epoch = self.open_prewrite_epoch(pager, commit)?;
+                }
+                // With the epoch open nobody else changes a page. A checkpoint
+                // that ran before may have replaced the leaves found above.
+                let unchanged = data_tree.sealed_primary_image() == Some(data_sealed)
+                    && keys_tree.sealed_primary_image() == keys_sealed
+                    && secondary_handles.iter().all(|(_, _, tree, sealed, _)| {
+                        tree.sealed_primary_image() == Some(*sealed)
+                    });
+                if let Some(epoch) = prewrite_guard.epoch.filter(|_| unchanged) {
+                    for batch in leaves.chunks(PAGES_AHEAD_BATCH) {
+                        if self.volume_deltas.is_prewrite_cancel_requested(epoch) {
+                            break;
+                        }
+                        prewrite_guard.io_failed = true;
+                        pager
+                            .capture_pages_ahead(batch)
+                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                        prewrite_guard.io_failed = false;
+                        logged_pages += batch.len();
+                    }
+                }
+            }
+        }
+        let logged_ms = logging.elapsed().as_millis() as u64;
+        if logged_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
+            tracing::info!(
+                collection,
+                logged_pages,
+                logged_ms,
+                "logged the pages a checkpoint will change"
+            );
+        }
+
         if rows.is_empty() {
             return Ok(None);
         }
@@ -1198,6 +1233,96 @@ impl UnifiedStore {
             changed_xid_high_water_mark,
             prewrite_epoch,
         }))
+    }
+
+    /// Claim an ownership epoch for work ahead of a checkpoint, unless another
+    /// one or a background count build is active. The checkpoint adopts it.
+    /// Holds the writers only for the claim.
+    fn open_prewrite_epoch(
+        &self,
+        pager: &Pager,
+        commit: &super::commit::StoreCommitCoordinator,
+    ) -> Result<Option<u64>, StoreError> {
+        let _publication = self.lock_publication_for_pages();
+        let _ownership = pager.lock_ownership_mutations();
+        if self.ownership_active_epoch.load(Ordering::Acquire) != 0
+            || !self.volume_deltas.is_prewrite_idle()
+            || !self.count_builds.read().is_empty()
+        {
+            return Ok(None);
+        }
+        let epoch = commit
+            .next_page_ownership_epoch(self)
+            .map_err(StoreError::Io)?;
+        commit
+            .begin_page_ownership_epoch(self, epoch)
+            .map_err(StoreError::Io)?;
+        let started = self.volume_deltas.begin_prewrite_streaming(epoch);
+        debug_assert!(started);
+        Ok(Some(epoch))
+    }
+
+    /// The published leaves that saving these rows would change now: those of
+    /// the rows and of the index entries that differ. Writers run, so this is
+    /// a forecast. The checkpoint logs a page that is missing here itself.
+    fn leaves_to_change(
+        &self,
+        manager: &SegmentManager,
+        changed: &[EntityId],
+        data: &BTree,
+        keys: Option<&Arc<BTree>>,
+        secondary: &[(&Arc<BTree>, &dyn SecondaryIndexProjector)],
+    ) -> Result<Vec<u32>, StoreError> {
+        const ROW_BYTES_MAX: usize = 1024 * 1024;
+        let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
+        let trees: Vec<_> = keys
+            .into_iter()
+            .chain(secondary.iter().map(|(tree, _)| *tree))
+            .collect();
+        let entries = |row: &UnifiedEntity| -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            keys.map(|_| Ok(key_posting(row)))
+                .into_iter()
+                .chain(secondary.iter().map(|(_, index)| posting(*index, row)))
+                .collect()
+        };
+        let mut leaves = std::collections::BTreeSet::new();
+        for rows in changed.chunks(super::impl_pages::CHECKPOINT_BATCH_ROWS) {
+            let mut moved: Vec<Vec<Vec<u8>>> = vec![Vec::new(); trees.len()];
+            let mut published = data.sorted_probe();
+            for id in rows {
+                let key = id.raw().to_be_bytes();
+                leaves.extend(published.leaf_page_id(&key).map_err(failed)?);
+                let before = match published.get(&key, ROW_BYTES_MAX) {
+                    Ok(Some(bytes)) => {
+                        match (EncodedRecord { id: *id, bytes })
+                            .decode_with_budget(self.format_version(), ROW_BYTES_MAX)
+                        {
+                            Ok((row, _)) => entries(&row)?,
+                            Err(StoreError::ReadLimitExceeded { .. }) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(None) => vec![None; trees.len()],
+                    Err(BTreeError::ReadLimitExceeded { .. }) => continue,
+                    Err(error) => return Err(failed(error)),
+                };
+                let mut after = Ok(vec![None; trees.len()]);
+                manager.get_with(*id, |row| after = entries(row));
+                for ((moved, before), after) in moved.iter_mut().zip(before).zip(after?) {
+                    if before != after {
+                        moved.extend(before.into_iter().chain(after));
+                    }
+                }
+            }
+            for (tree, mut moved) in trees.iter().zip(moved) {
+                moved.sort_unstable();
+                let mut probe = tree.sorted_probe();
+                for key in &moved {
+                    leaves.extend(probe.leaf_page_id(key).map_err(failed)?);
+                }
+            }
+        }
+        Ok(leaves.into_iter().collect())
     }
 
     #[allow(clippy::too_many_arguments)]

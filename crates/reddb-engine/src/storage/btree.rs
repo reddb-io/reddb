@@ -253,6 +253,14 @@ impl<P: PageStore> SortedProbe<'_, P> {
         })
     }
 
+    /// The leaf `key` is or would be in; see [`Self::get`] for the order of keys.
+    pub fn leaf_page_id(&mut self, key: &[u8]) -> BTreeResult<Option<u32>> {
+        if !self.holds(key)? {
+            self.leaf = self.tree.leaf_for(key)?;
+        }
+        Ok(self.leaf.as_ref().map(Page::page_id))
+    }
+
     /// Whether any key starting with `prefix` (not lower than the previous
     /// call's prefix) exists in the tree, reusing the pinned leaf across
     /// neighbouring sorted probes (`B-35a`).
