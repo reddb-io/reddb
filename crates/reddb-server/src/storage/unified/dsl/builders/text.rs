@@ -46,7 +46,7 @@ impl TextSearchBuilder {
         self
     }
 
-    /// Enable fuzzy matching
+    /// Also find words with a few wrong letters, after the exact ones
     pub fn fuzzy(mut self) -> Self {
         self.fuzzy = true;
         self

@@ -8007,6 +8007,65 @@ mod search_scan_tests {
         }
     }
 
+    /// The names of the rows that `SEARCH TEXT` finds, the best first.
+    fn found_names(runtime: &RedDBRuntime, search: &str) -> Vec<String> {
+        let found = runtime.execute_query(search).expect(search);
+        let rows = found.result.records.iter();
+        rows.map(|row| {
+            let Some(Value::UnsignedInteger(rid)) = row.get("entity_id") else {
+                panic!("{search}: {row:?}");
+            };
+            let entity = runtime.db().store().get("words", EntityId::new(*rid));
+            let entity = entity.expect("found row");
+            let name = entity.data.as_row().and_then(|row| row.get_field("name"));
+            name.and_then(Value::as_text).expect("name").to_string()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn b833_fuzzy_text_search_finds_words_with_wrong_letters() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for query in [
+            "CREATE TABLE words (name TEXT)",
+            "INSERT INTO words (name) VALUES ('Machine-Learning, part 1'), ('machine tools'), ('hay')",
+            "INSERT INTO words (name) VALUES ('machne lerning'), ('cat'), ('Straße'), ('replication')",
+        ] {
+            execute(&runtime, query);
+        }
+        let fuzzy = |words: &str| {
+            let search = format!("SEARCH TEXT '{words}' IN words LIMIT 10 FUZZY");
+            found_names(&runtime, &search)
+        };
+        // The words as they are written come first, although they are stored later.
+        assert_eq!(
+            fuzzy("machne lerning"),
+            [
+                "machne lerning",
+                "Machine-Learning, part 1",
+                "machine tools"
+            ]
+        );
+        assert_eq!(
+            found_names(&runtime, "SEARCH TEXT 'machne lerning' IN words LIMIT 10"),
+            ["machne lerning"]
+        );
+        // The limit doesn't push an exact hit out.
+        assert_eq!(
+            found_names(&runtime, "SEARCH TEXT 'machne' IN words LIMIT 1 FUZZY"),
+            ["machne lerning"]
+        );
+        // One wrong letter from 4 letters on, two from 8 on.
+        assert_eq!(fuzzy("tolls"), ["machine tools"]);
+        assert!(fuzzy("tollz").is_empty());
+        assert_eq!(fuzzy("strase"), ["Straße"]);
+        assert_eq!(fuzzy("replikazion"), ["replication"]);
+        assert!(fuzzy("replikazjon").is_empty());
+        assert!(fuzzy("cut").is_empty());
+        assert_eq!(fuzzy("cat"), ["cat", "replication"], "part of a word");
+        assert!(fuzzy("?!").is_empty());
+    }
+
     fn text_in_fields(
         runtime: &RedDBRuntime,
         query: &str,

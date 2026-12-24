@@ -24,6 +24,7 @@ use super::cross_modal::{
 };
 use super::helpers::{
     apply_filters, calculate_entity_similarity, extract_field_text, extract_searchable_text,
+    is_similar_word,
 };
 use super::types::{MatchComponents, QueryResult, ScoredMatch};
 
@@ -429,6 +430,10 @@ pub fn execute_text_query(
     execute_text_query_filtered(query, store, None, None, |_| true)
 }
 
+/// What a word with wrong letters counts for, when a word that is written
+/// exactly like the search counts for 1.
+const SIMILAR_WORD_SCORE: f32 = 0.9;
+
 pub(crate) fn execute_text_query_filtered(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
@@ -474,13 +479,25 @@ pub(crate) fn execute_text_query_filtered(
                 let text_lower = text.to_lowercase();
 
                 // Calculate match score
-                let match_count = query_terms
-                    .iter()
-                    .filter(|term| text_lower.contains(*term))
-                    .count();
+                let mut words: Option<Vec<&str>> = None;
+                let mut found = 0.0;
+                for term in &query_terms {
+                    if text_lower.contains(term) {
+                        found += 1.0;
+                    } else if query.fuzzy {
+                        let words = words.get_or_insert_with(|| {
+                            text_lower
+                                .split(|letter: char| !letter.is_alphanumeric())
+                                .collect()
+                        });
+                        if words.iter().any(|word| is_similar_word(word, term)) {
+                            found += SIMILAR_WORD_SCORE;
+                        }
+                    }
+                }
 
-                if match_count > 0 {
-                    let score = match_count as f32 / query_terms.len() as f32;
+                if found > 0.0 {
+                    let score = found / query_terms.len() as f32;
                     matches.push(ScoredMatch {
                         entity,
                         score,

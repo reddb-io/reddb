@@ -210,6 +210,21 @@ pub fn extract_field_text(
     parts.join(" ")
 }
 
+/// Is `word` the word `term` with a few wrong letters? One for a term of 4 to
+/// 7 letters, two for a longer one, none for a shorter one.
+pub fn is_similar_word(word: &str, term: &str) -> bool {
+    let term = term.trim_matches(|letter: char| !letter.is_alphanumeric());
+    let length = term.chars().count();
+    let wrong_letters = match length {
+        0..=3 => return false,
+        4..=7 => 1,
+        _ => 2,
+    };
+    // The lengths are cheap to compare, and rule out most words.
+    word.chars().count().abs_diff(length) <= wrong_letters
+        && reddb_types::text::levenshtein(word, term) <= wrong_letters
+}
+
 /// Extract searchable text from an entity
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
