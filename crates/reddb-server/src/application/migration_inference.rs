@@ -23,7 +23,15 @@ use std::collections::HashSet;
 /// Returns deduplicated, lowercased names. Names starting with `red_` are
 /// excluded (system collections are not user migrations).
 pub fn referenced_collections(body: &str) -> HashSet<String> {
-    let tokens: Vec<&str> = body.split_ascii_whitespace().collect();
+    let mut spaced = String::with_capacity(body.len());
+    for character in body.chars() {
+        if matches!(character, '(' | ')' | ',' | ';') {
+            spaced.extend([' ', character, ' ']);
+        } else {
+            spaced.push(character);
+        }
+    }
+    let tokens: Vec<&str> = spaced.split_ascii_whitespace().collect();
     let mut result = HashSet::new();
 
     let triggers = ["from", "into", "table", "update", "join", "on"];

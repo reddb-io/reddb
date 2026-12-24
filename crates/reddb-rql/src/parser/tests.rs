@@ -6075,7 +6075,15 @@ fn test_parse_migration_forms() {
     assert_eq!(migration.depends_on, vec!["m0", "m1"]);
     assert_eq!(migration.batch_size, Some(500));
     assert!(migration.no_rollback);
-    assert_eq!(migration.body, "CREATE TABLE accounts ( id INTEGER )");
+    assert_eq!(migration.body, "CREATE TABLE accounts (id INTEGER)");
+
+    let query =
+        parse("CREATE MIGRATION m AS  UPDATE t SET a = 'it''s; b', n = 2.0 -- last'").unwrap();
+    assert!(matches!(
+        query,
+        QueryExpr::CreateMigration(migration)
+            if migration.body == "UPDATE t SET a = 'it''s; b', n = 2.0"
+    ));
 
     let query = parse("APPLY MIGRATION * FOR TENANT tenant1").unwrap();
     assert!(matches!(
@@ -6110,7 +6118,7 @@ fn test_parse_migration_forms() {
                 && migration.depends_on.is_empty()
                 && migration.batch_size.is_none()
                 && !migration.no_rollback
-                && migration.body == "CREATE INDEX idx ON accounts ( id )"
+                && migration.body == "CREATE INDEX idx ON accounts (id)"
     ));
 
     let err = parse("CREATE MIGRATION m4 BATCH 0 ROWS AS UPDATE accounts SET done = true")
