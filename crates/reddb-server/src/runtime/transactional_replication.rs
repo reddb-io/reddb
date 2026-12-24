@@ -2987,6 +2987,18 @@ fn replication_crash_point(point: &str) {
         .as_deref()
         == Some(point)
     {
+        // Stop as a kill does. `exit` runs the destructors of this thread, and
+        // they take back a statement that is not finished.
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(173)
+        };
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 173);
+        }
+        #[cfg(not(unix))]
         std::process::exit(173);
     }
     let _ = point;
