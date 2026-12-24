@@ -2833,6 +2833,45 @@ mod kv_function_tests {
     const DEFAULT: &str = "SELECT KV('items', 'fresh', 'missing') AS v";
 
     #[test]
+    fn kv_function_denied_collection_returns_null_after_an_authorized_read() {
+        use crate::auth::enforcement_mode::PolicyEnforcementMode;
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query("CREATE KV items").unwrap();
+        rt.execute_query("KV PUT items.fresh = 'visible'").unwrap();
+        assert_eq!(select(&rt, NEW), Value::text("visible"));
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("reader", "pw", Role::Write).unwrap();
+        let policy = r#"{"id":"scoped","version":1,"statements":[
+            {"effect":"allow","actions":["*"],"resources":["*"]},
+            {"effect":"deny","actions":["*"],"resources":["collection:items"]}
+        ]}"#;
+        auth.put_policy(Policy::from_json_str(policy).unwrap())
+            .unwrap();
+        auth.attach_policy(PrincipalRef::User(UserId::platform("reader")), "scoped")
+            .unwrap();
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        rt.set_auth_store(auth);
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some(("reader".to_owned(), Role::Write)),
+            auth_principal: Some(UserId::platform("reader")),
+            tenant: None,
+            peer: Default::default(),
+        };
+        with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
+    }
+
+    #[test]
     fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
         let rt = RedDBRuntime::in_memory().unwrap();
         rt.execute_query("CREATE KV items").unwrap();
