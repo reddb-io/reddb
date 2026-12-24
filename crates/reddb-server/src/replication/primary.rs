@@ -1387,7 +1387,11 @@ impl PrimaryReplication {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let slot_path = data_path.map(Self::slot_path_for);
         let slot_catalog_path = data_path.map(Self::slot_catalog_path_for);
-        let primary_replica_file_plan = data_path.map(Self::primary_replica_file_plan_for);
+        let wal_append_cache = Arc::new(Mutex::new(reddb_file::PrimaryWalAppendCache::new()));
+        let primary_replica_file_plan = data_path.map(|path| {
+            Self::primary_replica_file_plan_for(path)
+                .with_append_cache(Arc::clone(&wal_append_cache))
+        });
         let mut slots = load_replication_slot_catalog(slot_catalog_path.as_deref(), now_ms);
         slots.extend(load_replication_slots(slot_path.as_deref(), now_ms));
         let logical_wal_spool = data_path
@@ -1417,7 +1421,7 @@ impl PrimaryReplication {
             slot_path,
             slot_catalog_path,
             primary_replica_file_plan,
-            wal_append_cache: Arc::new(Mutex::new(reddb_file::PrimaryWalAppendCache::new())),
+            wal_append_cache,
             pinned_snapshots: Mutex::new(HashMap::new()),
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
@@ -1519,6 +1523,11 @@ impl PrimaryReplication {
                 .unwrap_or_else(|error| error.into_inner());
             primary.slot_timeline =
                 slots::align_slots_with_timeline(&mut slots, &history, u128::from(now_ms))?;
+            // Fixed for this object: only a promotion starts a timeline, and it
+            // builds a new `PrimaryReplication` afterwards.
+            if let Some(plan) = &mut primary.primary_replica_file_plan {
+                plan.timeline = primary.slot_timeline;
+            }
             let bytes = slots::slot_catalog_from_map(&slots, primary.slot_timeline)
                 .and_then(|catalog| catalog.encode())
                 .map_err(io::Error::other)?;
@@ -1546,25 +1555,6 @@ impl PrimaryReplication {
         store.set_replicated_entity_limit(crate::transport::max_replicated_entity_bytes());
         primary.metadata_store = Some(store);
         Ok(primary)
-    }
-
-    fn current_timeline(
-        &self,
-        root: &Path,
-    ) -> Result<reddb_file::TimelineId, reddb_file::RdbFileError> {
-        if let Some(store) = &self.metadata_store {
-            let path =
-                reddb_file::PrimaryReplicaFilePlan::new(root, reddb_file::TimelineId::initial())
-                    .timeline_history_path();
-            return super::metadata::timeline(store, &path)
-                .map(|history| {
-                    history
-                        .current()
-                        .unwrap_or_else(reddb_file::TimelineId::initial)
-                })
-                .map_err(reddb_file::RdbFileError::Io);
-        }
-        Self::primary_replica_current_timeline_for_root(root)
     }
 
     pub fn append_logical_record(&self, lsn: u64, encoded: Vec<u8>) {
@@ -1742,10 +1732,7 @@ impl PrimaryReplication {
             return Some(worker.tx.clone());
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<ProjectionMsg>(256);
-        let plan_root = self
-            .primary_replica_file_plan
-            .as_ref()
-            .map(|plan| plan.root.clone());
+        let plan = self.primary_replica_file_plan.clone();
         let metadata_store = self.metadata_store.clone();
         let metadata_error = Arc::clone(&self.metadata_error);
         let slot_path = self.slot_path.clone();
@@ -1813,13 +1800,6 @@ impl PrimaryReplication {
                         return Ok(());
                     };
                     let record_count = batch.len() as u64;
-                    // Reuse fixed primary `slot_timeline` directly instead of
-                    // acquiring store metadata locks & decoding timeline on
-                    // every projection batch (`M-07` Part 7).
-                    let plan_with_cache = plan_root.as_ref().map(|root| {
-                        reddb_file::PrimaryReplicaFilePlan::new(root.clone(), slot_timeline)
-                            .with_append_cache(Arc::clone(&wal_append_cache))
-                    });
                     let entries: Vec<(u64, &[u8])> = batch
                         .iter()
                         .map(|(lsn, bytes)| (*lsn, bytes.as_ref()))
@@ -1834,7 +1814,7 @@ impl PrimaryReplication {
                                 .collect();
                             (!to_spool.is_empty()).then_some((spool, to_spool))
                         });
-                    if let Some(plan) = plan_with_cache {
+                    if let Some(plan) = &plan {
                         plan.append_wal_records_buffered(&entries)
                             .map_err(io::Error::other)?;
                     }
@@ -2167,17 +2147,6 @@ impl PrimaryReplication {
                 "earlier records are missing in the replication log and are written again first",
             ));
         }
-        let plan_with_cache = if let Some(plan) = &self.primary_replica_file_plan {
-            let timeline = self
-                .current_timeline(&plan.root)
-                .map_err(io::Error::other)?;
-            Some(
-                reddb_file::PrimaryReplicaFilePlan::new(plan.root.clone(), timeline)
-                    .with_append_cache(Arc::clone(&self.wal_append_cache)),
-            )
-        } else {
-            None
-        };
         let entries: Vec<(u64, &[u8])> = records
             .iter()
             .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
@@ -2201,7 +2170,7 @@ impl PrimaryReplication {
 
         // Write both durable projections buffered (zero per-call OS thread spawn
         // and zero redundant double-fsync when `should_sync` fires below).
-        if let Some(plan) = plan_with_cache {
+        if let Some(plan) = &self.primary_replica_file_plan {
             plan.append_wal_records_buffered(&entries)
                 .map_err(io::Error::other)?;
         }
