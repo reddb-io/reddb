@@ -7284,6 +7284,63 @@ mod tests {
         assert_vector_batch(&rt, 0);
     }
 
+    /// More vectors than the index looks at for one hit, from east to north.
+    /// The first ones are the farthest from west, so the index does not look
+    /// at them for a search there.
+    fn vectors_from_east_to_north(rt: &RedDBRuntime) {
+        rt.execute_query(B143_CREATE).unwrap();
+        let rows: Vec<String> = (0..200)
+            .map(|i| {
+                let (y, x) = (i as f32 * 0.0078).sin_cos();
+                format!("([{x}, {y}], 'v-{i}')")
+            })
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO emb VECTOR (embedding, content) VALUES {}",
+            rows.join(", ")
+        ))
+        .unwrap();
+        assert!(nearest_to_west(rt).starts_with("v-1"));
+    }
+
+    fn nearest_to_west(rt: &RedDBRuntime) -> String {
+        let found = rt
+            .execute_query("VECTOR SEARCH emb SIMILAR TO [-1, 0] MODE APPROXIMATE LIMIT 1")
+            .unwrap()
+            .result;
+        match found.records[0].get("content") {
+            Some(Value::Text(content)) => content.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn approximate_search_finds_a_changed_vector() {
+        use crate::application::ports::RuntimeEntityPort;
+
+        let rt = RedDBRuntime::in_memory().unwrap();
+        vectors_from_east_to_north(&rt);
+        let id = rt
+            .execute_query("SELECT rid FROM emb WHERE content = 'v-0'")
+            .unwrap()
+            .result
+            .records[0]
+            .get("rid")
+            .unwrap()
+            .display_string()
+            .parse()
+            .unwrap();
+        let payload = r#"{ "fields": { "dense": [-1.0, 0.0] } }"#;
+        rt.patch_entity(crate::application::entity::PatchEntityInput {
+            collection: "emb".into(),
+            id: crate::storage::EntityId::new(id),
+            payload: crate::json::from_str(payload).unwrap(),
+            operations: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(nearest_to_west(&rt), "v-0");
+    }
+
     #[test]
     fn a_vector_write_waits_for_the_disk_once() {
         let dir = tempfile::tempdir().unwrap();
