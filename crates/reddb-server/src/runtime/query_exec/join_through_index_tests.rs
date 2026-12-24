@@ -594,3 +594,82 @@ fn planning_a_join_reads_no_catalog() {
     run(&runtime, &format!("EXPLAIN {sql}"));
     assert!(crate::catalog::take_catalog_reads_for_test().1 > 0);
 }
+
+static WHY: std::sync::Mutex<std::collections::BTreeMap<(&'static str, String), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(super) fn why(reason: &'static str, table: &str) {
+    eprintln!("DIAG why {reason}: {table}");
+    *WHY.lock().unwrap().entry((reason, table.to_string())).or_default() += 1;
+}
+
+/// JOINs beside writers: how many read through the index.
+#[test]
+fn diag_joins_beside_a_writer() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("shop.rdb"))
+        .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+    fill(&runtime);
+    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(options).expect("again");
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    let next = AtomicI64::new(100_000);
+    let insert = |runtime: &RedDBRuntime| {
+        let id = next.fetch_add(1, Relaxed);
+        run(runtime, &format!("INSERT INTO orders (id, customer, big, code, total, note) VALUES ({id}, {}, 1, 'c', 1, 'x')", 300 + id % 2_000));
+    };
+    let update = |runtime: &RedDBRuntime| {
+        let id = 300 + next.fetch_add(1, Relaxed) % 2_000;
+        run(runtime, &format!("UPDATE customers SET note = 'y{id}' WHERE id = {id}"));
+    };
+    let both = |runtime: &RedDBRuntime| { insert(runtime); update(runtime) };
+    let cases: [(&str, Option<&(dyn Fn(&RedDBRuntime) + Sync)>, u64); 7] = [
+        ("no writer", None, 0),
+        ("INSERT orders", Some(&insert), 0),
+        ("UPDATE customers", Some(&update), 0),
+        ("both", Some(&both), 0),
+        ("both, 100 pairs per second", Some(&both), 10),
+        ("both, 10 pairs per second", Some(&both), 100),
+        ("no writer again", None, 0),
+    ];
+    for (name, write, pause) in cases {
+        WHY.lock().unwrap().clear();
+        let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
+        let (mut used, mut fast, mut slow) = (0, 0.0f64, 0.0f64);
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            if let Some(write) = write {
+                let (runtime, stop, writes) = (&runtime, &stop, &writes);
+                scope.spawn(move || {
+                    set_current_connection_id(77);
+                    while !stop.load(Relaxed) {
+                        write(runtime);
+                        writes.fetch_add(1, Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(pause));
+                    }
+                });
+            }
+            set_current_connection_id(78);
+            for k in 0..1_000 {
+                READS.set(0);
+                let from = std::time::Instant::now();
+                run(&runtime, &format!("SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = {}", 10 + k % 280));
+                let took = from.elapsed().as_secs_f64() * 1_000.0;
+                if READS.get() > 0 { used += 1; fast += took } else { slow += took }
+            }
+            stop.store(true, Relaxed);
+        });
+        eprintln!(
+            "DIAG {name}: {used} of 1000 through the index, {:.2} ms each, the others {:.2} ms, {} writes in {:.1} s",
+            fast / f64::from(used.max(1)), slow / f64::from((1_000 - used).max(1)),
+            writes.load(Relaxed), start.elapsed().as_secs_f64()
+        );
+        for ((reason, table), count) in WHY.lock().unwrap().iter() {
+            eprintln!("DIAG     {count} x {reason}: {table}");
+        }
+    }
+}
