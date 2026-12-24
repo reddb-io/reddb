@@ -456,8 +456,8 @@ fn logical_plan_node(db: &RedDB, expr: &QueryExpr, to_run: bool) -> CanonicalLog
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate("hybrid_fusion", estimate.rows),
                 children: vec![
-                    logical_plan_node_with_catalog(db, query.structured.as_ref()),
-                    logical_plan_node_with_catalog(db, &QueryExpr::Vector(query.vector.clone())),
+                    logical_plan_node(db, query.structured.as_ref(), to_run),
+                    logical_plan_node(db, &QueryExpr::Vector(query.vector.clone()), to_run),
                 ],
             };
             if is_universal_query_expr(query.structured.as_ref()) {
