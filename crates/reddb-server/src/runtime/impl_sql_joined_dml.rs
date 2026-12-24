@@ -271,10 +271,10 @@ impl RedDBRuntime {
                     return Ok(Vec::new());
                 };
                 let policy = super::masking::keep_row_policy(&relation.table, policy);
-                query.filter = Some(match query.filter.take() {
-                    Some(existing) => Filter::And(Box::new(existing), Box::new(policy)),
-                    None => policy,
-                });
+                query.filter = Some(super::rls_injection::with_row_policy(
+                    query.filter.take(),
+                    policy,
+                ));
             }
             if !relation.read_columns.contains("rid") {
                 query.columns.push(Projection::Column("rid".into()));

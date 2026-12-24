@@ -2626,10 +2626,12 @@ pub(crate) const DEFAULT_H3_RESOLUTION: u8 = 9;
 type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + Sync>;
 
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationTestPhase {
+    BeforeUpdateTableLock,
     DmlTargetScanCandidate,
     DmlTargetSelectionStarted,
+    DmlTargetsSelected,
     DmlIndexLookupStarted,
     DirectWireQueryStarted,
     DmlPostImageCandidate,
@@ -2642,6 +2644,7 @@ pub(crate) enum MutationTestPhase {
     BeforeEvents,
     BeforeUndoTopology,
     UndoIndexRemoved,
+    UndoVersionRemoved,
     DeleteVisibilityCommitted,
     IndexTopologyPublishing,
     IndexTopologyDropping,

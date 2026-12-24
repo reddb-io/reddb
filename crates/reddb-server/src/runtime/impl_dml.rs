@@ -2266,7 +2266,8 @@ impl RedDBRuntime {
                                 node_links: Vec::new(),
                                 vector_links: Vec::new(),
                             };
-                            let output = self.create_document_inner(input, true)?;
+                            let output =
+                                self.create_document_inner(input, true, query.suppress_events)?;
                             if query.returning.is_some() {
                                 let fields = output
                                     .entity
@@ -3181,10 +3182,10 @@ impl RedDBRuntime {
                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
             }
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             augmented_query = augmented;
             &augmented_query
         } else {
@@ -3528,6 +3529,11 @@ impl RedDBRuntime {
             }
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeUpdateTableLock,
+            );
             _table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
@@ -3555,7 +3561,40 @@ impl RedDBRuntime {
                 scan_limit,
                 query.target,
             );
-            if needs_rmw_lock && !autocommit_table_update {
+            // A rollback can remove an uncommitted physical version during
+            // the scan or after selection, before we read its logical ID.
+            // Select committed row versions under the table lock instead.
+            // Keep the transaction's own writes and the pinned view of a branch.
+            let refresh_rows = autocommit_table_update
+                || (needs_rmw_lock
+                    && query.target == UpdateTarget::Rows
+                    && crate::runtime::impl_core::capture_current_snapshot()
+                        .is_none_or(|ctx| ctx.branch.is_none()));
+            // A computed document UPDATE already holds the exclusive lock.
+            // Only advance an ordinary autocommit view overtaken by a writer.
+            // Keep pinned views, claims and policy checks on their original path.
+            let refresh_documents = needs_rmw_lock
+                && query.target == UpdateTarget::Documents
+                && self.current_xid().is_none()
+                && query.claim_limit.is_none()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && !super::function_budget::stored_function_active()
+                && !self.is_rls_enabled(&query.table)
+                && !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_has_timed_visibility(&query.table)
+                && crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+                    ctx.branch.is_none()
+                        && !ctx.requires_index_fallback
+                        && ctx
+                            .manager
+                            .real_writer_of_began_after(&ctx.snapshot, &query.table)
+                });
+            let refresh_targets = refresh_rows || refresh_documents;
+            if needs_rmw_lock && !refresh_targets {
                 target_scan = target_scan.with_live_table_rows();
             }
             let _topology_guard = topology_lock.read();
@@ -3564,7 +3603,7 @@ impl RedDBRuntime {
             // but never select an uncommitted physical tip. Historical
             // versions can be absent from current indexes while a writer is
             // active, so retain the snapshot-aware index fallback then.
-            let _fresh_snapshot = if autocommit_table_update {
+            let _fresh_snapshot = if refresh_targets {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
@@ -3581,8 +3620,11 @@ impl RedDBRuntime {
                 // A writer of this table still in flight would be hidden from
                 // the fresh snapshot and force a scan for the targets. It takes
                 // milliseconds; the scan takes far longer.
-                ctx.manager
-                    .await_real_writers_of(&query.table, std::time::Duration::from_millis(100));
+                // An explicit transaction can itself be one of those writers.
+                if autocommit_table_update {
+                    ctx.manager
+                        .await_real_writers_of(&query.table, std::time::Duration::from_millis(100));
+                }
                 ctx.snapshot = ctx.manager.fresh_read_snapshot();
                 ctx.branch = self.vcs_branch_read_view(&ctx.snapshot, None)?;
                 if !ctx.requires_index_fallback
@@ -3599,6 +3641,11 @@ impl RedDBRuntime {
             };
             target_scan.find_target_ids()?
         };
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            &query.table,
+            super::index_store::MutationTestPhase::DmlTargetsSelected,
+        );
         #[cfg(not(target_family = "wasm"))]
         let ids_to_update = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
             &store,
@@ -3880,6 +3927,7 @@ impl RedDBRuntime {
             lock_entries.dedup_by(|left, right| left.0 == right.0);
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
+        let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
@@ -3890,9 +3938,7 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::DmlPostImageCandidate,
             );
             super::query_budget::charge(1)?;
-            let Some(entity) =
-                try_resolve_update_entity_by_logical_id(self, &query.table, *logical_id)?
-            else {
+            let Some(entity) = pre_images.read(*logical_id)? else {
                 continue;
             };
             if let Some(filter) = effective_filter {
@@ -4186,6 +4232,73 @@ impl RedDBRuntime {
         })
     }
 
+    /// Whether `expr` has no value because one of its operands is `NULL`. It
+    /// also has none after an overflow, a division by zero or with a wrong
+    /// type, and a name that is no column is an error.
+    fn has_null_operand(
+        &self,
+        table: &str,
+        expr: &Expr,
+        evaluate: &dyn Fn(&Expr) -> RedDBResult<Option<Value>>,
+    ) -> RedDBResult<bool> {
+        let operands: Vec<&Expr> = match expr {
+            Expr::Column { field, .. } => {
+                let FieldRef::TableColumn {
+                    table: from,
+                    column,
+                } = field
+                else {
+                    return Ok(false);
+                };
+                let is_table = from.is_empty() || from.eq_ignore_ascii_case(table);
+                let name = if is_table { column } else { from };
+                let db = self.inner.db.snapshot();
+                let Some(contract) = db.collection_contract_arc(table) else {
+                    return Ok(true);
+                };
+                let known = contract.declared_columns.iter().any(|c| c.name == *name)
+                    || super::join_filter::may_have_undeclared_field(&db, &contract, name);
+                return match known {
+                    true => Ok(true),
+                    false => Err(RedDBError::Query(format!("unknown column '{name}'"))),
+                };
+            }
+            Expr::UnaryOp { operand, .. } => vec![operand],
+            Expr::Cast { inner, .. } => vec![inner],
+            Expr::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
+            Expr::Between {
+                target, low, high, ..
+            } => vec![target, low, high],
+            Expr::InList { target, .. } => vec![target],
+            Expr::FunctionCall { name, args, .. }
+                if !reddb_types::function_catalog::lookup(name).is_empty() =>
+            {
+                args.iter().collect()
+            }
+            Expr::Case {
+                branches, else_, ..
+            } => {
+                let mut chosen = else_.as_deref();
+                for (condition, value) in branches {
+                    if evaluate(condition)? == Some(Value::Boolean(true)) {
+                        chosen = Some(value);
+                        break;
+                    }
+                }
+                chosen.into_iter().collect()
+            }
+            _ => return Ok(false),
+        };
+        let mut found = false;
+        for operand in operands {
+            found |= match evaluate(operand)? {
+                Some(value) => value.is_null(),
+                None => self.has_null_operand(table, operand, evaluate)?,
+            };
+        }
+        Ok(found)
+    }
+
     fn materialize_update_assignments_for_entity(
         &self,
         query: &UpdateQuery,
@@ -4217,19 +4330,27 @@ impl RedDBRuntime {
                     query.table
                 )));
             };
-            let rhs = super::expr_eval::try_evaluate_runtime_expr_with_db(
-                Some(self.inner.db.snapshot().as_ref()),
-                &assignment.expr,
-                record,
-                Some(query.table.as_str()),
-                Some(query.table.as_str()),
-            )?
-            .ok_or_else(|| {
-                RedDBError::Query(format!(
-                    "failed to evaluate UPDATE expression for column '{}'",
-                    assignment.column
-                ))
-            })?;
+            let evaluate = |expr: &Expr| {
+                super::expr_eval::try_evaluate_runtime_expr_with_db(
+                    Some(self.inner.db.snapshot().as_ref()),
+                    expr,
+                    record,
+                    Some(query.table.as_str()),
+                    Some(query.table.as_str()),
+                )
+            };
+            let rhs = match evaluate(&assignment.expr)? {
+                Some(value) => value,
+                None if self.has_null_operand(&query.table, &assignment.expr, &evaluate)? => {
+                    Value::Null
+                }
+                None => {
+                    return Err(RedDBError::Query(format!(
+                        "failed to evaluate UPDATE expression for column '{}'",
+                        assignment.column
+                    )))
+                }
+            };
             let value = if let Some(op) = assignment.compound_op {
                 evaluate_compound_update_assignment(&assignment.column, record, op, rhs)?
             } else {
@@ -4577,10 +4698,10 @@ impl RedDBRuntime {
             // filter from `query` via `effective_delete_filter`, which
             // respects the updated value.
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             return self.execute_delete_inner(raw_query, &augmented);
         }
         self.execute_delete_inner(raw_query, query)
@@ -4666,6 +4787,7 @@ impl RedDBRuntime {
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
+        let side_values = Default::default();
         let affected = self.delete_target_rows(
             &query.table,
             &ids_to_delete,
@@ -4675,6 +4797,7 @@ impl RedDBRuntime {
                 .map(|filter| super::having_exists::DeletePredicate {
                     filter,
                     exists: exists.as_ref(),
+                    side_values: &side_values,
                 }),
             needs_delete_events,
             query.returning.as_ref().map(|_| &mut returned),
@@ -6876,6 +6999,7 @@ mod tests {
                     vector_links: vec![],
                 },
                 true,
+                false,
             )
         };
         for binary in [false, true] {
@@ -7284,6 +7408,63 @@ mod tests {
         assert_vector_batch(&rt, 16);
         rt.execute_query("ROLLBACK").unwrap();
         assert_vector_batch(&rt, 0);
+    }
+
+    /// More vectors than the index looks at for one hit, from east to north.
+    /// The first ones are the farthest from west, so the index does not look
+    /// at them for a search there.
+    fn vectors_from_east_to_north(rt: &RedDBRuntime) {
+        rt.execute_query(B143_CREATE).unwrap();
+        let rows: Vec<String> = (0..200)
+            .map(|i| {
+                let (y, x) = (i as f32 * 0.0078).sin_cos();
+                format!("([{x}, {y}], 'v-{i}')")
+            })
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO emb VECTOR (embedding, content) VALUES {}",
+            rows.join(", ")
+        ))
+        .unwrap();
+        assert!(nearest_to_west(rt).starts_with("v-1"));
+    }
+
+    fn nearest_to_west(rt: &RedDBRuntime) -> String {
+        let found = rt
+            .execute_query("VECTOR SEARCH emb SIMILAR TO [-1, 0] MODE APPROXIMATE LIMIT 1")
+            .unwrap()
+            .result;
+        match found.records[0].get("content") {
+            Some(Value::Text(content)) => content.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn approximate_search_finds_a_changed_vector() {
+        use crate::application::ports::RuntimeEntityPort;
+
+        let rt = RedDBRuntime::in_memory().unwrap();
+        vectors_from_east_to_north(&rt);
+        let id = rt
+            .execute_query("SELECT rid FROM emb WHERE content = 'v-0'")
+            .unwrap()
+            .result
+            .records[0]
+            .get("rid")
+            .unwrap()
+            .display_string()
+            .parse()
+            .unwrap();
+        let payload = r#"{ "fields": { "dense": [-1.0, 0.0] } }"#;
+        rt.patch_entity(crate::application::entity::PatchEntityInput {
+            collection: "emb".into(),
+            id: crate::storage::EntityId::new(id),
+            payload: crate::json::from_str(payload).unwrap(),
+            operations: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(nearest_to_west(&rt), "v-0");
     }
 
     #[test]

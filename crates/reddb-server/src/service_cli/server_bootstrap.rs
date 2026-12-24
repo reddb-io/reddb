@@ -935,8 +935,12 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         true,
     )?
     .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    crate::utils::check_protecting_switches()?;
     let no_auth = config.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
     let preset = config.bootstrap.resolved_preset_for_options()?;
+    if !no_auth {
+        check_preset(&preset)?;
+    }
     let auth_enabled = !no_auth
         && (config.auth
             || config.require_auth

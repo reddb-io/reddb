@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-server"
-version = "1.62.24"
+version = "1.62.26"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB server-side engine: storage, runtime, replication, MCP, AI, and the gRPC/HTTP/RedWire/PG-wire dispatchers. Re-exported by the umbrella `reddb` crate."
@@ -76,6 +76,7 @@ rayon = "1.12"
 h3o = { version = "0.10", features = ["geo"] }
 geo = "0.33"
 regex = "1"
+memchr = "2"
 tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = [

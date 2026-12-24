@@ -1442,29 +1442,29 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
         }
 
-        let target_queue = if self.consume(&Token::To)? {
-            self.expect_ident()?
-        } else {
-            format!("{source}_events")
-        };
-
+        // The clauses may come in any order.
+        let mut target_queue = None;
         let mut redact_fields = Vec::new();
-        if self.consume_ident_ci("REDACT")? {
-            self.expect(Token::LParen)?;
-            loop {
-                redact_fields.push(self.parse_dotted_redact_path()?);
-                if !self.consume(&Token::Comma)? {
-                    break;
+        let mut where_filter = None;
+        loop {
+            if target_queue.is_none() && self.consume(&Token::To)? {
+                target_queue = Some(self.expect_ident()?);
+            } else if redact_fields.is_empty() && self.consume_ident_ci("REDACT")? {
+                self.expect(Token::LParen)?;
+                loop {
+                    redact_fields.push(self.parse_dotted_redact_path()?);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
                 }
+                self.expect(Token::RParen)?;
+            } else if where_filter.is_none() && self.consume(&Token::Where)? {
+                where_filter = Some(self.parse_filter_text()?);
+            } else {
+                break;
             }
-            self.expect(Token::RParen)?;
         }
-
-        let where_filter = if self.consume(&Token::Where)? {
-            Some(self.collect_subscription_where_filter()?)
-        } else {
-            None
-        };
+        let target_queue = target_queue.unwrap_or_else(|| format!("{source}_events"));
 
         // ON ALL TENANTS: opt-in cluster-wide subscription (requires capability check at execution)
         let all_tenants = if self.consume(&Token::On)? {
@@ -1516,22 +1516,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(parts.join("."))
-    }
-
-    fn collect_subscription_where_filter(&mut self) -> Result<String, ParseError> {
-        let mut parts = Vec::new();
-        while !self.check(&Token::Eof) && !self.check(&Token::Comma) {
-            parts.push(self.peek().to_string());
-            self.advance()?;
-        }
-        if parts.is_empty() {
-            return Err(ParseError::expected(
-                vec!["predicate"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        Ok(parts.join(" "))
     }
 
     /// Capture remaining tokens as a display-joined string.
@@ -2977,7 +2961,7 @@ mod tests {
                 assert_eq!(name, "pii");
                 assert_eq!(descriptor.target_queue, "audit_events");
                 assert_eq!(descriptor.redact_fields, vec!["payload.ssn", "*.secret"]);
-                assert_eq!(descriptor.where_filter.as_deref(), Some("LEVEL = 'warn'"));
+                assert_eq!(descriptor.where_filter.as_deref(), Some("level = 'warn'"));
             }
             other => panic!("expected AddSubscription, got {other:?}"),
         }

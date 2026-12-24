@@ -738,10 +738,41 @@ fn load_workset(
     Ok(load_workset_state(store, connection_id)?.map(|(branch, base, _)| (branch, base)))
 }
 
+/// Whether the stored position of `connection_id` belongs to somebody.
+fn position_is_open(store: &UnifiedStore, connection_id: u64) -> bool {
+    connection_id == crate::runtime::request_connection::SHARED
+        || store.open_positions.lock().contains(&connection_id)
+}
+
+/// Visit the stored positions on `branch` that belong to somebody, until
+/// `visit` returns `false`.
+fn for_each_open_position(
+    store: &UnifiedStore,
+    branch: &str,
+    mut visit: impl FnMut(&crate::storage::RowData) -> bool,
+) -> RedDBResult<()> {
+    let Some(manager) = store.get_collection(vc::WORKSETS) else {
+        return Ok(());
+    };
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        let row = entity.data.as_row().filter(|row| {
+            row_text(row, "branch").as_deref() == Some(branch)
+                && row_text(row, "id")
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(|id| position_is_open(store, id))
+        });
+        row.is_none_or(&mut visit)
+    })?;
+    Ok(())
+}
+
 fn load_workset_state(
     store: &UnifiedStore,
     connection_id: u64,
 ) -> RedDBResult<Option<(RefName, Option<CommitHash>, Option<String>)>> {
+    if !position_is_open(store, connection_id) {
+        return Ok(None);
+    }
     let Some(entity) = load_metadata_entity(store, vc::WORKSETS, &connection_id.to_string())?
     else {
         return Ok(None);
@@ -769,18 +800,10 @@ fn ensure_no_pending_merge(store: &UnifiedStore, connection_id: u64) -> RedDBRes
         .map(|(branch, _)| branch)
         .unwrap_or_else(|| vc::DEFAULT_BRANCH_REF.into());
     let mut pending = None;
-    if let Some(manager) = store.get_collection(vc::WORKSETS) {
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            if let Some(row) = entity
-                .data
-                .as_row()
-                .filter(|row| row_text(row, "branch").as_deref() == Some(&branch))
-            {
-                pending = row_text(row, "merge_state_id");
-            }
-            pending.is_none()
-        })?;
-    }
+    for_each_open_position(store, &branch, |row| {
+        pending = row_text(row, "merge_state_id");
+        pending.is_none()
+    })?;
     if let Some(state) = pending {
         return Err(RedDBError::InvalidOperation(format!(
             "cannot change branch data or HEAD while merge `{state}` is pending"
@@ -999,6 +1022,16 @@ impl RedDBRuntime {
                 "cannot delete the default branch".into(),
             ));
         }
+        let mut in_use = false;
+        for_each_open_position(store, &full, |_| {
+            in_use = true;
+            false
+        })?;
+        if in_use {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot delete branch `{full}` while a connection is on it, or HTTP, gRPC and MCP together; CHECKOUT another branch there first"
+            )));
+        }
         let mut publication = crate::storage::unified::store::RowPublication::default();
         if let Some((id, _)) = load_ref_entity(store, &full)? {
             publication.deletes.push((vc::REFS.into(), id));
@@ -1052,6 +1085,11 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
+        if input.connection_id == crate::runtime::request_connection::SHARED {
+            self.check_server_administrator(
+                "use CHECKOUT over HTTP, gRPC or MCP, where all requests are on one branch; use RedWire or the PostgreSQL port, or read with AS OF",
+            )?;
+        }
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1124,6 +1162,7 @@ impl RedDBRuntime {
         )?;
 
         store.publish_rows(publication)?;
+        store.open_positions.lock().insert(input.connection_id);
         Ok(Ref {
             name: if branch_ref.is_empty() {
                 format!("detached:{target_hash}")
@@ -1278,6 +1317,14 @@ impl RedDBRuntime {
                 merge_state_id: None,
             });
         }
+        if input.opts.abort_on_conflict {
+            return Ok(MergeOutcome {
+                merge_commit: None,
+                fast_forward: false,
+                conflicts,
+                merge_state_id: None,
+            });
+        }
         let mut publication = crate::storage::unified::store::RowPublication::default();
         stage_merge_conflicts(store, &mut publication, &conflicts)?;
 
@@ -1285,6 +1332,9 @@ impl RedDBRuntime {
         ms_fields.insert("id".to_string(), Value::text(merge_state_id.as_str()));
         ms_fields.insert("kind".to_string(), Value::text("merge"));
         ms_fields.insert("branch".to_string(), Value::text(head_branch.as_str()));
+        if let Some(user) = crate::runtime::execution_context::current_auth_principal() {
+            ms_fields.insert("started_by".to_string(), Value::text(user.to_string()));
+        }
         ms_fields.insert("base".to_string(), Value::text(lca.as_str()));
         ms_fields.insert("ours".to_string(), Value::text(head_hash.as_str()));
         ms_fields.insert("theirs".to_string(), Value::text(from_hash.as_str()));
@@ -1321,12 +1371,49 @@ impl RedDBRuntime {
             ]),
         )?;
         store.publish_rows(publication)?;
+        store.open_positions.lock().insert(input.connection_id);
         Ok(MergeOutcome {
             merge_commit: None,
             fast_forward: false,
             conflicts,
             merge_state_id: Some(merge_state_id),
         })
+    }
+
+    /// Give up the merge that waits on `connection_id`. A waiting merge has
+    /// changed no data yet, so both branches stay as they are. All requests
+    /// are on one connection, so there it takes the user who started it, or an
+    /// administrator.
+    pub fn vcs_merge_abort(&self, connection_id: u64) -> RedDBResult<()> {
+        self.check_write(WriteKind::History)?;
+        let store_arc = self.inner.db.snapshot().store();
+        let store: &UnifiedStore = &store_arc;
+        let _publication = store.vault_publication_lock.lock();
+        let Some((branch, head, Some(state))) = load_workset_state(store, connection_id)? else {
+            return Err(RedDBError::InvalidOperation(
+                "no merge is waiting on this connection".into(),
+            ));
+        };
+        let user = crate::runtime::execution_context::current_auth_principal();
+        let started_by = merge_data::metadata_row(store, vc::MERGE_STATE, &state)?
+            .and_then(|row| row_text(&row, "started_by"));
+        let own = user.is_some_and(|user| started_by == Some(user.to_string()));
+        if connection_id == crate::runtime::request_connection::SHARED && !own {
+            self.check_server_administrator("give up a merge that somebody else started")?;
+        }
+        let mut publication = crate::storage::unified::store::RowPublication::default();
+        merge_data::stage_end(store, &mut publication, &state)?;
+        stage_workset(
+            store,
+            &mut publication,
+            connection_id,
+            &branch,
+            head.as_deref(),
+            self.snapshot_manager().peek_next_xid(),
+        )?;
+        store.publish_rows(publication)?;
+        self.invalidate_result_cache();
+        Ok(())
     }
 
     pub fn vcs_cherry_pick(
@@ -1518,6 +1605,7 @@ impl RedDBRuntime {
                 continue;
             };
             self.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, &coll)?;
+            let shows_masked = !input.summary_only && self.has_active_masking_for(&coll);
             let mut entities = Vec::new();
             manager.try_for_each_entity(usize::MAX, |entity| {
                 entities.push(entity.clone());
@@ -1529,6 +1617,9 @@ impl RedDBRuntime {
                 let in_to = snapshot_sees_entity(&to_snap, entity);
                 if in_from == in_to {
                     continue;
+                }
+                if shows_masked {
+                    return Err(masked_history(&coll));
                 }
                 ensure_vcs_entity_access(
                     self,
@@ -1593,7 +1684,7 @@ impl RedDBRuntime {
         };
         let detached = matches!(&head_ref, Some(s) if s.is_empty());
         let unresolved_conflicts = match &merge_state_id {
-            Some(id) => self.vcs_conflicts_list(id)?.len(),
+            Some(id) => self.pending_conflicts(id)?.len(),
             None => 0,
         };
         Ok(Status {
@@ -1648,7 +1739,17 @@ impl RedDBRuntime {
         Ok(best.map(|(_, h)| h))
     }
 
+    /// The waiting conflicts, with the values of both sides.
     pub fn vcs_conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
+        let conflicts = self.pending_conflicts(merge_state_id)?;
+        let masked = |conflict: &&Conflict| self.has_active_masking_for(&conflict.collection);
+        match conflicts.iter().find(masked) {
+            Some(conflict) => Err(masked_history(&conflict.collection)),
+            None => Ok(conflicts),
+        }
+    }
+
+    fn pending_conflicts(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
         merge_data::read_conflicts(self, merge_state_id)
@@ -2007,6 +2108,13 @@ fn stage_merge_conflicts(
         )?;
     }
     Ok(())
+}
+
+/// Differences and conflicts show whole rows as they are stored.
+fn masked_history(collection: &str) -> RedDBError {
+    RedDBError::Query(format!(
+        "differences and conflicts show whole rows, and a column of `{collection}` is masked for you. Ask for the UNMASK right, or read the table itself"
+    ))
 }
 
 fn ensure_vcs_entity_access(

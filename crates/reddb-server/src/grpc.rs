@@ -37,6 +37,10 @@ use crate::runtime::{
     RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy, RuntimeIvfSearchResult,
     RuntimeQueryResult, RuntimeQueryWeights, RuntimeStats, ScanPage,
 };
+use crate::server::handlers_auth::{
+    api_key_deadline, create_api_key_for, create_user_for, delete_user_for, AccountCaller,
+    AuthCaller,
+};
 use crate::storage::unified::devx::refs::{NodeRef, TableRef};
 use crate::storage::unified::{Metadata, MetadataValue};
 use crate::storage::{EntityData, EntityId, UnifiedEntity};
@@ -54,6 +58,10 @@ use tonic::{Request, Response, Status};
 // them under the legacy `proto` module path so existing
 // `crate::grpc::proto::…` imports keep resolving.
 pub use reddb_grpc_proto as proto;
+
+/// The CLI asks only whether this listener can process a request. Ordinary
+/// Health and Ready calls still report the state of the database.
+pub(crate) const HEALTH_PROBE: &str = "x-reddb-health-probe";
 
 use proto::red_db_server::{RedDb, RedDbServer};
 use proto::{

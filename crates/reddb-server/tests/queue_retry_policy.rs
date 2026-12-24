@@ -72,6 +72,76 @@ fn delivered_message_id(rt: &RedDBRuntime, queue: &str, group: &str) -> String {
 }
 
 #[test]
+fn a_work_queue_counts_each_delivery_once_even_after_nack() {
+    for limit in [1, 3, 5] {
+        for with_dlq in [false, true] {
+            for (durability, restart) in [
+                ("", false),
+                ("LEASE_DURABILITY VOLATILE", false),
+                ("", true),
+            ] {
+                let dir = tempfile::tempdir().expect("queue directory");
+                let open = || {
+                    RedDBRuntime::with_options(RedDBOptions::persistent(
+                        dir.path().join("jobs.rdb"),
+                    ))
+                    .expect("open persistent queue")
+                };
+                let mut rt = if restart { open() } else { runtime() };
+                let target = if with_dlq { "WITH DLQ failed_jobs" } else { "" };
+                let create =
+                    format!("CREATE QUEUE jobs WORK {durability} MAX_ATTEMPTS {limit} {target}");
+                exec(&rt, &create);
+                exec(&rt, "QUEUE GROUP CREATE jobs workers");
+                exec(&rt, "QUEUE PUSH jobs 'job'");
+                let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1";
+                for attempt in 1..=limit {
+                    let result = rt.execute_query(read).expect("read");
+                    let rows = result.result.records;
+                    assert_eq!(rows.len(), 1, "{create}, delivery {attempt}");
+                    assert_eq!(
+                        text_value(&rows[0], "delivery_count"),
+                        attempt.to_string(),
+                        "{create}"
+                    );
+                    assert_eq!(text_value(&rows[0], "payload"), "job");
+                    let id = text_value(&rows[0], "delivery_id");
+                    exec(&rt, &format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));
+                    if restart {
+                        rt.flush().expect("flush after NACK");
+                        drop(rt);
+                        rt = open();
+                    }
+                    if with_dlq {
+                        let dead = rt
+                            .execute_query("QUEUE PEEK failed_jobs 2")
+                            .expect("peek DLQ");
+                        assert_eq!(
+                            dead.result.records.len(),
+                            usize::from(attempt == limit),
+                            "{create}, after {attempt}, restart={restart}"
+                        );
+                        if attempt == limit {
+                            assert_eq!(text_value(&dead.result.records[0], "payload"), "job");
+                        }
+                    }
+                }
+                assert!(
+                    rt.execute_query(read)
+                        .expect("exhausted")
+                        .result
+                        .records
+                        .is_empty(),
+                    "{create}"
+                );
+                let len = rt.execute_query("QUEUE LEN jobs").expect("length");
+                assert_eq!(text_value(&len.result.records[0], "len"), "0", "{create}");
+            }
+        }
+    }
+}
+
+#[test]
 fn default_retry_delay_defers_requeue_after_nack() {
     let rt = runtime();
     exec(
@@ -212,12 +282,10 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
 #[test]
 fn nack_promotes_to_dlq_once_max_attempts_reached() {
     let rt = runtime();
-    // WORK-mode group_read counts each delivery against the budget,
-    // so MAX_ATTEMPTS=4 admits read→nack→read→nack and tips over to
-    // DLQ on the second NACK's bump (1, 2, 3, 4 → ≥ 4).
+    // MAX_ATTEMPTS counts deliveries: read→nack→read→nack uses up two.
     exec(
         &rt,
-        "CREATE QUEUE qretry_dlq WITH DLQ qretry_dlq_dead MAX_ATTEMPTS 4 RETRY_DELAY 10ms",
+        "CREATE QUEUE qretry_dlq WITH DLQ qretry_dlq_dead MAX_ATTEMPTS 2 RETRY_DELAY 10ms",
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_dlq workers");
     exec(&rt, "QUEUE PUSH qretry_dlq 'payload-1'");
@@ -230,7 +298,7 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
     );
     thread::sleep(Duration::from_millis(50));
 
-    // Second NACK — bumps to max_attempts, must move to DLQ.
+    // Second NACK — both deliveries are used up, must move to DLQ.
     let mid2 = delivered_message_id(&rt, "qretry_dlq", "workers");
     assert_eq!(mid1, mid2, "same message must be re-delivered");
     let nack_result = rt
@@ -259,7 +327,7 @@ fn terminal_nack_carries_ordering_key_to_dlq_and_unblocks_successor() {
     let rt = runtime();
     exec(
         &rt,
-        "CREATE QUEUE qretry_keyed_dlq WITH DLQ qretry_keyed_dead MAX_ATTEMPTS 2",
+        "CREATE QUEUE qretry_keyed_dlq WITH DLQ qretry_keyed_dead MAX_ATTEMPTS 1",
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_keyed_dlq workers");
     exec(

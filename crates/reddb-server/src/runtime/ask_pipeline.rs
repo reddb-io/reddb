@@ -218,6 +218,28 @@ impl AskPipeline {
         min_score: Option<f32>,
         graph_depth: Option<usize>,
     ) -> RedDBResult<AskContext> {
+        Self::retrieve(
+            runtime,
+            scope,
+            question,
+            row_cap,
+            min_score,
+            graph_depth,
+            true,
+        )
+    }
+
+    /// Budgeted turns use local retrieval. The optional NER and embedding
+    /// transports do not participate in the ASK generation ledger.
+    pub(super) fn retrieve(
+        runtime: &RedDBRuntime,
+        scope: &EffectiveScope,
+        question: &str,
+        row_cap: usize,
+        min_score: Option<f32>,
+        graph_depth: Option<usize>,
+        remote: bool,
+    ) -> RedDBResult<AskContext> {
         let span = info_span!(
             "ask_pipeline.execute",
             tenant = ?scope.effective_scope(),
@@ -233,7 +255,11 @@ impl AskPipeline {
         // opt-in LLM NER without converting the surrounding pipeline
         // to async (see `extract_tokens_routed` for the rationale).
         let stage1 = Instant::now();
-        let tokens = extract_tokens_routed(runtime, scope, question)?;
+        let tokens = if remote {
+            extract_tokens_routed(runtime, scope, question)?
+        } else {
+            extract_tokens(question)
+        };
         let extract_us = stage1.elapsed().as_micros() as u64;
         debug!(
             target: "ask_pipeline",
@@ -281,8 +307,11 @@ impl AskPipeline {
 
         // Stage 3b.
         let stage3b = Instant::now();
-        let vector_hits =
-            vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score);
+        let vector_hits = if remote {
+            vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score)
+        } else {
+            Vec::new()
+        };
         let vector_us = stage3b.elapsed().as_micros() as u64;
         debug!(
             target: "ask_pipeline",
@@ -1161,21 +1190,16 @@ fn ask_scanned_entity_allowed(
 
 pub(crate) struct AskScopeGuard {
     _snapshot: super::execution_context::CurrentSnapshotGuard,
-    prev_tenant: Option<String>,
+    _tenant: super::execution_context::SessionTenantGuard,
     prev_auth: Option<(String, crate::auth::Role)>,
     prev_principal: Option<crate::auth::UserId>,
 }
 
 impl AskScopeGuard {
     pub(crate) fn install(runtime: &RedDBRuntime, scope: &EffectiveScope) -> Self {
-        let prev_tenant = crate::runtime::impl_core::current_tenant();
         let prev_auth = crate::runtime::impl_core::current_auth_identity();
         let prev_principal = super::execution_context::current_auth_principal();
 
-        match scope.effective_scope() {
-            Some(tenant) => crate::runtime::impl_core::set_current_tenant(tenant.to_string()),
-            None => crate::runtime::impl_core::clear_current_tenant(),
-        }
         // Install the immutable credential principal as well as its SQL/RLS
         // projection. Restoring only username + role could make a later ASK
         // tool inherit an unrelated ambient principal at the deep IAM gate.
@@ -1195,7 +1219,9 @@ impl AskScopeGuard {
             _snapshot: super::execution_context::CurrentSnapshotGuard::install(
                 scope.snapshot_context(runtime),
             ),
-            prev_tenant,
+            _tenant: super::execution_context::SessionTenantGuard::install(
+                scope.effective_scope().map(str::to_string),
+            ),
             prev_auth,
             prev_principal,
         }
@@ -1204,10 +1230,6 @@ impl AskScopeGuard {
 
 impl Drop for AskScopeGuard {
     fn drop(&mut self) {
-        match self.prev_tenant.take() {
-            Some(tenant) => crate::runtime::impl_core::set_current_tenant(tenant),
-            None => crate::runtime::impl_core::clear_current_tenant(),
-        }
         crate::runtime::impl_core::clear_current_auth_identity();
         if let Some((user, role)) = self.prev_auth.take() {
             if let Some(principal) = self.prev_principal.take() {

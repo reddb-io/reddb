@@ -69,6 +69,71 @@ fn rollback_never_publishes_logical_changes() {
 }
 
 #[test]
+fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+    for runtime in [&primary, &replica] {
+        runtime
+            .execute_query("CREATE VECTOR places DIM 2 METRIC cosine")
+            .expect("schema");
+    }
+    let nearest = |runtime: &RedDBRuntime, point: &str| {
+        let sql = format!("VECTOR SEARCH places SIMILAR TO {point} MODE APPROXIMATE LIMIT 1");
+        let found = runtime.execute_query(&sql).expect("search").result.records;
+        found
+            .first()
+            .and_then(|row| row.get("content"))
+            .map(|name| match name {
+                reddb_types::Value::Text(name) => name.to_string(),
+                other => panic!("{other:?}"),
+            })
+    };
+    let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
+    let mut applied = 0;
+    let mut catch_up = || {
+        let records = logical_records(&primary);
+        for record in &records[applied..] {
+            applier
+                .apply(
+                    replica.db().as_ref(),
+                    record,
+                    reddb_server::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply");
+        }
+        applied = records.len();
+    };
+    let insert = |rows: &str| {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO places VECTOR (embedding, content) VALUES {rows}"
+            ))
+            .expect("insert");
+    };
+    insert("([1, 0], 'east')");
+    catch_up();
+    assert_eq!(nearest(&replica, "[1, 0]").as_deref(), Some("east"));
+
+    insert("([0, 1], 'north')");
+    insert("([-1, 0], 'west'), ([0, -1], 'south')");
+    catch_up();
+    for (point, name) in [
+        ("[1, 0]", "east"),
+        ("[0, 1]", "north"),
+        ("[-1, 0]", "west"),
+        ("[0, -1]", "south"),
+    ] {
+        assert_eq!(nearest(&primary, point).as_deref(), Some(name), "primary");
+        assert_eq!(nearest(&replica, point).as_deref(), Some(name), "replica");
+    }
+}
+
+#[test]
 fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("primary.rdb");

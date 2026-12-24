@@ -8,7 +8,23 @@ use super::*;
 pub(crate) trait JoinOutput {
     /// About so many rows are coming.
     fn reserve(&mut self, _rows: usize) {}
+    /// A bounded sort may already have enough strictly better matches.
+    fn can_skip_pair(&self, _left: &UnifiedRecord, _right: &UnifiedRecord) -> bool {
+        false
+    }
     fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()>;
+}
+
+fn push_pair(
+    rows: &mut dyn JoinOutput,
+    merger: &mut JoinRecordMerger<'_>,
+    left: &UnifiedRecord,
+    right: &UnifiedRecord,
+) -> RedDBResult<()> {
+    if rows.can_skip_pair(left, right) {
+        return Ok(());
+    }
+    rows.push(merger.merge(Some(left), Some(right)))
 }
 
 impl JoinOutput for Vec<UnifiedRecord> {
@@ -553,10 +569,12 @@ fn execute_int_hash_join(
                 if need_matched_right {
                     matched_right[r_idx as usize] = true;
                 }
-                records.push(merger.merge(
-                    Some(&left_records[l_idx as usize]),
-                    Some(&right_records[r_idx as usize]),
-                ))?;
+                push_pair(
+                    records,
+                    merger,
+                    &left_records[l_idx as usize],
+                    &right_records[r_idx as usize],
+                )?;
             }
         }
 
@@ -605,7 +623,7 @@ fn execute_int_hash_join(
                 if need_matched_right {
                     matched_right[idx] = true;
                 }
-                records.push(merger.merge(Some(left_record), Some(&right_records[idx])))?;
+                push_pair(records, merger, left_record, &right_records[idx])?;
             }
             Ok(())
         };
@@ -898,9 +916,7 @@ pub(crate) fn execute_runtime_indexed_join(
                                 if need_matched_right {
                                     matched_right[idx] = true;
                                 }
-                                records.push(
-                                    merger.merge(Some(left_record), Some(&right_records[idx])),
-                                )?;
+                                push_pair(records, &mut merger, left_record, &right_records[idx])?;
                                 cur = next[pos];
                             }
                         }

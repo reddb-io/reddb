@@ -742,6 +742,8 @@ impl RedDB {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
         let _publication = self.store.vault_publication_lock.lock();
+        // The next collection with this name belongs to whoever creates it.
+        crate::runtime::set_collection_tenant(&self.store, collection, None, 0)?;
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.remove(collection);
         }

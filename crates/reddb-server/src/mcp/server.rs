@@ -572,6 +572,7 @@ impl McpServer {
             },
             plan_only: false,
             steps: None,
+            budget_microusd: None,
         };
         let result = self
             .runtime
@@ -2285,6 +2286,10 @@ impl McpServer {
         obj.insert(
             "conflicts".into(),
             JsonValue::Number(outcome.conflicts.len() as f64),
+        );
+        obj.insert(
+            "waiting".into(),
+            JsonValue::Bool(outcome.merge_state_id.is_some()),
         );
         json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
     }

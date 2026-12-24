@@ -3,7 +3,7 @@ use super::*;
 impl Page {
     /// Create a new empty page
     pub fn new(page_type: PageType, page_id: u32) -> Self {
-        let mut page = Self::from_bytes([0u8; PAGE_SIZE]);
+        let mut page = Self::zeroed();
 
         let header = PageHeader::new(page_type, page_id);
         page.set_header(&header);
@@ -12,18 +12,20 @@ impl Page {
 
     /// Create a page from raw bytes
     pub fn from_bytes(data: [u8; PAGE_SIZE]) -> Self {
-        #[cfg(target_os = "espidf")]
-        {
-            Self {
-                data: Box::new(data),
-            }
-        }
-        #[cfg(not(target_os = "espidf"))]
-        {
-            Self {
-                data,
-                cached_digest: OnceLock::new(),
-            }
+        Self::from_box(Box::new(data))
+    }
+
+    /// A page to read an image into.
+    pub(crate) fn zeroed() -> Self {
+        let data = vec![0u8; PAGE_SIZE].into_boxed_slice();
+        Self::from_box(data.try_into().expect("a page has PAGE_SIZE bytes"))
+    }
+
+    fn from_box(data: Box<[u8; PAGE_SIZE]>) -> Self {
+        Self {
+            data,
+            #[cfg(not(target_os = "espidf"))]
+            cached_digest: OnceLock::new(),
         }
     }
 
@@ -62,9 +64,10 @@ impl Page {
         if slice.len() != PAGE_SIZE {
             return Err(PageError::InvalidSize(slice.len()));
         }
-        let mut data = [0u8; PAGE_SIZE];
-        data.copy_from_slice(slice);
-        Ok(Self::from_bytes(data))
+        let data = Box::<[u8]>::from(slice);
+        Ok(Self::from_box(
+            data.try_into().expect("the length was checked"),
+        ))
     }
 
     /// Get raw page data
@@ -199,28 +202,32 @@ impl Page {
         &mut self.data[HEADER_SIZE..]
     }
 
-    /// Calculate and update checksum
+    /// Calculate and update checksum. A page that has the right one keeps its
+    /// cached digest: a tree writes its pages with both, and the pager comes
+    /// here again.
     pub fn update_checksum(&mut self) {
-        self.invalidate_digest();
-        // Zero out checksum field before calculating
-        reddb_file::clear_paged_page_checksum(&mut self.data);
-        // Calculate CRC32 of entire page
-        let checksum = crc32(self.as_bytes());
-        // Store checksum
-        reddb_file::set_paged_page_checksum(&mut self.data, checksum);
+        let checksum = self.calculated_checksum();
+        if reddb_file::paged_page_checksum(&self.data) != checksum {
+            self.invalidate_digest();
+            reddb_file::set_paged_page_checksum(&mut self.data, checksum);
+        }
     }
 
-    /// Verify page checksum without cloning the 16 KiB page buffer (`M-15` Slice 0).
-    pub fn verify_checksum(&self) -> Result<(), PageError> {
-        let stored = reddb_file::paged_page_checksum(&self.data);
-
+    /// CRC32 of the page with an empty checksum field.
+    fn calculated_checksum(&self) -> u32 {
         // Stream the 32-byte header (checksum bytes zeroed by the canonical
         // `reddb_file` layout helper) followed by the borrowed page tail.
         let (header, tail) = reddb_file::paged_page_checksum_parts(&self.data);
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&header);
         hasher.update(tail);
-        let calculated = hasher.finalize();
+        hasher.finalize()
+    }
+
+    /// Verify page checksum without cloning the 16 KiB page buffer (`M-15` Slice 0).
+    pub fn verify_checksum(&self) -> Result<(), PageError> {
+        let stored = reddb_file::paged_page_checksum(&self.data);
+        let calculated = self.calculated_checksum();
 
         if stored != calculated {
             Err(PageError::ChecksumMismatch {

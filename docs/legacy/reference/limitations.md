@@ -1829,23 +1829,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   restart. To count rows, use `SELECT COUNT(*)` on the collection.
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
-  - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
   - an inserted graph node;
   - `KV DELETE`.
 
-  Later `UPDATE` and `DELETE` statements on documents and graph nodes do send events. A
+  Later `UPDATE` and `DELETE` statements on graph nodes do send events. A
   second `KV PUT` on the same key sends an `insert` event, although the key already
   existed. Tables aren't affected.
 
-  Until this is fixed, let the program that inserts a document also put a message in the
-  queue:
+  Until this is fixed, let the program that makes such a change also put a message in the
+  queue with `QUEUE PUSH`.
 
-  ```sql
-  INSERT INTO people DOCUMENT VALUES ({"no": 1, "name": "Ada"});
-  QUEUE PUSH changes {"op": "insert", "collection": "people", "after": {"no": 1, "name": "Ada"}};
-  ```
-
-  These are two separate statements. If the second one fails, the document is stored
+  These are two separate statements. If the second one fails, the change is stored
   without a message. Your own message also has no `event_id`, so your reader can't use
   that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an

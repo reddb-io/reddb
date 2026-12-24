@@ -13,18 +13,18 @@
 //! The HTTP layer derives a principal label per request:
 //!   * Bearer-token caller → `bearer:<sha256-prefix>` (don't log
 //!     the raw token).
-//!   * Replica RPC → `replica:<id>` from the `replica_id` field.
 //!   * Anonymous → `anon`.
 //!
-//! Each unique principal gets its own bucket. Buckets are evicted
-//! lazily when they sit at capacity for `EVICT_AFTER` so
-//! short-lived dev clients don't pile up.
+//! Each unique principal gets its own bucket. A bucket that is full again
+//! and unused for `EVICT_AFTER` is removed, and there are never more than
+//! `MAX_BUCKETS`: a new principal then replaces those that were quiet longest.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const EVICT_AFTER: Duration = Duration::from_secs(300);
+const MAX_BUCKETS: usize = 10_000;
 
 #[derive(Debug)]
 struct Bucket {
@@ -96,6 +96,13 @@ impl QuotaBucket {
         }
         let now = Instant::now();
         let mut buckets = self.buckets.lock().expect("quota bucket mutex");
+        if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(principal) {
+            // A tenth at once, so that this does not run for every request.
+            let mut used: Vec<_> = buckets.values().map(|b| b.last_refill).collect();
+            let (_, oldest, _) = used.select_nth_unstable(MAX_BUCKETS / 10);
+            let oldest = *oldest;
+            buckets.retain(|_, b| b.last_refill > oldest);
+        }
         let bucket = buckets.entry(principal.to_string()).or_insert(Bucket {
             tokens: self.burst,
             last_refill: now,
@@ -131,11 +138,14 @@ impl QuotaBucket {
     /// `EVICT_AFTER`. Called opportunistically by the metrics
     /// handler to bound the map size on long-lived processes.
     pub fn evict_idle(&self) {
-        let now = Instant::now();
+        self.evict_idle_at(Instant::now());
+    }
+
+    fn evict_idle_at(&self, now: Instant) {
         let mut buckets = self.buckets.lock().expect("quota bucket mutex");
         buckets.retain(|_, b| {
             let idle = now.saturating_duration_since(b.last_refill);
-            idle < EVICT_AFTER || b.tokens < self.burst
+            idle < EVICT_AFTER || b.tokens + idle.as_secs_f64() * self.rate_per_sec < self.burst
         });
     }
 
@@ -198,6 +208,36 @@ mod tests {
         assert_eq!(q.consume("d"), QuotaOutcome::Throttled);
         let snap = q.rejection_snapshot();
         assert_eq!(snap, vec![("d".to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_used_bucket_is_removed_when_it_is_full_again() {
+        let q = QuotaBucket::new(1.0, 1_000.0);
+        for _ in 0..1_000 {
+            q.consume("busy");
+        }
+        q.consume("quiet");
+        let now = Instant::now();
+        q.evict_idle_at(now + Duration::from_secs(200));
+        assert_eq!(q.rejection_snapshot().len(), 2);
+        q.evict_idle_at(now + Duration::from_secs(400));
+        assert_eq!(q.rejection_snapshot(), vec![("busy".to_string(), 0)]);
+        q.evict_idle_at(now + Duration::from_secs(1_100));
+        assert_eq!(q.rejection_snapshot(), vec![]);
+    }
+
+    #[test]
+    fn the_number_of_buckets_has_a_limit() {
+        let q = QuotaBucket::new(0.001, 1.0);
+        assert_eq!(q.consume("first"), QuotaOutcome::Granted);
+        for number in 0..3 * MAX_BUCKETS {
+            q.consume(&format!("caller {number}"));
+            if number % 100 == 0 {
+                // Someone who keeps coming stays, and stays limited.
+                assert_eq!(q.consume("first"), QuotaOutcome::Throttled);
+            }
+        }
+        assert!(q.rejection_snapshot().len() <= MAX_BUCKETS);
     }
 
     #[test]

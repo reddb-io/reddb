@@ -56,6 +56,8 @@ SELECT CAST('0 6 * * 1-5' AS CRON)
        AS report_schedule
 ```
 
+A schedule includes its time zone, so compare a `CRON` column with another schedule, as in `WHERE schedule = CRON('0 6 * * 1-5')`. Plain text without the zone doesn't match. To find the next run, use [`CRON_NEXT`](/query/scalar-functions.md#dates).
+
 ## Example: Event Log
 
 ```sql

@@ -2156,7 +2156,8 @@ pub mod disk_space_monitor;
 mod dml_target_scan;
 mod dump;
 pub(crate) mod engine_config_keys;
-pub use dump::RowExpiry;
+pub use dump::{RestoredOwners, RowExpiry};
+mod event_filter;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
@@ -2230,6 +2231,8 @@ pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
+#[cfg(test)]
+mod full_read_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
@@ -2260,6 +2263,7 @@ mod insert_admission_tests;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
 mod paged_count;
@@ -2273,6 +2277,8 @@ pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+#[cfg(test)]
+mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
@@ -2349,7 +2355,7 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
-pub(crate) use red_schema::render_filter_for_catalog;
+pub(crate) use red_schema::{render_filter_for_catalog, set_collection_tenant};
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
@@ -2359,6 +2365,7 @@ mod retention_sweep_recovery;
 pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
+mod rule_columns;
 pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;

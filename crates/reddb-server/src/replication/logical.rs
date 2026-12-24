@@ -224,12 +224,8 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
             if let Some(runtime) = &runtime {
                 runtime.sync_table_masking_from_contract(&contract);
             }
-            if let Some(owner) = options.owner {
-                store.try_set_config_tree(
-                    &format!("collection_tenants.{name}"),
-                    &crate::json!(owner),
-                )?;
-            }
+            let created_at = contract.created_at_unix_ms;
+            crate::runtime::set_collection_tenant(&store, name, options.owner, created_at)?;
             if let Some((kind, column)) = options.partition {
                 store.try_set_config_tree(
                     &format!("partition.{name}"),
@@ -300,7 +296,8 @@ fn catalog_already_installed(
     }
     let owner = db
         .store()
-        .try_get_config(&format!("collection_tenants.{name}"))?;
+        .try_get_config(&format!("collection_tenants.{name}"))?
+        .filter(|value| !matches!(value, reddb_types::Value::Null));
     let mut tenant_conflict = false;
     if let Some(column) = &options.tenant_column {
         let marker = db
@@ -313,8 +310,8 @@ fn catalog_already_installed(
     if saved.as_ref().is_some_and(|saved| {
         collection_contract_to_json(saved) != collection_contract_to_json(contract)
     }) || (exists && saved.is_none())
-        || ((exists || owner.is_some())
-            && owner != options.owner.as_deref().map(reddb_types::Value::text))
+        // Without the collection, this is the owner of one that was dropped.
+        || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
         || tenant_conflict
     {
         return Err(RedDBError::InvalidOperation(format!(
@@ -1987,6 +1984,7 @@ impl LogicalChangeApplier {
                 store
                     .context_index()
                     .index_entity(&record.collection, &entity);
+                db.refresh_turbo_vector(&record.collection, &entity);
                 // Keep HypertableRegistry chunk bounds synchronized on hot-mirrors
                 // and rebalanced nodes so promoted owners retain accurate chunk
                 // pruning and columnar sealing metadata without full scans.

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::auth::store::AccountWatch;
 use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
 use crate::runtime::impl_core::{
-    clear_current_auth_identity, clear_current_tenant, current_auth_identity,
-    current_connection_id, current_tenant, set_current_auth_principal, set_current_tenant,
+    clear_current_auth_identity, current_auth_identity, current_connection_id,
+    set_current_auth_principal,
 };
 use crate::runtime::queue_telemetry::NackOutcomeLabel;
 use crate::storage::queue::QueueMode;
@@ -332,20 +332,12 @@ fn with_redwire_wait_context<T>(
 ) -> T {
     let previous_auth = current_auth_identity();
     let previous_principal = super::execution_context::current_auth_principal();
-    let previous_tenant = current_tenant();
-    match tenant {
-        Some(t) => set_current_tenant(t.clone()),
-        None => clear_current_tenant(),
-    }
+    let _tenant = super::execution_context::SessionTenantGuard::install(tenant.clone());
     match (auth_identity, auth_principal) {
         (Some((_, role)), Some(principal)) => set_current_auth_principal(principal.clone(), *role),
         _ => clear_current_auth_identity(),
     }
     let result = f();
-    match previous_tenant {
-        Some(t) => set_current_tenant(t),
-        None => clear_current_tenant(),
-    }
     match (previous_auth, previous_principal) {
         (Some((_, role)), Some(principal)) => set_current_auth_principal(principal, role),
         _ => clear_current_auth_identity(),
@@ -3295,7 +3287,7 @@ impl RedDBRuntime {
                 // (immediate requeue — pre-#723 behavior).
                 let effective_delay_ms = delay_ms.or(config.retry_delay_ms).unwrap_or(0);
                 let pending_attempt = ps.read_pending_attempt(&did).map_err(map_qse)?;
-                let nack_attempts = pending_attempt.attempts.saturating_add(1);
+                let nack_attempts = lifecycle.deliveries(&pending_attempt);
                 let retry_available_at_ns = if effective_delay_ms > 0 {
                     Some(now_ns().saturating_add(effective_delay_ms.saturating_mul(1_000_000)))
                 } else {

@@ -71,9 +71,9 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{Expr, InsertQuery, QueryExpr, QueryWithCte, Span};
+use crate::ast::{Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
-use crate::limits::MAX_CHAINED_JOINS;
+use crate::limits::{MAX_CHAINED_JOINS, MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
 use limits::DepthCounter;
 use reddb_types::types::Value;
 
@@ -154,8 +154,11 @@ pub struct Parser<'a> {
     /// Counter for `?` positional placeholders, numbered 1-based
     /// in source. Unused when mode is `Dollar` or `None`.
     pub(crate) question_count: usize,
-    /// Number of tokens consumed, including borrowed INSERT literals.
+    /// Tokens in the statement prefix and current row or list item.
     pub(crate) tokens_consumed: usize,
+    /// Cumulative charges shared by all lists, including those in subqueries.
+    values_cells: usize,
+    extra_in_tokens: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
     /// EXISTS expressions are currently admitted in table HAVING predicates.
@@ -171,6 +174,14 @@ pub(crate) enum PlaceholderMode {
 }
 
 impl<'a> Parser<'a> {
+    /// Parse a condition and return its text as it was written.
+    pub(crate) fn parse_filter_text(&mut self) -> Result<String, ParseError> {
+        let start = self.position().offset as usize;
+        self.parse_filter()?;
+        let end = self.position().offset as usize;
+        Ok(self.lexer.source()[start..end].trim_end().to_string())
+    }
+
     pub(crate) fn source_through_current_token(&self) -> &'a str {
         &self.lexer.source()[..self.current.end.offset as usize]
     }
@@ -204,6 +215,8 @@ impl<'a> Parser<'a> {
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
             tokens_consumed: 0,
+            values_cells: 0,
+            extra_in_tokens: 0,
             max_tokens: limits.max_tokens,
             allow_exists: false,
         })
@@ -261,6 +274,34 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
+        Ok(())
+    }
+
+    fn count_values_row(&mut self, width: usize) -> Result<(), ParseError> {
+        self.values_cells += width;
+        if self.values_cells > MAX_VALUES_CELLS {
+            return Err(ParseError::token_limit(
+                "max_values_cells",
+                MAX_VALUES_CELLS,
+                self.position(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Charge each completed item and its comma exactly once. The last
+    /// item stays in the ordinary statement budget. Nested lists have
+    /// already charged their own siblings before returning to this list.
+    fn next_in_item(&mut self, prefix: usize) -> Result<(), ParseError> {
+        self.extra_in_tokens += self.tokens_consumed - prefix;
+        if self.extra_in_tokens > MAX_EXTRA_IN_TOKENS {
+            return Err(ParseError::token_limit(
+                "max_extra_in_tokens",
+                MAX_EXTRA_IN_TOKENS,
+                self.position(),
+            ));
+        }
+        self.tokens_consumed = prefix;
         Ok(())
     }
 
@@ -776,6 +817,33 @@ impl<'a> Parser<'a> {
 pub fn parse(input: &str) -> Result<QueryWithCte, ParseError> {
     let mut parser = Parser::new(input)?;
     parser.parse_with_cte()
+}
+
+/// Parse the stored condition of an event subscription.
+///
+/// Earlier versions stored the clauses that followed the condition with it. The
+/// condition still counts when these are a queue, all tenants or another `WITH`.
+/// A `REDACT` can't be among them: nothing applies it here.
+pub fn parse_event_filter(text: &str) -> Result<Filter, ParseError> {
+    let mut parser = Parser::new(text)?;
+    let filter = parser.parse_filter()?;
+    let mut complete = matches!(
+        parser.peek(),
+        Token::Eof | Token::To | Token::On | Token::With
+    );
+    while complete && !parser.check(&Token::Eof) {
+        complete = !parser.consume_ident_ci("REDACT")?;
+        if complete {
+            parser.advance()?;
+        }
+    }
+    if complete {
+        return Ok(filter);
+    }
+    Err(ParseError::new(
+        "unexpected text after the condition",
+        parser.position(),
+    ))
 }
 
 /// Parse for the PostgreSQL temporary relation namespace. Preserve quoted

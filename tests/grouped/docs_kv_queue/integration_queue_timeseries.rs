@@ -190,7 +190,25 @@ fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
     let pending_after_nack = exec(&rt, "QUEUE PENDING tasks GROUP workers");
     assert!(
         pending_after_nack.result.records.is_empty(),
-        "over-budget claim NACK must retire the lifecycle pending row"
+        "NACK releases the claim"
+    );
+    assert_eq!(
+        uint(
+            &exec(&rt, "QUEUE LEN failed_tasks").result.records[0],
+            "len"
+        ),
+        0
+    );
+    let third = exec(
+        &rt,
+        "QUEUE READ tasks GROUP workers CONSUMER worker3 COUNT 1",
+    );
+    assert_eq!(third.result.records.len(), 1);
+    assert_eq!(uint(&third.result.records[0], "delivery_count"), 3);
+    let delivery_id = text(&third.result.records[0], "delivery_id");
+    exec(
+        &rt,
+        &format!("QUEUE NACK tasks WITH delivery_id = '{delivery_id}'"),
     );
 
     let main_len = exec(&rt, "QUEUE LEN tasks");
@@ -212,7 +230,7 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
 
     exec(
         &rt,
-        "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 4",
+        "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 2",
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
@@ -277,7 +295,7 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
     );
     assert_eq!(projection.result.records.len(), 1);
     assert_eq!(text(&projection.result.records[0], "payload"), "fresh");
-    assert_eq!(uint(&projection.result.records[0], "attempts"), 2);
+    assert_eq!(uint(&projection.result.records[0], "attempts"), 1);
     assert!(projection.result.records[0].contains_column("last_error"));
     assert!(uint(&projection.result.records[0], "enqueued_at") > 0);
 

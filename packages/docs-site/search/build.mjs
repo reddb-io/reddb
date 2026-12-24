@@ -63,7 +63,6 @@ export async function buildHybridSearch(pages, output) {
   send(model.subarray(model.indexOf(0) + 1))
   engine.load_model()
   const records = pages.flatMap(sections)
-  records.push({ id: 'browser/', label: 'Browser playground', body: 'Run SQL in the browser with a local database.' })
   if (new Set(records.map(r => r.id)).size !== records.length) throw Error('Duplicate docs search destination')
   const vectors = Buffer.alloc(records.length * 256)
   for (const [i, row] of records.entries()) {
