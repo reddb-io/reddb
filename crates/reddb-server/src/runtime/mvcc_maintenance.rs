@@ -152,11 +152,7 @@ impl RedDBRuntime {
             Some(Instant::now() + RECLAIM_CHECKPOINT_EVERY.max(took * 10));
     }
 
-    fn reclaim_history_tick_count(
-        &self,
-        state: &mut MvccMaintenance,
-        slices_max: usize,
-    ) -> Option<usize> {
+    fn may_reclaim_history(&self) -> bool {
         let db = self.db();
         let options = db.options();
         // PrimaryReplica needs a distributed replica low-water mark before
@@ -164,16 +160,52 @@ impl RedDBRuntime {
         // and Cluster nodes replicate materialized logical changes and pin
         // live backfill/query snapshots in `SnapshotManager`, so local
         // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
-        if options.read_only
-            || !options.background_work
-            || !matches!(
+        !options.read_only
+            && options.background_work
+            && matches!(
                 options.storage_profile.deploy_profile,
                 DeployProfile::Embedded | DeployProfile::Serverless | DeployProfile::Cluster
             )
-            || self.replication_role() != crate::replication::ReplicationRole::Standalone
-            || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
-            || !self.config_bool("runtime.mvcc.autovacuum.enabled", true)
-        {
+            && self.replication_role() == crate::replication::ReplicationRole::Standalone
+            && self.inner.lifecycle.phase() == super::lifecycle::Phase::Ready
+            && self.config_bool("runtime.mvcc.autovacuum.enabled", true)
+    }
+
+    /// Removes dead versions from the rows the next checkpoint writes. Called
+    /// before it by the background worker, with no lock held.
+    pub(super) fn remove_dead_versions_before_checkpoint(&self, collection: &str) {
+        if !self.may_reclaim_history() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let started = Instant::now();
+        match store.remove_dead_versions_before_checkpoint(
+            collection,
+            &self.snapshot_manager(),
+            |collection| {
+                self.mvcc_vacuum_cutoff_xid_for(collection)
+                    .map_err(|error| StoreError::Serialization(error.to_string()))
+            },
+        ) {
+            Ok(removed) => tracing::debug!(
+                collection,
+                removed,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "dead versions removed before the checkpoint"
+            ),
+            // The checkpoint writes them with the mark of their end instead.
+            Err(error) => {
+                tracing::warn!(%error, collection, "dead versions stay for a later checkpoint");
+            }
+        }
+    }
+
+    fn reclaim_history_tick_count(
+        &self,
+        state: &mut MvccMaintenance,
+        slices_max: usize,
+    ) -> Option<usize> {
+        if !self.may_reclaim_history() {
             state.current = None;
             return None;
         }
