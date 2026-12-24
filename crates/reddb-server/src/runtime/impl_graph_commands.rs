@@ -1562,27 +1562,6 @@ fn scan_collection_with_geo_fallback(
     scan_collection_with_candidates(store, collection, candidates)
 }
 
-/// Cells covering a disk of `radius_km` around `(lat, lon)` at `resolution`.
-///
-/// Sizes the kRing as `ceil(radius_km / edge_km) + 1`: one grid step spans
-/// at least one edge length, so the division over-estimates the ring count,
-/// and the extra ring is the boundary margin that prevents the geohash-style
-/// edge miss. Returns an empty vec — signalling the caller to fall back to
-/// the full scan — for an un-encodable coordinate or a cover so large it
-/// would be cheaper to scan the collection than to enumerate the cells.
-pub(crate) fn h3_cover_cells(lat: f64, lon: f64, radius_km: f64, resolution: u8) -> Vec<u64> {
-    let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-    if cell == 0 {
-        return Vec::new();
-    }
-    // The cover is capped so a large radius over a fine resolution cannot blow
-    // up into hundreds of millions of cells; beyond it the full scan is cheaper.
-    let Some(k) = crate::geo::h3::radius_cover_ring(radius_km, resolution) else {
-        return Vec::new();
-    };
-    crate::geo::h3::grid_disk(cell, k)
-}
-
 impl RedDBRuntime {
     fn extract_spatial_column(
         &self,
@@ -1779,12 +1758,12 @@ impl RedDBRuntime {
                     return None;
                 }
                 let resolution = rt.h3_index_resolution(table_name, column)?;
-                let cells = h3_cover_cells(
+                let cells = crate::geo::h3::radius_cover_cells(
                     literal_f64(lat_expr)?,
                     literal_f64(lon_expr)?,
                     radius_km,
                     resolution,
-                );
+                )?;
                 (column.as_str(), cells)
             };
             let mut ids = rt.h3_postings(table_name, column, &cells)?;
@@ -1869,7 +1848,7 @@ impl RedDBRuntime {
         Some(ids.into_iter().map(|id| id.raw()).collect())
     }
 
-    /// Covering-kRing candidate ids for a RADIUS query, or `None` to fall
+    /// Covering-cell candidate ids for a RADIUS query, or `None` to fall
     /// back to the full scan (no H3 index, un-encodable centre, or a cover
     /// too large to enumerate).
     fn h3_radius_candidate_ids(
@@ -1881,13 +1860,13 @@ impl RedDBRuntime {
         radius_km: f64,
     ) -> Option<std::collections::HashSet<u64>> {
         let resolution = self.h3_index_resolution(collection, column)?;
-        let cells = h3_cover_cells(center_lat, center_lon, radius_km, resolution);
+        let cells =
+            crate::geo::h3::radius_cover_cells(center_lat, center_lon, radius_km, resolution)?;
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Covering-kRing candidate ids for a BBOX query: cover a disk centred on
-    /// the box whose radius reaches its farthest corner, then let the exact
-    /// bbox filter trim it. `None` falls back to the full scan.
+    /// Covering-cell candidate ids for a BBOX query. The exact bbox filter
+    /// trims them. `None` falls back to the full scan.
     fn h3_bbox_candidate_ids(
         &self,
         collection: &str,
@@ -1898,18 +1877,8 @@ impl RedDBRuntime {
         max_lon: f64,
     ) -> Option<std::collections::HashSet<u64>> {
         let resolution = self.h3_index_resolution(collection, column)?;
-        let center_lat = (min_lat + max_lat) / 2.0;
-        let center_lon = (min_lon + max_lon) / 2.0;
-        let radius_km = [
-            (min_lat, min_lon),
-            (min_lat, max_lon),
-            (max_lat, min_lon),
-            (max_lat, max_lon),
-        ]
-        .into_iter()
-        .map(|(la, lo)| crate::geo::haversine_km(center_lat, center_lon, la, lo))
-        .fold(0.0_f64, f64::max);
-        let cells = h3_cover_cells(center_lat, center_lon, radius_km, resolution);
+        let bbox = [min_lat, min_lon, max_lat, max_lon];
+        let cells = crate::geo::h3::bbox_cover_cells(bbox, resolution)?;
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
