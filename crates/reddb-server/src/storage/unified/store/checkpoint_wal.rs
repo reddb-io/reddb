@@ -12,6 +12,19 @@ const TABLE_ROW_KINDS: [u8; 2] = [0, 6];
 /// for the duplicate check are not maintained in place.
 const IN_PLACE_KINDS: [u8; 5] = [0, 1, 2, 3, 6];
 
+/// The prepared write has the original kind. Keep this in step with the
+/// on-disk tags in IN_PLACE_KINDS without changing the engine's row flag.
+fn changes_in_place(kind: &reddb_engine::storage::entity::EntityKind) -> bool {
+    use reddb_engine::storage::entity::EntityKind;
+    match kind {
+        EntityKind::TableRow { .. }
+        | EntityKind::GraphNode(_)
+        | EntityKind::GraphEdge(_)
+        | EntityKind::Vector { .. } => true,
+        EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => false,
+    }
+}
+
 /// The ID of a table row, or `None` for any other kind.
 pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
     let (id, kind) = id_and_kind(entity)?;
@@ -100,8 +113,11 @@ impl PreparedBulkWalAction {
                 format_version,
             )?;
         let mut row_refs = Vec::with_capacity(flat_refs.len());
-        for flat in flat_refs {
-            if !flat.changes_in_place {
+        // The encoder emits one span per input entity, in input order.
+        debug_assert_eq!(flat_refs.len(), entities.len());
+        for (flat, entity) in flat_refs.into_iter().zip(entities) {
+            debug_assert_eq!(flat.entity_id, entity.id);
+            if !changes_in_place(&entity.kind) {
                 continue;
             }
             let end = flat.offset + flat.length as usize;
