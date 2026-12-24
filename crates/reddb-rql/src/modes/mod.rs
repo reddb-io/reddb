@@ -205,6 +205,13 @@ mod tests {
                 QueryMode::Sql
             );
         }
+        for write in [
+            "INSERT INTO t (a) VALUES (?x) :y",
+            "UPDATE t SET a = b > :c",
+            "DELETE FROM t WHERE a = ?x",
+        ] {
+            assert_eq!(detect_mode(write), QueryMode::Sql, "{write}");
+        }
         assert_eq!(detect_mode("INSERTION INTO t"), QueryMode::Unknown);
         assert_eq!(
             detect_mode("/* note */ WITH t AS (SELECT 1) SELECT * FROM t"),
