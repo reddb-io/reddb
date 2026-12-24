@@ -663,7 +663,7 @@ pub(crate) use wal_archive_tap::{
     SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
 };
 mod mvcc_reclaim;
-pub(crate) use mvcc_reclaim::MvccReclaimCursor;
+pub(crate) use mvcc_reclaim::{MvccReclaimCursor, RECLAIM_DELETE_BATCH_MAX};
 pub(crate) mod count_index;
 mod native_helpers;
 mod recovery_xid;
