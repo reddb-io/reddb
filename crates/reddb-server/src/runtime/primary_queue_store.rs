@@ -569,6 +569,13 @@ impl PrimaryQueueStore {
         if let Some(plan) =
             hot.plan_fanout_ack_watermark(queue, group, acked_msg_ids, &prev_ins, &prev_del)
         {
+            #[cfg(test)]
+            if queue == "ev_pair" {
+                println!(
+                    "FANOUT_PLAN ack={acked_msg_ids:?} prior={} residual={:?} wm={:?} delete={:?} defer={:?}",
+                    previous.len(), plan.residual_acked_ids, plan.new_watermark, plan.delete_meta_eids, plan.deferred_delete_eids
+                );
+            }
             for eid in plan.delete_meta_eids {
                 rows.deletes.push((QUEUE_META_COLLECTION.to_string(), eid));
             }
@@ -6678,6 +6685,157 @@ mod tests {
                 .len();
             assert_eq!(seen, 21, "{kind} {durability}");
         }
+    }
+
+    fn check_final_fanout_pair(reverse: bool, together: bool) {
+        const Q: &str = "ev_pair";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("final-pair.rdb"));
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        for sql in [
+            "CREATE QUEUE ev_pair FANOUT LEASE_DURABILITY VOLATILE",
+            "QUEUE GROUP CREATE ev_pair g1",
+            "QUEUE GROUP CREATE ev_pair g_audit",
+            "QUEUE PUSH ev_pair BATCH ('first', 'second')",
+        ] {
+            rt.execute_query(sql).expect("setup");
+        }
+        let messages = |rt: &RedDBRuntime| {
+            PrimaryQueueStore::new(rt.clone())
+                .list_queue_messages(Q)
+                .into_iter()
+                .map(|m| (m.position, m.id.raw()))
+                .collect::<Vec<_>>()
+        };
+        let expected = messages(&rt);
+        assert_eq!(expected.len(), 2);
+        let read_both = |rt: &RedDBRuntime, group: &str| {
+            let response = rt
+                .execute_query(&format!(
+                    "QUEUE READ ev_pair GROUP {group} CONSUMER c1 COUNT 2"
+                ))
+                .expect("read both");
+            let records = &response.result.records;
+            assert_eq!(records.len(), 2);
+            for (i, payload) in ["first", "second"].into_iter().enumerate() {
+                assert_eq!(records[i].get("payload"), Some(&Value::text(payload)));
+                assert_eq!(
+                    records[i].get("message_id"),
+                    Some(&Value::text(expected[i].1.to_string()))
+                );
+                assert!(
+                    matches!(records[i].get("delivery_id"), Some(Value::Text(s)) if s.starts_with("vf_"))
+                );
+            }
+        };
+        read_both(&rt, "g1");
+        let i = usize::from(reverse);
+        let order = [expected[i].1, expected[1 - i].1];
+        let ack = |id: u64| {
+            let ps = PrimaryQueueStore::new(rt.clone());
+            move || ps.ack_volatile_fanout_batch(Q, "g1", &[id]).expect("ack")
+        };
+        let sizes = rt
+            .db()
+            .store()
+            .test_ordered_row_pair(together, ack(order[0]), ack(order[1]));
+        println!("FANOUT_PAIR reverse={reverse} together={together} messages={expected:?} order={order:?} sizes={sizes:?}");
+        let observe = |rt: &RedDBRuntime, stage: &str| {
+            let ps = PrimaryQueueStore::new(rt.clone());
+            let mut meta = Vec::new();
+            for kind in [KIND_ACKED_LC, KIND_PENDING_LC, KIND_GROUP_OFFSET_LC] {
+                let project = |rows: Vec<(EntityId, RowData)>| {
+                    let mut data = rows
+                        .into_iter()
+                        .map(|(id, row)| {
+                            (
+                                id.raw(),
+                                row_text(&row, "group"),
+                                row_u64(&row, "message_id"),
+                                row_u64(&row, "committed_position"),
+                                row_u64(&row, "committed_message_id"),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    data.sort_unstable();
+                    data
+                };
+                let scanned = project(
+                    crate::runtime::vcs_queue::metadata_rows(ps.store().as_ref(), |row| {
+                        row_text(row, "kind").as_deref() == Some(kind)
+                            && row_text(row, "queue").as_deref() == Some(Q)
+                    })
+                    .expect("metadata scan"),
+                );
+                let indexed =
+                    crate::runtime::queue_storage_index::subject_rows(rt, kind, Q, None, None)
+                        .expect("index lookup")
+                        .map(project);
+                println!("FANOUT_META reverse={reverse} together={together} stage={stage} kind={kind} scan={scanned:?} index={indexed:?}");
+                if let Some(indexed) = indexed {
+                    assert_eq!(indexed, scanned);
+                }
+                assert_eq!(project(ps.subject_rows(kind, Q, None, None)), scanned);
+                meta.push(scanned);
+            }
+            let wm = ps.group_offset_watermark(Q, "g1");
+            let pending = rt
+                .execute_query("QUEUE PENDING ev_pair GROUP g1")
+                .expect("pending")
+                .result
+                .records
+                .len();
+            let reread = rt
+                .execute_query("QUEUE READ ev_pair GROUP g1 CONSUMER probe COUNT 2")
+                .expect("reread")
+                .result
+                .records
+                .len();
+            let retained = messages(rt);
+            let len = rt.execute_query("QUEUE LEN ev_pair").expect("len");
+            println!("FANOUT_STATE reverse={reverse} together={together} stage={stage} wm={wm:?} pending={pending} reread={reread} retained={retained:?}");
+            assert_eq!(retained, expected);
+            assert_eq!(
+                len.result.records[0].get("len"),
+                Some(&Value::UnsignedInteger(2))
+            );
+            assert_eq!(wm, Some(expected[1]));
+            assert_eq!((pending, reread), (0, 0));
+            assert!(meta[1].is_empty());
+            meta
+        };
+        let live = observe(&rt, "live");
+        rt.flush().expect("flush");
+        drop(rt);
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let cold = observe(&reopened, "reopened");
+        read_both(&reopened, "g_audit");
+        println!("FANOUT_AUDIT reverse={reverse} together={together} reopened_payloads_and_ids=ok");
+        assert_eq!(sizes, if together { vec![2] } else { vec![1, 1] });
+        assert_eq!(live, cold);
+        let ps = PrimaryQueueStore::new(reopened);
+        assert!(ps.subject_rows(KIND_ACKED_LC, Q, None, None).is_empty());
+        assert!(live[0].is_empty());
+    }
+
+    #[test]
+    fn fanout_final_pair_forward_separate() {
+        check_final_fanout_pair(false, false);
+    }
+
+    #[test]
+    fn fanout_final_pair_reverse_separate() {
+        check_final_fanout_pair(true, false);
+    }
+
+    #[test]
+    fn fanout_final_pair_forward_grouped() {
+        check_final_fanout_pair(false, true);
+    }
+
+    #[test]
+    fn fanout_final_pair_reverse_grouped() {
+        check_final_fanout_pair(true, true);
     }
 
     #[test]
