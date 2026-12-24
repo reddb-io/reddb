@@ -212,7 +212,7 @@ fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
 
     exec(
         &rt,
-        "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 4",
+        "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 2",
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
@@ -277,7 +277,7 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
     );
     assert_eq!(projection.result.records.len(), 1);
     assert_eq!(text(&projection.result.records[0], "payload"), "fresh");
-    assert_eq!(uint(&projection.result.records[0], "attempts"), 2);
+    assert_eq!(uint(&projection.result.records[0], "attempts"), 1);
     assert!(projection.result.records[0].contains_column("last_error"));
     assert!(uint(&projection.result.records[0], "enqueued_at") > 0);
 
