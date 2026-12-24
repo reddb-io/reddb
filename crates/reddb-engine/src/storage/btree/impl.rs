@@ -485,53 +485,101 @@ impl<P: PageStore> BTree<P> {
         Ok(())
     }
 
-    /// Insert keys given in ascending order, wherever in the tree they belong.
+    /// Remove keys and add others, each list in ascending order, wherever in
+    /// the tree they belong. Returns false at the first missing key, after
+    /// every change below it.
     ///
-    /// Walks to a leaf once, puts into it every following key that belongs
-    /// there and fits, and writes it once. `insert` walks from the root and
-    /// rewrites the leaf for each key, and `bulk_insert_sorted` batches only
-    /// keys past the end of a leaf. A key that does not fit, or whose value
+    /// Walks to a leaf once, makes every change that belongs there and writes
+    /// it once. An entry that changes its value or its row leaves and joins
+    /// the same leaf, or one nearby. A key that does not fit, or whose value
     /// leaves the leaf, takes the single-key path, which splits.
-    pub fn insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
+    pub fn change_sorted(
+        &self,
+        removed: &[&[u8]],
+        added: &[(Vec<u8>, Vec<u8>)],
+    ) -> BTreeResult<bool> {
         let _writer = self.writer.lock();
-        for (key, _) in items {
-            if key.len() > MAX_KEY_SIZE {
-                return Err(BTreeError::KeyTooLarge(key.len()));
-            }
+        if let Some((key, _)) = added.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
+            return Err(BTreeError::KeyTooLarge(key.len()));
         }
-        let mut next = 0;
-        while next < items.len() {
-            let (key, value) = &items[next];
+        // The next key of the two lists, and whether it is to be removed.
+        let next = |gone: usize, new: usize| match (removed.get(gone), added.get(new)) {
+            (Some(old), Some((key, _))) if key.as_slice() < *old => Some((key.as_slice(), false)),
+            (Some(old), _) => Some((*old, true)),
+            (None, Some((key, _))) => Some((key.as_slice(), false)),
+            (None, None) => None,
+        };
+        let (mut gone, mut new) = (0, 0);
+        while let Some((key, removing)) = next(gone, new) {
             let root_id = self.root_page_id();
             if root_id == 0 {
-                self.insert(key, value)?;
-                next += 1;
+                if removing {
+                    return Ok(false);
+                }
+                self.insert(key, &added[new].1)?;
+                new += 1;
                 continue;
             }
-            let (leaf_id, mut page, path) = self.find_leaf_for_write(root_id, key)?;
-            let upper = self.leaf_ceiling(leaf_id, &page, &path)?;
-            let mut placed = 0;
-            for (key, value) in &items[next..] {
-                if upper.as_ref().is_some_and(|bound| key >= bound) {
-                    break;
-                }
-                let Some(stored) = value_layout::encode_inline_without_pages(value)? else {
-                    break;
-                };
-                if !place_in_leaf(&mut page, key, &stored)? {
-                    break;
-                }
-                placed += 1;
-            }
-            if placed == 0 {
-                self.insert(key, value)?;
-                next += 1;
+            let (leaf_id, mut leaf, path) = self.find_leaf_for_write(root_id, key)?;
+            let ceiling = if new < added.len() {
+                self.leaf_ceiling(leaf_id, &leaf, &path)?
             } else {
-                self.write_batch_leaf(leaf_id, page)?;
-                next += placed;
+                None
+            };
+            let minimum = if leaf_id == root_id {
+                0
+            } else {
+                leaf_min_bytes()
+            };
+            let mut used = leaf_used_bytes(&leaf)?;
+            let mut first_key_kept = true;
+            let before = (gone, new);
+            while let Some((key, removing)) = next(gone, new) {
+                if removing {
+                    let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
+                        break;
+                    };
+                    let (key, stored) = read_leaf_cell_borrowed(&leaf, index)?;
+                    used -= 6 + key.len() + stored.len();
+                    self.free_chain_if_pointer(stored)?;
+                    delete_from_leaf(&mut leaf, index)?;
+                    first_key_kept &= index > 0;
+                    gone += 1;
+                    // When this delete needs a borrow or merge, revisit the
+                    // tree before acting on any subsequent key.
+                    if used < minimum {
+                        break;
+                    }
+                } else {
+                    if ceiling.as_deref().is_some_and(|bound| key >= bound) {
+                        break;
+                    }
+                    let Some(stored) = value_layout::encode_inline_without_pages(&added[new].1)?
+                    else {
+                        break;
+                    };
+                    if !place_in_leaf(&mut leaf, key, &stored)? {
+                        break;
+                    }
+                    used += 6 + key.len() + stored.len();
+                    new += 1;
+                }
+            }
+            if gone > before.0 {
+                self.finish_leaf_delete(leaf, root_id, path, first_key_kept)?;
+            } else if new > before.1 {
+                self.write_batch_leaf(leaf_id, leaf)?;
+            } else if removing {
+                if !self.delete(key)? {
+                    return Ok(false);
+                }
+                gone += 1;
+            } else {
+                self.insert(key, &added[new].1)?;
+                new += 1;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Bulk insert for sorted key-value pairs.
@@ -792,57 +840,6 @@ impl<P: PageStore> BTree<P> {
             }
         }
         Ok(false)
-    }
-
-    /// Remove sorted posting keys, writing each modified leaf once until it
-    /// needs rebalancing. Returns false at the first missing key, after having
-    /// removed its predecessors. Nonempty values use ordinary deletion.
-    pub fn delete_sorted_postings(&self, keys: &[&[u8]]) -> BTreeResult<bool> {
-        let _writer = self.writer.lock();
-        let inline_empty = reddb_file::encode_btree_inline_raw(&[]);
-        let mut next = 0;
-        while let Some(key) = keys.get(next) {
-            let root_id = self.root_page_id();
-            if root_id == 0 {
-                return Ok(false);
-            }
-            let (leaf_id, mut leaf, path) = self.find_leaf_for_write(root_id, key)?;
-            let minimum = if leaf_id == root_id {
-                0
-            } else {
-                leaf_min_bytes()
-            };
-            let mut used = leaf_used_bytes(&leaf)?;
-            let mut first_key_kept = true;
-            let start = next;
-            for key in &keys[start..] {
-                let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
-                    break;
-                };
-                let (key_bytes, stored) = read_leaf_cell_borrowed(&leaf, index)?;
-                if stored != inline_empty.as_slice() {
-                    break;
-                }
-                // When this delete needs a borrow or merge, revisit the tree
-                // before acting on any subsequent key.
-                used -= 2 + 4 + key_bytes.len() + stored.len();
-                delete_from_leaf(&mut leaf, index)?;
-                first_key_kept &= index > 0;
-                next += 1;
-                if used < minimum {
-                    break;
-                }
-            }
-            if next != start {
-                self.finish_leaf_delete(leaf, root_id, path, first_key_kept)?;
-            } else {
-                if !self.delete(key)? {
-                    return Ok(false);
-                }
-                next += 1;
-            }
-        }
-        Ok(true)
     }
 
     fn finish_leaf_delete(
