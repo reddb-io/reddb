@@ -461,7 +461,7 @@ fn join_aggregate_argument(
                     filter,
                 })
             }
-            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT", [argument]) => {
+            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT" | "MIN" | "MAX", [argument]) => {
                 let expression = expression
                     .cloned()
                     .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
@@ -476,7 +476,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), MIN or MAX of an expression, and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
@@ -896,13 +896,27 @@ fn aggregate_join_records(
         .filter(|slot| matches!(slot, ProjSlot::SumDistinct(_)))
         .count();
     let sum_distinct_offset = numeric_slots + count_slots;
+    let min_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::Min(_)))
+        .count();
+    let max_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::Max(_)))
+        .count();
+    let min_offset = sum_distinct_offset + sum_distinct_slots;
+    let max_offset = min_offset + min_slots;
     let sensitivity_index = |slot: &ProjSlot| match *slot {
         ProjSlot::SumCount(index) => Some(index),
         ProjSlot::CountOnly(index) => Some(numeric_slots + index),
         ProjSlot::SumDistinct(index) => Some(sum_distinct_offset + index),
+        ProjSlot::Min(index) => Some(min_offset + index),
+        ProjSlot::Max(index) => Some(max_offset + index),
         _ => None,
     };
-    let mut sensitive = vec![false; sum_distinct_offset + sum_distinct_slots];
+    let mut sensitive = vec![false; max_offset + max_slots];
     for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
         if let Some(index) = sensitivity_index(slot) {
             for argument in input.expressions() {
@@ -1055,6 +1069,14 @@ fn aggregate_join_records(
                     } else if func == "SUM_DISTINCT" {
                         if let Some(index) = plan.sum_distinct_slot(args) {
                             sensitive = group.sensitive[sum_distinct_offset + index];
+                        }
+                    } else if func == "MIN" {
+                        if let Some(index) = plan.min_slot(args) {
+                            sensitive = group.sensitive[min_offset + index];
+                        }
+                    } else if func == "MAX" {
+                        if let Some(index) = plan.max_slot(args) {
+                            sensitive = group.sensitive[max_offset + index];
                         }
                     } else if let Some(index) = plan.sum_count_slot(args) {
                         if let Some(total) = group.integer_sums[index] {

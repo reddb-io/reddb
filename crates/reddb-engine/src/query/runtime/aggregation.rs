@@ -789,6 +789,14 @@ impl CompiledAggPlan {
             &aggregate_storage_key(arguments),
         )
     }
+
+    pub fn min_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Min, &aggregate_storage_key(arguments))
+    }
+
+    pub fn max_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Max, &aggregate_storage_key(arguments))
+    }
 }
 
 /// Vec-indexed replacement for the old HashMap-based `AggState`.
