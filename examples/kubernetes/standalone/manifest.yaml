@@ -3,7 +3,9 @@
 #   kubectl create namespace reddb-standalone
 #   kubectl -n reddb-standalone create secret generic reddb-auth \
 #     --from-literal=username=admin \
-#     --from-literal=password="$(openssl rand -base64 24)"
+#     --from-literal=password="$(openssl rand -base64 24)" \
+#     --from-literal=vault-passphrase="$(openssl rand -base64 32)"
+# Back up vault-passphrase: every restart needs the same value.
 ---
 apiVersion: v1
 kind: Namespace
@@ -139,7 +141,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: reddb
-          image: ghcr.io/reddb-io/reddb:1.62.20
+          image: ghcr.io/reddb-io/reddb:1.62.24
           imagePullPolicy: IfNotPresent
           args:
             - server

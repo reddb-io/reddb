@@ -129,7 +129,7 @@ which setups support an online backup.
 ### Trigger an online backup
 
 This only works for a database in a single file, without a vault, and with a
-remote store. The official builds have no S3.
+remote store. The official builds have no S3. Make it while no updates are running.
 
 ```bash
 curl -X POST http://<host>:<port>/admin/backup \
