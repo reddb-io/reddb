@@ -23,6 +23,7 @@ use crate::storage::queue::lifecycle::{
 #[cfg(test)]
 use crate::storage::unified::entity::QueueMessageData;
 use crate::storage::unified::entity::RowData;
+use crate::storage::unified::store::RowPublication;
 use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity, UnifiedStore};
 use reddb_types::Value;
 
@@ -242,6 +243,37 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
+    fn publish_ack<T: Send + 'static>(
+        &self,
+        fanout: bool,
+        prepare: impl FnOnce(&Self, &UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T)>
+            + Send
+            + 'static,
+    ) -> std::result::Result<Result<(T, QueueMetaCdcChanges)>, crate::storage::StoreError> {
+        let adapter = Self::new(self.runtime.clone());
+        let (mut outcome, omitted) = self.store().prepare_and_publish_compacting(
+            fanout.then_some(QUEUE_META_COLLECTION),
+            move |store, previous| match prepare(&adapter, store, previous) {
+                Ok((rows, value)) => {
+                    let changes = adapter.capture_meta_cdc(&rows);
+                    Ok((rows, Ok((value, changes))))
+                }
+                Err(error) => Ok((RowPublication::default(), Err(error))),
+            },
+        )?;
+        // Waiting writers can resume in either order. Never send an insert
+        // after a peer has already sent its matching delete.
+        if let (Ok((_, changes)), Some(ids)) = (&mut outcome, omitted) {
+            changes
+                .inserted
+                .retain(|row| !ids.contains(&(QUEUE_META_COLLECTION, row.id)));
+            changes
+                .deleted
+                .retain(|id| !ids.contains(&(QUEUE_META_COLLECTION, *id)));
+        }
+        Ok(outcome)
+    }
+
     /// Validate the entire ACK set before retiring any message. The publication
     /// fence protects preimages and keeps all removals in one durable WAL batch.
     pub(crate) fn ack_many(
@@ -264,19 +296,9 @@ impl PrimaryQueueStore {
             }
             return Ok(());
         }
-        let adapter = Self::new(self.runtime.clone());
         let delivery_ids = delivery_ids.to_vec();
-        let published = store.prepare_and_publish_rows(move |_, previous| {
-            match adapter.prepare_ack_rows(&delivery_ids, fanout, previous) {
-                Ok((rows, pending)) => {
-                    let meta_cdc = adapter.capture_meta_cdc(&rows);
-                    Ok((rows, Ok((pending, meta_cdc))))
-                }
-                Err(error) => Ok((
-                    crate::storage::unified::store::RowPublication::default(),
-                    Err(error),
-                )),
-            }
+        let published = self.publish_ack(fanout, move |adapter, _, previous| {
+            adapter.prepare_ack_rows(&delivery_ids, fanout, previous)
         });
         let (pending, meta_cdc) = match published {
             Ok(Ok(result)) => result,
@@ -347,28 +369,18 @@ impl PrimaryQueueStore {
             self.runtime.queue_hot_index().invalidate_queue(queue);
             return res;
         }
-        let adapter = Self::new(self.runtime.clone());
         let queue_owned = queue.to_string();
         let group_owned = group.to_string();
         let ids_owned = message_ids.to_vec();
-        let published = store.prepare_and_publish_rows(move |store, previous| {
-            match adapter.prepare_ack_rows_by_keys(
+        let published = self.publish_ack(fanout, move |adapter, store, previous| {
+            adapter.prepare_ack_rows_by_keys(
                 store,
                 &queue_owned,
                 &group_owned,
                 &ids_owned,
                 fanout,
                 previous,
-            ) {
-                Ok((rows, acked)) => {
-                    let meta_cdc = adapter.capture_meta_cdc(&rows);
-                    Ok((rows, Ok((acked, meta_cdc))))
-                }
-                Err(error) => Ok((
-                    crate::storage::unified::store::RowPublication::default(),
-                    Err(error),
-                )),
-            }
+            )
         });
         let (acked, meta_cdc) = match published {
             Ok(Ok(result)) => result,
@@ -522,23 +534,13 @@ impl PrimaryQueueStore {
         Ok((rows, acked_ids))
     }
 
-    fn collect_previous_meta_eids(
+    fn previous_meta_deletes(
         previous: &[crate::storage::unified::store::RowPublication],
-    ) -> (
-        std::collections::HashSet<EntityId>,
-        std::collections::HashSet<EntityId>,
-    ) {
-        let mut inserted = std::collections::HashSet::new();
+    ) -> std::collections::HashSet<EntityId> {
         let mut deleted = std::collections::HashSet::new();
         for plan in previous {
-            for (col, entity, _) in &plan.inserts {
-                if col == QUEUE_META_COLLECTION {
-                    inserted.insert(entity.id);
-                }
-            }
             for (col, entity, _) in &plan.replacements {
                 if col == QUEUE_META_COLLECTION {
-                    inserted.insert(entity.id);
                     deleted.insert(entity.id);
                 }
             }
@@ -548,7 +550,7 @@ impl PrimaryQueueStore {
                 }
             }
         }
-        (inserted, deleted)
+        deleted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,10 +567,8 @@ impl PrimaryQueueStore {
         let hot = self.runtime.queue_hot_index();
         self.ensure_ready_seeded(queue);
         self.ensure_pending_seeded(queue);
-        let (prev_ins, prev_del) = Self::collect_previous_meta_eids(previous);
-        if let Some(plan) =
-            hot.plan_fanout_ack_watermark(queue, group, acked_msg_ids, &prev_ins, &prev_del)
-        {
+        let prev_del = Self::previous_meta_deletes(previous);
+        if let Some(plan) = hot.plan_fanout_ack_watermark(queue, group, acked_msg_ids, &prev_del) {
             for eid in plan.delete_meta_eids {
                 rows.deletes.push((QUEUE_META_COLLECTION.to_string(), eid));
             }
@@ -602,7 +602,6 @@ impl PrimaryQueueStore {
                 removed_deliveries,
                 new_watermark: plan.new_watermark,
                 new_watermark_eid,
-                deferred_delete_eids: plan.deferred_delete_eids,
                 absorbed_acked_ids: plan.absorbed_acked_ids,
                 residual_acked,
             }
@@ -637,7 +636,6 @@ impl PrimaryQueueStore {
                 removed_deliveries,
                 new_watermark,
                 new_watermark_eid,
-                deferred_delete_eids,
                 absorbed_acked_ids,
                 residual_acked,
             } => {
@@ -647,7 +645,6 @@ impl PrimaryQueueStore {
                     &removed_deliveries,
                     new_watermark,
                     new_watermark_eid,
-                    &deferred_delete_eids,
                     &absorbed_acked_ids,
                     &residual_acked,
                 );
@@ -662,7 +659,6 @@ impl PrimaryQueueStore {
                     &removed_deliveries,
                     None,
                     None,
-                    &[],
                     &[],
                     &residual_acked,
                 );
@@ -1210,11 +1206,10 @@ impl PrimaryQueueStore {
                 )));
             }
         }
-        let adapter = Self::new(self.runtime.clone());
         let queue_owned = queue.to_string();
         let group_owned = group.to_string();
         let ids_owned = message_ids.to_vec();
-        let published = store.prepare_and_publish_rows(move |store, previous| {
+        let published = self.publish_ack(true, move |adapter, store, previous| {
             let mut rows = crate::storage::unified::store::RowPublication::default();
             let plan = adapter.plan_and_emit_fanout_ack_rows(
                 store,
@@ -1226,19 +1221,15 @@ impl PrimaryQueueStore {
                 &mut rows,
             );
             if Self::deletes_overlap_previous(&rows.deletes, previous) {
-                return Ok((
-                    crate::storage::unified::store::RowPublication::default(),
-                    Err(QueueStoreError::UnknownDelivery(
-                        "delivery already acknowledged in this publication".into(),
-                    )),
+                return Err(QueueStoreError::UnknownDelivery(
+                    "delivery already acknowledged in this publication".into(),
                 ));
             }
             adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
-            let meta_cdc = adapter.capture_meta_cdc(&rows);
-            Ok((rows, Ok(meta_cdc)))
+            Ok((rows, ()))
         });
         match published {
-            Ok(Ok(meta_cdc)) => {
+            Ok(Ok(((), meta_cdc))) => {
                 volatile.fanout_commit_ack_by_keys(queue, group, message_ids);
                 self.emit_meta_cdc(&meta_cdc)
             }
@@ -3014,7 +3005,6 @@ enum FanoutHotApply {
         removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
         new_watermark: Option<(u64, MessageId)>,
         new_watermark_eid: Option<EntityId>,
-        deferred_delete_eids: Vec<EntityId>,
         absorbed_acked_ids: Vec<MessageId>,
         residual_acked: Vec<(MessageId, EntityId)>,
     },
@@ -6677,6 +6667,107 @@ mod tests {
                 .records
                 .len();
             assert_eq!(seen, 21, "{kind} {durability}");
+        }
+    }
+
+    #[test]
+    fn fanout_ack_pairs_retain_only_the_latest_offset_across_reopen() {
+        const Q: &str = "events";
+        for together in [false, true] {
+            for reverse in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let options = RedDBOptions::persistent(dir.path().join("events.rdb"));
+                let mut rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                rt.execute_query("CREATE QUEUE events FANOUT LEASE_DURABILITY VOLATILE")
+                    .unwrap();
+                for group in ["g1", "audit"] {
+                    rt.execute_query(&format!("QUEUE GROUP CREATE events {group}"))
+                        .unwrap();
+                }
+                let read = |rt: &RedDBRuntime, group: &str, start: usize, ids: &[u64]| {
+                    let result = rt
+                        .execute_query(&format!(
+                            "QUEUE READ events GROUP {group} CONSUMER c1 COUNT {}",
+                            ids.len()
+                        ))
+                        .unwrap();
+                    assert_eq!(result.result.records.len(), ids.len());
+                    for (i, (row, id)) in result.result.records.iter().zip(ids).enumerate() {
+                        assert_eq!(row.get("message_id"), Some(&Value::text(id.to_string())));
+                        assert_eq!(
+                            row.get("payload"),
+                            Some(&Value::text(format!("m{}", start + i)))
+                        );
+                        assert!(
+                            matches!(row.get("delivery_id"), Some(Value::Text(s)) if s.starts_with("vf_"))
+                        );
+                    }
+                };
+                let mut ids = Vec::new();
+                for start in [0, 2] {
+                    rt.execute_query(&format!(
+                        "QUEUE PUSH events BATCH ('m{start}', 'm{}')",
+                        start + 1
+                    ))
+                    .unwrap();
+                    let messages = PrimaryQueueStore::new(rt.clone()).list_queue_messages(Q);
+                    assert_eq!(messages.len(), start + 2);
+                    let last = &messages[start + 1];
+                    let watermark = (last.position, last.id.raw());
+                    ids.extend(messages[start..].iter().map(|m| m.id.raw()));
+                    read(&rt, "g1", start, &ids[start..]);
+                    let ack = |id: u64| {
+                        let ps = PrimaryQueueStore::new(rt.clone());
+                        move || ps.ack_volatile_fanout_batch(Q, "g1", &[id]).unwrap()
+                    };
+                    let i = usize::from(reverse);
+                    let sizes = rt.db().store().test_ordered_row_pair(
+                        together,
+                        ack(ids[start + i]),
+                        ack(ids[start + 1 - i]),
+                    );
+                    assert_eq!(sizes, if together { vec![2] } else { vec![1, 1] });
+                    let check = |rt: &RedDBRuntime| {
+                        let ps = PrimaryQueueStore::new(rt.clone());
+                        assert_eq!(ps.group_offset_watermark(Q, "g1"), Some(watermark));
+                        let meta =
+                            crate::runtime::vcs_queue::metadata_rows(ps.store().as_ref(), |row| {
+                                row_text(row, "queue").as_deref() == Some(Q)
+                                    && row_text(row, "group").as_deref() == Some("g1")
+                                    && matches!(
+                                        row_text(row, "kind").as_deref(),
+                                        Some(
+                                            KIND_ACKED_LC | KIND_GROUP_OFFSET_LC | KIND_PENDING_LC
+                                        )
+                                    )
+                            })
+                            .unwrap();
+                        assert_eq!(
+                            meta.len(),
+                            1,
+                            "reverse={reverse} together={together} start={start}"
+                        );
+                        assert_eq!(
+                            row_text(&meta[0].1, "kind").as_deref(),
+                            Some(KIND_GROUP_OFFSET_LC)
+                        );
+                        for sql in [
+                            "QUEUE PENDING events GROUP g1",
+                            "QUEUE READ events GROUP g1 CONSUMER probe COUNT 2",
+                        ] {
+                            assert!(rt.execute_query(sql).unwrap().result.records.is_empty());
+                        }
+                        rt.queue_hot_index().assert_no_cached_ack_ids(Q);
+                        meta[0].0
+                    };
+                    let offset_id = check(&rt);
+                    rt.flush().unwrap();
+                    drop(rt);
+                    rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                    assert_eq!(check(&rt), offset_id);
+                }
+                read(&rt, "audit", 0, &ids);
+            }
         }
     }
 

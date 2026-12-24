@@ -70,8 +70,7 @@ struct ReadyOrderCache {
 pub(crate) struct HotGroupOffset {
     /// Highest contiguous committed `(position, message_id)` for this group.
     pub watermark: Option<(u64, MessageId)>,
-    /// Durable `queue_group_offset_lc` (plus any deferred-delete absorbed
-    /// `queue_acked_lc`) entity IDs to delete on the next watermark advance.
+    /// Offset rows and any covered ACKs recovered from older stores.
     pub entity_ids: Vec<EntityId>,
 }
 
@@ -83,9 +82,6 @@ pub(crate) struct FanoutAckWatermarkPlan {
     /// Superseded `queue_group_offset_lc` + absorbed `queue_acked_lc` rows
     /// eligible for immediate deletion in this publication.
     pub delete_meta_eids: Vec<EntityId>,
-    /// Superseded/absorbed meta rows that were inserted earlier inside the same
-    /// coalesced publication and must be deleted on the next advance instead.
-    pub deferred_delete_eids: Vec<EntityId>,
     /// Out-of-order acked IDs strictly above `new_watermark` that require
     /// temporary `queue_acked_lc` rows until the gap closes.
     pub residual_acked_ids: Vec<MessageId>,
@@ -199,6 +195,20 @@ impl PendingMetaCache {
         out
     }
 
+    // The same message can have a live ACK in another group or legacy metadata.
+    fn forget_extra(
+        extra: &mut HashMap<MessageId, Vec<EntityId>>,
+        mid: MessageId,
+        removed: &[EntityId],
+    ) {
+        if let Some(ids) = extra.get_mut(&mid) {
+            ids.retain(|eid| !removed.contains(eid));
+            if ids.is_empty() {
+                extra.remove(&mid);
+            }
+        }
+    }
+
     fn remove_all_for_message(&mut self, message_id: MessageId) {
         let deliveries: Vec<DeliveryId> = self
             .by_delivery
@@ -261,6 +271,35 @@ struct QueueHotState {
     /// that has not yet completed `record_pushed`. Prevents Fanout reads and
     /// O(1) watermark advances from racing ahead of an earlier concurrent push.
     pending_pushes: BTreeMap<u64, u32>,
+}
+
+impl QueueHotState {
+    // Older stores can contain ACKs already covered by an offset. Identify
+    // them only when both caches are seeded, in either order. Unknown positions
+    // and real gaps must remain ACKs. The next advance does the durable cleanup.
+    fn recover_covered_acks(&mut self) {
+        let (Some(ready), Some(pending)) = (&self.ready, &mut self.pending) else {
+            return;
+        };
+        for (group, acked) in &mut pending.acked_by_group {
+            let Some(offset) = pending.group_offsets.get_mut(group) else {
+                continue;
+            };
+            let Some(wm) = offset.watermark else { continue };
+            acked.retain(|&mid, ids| {
+                if ready
+                    .id_to_pos
+                    .get(&mid)
+                    .is_some_and(|&pos| (pos, mid) <= wm)
+                {
+                    offset.entity_ids.extend_from_slice(ids);
+                    PendingMetaCache::forget_extra(&mut pending.extra_meta_by_msg, mid, ids);
+                    return false;
+                }
+                true
+            });
+        }
+    }
 }
 
 /// RAII guard holding an in-flight push's lowest reserved position in
@@ -627,13 +666,15 @@ impl QueueHotIndex {
             entries.insert((pos, id), ());
             id_to_pos.insert(id, pos);
         }
-        slot.lock().ready = Some(ReadyOrderCache {
+        let mut state = slot.lock();
+        state.ready = Some(ReadyOrderCache {
             entries,
             id_to_pos,
             complete: is_complete,
             has_delayed,
             has_ordering_keys,
         });
+        state.recover_covered_acks();
     }
 
     /// Remove a message ID that was found missing/acked in authoritative store.
@@ -651,6 +692,15 @@ impl QueueHotIndex {
     // ------------------------------------------------------------------
     // Pending Metadata Index (O(1) expired check, O(batch) read & ACK)
     // ------------------------------------------------------------------
+
+    #[cfg(test)]
+    pub(crate) fn assert_no_cached_ack_ids(&self, queue: &str) {
+        let slot = self.slot(queue);
+        let state = slot.lock();
+        let cache = state.pending.as_ref().expect("seeded metadata");
+        assert!(cache.acked_by_group.values().all(HashMap::is_empty));
+        assert!(cache.extra_meta_by_msg.is_empty());
+    }
 
     pub(crate) fn is_pending_seeded(&self, queue: &str) -> bool {
         self.queues
@@ -695,7 +745,9 @@ impl QueueHotIndex {
             cache.extra_meta_by_msg.entry(msg_id).or_default().push(eid);
         }
         cache.has_legacy_pending = seed.has_legacy_pending;
-        slot.lock().pending = Some(cache);
+        let mut state = slot.lock();
+        state.pending = Some(cache);
+        state.recover_covered_acks();
     }
 
     pub(crate) fn has_legacy_pending(&self, queue: &str) -> bool {
@@ -986,7 +1038,6 @@ impl QueueHotIndex {
         queue: &str,
         group: &str,
         acked_msg_ids: &[MessageId],
-        previous_inserted_eids: &HashSet<EntityId>,
         previous_deleted_eids: &HashSet<EntityId>,
     ) -> Option<FanoutAckWatermarkPlan> {
         let slot = self.queues.read().get(queue).cloned()?;
@@ -1051,7 +1102,6 @@ impl QueueHotIndex {
         }
 
         let mut delete_meta_eids = Vec::new();
-        let mut deferred_delete_eids = Vec::new();
         if advanced_wm.is_some() {
             let mut candidates = Vec::new();
             if let Some(offset) = cur_offset {
@@ -1070,18 +1120,13 @@ impl QueueHotIndex {
                 if previous_deleted_eids.contains(&eid) {
                     continue;
                 }
-                if previous_inserted_eids.contains(&eid) {
-                    deferred_delete_eids.push(eid);
-                } else {
-                    delete_meta_eids.push(eid);
-                }
+                delete_meta_eids.push(eid);
             }
         }
 
         Some(FanoutAckWatermarkPlan {
             new_watermark: advanced_wm,
             delete_meta_eids,
-            deferred_delete_eids,
             residual_acked_ids,
             absorbed_acked_ids: absorbed_old,
         })
@@ -1096,7 +1141,6 @@ impl QueueHotIndex {
         removed_deliveries: &[HotPendingEntry],
         new_watermark: Option<(u64, MessageId)>,
         new_watermark_eid: Option<EntityId>,
-        deferred_delete_eids: &[EntityId],
         absorbed_acked_ids: &[MessageId],
         residual_acked: &[(MessageId, EntityId)],
     ) {
@@ -1116,7 +1160,13 @@ impl QueueHotIndex {
         if !absorbed_acked_ids.is_empty() {
             if let Some(acked_map) = pending.acked_by_group.get_mut(group) {
                 for &mid in absorbed_acked_ids {
-                    acked_map.remove(&mid);
+                    if let Some(absorbed) = acked_map.remove(&mid) {
+                        PendingMetaCache::forget_extra(
+                            &mut pending.extra_meta_by_msg,
+                            mid,
+                            &absorbed,
+                        );
+                    }
                 }
                 if acked_map.is_empty() {
                     pending.acked_by_group.remove(group);
@@ -1134,10 +1184,7 @@ impl QueueHotIndex {
             pending.extra_meta_by_msg.entry(mid).or_default().push(eid);
         }
         if let Some(wm) = new_watermark {
-            let mut entity_ids = deferred_delete_eids.to_vec();
-            if let Some(eid) = new_watermark_eid {
-                entity_ids.push(eid);
-            }
+            let entity_ids = new_watermark_eid.into_iter().collect();
             pending.group_offsets.insert(
                 group.to_string(),
                 HotGroupOffset {
@@ -1174,7 +1221,11 @@ impl QueueHotIndex {
             let _ = pending.remove_by_delivery(&did);
         }
         pending.attempts_by_key.retain(|(g, _), _| g != group);
-        pending.acked_by_group.remove(group);
+        if let Some(acked) = pending.acked_by_group.remove(group) {
+            for (mid, ids) in acked {
+                PendingMetaCache::forget_extra(&mut pending.extra_meta_by_msg, mid, &ids);
+            }
+        }
         match new_watermark {
             Some(wm) => {
                 pending.group_offsets.insert(
@@ -1258,6 +1309,67 @@ mod tests {
             consumer: "c1".to_string(),
             lock_deadline_ns: deadline,
             attempts: Some(1),
+        }
+    }
+
+    #[test]
+    fn fanout_cleanup_after_reopen_keeps_real_gaps_and_other_groups() {
+        let eid = EntityId::new;
+        for ready_first in [false, true] {
+            let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
+            // IDs are deliberately out of position order. 80 is already covered,
+            // 10 is beyond a real gap, and 30 is outside the cached prefix.
+            let ready = || {
+                hot.seed_ready(
+                    "q",
+                    vec![(80, 1), (70, 2), (20, 3), (10, 4)],
+                    false,
+                    false,
+                    false,
+                )
+            };
+            if ready_first {
+                ready();
+            }
+            hot.seed_pending(
+                "q",
+                PendingSeed {
+                    group_offsets: vec![("a".into(), 2, 70, eid(100))],
+                    acked_by_group: vec![
+                        ("a".into(), 80, eid(101)),
+                        ("a".into(), 10, eid(102)),
+                        ("b".into(), 80, eid(103)),
+                        ("a".into(), 30, eid(104)),
+                    ],
+                    extra_meta: vec![(10, eid(105))],
+                    ..Default::default()
+                },
+            );
+            if !ready_first {
+                ready();
+            }
+            let plan = hot
+                .plan_fanout_ack_watermark("q", "a", &[20], &HashSet::new())
+                .unwrap();
+            assert_eq!(plan.new_watermark, Some((4, 10)));
+            assert_eq!(plan.delete_meta_eids, vec![eid(100), eid(101), eid(102)]);
+            assert!(plan.residual_acked_ids.is_empty());
+            hot.apply_fanout_watermark_ack(
+                "q",
+                "a",
+                &[],
+                plan.new_watermark,
+                Some(eid(106)),
+                &plan.absorbed_acked_ids,
+                &[],
+            );
+            let slot = hot.slot("q");
+            let state = slot.lock();
+            let pending = state.pending.as_ref().unwrap();
+            assert_eq!(pending.acked_by_group["b"][&80], vec![eid(103)]);
+            assert_eq!(pending.acked_by_group["a"][&30], vec![eid(104)]);
+            assert_eq!(pending.extra_meta_by_msg[&80], vec![eid(103)]);
+            assert_eq!(pending.extra_meta_by_msg[&10], vec![eid(105)]);
         }
     }
 

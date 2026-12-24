@@ -31,11 +31,70 @@ struct Request {
     prepare: RowPreparation,
     bytes: u64,
     result: PublicationResult,
+    compact: Option<&'static str>,
     #[cfg(test)]
     enqueued_at: Option<std::time::Instant>,
 }
 
-type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
+type RowKeys = std::collections::HashSet<(&'static str, EntityId)>;
+type Omitted = Option<Arc<RowKeys>>;
+type PublicationResult = Arc<parking_lot::Mutex<Option<Result<Omitted, String>>>>;
+type Participant = (PublicationResult, Option<&'static str>);
+
+// Only callers that allocate fresh IDs and own the corresponding change
+// records opt in. Never infer dependencies from a replacement or an auto ID.
+#[derive(Default)]
+struct RowCompaction {
+    inserted: RowKeys,
+    omitted: RowKeys,
+    complete: Vec<PublicationResult>,
+}
+
+impl RowCompaction {
+    // Size checks can split a prepared batch. Fold only within the actual
+    // publication. Across a split the later delete needs its disk preimage.
+    fn fold(
+        &self,
+        rows: &mut [RowPublication],
+        participants: &[Participant],
+    ) -> (RowKeys, RowKeys) {
+        let mut inserted = RowKeys::new();
+        let mut deleted = RowKeys::new();
+        for (row, (_, collection)) in rows.iter_mut().zip(participants) {
+            let Some(collection) = *collection else {
+                continue;
+            };
+            // Only an earlier writer can own the preimage being retired.
+            row.deletes.retain(|(name, id)| {
+                if name != collection {
+                    return true;
+                }
+                let key = (collection, *id);
+                let local = inserted.contains(&key);
+                if local || self.inserted.contains(&key) {
+                    deleted.insert(key);
+                }
+                !local
+            });
+            for (name, entity, _) in &row.inserts {
+                if name == collection && entity.id.raw() != 0 {
+                    inserted.insert((collection, entity.id));
+                }
+            }
+        }
+        if !deleted.is_empty() {
+            for (row, (_, collection)) in rows.iter_mut().zip(participants) {
+                let Some(collection) = *collection else {
+                    continue;
+                };
+                row.inserts.retain(|(name, entity, _)| {
+                    name != collection || !deleted.contains(&(collection, entity.id))
+                });
+            }
+        }
+        (inserted, deleted)
+    }
+}
 
 // Preparation is read-only and runs under the publication fence. Earlier plans
 // have not mutated the store yet; a planner must account for their reservations.
@@ -61,6 +120,8 @@ pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
     counter_generations: [CachePaddedAtomicU64; 32],
+    #[cfg(test)]
+    test_group_sizes: parking_lot::Mutex<Option<Vec<usize>>>,
 }
 
 impl UnifiedStore {
@@ -129,7 +190,8 @@ impl UnifiedStore {
             return self.publish_row_group(vec![rows]);
         }
         let bytes = self.row_publication_bytes(&rows)?;
-        self.enqueue_row_preparation(Box::new(move |_, _| Ok(rows)), bytes)
+        self.enqueue_row_preparation(Box::new(move |_, _| Ok(rows)), bytes, None)
+            .map(|_| ())
     }
 
     /// Prepare independent rows under the checkpoint fence and return the
@@ -141,21 +203,35 @@ impl UnifiedStore {
             + Send
             + 'static,
     ) -> Result<T, StoreError> {
+        self.prepare_and_publish_compacting(None, prepare)
+            .map(|(value, _)| value)
+    }
+
+    /// Return the fresh rows superseded before the waiting writers resume.
+    /// The caller must omit both sides of each such change from its outbox.
+    pub(crate) fn prepare_and_publish_compacting<T: Send + 'static>(
+        &self,
+        compact: Option<&'static str>,
+        prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
+            + Send
+            + 'static,
+    ) -> Result<(T, Omitted), StoreError> {
         let output = Arc::new(parking_lot::Mutex::new(None));
         let prepared_output = Arc::clone(&output);
-        self.enqueue_row_preparation(
+        let omitted = self.enqueue_row_preparation(
             Box::new(move |store, previous| {
                 let (rows, value) = prepare(store, previous)?;
                 *prepared_output.lock() = Some(value);
                 Ok(rows)
             }),
             0,
+            compact,
         )?;
         let value = output
             .lock()
             .take()
             .expect("successful preparation produces a result");
-        Ok(value)
+        Ok((value, omitted))
     }
 
     fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
@@ -215,11 +291,53 @@ impl UnifiedStore {
         Ok(())
     }
 
+    // Let the real FIFO and group publisher run once both requests are waiting.
+    #[cfg(test)]
+    pub(crate) fn test_ordered_row_pair(
+        &self,
+        together: bool,
+        first: impl FnOnce() + Send,
+        second: impl FnOnce() + Send,
+    ) -> Vec<usize> {
+        let queue = &self.row_publications;
+        *queue.test_group_sizes.lock() = Some(Vec::new());
+        if together {
+            std::thread::scope(|scope| {
+                let mut state = queue.state.lock();
+                assert!(!state.active && state.requests.is_empty());
+                state.active = true;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let a = scope.spawn(first);
+                while state.requests.is_empty() && std::time::Instant::now() < deadline {
+                    queue.changed.wait_until(&mut state, deadline);
+                }
+                let one = state.requests.len();
+                let b = scope.spawn(second);
+                while state.requests.len() < 2 && std::time::Instant::now() < deadline {
+                    queue.changed.wait_until(&mut state, deadline);
+                }
+                let two = state.requests.len();
+                // Always release the writers, including on a missed deadline.
+                state.active = false;
+                queue.changed.notify_all();
+                drop(state);
+                a.join().unwrap();
+                b.join().unwrap();
+                assert_eq!((one, two), (1, 2));
+            });
+        } else {
+            first();
+            second();
+        }
+        queue.test_group_sizes.lock().take().unwrap()
+    }
+
     fn enqueue_row_preparation(
         &self,
         prepare: RowPreparation,
         bytes: u64,
-    ) -> Result<(), StoreError> {
+        compact: Option<&'static str>,
+    ) -> Result<Omitted, StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
@@ -227,7 +345,9 @@ impl UnifiedStore {
             || self.vault_publication_lock.is_owned_by_current_thread()
         {
             let _publication = self.vault_publication_lock.lock();
-            return self.publish_row_group(vec![prepare(self, &[])?]);
+            return self
+                .publish_row_group(vec![prepare(self, &[])?])
+                .map(|_| None);
         }
         let result = Arc::new(parking_lot::Mutex::new(None));
         let queue = &self.row_publications;
@@ -239,6 +359,7 @@ impl UnifiedStore {
         state.requests.push_back(Request {
             prepare,
             bytes,
+            compact,
             result: Arc::clone(&result),
             #[cfg(test)]
             enqueued_at: probe.map(|_| std::time::Instant::now()),
@@ -347,12 +468,33 @@ impl UnifiedStore {
         let mut rows = Vec::new();
         let mut results = Vec::new();
         let mut bytes = 0u64;
-        let flush = |rows: &mut Vec<RowPublication>, results: &mut Vec<PublicationResult>| {
+        // Avoid allocating sets for individual writers and ordinary row traffic.
+        let can_fold = requests.len() > 1
+            && requests
+                .iter()
+                .filter(|r| r.compact.is_some())
+                .nth(1)
+                .is_some();
+        let mut compaction = can_fold.then(RowCompaction::default);
+        let mut flush = |rows: &mut Vec<RowPublication>, results: &mut Vec<Participant>| {
+            let changes = compaction.as_mut().map(|group| group.fold(rows, results));
             let published = self
                 .publish_row_group(std::mem::take(rows))
                 .map_err(|error| error.to_string());
-            for result in results.drain(..) {
-                *result.lock() = Some(published.clone());
+            if let (Some(group), Ok(()), Some((inserted, deleted))) =
+                (&mut compaction, &published, changes)
+            {
+                group.inserted.extend(inserted);
+                group.omitted.extend(deleted);
+            }
+            for (result, collection) in results.drain(..) {
+                if let (Some(group), Some(_), Ok(())) = (&mut compaction, collection, &published) {
+                    // A later size-limited group may still absorb this insert.
+                    // Failed groups contribute no changes to the CDC decision.
+                    group.complete.push(result);
+                } else {
+                    *result.lock() = Some(published.clone().map(|_| None));
+                }
             }
             published
         };
@@ -390,15 +532,24 @@ impl UnifiedStore {
                     }
                     bytes = bytes.saturating_add(prepared_bytes);
                     rows.push(prepared);
-                    results.push(request.result);
+                    results.push((request.result, request.compact));
                 }
                 Err(error) => *request.result.lock() = Some(Err(error.to_string())),
             }
         }
         let _ = flush(&mut rows, &mut results);
+        let Some(compaction) = compaction else { return };
+        let omitted = (!compaction.omitted.is_empty()).then(|| Arc::new(compaction.omitted));
+        for result in compaction.complete {
+            *result.lock() = Some(Ok(omitted.clone()));
+        }
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if let Some(sizes) = self.row_publications.test_group_sizes.lock().as_mut() {
+            sizes.push(rows.len());
+        }
         self.publish_row_group_with_transients(rows, &[], None, None)
     }
 
@@ -733,6 +884,90 @@ mod tests {
     }
 
     #[test]
+    fn compacted_inserts_follow_successful_publications_and_byte_splits() {
+        for (split, fail_second) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fold.rdb");
+            let mut config = UnifiedStoreConfig::default()
+                .with_durability_mode(DurabilityMode::WalDurableGrouped);
+            if split {
+                config.group_commit.max_wal_bytes = 1;
+            }
+            let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
+            store.create_collection("keys").unwrap();
+            let id = store.next_entity_id();
+            let first = Arc::new(parking_lot::Mutex::new(None));
+            let second = Arc::new(parking_lot::Mutex::new(None));
+            let mut fresh = row(1);
+            fresh.id = id;
+            let before = store.commit.as_ref().unwrap().fsync_count();
+            let mut replacement = row(2);
+            replacement.id = store.next_entity_id();
+            let final_id = replacement.id;
+            // In the failure case, a no-op between the writers forces the
+            // first flush before the second writer arms the fault.
+            let mut requests = vec![Request {
+                prepare: Box::new(move |_, _| {
+                    Ok(RowPublication {
+                        inserts: vec![("keys".into(), fresh, None)],
+                        ..Default::default()
+                    })
+                }),
+                bytes: 0,
+                result: first.clone(),
+                compact: Some("keys"),
+                enqueued_at: None,
+            }];
+            if fail_second {
+                requests.push(Request {
+                    prepare: Box::new(|_, _| Ok(RowPublication::default())),
+                    bytes: 1,
+                    result: Arc::new(parking_lot::Mutex::new(None)),
+                    compact: None,
+                    enqueued_at: None,
+                });
+            }
+            requests.push(Request {
+                prepare: Box::new(move |store, _| {
+                    if fail_second {
+                        store
+                            .test_fail_deferred_wal_append
+                            .store(true, Ordering::Release);
+                    }
+                    Ok(RowPublication {
+                        inserts: vec![("keys".into(), replacement, None)],
+                        deletes: vec![("keys".into(), id)],
+                        ..Default::default()
+                    })
+                }),
+                bytes: 0,
+                result: second.clone(),
+                compact: Some("keys"),
+                enqueued_at: None,
+            });
+            store.publish_prepared_group(requests);
+            let first = first.lock().take().unwrap().unwrap();
+            let second = second.lock().take().unwrap();
+            if fail_second {
+                assert!(first.is_none());
+                assert!(second.is_err());
+            } else {
+                let omitted = first.expect("matching insert and delete");
+                assert_eq!(omitted.as_ref(), &RowKeys::from([("keys", id)]));
+                assert_eq!(second.unwrap().as_deref(), Some(omitted.as_ref()));
+                assert_eq!(
+                    store.commit.as_ref().unwrap().fsync_count() - before,
+                    if split { 2 } else { 1 }
+                );
+            }
+            drop(store);
+            let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
+            assert_eq!(reopened.get("keys", id).is_some(), fail_second);
+            assert_eq!(reopened.get("keys", final_id).is_some(), !fail_second);
+        }
+    }
+
+    #[test]
     fn prepared_publication_failure_restores_every_accepted_request() {
         let store = UnifiedStore::new();
         let original = store.insert_auto("keys", row(1)).expect("source");
@@ -755,6 +990,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&first),
+                compact: None,
                 enqueued_at: None,
             },
             Request {
@@ -764,6 +1000,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                compact: None,
                 enqueued_at: None,
             },
             Request {
@@ -778,6 +1015,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&second),
+                compact: None,
                 enqueued_at: None,
             },
         ]);
@@ -814,6 +1052,7 @@ mod tests {
                 prepare: Box::new(|_, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                compact: None,
                 enqueued_at: None,
             },
             Request {
@@ -828,6 +1067,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&valid),
+                compact: None,
                 enqueued_at: None,
             },
         ]);
@@ -865,6 +1105,7 @@ mod tests {
                     }),
                     bytes: 0,
                     result: Arc::clone(result),
+                    compact: None,
                     enqueued_at: None,
                 })
                 .collect(),
