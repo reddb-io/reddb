@@ -37,6 +37,9 @@ use reddb_types::Value;
 #[path = "ask_effective_permissions.rs"]
 mod effective_permissions;
 
+#[path = "ask_evidence_review.rs"]
+mod evidence_review;
+
 fn open_rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ask-planner-core")
 }

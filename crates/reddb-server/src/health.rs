@@ -21,6 +21,8 @@ pub struct HealthIssue {
 pub struct HealthReport {
     pub state: HealthState,
     pub issues: Vec<HealthIssue>,
+    /// Worth a look, but the server works: these never change the state.
+    pub warnings: Vec<HealthIssue>,
     pub diagnostics: BTreeMap<String, String>,
     pub checked_at_unix_ms: u128,
 }
@@ -30,6 +32,7 @@ impl HealthReport {
         Self {
             state,
             issues: Vec::new(),
+            warnings: Vec::new(),
             diagnostics: BTreeMap::new(),
             checked_at_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -86,6 +89,13 @@ impl HealthReport {
             message: message.into(),
         });
         self.state = HealthState::Degraded;
+    }
+
+    pub fn warning(&mut self, component: impl Into<String>, message: impl Into<String>) {
+        self.warnings.push(HealthIssue {
+            component: component.into(),
+            message: message.into(),
+        });
     }
 }
 

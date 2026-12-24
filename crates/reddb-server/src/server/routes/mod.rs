@@ -66,6 +66,74 @@ mod tests {
             .all(|command| command.output_shape.is_declared()));
     }
 
+    /// Every route that changes one collection. One that changes its definition
+    /// asks for the same rights as the statement, which knows the tables of
+    /// other tenants (`tests/administrator_work.rs` calls each of them). A new
+    /// route belongs in one of the two lists.
+    #[test]
+    fn every_route_that_changes_a_collection_is_known() {
+        const DEFINITION: &[&str] = &[
+            "admin.rest.allow_visitor",
+            "admin.rest.publish",
+            "admin.rest.revoke_visitor",
+            "collections.clear_integrity_flag",
+            "collections.drop",
+            "collections.trees.create",
+            "collections.trees.drop",
+            "graph.contract.put",
+            "physical.collections.indexes.rebuild",
+            "physical.collections.vector_artifacts.warmup",
+            "physical.native_vector_artifacts.by_collection.warmup",
+        ];
+        const ROWS: &[&str] = &[
+            "collections.batch.insert",
+            "collections.bulk.documents",
+            "collections.bulk.edges",
+            "collections.bulk.nodes",
+            "collections.bulk.rows",
+            "collections.bulk.vectors",
+            "collections.documents.create",
+            "collections.edges.create",
+            "collections.entities.delete",
+            "collections.entities.patch",
+            "collections.entities.put",
+            "collections.ivf.search",
+            "collections.nodes.create",
+            "collections.rows.create",
+            "collections.similar",
+            "collections.trees.move",
+            "collections.trees.nodes.delete",
+            "collections.trees.nodes.insert",
+            "collections.trees.rebalance",
+            "collections.trees.validate",
+            "collections.vectors.create",
+            "collections.verify_chain",
+            "kv.dynamic.kv",
+            "kv.dynamic.kvs",
+            "ops.ec.add",
+            "ops.ec.consolidate",
+            "ops.ec.set",
+            "ops.ec.sub",
+        ];
+        let catalog = build_discovered_route_catalog().unwrap();
+        let mut found: Vec<&str> = catalog
+            .routes()
+            .filter(|route| {
+                !matches!(
+                    route.method,
+                    RouteMethod::Get | RouteMethod::Head | RouteMethod::Options
+                ) && (route.pattern.contains(":collection")
+                    || route.pattern.starts_with("/collections/:"))
+            })
+            .map(|route| route.id)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        let mut known = [DEFINITION, ROWS].concat();
+        known.sort_unstable();
+        assert_eq!(found, known);
+    }
+
     /// The only commands served outside buffered dispatch: `try_route_streaming`
     /// writes their responses directly and returns before
     /// `route_discovered_buffered` runs, so they carry no buffered handler.

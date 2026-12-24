@@ -37,12 +37,14 @@ flowchart TB
 | Parameter | Default | Description |
 |:----------|:--------|:------------|
 | `M` | 16 | Max connections per node per layer |
-| `ef_construction` | 200 | Size of dynamic candidate list during build |
+| `ef_construction` | 100 | Size of dynamic candidate list during build |
 | `ef_search` | 50 | Size of dynamic candidate list during search |
 
 - Higher `M` = more connections = better recall, more memory
 - Higher `ef_construction` = better index quality, slower build
 - Higher `ef_search` = better recall, slower queries
+
+These values are fixed. The settings `storage.hnsw.*` don't change them.
 
 ## Performance
 

@@ -24,7 +24,7 @@ pub use reddb_crypto::{
 /// misconfigured key (typo, wrong length) fails boot loudly instead of
 /// silently leaving plaintext on disk.
 pub fn key_from_env() -> Result<Option<[u8; 32]>, String> {
-    match crate::utils::env_with_file_fallback("RED_ENCRYPTION_KEY") {
+    match crate::utils::secret_from_env("RED_ENCRYPTION_KEY")? {
         Some(raw) => parse_key(&raw).map(Some),
         None => Ok(None),
     }

@@ -317,25 +317,19 @@ impl RedDBRuntime {
         q: &ApplyMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         // FOR TENANT * fans out to every known tenant.
-        if let Some(tenant) = &q.for_tenant {
-            if tenant == "*" {
-                return self.apply_migration_all_tenants(raw_query, q);
-            }
-            // FOR TENANT <specific_id>: set tenant context for this apply.
-            crate::runtime::impl_core::set_current_tenant(tenant.clone());
+        if q.for_tenant.as_deref() == Some("*") {
+            return self.apply_migration_all_tenants(raw_query, q);
         }
+        // FOR TENANT <specific_id>: set tenant context for this apply.
+        let _tenant = q
+            .for_tenant
+            .as_deref()
+            .map(super::execution_context::ForTenantGuard::install);
 
-        let result = match &q.target {
+        match &q.target {
             ApplyMigrationTarget::Named(name) => self.apply_single_migration(raw_query, name),
             ApplyMigrationTarget::All => self.apply_all_pending(raw_query),
-        };
-
-        // Clear tenant override after apply so it doesn't leak.
-        if q.for_tenant.is_some() {
-            crate::runtime::impl_core::clear_current_tenant();
         }
-
-        result
     }
 
     fn apply_all_pending(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
@@ -387,7 +381,7 @@ impl RedDBRuntime {
         }
         let mut results: Vec<String> = Vec::new();
         for tenant in &tenant_ids {
-            crate::runtime::impl_core::set_current_tenant(tenant.clone());
+            let _tenant = super::execution_context::ForTenantGuard::install(tenant);
             let inner_q = ApplyMigrationQuery {
                 target: q.target.clone(),
                 for_tenant: None,
@@ -404,7 +398,6 @@ impl RedDBRuntime {
                 )),
                 Err(e) => results.push(format!("tenant={tenant}: error — {e}")),
             }
-            crate::runtime::impl_core::clear_current_tenant();
         }
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),

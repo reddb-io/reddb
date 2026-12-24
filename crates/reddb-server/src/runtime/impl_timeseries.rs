@@ -7,7 +7,7 @@ use super::*;
 use crate::storage::timeseries::chunk::{ts_clock_count_enabled, ClockScheduleProof};
 use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
-use reddb_file::physical_metadata::ProjectionSeal;
+use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
 const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
@@ -41,10 +41,39 @@ pub(super) fn verified_projection_full_scans_for_test() -> u64 {
 struct ExactSumBound {
     scale: f64,
     units: f64,
+    types: Option<SealedValueTypes>,
 }
 
 impl ExactSumBound {
-    fn include(&mut self, value: f64) -> bool {
+    fn new() -> Self {
+        Self {
+            scale: 1.0,
+            units: 0.0,
+            types: None,
+        }
+    }
+
+    fn include(&mut self, value: &Value) -> bool {
+        self.include_type(value);
+        field_as_f64(value).is_some_and(|value| self.include_number(value))
+    }
+
+    fn include_type(&mut self, value: &Value) {
+        let types = match value {
+            Value::Float(_) => SealedValueTypes::Floats,
+            _ => SealedValueTypes::Integers,
+        };
+        self.types = match self.types {
+            Some(seen) if seen != types => Some(SealedValueTypes::Mixed),
+            _ => Some(types),
+        };
+    }
+
+    fn types(&self) -> SealedValueTypes {
+        self.types.unwrap_or(SealedValueTypes::Mixed)
+    }
+
+    fn include_number(&mut self, value: f64) -> bool {
         if !value.is_finite() {
             return false;
         }
@@ -57,7 +86,8 @@ impl ExactSumBound {
             scaled *= 2.0;
             self.units *= 2.0;
         }
-        if scaled > (1u64 << 53) as f64 - self.units {
+        // 2^53 itself is out: larger whole numbers are rounded to it.
+        if scaled >= (1u64 << 53) as f64 - self.units {
             return false;
         }
         self.units += scaled;
@@ -122,6 +152,7 @@ impl RedDBRuntime {
         } else {
             timeseries_collection_contract(query)
         };
+        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
@@ -131,12 +162,12 @@ impl RedDBRuntime {
         // active tenant context exists, so typed surfaces like
         // `red.timeseries` can scope rows to the creating tenant just
         // like `red.tables` does for `CREATE TABLE`.
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
+        crate::runtime::set_collection_tenant(
+            &store,
+            &query.name,
+            crate::runtime::impl_core::current_tenant(),
+            created_at,
+        )?;
         save_timeseries_metadata(store.as_ref(), query)?;
 
         let spec = match &query.hypertable {
@@ -413,13 +444,11 @@ impl RedDBRuntime {
                 time_column: time_col.clone(),
                 rows: 0,
                 sum_exact: true,
+                value_types: None,
                 blocks: Vec::with_capacity(chunks.len()),
                 unsealed_windows: Vec::new(),
             });
-        let mut sum = ExactSumBound {
-            scale: 1.0,
-            units: 0.0,
-        };
+        let mut sum = ExactSumBound::new();
         let mut outcome = SealHypertableChunksOutcome::default();
         let mut changed = false;
         let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
@@ -450,7 +479,7 @@ impl RedDBRuntime {
                         proof = None;
                     }
                     if let Some(proof) = &mut proof {
-                        let value = row.get_field("value").and_then(field_as_f64);
+                        let value = row.get_field("value");
                         proof.rows += 1;
                         proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
                     }
@@ -524,7 +553,8 @@ impl RedDBRuntime {
                 changed = true;
             }
         }
-        if let Some(proof) = proof {
+        if let Some(mut proof) = proof {
+            proof.value_types = Some(sum.types());
             if proof.rows > 0
                 && proof.rows == manager.count() as u64
                 && proof.revisions == manager.checkpoint_revisions()
@@ -601,6 +631,73 @@ impl RedDBRuntime {
             }
         }
         changed
+    }
+
+    /// The seal of an older version has no value types, so a SUM over whole
+    /// numbers reads the rows. The first one asks for this: read them once in
+    /// the background, with no lock held, and save the types with the seal.
+    pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
+        let db = self.db();
+        let registry = db.hypertables();
+        let mut found = false;
+        for name in registry.take_wanted_value_types() {
+            let Some(projection) = registry.sql_projection(&name) else {
+                continue;
+            };
+            if projection.value_types.is_some() {
+                continue;
+            }
+            if let Some(types) = self.sealed_value_types(&name, &projection, stopped) {
+                if registry.remember_value_types(&name, &projection, types) {
+                    found = true;
+                    self.invalidate_result_cache_for_table(&name);
+                }
+            }
+        }
+        // A server that may not write finds them again after a restart.
+        if found
+            && self
+                .check_write(super::write_gate::WriteKind::Maintenance)
+                .is_ok()
+        {
+            if let Err(error) = db.persist_metadata() {
+                tracing::warn!(%error, "saving the value types of a hypertable failed");
+            }
+        }
+    }
+
+    /// The value types of exactly the rows that `projection` describes. They
+    /// are read from its immutable base, so a change of the table meanwhile
+    /// can't make the answer wrong: it needs another projection anyway.
+    fn sealed_value_types(
+        &self,
+        name: &str,
+        projection: &SqlProjection,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) -> Option<SealedValueTypes> {
+        let store = self.db().store();
+        let manager = store.get_collection(name)?;
+        let rows = {
+            let _publication = store.vault_publication_lock.lock();
+            if !projection.source.ptr_eq(&Arc::downgrade(&manager))
+                || projection.backing_revision != Some(manager.backing_revision())
+                || manager.clean_backing_cut().is_none()
+            {
+                return None;
+            }
+            manager.try_paged_physical_cursor().ok()??
+        };
+        let mut sum = ExactSumBound::new();
+        let mut read = 0u64;
+        for row in rows {
+            if read.is_multiple_of(1024) && stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let (entity, _) = row.ok()?;
+            sum.include_type(entity.data.as_row()?.get_field("value")?);
+            read += 1;
+        }
+        (read == projection.rows).then(|| sum.types())
     }
 
     /// Read-only snapshot of hypertable zone-map block pruning and projection
@@ -1542,6 +1639,60 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     std::borrow::Cow::Owned(hydrated)
 }
 
+/// The most series whose tags a thread keeps.
+const KEPT_SERIES_MAX: usize = 4096;
+
+/// The tags of a stored point, which keeps only the number of its series.
+/// `None` when that series is not known. A condition is tested row by row, so
+/// the answers are kept until the list of series changes.
+pub(crate) fn kept_series_tags(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    series_id: u64,
+) -> Option<HashMap<String, String>> {
+    struct Kept {
+        manager: std::sync::Weak<crate::storage::SegmentManager>,
+        revisions: (Vec<(u64, u64)>, u64),
+        collection: String,
+        tags: HashMap<u64, HashMap<String, String>>,
+    }
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+    }
+
+    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
+    // In this order: a checkpoint empties the list first and then raises the
+    // number, both under one lock.
+    let in_memory = manager.checkpoint_revisions();
+    let revisions = (in_memory, manager.backing_revision());
+    let known = KEPT.with_borrow_mut(|kept| {
+        if !kept.as_ref().is_some_and(|kept| {
+            kept.manager.as_ptr() == Arc::as_ptr(&manager)
+                && kept.revisions == revisions
+                && kept.collection == collection
+                && kept.tags.len() < KEPT_SERIES_MAX
+        }) {
+            *kept = Some(Kept {
+                manager: Arc::downgrade(&manager),
+                revisions: revisions.clone(),
+                collection: collection.to_string(),
+                tags: HashMap::new(),
+            });
+        }
+        kept.as_ref()?.tags.get(&series_id).cloned()
+    });
+    if known.is_some() {
+        return known;
+    }
+    let tags = resolve_timeseries_series_tags(store, collection, series_id)?;
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.tags.insert(series_id, tags.clone());
+        }
+    });
+    Some(tags)
+}
+
 /// Load `series_id -> tags` for a single time-series collection in one pass
 /// over `red.timeseries.series` so snapshot/digest/replication paths avoid
 /// O(N * S) full dictionary scans.
@@ -1895,6 +2046,7 @@ fn projection_seal(
         digest: *hash.finalize().as_bytes(),
         writer_range: proof.writer_range,
         sum_exact: proof.sum_exact,
+        value_types: proof.value_types,
     })
 }
 
@@ -1935,6 +2087,7 @@ fn verified_projection(
         time_column: spec.time_column.clone(),
         rows: manager.count() as u64,
         sum_exact: true,
+        value_types: None,
         blocks: Vec::with_capacity(sealed_chunks.len()),
         unsealed_windows,
     };
@@ -1959,6 +2112,7 @@ fn verified_projection(
     if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
+        proof.value_types = saved.value_types;
         if projection_seal(image, spec, &sealed_chunks, contract, &proof)? == saved {
             if current(&proof) {
                 hypertable_block_cache::note_projection_hit();
@@ -1974,10 +2128,7 @@ fn verified_projection(
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
     let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
-    let mut sum = ExactSumBound {
-        scale: 1.0,
-        units: 0.0,
-    };
+    let mut sum = ExactSumBound::new();
     let mut points = Vec::with_capacity(manager.count());
     manager
         .try_for_each_entity(usize::MAX, |entity| {
@@ -2005,9 +2156,9 @@ fn verified_projection(
                 *min = (*min).min(entity.xmin);
                 *max = (*max).max(entity.xmin);
             }
-            let value = row.get_field("value").and_then(field_as_f64);
+            let value = row.get_field("value");
             proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
-            points.push((ts, value.unwrap_or_default()));
+            points.push((ts, value.and_then(field_as_f64).unwrap_or_default()));
             true
         })
         .ok()?;
@@ -2015,6 +2166,7 @@ fn verified_projection(
     if points.is_empty() || points.len() as u64 != proof.rows {
         return None;
     }
+    proof.value_types = Some(sum.types());
     points.sort_by_key(|p| p.0);
     let mut remaining = points.as_slice();
     let mut block_idx = 0usize;
@@ -3845,6 +3997,210 @@ mod hydration_tests {
                 expected_reads.contains(&reads),
                 "{buffer_points} {wrong_counter}: {reads}"
             );
+        }
+    }
+
+    /// B-588: a seal of an older version has no value types. The start and the
+    /// checkpoints trust its blocks and compare no rows. The first SUM asks
+    /// for the types of its table. Until they are found, a SUM over the blocks
+    /// is a FLOAT, as in that version.
+    #[test]
+    fn the_first_sum_finds_the_value_types_of_an_older_seal() {
+        use reddb_engine::storage::scan_metrics::capture;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = RedDBOptions::persistent(dir.path().join("older.rdb"));
+        let open = || {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt
+        };
+        let tables = [
+            ("whole", "(1,10),(2,20),(3,30),(4,40)", Value::Integer(100)),
+            (
+                "floats",
+                "(1,1.0),(2,2.0),(3,3.0),(4,4.0)",
+                Value::Float(10.0),
+            ),
+        ];
+        let check = |rt: &RedDBRuntime, expected: [Option<SealedValueTypes>; 2]| {
+            for ((table, _, sum), types) in tables.iter().zip(expected) {
+                let db = rt.db();
+                let projection = db.hypertables().sql_projection(table);
+                assert_eq!(projection.expect("projection").value_types, types);
+                let sum = match (types, sum) {
+                    (None, Value::Integer(sum)) => Value::Float(*sum as f64),
+                    (_, sum) => sum.clone(),
+                };
+                for filter in ["", " WHERE ts >= 1"] {
+                    let sql = format!("SELECT SUM(value) AS s FROM {table}{filter}");
+                    let result = rt.execute_query(&sql).expect("sum").result;
+                    assert_eq!(result.records[0].get("s"), Some(&sum), "{types:?}: {sql}");
+                }
+            }
+        };
+        let wait = |rt: &RedDBRuntime, table: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let find = || {
+                let db = rt.db();
+                let projection = db.hypertables().sql_projection(table);
+                projection.expect("projection").value_types
+            };
+            while find().is_none() {
+                assert!(std::time::Instant::now() < deadline, "{table}: not found");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let known = [
+            Some(SealedValueTypes::Integers),
+            Some(SealedValueTypes::Floats),
+        ];
+        {
+            let rt = open();
+            for (table, rows, _) in &tables {
+                for sql in [
+                    format!("CREATE HYPERTABLE {table} TIME_COLUMN ts CHUNK_INTERVAL '1h'"),
+                    format!("INSERT INTO {table} (ts, value) VALUES {rows}"),
+                ] {
+                    rt.execute_query(&sql).expect("load");
+                }
+                assert_eq!(rt.seal_hypertable_chunks(table).expect("seal"), 1);
+            }
+            rt.checkpoint().expect("checkpoint");
+            check(&rt, known);
+            let db = rt.db();
+            for (table, ..) in &tables {
+                let mut seal = db.hypertables().projection_seal(table).expect("seal");
+                seal.value_types = None;
+                db.hypertables().remember_projection_seal(table, seal);
+            }
+            db.persist_metadata().expect("metadata");
+        }
+        {
+            let (rt, boot) = capture(&open);
+            assert_eq!(
+                boot.projection_rows_checked, 0,
+                "the start compares no rows"
+            );
+            let (_, checkpoint) = capture(|| rt.checkpoint().expect("checkpoint"));
+            assert_eq!(checkpoint.projection_rows_checked, 0);
+            for (table, ..) in &tables {
+                rt.execute_query(&format!("SELECT COUNT(*) AS n FROM {table}"))
+                    .expect("count");
+            }
+            assert!(rt.db().hypertables().take_wanted_value_types().is_empty());
+            // Nobody asked before this start, so this one has to find them.
+            check(&rt, [None, None]);
+            wait(&rt, "whole");
+            wait(&rt, "floats");
+            check(&rt, known);
+        }
+        let (rt, boot) = capture(&open);
+        assert_eq!(boot.projection_rows_checked, 0);
+        check(&rt, known);
+    }
+
+    /// B-588: the types are read without a lock, so the table can change in
+    /// the meantime. An answer about older rows must not be used for new ones.
+    #[test]
+    fn value_types_read_before_a_change_are_not_used_after_it() {
+        const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
+        const ROW: &str = "INSERT INTO m (ts, value) VALUES (3, 0.0)";
+        let run = |rt: &RedDBRuntime, sql: &str| {
+            rt.execute_query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        // Name, statements, checkpoint, are the old rows still the base?
+        let changes: [(&str, &[&str], bool, bool); 4] = [
+            ("a new row in an old block", &[ROW], false, false),
+            ("a new row and a checkpoint", &[ROW], true, false),
+            (
+                "a removed block",
+                &["SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('m', 3600000000000) AS n"],
+                false,
+                true,
+            ),
+            (
+                "another table with the same name",
+                &[
+                    "DROP TABLE m",
+                    TABLE,
+                    "INSERT INTO m (ts, value) VALUES (1,1.5),(2,2.5),(3,1.0)",
+                ],
+                true,
+                false,
+            ),
+        ];
+        for (name, statements, checkpoint, same_base) in changes {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"))
+                .with_columnar_projection_size_floor_rows(1);
+            let open = || {
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+                run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+                rt
+            };
+            {
+                let rt = open();
+                run(&rt, TABLE);
+                run(
+                    &rt,
+                    "INSERT INTO m (ts, value) VALUES (1,10),(2,20),(3600000000001,30)",
+                );
+                assert_eq!(rt.seal_hypertable_chunks("m").expect("seal"), 2, "{name}");
+                rt.checkpoint().expect("checkpoint");
+                let db = rt.db();
+                let mut seal = db.hypertables().projection_seal("m").expect("seal");
+                seal.value_types = None;
+                db.hypertables().remember_projection_seal("m", seal);
+                db.persist_metadata().expect("metadata");
+            }
+            // The second question can't use the blocks, so it reads the rows.
+            // The type can come later than the value, but never a wrong one.
+            let check = |rt: &RedDBRuntime, when: &str| {
+                let ask = |filter| {
+                    let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
+                    answer.result.records[0].get("s").cloned().expect("sum")
+                };
+                let rows = ask(" WHERE value >= 0");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let blocks = ask("");
+                    if blocks == rows {
+                        break;
+                    }
+                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows), "{name}, {when}");
+                    assert!(
+                        matches!(blocks, Value::Float(_)) && std::time::Instant::now() < deadline,
+                        "{name}, {when}: {blocks:?} instead of {rows:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            {
+                let rt = open();
+                let db = rt.db();
+                let old = db.hypertables().sql_projection("m").expect("projection");
+                assert_eq!(old.value_types, None, "{name}");
+                let running = std::sync::atomic::AtomicBool::new(false);
+                let read = || rt.sealed_value_types("m", &old, &running);
+                let types = read().expect("types");
+                assert_eq!(types, SealedValueTypes::Integers, "{name}");
+                for sql in statements {
+                    run(&rt, sql);
+                }
+                if checkpoint {
+                    rt.seal_hypertable_chunks("m").expect("seal");
+                    rt.checkpoint().expect("checkpoint");
+                }
+                assert_eq!(read().is_some(), same_base, "{name}");
+                db.hypertables().remember_value_types("m", &old, types);
+                db.persist_metadata().expect("metadata");
+                check(&rt, "after the change");
+                rt.checkpoint().expect("checkpoint");
+                check(&rt, "after a checkpoint");
+            }
+            check(&open(), "after a restart");
         }
     }
 

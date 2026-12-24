@@ -623,8 +623,10 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
 
 /// Fields that only some ASK outcomes carry, such as a how-to suggestion or a
 /// refused change. They join the shared envelope when the record has them.
-const ASK_OUTCOME_FIELDS: [&str; 7] = [
+const ASK_OUTCOME_FIELDS: [&str; 9] = [
     "advisory",
+    "budget_usd",
+    "budget_used_usd",
     "candidate",
     "candidate_type",
     "executed",
@@ -1225,6 +1227,18 @@ mod tests {
             .and_then(|records| records.first())
             .expect("one ASK record")
             .clone()
+    }
+
+    #[test]
+    fn ask_budget_is_present_only_on_metered_answers() {
+        let mut result = ask_fixture();
+        assert!(http_ask_record(&result).get("budget_usd").is_none());
+        let row = &mut result.result.records[0];
+        row.set("budget_usd", Value::Float(0.01));
+        row.set("budget_used_usd", Value::Float(0.002));
+        let answer = http_ask_record(&result);
+        assert_eq!(answer["budget_usd"].as_f64(), Some(0.01));
+        assert_eq!(answer["budget_used_usd"].as_f64(), Some(0.002));
     }
 
     #[test]

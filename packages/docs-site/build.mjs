@@ -10,6 +10,8 @@ import { decodeHTML } from 'entities'
 import { writeSearchIndex } from './search.mjs'
 import { buildHybridSearch } from './search/build.mjs'
 import { typeGuides } from './type-guides.mjs'
+import { typeNames } from './type-names.mjs'
+import { functionGroups } from './functions.mjs'
 import { sections, collectionGroups, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
@@ -34,6 +36,7 @@ const canonical = page => new URL(page.path ? page.path + '/' : '', docsOrigin).
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'reference', file: 'reference', section: 'queries', title: 'Queries', summary: 'Look up RedDB contracts, types and algorithms.' },
+  { path: 'reference/functions', file: 'functions', section: 'queries', title: 'SQL functions', summary: 'Look up text, number, date, JSON, map and aggregate functions with their results.' },
   { path: 'reference/transactions', file: 'transactions', section: 'queries', title: 'Transactions', summary: 'Open a table transaction, read pending writes and finish with COMMIT or ROLLBACK.' },
   { path: 'reference/directed-path-edges', file: 'directed-path-edges', section: 'queries', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
   { path: 'lab', file: 'lab', section: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
@@ -57,7 +60,7 @@ const pages = [
 ]
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const icon = path => `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
-const referencePaths = new Map()
+const referencePaths = new Map([['/query/scalar-functions.md', 'reference/functions']])
 for (const [family, slugs] of Object.entries(families)) {
   for (const slug of slugs) {
     const source = await readFile(resolve(docs, 'legacy', family, slug + '.md'), 'utf8')
@@ -88,6 +91,29 @@ function typeIndex(href) {
     return '<section><h3 id="' + headingId(label) + '">' + label + '</h3><ul>' + rows.join('') + '</ul></section>'
   })
   return '<div class="type-index">' + groups.join('') + '</div>'
+}
+
+function typeNameTable(href) {
+  const links = new Map([...typePages.values()].flatMap(({ path, body }) =>
+    [...body.matchAll(/^## ([A-Z]\w*)\r?$/gm)].map(([, name]) => [name, href(path) + '#' + headingId(name)])))
+  const rows = Object.entries(typeNames).map(([name, others]) => {
+    if (!links.has(name)) throw new Error('Unknown column type: ' + name)
+    return '<tr><td>' + others.map(other => '<code>' + other + '</code>').join(', ') + '</td><td><a href="' + links.get(name) + '">' + name + '</a></td></tr>'
+  })
+  return '<div class="table-scroll"><table><thead><tr><th scope="col">If you write</th><th scope="col">RedDB uses</th></tr></thead><tbody>'
+    + rows.join('') + '</tbody></table></div>'
+}
+
+function functionReference() {
+  return functionGroups.map(({ id, title, intro, run, sql, functions }) => {
+    const rows = functions.map(([call, text, result, names = []]) => '<tr><td><code>' + escape(call) + '</code>'
+      + (result === undefined ? '' : '<br>→ <code>' + escape(result) + '</code>') + '</td><td>' + text
+      + (names.length ? ' Also named ' + names.map(name => '<code>' + name + '</code>').join(' and ') + '.' : '') + '</td></tr>')
+    return '<h2 id="' + id + '">' + title + '</h2>' + intro
+      + (run ? example('fn-' + id, run) : '<pre><code class="language-sql">' + escape(sql) + '</code></pre>')
+      + '<div class="table-scroll function-table"><table><thead><tr><th scope="col">Call → result</th><th scope="col">What it does</th></tr></thead><tbody>'
+      + rows.join('') + '</tbody></table></div>'
+  }).join('')
 }
 
 const routeById = new Map(pages.map(page => [page.file ?? page.path, page.path]))
@@ -150,11 +176,13 @@ for (const page of pages) {
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replace('{{functions}}', functionReference)
       .replace(/{{control:(\w+)}}/g, (_, role) => controls[role])
       .replaceAll('{{serverVersion}}', serverVersion)
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
       .replace('{{footerNotices}}', footerNotices)
       .replace('{{typeIndex}}', () => typeIndex(href))
+      .replace('{{typeNames}}', () => typeNameTable(href))
       .replace(/<aside data-note="(\w+)" title="([^"]+)">([\s\S]*?)<\/aside>/g,
         (_, tone, title, html) => editorial({ kind: 'callout', tone, title, html }))
       .replace(/<strong data-emphasis="(underline|danger)">(.*?)<\/strong>/g, (_, style, html) =>

@@ -104,6 +104,59 @@ const NODE_STATE: &[&str] = &[
     "storage.legacy_manifest_imported",
 ];
 
+/// Where the settings of the server lie. They apply to every tenant, so no
+/// user of a tenant writes a key below one of these names. An application
+/// keeps its own settings under another name.
+const SERVER_SETTINGS: &[&str] = &[
+    "acl",
+    "ai",
+    "ask",
+    "auth",
+    "backup",
+    "cache",
+    "cdc",
+    "concurrency",
+    "control_events",
+    "disk_space",
+    "durability",
+    "ec",
+    "functions",
+    "grpc",
+    "http",
+    "iam",
+    "indexes",
+    "kv",
+    "logging",
+    "policy",
+    "probabilistic",
+    "query",
+    "queue",
+    "redwire",
+    "replication",
+    "rest",
+    "routing",
+    "runtime",
+    "schema",
+    "search",
+    "secret",
+    "server",
+    "slow_query",
+    "storage",
+    "stream",
+    "system",
+    "timeline",
+    "timeseries",
+    "vcs",
+    "wal",
+];
+
+/// Whether `key` lies among the settings of the server, in any case.
+pub(crate) fn is_server_setting(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let name = key.split('.').next().unwrap_or_default();
+    SERVER_SETTINGS.contains(&name)
+}
+
 /// Settings of the server's operator that name collections.
 const REST_PUBLICATIONS: &str = "rest.resources";
 const FIELD_CONSISTENCY: &str = "ec";
@@ -753,6 +806,73 @@ mod tests {
         }
         ok(&runtime, ROOT, "SET CONFIG rest.resources = '{}'");
         ok(&runtime, PLAIN, "SET CONFIG app.flag = true");
+    }
+
+    #[test]
+    fn a_tenant_writes_no_setting_of_the_server() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        install_auth(&runtime, true);
+        let matrix = crate::runtime::config_matrix::MATRIX;
+        let mut keys: Vec<String> = matrix.iter().map(|entry| entry.key.to_string()).collect();
+        // What the first start stored, and what only the code names.
+        runtime
+            .db()
+            .store()
+            .get_collection("red.config")
+            .expect("settings")
+            .try_for_each_entity(usize::MAX, |entity| {
+                if let Some(Value::Text(key)) =
+                    entity.data.as_row().and_then(|row| row.get_field("key"))
+                {
+                    keys.push(key.to_string());
+                }
+                true
+            })
+            .expect("read the settings");
+        let named = [
+            "disk_space.critical_pct",
+            "ec.orders.fields",
+            "ec.orders.total.mode",
+            "functions.execution.work_max",
+            "http.max_handlers",
+            "rest.enabled",
+            "rest.rate_limit.max_requests",
+            "rest.resources",
+            "runtime.mvcc.autovacuum.enabled",
+            "schema.sales",
+            "slow_query.threshold_ms",
+            "stream.executor.max_materialized_rows",
+        ];
+        keys.extend(named.map(str::to_string));
+        assert!(keys.len() > matrix.len() + 20, "{keys:?}");
+        for key in &keys {
+            assert!(is_server_setting(key), "{key}");
+        }
+        for key in matrix.iter().map(|entry| entry.key).chain(named) {
+            let before = runtime.db().store().get_config(key);
+            for user in [ANN, CHIEF] {
+                for key in [key.to_string(), key.to_ascii_uppercase()] {
+                    for sql in [
+                        format!("SET CONFIG {key} = 7"),
+                        format!("RESET CONFIG {key}"),
+                        format!("PUT CONFIG red.config {key} = 7"),
+                        format!("DELETE CONFIG red.config {key}"),
+                    ] {
+                        assert!(run(&runtime, user, &sql).is_err(), "{}: {sql}", user.0);
+                    }
+                }
+            }
+            assert_eq!(runtime.db().store().get_config(key), before, "{key}");
+        }
+        for user in [ANN, CHIEF] {
+            let error = run(&runtime, user, "SET CONFIG control_events.retention = '1h'")
+                .expect_err("a setting of the server");
+            assert!(error.contains("applies to every tenant"), "{error}");
+            ok(&runtime, user, "SET CONFIG app.retention = '1h'");
+        }
+        for user in [PLAIN, ROOT] {
+            ok(&runtime, user, "SET CONFIG control_events.retention = '9h'");
+        }
     }
 
     /// Search and ASK read the collections of this scope. The system ones

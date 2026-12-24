@@ -2266,7 +2266,8 @@ impl RedDBRuntime {
                                 node_links: Vec::new(),
                                 vector_links: Vec::new(),
                             };
-                            let output = self.create_document_inner(input, true)?;
+                            let output =
+                                self.create_document_inner(input, true, query.suppress_events)?;
                             if query.returning.is_some() {
                                 let fields = output
                                     .entity
@@ -3181,10 +3182,10 @@ impl RedDBRuntime {
                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
             }
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             augmented_query = augmented;
             &augmented_query
         } else {
@@ -3528,6 +3529,11 @@ impl RedDBRuntime {
             }
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeUpdateTableLock,
+            );
             _table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
@@ -3564,7 +3570,31 @@ impl RedDBRuntime {
                     && query.target == UpdateTarget::Rows
                     && crate::runtime::impl_core::capture_current_snapshot()
                         .is_none_or(|ctx| ctx.branch.is_none()));
-            if needs_rmw_lock && !refresh_rows {
+            // A computed document UPDATE already holds the exclusive lock.
+            // Only advance an ordinary autocommit view overtaken by a writer.
+            // Keep pinned views, claims and policy checks on their original path.
+            let refresh_documents = needs_rmw_lock
+                && query.target == UpdateTarget::Documents
+                && self.current_xid().is_none()
+                && query.claim_limit.is_none()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && !super::function_budget::stored_function_active()
+                && !self.is_rls_enabled(&query.table)
+                && !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_has_timed_visibility(&query.table)
+                && crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+                    ctx.branch.is_none()
+                        && !ctx.requires_index_fallback
+                        && ctx
+                            .manager
+                            .real_writer_of_began_after(&ctx.snapshot, &query.table)
+                });
+            let refresh_targets = refresh_rows || refresh_documents;
+            if needs_rmw_lock && !refresh_targets {
                 target_scan = target_scan.with_live_table_rows();
             }
             let _topology_guard = topology_lock.read();
@@ -3573,7 +3603,7 @@ impl RedDBRuntime {
             // but never select an uncommitted physical tip. Historical
             // versions can be absent from current indexes while a writer is
             // active, so retain the snapshot-aware index fallback then.
-            let _fresh_snapshot = if refresh_rows {
+            let _fresh_snapshot = if refresh_targets {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
@@ -4666,10 +4696,10 @@ impl RedDBRuntime {
             // filter from `query` via `effective_delete_filter`, which
             // respects the updated value.
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             return self.execute_delete_inner(raw_query, &augmented);
         }
         self.execute_delete_inner(raw_query, query)
@@ -4755,6 +4785,7 @@ impl RedDBRuntime {
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
+        let side_values = Default::default();
         let affected = self.delete_target_rows(
             &query.table,
             &ids_to_delete,
@@ -4764,6 +4795,7 @@ impl RedDBRuntime {
                 .map(|filter| super::having_exists::DeletePredicate {
                     filter,
                     exists: exists.as_ref(),
+                    side_values: &side_values,
                 }),
             needs_delete_events,
             query.returning.as_ref().map(|_| &mut returned),
@@ -6965,6 +6997,7 @@ mod tests {
                     vector_links: vec![],
                 },
                 true,
+                false,
             )
         };
         for binary in [false, true] {

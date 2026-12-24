@@ -71,7 +71,7 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{Expr, InsertQuery, QueryExpr, QueryWithCte, Span};
+use crate::ast::{Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
 use crate::limits::{MAX_CHAINED_JOINS, MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
 use limits::DepthCounter;
@@ -174,6 +174,14 @@ pub(crate) enum PlaceholderMode {
 }
 
 impl<'a> Parser<'a> {
+    /// Parse a condition and return its text as it was written.
+    pub(crate) fn parse_filter_text(&mut self) -> Result<String, ParseError> {
+        let start = self.position().offset as usize;
+        self.parse_filter()?;
+        let end = self.position().offset as usize;
+        Ok(self.lexer.source()[start..end].trim_end().to_string())
+    }
+
     pub(crate) fn source_through_current_token(&self) -> &'a str {
         &self.lexer.source()[..self.current.end.offset as usize]
     }
@@ -809,6 +817,33 @@ impl<'a> Parser<'a> {
 pub fn parse(input: &str) -> Result<QueryWithCte, ParseError> {
     let mut parser = Parser::new(input)?;
     parser.parse_with_cte()
+}
+
+/// Parse the stored condition of an event subscription.
+///
+/// Earlier versions stored the clauses that followed the condition with it. The
+/// condition still counts when these are a queue, all tenants or another `WITH`.
+/// A `REDACT` can't be among them: nothing applies it here.
+pub fn parse_event_filter(text: &str) -> Result<Filter, ParseError> {
+    let mut parser = Parser::new(text)?;
+    let filter = parser.parse_filter()?;
+    let mut complete = matches!(
+        parser.peek(),
+        Token::Eof | Token::To | Token::On | Token::With
+    );
+    while complete && !parser.check(&Token::Eof) {
+        complete = !parser.consume_ident_ci("REDACT")?;
+        if complete {
+            parser.advance()?;
+        }
+    }
+    if complete {
+        return Ok(filter);
+    }
+    Err(ParseError::new(
+        "unexpected text after the condition",
+        parser.position(),
+    ))
 }
 
 /// Parse for the PostgreSQL temporary relation namespace. Preserve quoted

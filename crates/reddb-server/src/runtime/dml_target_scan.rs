@@ -29,6 +29,7 @@ pub(super) struct DmlTargetScan<'a> {
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
+    side_values: super::side_values::SideValues,
 }
 
 /// Whether the snapshot's index fallback applies to a read of `table`. A
@@ -128,6 +129,7 @@ impl<'a> DmlTargetScan<'a> {
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
+            side_values: Default::default(),
         }
     }
 
@@ -153,6 +155,7 @@ impl<'a> DmlTargetScan<'a> {
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::TABLE
                 }),
+            side_values: Default::default(),
         }
     }
 
@@ -184,6 +187,11 @@ impl<'a> DmlTargetScan<'a> {
             .get_collection(self.table)
             .ok_or_else(|| RedDBError::NotFound(self.table.to_string()))?;
         let compiled_filter = self.compiled_filter();
+        // An index and the bounds of a segment know only what the point stores.
+        let reads_tags = self.target.is_none()
+            && self.filter.is_some_and(|filter| {
+                super::side_values::SideValues::tags_read_by(self.runtime, self.table, filter)
+            });
 
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -247,7 +255,8 @@ impl<'a> DmlTargetScan<'a> {
         let can_retry = self.filter.is_some_and(dml_filter_can_retry)
             && (compiled_filter.is_some() || matches!(self.target, Some(UpdateTarget::Documents)))
             && !super::function_budget::stored_function_active();
-        let scan_required = self.target.is_none() && self.limit.is_some()
+        let scan_required = reads_tags
+            || self.target.is_none() && self.limit.is_some()
             || snapshot
                 .as_ref()
                 .is_some_and(|ctx| snapshot_requires_index_fallback_for(ctx, self.table))
@@ -315,7 +324,8 @@ impl<'a> DmlTargetScan<'a> {
         let mut predicate_failure = None;
         if let Some(filter) = self.filter {
             let mut owned_zone_preds = Vec::new();
-            if !(matches!(self.target, Some(UpdateTarget::Documents))
+            if !(reads_tags
+                || matches!(self.target, Some(UpdateTarget::Documents))
                 || self.target.is_none() && self.limit.is_some())
             {
                 query_exec::extract_zone_predicates(filter, &mut owned_zone_preds);
@@ -949,6 +959,11 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
+    /// Whether the condition of this scan holds for one row.
+    pub(super) fn row_matches(&self, entity: &crate::storage::UnifiedEntity) -> RedDBResult<bool> {
+        self.matches_filter(entity, self.compiled_filter().as_ref())
+    }
+
     fn matches_filter(
         &self,
         entity: &crate::storage::UnifiedEntity,
@@ -958,9 +973,20 @@ impl<'a> DmlTargetScan<'a> {
             return super::having_exists::DeletePredicate {
                 filter,
                 exists: Some(plan),
+                side_values: &self.side_values,
             }
             .matches(self.runtime, self.table, entity);
         }
+        let complete;
+        let entity = match self.filter {
+            Some(filter) => {
+                complete =
+                    self.side_values
+                        .complete(self.runtime, self.table, filter, None, entity)?;
+                complete.as_ref()
+            }
+            None => entity,
+        };
         match (self.filter, compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?
@@ -1328,6 +1354,187 @@ mod tests {
                 .map(|row| i64_field(row, "v"))
                 .collect::<Vec<_>>(),
             [100, 200, 30]
+        );
+    }
+
+    fn document_counters() -> RedDBRuntime {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        exec(&rt, "CREATE DOCUMENT counters");
+        exec(&rt, "CREATE INDEX counters_id ON counters USING HASH (id)");
+        exec(
+            &rt,
+            r#"INSERT INTO counters DOCUMENT VALUES
+            ({"id":700,"slot":1,"n":10}), ({"id":700,"slot":2,"n":20}),
+            ({"id":800,"slot":3,"n":30}), ({"id":900,"slot":4,"n":40})"#,
+        );
+        rt
+    }
+
+    fn document_values(rt: &RedDBRuntime) -> Vec<(i64, i64, i64)> {
+        let rows = exec(rt, "SELECT slot, id, n FROM counters");
+        let mut values: Vec<_> = rows
+            .result
+            .records
+            .iter()
+            .map(|r| (i64_field(r, "slot"), i64_field(r, "id"), i64_field(r, "n")))
+            .collect();
+        values.sort_unstable();
+        values
+    }
+
+    // A peer commits between statement snapshot capture and the exclusive
+    // lock. Count discovery only on the waiting connection.
+    fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let (start, go) = mpsc::channel();
+        let (done, committed) = mpsc::channel();
+        let committed = Mutex::new(committed);
+        let caller = std::thread::current().id();
+        let explicit = rt.current_xid().is_some();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let (lookups, scans) = (probes.clone(), visits.clone());
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table != "counters" || std::thread::current().id() != caller {
+                    return;
+                }
+                match phase {
+                    MutationTestPhase::BeforeUpdateTableLock => {
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
+                            .expect("snapshot");
+                        start.send(()).unwrap();
+                        committed
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(15))
+                            .expect("peer committed");
+                        assert!(
+                            ctx.manager.real_writer_of_began_after(&ctx.snapshot, table),
+                            "peer must advance the collection past the waiting statement"
+                        );
+                    }
+                    MutationTestPhase::DmlTargetSelectionStarted if explicit => {
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
+                            .expect("explicit transaction snapshot");
+                        assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
+                    }
+                    MutationTestPhase::DmlIndexLookupStarted => {
+                        lookups.fetch_add(1, Ordering::Relaxed);
+                    }
+                    MutationTestPhase::DmlTargetScanCandidate => {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            })));
+        let affected = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                set_current_connection_id(787_001);
+                go.recv_timeout(Duration::from_secs(15))
+                    .expect("waiting UPDATE");
+                for sql in changes {
+                    assert_eq!(exec(rt, sql).affected_rows, 1);
+                }
+                clear_current_connection_id();
+                done.send(()).unwrap();
+            });
+            exec(rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows
+        });
+        rt.index_store_ref().set_mutation_test_hook(None);
+        (
+            affected,
+            probes.load(Ordering::Relaxed),
+            visits.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn b787_waiting_document_update_uses_index_for_duplicate_ids() {
+        let rt = document_counters();
+        let (affected, probes, visits) =
+            update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
+        assert_eq!(affected, 2);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 50)]
+        );
+        eprintln!("waiting document UPDATE probes={probes} scan_visits={visits}");
+        assert_eq!(
+            (probes, visits),
+            (1, 0),
+            "waiting document UPDATE scanned the collection"
+        );
+    }
+
+    #[test]
+    fn b787_document_predicate_uses_committed_membership_under_the_lock() {
+        let rt = document_counters();
+        let (affected, probes, visits) = update_waiting_for_peer(
+            &rt,
+            &[
+                "UPDATE counters SET id = 800 WHERE slot = 1",
+                "UPDATE counters SET id = 700 WHERE slot = 3",
+            ],
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 800, 10), (2, 700, 21), (3, 700, 31), (4, 900, 40)]
+        );
+        assert_eq!((probes, visits), (1, 0));
+    }
+
+    #[test]
+    fn b787_explicit_document_update_keeps_its_snapshot_and_rolls_back() {
+        let rt = document_counters();
+        exec(&rt, "BEGIN");
+        let (affected, probes, visits) =
+            update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
+        assert_eq!(affected, 2);
+        assert_eq!(probes, 0);
+        assert!(visits >= 4);
+        exec(&rt, "ROLLBACK");
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 10), (2, 700, 20), (3, 800, 30), (4, 900, 50)]
+        );
+    }
+
+    #[test]
+    fn b787_active_document_writer_still_forces_a_scan() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let rt = document_counters();
+        set_current_connection_id(787_002);
+        exec(&rt, "BEGIN");
+        assert_eq!(
+            exec(&rt, "UPDATE counters SET n = n + 10 WHERE id = 900").affected_rows,
+            1
+        );
+        clear_current_connection_id();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let scans = visits.clone();
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "counters" {
+                    assert_ne!(phase, MutationTestPhase::DmlIndexLookupStarted);
+                    if phase == MutationTestPhase::DmlTargetScanCandidate {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })));
+        let affected = exec(&rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows;
+        rt.index_store_ref().set_mutation_test_hook(None);
+        set_current_connection_id(787_002);
+        exec(&rt, "ROLLBACK");
+        clear_current_connection_id();
+        assert_eq!(affected, 2);
+        assert!(visits.load(Ordering::Relaxed) >= 4);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 40)]
         );
     }
 
