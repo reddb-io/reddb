@@ -300,7 +300,7 @@ impl RedDBRuntime {
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
-        let _admission = self.index_store_ref().admit_checkpoint();
+        let mut admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
         let lock_wait_started = std::time::Instant::now();
@@ -333,6 +333,7 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
                     publication.unlock_fair();
+                    drop(admission.take());
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,
