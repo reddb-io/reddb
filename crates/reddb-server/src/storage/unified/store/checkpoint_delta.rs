@@ -942,10 +942,13 @@ impl VolumeDeltaCoordinator {
     }
 
     pub(super) fn heavy_sorted_cooldown_active(&self) -> bool {
-        self.state
-            .lock()
-            .last_heavy_sorted_delta_at
-            .is_some_and(|at| at.elapsed() < VOLUME_DELTA_HEAVY_SORTED_COOLDOWN)
+        // Prototype: a checkpoint starts at the same fill every time.
+        false
+            && self
+                .state
+                .lock()
+                .last_heavy_sorted_delta_at
+                .is_some_and(|at| at.elapsed() < VOLUME_DELTA_HEAVY_SORTED_COOLDOWN)
     }
 
     fn record_trigger_reason(&self, reason: VolumeTriggerReason, headroom_critical: bool) {
@@ -2037,6 +2040,24 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
+                let mutations = self.checkpoint_mutations(&name, &manager);
+                // The fuller the list, the longer each statement waits, so
+                // that the checkpoint is done before anybody has to stop.
+                if mutations > OFF_LOCK_DELTA_TRIGGER_ROWS as u64 {
+                    const LONGEST: f64 = 0.1;
+                    let rows = self
+                        .checkpoint_row_bound(&name, &manager)
+                        .unwrap_or(DELTA_HANDOFF_HEADROOM_LIMIT);
+                    let room = DELTA_HANDOFF_HEADROOM_LIMIT - OFF_LOCK_DELTA_TRIGGER_ROWS;
+                    let full =
+                        rows.saturating_sub(OFF_LOCK_DELTA_TRIGGER_ROWS) as f64 / room as f64;
+                    if full > 0.0 && full < 1.0 {
+                        self.volume_deltas.wait_while_in_flight(
+                            &name,
+                            std::time::Duration::from_secs_f64(LONGEST * full * full),
+                        );
+                    }
+                }
                 if self.checkpoint_mutations(&name, &manager) >= DELTA_HANDOFF_HEADROOM_LIMIT as u64
                     && (self
                         .checkpoint_durable_rows
