@@ -519,7 +519,7 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
             }
         }
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
-        reddb_file::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"not a snapshot")
+        reddb_file::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
             .expect("broken copy");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,

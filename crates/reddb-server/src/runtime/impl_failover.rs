@@ -1195,7 +1195,7 @@ mod tests {
         // A copy that cannot be opened: the replica keeps answering with its old rows.
         let good_copy = dir.path().join("good-copy.rdb");
         std::fs::rename(&pending_path, &good_copy).expect("set the good copy aside");
-        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"not a snapshot")
+        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
             .expect("write a broken copy");
         runtime
             .complete_online_rebootstrap(25)
