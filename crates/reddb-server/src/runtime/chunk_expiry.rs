@@ -31,10 +31,10 @@ const TICK_TIME: Duration = Duration::from_millis(50);
 /// On a busy machine the deletion works in slices this long, with a pause after
 /// each (`BusySlot`), so that a statement never waits for a whole tick. It goes
 /// on, or a server that is always busy would keep every expired row.
-const BUSY_SLICE: Duration = Duration::from_millis(2);
-const BUSY_SLICES: usize = 10;
-/// A thousand rows take longer than a slice.
-const BUSY_BATCH: usize = 100;
+const BUSY_SLICE: Duration = Duration::from_micros(500);
+const BUSY_SLICES: usize = 40;
+/// More rows take longer than a slice.
+const BUSY_BATCH: usize = 25;
 
 /// A pass over every row finds late rows and empty chunks. The next one waits
 /// this many times the work of the last one.
