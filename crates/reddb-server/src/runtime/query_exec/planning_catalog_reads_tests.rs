@@ -1,7 +1,9 @@
 //! How often a statement takes a snapshot of the catalog, and how many entities
 //! those snapshots visit. A snapshot visits every resident entity of every
 //! collection, so a statement that takes one gets slower with the database.
+use crate::storage::query::planner::{CanonicalLogicalNode, CanonicalPlanner};
 use crate::{RedDBOptions, RedDBRuntime};
+use reddb_rql::ast::QueryExpr;
 
 const ORDERS: usize = 2000;
 const CUSTOMERS: usize = 200;
@@ -68,6 +70,64 @@ const STATEMENTS: &[(&str, &str)] = &[
         "VECTOR SEARCH skills SIMILAR TO [1.0, 0.0] LIMIT 10",
     ),
 ];
+
+/// More forms of a table read, for the comparison of the plans.
+const MORE_READS: &[&str] = &[
+    "SELECT * FROM orders",
+    "SELECT * FROM orders ORDER BY created DESC LIMIT 5 OFFSET 3",
+    "SELECT o.id FROM orders o WHERE o.customer = 42 AND o.created > 100 OFFSET 2",
+    "SELECT id, created * 2 AS twice FROM orders WHERE id IN (1, 2, 3) ORDER BY twice",
+    "SELECT id FROM orders WHERE created + 1 = 8",
+    "SELECT DISTINCT customer FROM orders WHERE customer < 5",
+    "SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer HAVING COUNT(*) > 1",
+    "SELECT * FROM docs",
+    "SELECT * FROM docs WHERE score = 7",
+    "SELECT doc_id, profile.org FROM docs WHERE region = 'r1' ORDER BY profile.org LIMIT 3",
+    "SELECT doc_id FROM docs WHERE region = 'r1' ORDER BY score DESC LIMIT 3 OFFSET 1",
+    "SELECT d.doc_id, o.id FROM docs d JOIN orders o ON d.doc_id = o.id WHERE d.score < 5",
+    "SELECT * FROM any LIMIT 5",
+    "SELECT * FROM any WHERE id = 7 LIMIT 5 OFFSET 1",
+    "SELECT * FROM missing WHERE id = 7",
+];
+
+/// What a run reads from a plan. It reads all four scans in the same way.
+fn operators(node: &CanonicalLogicalNode, depth: usize, out: &mut Vec<String>) {
+    let operator = match node.operator.as_str() {
+        "table_scan" | "index_seek" | "document_path_index_seek" => "scan",
+        other => other,
+    };
+    let details = if operator == "scan" {
+        None
+    } else {
+        Some(&node.details)
+    };
+    out.push(format!("{depth} {operator} {:?} {details:?}", node.source));
+    for child in &node.children {
+        operators(child, depth + 1, out);
+    }
+}
+
+fn compare_plans(runtime: &RedDBRuntime, layout: &str) {
+    let db = runtime.db();
+    let planner = CanonicalPlanner::new(&db);
+    let statements = STATEMENTS.iter().map(|(_, sql)| *sql);
+    for sql in statements.chain(MORE_READS.iter().copied()) {
+        let expr =
+            reddb_rql::modes::parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        if !matches!(
+            expr,
+            QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Hybrid(_)
+        ) {
+            continue;
+        }
+        let [explained, run] = [planner.build(&expr), planner.build_to_run(&expr)].map(|plan| {
+            let mut out = Vec::new();
+            operators(&plan.root, 0, &mut out);
+            out
+        });
+        assert_eq!(run, explained, "{layout}: {sql}");
+    }
+}
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
     runtime
@@ -138,6 +198,7 @@ fn seed(runtime: &RedDBRuntime) {
 fn report(runtime: &mut RedDBRuntime, layout: &str) {
     runtime.stop_background_tasks_for_test();
     run(runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    compare_plans(runtime, layout);
     for (name, sql) in STATEMENTS {
         // The first call may load an index.
         run(runtime, sql);

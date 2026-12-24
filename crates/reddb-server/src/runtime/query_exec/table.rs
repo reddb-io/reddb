@@ -4238,7 +4238,7 @@ fn execute_table_plan_with_candidates(
     query: &TableQuery,
     candidate_ids: Option<&[EntityId]>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Table(query.clone()));
+    let plan = CanonicalPlanner::new(db).build_to_run(&QueryExpr::Table(query.clone()));
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let context = RuntimeTableExecutionContext {
