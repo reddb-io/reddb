@@ -15,6 +15,8 @@
 //!   is tested before them.
 //! - A condition on `c.note` is not used early when the other table can have a
 //!   `note` too. A joined row without a `c.note` shows that other value.
+//! - A condition on a bare `region` is used early only if the other table cannot
+//!   have a `region`.
 //!
 //! In all other cases both sides are read as before.
 use super::*;
@@ -211,8 +213,15 @@ impl<'a> Side<'a> {
     /// the `WHERE` that only look at one of its columns.
     fn conditions(&self, filter: Option<&Filter>, other: &Side<'_>) -> Vec<Filter> {
         let early = filter.into_iter().flat_map(conjuncts).filter(|part| {
-            self.compares_own_column(part, false)
-                && condition_column(part).is_some_and(|column| self.is_only_here(column, other))
+            let Some(FieldRef::TableColumn { table, column }) = condition_field(part) else {
+                return false;
+            };
+            self.compares_own_column(part, true)
+                && if table.is_empty() {
+                    other.cannot_have(column)
+                } else {
+                    self.is_only_here(column, other)
+                }
         });
         self.own
             .iter()
@@ -227,13 +236,17 @@ impl<'a> Side<'a> {
         let key = |declared: &crate::physical::DeclaredColumnContract| {
             declared.primary_key && declared.name == column
         };
-        self.contract.declared_columns.iter().any(key)
-            || (other.contract.schema_mode == SchemaMode::Strict
-                && !other
-                    .contract
-                    .declared_columns
-                    .iter()
-                    .any(|declared| declared.name.eq_ignore_ascii_case(column)))
+        self.contract.declared_columns.iter().any(key) || other.cannot_have(column)
+    }
+
+    /// Whether no row of this table can have a value for `column`.
+    fn cannot_have(&self, column: &str) -> bool {
+        self.contract.schema_mode == SchemaMode::Strict
+            && !self
+                .contract
+                .declared_columns
+                .iter()
+                .any(|declared| declared.name.eq_ignore_ascii_case(column))
     }
 
     fn rows_max(&self) -> usize {
@@ -333,14 +346,18 @@ fn conjuncts(filter: &Filter) -> Box<dyn Iterator<Item = &Filter> + '_> {
     }
 }
 
-fn condition_column(filter: &Filter) -> Option<&str> {
+fn condition_field(filter: &Filter) -> Option<&FieldRef> {
     match filter {
         Filter::Compare { field, .. }
         | Filter::Between { field, .. }
-        | Filter::In { field, .. } => match field {
-            FieldRef::TableColumn { column, .. } => Some(column),
-            _ => None,
-        },
+        | Filter::In { field, .. } => Some(field),
+        _ => None,
+    }
+}
+
+fn condition_column(filter: &Filter) -> Option<&str> {
+    match condition_field(filter)? {
+        FieldRef::TableColumn { column, .. } => Some(column),
         _ => None,
     }
 }
