@@ -3978,8 +3978,9 @@ impl AuthStore {
         })
     }
 
-    /// Drop matching grants from a principal. Returns the number of
-    /// grants removed or narrowed.
+    /// Take `actions` away from the matching grants of a principal. A grant
+    /// keeps its other actions. Returns the number of grants removed or
+    /// narrowed.
     pub fn revoke(
         &self,
         granter: &UserId,
@@ -4027,7 +4028,6 @@ impl AuthStore {
         let revoke_cols = columns.filter(|cols| !cols.is_empty());
         let apply_revoke = |list: &mut Vec<Grant>| -> usize {
             let mut changed = 0usize;
-            let has_non_unmask = actions.iter().any(|a| *a != Action::Unmask);
             list.retain_mut(|gr| {
                 if gr.resource != *resource {
                     return true;
@@ -4038,9 +4038,8 @@ impl AuthStore {
                 {
                     return true;
                 }
-                let action_matches = actions.iter().any(|a| gr.actions.contains(a))
-                    || (gr.actions.contains(&Action::All) && has_non_unmask);
-                if !action_matches {
+                let left = actions_left(&gr.actions, actions);
+                if left == gr.actions {
                     return true;
                 }
                 if let Some(cols_to_drop) = revoke_cols {
@@ -4061,7 +4060,8 @@ impl AuthStore {
                     true
                 } else {
                     changed += 1;
-                    false
+                    gr.actions = left;
+                    !gr.actions.is_empty()
                 }
             });
             changed
@@ -5841,13 +5841,14 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Delete synthetic policies produced by SQL GRANT translation.
+    /// Take `actions` away from the synthetic policies produced by SQL GRANT
+    /// translation, and delete the ones that allow nothing any more.
     /// REVOKE uses this to keep the IAM lane and the legacy grant table
-    /// in lock-step. Returns how many were removed.
+    /// in lock-step. Returns how many were changed or deleted.
     ///
     /// `revoker_tenant` is the tenant of a tenant administrator: PUBLIC spans
     /// tenants, and only the grants of that tenant are theirs to remove.
-    pub fn delete_synthetic_grant_policies(
+    pub fn revoke_synthetic_grant_policies(
         &self,
         principal: &GrantPrincipal,
         resource: &Resource,
@@ -5878,7 +5879,7 @@ impl AuthStore {
             return Ok(0);
         }
 
-        let mut delete_ids = Vec::new();
+        let mut changed = Vec::new();
         if let Ok(policies) = self.policies.read() {
             for id in attached {
                 let Some(policy) = policies.get(&id) else {
@@ -5893,16 +5894,19 @@ impl AuthStore {
                 {
                     continue;
                 }
-                if synthetic_grant_matches(policy, resource, actions) {
-                    delete_ids.push(policy.id.clone());
-                }
+                changed.extend(synthetic_grant_without(policy, resource, actions));
             }
         }
 
-        for id in &delete_ids {
-            self.delete_policy(id)?;
+        let count = changed.len();
+        for policy in changed {
+            if policy.statements.is_empty() {
+                self.delete_policy(&policy.id)?;
+            } else {
+                self.put_policy_internal(policy)?;
+            }
         }
-        Ok(delete_ids.len())
+        Ok(count)
     }
 
     /// Apply the `REDDB_POLICY_BREAK_GLASS` recovery path: install or
@@ -6615,29 +6619,91 @@ fn delegated_resource_overlaps(
     }
 }
 
-fn synthetic_grant_matches(policy: &Policy, resource: &Resource, actions: &[Action]) -> bool {
-    policy.statements.iter().any(|st| {
-        st.effect == crate::auth::policies::Effect::Allow
-            && st.condition.is_none()
-            && grant_actions_overlap(&st.actions, actions)
-            && grant_resource_matches(&st.resources, resource)
-    })
+/// What `ALL` stands for once a REVOKE names a part of it. `UNMASK` is never
+/// a part of `ALL`.
+const ACTIONS_OF_ALL: [Action; 8] = [
+    Action::Select,
+    Action::Insert,
+    Action::Update,
+    Action::Delete,
+    Action::Truncate,
+    Action::References,
+    Action::Execute,
+    Action::Usage,
+];
+
+/// The actions of a grant that stay when `revoked` is taken away.
+fn actions_left(
+    held: &std::collections::BTreeSet<Action>,
+    revoked: &[Action],
+) -> std::collections::BTreeSet<Action> {
+    let revokes = |action: Action| {
+        revoked.contains(&action) || action != Action::Unmask && revoked.contains(&Action::All)
+    };
+    let mut left = held.clone();
+    if ACTIONS_OF_ALL.into_iter().any(revokes) && left.remove(&Action::All) {
+        left.extend(ACTIONS_OF_ALL);
+    }
+    left.retain(|action| !revokes(*action));
+    left
 }
 
-fn grant_actions_overlap(
-    patterns: &[crate::auth::policies::ActionPattern],
+/// The synthetic policy without `actions` on `resource`, or `None` if it
+/// allows none of them. Without a statement left, it has no use any more.
+fn synthetic_grant_without(
+    policy: &Policy,
+    resource: &Resource,
     actions: &[Action],
-) -> bool {
-    if actions.contains(&Action::All) {
-        return true;
-    }
-    patterns.iter().any(|pat| match pat {
-        crate::auth::policies::ActionPattern::Wildcard => true,
-        crate::auth::policies::ActionPattern::Exact(s) => {
-            actions.iter().any(|a| s.eq_ignore_ascii_case(a.as_str()))
+) -> Option<Policy> {
+    let mut changed = false;
+    let mut left = policy.clone();
+    left.statements.retain_mut(|st| {
+        if st.effect != crate::auth::policies::Effect::Allow
+            || st.condition.is_some()
+            || !grant_resource_matches(&st.resources, resource)
+        {
+            return true;
         }
-        crate::auth::policies::ActionPattern::Prefix(_) => false,
-    })
+        let kept = action_patterns_left(&st.actions, actions);
+        if kept != st.actions {
+            changed = true;
+            st.actions = kept;
+        }
+        !st.actions.is_empty()
+    });
+    left.updated_at = now_ms();
+    changed.then_some(left)
+}
+
+/// [`actions_left`] for the actions of a synthetic policy.
+fn action_patterns_left(
+    held: &[crate::auth::policies::ActionPattern],
+    revoked: &[Action],
+) -> Vec<crate::auth::policies::ActionPattern> {
+    use crate::auth::policies::ActionPattern;
+    if revoked.contains(&Action::All) {
+        return Vec::new();
+    }
+    let revokes = |name: &str| {
+        revoked
+            .iter()
+            .any(|a| name.eq_ignore_ascii_case(a.as_str()))
+    };
+    let mut left: Vec<ActionPattern> = Vec::new();
+    for pattern in held {
+        match pattern {
+            ActionPattern::Exact(name) if revokes(name) => {}
+            ActionPattern::Wildcard => left.extend(
+                ACTIONS_OF_ALL
+                    .iter()
+                    .map(|action| action.as_str().to_ascii_lowercase())
+                    .filter(|name| !revokes(name))
+                    .map(ActionPattern::Exact),
+            ),
+            other => left.push(other.clone()),
+        }
+    }
+    left
 }
 
 fn grant_resource_matches(

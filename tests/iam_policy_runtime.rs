@@ -1087,6 +1087,82 @@ fn revoke_removes_synthetic_grant_policy() {
     assert!(denied.is_err(), "revoke should remove the allow policy");
 }
 
+/// Which of the four statements `alice` may run on `orders`.
+fn rights_on_orders(rt: &RedDBRuntime) -> [bool; 4] {
+    [
+        "SELECT id FROM orders",
+        "INSERT INTO orders (id) VALUES (9)",
+        "UPDATE orders SET id = 1 WHERE id = 1",
+        "DELETE FROM orders WHERE id = 9",
+    ]
+    .map(|sql| as_user("alice", Role::Write, || rt.execute_query(sql)).is_ok())
+}
+
+#[test]
+fn revoke_takes_away_only_what_it_names() {
+    let nothing = [false; 4];
+    // The statements, what works after them, and the policies that are left.
+    let cases: &[(&[&str], [bool; 4], usize)] = &[
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT"],
+            [true, false, false, false],
+            1,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT", "REVOKE SELECT"],
+            nothing,
+            0,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT, SELECT"],
+            nothing,
+            0,
+        ),
+        (&["GRANT SELECT, INSERT", "REVOKE ALL"], nothing, 0),
+        (
+            &["GRANT ALL", "REVOKE INSERT"],
+            [true, false, true, true],
+            1,
+        ),
+        (&["GRANT ALL", "REVOKE INSERT", "REVOKE ALL"], nothing, 0),
+        // Each grant that has the right loses it.
+        (
+            &["GRANT INSERT", "GRANT SELECT, INSERT", "REVOKE INSERT"],
+            [true, false, false, false],
+            1,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE DELETE"],
+            [true, true, false, false],
+            1,
+        ),
+    ];
+    for grantee in ["alice", "PUBLIC"] {
+        for &(steps, expected, policies) in cases {
+            let (_dir, rt, store) = runtime_with_auth();
+            rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
+            rt.execute_query("INSERT INTO orders (id) VALUES (1)")
+                .unwrap();
+            for step in steps {
+                let to = if step.starts_with("GRANT") {
+                    "TO"
+                } else {
+                    "FROM"
+                };
+                let sql = format!("{step} ON TABLE orders {to} {grantee}");
+                as_user("admin", Role::Admin, || rt.execute_query(&sql))
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+            assert_eq!(rights_on_orders(&rt), expected, "{grantee}: {steps:?}");
+            assert_eq!(store.list_policies().len(), policies, "{steps:?}");
+            if grantee == "alice" {
+                let alice = reddb::auth::UserId::platform("alice");
+                assert_eq!(store.effective_grants(&alice).len(), policies, "{steps:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn insert_column_policy_allows_named_columns_with_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
