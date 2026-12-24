@@ -248,7 +248,7 @@ curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | ba
 Pin a version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v0.1.2
+curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v1.62.25
 ```
 
 ### npx

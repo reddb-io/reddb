@@ -531,6 +531,127 @@ fn concat_operator_literal_column_and_mixed_values_return_plain_text() {
 }
 
 #[test]
+fn concat_operator_formats_typed_values_on_either_side_and_in_chains() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    run(
+        "CREATE TABLE parts (n INT, big BIGINT, f FLOAT, amount DECIMAL, \
+         active BOOLEAN, day DATE, label TEXT)",
+    );
+    run(
+        "INSERT INTO parts (n, big, f, amount, active, day, label) VALUES \
+         (7, 9007199254740993, 2.5, '1.23', true, '2024-02-29', 'item')",
+    );
+    for (expr, expected) in [
+        ("n || label", "7item"),
+        ("label || n", "item7"),
+        ("big || ':' || f", "9007199254740993:2.5"),
+        (
+            "amount || ':' || active || ':' || day",
+            "1.2300:true:2024-02-29",
+        ),
+        (
+            "day || ':' || active || ':' || amount",
+            "2024-02-29:true:1.2300",
+        ),
+        ("label || (n || '!')", "item7!"),
+        ("CONCAT(label, NULL, n)", "item7"),
+    ] {
+        let sql = format!("SELECT {expr} AS v FROM parts");
+        assert_eq!(text_at(&run(&sql), 0, "v"), expected, "{sql}");
+    }
+    for (expr, expected) in [
+        ("7 || 'x'", "7x"),
+        ("'x' || 7", "x7"),
+        ("true || '-' || 3", "true-3"),
+        ("CONCAT('x', NULL, 'y')", "xy"),
+    ] {
+        let sql = format!("SELECT {expr} AS v");
+        assert_eq!(text_at(&run(&sql), 0, "v"), expected, "{sql}");
+    }
+    for expr in [
+        "NULL || n",
+        "n || NULL",
+        "label || NULL || n",
+        "n || NULL || label",
+    ] {
+        let sql = format!("SELECT {expr} AS v FROM parts");
+        assert_eq!(
+            run(&sql).result.records[0].get("v"),
+            Some(&Value::Null),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn concat_operator_preserves_native_column_formatting() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    run("CREATE TABLE assets (token UUID, mac MACADDR, link ROWREF, label TEXT, missing TEXT)");
+    run("INSERT INTO assets (token, mac, link, label, missing) VALUES \
+         ('00112233-4455-6677-8899-aabbccddeeff', '01:23:45:67:89:ab', 'row:other:42', 'item', NULL)");
+    let source = run("SELECT token FROM assets");
+    assert_eq!(
+        source.result.records[0].get("token"),
+        Some(&Value::Uuid(
+            0x00112233445566778899aabbccddeeff_u128.to_be_bytes()
+        ))
+    );
+    for (expr, expected) in [
+        ("label || token", "item00112233-4455-6677-8899-aabbccddeeff"),
+        ("token || label", "00112233-4455-6677-8899-aabbccddeeffitem"),
+        ("mac || '/' || link", "01:23:45:67:89:ab/row:other:42"),
+        (
+            "CONCAT(label, missing, token)",
+            "item00112233-4455-6677-8899-aabbccddeeff",
+        ),
+    ] {
+        let sql = format!("SELECT {expr} AS v FROM assets");
+        assert_eq!(text_at(&run(&sql), 0, "v"), expected, "{sql}");
+    }
+    let null = run("SELECT missing || token AS v FROM assets");
+    assert_eq!(null.result.records[0].get("v"), Some(&Value::Null));
+}
+
+#[test]
+fn concat_operator_handles_bound_values_and_nulls() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    seed_concat_tables(&rt);
+    let sql = "SELECT $1 || name || $2 AS v FROM concat_t";
+    for (left, right, expected) in [
+        (
+            Value::Integer(7),
+            Value::Boolean(false),
+            Value::text("7alicefalse"),
+        ),
+        (
+            Value::Date(0),
+            Value::Decimal(12_300),
+            Value::text("1970-01-01alice1.2300"),
+        ),
+        (
+            Value::Email("a@example.com".into()),
+            Value::Url("https://example.com/".into()),
+            Value::text("a@example.comalicehttps://example.com/"),
+        ),
+        (Value::Null, Value::Integer(7), Value::Null),
+        (Value::Integer(7), Value::Null, Value::Null),
+    ] {
+        let result = rt
+            .execute_query_with_params(sql, &[left, right])
+            .expect(sql);
+        assert_eq!(result.result.records[0].get("v"), Some(&expected));
+    }
+}
+
+#[test]
 fn concat_function_uses_same_plain_text_coercion_as_operator() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     seed_concat_tables(&rt);

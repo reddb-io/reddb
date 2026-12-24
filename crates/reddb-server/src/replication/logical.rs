@@ -1794,13 +1794,17 @@ impl LogicalChangeApplier {
                         // Target collection existed but no such entity —
                         // the delete found nothing to remove.
                         metrics.record(ApplyErrorKind::Miss);
-                        tracing::warn!(
-                            target: "reddb::replication::apply",
-                            lsn = record.lsn,
-                            collection = %record.collection,
-                            entity_id = record.entity_id,
-                            "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
-                        );
+                        // Normal for a message that was consumed before the
+                        // primary logged its insert.
+                        if record.entity_kind != "queue_message" {
+                            tracing::warn!(
+                                target: "reddb::replication::apply",
+                                lsn = record.lsn,
+                                collection = %record.collection,
+                                entity_id = record.entity_id,
+                                "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
+                            );
+                        }
                     }
                     Err(crate::storage::StoreError::CollectionNotFound(name)) => {
                         // The whole collection is absent on the replica —
@@ -1987,6 +1991,7 @@ impl LogicalChangeApplier {
                 store
                     .context_index()
                     .index_entity(&record.collection, &entity);
+                db.refresh_turbo_vector(&record.collection, &entity);
                 // Keep HypertableRegistry chunk bounds synchronized on hot-mirrors
                 // and rebalanced nodes so promoted owners retain accurate chunk
                 // pruning and columnar sealing metadata without full scans.
@@ -2714,6 +2719,26 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// Only the primary can know whether the row is really gone.
+    #[test]
+    fn a_replica_refuses_an_insert_without_its_row() {
+        let (db, path) = open_db();
+        let applier = LogicalChangeApplier::new(0);
+        for operation in [ChangeOperation::Insert, ChangeOperation::Update] {
+            let mut change = delete_record(1, "users", 50);
+            change.operation = operation;
+            applier
+                .apply(&db, &change, ApplyMode::Replica)
+                .expect_err("the replica must stop");
+        }
+        assert_eq!(applier.last_applied_lsn(), 0);
+        applier
+            .apply(&db, &delete_record(1, "users", 50), ApplyMode::Replica)
+            .expect("the repaired record");
+        assert_eq!(applier.last_applied_lsn(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
 
     fn open_db() -> (RedDB, std::path::PathBuf) {

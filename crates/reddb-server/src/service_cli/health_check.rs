@@ -163,8 +163,17 @@ async fn ask_https(target: &str, question: &[u8]) -> Result<(), String> {
     read_status(tls).await
 }
 
+fn grpc_liveness_request() -> tonic::Request<crate::grpc::proto::Empty> {
+    let mut request = tonic::Request::new(crate::grpc::proto::Empty {});
+    request.metadata_mut().insert(
+        crate::grpc::HEALTH_PROBE,
+        tonic::metadata::MetadataValue::from_static("live"),
+    );
+    request
+}
+
 async fn ask_grpc(target: &str, tls: bool) -> Result<(), String> {
-    use crate::grpc::proto::{red_db_client::RedDbClient, Empty};
+    use crate::grpc::proto::red_db_client::RedDbClient;
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 
     let scheme = if tls { "https" } else { "http" };
@@ -179,10 +188,10 @@ async fn ask_grpc(target: &str, tls: bool) -> Result<(), String> {
         endpoint = endpoint.tls_config(config).map_err(|e| e.to_string())?;
     }
     let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
-    // The Health RPC also reports degraded service. Liveness only requires
-    // that the server completed the call, just like /health/live.
+    // Older servers ignore the metadata and return their full report.
+    // Completion proves liveness even when that report says degraded.
     RedDbClient::new(channel)
-        .health(Empty {})
+        .health(grpc_liveness_request())
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -359,6 +368,34 @@ mod tests {
         early.read_to_string(&mut answer).expect("answer");
         assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
         healthy("running");
+        tasks.block_on(async {
+            use crate::grpc::proto::{red_db_client::RedDbClient, Empty};
+            let channel =
+                tonic::transport::Endpoint::from_shared(format!("http://{}", addresses[1]))
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+            let mut client = RedDbClient::new(channel);
+            let live = client
+                .health(grpc_liveness_request())
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(live.state, "alive");
+            assert!(live.healthy && live.checked_at_unix_ms > 0);
+            let ordinary = client.health(Empty {}).await.unwrap().into_inner();
+            assert!(matches!(
+                ordinary.state.as_str(),
+                "healthy" | "degraded" | "unhealthy"
+            ));
+            let ready = client
+                .ready(grpc_liveness_request())
+                .await
+                .unwrap()
+                .into_inner();
+            assert_ne!(ready.state, "alive");
+        });
         assert_eq!(check_health(&addresses[0], HealthCheck::HttpReady), Ok(()));
         tasks.shutdown_background();
     }

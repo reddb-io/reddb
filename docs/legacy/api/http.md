@@ -710,9 +710,9 @@ curl -X PUT http://127.0.0.1:5000/config/ai.default.provider \
 Set a subtree (the server flattens it into individual keys):
 
 ```bash
-curl -X PUT http://127.0.0.1:5000/config/storage.hnsw \
+curl -X PUT http://127.0.0.1:5000/config/ai.default \
   -H 'content-type: application/json' \
-  -d '{"value": {"m": 32, "ef_search": 100}}'
+  -d '{"value": {"provider": "groq", "model": "llama-3.3-70b-versatile"}}'
 ```
 
 Delete a config key:

@@ -817,6 +817,10 @@ pub struct SegmentManager {
     extra_row_fields: RwLock<HashSet<String>>,
     /// Lock-free gate: false on homogeneous / positional tables (zero overhead).
     has_extra_row_fields: AtomicBool,
+    /// Rows that began and that finished their way from a sealed segment into
+    /// the growing one. In between, a row is in neither of them.
+    moves_begun: AtomicU64,
+    moves_done: AtomicU64,
     /// Set if a collection exceeds `MAX_OBSERVED_EXTRA_ROW_FIELDS` distinct custom names.
     extra_row_fields_overflowed: AtomicBool,
     /// One-shot flag ensuring cold paged-reopen hydration from storage metadata
@@ -890,6 +894,8 @@ impl SegmentManager {
             column_schema: RwLock::new(None),
             snapshot_rows_aligned: AtomicBool::new(false),
             schema_epoch: CachePadded::new(AtomicU64::new(0)),
+            moves_begun: AtomicU64::new(0),
+            moves_done: AtomicU64::new(0),
             recovery_row_schemas: RwLock::new(Vec::new()),
             extra_row_fields: RwLock::new(HashSet::new()),
             has_extra_row_fields: AtomicBool::new(false),
@@ -2177,6 +2183,30 @@ impl SegmentManager {
         self.get_with_metadata(id, |entity, _| visit(entity))
     }
 
+    /// The physical row `id`, where `None` proves that it doesn't exist. A plain
+    /// look-up can also miss a row that is on its way to another segment.
+    #[doc(hidden)]
+    pub fn try_get_or_prove_absent(
+        &self,
+        id: EntityId,
+    ) -> Result<Option<UnifiedEntity>, crate::storage::error::StoreError> {
+        for _ in 0..1_000 {
+            let done = self.moves_done.load(Ordering::SeqCst);
+            let begun = self.moves_begun.load(Ordering::SeqCst);
+            if let Some(entity) = self.try_get(id, usize::MAX)? {
+                return Ok(Some(entity));
+            }
+            if begun == done && self.moves_begun.load(Ordering::SeqCst) == begun {
+                return Ok(None);
+            }
+            std::thread::yield_now();
+        }
+        Err(crate::storage::error::StoreError::Internal(format!(
+            "rows of '{}' are still being moved",
+            self.collection
+        )))
+    }
+
     /// [`Self::get_with`], with a look-up for the entity's metadata fields.
     #[doc(hidden)]
     pub fn get_with_metadata<T>(
@@ -2204,37 +2234,41 @@ impl SegmentManager {
         None
     }
 
-    /// Resolve a physical graph node reference without cloning historical payloads.
+    /// Resolve a physical graph node reference without cloning historical payloads:
+    /// the logical node, and the transaction that wrote this version of it.
     /// This deliberately ignores MVCC: callers must authorize the visible logical
-    /// node separately. The callback bounds every segment probe, including misses.
+    /// node separately. The callback bounds every segment probe, including misses,
+    /// and the read of a node that a checkpoint left only on disk.
     #[doc(hidden)]
     pub fn graph_node_logical_id(
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Option<EntityId> {
+    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
+        let identity = |entity: &UnifiedEntity| {
+            matches!(entity.kind, EntityKind::GraphNode(_))
+                .then(|| (entity.logical_id(), entity.xmin))
+        };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = growing_arc.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
+        for segment in self.sealed.read().iter() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let segment = segment.read();
-            if let Some(entity) = segment.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = segment.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        None
+        if !self.has_backing() || !before_segment() {
+            return Ok(None);
+        }
+        Ok(self.try_get(id, usize::MAX)?.as_ref().and_then(identity))
     }
 
     /// Pin the source inventory across sealing/consolidation. Consumers hydrate
@@ -2481,6 +2515,17 @@ impl SegmentManager {
     }
 
     fn rewrite_sealed_entity_into_growing(
+        &self,
+        entity: UnifiedEntity,
+        metadata: Option<&Metadata>,
+    ) -> Result<(), SegmentError> {
+        self.moves_begun.fetch_add(1, Ordering::SeqCst);
+        let moved = self.move_sealed_entity_into_growing(entity, metadata);
+        self.moves_done.fetch_add(1, Ordering::SeqCst);
+        moved
+    }
+
+    fn move_sealed_entity_into_growing(
         &self,
         entity: UnifiedEntity,
         metadata: Option<&Metadata>,
@@ -4317,6 +4362,20 @@ impl SegmentManager {
         );
     }
 
+    /// Visit every resident entity of the segments that may hold a graph
+    /// record, whatever its visibility. A collection without any costs one
+    /// check per segment.
+    pub(super) fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_in_segments(
+            |segment| {
+                segment.may_contain_graph_kind(GraphEntityKind::Node)
+                    || segment.may_contain_graph_kind(GraphEntityKind::Edge)
+            },
+            || true,
+            callback,
+        );
+    }
+
     /// Visit every entity visible under an explicit MVCC snapshot.
     ///
     /// Returning `false` from `callback` stops the scan early. Hidden entities
@@ -5194,6 +5253,25 @@ mod tests {
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
+
+    #[test]
+    fn a_row_on_its_way_to_another_segment_is_not_called_absent() {
+        let manager = SegmentManager::new("events");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "events", id, vec![]);
+        manager.insert(row(1)).unwrap();
+        manager.force_seal().unwrap();
+        manager.update(row(1)).unwrap();
+        let find = |id| manager.try_get_or_prove_absent(EntityId::new(id));
+        assert!(find(1).unwrap().is_some());
+        assert!(find(2).unwrap().is_none());
+
+        // Another thread has begun to move a row.
+        manager.moves_begun.fetch_add(1, Ordering::SeqCst);
+        assert!(find(1).unwrap().is_some());
+        assert!(find(2).is_err());
+        manager.moves_done.fetch_add(1, Ordering::SeqCst);
+        assert!(find(2).unwrap().is_none());
+    }
 
     #[test]
     fn legacy_physical_root_cache_checks_seed_and_row_revision() {

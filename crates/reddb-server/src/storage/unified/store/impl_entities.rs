@@ -390,6 +390,18 @@ impl UnifiedStore {
             .remove_from_graph_label_index_batch(collection, entity_ids)
     }
 
+    pub(crate) fn graph_labels_complete(&self, collection: &str) -> bool {
+        self.resident.graph_labels_complete(collection)
+    }
+
+    pub(crate) fn complete_graph_labels(
+        &self,
+        collection: &str,
+        stored: HashMap<String, Vec<EntityId>>,
+    ) {
+        self.resident.complete_graph_labels(collection, stored)
+    }
+
     /// Look up entity IDs for a graph node label across all collections.
     pub fn lookup_graph_nodes_by_label(&self, label: &str) -> Vec<EntityId> {
         self.resident.lookup_graph_nodes_by_label(label)

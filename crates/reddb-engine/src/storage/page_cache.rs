@@ -416,7 +416,7 @@ impl RingBufferContext {
 enum RingEvictOutcome {
     Absent,
     PromotedToHot,
-    Evicted(Option<Box<Page>>),
+    Evicted(Option<Page>),
 }
 
 /// Number of 128-byte-padded reader lock slots inside [`PaddedRwLock`] (`16`
@@ -623,9 +623,8 @@ impl EvictionHand {
 struct CacheEntry {
     /// Identity of the index key owning this slot, protected with its image.
     page_id: u32,
-    /// The cached page (heap-boxed so unoccupied/evicted slots hold 8 bytes
-    /// rather than a 16 KiB inline buffer inside the slot Vec).
-    page: Box<Page>,
+    /// The cached page. Its buffer is on the heap, so an empty slot is small.
+    page: Page,
     /// Pin count (page cannot be evicted while pinned)
     pin_count: usize,
     /// Whether the page is dirty (modified)
@@ -636,7 +635,7 @@ impl CacheEntry {
     fn new(page_id: u32, page: Page, dirty: bool) -> Self {
         Self {
             page_id,
-            page: Box::new(page),
+            page,
             pin_count: 0,
             dirty,
         }
@@ -1308,7 +1307,7 @@ impl PageCacheShard {
             .and_then(|e| e.as_ref())
             .filter(|entry| entry.page_id == page_id)
         {
-            let result = read(entry.page.as_ref());
+            let result = read(&entry.page);
             drop(entries);
 
             if touch_visited {
@@ -1422,7 +1421,7 @@ impl PageCacheShard {
                 let mut entries = cache_write(&self.entries);
                 if let Some(Some(entry)) = entries.get_mut(slot) {
                     if replace_existing {
-                        *entry.page = page;
+                        entry.page = page;
                         entry.dirty |= dirty;
                     }
                 }
@@ -1644,7 +1643,7 @@ impl PageCacheShard {
                     // Still under the lock a hit reads through.
                     self.dirty_evictions.fetch_add(1, Ordering::SeqCst);
                 }
-                (*entry.page, entry.dirty)
+                (entry.page, entry.dirty)
             };
 
             // Release the metadata slot (tag -> empty, visited -> false).
@@ -1820,7 +1819,7 @@ impl PageCacheShard {
             free_slots.push(slot);
         }
 
-        entry.map(|e| *e.page)
+        entry.map(|e| e.page)
     }
 
     /// Flush all dirty pages
@@ -1835,7 +1834,7 @@ impl PageCacheShard {
         for (&page_id, &slot) in index.iter() {
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
+                    dirty_pages.push((page_id, entry.page.clone()));
                 }
             }
         }
@@ -1866,7 +1865,7 @@ impl PageCacheShard {
         if !entry.dirty {
             return None;
         }
-        let page = entry.page.as_ref().clone();
+        let page = entry.page.clone();
         entry.dirty = false;
         drop(entries);
         drop(index);
@@ -1894,7 +1893,7 @@ impl PageCacheShard {
             }
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
-                    dirty_pages.push((page_id, entry.page.as_ref().clone()));
+                    dirty_pages.push((page_id, entry.page.clone()));
                 }
             }
         }
@@ -2346,7 +2345,7 @@ impl PageCache {
                     ctx.recycled_pages = ctx.recycled_pages.saturating_add(1);
                     SCAN_RING_RECYCLED_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
                     if let Some(dirty_page) = dirty_opt {
-                        dirty_victims.push(*dirty_page);
+                        dirty_victims.push(dirty_page);
                     }
                     break;
                 }
@@ -3320,29 +3319,29 @@ mod tests {
         const OPS: usize = 5_000;
         const CAPACITY: usize = 200_000;
 
-        // Sharded: 1 worker baseline.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s1 = Arc::clone(&sharded);
-        let sharded_serial = run_workload(1, OPS * WORKERS, move |id, page| {
-            s1.insert(id, page.clone());
-            let _ = s1.get(id);
-        });
+        // Each case counts its fastest of three turns, so a turn that shared
+        // the processors with other tests doesn't decide.
+        let mut fastest = [std::time::Duration::MAX; 3];
+        for _ in 0..3 {
+            // Sharded: 1 worker baseline, then WORKERS parallel.
+            for (case, workers) in [(0, 1), (1, WORKERS)] {
+                let sharded = Arc::new(PageCache::new(CAPACITY));
+                let took = run_workload(workers, OPS * WORKERS / workers, move |id, page| {
+                    sharded.insert(id, page.clone());
+                    let _ = sharded.get(id);
+                });
+                fastest[case] = fastest[case].min(took);
+            }
 
-        // Sharded: WORKERS parallel.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s2 = Arc::clone(&sharded);
-        let sharded_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            s2.insert(id, page.clone());
-            let _ = s2.get(id);
-        });
-
-        // Legacy: WORKERS parallel.
-        let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
-        let l2 = Arc::clone(&legacy);
-        let legacy_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            l2.insert(id, page.clone());
-            let _ = l2.get(id);
-        });
+            // Legacy: WORKERS parallel.
+            let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
+            let took = run_workload(WORKERS, OPS, move |id, page| {
+                legacy.insert(id, page.clone());
+                let _ = legacy.get(id);
+            });
+            fastest[2] = fastest[2].min(took);
+        }
+        let [sharded_serial, sharded_parallel, legacy_parallel] = fastest;
 
         eprintln!(
             "page_cache concurrency: sharded 1w={:?} sharded {}w={:?} legacy {}w={:?}",

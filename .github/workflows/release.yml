@@ -52,7 +52,8 @@ env:
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 concurrency:
   group: release-${{ inputs.channel || 'stable' }}-${{ github.ref }}-${{ inputs.preview_platforms && 'preview' || inputs.build_only && 'build' || 'publish' }}
-  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only }}
+  # A tag push has no inputs, and GitHub refuses an empty value here.
+  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only || false }}
 
 jobs:
   platforms:
@@ -221,8 +222,9 @@ jobs:
   plan:
     name: Plan release
     runs-on: ubuntu-latest
-    permissions: {contents: read}
+    permissions: {contents: read, actions: read}
     outputs:
+      archives: ${{ steps.promote.outputs.archives }}
       should_skip: ${{ steps.plan.outputs.should_skip }}
       release_channel: ${{ steps.plan.outputs.release_channel }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
@@ -315,6 +317,15 @@ jobs:
           echo "github_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "publish_cargo=${PUBLISH_CARGO}" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve approved native archives for this tag
+        id: promote
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.build_only && steps.plan.outputs.release_channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.package_version }}
+          MATRIX: ${{ needs.platforms.outputs.matrix_build }}
+        run: python3 scripts/release_artifacts.py plan
+
       - name: Check workspace version consistency
         if: steps.plan.outputs.should_skip != 'true'
         run: bash scripts/check-versions.sh
@@ -347,6 +358,28 @@ jobs:
     needs:
       - platforms
     if: ${{ !inputs.preview_platforms && (needs.platforms.outputs.any == 'true') }}
+
+  qualification:
+    name: Record native release artifacts for v${{ needs.plan.outputs.package_version }}
+    needs: [plan, platforms, build, build-static, build-addon, verify-native-sdk]
+    if: |-
+      ${{ inputs.build_only && !cancelled() && needs.plan.result == 'success' &&
+          needs.build.result == 'success' && needs.build-addon.result == 'success' &&
+          needs.verify-native-sdk.result == 'success' &&
+          (needs.platforms.outputs.enabled_static != 'true' || needs.build-static.result == 'success') }}
+    runs-on: ubuntu-24.04
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Bind version, platforms and archive digests to the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+          MATRIX: ${{ needs.platforms.outputs.matrix_build }}
+        run: python3 scripts/release_artifacts.py record
+
   build:
     name: Build ${{ matrix.asset_name }}
     needs:
@@ -355,9 +388,9 @@ jobs:
     if: |-
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
     runs-on: ${{ matrix.os }}
-    permissions: {contents: read}
+    permissions: {contents: read, actions: read}
     timeout-minutes: 90
-    continue-on-error: ${{ matrix.optional == true }}
+    continue-on-error: ${{ matrix.optional == true && needs.plan.outputs.archives == '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
@@ -384,17 +417,30 @@ jobs:
           node scripts/sync-version.js
           bash scripts/check-versions.sh
 
+      - &restore-native
+        name: Restore approved archive by ID and verify SHA-256
+        if: needs.plan.outputs.archives != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVES: ${{ needs.plan.outputs.archives }}
+          ARCHIVE_NAME: ${{ matrix.asset_name }}
+        run: python scripts/release_artifacts.py restore
+
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        if: needs.plan.outputs.archives == ''
         with:
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
       - uses: ./.github/actions/install-protoc
+        if: needs.plan.outputs.archives == ''
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        if: needs.plan.outputs.archives == '' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-${{ runner.os }}-${{ matrix.target }}
           cache-on-failure: "true"
@@ -402,6 +448,7 @@ jobs:
             . -> target
 
       - name: Build
+        if: needs.plan.outputs.archives == ''
         shell: bash
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -452,12 +499,13 @@ jobs:
           fi
 
       - name: Strip (Linux native)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        if: needs.plan.outputs.archives == '' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
         run: |
           strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red
           strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red_client
 
       - name: Package assets
+        if: needs.plan.outputs.archives == ''
         shell: bash
         run: |
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
@@ -468,6 +516,7 @@ jobs:
           done
 
       - name: Package shared embedded ABI
+        if: needs.plan.outputs.archives == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -552,7 +601,7 @@ jobs:
           path: |
             red-${{ matrix.asset_name }}*
             red_client-${{ matrix.asset_name }}*
-            reddb-ffi-${{ matrix.asset_name }}*
+            reddb-ffi-${{ matrix.asset_name }}.tar.gz*
 
   # Build fully static Linux musl binaries independently of native targets so
   # artifact-sizes and wasm-cluster never wait on Windows builds.
@@ -564,7 +613,7 @@ jobs:
     if: |-
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_static == 'true')) }}
     runs-on: ${{ matrix.os }}
-    permissions: {contents: read}
+    permissions: {contents: read, actions: read}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -572,13 +621,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *sync-release-version
+      - *restore-native
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        if: needs.plan.outputs.archives == ''
         with:
           targets: ${{ matrix.target }}
       - uses: ./.github/actions/install-protoc
+        if: needs.plan.outputs.archives == ''
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-musl-${{ matrix.target }}
           cache-on-failure: "true"
@@ -586,13 +639,14 @@ jobs:
             . -> target
 
       - name: Install QEMU user emulator for ARM64 static PGO training
-        if: matrix.target == 'aarch64-unknown-linux-musl'
+        if: needs.plan.outputs.archives == '' && (matrix.target == 'aarch64-unknown-linux-musl')
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-user-static
 
       - name: Build (musl, static + Clean-Room PGO + fat LTO)
+        if: needs.plan.outputs.archives == ''
         # Keep the pinned messense musl-cross Docker images so C/C++ crypto and
         # compression crates (aws-lc-sys, ring, zstd-sys) link strictly against
         # musl without glibc leaks. Mount only registry/ and git/ into the
@@ -689,6 +743,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" target "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
 
       - name: Package assets
+        if: needs.plan.outputs.archives == ''
         shell: bash
         run: |
           for BIN in red red_client; do
@@ -741,9 +796,9 @@ jobs:
     if: |-
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
     runs-on: ${{ matrix.os }}
-    permissions: {contents: read}
+    permissions: {contents: read, actions: read}
     timeout-minutes: 90
-    continue-on-error: ${{ matrix.optional == true }}
+    continue-on-error: ${{ matrix.optional == true && needs.plan.outputs.archives == '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
@@ -751,16 +806,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - *sync-release-version
+      - name: Restore approved Node addon by ID and verify SHA-256
+        if: needs.plan.outputs.archives != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVES: ${{ needs.plan.outputs.archives }}
+          ARCHIVE_NAME: addon-${{ matrix.asset_name }}
+        run: python scripts/release_artifacts.py restore
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        if: needs.plan.outputs.archives == ''
         with:
           targets: ${{ matrix.target }}
       - uses: ./.github/actions/install-protoc
+        if: needs.plan.outputs.archives == ''
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        if: needs.plan.outputs.archives == '' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
           workspaces: drivers/node -> target
@@ -769,7 +835,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Build + smoke-test Node addon (in-process embedded engine)
+      - name: Build Node addon (in-process embedded engine)
+        if: needs.plan.outputs.archives == ''
         # `@reddb-io/sdk` loads this as `reddb.node` instead of spawning `red`.
         # Only legs that run on their own architecture build it, because an
         # addon is only shipped once it has been LOADED and answered a request
@@ -792,6 +859,12 @@ jobs:
           if [[ "${{ matrix.target }}" == *linux* ]]; then
             strip --strip-unneeded -R .comment -R '.note*' "${OUT}"
           fi
+          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
+
+      - name: Smoke-test Node addon
+        shell: bash
+        run: |
+          OUT="reddb-node-${{ matrix.asset_name }}.node"
           ls -lh "${OUT}"
           node -e '
             const { Engine } = require(require("path").resolve(process.argv[1]))
@@ -800,7 +873,7 @@ jobs:
             e.close()
             if (!r.result) { console.error(JSON.stringify(r)); process.exit(1) }
           ' "${OUT}"
-          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
+
           echo "Node addon ${OUT} loaded and answered a request"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1182,7 +1255,7 @@ jobs:
           ## Compatibility
 
           - Server, CLI, client packages, crates, and container images are published from the same tag: \`${TAG}\`.
-          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the `@reddb-io/red-*` platform packages) and checksum manifest.
+          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the \`@reddb-io/red-*\` platform packages) and checksum manifest.
           - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/legacy/clients/sdk-compatibility.md).
 
           ## Installation
