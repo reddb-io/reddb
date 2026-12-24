@@ -6,11 +6,6 @@ use reddb_rql::ast::{AlterTableQuery, CreateCollectionQuery, QueryExpr};
 /// endpoints. Every entry point authorizes the caller the same way the
 /// equivalent statement does.
 impl RedDBRuntime {
-    pub(crate) fn authorize_statement(&self, expr: &QueryExpr) -> RedDBResult<()> {
-        self.check_query_privilege(expr)
-            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
-    }
-
     /// Create a collection with no declared model.
     pub(crate) fn create_untyped_collection(
         &self,

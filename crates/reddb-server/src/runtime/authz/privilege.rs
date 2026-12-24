@@ -1583,6 +1583,12 @@ impl RedDBRuntime {
         self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
     }
 
+    /// Shared by the embedded tree adapter and the native server handlers.
+    pub(crate) fn authorize_statement(&self, expr: &reddb_rql::ast::QueryExpr) -> RedDBResult<()> {
+        self.check_query_privilege(expr)
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+    }
+
     /// Check that the current caller may run `expr`.
     pub(crate) fn check_query_privilege(
         &self,
