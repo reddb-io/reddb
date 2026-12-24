@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: fe30519140a8bf1f766e4a946b7ece468c45750c
+          ref: c84ae97317e0961b8e00d96f5182d57a72339e09
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,7 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/queue_progress_tests|loaded_by_an_older/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  --test cluster_queue_subscribe_e2e --test cold_control_events --test control_events_config --test control_events_policy --test control_events_user --test event_filters --test pg_wire_tls_smoke --test primitive_wire_compat --test queue_ack_nack_wire_compat_transport --test queue_delayed_messages --test queue_extend_lease --test queue_parser --test queue_parser_snapshots --test queue_policy_descriptor --test queue_read_wait_cap_and_txn --test queue_read_wait_grpc_smoke --test queue_read_wait_http_smoke --test queue_read_wait_pg_wire_smoke --test queue_read_wait_redwire_smoke --test queue_read_wait_runtime --test queue_read_wait_telemetry --test queue_retry_policy --test queue_shaped_claim_lifecycle --test queue_transaction_recovery --test transactional_replication -E 'kind(test) + test(/queue|event|insert_admission|mvcc|transaction|pg_wire|postgres|::pg/)'
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
