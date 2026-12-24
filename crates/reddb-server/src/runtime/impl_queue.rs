@@ -3295,7 +3295,7 @@ impl RedDBRuntime {
                 // (immediate requeue — pre-#723 behavior).
                 let effective_delay_ms = delay_ms.or(config.retry_delay_ms).unwrap_or(0);
                 let pending_attempt = ps.read_pending_attempt(&did).map_err(map_qse)?;
-                let nack_attempts = pending_attempt.attempts.saturating_add(1);
+                let nack_attempts = lifecycle.deliveries(&pending_attempt);
                 let retry_available_at_ns = if effective_delay_ms > 0 {
                     Some(now_ns().saturating_add(effective_delay_ms.saturating_mul(1_000_000)))
                 } else {
