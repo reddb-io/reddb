@@ -32,9 +32,8 @@ use crate::storage::query::planner::{
 };
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::unified::dsl::{
-    apply_filters, cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp,
-    FilterValue as DslFilterValue, MatchComponents, QueryResult as DslQueryResult, ScoredMatch,
-    TextSearchBuilder,
+    cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp, FilterValue as DslFilterValue,
+    MatchComponents, QueryResult as DslQueryResult, ScoredMatch, TextSearchBuilder,
 };
 use crate::storage::unified::store::{
     NativeCatalogSummary, NativeManifestSummary, NativePhysicalState, NativeRecoverySummary,

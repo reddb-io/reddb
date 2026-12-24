@@ -2,6 +2,8 @@
 //!
 //! Utility functions for filtering, similarity calculation, and text extraction.
 
+use std::cmp::Ordering;
+
 use reddb_types::Value;
 
 use super::super::entity::{EntityData, EntityKind, UnifiedEntity};
@@ -32,7 +34,7 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
     match &entity.data {
         EntityData::Node(node) => node.get(field).cloned(),
         EntityData::Edge(edge) => edge.get(field).cloned(),
-        EntityData::Row(row) => row.get_by_name(field).cloned(),
+        EntityData::Row(row) => row.get_field(field).cloned(),
         EntityData::Vector(vec) => {
             if field == "content" {
                 vec.content.as_ref().map(|c| Value::text(c.clone()))
@@ -45,37 +47,68 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
     }
 }
 
-/// Match a filter against a value
-pub fn match_filter(value: &Option<Value>, op: &FilterOp, filter_value: &FilterValue) -> bool {
-    match (value, op, filter_value) {
-        (Some(Value::Text(s)), FilterOp::Equals, FilterValue::String(fs)) => &**s == fs.as_str(),
-        (Some(Value::Integer(i)), FilterOp::Equals, FilterValue::Int(fi)) => *i == *fi,
-        (Some(Value::Float(f)), FilterOp::Equals, FilterValue::Float(ff)) => {
-            (*f - *ff).abs() < 0.0001
-        }
-        (Some(Value::Boolean(b)), FilterOp::Equals, FilterValue::Bool(fb)) => *b == *fb,
-
-        (Some(Value::Text(s)), FilterOp::Contains, FilterValue::String(fs)) => {
-            s.contains(fs.as_str())
-        }
-        (Some(Value::Text(s)), FilterOp::StartsWith, FilterValue::String(fs)) => {
-            s.starts_with(fs.as_str())
-        }
-        (Some(Value::Text(s)), FilterOp::EndsWith, FilterValue::String(fs)) => {
-            s.ends_with(fs.as_str())
-        }
-
-        (Some(Value::Integer(i)), FilterOp::GreaterThan, FilterValue::Int(fi)) => *i > *fi,
-        (Some(Value::Integer(i)), FilterOp::LessThan, FilterValue::Int(fi)) => *i < *fi,
-        (Some(Value::Float(f)), FilterOp::GreaterThan, FilterValue::Float(ff)) => *f > *ff,
-        (Some(Value::Float(f)), FilterOp::LessThan, FilterValue::Float(ff)) => *f < *ff,
-
-        (None, FilterOp::IsNull, _) => true,
-        (Some(_), FilterOp::IsNotNull, _) => true,
-        (None, FilterOp::IsNotNull, _) => false,
-        (Some(_), FilterOp::IsNull, _) => false,
-
+/// Match a filter against a value. As in SQL, a comparison with a value that
+/// is missing or null is never true.
+pub fn match_filter(value: &Option<Value>, op: &FilterOp, expected: &FilterValue) -> bool {
+    let value = value.as_ref().filter(|value| !matches!(value, Value::Null));
+    let Some(value) = value else {
+        return *op == FilterOp::IsNull;
+    };
+    let order = |expected: &FilterValue| compare_with_filter(value, expected);
+    let text = |test: fn(&str, &str) -> bool| match (value, expected) {
+        (Value::Text(text), FilterValue::String(expected)) => test(text, expected),
         _ => false,
+    };
+    match op {
+        FilterOp::IsNull => false,
+        FilterOp::IsNotNull => true,
+        FilterOp::Equals => order(expected) == Some(Ordering::Equal),
+        FilterOp::NotEquals => {
+            !matches!(expected, FilterValue::Null) && order(expected) != Some(Ordering::Equal)
+        }
+        FilterOp::GreaterThan => order(expected) == Some(Ordering::Greater),
+        FilterOp::GreaterThanOrEquals => order(expected).is_some_and(Ordering::is_ge),
+        FilterOp::LessThan => order(expected) == Some(Ordering::Less),
+        FilterOp::LessThanOrEquals => order(expected).is_some_and(Ordering::is_le),
+        FilterOp::Contains => text(|text, part| text.contains(part)),
+        FilterOp::StartsWith => text(|text, part| text.starts_with(part)),
+        FilterOp::EndsWith => text(|text, part| text.ends_with(part)),
+        FilterOp::In => match expected {
+            FilterValue::List(items) => items
+                .iter()
+                .any(|item| order(item) == Some(Ordering::Equal)),
+            _ => false,
+        },
+        FilterOp::Between => match expected {
+            FilterValue::Range(low, high) => {
+                order(low).is_some_and(Ordering::is_ge) && order(high).is_some_and(Ordering::is_le)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// `None` when the two can't be compared.
+fn compare_with_filter(value: &Value, expected: &FilterValue) -> Option<Ordering> {
+    let whole = match value {
+        Value::Integer(number) | Value::BigInt(number) => Some(i128::from(*number)),
+        Value::UnsignedInteger(number) => Some(i128::from(*number)),
+        _ => None,
+    };
+    let number = || match value {
+        Value::Float(number) => Some(*number),
+        Value::Decimal(_) | Value::DecimalText(_) => value.display_string().parse().ok(),
+        _ => whole.map(|number| number as f64),
+    };
+    match (value, expected) {
+        (Value::Text(text), FilterValue::String(expected)) => Some((**text).cmp(expected.as_str())),
+        (Value::Boolean(value), FilterValue::Bool(expected)) => Some(value.cmp(expected)),
+        (_, FilterValue::Int(expected)) => match whole {
+            Some(whole) => Some(whole.cmp(&i128::from(*expected))),
+            None => number()?.partial_cmp(&(*expected as f64)),
+        },
+        (_, FilterValue::Float(expected)) => number()?.partial_cmp(expected),
+        _ => None,
     }
 }
 
