@@ -22,6 +22,7 @@ pub(super) mod indexed_scan;
 mod join;
 mod json_writers;
 pub(super) mod lateral;
+pub(super) mod ordered_end;
 mod row_stream;
 pub(crate) mod table;
 mod vector;

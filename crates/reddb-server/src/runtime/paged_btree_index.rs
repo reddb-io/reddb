@@ -5,6 +5,10 @@ pub(crate) mod subtree_summary;
 
 pub use subtree_summary::{subtree_summary_stats, SubtreeSummaryStatsSnapshot};
 
+#[path = "paged_btree_ordered_end.rs"]
+mod ordered_end;
+pub(super) use ordered_end::OrderedEnd;
+
 use super::index_store::{
     index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
     IndexMethodKind, IndexStore, RegisteredIndex,
@@ -467,6 +471,8 @@ pub(super) struct RuntimeBtreeIndex {
     /// Strictly in-RAM opt-in adjunct subtree aggregation summary (`B-74a`).
     /// `None` by default (`0 B` overhead until explicitly attached). Never persisted.
     subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
+    /// Attempts so far to prove [`OverlayBtree::every_row_posted`].
+    proof_attempts: parking_lot::Mutex<u64>,
 }
 
 /// Attempts of a range read without the publication lock before it takes it.
@@ -482,6 +488,13 @@ pub(super) struct ValidatedRangeRows {
 
 const RANGE_REUSE_BYTES: usize = 64 * 1024;
 const DOCUMENT_RANGE_REUSE_BYTES: usize = 512 * 1024;
+
+/// A page may open several disjoint ranges. Count physical postings before
+/// suppressing old base versions and charge the entire last group of equal keys.
+struct PostingBudget {
+    limit: usize,
+    spent: usize,
+}
 
 /// What a range read without the publication lock found.
 enum Unfenced {
@@ -504,6 +517,10 @@ struct OverlayBtree {
     /// column). Tracked strictly in memory so covering index scans fail closed
     /// instead of silently dropping rows lacking a column.
     omitted_rows: BTreeSet<EntityId>,
+    /// Whether every row of the collection has a posting here or on disk.
+    /// `None`: not known. A row without an indexed column has none and makes
+    /// this `false` for as long as the index is open.
+    every_row_posted: Option<bool>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
     /// Bounded circular delta ring (`1,024` entries, ~8 KiB lazily allocated on
@@ -608,6 +625,7 @@ impl OverlayBtree {
     }
 
     fn mark_omitted(&mut self, entity_id: EntityId) {
+        self.every_row_posted = Some(false);
         self.record_base_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
         self.remove_current(entity_id);
         if self.omitted_rows.insert(entity_id) {
@@ -697,6 +715,7 @@ impl OverlayBtree {
                     revision: cut,
                     delta_ring: subtree_summary::OverlayDeltaRing::at_revision(cut),
                     holds_every_row,
+                    every_row_posted: self.every_row_posted,
                     ..Default::default()
                 },
             ));
@@ -1858,9 +1877,11 @@ impl RuntimeBtreeIndex {
             not_selective,
             distinct,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lookup_with_rows(
         &self,
         range: &Range,
@@ -1869,6 +1890,7 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         mut reuse: Option<&mut Option<ValidatedRangeRows>>,
+        mut budget: Option<&mut PostingBudget>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         // No key lies between the bounds: no row matches, and an ordered map
         // refuses such a range.
@@ -1897,6 +1919,7 @@ impl RuntimeBtreeIndex {
                 not_selective,
                 distinct,
                 reuse.as_deref_mut(),
+                budget.as_deref_mut(),
             ) {
                 Err(StoreError::ReadLimitExceeded { required_bytes, .. })
                     if limit < ceiling && required_bytes <= ceiling =>
@@ -2088,6 +2111,7 @@ impl RuntimeBtreeIndex {
         wide: bool,
         not_selective: &std::cell::Cell<bool>,
         staged: &mut Option<ValidatedRangeRows>,
+        budget: Option<&mut PostingBudget>,
     ) -> Result<Unfenced, StoreError> {
         let generation = self.generation.load(Ordering::Acquire);
         let Some(index) = self.postings(store, manager, false) else {
@@ -2118,6 +2142,9 @@ impl RuntimeBtreeIndex {
             }
         }
         let candidates_max = candidates_max(manager.count(), wide);
+        let candidates_max = budget.as_ref().map_or(candidates_max, |b| {
+            candidates_max.min(b.limit.saturating_sub(b.spent))
+        });
         let mut candidates = Vec::new();
         {
             let mut cursor = index.ordered_range(
@@ -2141,6 +2168,7 @@ impl RuntimeBtreeIndex {
             }
         }
         drop(index);
+        let mut counted = candidates.len();
         {
             let overlay = self.overlay.read();
             if !overlay.scan_required.is_empty() {
@@ -2172,7 +2200,6 @@ impl RuntimeBtreeIndex {
                     return Ok(Unfenced::Done(None));
                 }
             }
-            let mut counted = candidates.len();
             candidates.retain(|entity_id| !overlay.touched.contains_key(entity_id));
             for (_, entity_ids) in overlay
                 .postings
@@ -2195,15 +2222,19 @@ impl RuntimeBtreeIndex {
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
-        if candidates.len() > ids_max {
+        let cumulative = budget
+            .as_ref()
+            .map_or(candidates.len(), |b| b.spent.saturating_add(counted));
+        if cumulative > ids_max {
             // Ask for the memory before the rows are read, not halfway.
             return Err(StoreError::ReadLimitExceeded {
-                required_bytes: candidates.len() * std::mem::size_of::<EntityId>(),
+                required_bytes: cumulative.saturating_mul(std::mem::size_of::<EntityId>()),
                 limit_bytes: read_bytes_max,
             });
         }
         // Rows on the same page one after another, not in the order of the keys.
         candidates.sort_unstable();
+        let expected = candidates.len();
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         // Charge both the vector slots and variable-sized data. If the cut
@@ -2278,6 +2309,14 @@ impl RuntimeBtreeIndex {
         if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
+        if let Some(budget) = budget {
+            // The next interval excludes this one. An out-of-range projection
+            // or duplicate means a posting cannot vouch for its row.
+            if ids.len() != expected || ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Ok(Unfenced::Done(None));
+            }
+            budget.spent += counted;
+        }
         Ok(Unfenced::Done(Some(ids)))
     }
 
@@ -2292,6 +2331,7 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         reuse: Option<&mut Option<ValidatedRangeRows>>,
+        mut budget: Option<&mut PostingBudget>,
     ) -> Result<Option<HashCandidates>, StoreError> {
         let store = runtime.db().store();
         let manager = store
@@ -2337,6 +2377,7 @@ impl RuntimeBtreeIndex {
                     wide,
                     not_selective,
                     &mut staged,
+                    budget.as_deref_mut(),
                 )? {
                     Unfenced::Done(found) => {
                         return Ok(found.map(|mut found| {
@@ -2353,6 +2394,9 @@ impl RuntimeBtreeIndex {
                             HashCandidates::owned(found, Box::new(output))
                         }));
                     }
+                    // Never change generations or retry a doubtful row under
+                    // another fence halfway through an ordered page.
+                    Unfenced::Retry | Unfenced::Fenced if budget.is_some() => return Ok(None),
                     Unfenced::Retry => continue,
                     Unfenced::Fenced => break,
                 }
@@ -3497,6 +3541,7 @@ impl IndexStore {
                 reuse.as_deref_mut().filter(|_| {
                     provider.projection.is_document || matches!(filter, Filter::Between { .. })
                 }),
+                None,
             )? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
@@ -3799,6 +3844,7 @@ impl RuntimeBtreeIndex {
         snapshot_manager: &crate::storage::transaction::snapshot::SnapshotManager,
         data_root: u32,
         expected_base_rows: u64,
+        rows_max: u64,
         cancel: &crate::runtime::query_budget::QueryCancellationHandle,
     ) -> crate::RedDBResult<bool> {
         let index_root = index.root_page_id();
@@ -3807,7 +3853,7 @@ impl RuntimeBtreeIndex {
                 return Ok(complete);
             }
         }
-        if expected_base_rows > COVERING_CERTIFY_MAX_BASE_ROWS {
+        if expected_base_rows > rows_max {
             return Ok(false);
         }
         let mut postings = 0u64;
@@ -4057,6 +4103,7 @@ impl IndexStore {
             &snapshot_manager,
             data_root,
             base_rows,
+            COVERING_CERTIFY_MAX_BASE_ROWS,
             cancel,
         )? {
             record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
@@ -4662,6 +4709,7 @@ impl IndexStore {
             &snapshot_manager,
             data_root,
             base_rows,
+            COVERING_CERTIFY_MAX_BASE_ROWS,
             cancel,
         )? {
             return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
@@ -5359,6 +5407,9 @@ impl RedDBRuntime {
             });
             // Asked after the walk: rows that moved to disk during it count.
             overlay.holds_every_row = super::paged_hash_index::no_rows_on_disk(&manager);
+            if overlay.holds_every_row {
+                overlay.every_row_posted.get_or_insert(true);
+            }
         }
         prepared.paged_btrees.write().insert(
             (index.collection.clone(), index.name.clone()),
@@ -5372,6 +5423,7 @@ impl RedDBRuntime {
                 generation: AtomicU64::new(0),
                 certified_complete_root: parking_lot::RwLock::new(None),
                 subtree_summary: parking_lot::Mutex::new(None),
+                proof_attempts: parking_lot::Mutex::new(0),
             }),
         );
         prepared.has_paged_btrees.store(true, Ordering::Release);
