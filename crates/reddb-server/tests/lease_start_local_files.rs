@@ -604,11 +604,14 @@ fn a_kill_during_the_upload_leaves_the_former_generation_valid() {
     assert!(store.set_aside("a").is_empty(), "{}", back.log);
     assert_eq!(store.run("b", &["rows"]).ok().rows, [ROWS_OF_A]);
 
-    // The first disk is lost after such a kill.
+    // The first disk is lost after such kills.
     let store = Store::new(Kind::Archive);
     store.killed_with_unpublished_rows();
-    let killed = store.run_with("a", &["rows"], &upload);
-    assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+    for _ in 0..3 {
+        let killed = store.run_with("a", &["rows"], &upload);
+        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+    }
+    fs::remove_dir_all(store.root.path().join("a")).expect("lose the disk");
     let other = store.run("b", &["rows"]).ok();
     assert_eq!(other.rows, ["1=start 2=start 3=start"], "{}", other.log);
 }
