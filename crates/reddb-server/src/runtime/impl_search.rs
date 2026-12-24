@@ -3,6 +3,9 @@ use crate::application::SearchContextInput;
 use crate::storage::unified::context_index::{entity_tokens_for_search, tokenize_query};
 use reddb_rql::ast::Expr;
 
+#[path = "ask_review.rs"]
+mod ask_review;
+
 const ASK_AUDIT_COLLECTION: &str = "red.ask.audit";
 const ASK_SYNTHESIS_SYSTEM_PROMPT: &str = include_str!("ai/prompts/ask_synthesis.txt");
 
@@ -2672,7 +2675,8 @@ impl RedDBRuntime {
                     &params,
                     &purpose,
                     &observations,
-                    budget.executed_steps(),
+                    &mut budget,
+                    &slice,
                     &provider_names,
                     &synth_model,
                     &settings,
@@ -2698,16 +2702,17 @@ impl RedDBRuntime {
         candidate_params: &[crate::json::Value],
         final_purpose: &str,
         observations: &[crate::runtime::ai::ask_planner::PlannerObservation],
-        executed_steps: &[crate::runtime::ai::ask_planner::PlanStep],
+        budget: &mut crate::runtime::ai::ask_planner::PlanBudget,
+        slice: &crate::runtime::ai::ask_planner::NarrowedSlice,
         provider_names: &[String],
         synth_model: &str,
         settings: &crate::runtime::ai::cost_guard::Settings,
         transport: crate::runtime::ai::transport::AiTransport,
     ) -> RedDBResult<RuntimeQueryResult> {
         let executed = self.execute_planner_candidate(scope, candidate_rql, candidate_params)?;
-        let (sources_flat_json, source_urns, source_payloads) =
+        let (mut sources_flat_json, mut source_urns, source_payloads) =
             planner_sources_from_result(&executed.result);
-        let sources_flat_bytes =
+        let mut sources_flat_bytes =
             crate::json::to_vec(&sources_flat_json).unwrap_or_else(|_| b"[]".to_vec());
         let sources_count = source_urns.len();
 
@@ -2771,7 +2776,7 @@ impl RedDBRuntime {
                 }
             }
         }
-        let synthesized = synthesized.ok_or_else(|| {
+        let mut synthesized = synthesized.ok_or_else(|| {
             ask_failover_exhausted_to_error(
                 crate::runtime::ai::provider_failover::FailoverExhausted {
                     attempts: failed_attempts,
@@ -2779,6 +2784,27 @@ impl RedDBRuntime {
             )
         })?;
 
+        let review = ask_review::Review {
+            runtime: self,
+            scope,
+            question,
+            slice,
+            credential,
+            model: synth_model,
+            settings,
+            tenant: &tenant_key,
+        }
+        .run(
+            &mut synthesized,
+            budget,
+            &mut sources_flat_json,
+            &mut source_urns,
+        )?;
+        if source_urns.len() != sources_count {
+            sources_flat_bytes = crate::json::to_vec(&sources_flat_json)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        let sources_count = source_urns.len();
         let citations_json =
             citations_to_json(&synthesized.citation_result.citations, &source_urns);
         let validation_json = validation_to_json_with_mode_warning(
@@ -2791,13 +2817,19 @@ impl RedDBRuntime {
             crate::json::to_vec(&citations_json).unwrap_or_else(|_| b"[]".to_vec());
         let validation_bytes =
             crate::json::to_vec(&validation_json).unwrap_or_else(|_| b"{}".to_vec());
-        let reasoning_json = planner_reasoning_json(
+        let mut reasoning_json = planner_reasoning_json(
             plan,
             observations,
             candidate_rql,
             candidate_params,
             final_purpose,
         );
+        if let Some(review) = review {
+            if review["additional_sources"].as_u64().unwrap_or(0) > 0 {
+                reasoning_json["evidence_policy"] = crate::json!("final_query_and_review");
+            }
+            reasoning_json["review"] = review;
+        }
         let exploratory_queries_json = planner_exploratory_queries_json(observations);
         let reasoning_bytes =
             crate::json::to_vec(&reasoning_json).unwrap_or_else(|_| b"{}".to_vec());
@@ -2809,7 +2841,11 @@ impl RedDBRuntime {
 
         let citation_markers = citation_markers(&synthesized.citation_result.citations);
         let intent_label = plan.intent.as_str();
-        let step_labels: Vec<&str> = executed_steps.iter().map(|step| step.as_str()).collect();
+        let step_labels: Vec<&str> = budget
+            .executed_steps()
+            .iter()
+            .map(|step| step.as_str())
+            .collect();
         let plan_summary = format!("{}; steps=[{}]", plan.summary(), step_labels.join(","));
         self.record_ask_audit(AskAuditInput {
             scope,

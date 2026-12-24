@@ -54,6 +54,7 @@ export type QueryParam =
 export interface AskSource {
   urn: string
   payload: string
+  review?: { span: string; sql: string; position: number; cut: boolean; limited: boolean }
 }
 
 export interface AskCitation {
@@ -92,7 +93,15 @@ export interface AskReasoningStep {
 
 export interface AskReasoning {
   summary: string
-  evidence_policy: 'final_query_only'
+  evidence_policy: 'final_query_only' | 'final_query_and_review'
+  review?: {
+    engine: 'chat' | 'systemone'
+    calls: number
+    reads: number
+    edits: number
+    comparison_edits: number
+    additional_sources: number
+  }
   steps: AskReasoningStep[]
 }
 
