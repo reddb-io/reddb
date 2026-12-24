@@ -1,11 +1,14 @@
 //! Full reads while other sessions change the rows, and while the segments of
 //! the table are sealed, merged and saved (B-789).
 use super::*;
+use crate::replication::cdc::ChangeRecord;
+use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+use crate::replication::ReplicationConfig;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ROWS: i64 = 1200;
 const WRITERS: i64 = 3;
@@ -247,6 +250,75 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
     let runtime = RedDBRuntime::with_options(options).expect("reopen");
     assert!(rows(&runtime, "v >= -2") == expected, "after a restart");
     check(&rows(&runtime, "v + 1 > 0"), 0..ROWS, "after a restart");
+}
+
+/// The same on a replica, where each change of a row arrives as the whole row.
+#[test]
+fn full_reads_of_a_replica_find_every_row_once() {
+    let options = RedDBOptions::in_memory().with_replication(ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(options).expect("primary");
+    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica");
+    let position = AtomicU64::new(0);
+    let follow = |sql: &str| {
+        run(&primary, sql);
+        let applier = LogicalChangeApplier::new(position.load(Ordering::Acquire));
+        let log = primary.primary_replication().expect("a primary");
+        let since = applier.last_applied_lsn();
+        for (_, bytes) in log.wal_buffer.read_since(since, usize::MAX) {
+            let change = ChangeRecord::decode(&bytes).expect("a change");
+            applier
+                .apply(&replica.db(), &change, ApplyMode::Replica)
+                .expect("apply");
+        }
+        position.store(applier.last_applied_lsn(), Ordering::Release);
+    };
+    follow("CREATE TABLE numbers (id INTEGER, v INTEGER)");
+    let values: Vec<String> = (0..ROWS)
+        .map(|id| format!("({id}, {})", id * SCALE))
+        .collect();
+    for part in values.chunks(100) {
+        let sql = format!("INSERT INTO numbers (id, v) VALUES {}", part.join(", "));
+        follow(&sql);
+    }
+    let table = replica
+        .db()
+        .store()
+        .get_collection("numbers")
+        .expect("numbers");
+    table.force_seal().expect("seal");
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (replica, table, stop, follow) = (&replica, &table, &stop, &follow);
+        let changes = scope.spawn(move || {
+            let mut turn = 0;
+            while !stop.load(Ordering::Acquire) {
+                turn += 1;
+                let first = turn * 7919 % (ROWS - 20);
+                let last = if turn % 3 == 0 { first + 19 } else { first };
+                follow(&format!(
+                    "UPDATE numbers SET v = v + 1 WHERE id BETWEEN {first} AND {last}"
+                ));
+                if turn % 10 == 0 {
+                    table.force_seal().expect("seal");
+                    table.run_maintenance().expect("merge");
+                }
+            }
+            turn
+        });
+        let readers: Vec<_> = (0..2)
+            .map(|reader| scope.spawn(move || read(replica, reader)))
+            .collect();
+        let read: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+        stop.store(true, Ordering::Release);
+        assert!(changes.join().expect("changes") > 10);
+        for reader in read {
+            reader.expect("reader");
+        }
+    });
+    let expected = rows(&primary, "v >= 0");
+    check(&expected, 0..ROWS, "the primary");
+    assert!(rows(&replica, "v >= 0") == expected, "at the end");
 }
 
 /// Leaves no connection behind on a thread.

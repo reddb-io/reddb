@@ -617,6 +617,30 @@ impl std::fmt::Display for BookmarkWaitError {
 
 impl std::error::Error for BookmarkWaitError {}
 
+/// The number of one replayed row change. Without [`Self::commit`] the change
+/// is taken back.
+struct ReplayedChange {
+    manager: std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    xid: u64,
+}
+
+impl ReplayedChange {
+    /// Call it while the storage lock is still held, so that no checkpoint
+    /// meets rows that are logged and whose number is still open.
+    fn commit(self) {
+        self.manager.commit(self.xid);
+    }
+}
+
+impl Drop for ReplayedChange {
+    fn drop(&mut self) {
+        // Nothing to do after a commit.
+        if self.manager.is_active(self.xid) {
+            self.manager.rollback(self.xid);
+        }
+    }
+}
+
 /// Shared logical change applier so replica replay and PITR converge on the
 /// same semantics. Stateful (PLAN.md Phase 11.5): tracks the last applied
 /// LSN + payload hash so duplicates / older LSNs / gaps / divergences are
@@ -1263,7 +1287,7 @@ impl LogicalChangeApplier {
                                 &self.metrics,
                                 tx_xid,
                                 None,
-                                Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                                Some((runtime.as_ref(), has_idx, &mut ts_interner, &mut tx_xids)),
                             )
                             .map_err(|source| {
                                 LogicalApplyError::Apply {
@@ -1283,7 +1307,7 @@ impl LogicalChangeApplier {
                             &self.metrics,
                             None,
                             None,
-                            Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                            Some((runtime.as_ref(), has_idx, &mut ts_interner, &mut tx_xids)),
                         )
                         .map_err(|source| LogicalApplyError::Apply {
                             lsn: rec.lsn,
@@ -1520,6 +1544,7 @@ impl LogicalChangeApplier {
             Option<&crate::RedDBRuntime>,
             bool,
             &mut crate::runtime::TimeseriesBatchInterner,
+            &mut Vec<u64>,
         )>,
     ) -> RedDBResult<()> {
         if db.options().read_only {
@@ -1561,7 +1586,7 @@ impl LogicalChangeApplier {
             None
         };
         let runtime: Option<&crate::RedDBRuntime> = match &batch_ctx {
-            Some((rt, _, _)) => *rt,
+            Some((rt, _, _, _)) => *rt,
             None => owned_runtime.as_ref(),
         };
         let indexes = runtime.map(|runtime| runtime.index_store_ref());
@@ -1584,7 +1609,7 @@ impl LogicalChangeApplier {
             None
         };
         let has_indexes = match &batch_ctx {
-            Some((_, has_idx, _)) => *has_idx,
+            Some((_, has_idx, _, _)) => *has_idx,
             None => indexes.is_some_and(|idx| idx.has_any_index_for_collection(&record.collection)),
         };
         // Decode before changing either data or indexes. Collect only affected
@@ -1624,7 +1649,7 @@ impl LogicalChangeApplier {
                         "range replication requires inline time series tags".into(),
                     ));
                 }
-                point.series_id = Some(if let Some((_, _, interner)) = batch_ctx.as_mut() {
+                point.series_id = Some(if let Some((_, _, interner, _)) = batch_ctx.as_mut() {
                     interner.intern(&store, &record.collection, &point.metric, &point.tags)?
                 } else {
                     crate::runtime::intern_timeseries_series(
@@ -1642,6 +1667,28 @@ impl LogicalChangeApplier {
                 .as_ref()
                 .is_some_and(|entity| matches!(entity.kind, EntityKind::TableRow { .. }))
         });
+        // A change of a row stores a new version and ends the earlier one. Both
+        // must become visible at the same moment, or a reader that begins in
+        // between finds neither. So the change is a transaction of its own.
+        let changes_row = incoming.as_ref().is_some_and(|entity| {
+            matches!(entity.kind, EntityKind::TableRow { .. })
+                && entity.xmax == 0
+                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
+        });
+        let mut change = None;
+        let transaction_xid = match (transaction_xid, runtime) {
+            (None, Some(runtime)) if changes_row => {
+                let manager = runtime.snapshot_manager();
+                let xid = manager.begin_in(&record.collection);
+                match batch_ctx.as_mut() {
+                    // The batch commits it when all of its rows are on disk.
+                    Some((_, _, _, xids)) => xids.push(xid),
+                    None => change = Some(ReplayedChange { manager, xid }),
+                }
+                Some(xid)
+            }
+            (transaction_xid, _) => transaction_xid,
+        };
         let metadata = record
             .metadata
             .as_ref()
@@ -2122,6 +2169,9 @@ impl LogicalChangeApplier {
             }
             observe_committed_xid();
         }
+        if let Some(change) = change {
+            change.commit();
+        }
         // Issue #1242 — only reached on successful apply (all early `return
         // Err` paths skip this). Fenced and error records never reach here.
         metrics
@@ -2574,6 +2624,165 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(applier.last_applied_lsn(), 2);
+    }
+
+    // Different physical versions of one logical row. The SQL value identifies
+    // the version, so even a singleton result can be checked for staleness.
+    fn user_version(db: &RedDB, id: u64, operation: ChangeOperation) -> ChangeRecord {
+        let mut entity = table_row_entity(id);
+        entity.set_logical_id(EntityId::new(1));
+        change_record_from_entity(
+            id,
+            100 + id,
+            operation,
+            "users",
+            "row",
+            &entity,
+            db.store().format_version(),
+            None,
+        )
+    }
+
+    fn assert_user_version(runtime: &crate::RedDBRuntime, expected: u64) {
+        let rows = runtime
+            .execute_query("SELECT id FROM users")
+            .expect("read users")
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::UnsignedInteger(expected)));
+    }
+
+    #[test]
+    fn replica_row_update_rolls_back_on_wal_failure_and_survives_retry_and_restart() {
+        let dir = tempfile::tempdir().expect("directory");
+        let open = |dir: &std::path::Path| {
+            crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(dir.join("replica.rdb"))
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_auto_checkpoint(0),
+            )
+            .expect("open")
+        };
+        let replica = open(dir.path());
+        replica
+            .execute_query("CREATE TABLE users (id INT)")
+            .expect("table");
+        let db = replica.db();
+        let applier = LogicalChangeApplier::new(0);
+        let seed = user_version(&db, 1, ChangeOperation::Insert);
+        applier.apply(&db, &seed, ApplyMode::Replica).expect("seed");
+        replica.checkpoint().expect("seed checkpoint");
+        let update = user_version(&db, 2, ChangeOperation::Update);
+        db.store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        let error = applier
+            .apply(&db, &update, ApplyMode::Replica)
+            .expect_err("WAL failure");
+        assert!(
+            error
+                .to_string()
+                .contains("injected deferred WAL append failure"),
+            "{error}"
+        );
+        assert_eq!(applier.last_applied_lsn(), 1);
+        assert_user_version(&replica, 1);
+        let failed = tempfile::tempdir().expect("copy after failure");
+        copy_files(dir.path(), failed.path());
+        assert_user_version(&open(failed.path()), 1);
+
+        applier
+            .apply(&db, &update, ApplyMode::Replica)
+            .expect("retry");
+        assert_eq!(applier.last_applied_lsn(), 2);
+        assert_user_version(&replica, 2);
+        let logged = tempfile::tempdir().expect("copy before checkpoint");
+        copy_files(dir.path(), logged.path());
+        assert_user_version(&open(logged.path()), 2);
+        replica.checkpoint().expect("checkpoint retry");
+        drop(db);
+        drop(replica);
+        assert_user_version(&open(dir.path()), 2);
+    }
+
+    #[test]
+    fn replica_row_update_keeps_snapshot_and_transaction_boundaries_in_a_batch() {
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+        replica
+            .execute_query("CREATE TABLE users (id INT)")
+            .expect("table");
+        let db = replica.db();
+        let applier = LogicalChangeApplier::new(0);
+        let seed = user_version(&db, 1, ChangeOperation::Insert);
+        applier.apply(&db, &seed, ApplyMode::Replica).expect("seed");
+        let update = |id| user_version(&db, id, ChangeOperation::Update);
+        let batch = [
+            update(2),
+            user_version(&db, 3, ChangeOperation::Insert),
+            ChangeRecord::for_transaction(4, 1, vec![update(4), update(5)]),
+        ];
+        let manager = replica.snapshot_manager();
+        let versions = || {
+            (1..=5)
+                .map(|id| {
+                    let row = db.store().get("users", EntityId::new(id)).expect("version");
+                    (row.xmin, row.xmax)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut rejected = false;
+        let mut reject = |_: DeferredStoreWalActions| {
+            rejected = true;
+            Err(RedDBError::Internal("injected progress error".into()))
+        };
+        assert!(applier
+            .apply_replica_batch_with_progress(&db, &batch, None, Some(&mut reject))
+            .is_err());
+        assert!(rejected);
+        assert_eq!(applier.last_applied_lsn(), 1);
+        for &(xmin, _) in &versions()[1..] {
+            assert!(manager.is_aborted(xmin));
+        }
+        assert_user_version(&replica, 1);
+
+        let mut during = None;
+        let mut publish = |actions: DeferredStoreWalActions| {
+            during = Some(manager.fresh_read_snapshot());
+            db.store()
+                .append_deferred_store_wal_actions(actions)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let applied = applier
+            .apply_replica_batch_with_progress(&db, &batch, None, Some(&mut publish))
+            .expect("retry");
+        assert_eq!(applied, batch.len());
+        assert_eq!(applier.last_applied_lsn(), 4);
+        let rows = versions();
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "predecessor and successor share a writer"
+            );
+        }
+        assert_ne!(rows[1].0, rows[2].0);
+        assert_ne!(rows[2].0, rows[3].0);
+        assert_eq!(
+            rows[3].0, rows[4].0,
+            "one writer for the explicit transaction"
+        );
+        let during = during.expect("snapshot at publication");
+        let after = manager.fresh_read_snapshot();
+        for (i, &(xmin, xmax)) in rows.iter().enumerate() {
+            assert_eq!(
+                during.sees(xmin, xmax),
+                i == 0,
+                "version {i} at publication"
+            );
+            assert_eq!(after.sees(xmin, xmax), i == 4, "version {i} after commit");
+        }
+        assert_user_version(&replica, 5);
     }
 
     /// B-749: every update read the whole table for the version before it.
