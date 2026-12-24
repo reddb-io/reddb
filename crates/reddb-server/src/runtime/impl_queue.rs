@@ -1165,7 +1165,8 @@ impl RedDBRuntime {
         payload: Value,
     ) -> RedDBResult<EntityId> {
         let event_xid = super::delete_publication::event_writer(self);
-        let position = next_queue_position(store, queue, QueueSide::Right)?;
+        let (positions, _push) = self.reserve_queue_positions(store, queue, QueueSide::Right, 1)?;
+        let position = positions[0];
         let mut entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::QueueMessage {
@@ -1205,7 +1206,7 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.send_stored_messages(queue, &[id])?;
-        self.queue_hot_index().invalidate_messages(queue);
+        self.queue_hot_index().reload_ready(queue);
         self.invalidate_result_cache_for_table(queue);
         Ok(id)
     }
@@ -1693,7 +1694,9 @@ impl RedDBRuntime {
         })
     }
 
-    fn reserve_queue_positions(
+    /// Positions for new messages. The guard is for the time until they are
+    /// stored; for the rest of an open transaction the index remembers them.
+    pub(super) fn reserve_queue_positions(
         &self,
         store: &UnifiedStore,
         queue: &str,
@@ -1703,13 +1706,44 @@ impl RedDBRuntime {
         if count == 0 {
             return Ok((Vec::new(), None));
         }
-        if self.queue_hot_eligible(store, queue) {
+        // A group gets nothing in front of the position that it has finished. With
+        // such a group, the message goes to the end and every group gets it. No
+        // ACK is published between this check and the reservation.
+        let mut side = side;
+        let _publication = if side == QueueSide::Left
+            && self.cached_queue_config(store, queue).mode == QueueMode::Fanout
+        {
+            let publication = store.vault_publication_lock.lock();
+            if !super::primary_queue_store::group_progress(store, queue)?.is_empty() {
+                side = QueueSide::Right;
+            }
+            Some(publication)
+        } else {
+            None
+        };
+        let on_a_branch = super::vcs_queue::runtime(store).is_some()
+            || super::impl_core::capture_current_snapshot()
+                .is_some_and(|snapshot| snapshot.branch.is_some());
+        if !on_a_branch {
+            // The events of a DELETE appear with it, as if in a transaction.
+            let unseen = self.current_xid().is_some()
+                || super::delete_publication::event_writer(self).is_some();
             return self.queue_hot_index().reserve_positions(
                 store,
                 queue,
                 ast_side_to_lc(side),
                 count,
-                || seed_queue_position_bounds(store, queue),
+                unseen.then(current_connection_id),
+                |read_progress| {
+                    Ok(super::queue_hot_index::StoredPositions {
+                        messages: seed_queue_position_bounds(store, queue)?,
+                        finished: if read_progress {
+                            super::primary_queue_store::finished_position(store, queue)?
+                        } else {
+                            None
+                        },
+                    })
+                },
             );
         }
         let first = next_queue_position(store, queue, side)?;
@@ -3534,11 +3568,18 @@ impl RedDBRuntime {
         }
 
         let xid = self.current_xid();
+        let (positions, _push) = self.reserve_queue_positions(
+            store.as_ref(),
+            destination,
+            QueueSide::Right,
+            selected.len(),
+        )?;
         let mut inserted = Vec::new();
-        for message in &selected {
+        for (message, &position) in selected.iter().zip(&positions) {
             match insert_moved_queue_message(
                 store.as_ref(),
                 destination,
+                position,
                 &destination_config,
                 message,
                 xid,
@@ -3949,6 +3990,7 @@ impl RedDBRuntime {
         };
         if let Some(queue) = row_text(row, "queue") {
             self.queue_hot_index().invalidate_queue(&queue);
+            self.queue_hot_index().invalidate_pending(&queue);
         } else {
             self.queue_hot_index().invalidate_all();
         }
@@ -4510,11 +4552,11 @@ fn queue_message_view_from_entity(entity: UnifiedEntity) -> Option<QueueMessageV
 pub(super) fn insert_moved_queue_message_payload(
     store: &UnifiedStore,
     queue: &str,
+    position: u64,
     payload: &Value,
     xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
     let config = load_queue_config(store, queue);
-    let position = next_queue_position(store, queue, QueueSide::Right)?;
     let enqueued_at_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -4554,11 +4596,11 @@ pub(super) fn insert_moved_queue_message_payload(
 fn insert_moved_queue_message(
     store: &UnifiedStore,
     queue: &str,
+    position: u64,
     config: &QueueRuntimeConfig,
     message: &QueueMessageView,
     xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
-    let position = next_queue_position(store, queue, QueueSide::Right)?;
     let mut entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::QueueMessage {
@@ -4906,49 +4948,19 @@ fn seed_queue_position_bounds(
     Ok(bounds)
 }
 
-pub(super) fn next_queue_position(
-    store: &UnifiedStore,
-    queue: &str,
-    side: QueueSide,
-) -> RedDBResult<u64> {
-    if let Some(boundary) = super::queue_storage_index::position_boundary(
-        store,
-        queue,
-        matches!(side, QueueSide::Right),
-    )? {
-        return Ok(
-            boundary.map_or(QUEUE_POSITION_CENTER, |position| match side {
-                QueueSide::Left => position.saturating_sub(1),
-                QueueSide::Right => position.saturating_add(1),
-            }),
-        );
-    }
-    let manager = store
-        .get_collection(queue)
-        .ok_or_else(|| RedDBError::NotFound(format!("queue '{queue}' not found")))?;
-    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let mut boundary: Option<u64> = None;
-    // Positioning needs one scalar, not copies of every queued payload. The
-    // fallible merged visitor also refuses a partial/empty answer on cold I/O.
-    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, |entity| {
-        let EntityKind::QueueMessage { position, .. } = &entity.kind else {
-            return true;
-        };
-        if !matches!(entity.data, EntityData::QueueMessage(_)) {
-            return true;
-        }
-        boundary = Some(boundary.map_or(*position, |current| match side {
-            QueueSide::Left => current.min(*position),
-            QueueSide::Right => current.max(*position),
+/// The next position on a branch or in a VERSIONED queue, whose messages differ
+/// from those that the shared index knows.
+fn next_queue_position(store: &UnifiedStore, queue: &str, side: QueueSide) -> RedDBResult<u64> {
+    let finished = super::primary_queue_store::finished_position(store, queue)?;
+    let Some((first, last)) = seed_queue_position_bounds(store, queue)? else {
+        return Ok(finished.map_or(QUEUE_POSITION_CENTER, |finished| {
+            QUEUE_POSITION_CENTER.max(finished.saturating_add(1))
         }));
-        true
-    })?;
-    Ok(
-        boundary.map_or(QUEUE_POSITION_CENTER, |position| match side {
-            QueueSide::Left => position.saturating_sub(1),
-            QueueSide::Right => position.saturating_add(1),
-        }),
-    )
+    };
+    Ok(match side {
+        QueueSide::Left => first.saturating_sub(1),
+        QueueSide::Right => last.max(finished.unwrap_or(0)).saturating_add(1),
+    })
 }
 
 pub(super) fn increment_queue_attempts(

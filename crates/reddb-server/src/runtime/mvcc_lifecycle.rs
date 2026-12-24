@@ -193,6 +193,21 @@ impl Drop for DeferredUpdate {
     }
 }
 
+/// Until dropped, no group finishes the queue messages that this autocommit
+/// statement sends as events. They appear only when the statement is published.
+struct EventPushes<'a>(&'a RedDBRuntime);
+
+impl Drop for EventPushes<'_> {
+    fn drop(&mut self) {
+        let connection = current_connection_id();
+        if !UnifiedStore::deferred_store_wal_capture_active()
+            && !self.0.connection_in_transaction(connection)
+        {
+            self.0.inner.queue_hot_index.flush_txn_dirty(connection);
+        }
+    }
+}
+
 struct DeferredUpdates;
 
 /// What a commit needs of a resident version of a row it wrote.
@@ -485,6 +500,7 @@ impl RedDBRuntime {
             return result;
         }
         self.checkpoint_before_statement()?;
+        let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -831,6 +847,7 @@ impl RedDBRuntime {
             return f();
         }
 
+        let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let capture = DmlWalCapture::begin(self, false);
