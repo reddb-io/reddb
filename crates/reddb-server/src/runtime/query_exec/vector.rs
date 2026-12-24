@@ -19,13 +19,6 @@ pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
     query: &VectorQuery,
 ) -> RedDBResult<UnifiedResult> {
-    // Without values, the places of the parameters are empty. Never search so.
-    if let Some(index) = query.params.indices().max() {
-        return Err(RedDBError::Query(format!(
-            "wrong number of parameters: SQL expects {}, got 0",
-            index + 1
-        )));
-    }
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let started = std::time::Instant::now();

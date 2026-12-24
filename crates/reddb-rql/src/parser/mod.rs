@@ -71,9 +71,7 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{
-    Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span, VectorParameters,
-};
+use crate::ast::{Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
 use crate::limits::{MAX_CHAINED_JOINS, MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
 use limits::DepthCounter;
@@ -158,6 +156,9 @@ pub struct Parser<'a> {
     pub(crate) question_count: usize,
     /// Parameters of the vector search that is being read.
     pub(crate) vector_params: VectorParameters,
+    /// Filled only by the binding parser. Ordinary callers never receive
+    /// a vector with missing values.
+    vector_bindings: Option<Vec<VectorParameters>>,
     /// Values read so far in the filter of that search.
     pub(crate) vector_filter_values: usize,
     /// Tokens in the statement prefix and current row or list item.
@@ -222,6 +223,7 @@ impl<'a> Parser<'a> {
             question_count: 0,
             vector_params: VectorParameters::default(),
             vector_filter_values: 0,
+            vector_bindings: None,
             tokens_consumed: 0,
             values_cells: 0,
             extra_in_tokens: 0,
@@ -864,6 +866,61 @@ pub fn parse_event_filter(text: &str) -> Result<Filter, ParseError> {
         "unexpected text after the condition",
         parser.position(),
     ))
+}
+
+/// The parameters (`$1`, `?`) of a vector search, as zero-based indices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorParameters {
+    /// `SIMILAR TO $1`
+    pub vector: Option<usize>,
+    /// `LIMIT $1` or `K = $1`
+    pub limit: Option<usize>,
+    /// `THRESHOLD $1`
+    pub threshold: Option<usize>,
+    /// `WHERE field = $1`: the position of the value among the values of the
+    /// filter, counted from the left, and its parameter.
+    pub filter: Vec<(usize, usize)>,
+}
+
+impl VectorParameters {
+    /// Every parameter that is used.
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        [self.vector, self.limit, self.threshold]
+            .into_iter()
+            .flatten()
+            .chain(self.filter.iter().map(|(_, index)| *index))
+    }
+}
+
+/// Parameter slots for vector searches, in the order the parser finishes
+/// them (inner queries first). Keep these with the unbound plan, never with
+/// the public, executable VectorQuery.
+#[derive(Debug, Clone, Default)]
+pub struct VectorBindings(Option<std::sync::Arc<[VectorParameters]>>);
+
+impl VectorBindings {
+    pub fn searches(&self) -> &[VectorParameters] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.searches().iter().flat_map(VectorParameters::indices)
+    }
+}
+
+/// Parse a template for the parameter binder. The ordinary parse entry point
+/// rejects unbound vector operands instead of returning a partial search.
+pub fn parse_for_binding(input: &str) -> Result<(QueryWithCte, VectorBindings), ParseError> {
+    let mut parser = Parser::new(input)?;
+    parser.vector_bindings = Some(Vec::new());
+    let query = parser.parse_with_cte()?;
+    let searches = parser.vector_bindings.take().unwrap_or_default();
+    let bindings = if searches.iter().any(|s| s.indices().next().is_some()) {
+        VectorBindings(Some(searches.into()))
+    } else {
+        VectorBindings::default()
+    };
+    Ok((query, bindings))
 }
 
 /// Parse for the PostgreSQL temporary relation namespace. Preserve quoted
