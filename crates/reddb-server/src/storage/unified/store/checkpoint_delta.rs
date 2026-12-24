@@ -319,7 +319,7 @@ pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
 }
 
 /// Index entries one incremental checkpoint may change across a collection.
-pub(super) const POSTING_CHANGES_MAX: usize = 131_072;
+pub(super) const POSTING_CHANGES_MAX: usize = 131_072 * 2;
 
 /// Whether a delta of `changed` rows is one the incremental checkpoint takes:
 /// within the mutation journal and within the index entries it may change.
@@ -351,7 +351,7 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// random-key SHA-256 secondary-index leaf rewrites and DWB flushes across 3x
 /// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
 /// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
-pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
+pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288 * 2;
 /// Earlier off-lock sparse delta trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): starting off-lock WAL proof verification and
 /// posting projection at `50%` of `CHECKPOINT_MUTATIONS_MAX` (`8,192` rows)
@@ -366,7 +366,7 @@ pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
 /// `OFF_LOCK_DELTA_TRIGGER_ROWS` (`8,192`). Firing off-lock prewrite at `32 MiB`
 /// (with at least `OFF_LOCK_DELTA_BYTES_MIN_ROWS` mutated rows) keeps >10,000
 /// rows of non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT` (`B-114c`).
-pub(crate) const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 2 * 32 * 1024 * 1024;
 pub(crate) const OFF_LOCK_DELTA_BYTES_MIN_ROWS: usize =
     super::impl_pages::CHECKPOINT_BATCH_ROWS * 4;
 /// A collection up to this size is copied by a checkpoint in two or three
@@ -3255,7 +3255,7 @@ impl UnifiedStore {
                 };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
-                if projected_bytes > 8 * 1024 * 1024 {
+                if projected_bytes > 2 * 8 * 1024 * 1024 {
                     return declined("normalized rows exceed 8 MiB");
                 }
                 SparseCheckpointValue::Projected(projected)
