@@ -4126,6 +4126,7 @@ fn cold_dml_delete_event_snapshots_follow_actual_ids_and_keep_admission() {
     let before = deleted
         .pre_images
         .get(&target.raw())
+        .map(crate::runtime::mutation::entity_row_json)
         .expect("actual deleted preimage");
     assert_eq!(
         before.get("id").and_then(crate::json::Value::as_i64),

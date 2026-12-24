@@ -364,7 +364,10 @@ impl RedDBServer {
                     extra_headers: Vec::new(),
                 }
             }
-            Err(e) => json_error(404, e.to_string()),
+            Err(e) => json_error(
+                super::handlers_auth::removal_error_status(&e),
+                e.to_string(),
+            ),
         }
     }
 

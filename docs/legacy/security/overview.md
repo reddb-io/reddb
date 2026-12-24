@@ -94,11 +94,23 @@ Some work reaches beyond one tenant. It needs a user with the `admin` role and
 - the routes that work on the files of the server: checkpoints, snapshots,
   exports, retention, repair, index rebuilds and backups. A user without a
   tenant needs only the `write` role for these;
+- changing graph projections and analytics jobs, `/tick`,
+  `/serverless/reclaim` and `/serverless/warmup`, over gRPC too. They work on
+  the whole server;
 - downloading or deleting AI models on the server;
 - `VACUUM`, `ANALYZE`, `SCRUB`, `EVENTS BACKFILL`, `CREATE SCHEMA` and
   `DROP SCHEMA`;
-- the [settings](../getting-started/configuration.md) that only an admin may
-  write, such as `backup.*` and `ai.*`.
+- the [settings of the server](../getting-started/configuration.md), such as
+  `backup.*`, `ai.*` and `storage.*`;
+- adding users to a group or removing them. Groups belong to the whole server.
+
+A shared table with row policies or tenancy also holds the rows of other
+tenants. To change or drop it, or to add a column or an index, a user of a
+tenant needs an access policy without `tenant_match` that belongs to no tenant.
+The same holds for a table that another tenant created. For a table that was
+created within the tenant, every access policy counts. RedDB records this for
+`CREATE`, but not for `CREATE QUEUE` or a collection that a first write creates.
+There, an administrator without a tenant sets the row policies.
 
 ## Bootstrap
 

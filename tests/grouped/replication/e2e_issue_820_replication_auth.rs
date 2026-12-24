@@ -157,6 +157,25 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         "cluster:replication",
     );
 
+    // A user of one tenant, with a policy that allows everything.
+    store
+        .create_user_in_tenant(Some("acme"), "wide", "p", Role::Admin)
+        .unwrap();
+    let wide_key = store
+        .create_api_key_in_tenant(Some("acme"), "wide", "wide", Role::Admin)
+        .unwrap();
+    store
+        .put_policy(
+            Policy::from_json_str(
+                r#"{"id":"p_wide","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+            )
+            .expect("policy JSON"),
+        )
+        .expect("put policy");
+    store
+        .attach_policy(PrincipalRef::User(UserId::scoped("acme", "wide")), "p_wide")
+        .expect("attach policy");
+
     let port = pick_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
@@ -190,6 +209,25 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .await
         .expect_err("read-only token must not ack replica LSN");
     assert_eq!(read_only_ack.code(), Code::PermissionDenied);
+
+    let wide = [
+        client
+            .pull_wal_records(pull_request("acme/wide", &wide_key.key))
+            .await
+            .err(),
+        client
+            .replication_snapshot(bearer_request(Empty {}, &wide_key.key))
+            .await
+            .err(),
+        client
+            .ack_replica_lsn(ack_request("acme/wide", 10, &wide_key.key))
+            .await
+            .err(),
+    ];
+    for refused in wide {
+        let refused = refused.expect("a user with a tenant must not get replication");
+        assert_eq!(refused.code(), Code::PermissionDenied);
+    }
 
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))

@@ -17,7 +17,8 @@ use reddb_engine::query::planning::aggregation::{
 };
 use reddb_engine::query::runtime::aggregation::{has_aggregate_projections, is_aggregate_function};
 use reddb_rql::ast::{
-    CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource, EXISTS_EXPR,
+    BinOp, CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, Span, TableQuery, TableSource,
+    EXISTS_EXPR,
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::Value;
@@ -194,11 +195,7 @@ impl RedDBRuntime {
         if inner.limit == Some(0) {
             return Ok(false);
         }
-        let filter = inner.where_expr.clone().map(|lhs| Filter::CompareExpr {
-            lhs,
-            op: CompareOp::Eq,
-            rhs: Expr::lit(Value::Boolean(true)),
-        });
+        let filter = inner.where_expr.clone().map(conditions);
         let table = &inner.table;
         let db = self.inner.db.snapshot();
         let offset = inner.offset.unwrap_or(0);
@@ -364,6 +361,8 @@ impl RedDBRuntime {
                 &mut inner_columns,
             );
         }
+        // The row policy comes first here.
+        let predicate = inner.where_expr.take();
         let Some(authorized) = self.authorize_relational_table_select_with_columns(
             inner.clone(),
             frame,
@@ -380,6 +379,15 @@ impl RedDBRuntime {
                 .as_ref()
                 .map(reddb_rql::sql_lowering::filter_to_expr);
         }
+        inner.where_expr = match (inner.where_expr.take(), predicate) {
+            (Some(policy), Some(predicate)) => Some(Expr::BinaryOp {
+                op: BinOp::And,
+                lhs: Box::new(policy),
+                rhs: Box::new(predicate),
+                span: Span::synthetic(),
+            }),
+            (policy, predicate) => policy.or(predicate),
+        };
         inner.select_items = vec![SelectItem::Expr {
             expr: Expr::lit(Value::Integer(1)),
             alias: None,
@@ -396,6 +404,7 @@ impl RedDBRuntime {
 pub(crate) struct DeletePredicate<'a> {
     pub(super) filter: &'a Filter,
     pub(super) exists: Option<&'a RowExists<'a>>,
+    pub(super) side_values: &'a super::side_values::SideValues,
 }
 
 impl DeletePredicate<'_> {
@@ -405,6 +414,14 @@ impl DeletePredicate<'_> {
         table: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> RedDBResult<bool> {
+        let entity = self.side_values.complete(
+            runtime,
+            table,
+            self.filter,
+            self.exists.map(|plan| &plan.outer_columns),
+            entity,
+        )?;
+        let entity = entity.as_ref();
         let Some(plan) = self.exists else {
             return super::query_exec::evaluate_entity_filter_result_with_db(
                 Some(runtime.db().as_ref()),
@@ -547,11 +564,7 @@ impl<'a> RowExists<'a> {
         if inner.limit == Some(0) {
             return Ok(false);
         }
-        let predicate = inner.where_expr.map(|lhs| Filter::CompareExpr {
-            lhs,
-            op: CompareOp::Eq,
-            rhs: Expr::lit(Value::Boolean(true)),
-        });
+        let predicate = inner.where_expr.map(conditions);
         let mut offset = inner.offset.unwrap_or(0);
         for record in &self.rows[&inner.table] {
             super::function_budget::charge(1)?;
@@ -573,6 +586,41 @@ impl<'a> RowExists<'a> {
             offset -= 1;
         }
         Ok(false)
+    }
+}
+
+/// The conditions of an inner `WHERE`, each with NULL logic. They are tested
+/// one after the other, the row policy first.
+fn conditions(predicate: Expr) -> Filter {
+    match predicate {
+        Expr::BinaryOp {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => Filter::And(Box::new(conditions(*lhs)), Box::new(conditions(*rhs))),
+        // The tests that a row policy adds stand on their own.
+        Expr::BinaryOp {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+            ..
+        } => Filter::Or(Box::new(conditions(*lhs)), Box::new(conditions(*rhs))),
+        Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } if super::rule_columns::is_test(&lhs) => Filter::CompareExpr {
+            lhs: *lhs,
+            op: CompareOp::Eq,
+            rhs: *rhs,
+        },
+        lhs => Filter::CompareExpr {
+            lhs,
+            op: CompareOp::Eq,
+            rhs: Expr::lit(Value::Boolean(true)),
+        },
     }
 }
 

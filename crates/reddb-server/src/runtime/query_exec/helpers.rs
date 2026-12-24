@@ -970,6 +970,7 @@ pub(crate) fn try_resident_hash_eq_lookup(
 
 /// Evaluate a SQL Filter directly against a UnifiedEntity without creating a
 /// UnifiedRecord. This is the main performance optimization for filtered scans.
+#[cfg(test)]
 pub(crate) fn evaluate_entity_filter(
     entity: &crate::storage::unified::entity::UnifiedEntity,
     filter: &Filter,
@@ -1016,6 +1017,139 @@ fn has_function_condition(filter: &Filter) -> bool {
     }
 }
 
+/// Whether `filter` reads the column `name` of `table` or a field inside it.
+fn reads_field(filter: &Filter, table: &str, name: &str) -> bool {
+    // A rule can hold a keyword such as `metadata` in capitals.
+    let first = |column: &str| {
+        let first = column.split('.').next();
+        first.is_some_and(|first| first.eq_ignore_ascii_case(name))
+    };
+    let named = |field: &FieldRef| {
+        matches!(field, FieldRef::TableColumn { table, column }
+            if table.eq_ignore_ascii_case(name) || first(column))
+    };
+    match filter {
+        Filter::Compare { field, .. }
+        | Filter::In { field, .. }
+        | Filter::Between { field, .. }
+        | Filter::IsNull(field)
+        | Filter::IsNotNull(field)
+        | Filter::Like { field, .. }
+        | Filter::StartsWith { field, .. }
+        | Filter::EndsWith { field, .. }
+        | Filter::Contains { field, .. } => named(field),
+        Filter::CompareFields { left, right, .. } => named(left) || named(right),
+        Filter::CompareExpr { .. } => {
+            let mut columns = std::collections::BTreeSet::new();
+            crate::runtime::authz::policy_columns::collect_filter_columns(
+                filter,
+                table,
+                None,
+                &mut columns,
+            );
+            columns.iter().any(|column| first(column))
+        }
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            reads_field(left, table, name) || reads_field(right, table, name)
+        }
+        Filter::Not(inner) => reads_field(inner, table, name),
+    }
+}
+
+/// Whether `filter` reads the metadata of the vector `entity`, which is kept
+/// beside it. Only [`evaluate_entity_filter_result_with_db`] looks it up; for
+/// any other test the metadata is missing, and `NOT (...)` is then true.
+pub(super) fn needs_vector_metadata(
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    filter: &Filter,
+    table: &str,
+) -> bool {
+    matches!(entity.data, EntityData::Vector(_)) && reads_field(filter, table, "metadata")
+}
+
+/// Whether `filter` reads the metadata of vectors, if `table` holds any.
+pub(super) fn filters_metadata(filter: &Filter, table: &str) -> bool {
+    reads_field(filter, table, "metadata")
+}
+
+/// `record` of `table` with its metadata when it is a vector. `None` when
+/// nobody can tell which vector it is.
+pub(super) fn with_vector_metadata<'a>(
+    db: &RedDB,
+    record: &'a UnifiedRecord,
+    table_name: &str,
+) -> RedDBResult<Option<std::borrow::Cow<'a, UnifiedRecord>>> {
+    use std::borrow::Cow;
+    if record.get("red_entity_type").and_then(Value::as_text) != Some("vector") {
+        return Ok(Some(Cow::Borrowed(record)));
+    }
+    let Some(Value::UnsignedInteger(rid)) = record.get("rid") else {
+        return Ok(None);
+    };
+    let id = crate::storage::EntityId::new(*rid);
+    let store = db.store();
+    let metadata = store.try_get_metadata(table_name, id, usize::MAX)?;
+    // A newer version keeps its metadata under another number.
+    if metadata.is_none() && store.get(table_name, id).is_none() {
+        return Ok(None);
+    }
+    let metadata = crate::application::entity::metadata_to_json(&metadata.unwrap_or_default());
+    let mut record = record.clone();
+    record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
+    Ok(Some(Cow::Owned(record)))
+}
+
+/// `entity` as a condition sees it. A stored point keeps the number of its
+/// series instead of its tags. `None` when that series is not known: without
+/// the tags nobody can tell whether the row matches.
+fn with_series_tags<'a>(
+    db: &RedDB,
+    entity: &'a crate::storage::unified::entity::UnifiedEntity,
+) -> Option<std::borrow::Cow<'a, crate::storage::unified::entity::UnifiedEntity>> {
+    use std::borrow::Cow;
+    let EntityData::TimeSeries(point) = &entity.data else {
+        return Some(Cow::Borrowed(entity));
+    };
+    let Some(series) = point.series_id.filter(|_| point.tags.is_empty()) else {
+        return Some(Cow::Borrowed(entity));
+    };
+    let tags = crate::runtime::impl_timeseries::kept_series_tags(
+        &db.store(),
+        entity.kind.collection(),
+        series,
+    )?;
+    let mut entity = entity.clone();
+    if let EntityData::TimeSeries(point) = &mut entity.data {
+        point.tags = tags;
+    }
+    Some(Cow::Owned(entity))
+}
+
+/// `filter` on a vector and its `metadata`, which is kept beside the vector.
+pub(crate) fn evaluate_vector_filter(
+    db: Option<&RedDB>,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    metadata: &crate::storage::Metadata,
+    filter: &Filter,
+    table_name: &str,
+    table_alias: &str,
+) -> RedDBResult<bool> {
+    let Some(mut record) =
+        crate::runtime::record_search::runtime_any_record_from_entity_ref(entity)
+    else {
+        return Ok(false);
+    };
+    let metadata = crate::application::entity::metadata_to_json(metadata);
+    record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
+    crate::runtime::join_filter::evaluate_runtime_filter_result_with_db(
+        db,
+        &record,
+        filter,
+        Some(table_name),
+        Some(table_alias),
+    )
+}
+
 pub(crate) fn evaluate_entity_filter_result_with_db(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -1023,6 +1157,34 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
+    let hydrated = match (&entity.data, db) {
+        (_, Some(db)) if needs_vector_metadata(entity, filter, table_name) => {
+            // A vector that is not stored yet has none to look up.
+            if entity.id.raw() == 0 {
+                return Ok(false);
+            }
+            let metadata = db
+                .store()
+                .try_get_metadata(entity.kind.collection(), entity.id, usize::MAX)?
+                .unwrap_or_default();
+            return evaluate_vector_filter(
+                Some(db),
+                entity,
+                &metadata,
+                filter,
+                table_name,
+                table_alias,
+            );
+        }
+        (EntityData::TimeSeries(_), Some(db)) if reads_field(filter, table_name, "tags") => {
+            let Some(entity) = with_series_tags(db, entity) else {
+                return Ok(false);
+            };
+            entity
+        }
+        _ => std::borrow::Cow::Borrowed(entity),
+    };
+    let entity = hydrated.as_ref();
     Ok(match filter {
         Filter::Compare { field, op, value } => {
             try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
@@ -1046,6 +1208,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
             !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
         }
         Filter::CompareExpr { .. } | Filter::Not(_) => {
+            let exact = crate::runtime::rule_columns::with_exact_names(filter, |field| {
+                resolve_entity_field(entity, field, table_name, table_alias).is_some()
+            });
+            if let Some(admitted) = exact {
+                return Ok(admitted);
+            }
             // Entity-level evaluator can only resolve FieldRef-based
             // operands. For expression-shaped predicates we return
             // `true` so the row is NOT pre-filtered — downstream

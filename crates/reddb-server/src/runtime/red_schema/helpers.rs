@@ -89,7 +89,7 @@ pub(super) fn on_disk_bytes_value(
         .unwrap_or(Value::Null)
 }
 
-pub(super) fn collection_tenant(
+pub(in crate::runtime) fn collection_tenant(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
 ) -> Option<String> {
@@ -97,6 +97,107 @@ pub(super) fn collection_tenant(
         Some(Value::Text(value)) => Some(value.to_string()),
         _ => None,
     }
+}
+
+/// No collection is called `red.`.
+pub(in crate::runtime) const CREATOR_KEYS: &str = "collection_tenants.red.created.";
+
+/// Which collection the owner of a name belongs to: the time in its contract,
+/// which replicas have too, and the tenant.
+pub(in crate::runtime) fn creator_key(collection: &str) -> String {
+    format!("{CREATOR_KEYS}{collection}")
+}
+
+/// The tenant that created `collection`: `None` without a record, and
+/// `Some(None)` when the record belongs to another collection with this name.
+pub(in crate::runtime) fn collection_creator(
+    db: &crate::storage::RedDB,
+    collection: &str,
+) -> Option<Option<String>> {
+    let store = db.store();
+    let created_at = match db.collection_contract(collection) {
+        Some(contract) => contract.created_at_unix_ms,
+        None => store.get_collection(collection).map(|_| 0)?,
+    };
+    match store.try_get_config(&creator_key(collection)) {
+        Ok(Some(Value::Text(record))) => {
+            return Some(creator_in(&record, created_at));
+        }
+        Ok(_) => {}
+        Err(_) => return Some(None),
+    }
+    // Up to v1.62.24 there is only the name of the tenant.
+    let entry = match store.try_get_config_entity(&format!("collection_tenants.{collection}")) {
+        Ok(entry) => entry?,
+        Err(_) => return Some(None),
+    };
+    let Some(Value::Text(tenant)) = entry.data.as_row()?.get_field("value") else {
+        return None;
+    };
+    Some(recorded_with(entry.created_at, created_at).then(|| tenant.to_string()))
+}
+
+/// The tenant in a record of `set_collection_tenant`, if it belongs to the
+/// collection of this time. `0` stands for an owner that isn't certain.
+fn creator_in(record: &str, created_at: u128) -> Option<String> {
+    let (time, tenant) = record.split_once(' ')?;
+    (created_at != 0 && time.parse() == Ok(created_at)).then(|| tenant.to_string())
+}
+
+#[test]
+fn a_record_counts_only_with_the_time_of_the_collection() {
+    assert_eq!(creator_in("7 acme", 7).as_deref(), Some("acme"));
+    for (record, created_at) in [("7 acme", 8), ("0 acme", 0), ("0 acme", 7), ("acme", 0)] {
+        assert_eq!(
+            creator_in(record, created_at),
+            None,
+            "{record} {created_at}"
+        );
+    }
+}
+
+/// `CREATE` stored the owner right after the collection. Two seconds before
+/// allow for the clocks of a primary and a replica, a minute after it for a
+/// slow disk. A collection without a time has no certain owner.
+fn recorded_with(entry_unix_secs: u64, created_unix_ms: u128) -> bool {
+    let (entry, created) = (u128::from(entry_unix_secs), created_unix_ms / 1_000);
+    created > 0 && entry + 2 >= created && entry <= created + 60
+}
+
+#[test]
+fn an_owner_of_another_time_does_not_count() {
+    for (entry, created, counts) in [
+        (1_000, 1_000_999, true),
+        (1_000, 1_002_999, true),
+        (1_000, 1_003_000, false),
+        (1_060, 1_000_000, true),
+        (1_061, 1_000_000, false),
+        (0, 0, false),
+        (1_000, 0, false),
+    ] {
+        assert_eq!(recorded_with(entry, created), counts, "{entry} {created}");
+    }
+}
+
+/// Stores which tenant created `collection` at `created_at`. `None` takes away
+/// an earlier owner, who may have dropped a collection with the same name.
+pub(crate) fn set_collection_tenant(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    tenant: Option<String>,
+    created_at: u128,
+) -> crate::RedDBResult<()> {
+    let record = tenant.as_ref().map(|name| format!("{created_at} {name}"));
+    for (key, value) in [
+        (creator_key(collection), record),
+        (format!("collection_tenants.{collection}"), tenant),
+    ] {
+        let stored = !matches!(store.try_get_config(&key)?, None | Some(Value::Null));
+        if value.is_some() || stored {
+            store.try_set_config_tree(&key, &crate::json!(value))?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn row_text(

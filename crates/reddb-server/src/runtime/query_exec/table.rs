@@ -919,11 +919,14 @@ fn compiled_entity_filter_matches(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
+    let evaluate =
+        || evaluate_entity_filter_result_with_db(Some(db), entity, filter, table_name, table_alias);
+    if super::helpers::needs_vector_metadata(entity, filter, table_name) {
+        return evaluate();
+    }
     compiled
         .try_evaluate(entity)?
-        .try_resolve_with_fallback(|| {
-            evaluate_entity_filter_result_with_db(Some(db), entity, filter, table_name, table_alias)
-        })
+        .try_resolve_with_fallback(evaluate)
 }
 
 fn optional_compiled_entity_filter_matches(
@@ -1452,9 +1455,13 @@ fn execute_geo_candidate_scan(
             let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                 return true;
             };
+            let Ok(Some(complete)) = super::helpers::with_vector_metadata(db, &record, table_name)
+            else {
+                return true;
+            };
             if super::super::join_filter::evaluate_runtime_filter_with_db(
                 Some(db),
-                &record,
+                &complete,
                 filter,
                 Some(table_name),
                 Some(table_alias),
@@ -4737,9 +4744,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let Some(filter) = super::bound_table_filter(db, context.query) else {
             return Ok(records);
         };
+        let reads_metadata = super::helpers::filters_metadata(&filter, context.table_name);
         filter_records_result(records, |record| {
+            let complete = match reads_metadata {
+                true => super::helpers::with_vector_metadata(db, record, context.table_name)?,
+                false => Some(std::borrow::Cow::Borrowed(record)),
+            };
+            let Some(record) = complete.as_deref() else {
+                return Ok(false);
+            };
             // Preserve the document capability/root gate for JSON-column tenant paths.
+            // A vector whose metadata was looked up has what the filter reads.
+            let vector = matches!(complete, Some(std::borrow::Cow::Owned(_)));
             if document_gate
+                && !vector
                 && !(runtime_record_has_document_capability(record)
                     || runtime_record_carries_filter_document_roots(record, &filter, context.query))
             {

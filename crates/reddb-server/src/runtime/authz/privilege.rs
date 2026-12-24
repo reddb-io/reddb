@@ -725,6 +725,77 @@ fn reaches_beyond_a_tenant(expr: &reddb_rql::ast::QueryExpr) -> bool {
     )
 }
 
+/// Whether a user joins or leaves a group. Access policies of the whole server
+/// hold for a group, so this can give a right or end a ban.
+fn changes_a_group(expr: &reddb_rql::ast::QueryExpr) -> bool {
+    use reddb_rql::ast::{AlterUserAttribute, QueryExpr};
+    matches!(expr, QueryExpr::AlterUser(user) if user.attributes.iter().any(|attribute| matches!(
+        attribute,
+        AlterUserAttribute::AddGroup(_) | AlterUserAttribute::DropGroup(_)
+    )))
+}
+
+/// Whether one of `policies` allows `action` on a collection with rows of every
+/// tenant. A policy that a tenant owns, or that counts only within the caller's
+/// tenant, doesn't reach that far.
+fn allowed_for_every_tenant(
+    policies: &[std::sync::Arc<crate::auth::policies::Policy>],
+    action: &str,
+    resource: &crate::auth::policies::ResourceRef,
+    context: &crate::auth::policies::EvalContext,
+) -> bool {
+    use crate::auth::policies::{evaluate, Decision, Policy};
+    let policies: Vec<Policy> = policies
+        .iter()
+        .filter(|policy| policy.tenant.is_none())
+        .map(|policy| {
+            let mut policy = Policy::clone(policy);
+            policy.statements.retain(|statement| {
+                let condition = statement.condition.as_ref();
+                condition.and_then(|condition| condition.tenant_match) != Some(true)
+            });
+            policy
+        })
+        .collect();
+    matches!(
+        evaluate(
+            &policies.iter().collect::<Vec<_>>(),
+            action,
+            resource,
+            context
+        ),
+        Decision::Allow { .. } | Decision::AdminBypass
+    )
+}
+
+/// What a statement does to a collection, for the callers that
+/// [`RedDBRuntime::check_guarded_change`] limits.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::runtime) enum Change {
+    /// Adds columns, or adds or drops an index or a tree. It neither shows nor
+    /// removes a row, but a unique index can refuse the rows of others.
+    Extends,
+    /// Drops, empties or alters the collection.
+    Alters,
+    /// Turns row security or tenancy on or off.
+    Restricts,
+    /// Adds or drops a row policy.
+    RowPolicy,
+}
+
+/// The collection that a statement only extends, and the action that an access
+/// policy names for it. For [`changed_collections`] these are no changes.
+fn extended_collection(expr: &reddb_rql::ast::QueryExpr) -> Option<(&'static str, &str)> {
+    use reddb_rql::ast::QueryExpr;
+    match expr {
+        QueryExpr::CreateIndex(q) => Some(("create", &q.table)),
+        QueryExpr::DropIndex(q) => Some(("drop", &q.table)),
+        QueryExpr::CreateTree(q) => Some(("create", &q.collection)),
+        QueryExpr::AlterTable(q) => Some(("alter", &q.name)),
+        _ => None,
+    }
+}
+
 /// Work for which the checks per statement ask a user for a role or a policy.
 /// A request without a login has neither, so nothing would refuse it.
 fn needs_a_login(expr: &reddb_rql::ast::QueryExpr) -> bool {
@@ -1512,6 +1583,12 @@ impl RedDBRuntime {
         self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
     }
 
+    /// Shared by the embedded tree adapter and the native server handlers.
+    pub(crate) fn authorize_statement(&self, expr: &reddb_rql::ast::QueryExpr) -> RedDBResult<()> {
+        self.check_query_privilege(expr)
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+    }
+
     /// Check that the current caller may run `expr`.
     pub(crate) fn check_query_privilege(
         &self,
@@ -1544,36 +1621,75 @@ impl RedDBRuntime {
                     .into(),
             );
         }
+        if credential_tenant().is_some() && changes_a_group(expr) {
+            return Err(
+                "groups belong to the whole server; only an administrator without a tenant can change who is in them"
+                    .into(),
+            );
+        }
+        use reddb_rql::ast::{AlterOperation, QueryExpr};
         let Some((action, collections)) = changed_collections(expr) else {
-            return Ok(());
+            return match extended_collection(expr) {
+                Some((action, name)) => {
+                    self.check_guarded_change(auth_store, action, &[name], Change::Extends)
+                }
+                None => Ok(()),
+            };
         };
-        // Also before row security is on: a policy that is there already counts
-        // from the moment an administrator turns it on.
-        let policy = matches!(
-            expr,
-            reddb_rql::ast::QueryExpr::CreatePolicy { .. }
-                | reddb_rql::ast::QueryExpr::DropPolicy { .. }
-        );
-        self.check_guarded_change(auth_store, action, &collections, policy)
+        let change = match expr {
+            QueryExpr::CreatePolicy(_) | QueryExpr::DropPolicy(_) => Change::RowPolicy,
+            QueryExpr::AlterTable(q)
+                if q.operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        AlterOperation::EnableRowLevelSecurity
+                            | AlterOperation::DisableRowLevelSecurity
+                            | AlterOperation::EnableTenancy { .. }
+                            | AlterOperation::DisableTenancy
+                    )
+                }) =>
+            {
+                Change::Restricts
+            }
+            _ => Change::Alters,
+        };
+        self.check_guarded_change(auth_store, action, &collections, change)
     }
 
     /// Refuse `action` on a collection with row policies or tenancy to everyone
     /// but an administrator without a tenant and a user whose access policy
-    /// allows it. With `policy`, on every collection.
+    /// allows it. The same holds for a user of a tenant and a collection that
+    /// another tenant created, or whose record isn't certain. A collection that
+    /// isn't the tenant's own needs a policy that counts for every tenant.
     pub(in crate::runtime) fn check_guarded_change(
         &self,
         auth_store: &crate::auth::store::AuthStore,
         action: &str,
         collections: &[&str],
-        policy: bool,
+        change: Change,
     ) -> Result<(), String> {
         if caller_is_platform_admin() {
             return Ok(());
         }
         let identity = current_auth_identity();
+        let own_tenant = credential_tenant();
         for &name in collections {
-            let guarded = self.is_rls_enabled(name);
-            if !guarded && !policy {
+            let owner = own_tenant
+                .as_ref()
+                .and_then(|_| crate::runtime::red_schema::collection_creator(&self.db(), name));
+            let recorded = owner.is_some();
+            let shared = own_tenant.is_some() && owner.flatten() != own_tenant;
+            let restricted = self.is_rls_enabled(name);
+            let guarded = restricted || shared && recorded;
+            let checked = match change {
+                Change::Extends => guarded && shared,
+                Change::Alters => guarded,
+                Change::Restricts => guarded || shared,
+                // Also before row security is on: a policy that is there
+                // already counts from the moment an administrator turns it on.
+                Change::RowPolicy => true,
+            };
+            if !checked {
                 continue;
             }
             // The role alone is not enough here, also where it still counts for
@@ -1586,21 +1702,28 @@ impl RedDBRuntime {
                     if let Some(tenant) = &tenant {
                         resource = resource.with_tenant(tenant.clone());
                     }
-                    auth_store.check_policy_authz(
-                        &crate::auth::UserId::from_parts(tenant.as_deref(), username),
-                        action,
-                        &resource,
-                        &runtime_iam_context(*role, tenant.as_deref()),
-                    )
+                    let user = crate::auth::UserId::from_parts(tenant.as_deref(), username);
+                    let context = runtime_iam_context(*role, tenant.as_deref());
+                    auth_store.check_policy_authz(&user, action, &resource, &context)
+                        && (!shared
+                            || allowed_for_every_tenant(
+                                &auth_store.effective_policies(&user),
+                                action,
+                                &resource,
+                                &context,
+                            ))
                 });
             if !allowed {
-                let reason = if guarded {
+                let reason = if restricted {
                     format!("`{name}` has row policies or tenancy")
+                } else if shared {
+                    format!("`{name}` has no record that your tenant created it")
                 } else {
                     "a row policy decides who sees which rows".to_string()
                 };
+                let reach = if shared { " for every tenant" } else { "" };
                 return Err(format!(
-                    "{reason}; only an administrator without a tenant, or a user whose access policy allows `{action}` on `collection:{name}`, can change it"
+                    "{reason}; only an administrator without a tenant, or a user whose access policy allows `{action}` on `collection:{name}`{reach}, can change it"
                 ));
             }
         }
@@ -1888,6 +2011,17 @@ impl RedDBRuntime {
                     QueueCommand::GroupCreate { queue, .. } => (queue.as_str(), "queue:read"),
                     QueueCommand::Move { source, .. } => (source.as_str(), "queue:dlq:move"),
                 };
+                // The messages also arrive somewhere, as with a push.
+                if let QueueCommand::Move { destination, .. } = cmd {
+                    self.check_queue_op_privilege(
+                        &auth_store,
+                        &principal_id,
+                        role,
+                        tenant.as_deref(),
+                        "queue:enqueue",
+                        destination,
+                    )?;
+                }
                 return self.check_queue_op_privilege(
                     &auth_store,
                     &principal_id,
@@ -2614,6 +2748,18 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::CreateQueue(q) => {
+                // `IF NOT EXISTS` changes nothing on a queue that is there.
+                let exists = self.db().store().get_collection(&q.name).is_some();
+                if let Some(dlq) = q.dlq.as_ref().filter(|_| !exists) {
+                    self.check_dead_letter_queue(
+                        &auth_store,
+                        &principal_id,
+                        role,
+                        tenant.as_deref(),
+                        &username,
+                        dlq,
+                    )?;
+                }
                 return self.check_ddl_object_privilege(
                     &auth_store,
                     &principal_id,
@@ -2627,6 +2773,16 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::AlterQueue(q) => {
+                if let Some(dlq) = &q.dlq {
+                    self.check_dead_letter_queue(
+                        &auth_store,
+                        &principal_id,
+                        role,
+                        tenant.as_deref(),
+                        &username,
+                        dlq,
+                    )?;
+                }
                 return self.check_ddl_object_privilege(
                     &auth_store,
                     &principal_id,
@@ -3407,7 +3563,9 @@ impl RedDBRuntime {
             // The namespace key itself (`backup`, `secret`, …) too.
             lowered.starts_with(prefix) || lowered == prefix.trim_end_matches('.')
         });
-        if admin_only && credential_tenant().is_some() {
+        if credential_tenant().is_some()
+            && (admin_only || super::super::engine_config_keys::is_server_setting(key))
+        {
             return Err(RedDBError::Query(format!(
                 "permission denied: config key `{key}` applies to every tenant; only an administrator without a tenant can write it"
             )));
@@ -3505,6 +3663,7 @@ impl RedDBRuntime {
             RuntimeVcsCommand::Checkpoint { .. } => ("CHECKPOINT", role.can_write()),
             RuntimeVcsCommand::Checkout { .. } => ("CHECKOUT", role.can_write()),
             RuntimeVcsCommand::Merge { .. } => ("MERGE", role.can_write()),
+            RuntimeVcsCommand::AbortMerge => ("MERGE ABORT", role.can_write()),
             RuntimeVcsCommand::CherryPick { .. } => ("CHERRY PICK", role.can_write()),
             RuntimeVcsCommand::Revert { .. } => ("REVERT", role.can_write()),
             RuntimeVcsCommand::ResolveConflict { .. } => ("RESOLVE CONFLICT", role.can_write()),
@@ -3746,6 +3905,34 @@ impl RedDBRuntime {
                 principal, action, queue
             ))
         }
+    }
+
+    /// The check for a queue that is named as the dead letter queue of another.
+    /// Failed messages arrive there, and the server creates it when it is missing.
+    fn check_dead_letter_queue(
+        &self,
+        auth_store: &Arc<crate::auth::store::AuthStore>,
+        principal: &crate::auth::UserId,
+        role: crate::auth::Role,
+        tenant: Option<&str>,
+        username: &str,
+        queue: &str,
+    ) -> Result<(), String> {
+        self.check_queue_op_privilege(auth_store, principal, role, tenant, "queue:enqueue", queue)?;
+        if self.db().store().get_collection(queue).is_some() {
+            return Ok(());
+        }
+        self.check_ddl_object_privilege(
+            auth_store,
+            principal,
+            role,
+            tenant,
+            username,
+            "create",
+            "collection",
+            queue,
+            crate::auth::Role::Write,
+        )
     }
 
     /// IAM privilege check for a graph operation (issue #757 / PRD

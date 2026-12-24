@@ -52,7 +52,7 @@ gauge that tooling can read out of `/admin/status` or `/metrics`.
 | `RED_MAX_DB_SIZE_BYTES` | Primary DB file size (enforced on write; above it an `INSERT` answers 507) | `reddb_limit_db_size_bytes` |
 | `RED_MAX_CONNECTIONS` | Concurrent connections per binary listener (RedWire, PG-wire); `REDDB_WIRE_MAX_CONNECTIONS` overrides it for the wire listeners only | `reddb_limit_connections` |
 | `RED_MAX_QPS` | Advertised per-instance QPS budget. Exported as a gauge for autoscalers; not enforced by the server — use `RED_MAX_QPS_PER_CALLER` for enforcement | `reddb_limit_qps` |
-| `RED_MAX_QPS_PER_CALLER` | Per-caller token-bucket QPS (keyed by `bearer:<sha256-prefix>` / `replica:<id>` / `anon`); `RED_QPS_BURST` sets the burst | `reddb_quota_rejected_total{principal}` |
+| `RED_MAX_QPS_PER_CALLER` | Per-caller token-bucket QPS (keyed by `bearer:<sha256-prefix>` or `anon`); `RED_QPS_BURST` sets the burst | `reddb_quota_rejected_total{principal}` |
 | `RED_MAX_BATCH_SIZE` | Rows per bulk DML batch (enforced; above it an `INSERT` answers 413) | `reddb_limit_batch_size` |
 | `RED_MAX_MEMORY_MB` | Soft RSS budget in MiB; honoured against the cgroup memory hint when present | `reddb_limit_memory_bytes` |
 | `RED_MAX_QUERY_DURATION_MS` | Cooperative materialized-read deadline at work checkpoints | — |

@@ -13,6 +13,19 @@ fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
         .filter(|key| key.constraint_type.is_foreign_key())
 }
 
+/// Whether rows that `key` connects belong to the same tenant.
+fn keeps_tenant(key: &Constraint, child: Option<&str>, parent: Option<&str>) -> bool {
+    (child.is_none() && parent.is_none())
+        || key
+            .columns
+            .iter()
+            .zip(key.ref_columns.iter().flatten())
+            .any(|(from, to)| {
+                child.is_none_or(|column| column == from)
+                    && parent.is_none_or(|column| column == to)
+            })
+}
+
 /// How to find the rows of `child` whose parent is missing. `NOT EXISTS` also
 /// works when the parent table is empty.
 fn orphan_query(child: &str, key: &Constraint) -> String {
@@ -138,6 +151,85 @@ impl RedDBRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Whether tenancy on `table` may change to `column`. A reference must stay
+    /// inside one tenant, so the referenced table gets tenancy first and loses
+    /// it last.
+    pub(super) fn check_foreign_key_tenancy(
+        &self,
+        table: &str,
+        column: Option<&str>,
+    ) -> RedDBResult<()> {
+        if self.tenant_column(table).as_deref() == column {
+            return Ok(());
+        }
+        let db = self.db();
+        let tenant = |name: &str| {
+            if name == table {
+                column.map(str::to_owned)
+            } else {
+                self.tenant_column(name)
+            }
+        };
+        for contract in db.contract_cache_map().values() {
+            for key in keys(contract) {
+                let child = contract.name.as_str();
+                let parent = key.ref_table.as_deref().unwrap_or_default();
+                if child != table && parent != table {
+                    continue;
+                }
+                let (child_tenant, parent_tenant) = (tenant(child), tenant(parent));
+                if child_tenant.is_some() && parent_tenant.is_none() {
+                    return Err(RedDBError::Query(if child == table {
+                        format!(
+                            "foreign key '{}' references '{parent}': enable tenancy on '{parent}' first",
+                            key.name
+                        )
+                    } else {
+                        format!(
+                            "foreign key '{}' of '{child}' references '{table}': disable tenancy on '{child}' first",
+                            key.name
+                        )
+                    }));
+                }
+                if column.is_some()
+                    && !keeps_tenant(key, child_tenant.as_deref(), parent_tenant.as_deref())
+                {
+                    return Err(RedDBError::Query(format!(
+                        "foreign key '{}' of '{child}' must include the tenant column of both tables",
+                        key.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tables from before `check_foreign_key_tenancy` keep working as they did.
+    pub(super) fn warn_about_foreign_key_tenancy(&self) {
+        let db = self.db();
+        if !db.has_foreign_keys(None) {
+            return;
+        }
+        for contract in db.contract_cache_map().values() {
+            for key in keys(contract) {
+                let parent = key.ref_table.as_deref().unwrap_or_default();
+                let (child_tenant, parent_tenant) = (
+                    self.tenant_column(&contract.name),
+                    self.tenant_column(parent),
+                );
+                if (child_tenant.is_some() && parent_tenant.is_none())
+                    || !keeps_tenant(key, child_tenant.as_deref(), parent_tenant.as_deref())
+                {
+                    tracing::warn!(
+                        table = %contract.name,
+                        foreign_key = %key.name,
+                        "foreign key does not include the tenant column of both tables, so a delete can reach rows of another tenant"
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn refuse_referenced_table_ddl(&self, table: &str) -> RedDBResult<()> {
@@ -544,4 +636,95 @@ fn reference_key(
                 .map(std::borrow::Cow::Borrowed)
         },
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::RedDBOptions;
+    use crate::runtime::RedDBRuntime;
+
+    const PARENT: &str = "(id INT, org TEXT, UNIQUE (org, id))";
+    const CHILD: &str = "(num INT, org TEXT, parent INT, FOREIGN KEY (org, parent) REFERENCES one (org, id) ON DELETE CASCADE)";
+
+    #[test]
+    fn tenancy_starts_at_the_referenced_table() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        run(&format!("CREATE TABLE one {PARENT}")).unwrap();
+        run(&format!("CREATE TABLE two {CHILD}")).unwrap();
+        let error = run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap_err();
+        assert!(error.contains("enable tenancy on 'one' first"), "{error}");
+        assert_eq!(runtime.tenant_column("two"), None);
+        run("ALTER TABLE one ENABLE TENANCY ON (org)").unwrap();
+        run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
+        run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
+        let error = run("ALTER TABLE one DISABLE TENANCY").unwrap_err();
+        assert!(error.contains("disable tenancy on 'two' first"), "{error}");
+        assert_eq!(runtime.tenant_column("one").as_deref(), Some("org"));
+        run("ALTER TABLE two DISABLE TENANCY").unwrap();
+        run("ALTER TABLE one DISABLE TENANCY").unwrap();
+    }
+
+    #[test]
+    fn a_foreign_key_includes_the_tenant() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql).map(|_| ());
+        run("CREATE TABLE one (id INT PRIMARY KEY, org TEXT)").unwrap();
+        run("CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)").unwrap();
+        run("CREATE TABLE nested (id INT PRIMARY KEY, org TEXT, up INT, FOREIGN KEY (up) REFERENCES nested (id) ON DELETE CASCADE)").unwrap();
+        run("CREATE TABLE forest (id INT, org TEXT, up INT, UNIQUE (org, id), FOREIGN KEY (org, up) REFERENCES forest (org, id) ON DELETE CASCADE)").unwrap();
+        for table in ["one", "two", "nested"] {
+            run(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)")).expect_err(table);
+            assert_eq!(runtime.tenant_column(table), None, "{table}");
+        }
+        run("ALTER TABLE forest ENABLE TENANCY ON (org)").unwrap();
+    }
+
+    #[test]
+    fn tables_that_have_tenancy_already_still_open() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("old.rdb"));
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            for sql in [
+                "CREATE TABLE one (id INT PRIMARY KEY, org TEXT)",
+                "CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)",
+                "INSERT INTO one (id, org) VALUES (1, 'acme')",
+                "INSERT INTO two (num, org, parent) VALUES (1, 'acme', 1)",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            for table in ["one", "two"] {
+                runtime
+                    .db()
+                    .store()
+                    .try_set_config_tree(
+                        &format!("tenant_tables.{table}.column"),
+                        &crate::json!("org"),
+                    )
+                    .expect("marker");
+            }
+            runtime.checkpoint().expect("checkpoint");
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("open again");
+        for table in ["one", "two"] {
+            assert_eq!(runtime.tenant_column(table).as_deref(), Some("org"));
+            runtime
+                .execute_query(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"))
+                .expect("no change");
+        }
+        runtime
+            .execute_query("DELETE FROM one WHERE id = 1")
+            .expect("DELETE");
+        for table in ["two", "one"] {
+            runtime
+                .execute_query(&format!("ALTER TABLE {table} DISABLE TENANCY"))
+                .expect("DISABLE");
+        }
+    }
 }

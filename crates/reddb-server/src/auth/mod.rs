@@ -313,6 +313,16 @@ pub enum AuthError {
     RateLimited(login_rate_limit::LoginRateLimited),
 }
 
+impl AuthError {
+    /// The change itself was fine, but this server could not make it.
+    pub(crate) fn is_unsaved_change(&self) -> bool {
+        matches!(
+            self,
+            Self::Internal(_) | Self::OnReplica | Self::VaultFull { .. }
+        )
+    }
+}
+
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

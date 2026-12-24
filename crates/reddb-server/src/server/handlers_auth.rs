@@ -32,8 +32,8 @@ impl AuthCaller {
     }
 }
 
-/// Who asks for an account call. The HTTP routes and the MCP tools share the
-/// rules below, so neither can reach further than the other.
+/// Who asks for an account call. HTTP, gRPC and the MCP tools share the rules
+/// below, so none can reach further than the others.
 pub(crate) enum AccountCaller {
     /// The operator of an embedded server, such as `red mcp` over stdio.
     Operator,
@@ -89,6 +89,72 @@ pub(crate) fn create_user_for(
         "create_user ok"
     );
     Ok(user)
+}
+
+/// Delete a user, with their API keys and sessions. The tenant follows the
+/// rules of [`create_user_for`]. Returns the deleted user.
+pub(crate) fn delete_user_for(
+    auth_store: &AuthStore,
+    caller: &AccountCaller,
+    tenant: Option<String>,
+    username: &str,
+) -> Result<UserId, AccountRefusal> {
+    let tenant = match caller {
+        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
+        AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
+        AccountCaller::Request(Some(_)) => {
+            return Err((403, "admin role required".to_string()));
+        }
+        // As in `create_user_for`: never anonymous while the store is enabled.
+        AccountCaller::Request(None) if auth_store.is_enabled() => {
+            return Err((401, "authentication required".to_string()));
+        }
+        AccountCaller::Request(None) | AccountCaller::Operator => tenant,
+    };
+    let target = UserId::from_parts(tenant.as_deref(), username);
+    if let AccountCaller::Request(Some(c)) = caller {
+        if !auth_store.check_user_lifecycle_authz(&c.id, c.role, "user:delete", &target) {
+            return Err((403, format!("policy denied user:delete on user:{target}")));
+        }
+    }
+    auth_store
+        .delete_user_in_tenant(tenant.as_deref(), username)
+        .map_err(|err| (removal_error_status(&err), err.to_string()))?;
+    tracing::info!(
+        target: "reddb::http_auth",
+        principal = %target,
+        "delete_user ok"
+    );
+    Ok(target)
+}
+
+/// The tenant that an account call names. Without `tenant_id` the call means the
+/// whole server, so a value of another type must not read as absent.
+pub(crate) fn account_tenant(payload: &JsonValue) -> Result<Option<String>, AccountRefusal> {
+    match payload.get("tenant_id") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(tenant)) => Ok(Some(tenant.clone())),
+        Some(_) => Err((400, "'tenant_id' must be a string".to_string())),
+    }
+}
+
+/// When a new API key ends, from `expires_in_secs`. Without the field it never
+/// does.
+pub(crate) fn api_key_deadline(payload: &JsonValue) -> Result<Option<u128>, AccountRefusal> {
+    match payload.get("expires_in_secs") {
+        None => Ok(None),
+        // `as_u64` cuts a fraction off.
+        Some(value) => match value
+            .as_u64()
+            .filter(|_| !matches!(value, JsonValue::Number(number) if number.fract() != 0.0))
+        {
+            Some(secs) if secs > 0 => Ok(Some(unix_now_ms() + secs as u128 * 1000)),
+            _ => Err((
+                400,
+                "'expires_in_secs' must be a positive integer".to_string(),
+            )),
+        },
+    }
 }
 
 /// Create an API key. The caller must be the target user (and may not request
@@ -198,6 +264,15 @@ fn authorize_user_lifecycle_mutation(
             403,
             format!("policy denied {action} on user:{target}"),
         ))
+    }
+}
+
+/// The status for a user, key or policy that could not be removed: a removal
+/// that was not saved must not look like one that had nothing to do.
+pub(super) fn removal_error_status(error: &crate::auth::AuthError) -> u16 {
+    match error.is_unsaved_change() {
+        true => 503,
+        false => 404,
     }
 }
 
@@ -314,7 +389,10 @@ impl RedDBServer {
                 )
             }
         };
-        let tenant_id = json_string_field(&payload, "tenant_id");
+        let tenant_id = match account_tenant(&payload) {
+            Ok(tenant) => tenant,
+            Err((status, message)) => return json_error(status, message),
+        };
 
         match auth_store.create_admin_user(&username, &password, role, tenant_id.as_deref()) {
             Ok(user) => {
@@ -364,7 +442,10 @@ impl RedDBServer {
             Some(p) => p,
             None => return json_error(400, "missing 'password' field"),
         };
-        let tenant_id = json_string_field(&payload, "tenant_id");
+        let tenant_id = match account_tenant(&payload) {
+            Ok(tenant) => tenant,
+            Err((status, message)) => return json_error(status, message),
+        };
 
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
         let tenant = tenant_id.as_deref();
@@ -520,7 +601,10 @@ impl RedDBServer {
                 Err(_) => return json_error(400, "'source' is not an IP address"),
             }
         } else if let Some(username) = json_string_field(&payload, "username") {
-            let tenant_id = json_string_field(&payload, "tenant_id");
+            let tenant_id = match account_tenant(&payload) {
+                Ok(tenant) => tenant,
+                Err((status, message)) => return json_error(status, message),
+            };
             let principal =
                 crate::auth::login_rate_limit::login_principal(tenant_id.as_deref(), &username);
             let id = UserId::from_parts(tenant_id.as_deref(), &username);
@@ -584,9 +668,11 @@ impl RedDBServer {
 
         // Path override (e.g. POST /auth/tenants/:tenant/users) wins over the
         // body field; the caller's scope then clamps a tenant-scoped admin.
-        let tenant = tenant_path_override
-            .map(|s| s.to_string())
-            .or_else(|| json_string_field(&payload, "tenant_id"));
+        let named = match account_tenant(&payload) {
+            Ok(tenant) => tenant,
+            Err((status, message)) => return json_error(status, message),
+        };
+        let tenant = tenant_path_override.map(|s| s.to_string()).or(named);
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         match create_user_for(auth_store, &caller, tenant, &username, &password, role) {
             Ok(user) => {
@@ -706,49 +792,18 @@ impl RedDBServer {
             None => return json_error(501, "authentication is not configured"),
         };
 
-        let caller = resolve_auth_caller(self, headers);
-        let target_tenant: Option<String> = match &caller {
-            Some(c) if c.is_platform_admin() => tenant_path_override
-                .map(|s| s.to_string())
-                .or_else(|| query.get("tenant").cloned()),
-            Some(c) if c.role.can_admin() => c.id.tenant.clone(),
-            Some(_) => {
-                return json_error(403, "admin role required");
-            }
-            None => {
-                // Same rule as `handle_auth_create_user`: deleting a
-                // principal is never anonymous while the store is enabled.
-                if auth_store.is_enabled() {
-                    return json_error(401, "authentication required");
-                }
-                tenant_path_override
-                    .map(|s| s.to_string())
-                    .or_else(|| query.get("tenant").cloned())
-            }
-        };
-
-        let principal = UserId::from_parts(target_tenant.as_deref(), username);
-        if let Some(response) = authorize_user_lifecycle_mutation(
-            auth_store,
-            caller.as_ref(),
-            "user:delete",
-            &principal,
-        ) {
-            return response;
-        }
-        match auth_store.delete_user_in_tenant(target_tenant.as_deref(), username) {
-            Ok(()) => {
+        let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
+        let tenant = tenant_path_override
+            .map(|s| s.to_string())
+            .or_else(|| query.get("tenant").cloned());
+        match delete_user_for(auth_store, &caller, tenant, username) {
+            Ok(principal) => {
                 // A cached result returns without a permission check, and a new
                 // user can take this name.
                 self.runtime.invalidate_result_cache();
-                tracing::info!(
-                    target: "reddb::http_auth",
-                    principal = %principal,
-                    "delete_user ok"
-                );
                 json_ok(format!("user '{}' deleted", principal))
             }
-            Err(err) => json_error(404, err.to_string()),
+            Err((status, message)) => json_error(status, message),
         }
     }
 
@@ -790,16 +845,16 @@ impl RedDBServer {
             }
         };
 
-        let expires_at = match payload.get("expires_in_secs") {
-            None => None,
-            Some(value) => match value.as_u64() {
-                Some(secs) if secs > 0 => Some(unix_now_ms() + secs as u128 * 1000),
-                _ => return json_error(400, "'expires_in_secs' must be a positive integer"),
-            },
+        let expires_at = match api_key_deadline(&payload) {
+            Ok(deadline) => deadline,
+            Err((status, message)) => return json_error(status, message),
         };
 
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
-        let tenant = json_string_field(&payload, "tenant_id");
+        let tenant = match account_tenant(&payload) {
+            Ok(tenant) => tenant,
+            Err((status, message)) => return json_error(status, message),
+        };
         match create_api_key_for(
             auth_store, &caller, tenant, &username, &name, role, expires_at,
         ) {
@@ -863,7 +918,7 @@ impl RedDBServer {
 
         match auth_store.revoke_api_key(key) {
             Ok(()) => json_ok("API key revoked"),
-            Err(err) => json_error(404, err.to_string()),
+            Err(err) => json_error(removal_error_status(&err), err.to_string()),
         }
     }
 

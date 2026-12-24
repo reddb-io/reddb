@@ -1068,6 +1068,10 @@ fn aggregate_rows(
             cancel.check()?;
         }
     }
+    // Only the general test looks up the metadata of a vector.
+    let metadata_filter = effective_filter
+        .as_ref()
+        .filter(|filter| super::helpers::filters_metadata(filter, table_name));
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
@@ -1151,7 +1155,19 @@ fn aggregate_rows(
             }
         }
 
-        if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
+        if let Some(filter) =
+            metadata_filter.filter(|_| matches!(entity.data, crate::storage::EntityData::Vector(_)))
+        {
+            if !super::evaluate_entity_filter_result_with_db(
+                Some(db),
+                entity,
+                filter,
+                table_name,
+                table_alias,
+            )? {
+                return Ok(true);
+            }
+        } else if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
             let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
                 let Some(record) = get_or_make_record!() else {
                     return Ok(false);
