@@ -140,6 +140,8 @@ fn execute_runtime_table_query_materialized_with_exists(
     index_store: Option<&super::index_store::IndexStore>,
     exists: Option<&super::join_filter::ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
+    let own = super::single_table_fields::own_fields(db, query);
+    let query = own.as_ref();
     validate_projection_functions(&query.select_items)?;
     let effective_projections = effective_table_projections(query);
     if let Some(index) = cron_occurrences::projection_index(query) {

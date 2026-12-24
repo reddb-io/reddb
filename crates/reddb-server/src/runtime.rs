@@ -2356,6 +2356,7 @@ mod short_way_tests;
 #[cfg(test)]
 mod short_write_tests;
 mod side_values;
+mod single_table_fields;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;
