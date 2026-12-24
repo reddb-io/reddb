@@ -1265,6 +1265,7 @@ impl PagedHashIndex for RuntimeHashIndex {
     ) -> PublishedPackedPrecheck {
         use std::sync::atomic::Ordering;
         let g1 = self.generation.0.load(Ordering::Acquire);
+        eprintln!("DIAG precheck {} generation {g1} sure {} every row {}", self.collection, self.overlay.is_authoritative(), self.overlay.holds_every_row());
         if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
             return PublishedPackedPrecheck::MaybePresent;
         }
@@ -1294,6 +1295,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         let Some(index) =
             store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
         else {
+            eprintln!("DIAG no index without the lock; with the lock: {}", store.secondary_index(&self.collection, &self.name, &self.identity).is_some());
             return PublishedPackedPrecheck::MaybePresent;
         };
         let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
@@ -1304,6 +1306,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         digests.dedup();
         let present = index.any_digest_present_sorted(&digests);
         drop(index);
+        eprintln!("DIAG present {present:?} generation now {}", self.generation.0.load(Ordering::Acquire));
         match present {
             Ok(false)
                 if self.generation.0.load(Ordering::Acquire) == g1
