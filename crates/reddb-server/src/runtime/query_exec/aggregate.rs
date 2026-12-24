@@ -268,25 +268,12 @@ fn indexed_aggregate_rows<'a>(
     let Some(manager) = db.store().get_collection(table) else {
         return Ok(None);
     };
-    // The inclusive upper bound can be a nonmatch. Only use this range to
-    // find candidates. The aggregate still evaluates the original LIKE.
-    let prefix_range = if matches!(&filter, Filter::Like { .. })
-        && query.having.is_none()
-        && query.having_expr.is_none()
-        && query.order_by.is_empty()
-        && is_scalar_count_query(query)
-    {
-        super::table::like_prefix_candidates(db, table, &filter)
-    } else {
-        None
-    };
-    let lookup_filter = prefix_range.as_ref().unwrap_or(&filter);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
         || query.expand.is_some()
         || query.sessionize.is_some()
-        || !aggregate_filter_can_repeat(lookup_filter)
+        || !aggregate_filter_can_repeat(&filter)
         || crate::runtime::function_budget::stored_function_active()
         || snapshot.as_ref().is_some_and(|ctx| {
             crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(ctx, table)
@@ -321,7 +308,7 @@ fn indexed_aggregate_rows<'a>(
             }
         }
     }
-    let ids = match index_store.paged_btree_lookup(table, lookup_filter)? {
+    let ids = match index_store.paged_btree_lookup(table, &filter)? {
         Some(ids) => Some(ids),
         None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
             // No row under the key answers the filter only when the literal
@@ -333,7 +320,7 @@ fn indexed_aggregate_rows<'a>(
                 None
             }
             Some(ids) => Some(ids),
-            None => super::try_sorted_index_lookup(lookup_filter, table, index_store, None)?,
+            None => super::try_sorted_index_lookup(&filter, table, index_store, None)?,
         },
     };
     // A candidate is read on its own, which costs many times what the same
@@ -9785,31 +9772,35 @@ mod indexed_aggregate_tests {
         runtime
     }
 
-    fn check_prefix_count(runtime: &RedDBRuntime, condition: &str, expected: i64, indexed: bool) {
+    fn prefix_count(runtime: &RedDBRuntime, condition: &str) -> (Value, u64) {
         runtime.invalidate_result_cache();
         let sql = format!("SELECT COUNT(*) AS n FROM labels AS l WHERE {condition}");
         let before = indexed_aggregates();
         let result = runtime.execute_query(&sql).expect(&sql).result;
         assert_eq!(result.records.len(), 1, "{sql}");
-        let value = result.records[0].get("n");
-        assert_eq!(value, Some(&Value::Integer(expected)), "{sql}");
-        let hits = indexed_aggregates() - before;
-        assert_eq!(hits, u64::from(indexed), "index choice for {sql}");
+        let value = result.records[0].get("n").expect("alias n").clone();
+        (value, indexed_aggregates() - before)
     }
 
-    #[test]
-    fn scalar_count_rechecks_like_at_the_inclusive_text_endpoint() {
+    fn check_prefix_fixture(disk: bool, mixed: bool, failures: &mut Vec<String>) {
+        use reddb_rql::ast::{FieldRef, Filter};
+
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = disk_resident(&directory);
+        let runtime = if disk {
+            disk_resident(&directory)
+        } else {
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+        };
         runtime
             .execute_query("CREATE TABLE labels (id INTEGER, label TEXT)")
             .expect("table");
+        let seventh = if mixed { "NULL" } else { "'other'" };
         runtime
-            .execute_query(
+            .execute_query(&format!(
                 "INSERT INTO labels (id, label) VALUES (1,'key-30'), (2,'key-31'), (3,'key-33'), \
-                 (4,'é'), (5,'école'), (6,'ê'), (7,NULL), (8,'École'), (9,'é%'), \
-                 (11,'tag_a'), (12,'tag%'), (13,'tag'), (14,'tah'), (15,'tagged')",
-            )
+                 (4,'é'), (5,'école'), (6,'ê'), (7,{seventh}), (8,'École'), (9,'é%'), \
+                 (11,'tag_a'), (12,'tag%'), (13,'tag'), (14,'tah'), (15,'tagged')"
+            ))
             .expect("labels");
         runtime
             .execute_query_with_params(
@@ -9817,44 +9808,99 @@ mod indexed_aggregate_tests {
                 &[Value::text(r"tag\a")],
             )
             .expect("backslash");
-        let check = |db: &RedDBRuntime, has_index: bool| {
-            for (condition, expected, eligible) in [
-                ("label LIKE 'é_'", 1, false),
-                ("label LIKE 'é%le'", 1, false),
-                (r"label LIKE 'tag\%'", 1, false),
-                (r"label LIKE 'tag\_%'", 1, false),
-                (r"label LIKE 'tag\%%'", 1, false),
-                ("label LIKE 'key-30%' HAVING SUM(id) = 1", 1, false),
-                ("label LIKE 'key-30%' ORDER BY n", 1, false),
-                ("l.label LIKE 'key-30%'", 1, true),
-                // The only candidate is key-33, the inclusive upper endpoint.
-                ("label LIKE 'key-32%'", 0, true),
-                ("label LIKE 'zzz%'", 0, true),
-                ("label LIKE 'é%'", 3, true),
-            ] {
-                check_prefix_count(db, condition, expected, has_index && eligible);
-            }
-        };
-        check(&runtime, false);
+        let cases = [
+            ("label LIKE 'é_'", 1, false),
+            ("label LIKE 'é%le'", 1, false),
+            (r"label LIKE 'tag\%'", 1, false),
+            (r"label LIKE 'tag\_%'", 1, false),
+            (r"label LIKE 'tag\%%'", 1, false),
+            ("label LIKE 'key-30%' HAVING SUM(id) = 1", 1, false),
+            ("label LIKE 'key-30%' ORDER BY n", 1, false),
+            ("l.label LIKE 'key-30%'", 1, true),
+            ("label LIKE 'key-30%'", 1, true),
+            // Only the upper endpoint qualifies for the range, but not for LIKE.
+            ("label LIKE 'key-32%'", 0, true),
+            ("label LIKE 'zzz%'", 0, true),
+            ("label LIKE 'é%'", 3, true),
+        ];
+        for (condition, n, _) in cases {
+            assert_eq!(prefix_count(&runtime, condition), (Value::Integer(n), 0));
+        }
         runtime
             .execute_query("CREATE INDEX labels_text ON labels (label) USING BTREE")
             .expect("index");
-        runtime.checkpoint().expect("checkpoint");
-        drop(runtime);
-        let reopened = disk_resident(&directory);
-        {
-            let _writer = reopened.index_store_ref().begin_indexed_mutation("labels");
-            check_prefix_count(&reopened, "label LIKE 'key-30%'", 1, false);
+        let runtime = if disk {
+            runtime.checkpoint().expect("checkpoint");
+            drop(runtime);
+            disk_resident(&directory)
+        } else {
+            runtime
+        };
+        let store = runtime.index_store_ref();
+        let context = format!("disk={disk} mixed={mixed}");
+        // A NULL posting disables text ranges. Distinguish that refusal from
+        // an accepted range with no candidates and from a missing index.
+        if disk {
+            assert!(store.has_paged_btree_for_columns("labels", &["label".to_owned()]));
+        } else {
+            assert!(store.sorted.has_index("labels", "label"));
         }
-        check(&reopened, true);
-        reopened
+        let ranges = [
+            ("key-30", "key-31", 2),
+            ("key-32", "key-33", 1),
+            ("zzz", "zz{", 0),
+        ];
+        for (low, high, count) in ranges {
+            let range = Filter::Between {
+                field: FieldRef::column("labels", "label"),
+                low: Value::text(low),
+                high: Value::text(high),
+            };
+            let ids = if disk {
+                store.paged_btree_lookup("labels", &range)
+            } else {
+                super::super::try_sorted_index_lookup(&range, "labels", store, None)
+            }
+            .expect("range")
+            .map(|ids| ids.len());
+            eprintln!("{context} {low}..={high} candidates={ids:?}");
+            if ids != (!mixed).then_some(count) {
+                failures.push(format!("{context} {low}..={high} candidates={ids:?}"));
+            }
+        }
+        let mut check = |phase: &str, condition: &str, n, indexed: bool| {
+            let got = prefix_count(&runtime, condition);
+            let want = (Value::Integer(n), u64::from(indexed));
+            eprintln!("{context} {phase} {condition} count/hits={got:?}");
+            if got != want {
+                failures.push(format!("{context} {phase} {condition}: {got:?} != {want:?}"));
+            }
+        };
+        for phase in ["before", "active", "after"] {
+            let _writer = (phase == "active").then(|| store.begin_indexed_mutation("labels"));
+            for (condition, n, eligible) in cases {
+                check(phase, condition, n, eligible && !mixed && phase != "active");
+            }
+        }
+        runtime
             .execute_query("UPDATE labels SET label = 'key-30-new' WHERE id = 3")
             .expect("move into range");
-        check_prefix_count(&reopened, "label LIKE 'key-30%'", 2, true);
-        reopened
+        check("update", "label LIKE 'key-30%'", 2, !mixed);
+        runtime
             .execute_query("DELETE FROM labels WHERE id = 1")
             .expect("remove old match");
-        check_prefix_count(&reopened, "label LIKE 'key-30%'", 1, true);
+        check("delete", "label LIKE 'key-30%'", 1, !mixed);
+    }
+
+    #[test]
+    fn scalar_count_rechecks_like_at_the_inclusive_text_endpoint() {
+        let mut failures = Vec::new();
+        for disk in [true, false] {
+            for mixed in [true, false] {
+                check_prefix_fixture(disk, mixed, &mut failures);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -9891,8 +9937,10 @@ mod indexed_aggregate_tests {
                 .map(|row| integer(row, "id", "id").expect("id"))
                 .collect::<Vec<_>>();
             assert_eq!(ids, expected);
-            check_prefix_count(&runtime, "label LIKE 'user1%'", 78, false);
-            check_prefix_count(&runtime, "label LIKE 'user1038%'", 11, indexed);
+            let broad = prefix_count(&runtime, "label LIKE 'user1%'");
+            assert_eq!(broad, (Value::Integer(78), 0));
+            let narrow = prefix_count(&runtime, "label LIKE 'user1038%'");
+            assert_eq!(narrow, (Value::Integer(11), u64::from(indexed)));
         }
     }
 
