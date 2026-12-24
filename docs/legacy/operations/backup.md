@@ -253,6 +253,9 @@ back to any moment between its first and its newest backup, with `--target-time`
 milliseconds since 1970. It has to be a primary that can make an online backup, so one with
 the `embedded` preset and without a vault.
 
+Backups of older versions can't do this. They stored the log in another place: a `wal`
+folder where the server was started, or `wal/` at the top of the bucket.
+
 ### If a part of the backup is missing
 
 From v1.62.27 on, a restore stops with an error if the newest backup or the end of the

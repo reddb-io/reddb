@@ -579,7 +579,7 @@ They only work for a database in a single file without a vault. Set `backup.enab
 | `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
 | `wal.archive.enabled` | `false` | Not used |
 | `wal.archive.retention_hours` | `168` | Not used yet |
-| `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
+| `wal.archive.prefix` | `wal/` next to the backups | Where a primary stores its log with every backup. The value `wal/` counts as not set |
 | `cdc.enabled` | `true` | Enable change data capture |
 | `cdc.buffer_size` | `100000` | CDC event buffer capacity |
 
