@@ -22,10 +22,18 @@ pub(super) fn posting(
     Ok(Some(posting))
 }
 
+/// Whether the published indexes of this entity can be kept up to date from
+/// the entity alone. A row without column names could hide a `key`, and a
+/// queue message has entries of its own. Vectors, nodes and edges have no key.
 pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
-    matches!(&entity.data, EntityData::Row(row)
-        if row.named.is_some() || row.schema.is_some() || row.columns.is_empty())
-        && entity.branch_version().is_none()
+    let classified = match &entity.data {
+        EntityData::Row(row) => {
+            row.named.is_some() || row.schema.is_some() || row.columns.is_empty()
+        }
+        EntityData::Vector(_) | EntityData::Node(_) | EntityData::Edge(_) => true,
+        EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => false,
+    };
+    classified && entity.branch_version().is_none()
 }
 
 /// What a checkpoint publishes for a changed row, as
@@ -1491,7 +1499,7 @@ impl UnifiedStore {
                             let deleting = removed.contains(id);
                             if eligible != (if deleting { None } else { Some(true) }) {
                                 return super::checkpoint_delta::declined(
-                                    "a changed row is in the vault or not a classified table row",
+                                    "a changed row is in the vault or not classified",
                                 );
                             }
                             // Keep the old image only while comparing this row's projections.
