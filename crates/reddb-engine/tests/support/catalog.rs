@@ -16,6 +16,7 @@ pub const CASES: &[(&str, fn())] = &[
         "catalog_stored_expression_admission",
         stored_expression_admission,
     ),
+    ("catalog_stored_expression_types", stored_expression_types),
     (
         "catalog_immutable_cache_and_invalidation",
         immutable_cache_and_invalidation,
@@ -307,6 +308,23 @@ pub fn verify_snapshot(bytes: &[u8]) -> u32 {
     assert_eq!(collection_contract_to_persisted(&contracts[0]), persisted());
     validate_contract_expressions(&contracts[0]).expect("schema survives restart");
     1
+}
+
+/// An older version gave `ROUND` with two arguments no type, so it accepted the
+/// `CASE` below. The database must still open.
+fn stored_expression_types() {
+    let mut price = column("price");
+    price.data_type = "float".into();
+    price.sql_type = None;
+    let mut label = column("label");
+    label.data_type = "text".into();
+    label.sql_type = None;
+    label.generated = Some("CASE WHEN price > 1.5 THEN ROUND(price, 2) ELSE 'low' END".into());
+    let mut table = persisted();
+    table.context_index_fields.clear();
+    table.declared_columns = vec![price, label];
+    let opened = collection_contract_from_persisted(table).expect("a stored table opens");
+    validate_contract_expressions(&opened).expect_err("refused for a new table");
 }
 
 fn snapshot_recovery() {
