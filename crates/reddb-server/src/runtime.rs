@@ -2223,6 +2223,8 @@ pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
+#[cfg(test)]
+mod full_read_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;

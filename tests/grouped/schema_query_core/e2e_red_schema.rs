@@ -2127,11 +2127,9 @@ fn small_budget_denies_live_entity_growth_didactically_and_keeps_serving() {
 }
 
 #[test]
-fn pressure_reclamation_runs_consolidation_before_refusing_growth() {
+fn sealed_deletes_allow_growth_under_memory_pressure() {
     cleanup_scope();
-    // Include boot catalog key lookups as well as row payloads and zone bounds.
-    // Keep the post-reclamation batch within budget while the dead seed still
-    // forces pressure consolidation before that batch can be admitted.
+    // The budget includes boot catalog key lookups, row payloads and zone bounds.
     let budget = 168 * 1024;
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
         .expect("runtime with a small explicit budget");
@@ -2159,9 +2157,8 @@ fn pressure_reclamation_runs_consolidation_before_refusing_growth() {
         .expect("force seal");
     // Undo ownership can exceed this tiny budget even while the live seed
     // fits. A refusal must preserve every row and release its reservations;
-    // bounded statements then prepare the same reclamation workload.
-    // DELETE workspace can trigger consolidation before the following insert
-    // needs it; measure the complete pressure/reclamation workflow.
+    // bounded statements then prepare the same workload. DELETE itself can
+    // trigger pressure, so measure from before the first attempt.
     let before_reclamations = budget_unsigned(&rt, "pressure_reclamations_triggered");
     if let Err(error) = rt.execute_query("DELETE FROM reclaim_gate WHERE id < 159") {
         let message = error.to_string();
@@ -2188,12 +2185,10 @@ fn pressure_reclamation_runs_consolidation_before_refusing_growth() {
             );
         }
     }
-    assert!(
-        rt.db().store().reclaimable_segment_bytes() > 0,
-        "bulk-seeded sealed deletes should be reclaimable"
-    );
 
-    // Rows plus their index must fit after reclamation, not just current usage.
+    // Ending a version in place need not create any physical tombstones.
+    // The admission test sealed_tombstones_make_room_for_growth_under_pressure
+    // checks that consolidation frees space when there are dead slots.
     let pressure_rows = (10_000..10_048)
         .map(|id| format!("({id}, 'pressure')"))
         .collect::<Vec<_>>()
@@ -2201,15 +2196,11 @@ fn pressure_reclamation_runs_consolidation_before_refusing_growth() {
     rt.execute_query(&format!(
         "INSERT INTO reclaim_gate (id, body) VALUES {pressure_rows}"
     ))
-    .expect("pressure-triggered consolidation should admit the write");
+    .expect("the write should fit under pressure");
 
     assert!(
         budget_unsigned(&rt, "pressure_reclamations_triggered") > before_reclamations,
-        "admission pressure should trigger consolidation"
-    );
-    assert!(
-        budget_unsigned(&rt, "pressure_bytes_reclaimed") > 0,
-        "pressure consolidation should report reclaimed bytes"
+        "admission pressure should trigger a reclamation attempt"
     );
 
     assert!(budget_unsigned(&rt, "total_used_bytes") <= budget);
