@@ -399,6 +399,77 @@ mod tests {
         );
     }
 
+    /// A checkpoint wrote the version an `UPDATE` replaced with the mark of its
+    /// end, and a later one rewrote the same pages to remove it.
+    #[test]
+    fn a_checkpoint_writes_no_version_that_no_read_can_reach() {
+        use std::sync::atomic::AtomicBool;
+        // More than the size from which a table is saved row by row.
+        const ROWS: usize = 40_000;
+        const UPDATED: usize = 1_000;
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("versions.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+        // Only this test removes versions and saves.
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(1_000) {
+            let values = (start..start + 1_000)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO versions (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        let store = runtime.db().store();
+        let manager = store.get_collection("versions").unwrap();
+        let update = || {
+            for id in 0..UPDATED {
+                runtime
+                    .execute_query(&format!("UPDATE versions SET n = n + 1 WHERE id = {id}"))
+                    .unwrap();
+            }
+        };
+        let save = || {
+            let handoff = store
+                .claim_volume_delta_handoff_for_test("versions")
+                .expect("no other checkpoint runs");
+            runtime.execute_off_lock_volume_delta(vec![handoff], &AtomicBool::new(false));
+        };
+
+        // A transaction that began before the updates still reads what they
+        // replaced, so nothing may go.
+        let reader = runtime.snapshot_manager().begin();
+        update();
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+        runtime.snapshot_manager().commit(reader);
+
+        // The next updates replace the versions of the first ones. All of
+        // those go with this checkpoint; what it saved before stays for the
+        // ordinary reclaim.
+        update();
+        assert_eq!(manager.count(), ROWS + 2 * UPDATED);
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+
+        drop((manager, store));
+        drop(runtime);
+        let reopened = RedDBRuntime::with_options(options).unwrap();
+        let answer = reopened
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM versions")
+            .unwrap();
+        let shown = |name: &str| answer.result.records[0].get(name).unwrap().display_string();
+        assert_eq!(shown("c"), ROWS.to_string());
+        assert_eq!(shown("s").parse::<f64>().unwrap(), 2.0 * UPDATED as f64);
+    }
+
     /// Reclaim stopped for as long as the machine was busy. A server busy with
     /// its own updates kept every old version (B-516).
     #[test]
