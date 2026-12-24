@@ -7,6 +7,44 @@ use crate::storage::profile::DeployProfile;
 use crate::storage::unified::store::{MvccReclaimCursor, ReclaimSlices};
 use crate::storage::StoreError;
 
+/// Only for the measurement: sizes from the environment and a line every 10 s.
+mod measured {
+    use super::{Duration, Instant, ReclaimSlices};
+    use std::sync::{Mutex, OnceLock};
+    pub(super) fn busy() -> ReclaimSlices {
+        static SIZE: OnceLock<ReclaimSlices> = OnceLock::new();
+        *SIZE.get_or_init(|| {
+            let read = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+            let mut size = ReclaimSlices::BUSY;
+            if let Some(rows) = read("SLICE_ROWS") {
+                size.rows = rows as usize;
+            }
+            if let Some(us) = read("SLICE_US") {
+                size.time = Duration::from_micros(us);
+            }
+            size
+        })
+    }
+    pub(super) fn add(took: Duration, rows: usize, busy: bool) {
+        static STATE: Mutex<Option<(Instant, Vec<(u64, usize)>)>> = Mutex::new(None);
+        let mut state = STATE.lock().unwrap();
+        let (since, slices) = state.get_or_insert_with(|| (Instant::now(), Vec::new()));
+        slices.push((took.as_micros() as u64, rows));
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let mut times: Vec<_> = slices.iter().filter(|s| s.1 > 0).map(|s| s.0).collect();
+        times.sort_unstable();
+        let at = |part: usize| times.get(times.len() * part / 100).copied().unwrap_or(0);
+        eprintln!(
+            "SLICES busy={busy} all={} with_rows={} rows={} total_ms={} p50_us={} p99_us={} max_us={}",
+            slices.len(), times.len(), slices.iter().map(|s| s.1).sum::<usize>(),
+            slices.iter().map(|s| s.0).sum::<u64>() / 1000, at(50), at(99), times.last().copied().unwrap_or(0)
+        );
+        *state = None;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MvccMaintenance {
     current: Option<MvccReclaimCursor>,
@@ -64,7 +102,7 @@ impl RedDBRuntime {
 
         let busy = self.hardware_governor().should_shed_background();
         let (ticks_max, limits) = if busy {
-            (BUSY_TICKS, ReclaimSlices::BUSY)
+            (BUSY_TICKS, measured::busy())
         } else {
             (MAX_PRODUCTIVE_TICKS, ReclaimSlices::ONE)
         };
@@ -76,6 +114,7 @@ impl RedDBRuntime {
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
             let reclaimed = self.reclaim_history_tick_count(&mut state, limits)?;
+            measured::add(started.elapsed(), reclaimed, busy);
             let did = if reclaimed >= limits.rows / 2 {
                 Did::AllItCould
             } else if started.elapsed() >= pause_after || (busy && reclaimed > 0) {

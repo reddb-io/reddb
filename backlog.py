@@ -111,6 +111,8 @@ def main():
     w.ask("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, note TEXT NOT NULL)")
     for a in range(1, ROWS + 1, 1000):
         w.ask("INSERT INTO t (id, n, note) VALUES " + ",".join(f"({i}, 0, 'note {i}')" for i in range(a, min(a + 1000, ROWS + 1))))
+    if os.environ.get("CLEANUP") == "off":
+        w.ask("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
     print(NAME, "stored after the load:", stored(), flush=True)
     time.sleep(3)
     begin, waits = time.time() + 2, mp.Queue()

@@ -53,7 +53,7 @@ jobs:
   backlog:
     name: Old rows under steady updates
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -67,15 +67,29 @@ jobs:
           version: '28.3'
       - run: |
           mkdir out; cp backlog.py out/
-          for n in 862ad482f:main 293566a8c:fixed 7edce0ed9:hurry; do
-            git checkout -q "${n%%:*}"
-            cargo build --locked --release --bin red && cp target/release/red "out/red-${n##*:}"
-          done
+          git diff 7edce0ed9 HEAD -- crates/reddb-server/src/runtime/mvcc_maintenance.rs | wc -l
+          cargo build --locked --release --bin red && cp target/release/red out/red-new
+          git checkout -q 862ad482f
+          cargo build --locked --release --bin red && cp target/release/red out/red-main
       - run: |
           cd out; lscpu | grep "Model name"; nproc
-          for n in main hurry fixed; do timeout 900 python3 -u backlog.py ./red-$n $n 10000 2000 300 0 || bad=1; done
-          for n in hurry main; do timeout 900 python3 -u backlog.py ./red-$n $n 100000 2000 300 0 || bad=1; done
-          for n in main hurry; do timeout 900 python3 -u backlog.py ./red-$n $n 10000 4000 180 0-3 || bad=1; done
+          run() { # name binary slice-rows slice-us rows rate seconds cores
+            pkill -9 'red-(main|new)' && sleep 2
+            rm -f server.log
+            SLICE_ROWS=$3 SLICE_US=$4 timeout 900 python3 -u backlog.py "./red-$2" "$1" "$5" "$6" "$7" "$8" || bad=1
+            grep -a SLICES server.log | tail -n 3 || true
+          }
+          run off-calibrate new 16 500 10000 2000 20 0 >/dev/null
+          run main main 0 0 10000 2000 300 0
+          run rows16 new 16 500 10000 2000 300 0
+          run rows64 new 64 2000 10000 2000 300 0
+          run rows32 new 32 1000 10000 2000 300 0
+          run rows16 new 16 500 100000 2000 300 0
+          run rows64 new 64 2000 100000 2000 300 0
+          run main main 0 0 100000 2000 300 0
+          CLEANUP=off run cleanup-off new 16 500 10000 2000 120 0
+          run rows16 new 16 500 10000 4000 180 0-3
+          run main main 0 0 10000 4000 180 0-3
           [ -z "$bad" ]
       - if: ${{ !cancelled() }}
         run: cat out/backlog.jsonl >> "$GITHUB_STEP_SUMMARY"; tail -n 60 out/server.log
