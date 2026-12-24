@@ -486,6 +486,15 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
     assert(Array.isArray(result.validation.warnings), 'validation warnings')
     assert(Array.isArray(result.validation.errors), 'validation errors')
     assert(!('rows' in result), 'ASK result is not row-wrapped')
+    assert(!('budget_usd' in result || 'budget_used_usd' in result), 'unmetered ASK omits budget fields')
+
+    const metered = await db.query("ASK 'passport FDD-12313' EFFORT LOW BUDGET 0.01 NOCACHE")
+    assertEqual(metered.answer, result.answer, 'metered answer')
+    assertEqual(metered.reasoning.max_plan_steps, 1, 'LOW caps the plan at one step')
+    assertEqual(metered.reasoning.executed_steps, 1, 'one final query')
+    assertEqual(metered.budget_usd, 0.01, 'per-turn USD limit')
+    // Default pricing is $1 per million tokens for both planning (7) and synthesis (14).
+    assertEqual(metered.budget_used_usd, 0.000021, 'combined estimated spend')
   } finally {
     if (db) await db.close()
     restoreEnv(previousEnv)
@@ -575,9 +584,11 @@ function startAskProvider() {
         res.end(JSON.stringify({
           model: 'mock-ask',
           choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
         }))
         return
       }
+      planned = false
       res.end(
         JSON.stringify({
           model: 'mock-ask',

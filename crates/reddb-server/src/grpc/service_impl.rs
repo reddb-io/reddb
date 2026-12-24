@@ -298,6 +298,7 @@ fn ask_query_from_request(
         cache: reddb_rql::ast::AskCacheClause::Default,
         plan_only: false,
         steps: None,
+        budget_microusd: None,
     })
 }
 

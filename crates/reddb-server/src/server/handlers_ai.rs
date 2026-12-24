@@ -505,6 +505,7 @@ impl RedDBServer {
                 cache: reddb_rql::ast::AskCacheClause::Default,
                 plan_only: false,
                 steps: None,
+                budget_microusd: None,
             };
             let result = match self.runtime.execute_ask_with_options(
                 "ASK via HTTP",

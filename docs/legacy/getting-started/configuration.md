@@ -425,8 +425,10 @@ silently re-routes to a different provider.
 | `ai.ask.model` | inference model | ASK model (wins over the provider models block) |
 | `ai.ask.planner` | `true` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
-| `ai.ask.effort` | — | Planner effort hint (e.g. `low`/`medium`/`high`) |
-| `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK metadata-tool calls and the terminal read-only query |
+| `ai.ask.effort` | — | Default ASK plan budget in steps. `low` = 1, `medium` = 2, `high` = 3, `xhigh` = 5, `xxhigh` = 7. A query can override it with either `EFFORT` or `STEPS`. Unset or unrecognized levels use the configured ceiling. |
+| `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK planning, the terminal query and any additional evidence reads |
+| `ai.ask.pricing` | unset | [USD per million input and output tokens](#ask-budget-prices) for ASK queries with `BUDGET` |
+| `ai.ask.evidence_review` | `off` | Optional review of factual answers. `chat` uses the synthesis model. `systemone` also scores possible omissions and contradictions with Jev when the selected provider is OpenRouter. See [evidence review](#ask-evidence-review). |
 | `ai.collection_descriptions.auto_enrich` | `false` | Generate missing collection and attribute descriptions after collection DDL; Cloud may enable this for its AI plan |
 | `ai.default.provider` | `openai` | Global fallback provider when no task pointer is set |
 | `ai.default.model` | provider default | Global fallback inference model |
@@ -448,6 +450,50 @@ local installation can opt in with its own provider. Manual descriptions take
 priority over generated suggestions.
 For a container environment override, set
 `REDDB_AI_COLLECTION_DESCRIPTIONS_AUTO_ENRICH=true`.
+
+### ASK budget prices
+
+For a query with `BUDGET`, set a JSON object keyed by the provider token,
+a slash and the exact model identifier. These example rates are illustrative.
+
+```sql
+SET CONFIG ai.ask.pricing = '{"openai/example-model":{"input":0.5,"output":2}}';
+```
+
+Both rates are positive USD per million tokens, rounded up to the nearest
+millionth of a dollar per million tokens. The maximum rate is 1,000,000.
+With a price table, include each planner, synthesis, fallback and review model.
+A missing or invalid price blocks the relevant call. With the setting unset,
+the estimate uses the existing ASK rate of $1 per million tokens. This table
+does not change the separate tenant daily cost calculation.
+
+### ASK evidence review
+
+For a factual ASK, the default `off` keeps the final query as the only evidence.
+To check the draft with the same synthesis provider and model, run
+`SET CONFIG ai.ask.evidence_review = 'chat'`. Each additional read must quote a
+literal part of the question and pass the read-only parser and the caller's
+access checks. The first round allows four queries and the second allows two.
+Each attempted read consumes a remaining plan step. With a three-step budget
+and one step already spent, at most two more reads can run.
+
+With `systemone`, the synthesis provider must already be OpenRouter. This mode
+sends the draft, question and final rows to `typesafe/jev-1.16` on that same
+connection. A measured comparison gets a separate editing pass if relevance
+and omission both score at least 0.65, or if a contradiction scores at least
+0.65. Other providers keep the original answer in this mode.
+
+Each pass accepts up to eight edits with row references. The server generates
+the citations. An invalid edit has no effect. Empty or failed reads supply no
+evidence. Review calls consume the tenant's ASK allowance. A row reference
+identifies the evidence used by the model and cannot guarantee that the model
+interpreted it correctly.
+
+When an edit cites an extra row, `reasoning.evidence_policy` becomes
+`final_query_and_review`. The added `sources_flat` entries include the SQL,
+question excerpt, one-based row position, SQL limit and truncation flags under `review`.
+The original query and its source numbers stay intact. Exploratory planner
+observations remain excluded. Set the mode back to `off` to disable the pass.
 
 > **Clean break (ADR 0068 §5):** the per-credential base-URL shape
 > `ai.{provider}.{alias}.base_url` was removed. Use
