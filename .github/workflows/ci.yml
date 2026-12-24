@@ -15,8 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {kind: lock, turns: 4, old: "15d7a0074c00e3729b311ada5e53f6b9919806b6", new: "5a6b75c612131037726e820eda563c5cf733e1e4"}
-          - {kind: idle, turns: 6, old: "ce8ea9a74edf0241fb48c41e45c94961bd43cfd0", new: "335e660398dfb24c566fa31ee15f4af10b6cb3f0"}
+          - {kind: idle, turns: 6, old: "ce8ea9a74edf0241fb48c41e45c94961bd43cfd0", new: "79198fcde396fb24730d735e8ed33d205e8a0a17"}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
