@@ -644,9 +644,17 @@ impl RedDBRuntime {
             Ok(fresh)
         };
 
+        // The old database has to be closed before the new one takes its path:
+        // on Windows, because its locks on the `.rdb` and its unified WAL prevent
+        // the rename while any `Arc<UnifiedStore>` or `Arc<RedDB>` remains alive;
+        // with single-file storage, because it is the one writer of that path.
+        let close_old_first = cfg!(windows)
+            || (reopen_options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::Embedded
+                && reopen_options.storage_profile.packaging
+                    == crate::storage::StoragePackaging::SingleFile);
         let fresh_db: Arc<RedDB> = {
-            #[cfg(not(windows))]
-            {
+            if !close_old_first {
                 reddb_file::promote_rebootstrap_pending_database(&data_path).map_err(|err| {
                     RedDBError::Internal(format!("promote rebootstrap pending database: {err}"))
                 })?;
@@ -664,13 +672,9 @@ impl RedDBRuntime {
                     .rebind_store(Arc::clone(&new_store));
                 self.inner.query_audit.rebind_store(new_store);
                 fresh
-            }
-            #[cfg(windows)]
-            {
-                // On Windows, OS byte-range locks on the `.rdb` and its unified WAL
-                // handles prevent `fs::rename` while any `Arc<UnifiedStore>` or
-                // `Arc<RedDB>` remains alive. Detach runtime-owned store clones
-                // and run a deadlock-free exclusive cutover retry loop.
+            } else {
+                // Detach runtime-owned store clones and run a deadlock-free
+                // exclusive cutover retry loop.
                 self.inner.ec_worker.stop();
                 self.inner.result_blob_cache.detach_internal_l2();
                 self.inner.runtime_ledger.detach_store();
@@ -680,6 +684,8 @@ impl RedDBRuntime {
                 let mut swapped_fresh: Option<Arc<RedDB>> = None;
                 loop {
                     let result = self.inner.db.try_exclusive_swap(|old_db| {
+                        // Its rows are replaced, so don't write them out again.
+                        old_db.mark_embedded_snapshot_clean_for_close();
                         drop(old_db);
                         if let Err(err) =
                             reddb_file::promote_rebootstrap_pending_database(&data_path)
@@ -1039,18 +1045,27 @@ mod tests {
 
     #[test]
     fn online_swapdb_rebootstrap_refuses_causal_serves_noncausal_and_preserves_term() {
+        online_swap(|path| {
+            RedDBOptions::persistent(path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
+        });
+    }
+
+    /// The old database is the one writer of its file until it is closed.
+    #[test]
+    fn online_swapdb_rebootstrap_works_with_single_file_storage() {
+        online_swap(|path| RedDBOptions::persistent(path).with_bounded_disk_residency(false));
+    }
+
+    fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);
 
         // Seed v1 database on replica_path.
         {
-            let seed_v1 = RedDBRuntime::with_options(
-                RedDBOptions::persistent(&replica_path)
-                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("profile"),
-            )
-            .expect("seed v1");
+            let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
             seed_v1
                 .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
                 .expect("create v1");
@@ -1062,12 +1077,7 @@ mod tests {
 
         // Materialize v2 replacement database at pending_path.
         {
-            let seed_v2 = RedDBRuntime::with_options(
-                RedDBOptions::persistent(&pending_path)
-                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("profile"),
-            )
-            .expect("seed v2");
+            let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
             seed_v2
                 .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
                 .expect("create v2");
@@ -1098,9 +1108,7 @@ mod tests {
         reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("defer marker");
 
         let runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(&replica_path)
-                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile")
+            options(&replica_path)
                 .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
                 .with_replica_loop_enabled(false),
         )
