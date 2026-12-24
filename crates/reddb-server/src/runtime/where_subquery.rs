@@ -305,7 +305,7 @@ fn only_true_where(predicate: Expr) -> Expr {
 }
 
 /// Names every stored row answers to without declaring them.
-fn is_row_field(name: &str) -> bool {
+pub(super) fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
         || matches!(
             name,
@@ -728,7 +728,7 @@ fn surely_reads(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
 }
 
 /// Whether a column `name` can come from the FROM of `query`.
-fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+pub(super) fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     match query {
         QueryExpr::Table(table) => table_may_read(db, table, name),
         QueryExpr::Join(join) => join_may_read(db, join, name),
