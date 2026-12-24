@@ -1,7 +1,13 @@
 //! One statement may carry many short rows: the word limit counts for one row
 //! of `VALUES`, or one item of an `IN` list, at a time.
+use reddb_server::auth::{AuthConfig, AuthStore, Role};
+use reddb_server::runtime::mvcc::{
+    clear_current_auth_identity, clear_current_connection_id, set_current_auth_identity,
+    set_current_connection_id,
+};
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use std::sync::Arc;
 
 const ROWS: usize = 12_000;
 
@@ -112,6 +118,38 @@ fn many_rows_of_expressions_and_long_lists() {
         ),
         ROWS as i64
     );
+}
+
+/// The way for plain values is closed inside a transaction and for users who
+/// signed in.
+#[test]
+fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
+    let runtime = table();
+    let insert = |first: usize| {
+        let rows = (first..first + ROWS)
+            .map(|row| format!("({row}, 'n{row}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("INSERT INTO t (id, name) VALUES {rows}")
+    };
+    set_current_connection_id(71);
+    for sql in ["BEGIN", &insert(0), "COMMIT"] {
+        runtime.execute_query(sql).expect("transaction");
+    }
+    clear_current_connection_id();
+    assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), ROWS as i64);
+
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    store.create_user("root", "p", Role::Admin).expect("user");
+    runtime.set_auth_store(store);
+    set_current_auth_identity("root".to_string(), Role::Admin);
+    let inserted = runtime
+        .execute_query(&insert(ROWS))
+        .map(|r| r.affected_rows);
+    let all = count(&runtime, "SELECT COUNT(*) AS n FROM t");
+    clear_current_auth_identity();
+    assert_eq!(inserted.expect("insert"), ROWS as u64);
+    assert_eq!(all, 2 * ROWS as i64);
 }
 
 #[test]
