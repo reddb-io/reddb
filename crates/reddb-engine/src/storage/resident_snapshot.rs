@@ -25,6 +25,35 @@ impl ResidentStore {
             .expect("resident projection does not read pages")
     }
 
+    /// The collections with a record this projection persists that references
+    /// one of the `hidden` graph records it does not: the only collections
+    /// whose references it has to filter.
+    pub fn collections_referencing_excluded(
+        &self,
+        hidden: &HashSet<EntityId>,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+    ) -> HashSet<String> {
+        let mut referencing = HashSet::new();
+        if hidden.is_empty() {
+            return referencing;
+        }
+        for (name, manager) in self.collections.read().iter() {
+            let mut found = false;
+            manager.for_each_entity(|entity| {
+                found = entity.cross_refs().iter().any(|reference| {
+                    hidden.contains(&reference.source) || hidden.contains(&reference.target)
+                }) && !pending_versions.contains(&entity.id)
+                    && !excluded_xids.contains(&entity.xmin);
+                !found
+            });
+            if found {
+                referencing.insert(name.clone());
+            }
+        }
+        referencing
+    }
+
     fn try_excluded_graph_ids(
         &self,
         pending_versions: &HashSet<EntityId>,
@@ -48,7 +77,9 @@ impl ResidentStore {
             if include_backing && manager.has_backing() {
                 manager.try_for_each_physical_with_metadata(|entity, _| visit(entity))?;
             } else {
-                manager.for_each_entity(visit);
+                // Checkpoints ask with the writers held, and any open
+                // transaction gets here: do not visit every row of every table.
+                manager.for_each_entity_near_graph(visit);
             }
         }
         Ok(hidden)
@@ -531,6 +562,40 @@ impl ResidentStore {
 mod tests {
     use super::*;
     use reddb_types::Value;
+
+    #[test]
+    fn hidden_graph_records_are_found_in_growing_and_sealed_segments_of_any_collection() {
+        const OPEN: u64 = 77;
+        let store = ResidentStore::new();
+        let config = ManagerConfig::default();
+        let node = |id, xmin| {
+            let mut node =
+                UnifiedEntity::graph_node(EntityId::new(id), "n", "Service", Default::default());
+            node.xmin = xmin;
+            node
+        };
+        let rows = store.get_or_create_collection("rows", &config);
+        let mut row = UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![]);
+        row.xmin = OPEN;
+        rows.insert(row).expect("row");
+        let graph = store.get_or_create_collection("graph", &config);
+        graph.insert(node(2, OPEN)).expect("sealed node");
+        graph.insert(node(3, 5)).expect("committed node");
+        graph.seal_current().expect("seal");
+        graph.insert(node(4, OPEN)).expect("growing node");
+        // A collection may hold more than one model.
+        rows.bulk_insert(vec![
+            UnifiedEntity::table_row(EntityId::new(5), "rows", 5, vec![]),
+            node(6, OPEN),
+        ])
+        .expect("mixed batch");
+
+        let hidden = store.snapshot_excluded_graph_ids(&HashSet::new(), &HashSet::from([OPEN]));
+        assert_eq!(hidden, [2, 4, 6].map(EntityId::new).into());
+        let pending = HashSet::from([EntityId::new(3)]);
+        let hidden = store.snapshot_excluded_graph_ids(&pending, &HashSet::new());
+        assert_eq!(hidden, HashSet::from([EntityId::new(3)]));
+    }
 
     #[test]
     fn restore_merges_inline_and_trailing_references_without_duplicating_reverse_links() {
