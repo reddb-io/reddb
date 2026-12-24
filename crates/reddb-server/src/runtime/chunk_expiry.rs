@@ -27,6 +27,15 @@ const BATCH: usize = 1_000;
 /// How long the deletion may work in one tick, for all tables together.
 const TICK_TIME: Duration = Duration::from_millis(50);
 
+/// On a busy machine the deletion works in slices this long, with a pause after
+/// each, so that a statement never waits for a whole tick. It goes on, or a
+/// server that is always busy would keep every expired row.
+const BUSY_SLICE: Duration = Duration::from_millis(2);
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+const BUSY_SLICES: usize = 10;
+/// A thousand rows take longer than a slice.
+const BUSY_BATCH: usize = 100;
+
 /// A pass over every row finds late rows and empty chunks. The next one waits
 /// this many times the work of the last one.
 const FULL_PASS_PAUSE: u32 = 20;
@@ -349,7 +358,19 @@ struct Settings {
 }
 
 #[derive(Default)]
-pub(crate) struct ChunkExpiry(HashMap<String, TablePasses>);
+pub(crate) struct ChunkExpiry {
+    tables: HashMap<String, TablePasses>,
+    /// On a busy machine, the table with the next slice.
+    next: usize,
+}
+
+/// A table with expired chunks, and up to where a chunk without rows can leave
+/// the list.
+struct DueTable {
+    spec: HypertableSpec,
+    limits: Vec<ChunkLimit>,
+    before_ns: u64,
+}
 
 impl RedDBRuntime {
     /// Work on the expired chunks for a moment. A replica, and a server that
@@ -360,31 +381,73 @@ impl RedDBRuntime {
         let mut expiry = self.inner.chunk_expiry.lock();
         let specs = db.hypertables().list();
         expiry
-            .0
+            .tables
             .retain(|table, _| specs.iter().any(|spec| spec.name == *table));
         let now_ns = now_ms.saturating_mul(1_000_000);
         let mut due = Vec::new();
         for spec in specs {
-            let state = expiry.0.entry(spec.name.clone()).or_default();
+            let state = expiry.tables.entry(spec.name.clone()).or_default();
             match self.due_chunks(&db, &spec, now_ns, state) {
-                Ok(Some((limits, before_ns))) => due.push((spec, limits, before_ns)),
+                Ok(Some((limits, before_ns))) => due.push(DueTable {
+                    spec,
+                    limits,
+                    before_ns,
+                }),
                 Ok(None) => state.running = None,
                 Err(error) => self.report_failed_expiry(&spec.name, &error),
             }
         }
-        let time = TICK_TIME / u32::try_from(due.len()).unwrap_or(u32::MAX).max(1);
-        for (spec, limits, before_ns) in due {
-            let state = expiry.0.entry(spec.name.clone()).or_default();
-            let started = Instant::now();
-            loop {
-                match self.expire_chunks_step(&db, &spec, &limits, before_ns, now_ms, state) {
-                    Ok(true) if started.elapsed() < time => {}
-                    Ok(_) => break,
-                    Err(error) => {
-                        state.running = None;
-                        self.report_failed_expiry(&spec.name, &error);
-                        break;
-                    }
+        let busy = || self.hardware_governor().should_shed_background();
+        if !busy() {
+            let time = TICK_TIME / u32::try_from(due.len()).unwrap_or(u32::MAX).max(1);
+            for table in &due {
+                let state = expiry.tables.entry(table.spec.name.clone()).or_default();
+                self.expire_chunks_for(&db, table, now_ms, state, BATCH, time);
+            }
+            return;
+        }
+        let mut slices = 0;
+        while !due.is_empty() {
+            let next = expiry.next % due.len();
+            let table = &due[next];
+            let state = expiry.tables.entry(table.spec.name.clone()).or_default();
+            let more = self.expire_chunks_for(&db, table, now_ms, state, BUSY_BATCH, BUSY_SLICE);
+            if more {
+                expiry.next = next + 1;
+                slices += 1;
+            } else {
+                due.remove(next);
+                expiry.next = next;
+            }
+            if slices == BUSY_SLICES || !busy() {
+                break;
+            }
+            if more {
+                std::thread::sleep(BUSY_PAUSE);
+            }
+        }
+    }
+
+    /// Work on one table for this long. `false` when it can wait for the next
+    /// tick.
+    fn expire_chunks_for(
+        &self,
+        db: &RedDB,
+        due: &DueTable,
+        now_ms: u64,
+        state: &mut TablePasses,
+        batch: usize,
+        time: Duration,
+    ) -> bool {
+        let started = Instant::now();
+        loop {
+            match self.expire_chunks_step(db, due, now_ms, state, batch) {
+                Ok(true) if started.elapsed() < time => {}
+                Ok(more) => return more,
+                Err(error) => {
+                    state.running = None;
+                    self.report_failed_expiry(&due.spec.name, &error);
+                    return false;
                 }
             }
         }
@@ -475,13 +538,13 @@ impl RedDBRuntime {
     fn expire_chunks_step(
         &self,
         db: &RedDB,
-        spec: &HypertableSpec,
-        limits: &[ChunkLimit],
-        before_ns: u64,
+        due: &DueTable,
         now_ms: u64,
         state: &mut TablePasses,
+        batch: usize,
     ) -> RedDBResult<bool> {
         let started = Instant::now();
+        let (spec, limits, before_ns) = (&due.spec, due.limits.as_slice(), due.before_ns);
         let registry = db.hypertables();
         let store = db.store();
         let table = spec.name.as_str();
@@ -491,7 +554,7 @@ impl RedDBRuntime {
         let allowance = if can_delete {
             store.maintenance_allowance(table)
         } else {
-            BATCH
+            batch
         };
         if allowance == 0 {
             self.deletion_waits_for_checkpoint(table);
@@ -536,7 +599,7 @@ impl RedDBRuntime {
                 RowTime::At(time) if limits.iter().any(|limit| limit.covers(time, row.id))
             )
         };
-        let budget = BATCH.min(allowance);
+        let budget = batch.min(allowance);
         let (rows, scanned) = if pass.full {
             store.retention_scan_tick(&mut pass.cursor, budget)?
         } else {
@@ -755,7 +818,7 @@ mod tests {
         let spec = db.hypertables().get("t").expect("t");
         let due = || {
             let mut expiry = runtime.inner.chunk_expiry.lock();
-            let state = expiry.0.entry("t".into()).or_default();
+            let state = expiry.tables.entry("t".into()).or_default();
             let due = runtime.due_chunks(&db, &spec, now(), state);
             due.expect("due").map(|(limits, _)| limits)
         };
@@ -828,6 +891,73 @@ mod tests {
             work(&runtime, expiry, || chunks(&runtime) == 1);
             assert_eq!(rows(&runtime), [3, 4]);
         }
+    }
+
+    /// On a busy machine the deletion works in short slices, on every table in
+    /// turn, and still removes every expired row.
+    #[test]
+    fn a_busy_machine_deletes_in_slices_until_every_row_is_gone() {
+        const ROWS: usize = 1_000;
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        drop(runtime.background_tasks.take());
+        runtime.hardware_governor().stay_busy_for_test();
+        let start = (now() / HOUR - 9) * HOUR;
+        for table in ["t", "u"] {
+            let create = CREATE.replace(" t ", &format!(" {table} "));
+            run(&runtime, &format!("{create} TTL '2h'"));
+            let values: Vec<_> = (0..ROWS).map(|v| format!("({start}, {v})")).collect();
+            for part in values.chunks(500) {
+                let values = part.join(", ");
+                run(
+                    &runtime,
+                    &format!("INSERT INTO {table} (ts, v) VALUES {values}"),
+                );
+            }
+            run(
+                &runtime,
+                &format!("INSERT INTO {table} (ts, v) VALUES ({}, 9999)", now()),
+            );
+        }
+        let left = |table: &str| {
+            let answer = runtime
+                .execute_query(&format!("SELECT COUNT(*) AS n FROM {table}"))
+                .expect("count");
+            match answer.result.records[0].get("n") {
+                Some(Value::Integer(n)) => usize::try_from(*n).expect("count"),
+                other => panic!("{other:?}"),
+            }
+        };
+        let db = runtime.db();
+        let spec = db.hypertables().get("t").expect("t");
+        {
+            // One step takes no more rows than its batch.
+            let mut expiry = runtime.inner.chunk_expiry.lock();
+            let state = expiry.tables.entry("t".into()).or_default();
+            let (limits, before_ns) = runtime
+                .due_chunks(&db, &spec, now(), state)
+                .expect("due")
+                .expect("an expired chunk");
+            let due = DueTable {
+                spec,
+                limits,
+                before_ns,
+            };
+            let more = runtime
+                .expire_chunks_step(&db, &due, now() / 1_000_000, state, BUSY_BATCH)
+                .expect("step");
+            assert!(more);
+        }
+        let after_step = left("t");
+        assert!(after_step > ROWS - BUSY_BATCH, "{after_step} rows left");
+        let started = Instant::now();
+        runtime.expire_chunks_tick_at(now() / 1_000_000);
+        assert!(started.elapsed() >= BUSY_PAUSE, "no pause between slices");
+        assert!(left("t") < after_step && left("u") <= ROWS, "both go on");
+        work(&runtime, now(), || {
+            chunks(&runtime) == 1 && db.hypertables().show_chunks("u").len() == 1
+        });
+        assert_eq!(rows(&runtime), [9999]);
+        assert_eq!(left("u"), 1);
     }
 
     #[test]
