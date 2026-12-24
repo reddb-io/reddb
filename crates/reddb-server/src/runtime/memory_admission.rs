@@ -1126,6 +1126,7 @@ impl crate::RedDBRuntime {
                     "checkpoints by write volume are close together"
                 );
             }
+            self.remove_dead_versions_before_checkpoint(&handoff.collection);
         }
         // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
         // as the paged snapshot commits and `vault_publication_lock` unlocks —

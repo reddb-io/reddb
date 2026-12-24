@@ -5,6 +5,10 @@ use crate::storage::transaction::SnapshotManager;
 use crate::storage::unified::manager::PhysicalScanCursor;
 use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDARY_KEY_BYTES_MAX};
 
+/// How many of a checkpoint's rows one hold of the publication fence looks at
+/// for versions to remove. About half of them are, after updates.
+const CHECKPOINT_ROWS_PER_SLICE: usize = 256;
+
 // These generation pins exist only within one fenced tick.
 enum ColdInventory {
     Payloads(BTreeCursor),
@@ -638,6 +642,62 @@ impl UnifiedStore {
         }
 
         Ok(total_reclaimed)
+    }
+
+    /// Removes the versions no read can reach any more from the rows that the
+    /// next checkpoint of `collection` writes.
+    ///
+    /// An `UPDATE` leaves the version it replaced. Written with the mark of
+    /// its end, it costs its leaf and its index entries once now and once more
+    /// when it is removed. Removed first, one checkpoint does both. The rows
+    /// are in the checkpoint's list already, so this doesn't make it longer.
+    pub(crate) fn remove_dead_versions_before_checkpoint(
+        &self,
+        collection: &str,
+        snapshots: &SnapshotManager,
+        mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
+    ) -> Result<usize, StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(0);
+        };
+        let changed = self
+            .checkpoint_versions
+            .read()
+            .get(collection)
+            .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
+        let mut removed = 0;
+        for ids in changed
+            .unwrap_or_default()
+            .chunks(CHECKPOINT_ROWS_PER_SLICE)
+        {
+            let Some(publication) = self.maintenance_fence() else {
+                break;
+            };
+            if !self
+                .get_collection(collection)
+                .is_some_and(|current| Arc::ptr_eq(&current, &manager))
+            {
+                break;
+            }
+            let cutoff = cutoff(collection)?;
+            let mut dead = Vec::new();
+            manager.for_each_id(ids, |_, entity| {
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
+                {
+                    dead.push(entity.id);
+                }
+            });
+            if !dead.is_empty() {
+                let before = self.mutations_since_checkpoint(collection);
+                let deleted = self.delete_batch_between_walks(collection, &dead)?.len();
+                self.charge_maintenance(collection, deleted, before);
+                removed += deleted;
+            }
+            publication.unlock_fair();
+        }
+        Ok(removed)
     }
 
     pub(crate) fn mvcc_reclaim_read_limit(&self) -> usize {
