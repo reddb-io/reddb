@@ -6308,6 +6308,14 @@ fn exact_time_predicate(filter: &Filter) -> bool {
     }
 }
 
+#[derive(Default)]
+struct OpenRowsRead {
+    visited: u64,
+    rows: u64,
+    sum: f64,
+    stopped: Option<RedDBError>,
+}
+
 fn columnar_range_state(
     db: &RedDB,
     query: &TableQuery,
@@ -6343,9 +6351,19 @@ fn columnar_range_state(
         }
         _ => return Ok(None),
     };
-    if !proof.range_covered_by_sealed_blocks(start, end) {
+    // Rows that no block holds yet, such as the ones of the last hour.
+    let Some(open) = proof.rows_outside_blocks(start, end) else {
+        return Ok(None);
+    };
+    // The ordinary scan can use all processors.
+    let most = (proof.rows / 2).max(100_000);
+    if !open.is_empty() && (proof.backing_revision.is_none() || open.to_read > most) {
         return Ok(None);
     }
+    let sum_exact = match proof.values {
+        Some(values) if !open.is_empty() => values.exact,
+        _ => proof.sum_exact,
+    };
     let mut need_sum = false;
     for projection in projections {
         let Projection::Function(name, args) = projection else {
@@ -6353,7 +6371,7 @@ fn columnar_range_state(
         };
         match base_function_name(name) {
             "COUNT" if projection_is_count_star(args) => {}
-            "SUM" if proof.sum_exact => {
+            "SUM" if sum_exact => {
                 let Some((FieldRef::TableColumn { table, column }, _)) =
                     projection_simple_field_arg(args)
                 else {
@@ -6369,7 +6387,11 @@ fn columnar_range_state(
         }
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let mut newer_rows = 0u64;
+    let mut other_rows = open.count;
+    let mut other_sum = open.sum;
+    // Also about the new rows. The order of the additions can change a sum.
+    let mut values = proof.values;
+    let mut new_values = false;
     if let Some(revision) = proof.backing_revision {
         if snapshot.as_ref().is_some_and(|ctx| {
             ctx.serializable_reader.is_some()
@@ -6398,18 +6420,67 @@ fn columnar_range_state(
                     entity,
                 )
             {
-                newer_rows += 1;
+                other_rows += 1;
+                if need_sum {
+                    let (Some(values), crate::storage::EntityData::Row(row)) =
+                        (&mut values, &entity.data)
+                    else {
+                        return false;
+                    };
+                    new_values = true;
+                    values.include(row.get_field("value"));
+                    other_sum += crate::runtime::impl_timeseries::plain_row_value(entity);
+                    return values.exact;
+                }
             }
-            // The order of the additions can change a sum.
-            newer_rows == 0 || !need_sum
+            true
         });
         if !complete {
             return Ok(None);
         }
-        if visited != 0 && !need_sum {
+        let mut read = OpenRowsRead::default();
+        for &ids in &open.ids {
+            let visit = |read: &mut OpenRowsRead, entity: &crate::storage::UnifiedEntity| {
+                read.visited += 1;
+                let Some(ts) =
+                    crate::runtime::impl_timeseries::plain_row_time(entity, &proof.time_column)
+                else {
+                    return false;
+                };
+                if ts >= start && ts <= end && !proof.packed.contains(&spec.chunk_start(ts)) {
+                    read.rows += 1;
+                    read.sum += crate::runtime::impl_timeseries::plain_row_value(entity);
+                }
+                read.stopped.is_none()
+            };
+            let check = |read: &mut OpenRowsRead| {
+                read.stopped = crate::runtime::query_budget::charge(0).err();
+            };
+            let complete = crate::runtime::impl_timeseries::read_saved_rows(
+                manager, ids, &mut read, visit, check,
+            );
+            if let Some(stopped) = read.stopped.take() {
+                return Err(stopped);
+            }
+            if !complete {
+                return Ok(None);
+            }
+        }
+        // A checkpoint during the reads can have added rows between them.
+        if !open.ids.is_empty()
+            && manager
+                .base_identity()
+                .is_none_or(|(now, ..)| now != revision)
+        {
+            return Ok(None);
+        }
+        other_rows += read.rows;
+        other_sum += read.sum;
+        if visited + read.visited != 0 && !need_sum {
             reddb_engine::storage::scan_metrics::record_count(
                 reddb_engine::storage::scan_metrics::CountScan {
                     resident: visited,
+                    decoded: read.visited,
                     ..Default::default()
                 },
             );
@@ -6422,8 +6493,8 @@ fn columnar_range_state(
         return Ok(None);
     }
     let mut state = SlottedAggState::new(plan);
-    state.count = newer_rows;
-    let mut sum = 0.0;
+    state.count = other_rows;
+    let mut sum = other_sum;
     let mut clock_resolved = 0u64;
     let mut clock_fallback = 0u64;
     let morsel_plan = resolve_htap_morsel_plan(db, proof.rows as usize);
@@ -6560,7 +6631,11 @@ fn columnar_range_state(
         use reddb_file::physical_metadata::SealedValueTypes;
         // The answer has the type that the rows give: a whole number, unless
         // one of the summed values is a FLOAT.
-        let has_float = match proof.value_types {
+        let value_types = match values {
+            Some(values) if new_values || !open.is_empty() => Some(values.sum.types()),
+            _ => proof.value_types,
+        };
+        let has_float = match value_types {
             Some(SealedValueTypes::Integers) => false,
             Some(SealedValueTypes::Floats) => true,
             // The whole table has a FLOAT.

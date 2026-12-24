@@ -11,10 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::impl_timeseries::{
-    id_ranges, plain_row_time, plain_row_value, read_saved_rows, seal_time_block, usable_projection,
+    plain_row_time, plain_row_value, read_saved_rows, seal_time_block, usable_projection,
 };
 use super::{RedDBError, RedDBResult, RedDBRuntime};
 use crate::storage::timeseries::chunk::SealedChunkStorage;
+use crate::storage::timeseries::hypertable::id_ranges;
 use crate::storage::timeseries::hypertable::{NewBlock, SealedColumnBlock, UnpackedRows};
 use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
 use crate::storage::unified::{SegmentManager, UnifiedEntity};
@@ -653,6 +654,87 @@ mod tests {
             let rt = open(&path);
             assert_eq!(count(&rt, &packed, total), (0, 0));
             assert_eq!(sum(&rt, &packed), Value::Integer(total));
+        }
+    }
+
+    /// A range in the open block reads only the rows around its two ends.
+    #[test]
+    fn a_range_in_the_open_block_reads_few_rows() {
+        const BLOCK: u64 = 100_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = open(&dir.path().join("blocks.rdb"));
+        run(
+            &rt,
+            "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '100000s'",
+        );
+        let add = |seconds: std::ops::Range<u64>| {
+            for first in seconds.clone().step_by(2000) {
+                let rows: Vec<_> = (first..(first + 2000).min(seconds.end))
+                    .map(|i| format!("({}, {})", i * SECOND, i % 7))
+                    .collect();
+                run(
+                    &rt,
+                    &format!("INSERT INTO cpu (ts, value) VALUES {}", rows.join(",")),
+                );
+            }
+        };
+        // Checks both answers and returns the rows read in memory and on disk.
+        let check = |from: u64, to: u64, late: &[(u64, u64)]| {
+            let filter = format!("ts >= {} AND ts < {}", from * SECOND, to * SECOND);
+            let on_time = (0..2)
+                .flat_map(|block| (0..20_000).map(move |i| block * BLOCK + i))
+                .map(|i| (i, i % 7));
+            let values: Vec<u64> = on_time
+                .chain(late.iter().copied())
+                .filter(|(i, _)| (from..to).contains(i))
+                .map(|(_, value)| value)
+                .collect();
+            let total = values.iter().sum::<u64>() as i64;
+            assert_eq!(sum(&rt, &filter), Value::Integer(total), "{filter}");
+            count(&rt, &filter, values.len() as i64)
+        };
+        add(0..20_000);
+        add(BLOCK..BLOCK + 18_000);
+        let mut worker = worker();
+        assert!(pass(&mut worker, &rt).is_some());
+        assert_eq!(rt.columnar_chunk_count("cpu"), 1);
+
+        // The newest rows come in two ways: only in memory, and saved by volume.
+        add(BLOCK + 18_000..BLOCK + 20_000);
+        let last = (BLOCK + 14_400, BLOCK + 20_000);
+        let run_rows = crate::storage::timeseries::hypertable::RowRun::ROWS;
+        for saved in [false, true] {
+            if saved {
+                save_by_volume(&rt);
+            }
+            let in_memory = if saved { 0 } else { 2000 };
+            let (resident, decoded) = check(last.0, last.1, &[]);
+            assert_eq!(resident, in_memory);
+            assert!(decoded > 0 && decoded <= run_rows, "{decoded} rows read");
+            // Both blocks, up to the end: every run is complete.
+            assert_eq!(check(0, 2 * BLOCK, &[]), (in_memory, 0));
+            // From the packed block into the open one.
+            let (_, decoded) = check(10_000, BLOCK + 6000, &[]);
+            assert!(decoded > 0 && decoded <= run_rows, "{decoded} rows read");
+        }
+
+        // Rows that arrive late: in the open block, and in the packed one.
+        let late = [(BLOCK + 5, 1), (50, 1)];
+        for (second, _) in late {
+            insert(&rt, second..second + 1);
+        }
+        for _ in 0..2 {
+            for (from, to) in [
+                (BLOCK, 2 * BLOCK),
+                (BLOCK + 3, BLOCK + 4000),
+                (0, 2 * BLOCK),
+                (0, 100),
+            ] {
+                check(from, to, &late);
+            }
+            let (_, decoded) = check(last.0, last.1, &late);
+            assert!(decoded <= 2 * run_rows, "{decoded} rows read");
+            save_by_volume(&rt);
         }
     }
 
