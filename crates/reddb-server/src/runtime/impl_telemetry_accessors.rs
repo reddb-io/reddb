@@ -433,6 +433,7 @@ impl RedDBRuntime {
             elapsed_ms = stop_started.elapsed().as_millis() as u64,
             "shutdown phase ended"
         );
+        self.inner.write_gate.begin_stop();
 
         // Flush WAL + run any pending checkpoint. Local fsync is
         // unconditional — even a lease-lost replica needs its WAL on

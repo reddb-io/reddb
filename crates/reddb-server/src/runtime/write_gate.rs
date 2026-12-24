@@ -172,6 +172,9 @@ pub struct WriteGate {
     /// `None` for standalone/single-node deployments; primary-replica primaries
     /// install the reserved global system range gate.
     ownership: parking_lot::RwLock<Option<OwnershipAdmissionGate>>,
+    /// A planned stop has begun its final flush: what clients write from here
+    /// on would miss the snapshot that the stop uploads.
+    stopping: AtomicBool,
 }
 
 impl WriteGate {
@@ -201,7 +204,13 @@ impl WriteGate {
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::new(soft_target, options.replication.quorum.clone()),
             ownership: parking_lot::RwLock::new(ownership),
+            stopping: AtomicBool::new(false),
         }
+    }
+
+    /// Refuses the changes of clients from here on. There is no way back.
+    pub(crate) fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
     }
 
     /// Returns `Ok(())` if the public surface is allowed to perform `kind`.
@@ -230,6 +239,17 @@ impl WriteGate {
         if self.is_replica_role.load(Ordering::Acquire) {
             return Err(RedDBError::ReadOnly(format!(
                 "instance is a replica — {} rejected on public surface; run it on the primary",
+                kind.label()
+            )));
+        }
+        if self.stopping.load(Ordering::Acquire)
+            && matches!(
+                kind,
+                WriteKind::Dml | WriteKind::Ddl | WriteKind::IndexBuild | WriteKind::History
+            )
+        {
+            return Err(RedDBError::ReadOnly(format!(
+                "server is stopping — {} rejected; try again after the restart",
                 kind.label()
             )));
         }
@@ -896,7 +916,48 @@ mod tests {
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::disabled(),
             ownership: parking_lot::RwLock::new(None),
+            stopping: AtomicBool::new(false),
         }
+    }
+
+    /// The server went on accepting writes until the process ended (B-704).
+    #[test]
+    fn a_stopped_server_refuses_writes_and_keeps_what_it_accepted() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("stopped.rdb"));
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("open");
+        for sql in [
+            "CREATE TABLE kept (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO kept (id, n) VALUES (1, 1)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.graceful_shutdown(false).expect("stop");
+        for sql in [
+            "INSERT INTO kept (id, n) VALUES (2, 1)",
+            "INSERT INTO kept (id, n) VALUES (3, 1), (4, 1)",
+            "UPDATE kept SET n = 2 WHERE id = 1",
+            "DELETE FROM kept WHERE id = 1",
+            "CREATE TABLE late (id INTEGER)",
+        ] {
+            match runtime.execute_query(sql) {
+                Err(RedDBError::ReadOnly(why)) => assert!(why.contains("stopping"), "{sql}: {why}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        let rows = |runtime: &crate::RedDBRuntime| {
+            let answer = runtime
+                .execute_query("SELECT id, n FROM kept")
+                .expect("reads go on");
+            answer.result.records.len()
+        };
+        assert_eq!(rows(&runtime), 1);
+        drop(runtime);
+        let reopened = crate::RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(rows(&reopened), 1);
+        reopened
+            .execute_query("INSERT INTO kept (id, n) VALUES (2, 1)")
+            .expect("the next start accepts writes");
     }
 
     #[test]
@@ -1176,6 +1237,7 @@ mod tests {
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::new(soft_target, quorum),
             ownership: parking_lot::RwLock::new(None),
+            stopping: AtomicBool::new(false),
         }
     }
 
