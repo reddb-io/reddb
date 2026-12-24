@@ -23,6 +23,8 @@ pub(super) struct MvccMaintenance {
     clean: HashMap<String, CleanPass>,
     /// How long the last tick held the publication fence.
     held: Duration,
+    /// The last tick did not get the publication fence in time.
+    gave_up: bool,
     #[cfg(test)]
     positions_read: std::collections::BTreeMap<String, usize>,
 }
@@ -87,18 +89,17 @@ impl RedDBRuntime {
             MAX_BURST_WALL
         };
         let tick = || {
-            let started = Instant::now();
             // Not held during the pause: statements under memory pressure
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
             let reclaimed = self.reclaim_history_tick_count(&mut state, limits)?;
             let held = state.held;
-            let did = if reclaimed >= limits.rows / 2 {
+            let did = if state.gave_up {
+                Did::GaveUp
+            } else if reclaimed >= limits.rows / 2 {
                 Did::AllItCould
             } else if held >= pause_after || (busy && reclaimed > 0) {
                 Did::Work
-            } else if held.is_zero() && started.elapsed() >= pause_after {
-                Did::GaveUp
             } else {
                 Did::Nothing
             };
@@ -248,9 +249,12 @@ impl RedDBRuntime {
                     .map_err(|error| StoreError::Serialization(error.to_string()))
             },
         ) {
-            Ok(removed) => tracing::debug!(
+            Ok(done) => tracing::debug!(
                 collection,
-                removed,
+                removed = done.removed,
+                no_fence = done.no_fence,
+                walked = done.walked,
+                still_read = done.still_read,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "dead versions removed before the checkpoint"
             ),
@@ -282,7 +286,7 @@ impl RedDBRuntime {
         state: &mut MvccMaintenance,
         limits: ReclaimSlices,
     ) -> Option<usize> {
-        state.held = Duration::ZERO;
+        (state.held, state.gave_up) = (Duration::ZERO, false);
         if !self.may_reclaim_history() {
             state.current = None;
             return None;
@@ -361,6 +365,7 @@ impl RedDBRuntime {
             limits,
         );
         state.held = std::mem::take(&mut cursor.held);
+        state.gave_up = cursor.gave_up;
         #[cfg(test)]
         {
             let positions = std::mem::take(&mut cursor.positions);

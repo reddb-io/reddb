@@ -296,6 +296,16 @@ impl PublicationFence {
     /// the current thread holds a shared collection fence or the deadline
     /// expires before all barrier stripes are acquired).
     pub(crate) fn try_lock_for(&self, timeout: Duration) -> Option<PublicationFenceGuard<'_>> {
+        self.try_lock_for_since(timeout, &mut None)
+    }
+
+    /// [`Self::try_lock_for`] that notes in `since` when it took the first
+    /// stripe. From then on it holds writers back, also if it gives up.
+    pub(crate) fn try_lock_for_since(
+        &self,
+        timeout: Duration,
+        since: &mut Option<Instant>,
+    ) -> Option<PublicationFenceGuard<'_>> {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
         if shared_depth > 0 {
             return None;
@@ -319,6 +329,7 @@ impl PublicationFence {
                 return None;
             };
             guards[idx] = Some(guard);
+            since.get_or_insert_with(Instant::now);
         }
         self.push_exclusive();
         Some(PublicationFenceGuard {

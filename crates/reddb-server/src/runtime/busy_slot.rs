@@ -41,9 +41,9 @@ impl BusySlot {
     const HURRY_MAX: u32 = 5;
 
     /// Wait for the turn and do one slice. It says how long it held statements
-    /// back: the pause is for them, and its own wait for a lock costs them
-    /// nothing. With that wait in the pause, the busier the statements were,
-    /// the less was removed.
+    /// back: the pause is for them, and a wait for a checkpoint costs them
+    /// nothing. With that wait in the pause, the busier the server was, the
+    /// less was removed.
     pub(super) fn run<T>(&self, slice: impl FnOnce() -> (T, Did, Duration)) -> T {
         let mut state = self.state.lock();
         if let Some(wait) = state
@@ -59,7 +59,7 @@ impl BusySlot {
             Did::Work | Did::Nothing => state.hurry.saturating_sub(1),
             Did::GaveUp => state.hurry,
         };
-        if matches!(did, Did::Work | Did::AllItCould) {
+        if did != Did::Nothing {
             state.next = Some(Instant::now() + Self::pause(held, state.hurry));
         }
         result
@@ -120,11 +120,11 @@ mod tests {
     fn a_wait_for_a_lock_makes_no_pause_longer() {
         let slot = BusySlot::default();
         let wait = Duration::from_millis(20);
-        slot.run(|| (std::thread::sleep(wait), Did::GaveUp, Duration::ZERO));
-        assert!(slot.state.lock().next.is_none());
-        slot.run(|| (std::thread::sleep(wait), Did::Work, Duration::ZERO));
-        let next = slot.state.lock().next.expect("a pause");
-        assert!(next <= Instant::now() + BusySlot::PAUSE);
+        for did in [Did::GaveUp, Did::Work] {
+            slot.run(|| (std::thread::sleep(wait), did, Duration::ZERO));
+            let next = slot.state.lock().next.expect("a pause");
+            assert!(next <= Instant::now() + BusySlot::PAUSE, "{did:?}");
+        }
     }
 
     #[test]

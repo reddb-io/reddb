@@ -9,6 +9,23 @@ use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDAR
 /// for versions to remove. About half of them are, after updates.
 const CHECKPOINT_ROWS_PER_SLICE: usize = 256;
 
+/// How often the removal before a checkpoint meets a lock that is not free in
+/// time, before it leaves the rest to the checkpoint.
+const CHECKPOINT_WAITS_MAX: usize = 8;
+
+/// What the removal before a checkpoint did, in row versions. One that met a
+/// lock twice counts twice.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RemovedBeforeCheckpoint {
+    pub(crate) removed: usize,
+    /// In slices that did not get the publication fence.
+    pub(crate) no_fence: usize,
+    /// Dead, but a reader walked the disk base.
+    pub(crate) walked: usize,
+    /// Ended, but a snapshot can still read them.
+    pub(crate) still_read: usize,
+}
+
 // These generation pins exist only within one fenced tick.
 enum ColdInventory {
     Payloads(BTreeCursor),
@@ -34,8 +51,12 @@ pub(crate) struct MvccReclaimCursor {
     unsettled: bool,
     /// The oldest end among the versions the pass had to keep for a reader.
     oldest_kept_end: Option<u64>,
-    /// How long the pass held the publication fence, without the wait for it.
+    /// How long the pass held writers back: from the first stripe of the
+    /// publication fence that it took. The wait for that one costs them
+    /// nothing.
     pub(crate) held: std::time::Duration,
+    /// The last tick did not get the fence in time.
+    pub(crate) gave_up: bool,
     #[cfg(test)]
     pub(crate) positions: usize,
 }
@@ -252,6 +273,7 @@ impl UnifiedStore {
             unsettled: false,
             oldest_kept_end: None,
             held: std::time::Duration::ZERO,
+            gave_up: false,
             #[cfg(test)]
             positions: 0,
         })
@@ -509,6 +531,7 @@ impl UnifiedStore {
         let mut reclaim_left = reclaim_budget;
         let mut total_reclaimed = 0_usize;
         let mut slice_index = 0_usize;
+        cursor.gave_up = false;
 
         while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
@@ -520,11 +543,15 @@ impl UnifiedStore {
                 }
                 std::thread::yield_now();
             }
+            let mut since = None;
             let Some(publication) = (if slice_index == 0 {
-                self.maintenance_fence()
+                self.vault_publication_lock
+                    .try_lock_for_since(MAINTENANCE_FENCE_WAIT, &mut since)
             } else {
                 self.vault_publication_lock.try_lock()
             }) else {
+                cursor.held += since.map_or(std::time::Duration::ZERO, |at| at.elapsed());
+                cursor.gave_up = slice_index == 0;
                 break;
             };
             slice_index += 1;
@@ -756,7 +783,7 @@ impl UnifiedStore {
             // `vault_publication_lock`, hand ownership directly to it instead
             // of allowing the next slice's `try_lock` to barge ahead.
             publication.unlock_fair();
-            cursor.held += slice_started.elapsed();
+            cursor.held += since.unwrap_or(slice_started).elapsed();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
         }
@@ -776,22 +803,33 @@ impl UnifiedStore {
         collection: &str,
         snapshots: &SnapshotManager,
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<RemovedBeforeCheckpoint, StoreError> {
         let collection = Self::canonical_collection(collection);
         let Some(manager) = self.get_collection(collection) else {
-            return Ok(0);
+            return Ok(RemovedBeforeCheckpoint::default());
         };
         let changed = self
             .checkpoint_versions
             .read()
             .get(collection)
             .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
-        let mut removed = 0;
-        for ids in changed
-            .unwrap_or_default()
-            .chunks(CHECKPOINT_ROWS_PER_SLICE)
-        {
+        let changed = changed.unwrap_or_default();
+        let mut slices: std::collections::VecDeque<_> =
+            changed.chunks(CHECKPOINT_ROWS_PER_SLICE).collect();
+        let mut waits_left = CHECKPOINT_WAITS_MAX;
+        let mut done = RemovedBeforeCheckpoint::default();
+        while let Some(ids) = slices.pop_front() {
+            // A slice that met a lock comes again after the others.
+            let mut later = |left: &mut usize, rows: usize| {
+                *left += rows;
+                slices.push_back(ids);
+                waits_left -= 1;
+                waits_left > 0
+            };
             let Some(publication) = self.maintenance_fence() else {
+                if later(&mut done.no_fence, ids.len()) {
+                    continue;
+                }
                 break;
             };
             if !self
@@ -803,21 +841,28 @@ impl UnifiedStore {
             let cutoff = cutoff(collection)?;
             let mut dead = Vec::new();
             manager.for_each_id(ids, |_, entity| {
-                if matches!(entity.kind, EntityKind::TableRow { .. })
-                    && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
-                {
+                if !matches!(entity.kind, EntityKind::TableRow { .. }) {
+                    return;
+                }
+                if reclaimable(snapshots, cutoff, entity.xmin, entity.xmax) {
                     dead.push(entity.id);
+                } else if entity.xmax != 0 {
+                    done.still_read += 1;
                 }
             });
+            let mut deleted = 0;
             if !dead.is_empty() {
                 let before = self.mutations_since_checkpoint(collection);
-                let deleted = self.delete_batch_between_walks(collection, &dead)?.len();
+                deleted = self.delete_batch_between_walks(collection, &dead)?.len();
                 self.charge_maintenance(collection, deleted, before);
-                removed += deleted;
+                done.removed += deleted;
             }
             publication.unlock_fair();
+            if deleted < dead.len() && !later(&mut done.walked, dead.len() - deleted) {
+                break;
+            }
         }
-        Ok(removed)
+        Ok(done)
     }
 
     pub(crate) fn mvcc_reclaim_read_limit(&self) -> usize {
@@ -1130,7 +1175,7 @@ mod tests {
                     super::ReclaimSlices::BUSY,
                 )
                 .expect("tick");
-            (reclaimed, cursor.held, started.elapsed())
+            (reclaimed, cursor.gave_up, cursor.held, started.elapsed())
         };
         let locked = std::sync::Barrier::new(2);
         let wait = std::time::Duration::from_millis(30);
@@ -1142,13 +1187,14 @@ mod tests {
                 locked.wait();
             });
             locked.wait();
-            let (reclaimed, held, took) = tick();
+            let (reclaimed, gave_up, held, took) = tick();
             locked.wait();
-            assert_eq!((reclaimed, held), (0, std::time::Duration::ZERO));
+            let nothing = std::time::Duration::ZERO;
+            assert_eq!((reclaimed, gave_up, held), (0, true, nothing));
             assert!(took >= wait, "{took:?}");
         });
-        let (reclaimed, held, took) = tick();
-        assert_eq!(reclaimed, 3);
+        let (reclaimed, gave_up, held, took) = tick();
+        assert_eq!((reclaimed, gave_up), (3, false));
         assert!(!held.is_zero() && held <= took, "{held:?} of {took:?}");
     }
 
