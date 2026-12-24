@@ -107,3 +107,45 @@ fn a_delete_takes_the_first_row_of_such_a_sort() {
         }
     }
 }
+
+/// Every document has a field `a` too.
+#[test]
+fn a_calculation_reads_the_table_and_not_a_field_of_its_name() {
+    let runtime = runtime(false);
+    for (sql, expected) in [
+        (
+            "SELECT ABS(a.deep.n) AS x FROM docs a ORDER BY id",
+            [30, 10, 20],
+        ),
+        ("SELECT a.id + 1 AS x FROM docs a ORDER BY id", [2, 3, 4]),
+        (
+            "SELECT COALESCE(a.id, 0) AS x FROM docs a ORDER BY a.id",
+            [1, 2, 3],
+        ),
+        (
+            "SELECT a.id AS x FROM docs a ORDER BY ABS(a.deep.n)",
+            [2, 3, 1],
+        ),
+        (
+            "SELECT a.a.id + a.id AS x FROM docs a ORDER BY id",
+            [3, 4, 5],
+        ),
+        ("SELECT docs.id * 2 AS x FROM docs ORDER BY id", [2, 4, 6]),
+    ] {
+        assert_eq!(numbers(&runtime, sql, "x"), expected, "{sql}");
+    }
+    // The column keeps the name that the statement gives it.
+    for (sql, plain) in [
+        (
+            "SELECT ABS(a.id) FROM docs a",
+            "SELECT ABS(a.id) FROM marks a",
+        ),
+        (
+            "SELECT a.id + 1 FROM docs a",
+            "SELECT a.id + 1 FROM marks a",
+        ),
+    ] {
+        let names = |sql: &str| runtime.execute_query(sql).expect(sql).result.columns;
+        assert_eq!(names(sql), names(plain), "{sql}");
+    }
+}
