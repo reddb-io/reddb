@@ -11,6 +11,26 @@ VALUES ([0.8,0.2], 'Account recovery'),
 VECTOR SEARCH articles SIMILAR TO [1,0]
 MODE EXACT LIMIT 1;</code></pre>
 
+<h2 id="batches">Insert vectors in batches</h2>
+<p>Send about 100 vectors in one <code>INSERT</code>, each vector as a parameter, over a <code>red://</code> address. The numbers then go to the server in binary, so nobody has to write and read them as text.</p>
+<pre><code class="language-javascript">import { connect } from '@reddb-io/client'
+
+const db = await connect('red://localhost:5050')
+await db.query('CREATE VECTOR articles DIM 3 METRIC cosine')
+
+// Up to about 100 per INSERT. Use the vectors of your embedding model.
+const batch = [
+  { vector: [0.12, 0.91, 0.44], text: 'Account recovery' },
+  { vector: [0.85, 0.1, 0.2], text: 'Billing' },
+]
+
+const rows = batch.map((_, i) =&gt; `($${2 * i + 1}, $${2 * i + 2})`).join(', ')
+const params = batch.flatMap(({ vector, text }) =&gt; [vector, text])
+await db.query(`INSERT INTO articles VECTOR (dense, content) VALUES ${rows}`, params)
+
+await db.close()</code></pre>
+<p>For an example in Python and the types for other languages, see the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/data-models/vectors.md#insert-vectors-in-batches">vector reference</a>. The same statement works over HTTP too. There, the client sends the numbers as text.</p>
+
 <h2 id="groups">Keep several groups in one collection</h2>
 <p>Store the group in the metadata, and name it in <code>WHERE</code>. You don’t need one collection for each customer or topic.</p>
 <pre><code class="language-sql">INSERT INTO articles VECTOR (dense, content, metadata)

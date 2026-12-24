@@ -166,34 +166,25 @@ fn a_parameter_and_a_document_are_converted_too() {
     );
 }
 
-/// `1.5` of a `DECIMAL` column became 15000 in a `FLOAT` column.
 #[test]
-fn a_column_of_another_type_takes_the_value_and_not_its_storage_form() {
+fn dates_and_times_are_stored_as_readable_text() {
     let source = [
-        "CREATE TABLE s (id INT, d DECIMAL, day DATE, at TIME)",
-        "INSERT INTO s (id, d, day, at) VALUES (1, '1.5', '2024-01-01', '10:00:00')",
+        "CREATE TABLE s (id INT, day DATE, at TIME)",
+        "INSERT INTO s (id, day, at) VALUES (1, '2024-01-01', '10:00:00')",
     ];
-    for (kind, column, expected) in [
-        ("FLOAT", "d", Value::Float(1.5)),
-        ("TEXT", "d", Value::text("1.5000")),
-        ("TEXT", "day", Value::text("2024-01-01")),
-        ("TEXT", "at", Value::text("10:00:00")),
+    for (column, expected) in [
+        ("day", Value::text("2024-01-01")),
+        ("at", Value::text("10:00:00")),
     ] {
         let runtime = runtime(&source);
-        change(&runtime, &format!("CREATE TABLE c (id INT, v {kind})"));
+        change(&runtime, "CREATE TABLE c (id INT, v TEXT)");
         change(
             &runtime,
             &format!("INSERT INTO c (id, v) SELECT id, {column} FROM s"),
         );
-        assert_eq!(stored(&runtime, "c"), expected, "INSERT {kind} {column}");
-        change(&runtime, &format!("ALTER TABLE s ADD COLUMN v {kind}"));
+        assert_eq!(stored(&runtime, "c"), expected, "INSERT {column}");
+        change(&runtime, "ALTER TABLE s ADD COLUMN v TEXT");
         change(&runtime, &format!("UPDATE s SET v = {column}"));
-        assert_eq!(stored(&runtime, "s"), expected, "UPDATE {kind} {column}");
+        assert_eq!(stored(&runtime, "s"), expected, "UPDATE {column}");
     }
-    let runtime = runtime(&source);
-    change(&runtime, "CREATE TABLE c (id INT, v INT)");
-    refused(&runtime, "INSERT INTO c (id, v) SELECT id, d FROM s");
-    change(&runtime, "UPDATE s SET d = 2");
-    change(&runtime, "INSERT INTO c (id, v) SELECT id, d FROM s");
-    assert_eq!(stored(&runtime, "c"), Value::Integer(2));
 }

@@ -271,15 +271,46 @@ pub(super) fn query_reads_changing_state(sql: &str) -> bool {
         let begins_with = |name: &&[u8]| {
             word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name)
         };
-        // A space or a comment can stand before the parenthesis.
+        // A space, also one that is not ASCII, or a comment can stand before
+        // the parenthesis.
         if NAMES.iter().any(begins_with)
             || (CALLS.iter().any(|name| word.eq_ignore_ascii_case(name))
-                && matches!(after.trim_ascii_start().first(), Some(b'(' | b'/' | b'-')))
+                && matches!(
+                    after.trim_ascii_start().first(),
+                    Some(b'(' | b'/' | b'-' | 0x0b | 0x80..)
+                ))
         {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn calls_that_read_changing_state_are_found_behind_any_space() {
+    for name in ["KV", "kv", "Now"] {
+        for space in [
+            "",
+            " \t\n ",
+            "\u{0b}",
+            "\u{2003}",
+            "\u{a0}",
+            "/* note */",
+            " -- note\n ",
+        ] {
+            let sql = format!("SELECT length({name}{space}('items', 'fresh'))");
+            assert!(query_reads_changing_state(&sql), "{sql:?}");
+        }
+    }
+    for sql in [
+        "SELECT 1",
+        "SELECT my_kv(1)",
+        "SELECT kv_id, count(*) FROM t",
+        "SELECT kv FROM t",
+    ] {
+        assert!(!query_reads_changing_state(sql), "{sql}");
+    }
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {
@@ -3358,14 +3389,17 @@ impl RedDBRuntime {
             }
         }
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(actual_model) = snapshot
-            .collections
-            .iter()
-            .find(|collection| collection.name == name)
-            .map(|collection| collection.declared_model.unwrap_or(collection.model))
-        else {
+        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
             return Ok(());
         };
+        let mut actual_model = found.declared_model.unwrap_or(found.model);
+        if found.declared_model.is_none() && actual_model != expected_model {
+            // Another client may just be creating it.
+            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
+                actual_model = contract.declared_model;
+            }
+        }
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
 

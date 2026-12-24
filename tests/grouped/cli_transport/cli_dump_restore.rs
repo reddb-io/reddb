@@ -857,7 +857,7 @@ fn b510_restore_leaves_secrets_empty_and_names_them() {
     }
 }
 
-/// Before v1.62.25, a `VECTOR(n)` column accepted vectors of every length. A
+/// Before v1.62.26, a `VECTOR(n)` column accepted vectors of every length. A
 /// restore must not lose those rows.
 #[test]
 fn b545_restore_keeps_rows_with_a_vector_of_another_length() {

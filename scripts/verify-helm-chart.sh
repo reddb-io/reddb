@@ -130,6 +130,9 @@ for mode_yaml in standalone serverless primary-replica cluster; do
   assert_grep 'path: /health/ready' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/live' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/startup' "${TMP}/${mode_yaml}.yaml"
+  # A long recovery and a long last save must be able to finish.
+  assert_grep 'failureThreshold: 360' "${TMP}/${mode_yaml}.yaml"
+  assert_grep 'terminationGracePeriodSeconds: 600' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'kind: NetworkPolicy' "${TMP}/${mode_yaml}.yaml"
 done
 

@@ -1361,11 +1361,6 @@ fn value_to_coercion_input(value: &Value, target: DataType) -> Option<String> {
         Value::Timestamp(_) | Value::TimestampMs(_) if target == DataType::Text => {
             reddb_types::coerce::sql_timestamp_text(value)
         }
-        // `5.0000` is a whole number.
-        Value::Decimal(_) if target != DataType::Text => {
-            let text = value.display_string();
-            Some(text.trim_end_matches('0').trim_end_matches('.').to_string())
-        }
         Value::Null => None,
         Value::Integer(value) => Some(value.to_string()),
         Value::UnsignedInteger(value) => Some(value.to_string()),
@@ -1390,8 +1385,16 @@ fn value_to_coercion_input(value: &Value, target: DataType) -> Option<String> {
             (value / 1_000) % 1_000,
             value % 1_000
         )),
-        // What they store is a count of days, milliseconds or 1/10,000.
-        Value::Date(_) | Value::Time(_) | Value::Decimal(_) => Some(value.display_string()),
+        Value::Date(_) | Value::Time(_) => Some(value.display_string()),
+        Value::Decimal(_) => {
+            // The payload is scaled. Keep the declared scale in text, but
+            // let an integral decimal pass through an integer parser.
+            let mut text = value.display_string();
+            if target != DataType::Text && text.ends_with(".0000") {
+                text.truncate(text.len() - ".0000".len());
+            }
+            Some(text)
+        }
         Value::DecimalText(value) => Some(value.clone()),
         Value::TimestampMs(value) => Some(value.to_string()),
         Value::Ipv4(value) => Some(format!(
