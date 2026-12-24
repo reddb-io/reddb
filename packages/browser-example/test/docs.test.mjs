@@ -821,15 +821,15 @@ test('every documented function call returns its documented result', async () =>
       const { rows } = await db.query(example)
       if (!rows.flat().map(show).includes(mark)) failures.push(example + ' → ' + JSON.stringify(rows, (_, v) => show(v)))
       for (const [call, , expected, , options] of functions) {
-        if (options?.server) continue
         const query = window ? `SELECT ${call} AS v, id FROM demo_flights ORDER BY id`
-          : table ? `SELECT ${call} AS v FROM demo_flights`
+          : table ? `SELECT ${call} AS v FROM ${options?.from ?? 'demo_flights'}`
           : call.startsWith('GEO_WITHIN') ? `SELECT position FROM demo_points WHERE ${call}`
           : call.startsWith('VERIFY_PASSWORD') ? `SELECT ${call} AS v FROM demo_logins`
           : `SELECT ${call} AS v`
         try {
-          const { rows } = await db.query(query)
-          const actual = rows.map(row => show(row[0])).join(', ')
+          const { columns, rows } = await db.query(query)
+          const column = Math.max(columns.indexOf('v'), 0)
+          const actual = rows.map(row => show(row[column])).join(', ')
           if (expected !== undefined && actual !== expected) failures.push(`${call} → ${actual}, documented as ${expected}`)
         } catch (error) { failures.push(call + ' → ' + error.message) }
       }

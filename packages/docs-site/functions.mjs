@@ -1,7 +1,7 @@
 // Every call in these tables runs against the packaged engine in docs.test.mjs, and
 // scripts/docs-coverage.test.mjs fails when the engine gains a function that is missing here.
 // Entry: [call, what it does, result, other names]. Leave the result out when it changes per run.
-// A call marked `server` returns the documented result only on a server, so the browser test skips it.
+// `from` replaces the table that the test reads.
 export const demoFlights = `CREATE TABLE demo_flights (
   id INTEGER, origin TEXT, carrier TEXT,
   minutes INTEGER, delay FLOAT
@@ -232,9 +232,11 @@ FROM demo_flights;`,
       ['APPROX_PERCENTILE(minutes, 1)', 'Estimated percentile, from 0 to 1.', '170'],
       ['APPROX_TOP_K(carrier, 2)', 'Array with the most frequent values.'],
       ['HLL_STATE(origin)', 'State of a distinct count, to store in a <code>BLOB</code> column.'],
-      ['HLL_COUNT(HLL_MERGE(state))', '<code>HLL_MERGE</code> combines stored states. <code>HLL_COUNT</code> reads the estimate. <code>HLL_COUNT</code> needs a server.', undefined, [], { server: true }],
+      ['HLL_COUNT(HLL_MERGE(state))', '<code>HLL_MERGE</code> combines stored states. <code>HLL_COUNT</code> reads the estimate.', '2', [],
+        { from: '(SELECT carrier, HLL_STATE(origin) AS state FROM demo_flights GROUP BY carrier) AS states' }],
       ['TDIGEST_STATE(minutes)', 'State of a percentile, to store in a <code>BLOB</code> column.'],
-      ['TDIGEST_QUANTILE(TDIGEST_MERGE(state), 0.5)', '<code>TDIGEST_MERGE</code> combines stored states. <code>TDIGEST_QUANTILE</code> reads a percentile and needs a server.', undefined, [], { server: true }],
+      ['TDIGEST_QUANTILE(TDIGEST_MERGE(state), 0.5)', '<code>TDIGEST_MERGE</code> combines stored states. <code>TDIGEST_QUANTILE</code> reads a percentile.', '80', [],
+        { from: '(SELECT carrier, TDIGEST_STATE(minutes) AS state FROM demo_flights GROUP BY carrier) AS states' }],
     ],
   },
 ]
