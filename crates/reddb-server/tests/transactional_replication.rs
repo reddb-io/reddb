@@ -14,6 +14,14 @@ fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRec
 }
 
 fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
+    let mut records = every_logical_record(runtime);
+    records.retain(|record| !is_catalog_create_envelope(record));
+    records
+}
+
+fn every_logical_record(
+    runtime: &RedDBRuntime,
+) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let path = plan.wal_segment_path(1);
     if !path.exists() {
@@ -26,7 +34,6 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
         .map(|record| {
             reddb_server::replication::cdc::ChangeRecord::decode(&record.payload).expect("record")
         })
-        .filter(|record| !is_catalog_create_envelope(record))
         .collect()
 }
 
@@ -368,8 +375,20 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             for sql in *setup {
                 run(&replica, sql);
             }
-            let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
-            for record in logical_records(&primary) {
+            let mut applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
+            for record in every_logical_record(&primary) {
+                if is_catalog_create_envelope(&record) {
+                    // The replica has these collections already.
+                    let last = applier.last_applied_lsn();
+                    assert!(
+                        last == 0 || record.lsn == last + 1,
+                        "{name}, {point}: record {} after {last}",
+                        record.lsn
+                    );
+                    applier =
+                        reddb_server::replication::logical::LogicalChangeApplier::new(record.lsn);
+                    continue;
+                }
                 applier
                     .apply(
                         replica.db().as_ref(),
