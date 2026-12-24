@@ -428,6 +428,102 @@ const CONTEXT_FUNCTIONS: &[&str] = &[
 const UUID_FUNCTIONS: &[&str] = &["GEN_RANDOM_UUID", "UUIDV7", "UUID_V7"];
 
 #[test]
+fn round_keeps_the_given_places_in_every_part_of_a_query() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE rounded (id INTEGER, f FLOAT, d DECIMAL, n INTEGER)",
+    );
+    exec(
+        &rt,
+        "INSERT INTO rounded (id, f, d, n) VALUES
+         (1, 2.345, 2.345, 1250), (2, 2.341, 2.341, 1249), (3, NULL, NULL, NULL)",
+    );
+
+    for (sql, expected) in [
+        ("SELECT ROUND(2.345, 2) AS value", Value::Float(2.35)),
+        ("SELECT ROUND(1234, -2) AS value", Value::Integer(1200)),
+        ("SELECT ROUND(2.345, NULL) AS value", Value::Null),
+        (
+            "SELECT ROUND(f, 2) AS value FROM rounded WHERE id = 1",
+            Value::Float(2.35),
+        ),
+        (
+            "SELECT ROUND(d, 2) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(23_500),
+        ),
+        (
+            "SELECT ROUND(d) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(20_000),
+        ),
+        (
+            "SELECT CEIL(d) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(30_000),
+        ),
+        (
+            "SELECT ROUND(n, -2) AS value FROM rounded WHERE id = 1",
+            Value::Integer(1300),
+        ),
+        (
+            "SELECT ROUND(f, 2) AS value FROM rounded WHERE id = 3",
+            Value::Null,
+        ),
+        (
+            "SELECT ROUND(AVG(f), 2) AS value FROM rounded",
+            Value::Float(2.34),
+        ),
+        (
+            "SELECT ROUND(MAX(d), 2) AS value FROM rounded",
+            Value::Decimal(23_500),
+        ),
+        (
+            "SELECT id AS value FROM rounded WHERE ROUND(f, 2) = 2.35",
+            Value::Integer(1),
+        ),
+        (
+            "SELECT id AS value FROM rounded WHERE ROUND(n, -2) = 1200",
+            Value::Integer(2),
+        ),
+        (
+            "SELECT ROUND(a.f, 2) AS value FROM rounded a JOIN rounded b ON a.id = b.id
+             WHERE a.id = 1",
+            Value::Float(2.35),
+        ),
+    ] {
+        assert_eq!(scalar(&rt, sql), expected, "{sql}");
+    }
+
+    // Both rows round to 2.3, so the second key decides.
+    let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
+    let ids: Vec<_> = exec(&rt, sql)
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("id").cloned())
+        .collect();
+    assert_eq!(
+        ids,
+        [Some(Value::Integer(2)), Some(Value::Integer(1))],
+        "{sql}"
+    );
+
+    for sql in [
+        "SELECT ROUND(2.345, 1.5) AS value",
+        "SELECT ROUND(f, 1.5) AS value FROM rounded",
+        "SELECT id FROM rounded WHERE ROUND(f, 1.5) = 2.0",
+        "SELECT id FROM rounded ORDER BY ROUND(f, 1.5)",
+        "SELECT ROUND(AVG(f), 1.5) AS value FROM rounded",
+        "SELECT ROUND(a.f, 1.5) AS value FROM rounded a JOIN rounded b ON a.id = b.id",
+    ] {
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(
+            error.contains("ROUND: the second argument must be a whole number"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+#[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
         .iter()

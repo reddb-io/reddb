@@ -180,6 +180,7 @@ pub enum EvalError {
     InvalidRegularExpression,
     InvalidTextFunctionArgument(&'static str),
     InvalidArrayFunctionArgument(&'static str),
+    InvalidRoundingArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -230,7 +231,8 @@ impl std::fmt::Display for EvalError {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
             EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
-            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
+            EvalError::InvalidTextFunctionArgument(message)
+            | EvalError::InvalidRoundingArgument(message) => f.write_str(message),
             EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
@@ -988,6 +990,9 @@ fn eval_function(
             }
             _ => Err(EvalError::RegexArgumentType),
         };
+    }
+    if let Some(result) = reddb_types::rounding::evaluate(name, &arg_values) {
+        return result.map_err(EvalError::InvalidRoundingArgument);
     }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
 

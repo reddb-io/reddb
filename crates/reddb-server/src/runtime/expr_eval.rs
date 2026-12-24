@@ -166,7 +166,8 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
-                ) || ConditionalFunction::from_name(name).is_some()
+                ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
+                    || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
                     return true;
@@ -290,6 +291,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 crate::RedDBError::Query("EMBED needs a text as its first argument".into())
             })?;
             return embed_text(text, args.get(1)).map(Some);
+        }
+        if let Some(result) = reddb_types::rounding::evaluate(name, args) {
+            return result
+                .map(Some)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
         }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
