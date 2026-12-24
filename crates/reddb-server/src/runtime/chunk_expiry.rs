@@ -28,10 +28,9 @@ const BATCH: usize = 1_000;
 const TICK_TIME: Duration = Duration::from_millis(50);
 
 /// On a busy machine the deletion works in slices this long, with a pause after
-/// each, so that a statement never waits for a whole tick. It goes on, or a
-/// server that is always busy would keep every expired row.
+/// each (`BusySlot`), so that a statement never waits for a whole tick. It goes
+/// on, or a server that is always busy would keep every expired row.
 const BUSY_SLICE: Duration = Duration::from_millis(2);
-const BUSY_PAUSE: Duration = Duration::from_millis(50);
 const BUSY_SLICES: usize = 10;
 /// A thousand rows take longer than a slice.
 const BUSY_BATCH: usize = 100;
@@ -411,7 +410,11 @@ impl RedDBRuntime {
             let next = expiry.next % due.len();
             let table = &due[next];
             let state = expiry.tables.entry(table.spec.name.clone()).or_default();
-            let more = self.expire_chunks_for(&db, table, now_ms, state, BUSY_BATCH, BUSY_SLICE);
+            let more = self.inner.busy_slot.run(|| {
+                let more =
+                    self.expire_chunks_for(&db, table, now_ms, state, BUSY_BATCH, BUSY_SLICE);
+                (more, true)
+            });
             if more {
                 expiry.next = next + 1;
                 slices += 1;
@@ -421,9 +424,6 @@ impl RedDBRuntime {
             }
             if slices == BUSY_SLICES || !busy() {
                 break;
-            }
-            if more {
-                std::thread::sleep(BUSY_PAUSE);
             }
         }
     }
@@ -719,6 +719,7 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::super::busy_slot::BusySlot;
     use super::*;
     use crate::RedDBOptions;
 
@@ -951,7 +952,10 @@ mod tests {
         assert!(after_step > ROWS - BUSY_BATCH, "{after_step} rows left");
         let started = Instant::now();
         runtime.expire_chunks_tick_at(now() / 1_000_000);
-        assert!(started.elapsed() >= BUSY_PAUSE, "no pause between slices");
+        assert!(
+            started.elapsed() >= BusySlot::PAUSE,
+            "no pause between slices"
+        );
         assert!(left("t") < after_step && left("u") <= ROWS, "both go on");
         work(&runtime, now(), || {
             chunks(&runtime) == 1 && db.hypertables().show_chunks("u").len() == 1

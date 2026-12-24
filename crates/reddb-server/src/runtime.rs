@@ -1321,6 +1321,7 @@ struct RuntimeInner {
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
+    busy_slot: busy_slot::BusySlot,
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
     pool: Mutex<PoolState>,
@@ -2131,6 +2132,7 @@ mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
+mod busy_slot;
 mod chunk_expiry;
 pub(crate) mod chunk_list;
 mod collection_contract;

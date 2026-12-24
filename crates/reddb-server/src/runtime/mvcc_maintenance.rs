@@ -50,7 +50,8 @@ impl RedDBRuntime {
     /// pause lets it through after one (B-516).
     ///
     /// On a busy machine it does little, but goes on: a server busy with its
-    /// own updates stayed busy, reclaimed nothing and only got slower.
+    /// own updates stayed busy, reclaimed nothing and only got slower. It takes
+    /// turns with the deletion of expired rows (`BusySlot`).
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
         const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
@@ -59,32 +60,39 @@ impl RedDBRuntime {
         // A tick shorter than this found next to nothing to read or remove.
         const PAUSE_AFTER: Duration = Duration::from_millis(1);
         const BUSY_TICKS: usize = 4;
-        const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
         let busy = self.hardware_governor().should_shed_background();
-        let (ticks_max, pause) = if busy {
-            (BUSY_TICKS, BUSY_PAUSE)
+        let ticks_max = if busy {
+            BUSY_TICKS
         } else {
-            (MAX_PRODUCTIVE_TICKS, PAUSE)
+            MAX_PRODUCTIVE_TICKS
+        };
+        let tick = || {
+            let started = Instant::now();
+            // Not held during the pause: statements under memory pressure
+            // share the cursor.
+            let mut state = self.inner.mvcc_maintenance.try_lock()?;
+            let reclaimed = self.reclaim_history_tick_count(&mut state, 1)?;
+            let worked = started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
+            Some((reclaimed, worked))
         };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
         let mut empty_scans = 0usize;
         loop {
-            let tick_started = Instant::now();
-            // Not held during the pause: statements under memory pressure
-            // share the cursor.
-            let Some(reclaimed) = self
-                .inner
-                .mvcc_maintenance
-                .try_lock()
-                .and_then(|mut state| self.reclaim_history_tick_count(&mut state, 1))
-            else {
+            let done = if busy {
+                self.inner.busy_slot.run(|| {
+                    let done = tick();
+                    (done, done.is_some_and(|(_, worked)| worked))
+                })
+            } else {
+                tick()
+            };
+            let Some((reclaimed, worked)) = done else {
                 break;
             };
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
-            let worked = tick_started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
             if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
                 if productive_ticks >= ticks_max {
@@ -101,8 +109,8 @@ impl RedDBRuntime {
             {
                 break;
             }
-            if worked {
-                std::thread::sleep(pause);
+            if worked && !busy {
+                std::thread::sleep(PAUSE);
             }
         }
         total_reclaimed
