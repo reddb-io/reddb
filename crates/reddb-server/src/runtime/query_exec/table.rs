@@ -1437,9 +1437,18 @@ fn execute_geo_candidate_scan(
     let schema = manager.column_schema();
     let compiled =
         super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias);
+    // The normal plan sorts, and reads the paths inside a document. It gets the
+    // ids of the rows that match. Without that each row is read once.
+    let needs_plan = !query.order_by.is_empty()
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }))
+        || runtime_projections_use_document_path(effective_projections, query);
     let mut records = Vec::new();
+    let mut matches = Vec::new();
     let mut scan = |rows: GeoRows| {
         records.clear();
+        matches.clear();
         crate::runtime::function_budget::try_scan(
             |visit| match rows {
                 GeoRows::ById => {
@@ -1489,6 +1498,10 @@ fn execute_geo_candidate_scan(
                 {
                     return true;
                 }
+                if needs_plan {
+                    matches.push(entity.id);
+                    return true;
+                }
                 let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                     return true;
                 };
@@ -1512,21 +1525,24 @@ fn execute_geo_candidate_scan(
     };
     if candidates.len().saturating_mul(4) < manager.count() {
         scan(GeoRows::ById)?;
-        // A change since the snapshot can have moved a row away from its cell.
-        if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
-            scan(GeoRows::All)?;
-        }
     } else {
         scan(GeoRows::Candidates)?;
     }
+    // A change since the snapshot can have moved a row away from its cell.
+    if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
+        scan(GeoRows::All)?;
+    }
 
-    crate::runtime::window_phase::apply(
-        Some(db),
-        &mut records,
-        effective_projections,
-        Some(table_name),
-        Some(table_alias),
-    )?;
+    if needs_plan {
+        let plan = CanonicalPlanner::new(db).build_over_candidates(query, matches.len());
+        let context = RuntimeTableExecutionContext {
+            query,
+            table_name,
+            table_alias,
+            candidate_ids: Some(&matches),
+        };
+        return execute_runtime_canonical_table_node(db, &plan.root, &context);
+    }
 
     let mut records = records
         .iter()
@@ -1543,16 +1559,6 @@ fn execute_geo_candidate_scan(
         })
         .collect::<RedDBResult<Vec<_>>>()?;
 
-    if !query.order_by.is_empty() {
-        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-        super::super::join_filter::try_sort_records_by_order_by_with_db(
-            Some(db),
-            &mut records,
-            &query.order_by,
-            Some(table_name),
-            Some(table_alias),
-        )?;
-    }
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset < records.len() {
@@ -1680,10 +1686,108 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     if let Some(result) = try_indexed_table_query(db, query, index_store, snapshot.clone()) {
         return result;
     }
+    if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
+        return result;
+    }
     // The indexes cannot answer for this snapshot: read the collection.
     snapshot.requires_index_fallback = true;
     let _guard = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
     execute_runtime_canonical_table_query_inner(db, query, Some(index_store))
+}
+
+/// The rows of a geo predicate, through the H3 index of its column. The read
+/// above gives up on every function call, because it may have to repeat it.
+/// The conditions here can be repeated, and the rest of the statement runs
+/// once. `None` if the index can't answer for this snapshot.
+fn try_geo_index_query(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    use super::index_store::IndexMethodKind;
+
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if !index_store
+        .list_indices(table)
+        .iter()
+        .any(|index| matches!(index.method, IndexMethodKind::H3 { .. }))
+        || is_universal_query_source(table)
+        || !matches!(
+            query.source,
+            None | Some(reddb_rql::ast::TableSource::Name(_))
+        )
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || query.having.is_some()
+        || query.having_expr.is_some()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(snapshot, table)
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    if !tests_only_points(&filter)
+        || crate::runtime::masking::filter_references_masked_column(
+            table,
+            query.alias.as_deref(),
+            &filter,
+        )
+    {
+        return None;
+    }
+    // Any hidden writers change other collections, as in the read above.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+    if index_store.indexed_mutation_active_for(table)
+        || !index_store.await_insert_publications(table, Some(&snapshot.snapshot))
+        || snapshot_index_is_stale(snapshot, table)
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let candidates = runtime.existing_h3_filter_candidate_ids(table, alias, &filter)?;
+    if cluster_scatter_read_scoped(table) {
+        cluster_scatter_read_reset(table);
+    }
+    Some(execute_geo_candidate_scan(
+        db,
+        query,
+        &filter,
+        &effective_table_projections(query),
+        &candidates,
+    ))
+}
+
+/// Whether the only functions in `filter` test a point against a circle or a
+/// polygon. They cannot fail, and a second test of a row changes nothing.
+fn tests_only_points(filter: &Filter) -> bool {
+    fn plain(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal { .. } | Expr::Column { .. } => true,
+            Expr::UnaryOp { operand, .. } => plain(operand),
+            Expr::FunctionCall { name, args, .. } => {
+                ["GEO_DISTANCE", "HAVERSINE", "GEO_WITHIN", "POLYGON"]
+                    .iter()
+                    .any(|geo| name.eq_ignore_ascii_case(geo))
+                    && args.iter().all(plain)
+            }
+            _ => false,
+        }
+    }
+    match filter {
+        Filter::CompareExpr { lhs, rhs, .. } => plain(lhs) && plain(rhs),
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            tests_only_points(left) && tests_only_points(right)
+        }
+        Filter::Not(inner) => tests_only_points(inner),
+        _ => true,
+    }
 }
 
 const UNIVERSAL_SCAN_ONCE_ENV: &str = "REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE";
