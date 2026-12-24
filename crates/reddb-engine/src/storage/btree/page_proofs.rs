@@ -614,6 +614,11 @@ impl ProofState {
         verified_page(pager, self.expected(pager, page_id)?, page_id)
     }
 
+    /// Prove the stored image of a page about to be replaced, without a copy.
+    fn verify_page<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<(), PagerError> {
+        self.with_verified_page(pager, page_id, &mut Some(|_: &Page| ()))
+    }
+
     fn verified_page_with_strategy<P: PageStore>(
         &self,
         pager: &P,
@@ -1040,7 +1045,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let mut state = proof.write();
         self.available()?;
         let result = (|| {
-            state.verified_page(self.inner.as_ref(), page_id)?;
+            state.verify_page(self.inner.as_ref(), page_id)?;
             if page.page_id() != page_id {
                 return Err(invalid(page_id, "write address mismatch"));
             }
@@ -1065,7 +1070,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let mut state = proof.write();
         self.available()?;
         let result = (|| {
-            state.verified_page(self.inner.as_ref(), page_id)?;
+            state.verify_page(self.inner.as_ref(), page_id)?;
             if page.page_id() != page_id {
                 return Err(invalid(page_id, "write address mismatch"));
             }
@@ -1163,7 +1168,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let mut state = proof.write();
         self.available()?;
         let result = (|| {
-            state.verified_page(self.inner.as_ref(), page_id)?;
+            state.verify_page(self.inner.as_ref(), page_id)?;
             state.set(self.inner.as_ref(), page_id, [0; 32])?;
             self.inner.free_page(page_id)
         })();
