@@ -2492,116 +2492,7 @@ fn run_cli() {
         }
 
         "auth" => {
-            let json_mode = wants_json(&result.flags);
-            let subcommand = result
-                .positionals
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or("help");
-            let _rt = reddb::RedDBRuntime::in_memory().expect("failed to create runtime");
-            let auth_store = std::sync::Arc::new(reddb::auth::store::AuthStore::new(
-                reddb::auth::AuthConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-            ));
-
-            match subcommand {
-                "bootstrap" => {
-                    let user = result
-                        .flags
-                        .get("user")
-                        .map(|v| v.as_str_value())
-                        .unwrap_or_else(|| "admin".to_string());
-                    let password = result
-                        .flags
-                        .get("password")
-                        .map(|v| v.as_str_value())
-                        .unwrap_or_else(|| {
-                            if json_mode {
-                                json_error(
-                                    "auth.bootstrap",
-                                    "--password is required for bootstrap",
-                                );
-                            }
-                            eprintln!("error: --password is required for bootstrap");
-                            std::process::exit(1);
-                        });
-
-                    match auth_store.bootstrap(&user, &password) {
-                        Ok(br) => {
-                            if json_mode {
-                                let cert_json = br
-                                    .certificate
-                                    .as_ref()
-                                    .map(|c| format!("\"{}\"", json_escape(c)))
-                                    .unwrap_or_else(|| "null".to_string());
-                                json_ok(
-                                    "auth.bootstrap",
-                                    &format!(
-                                        "{{\"username\":\"{}\",\"role\":\"{}\",\"api_key\":\"{}\",\"certificate\":{}}}",
-                                        json_escape(&br.user.username),
-                                        json_escape(br.user.role.as_str()),
-                                        json_escape(&br.api_key.key),
-                                        cert_json
-                                    ),
-                                );
-                            } else {
-                                println!(
-                                    "Admin user '{}' created (role: {})",
-                                    br.user.username,
-                                    br.user.role.as_str()
-                                );
-                                println!("API Key: {}", br.api_key.key);
-
-                                if let Some(cert) = br.certificate {
-                                    println!();
-                                    println!(
-                                        "CERTIFICATE (save this — required to unseal the vault):"
-                                    );
-                                    println!("  {}", cert);
-                                    println!();
-                                    println!("Without this certificate, the vault cannot be decrypted after restart.");
-                                } else {
-                                    println!();
-                                    println!("Save this API key — it will not be shown again.");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if json_mode {
-                                json_error("auth.bootstrap", &format!("{e}"));
-                            }
-                            eprintln!("error: {e}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                _ => {
-                    if json_mode {
-                        json_ok(
-                            "auth",
-                            "{\"subcommands\":[\"bootstrap\",\"create-user\",\"list-users\",\"login\"],\"message\":\"use a subcommand, e.g. red auth bootstrap --password s3cret!\"}",
-                        );
-                    } else {
-                        println!("Usage: red auth <subcommand>");
-                        println!();
-                        println!("Subcommands:");
-                        println!(
-                            "  bootstrap    Create the first admin user (only when no users exist)"
-                        );
-                        println!("  create-user  Create a new user (requires admin)");
-                        println!("  list-users   List all users");
-                        println!("  login        Login and get a session token");
-                        println!();
-                        println!("Examples:");
-                        println!("  red auth bootstrap --password s3cret!");
-                        println!(
-                            "  red auth create-user --user alice --password pass --role write"
-                        );
-                    }
-                }
-            }
+            run_auth_command(&result.flags, remaining);
         }
 
         "connect" => {
@@ -5817,6 +5708,87 @@ impl OperatorClient {
     }
 }
 
+/// `red auth`: users and logins of a running server, over its HTTP endpoints.
+fn run_auth_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
+    const USAGE: &str = "Usage: red auth <subcommand> [--bind <host:port>] [--token <token>]
+
+Subcommands:
+  bootstrap    Create the first administrator (needs --password)
+  create-user  Create a user (needs --user and --password; --role is read, write or admin)
+  list-users   List the users
+  login        Get a login token (needs --user and --password)
+
+Examples:
+  red auth login --user admin --password s3cret! --bind 127.0.0.1:5000
+  red auth create-user --user alice --password pass --role write --token <token>";
+    let json_mode = wants_json(flags);
+    let subcommand = remaining.first().map_or("help", String::as_str);
+    let command = format!("auth.{subcommand}");
+    let required = |name: &str| {
+        flag_string(flags, name)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                admin_usage_error(&command, &format!("--{name} is required"), USAGE, json_mode)
+            })
+    };
+    let account = |user: String| {
+        vec![
+            ("username", JsonValue::string(user)),
+            ("password", JsonValue::string(required("password"))),
+        ]
+    };
+    let (path, body) = match subcommand {
+        "bootstrap" => {
+            let user = flag_string(flags, "user").unwrap_or_else(|| "admin".to_string());
+            ("/auth/bootstrap", Some(account(user)))
+        }
+        "create-user" => {
+            let mut body = account(required("user"));
+            if let Some(role) = flag_string(flags, "role") {
+                body.push(("role", JsonValue::string(role)));
+            }
+            ("/auth/users", Some(body))
+        }
+        "list-users" => ("/auth/users", None),
+        "login" => ("/auth/login", Some(account(required("user")))),
+        "help" if json_mode => {
+            json_ok(
+                "auth",
+                "{\"subcommands\":[\"bootstrap\",\"create-user\",\"list-users\",\"login\"]}",
+            );
+            return;
+        }
+        "help" => {
+            println!("{USAGE}");
+            return;
+        }
+        other => admin_usage_error(
+            "auth",
+            &format!("unknown subcommand `{other}`"),
+            USAGE,
+            json_mode,
+        ),
+    };
+    let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
+    let client = OperatorClient::new(&bind, admin_token_from_flags_or_env(flags).as_deref());
+    let (runtime, http) = client.get(&command, json_mode);
+    let answer = match body {
+        Some(body) => runtime.block_on(http.post_json(path, &JsonValue::object(body))),
+        None => runtime.block_on(http.get_text(path)),
+    };
+    match answer {
+        Ok(body) if json_mode => json_ok(&command, body.trim_end()),
+        Ok(body) => println!("{}", body.trim_end()),
+        Err(err) => {
+            if json_mode {
+                json_error(&command, &err.to_string());
+            }
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// `red status` for a running server, from its `GET /stats`.
 fn run_server_status_command(flags: &HashMap<String, FlagValue>, json_mode: bool) {
     let fail = |message: String| -> ! {
@@ -5878,6 +5850,7 @@ fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         "policies" => run_admin_policies_command(flags, &client, json_mode, &args),
         "query" => run_admin_query_command(flags, &client, json_mode, &args),
         _ => {
+            reject_unknown_subcommand("admin", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin",
@@ -5998,6 +5971,7 @@ fn run_admin_collections_command(
             );
         }
         _ => {
+            reject_unknown_subcommand("admin.collections", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin.collections",
@@ -6124,6 +6098,18 @@ fn admin_usage_error(command: &str, message: &str, usage: &str, json_mode: bool)
     eprintln!("error: {message}");
     eprintln!("{usage}");
     std::process::exit(1);
+}
+
+/// Help is the answer to no subcommand, not to a misspelled one.
+fn reject_unknown_subcommand(command: &str, subcommand: &str, json_mode: bool) {
+    if subcommand != "help" {
+        admin_usage_error(
+            command,
+            &format!("unknown subcommand `{subcommand}`"),
+            &format!("run `red {} help`", command.replace('.', " ")),
+            json_mode,
+        );
+    }
 }
 
 fn sql_string_literal(value: &str) -> String {
@@ -6427,6 +6413,7 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
             ))
         }
         _ => {
+            reject_unknown_subcommand("admin.cache", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin.cache",

@@ -424,6 +424,45 @@ fn admin_collections_drop_usage_error_does_not_require_a_server() {
     );
 }
 
+/// B-278: `red auth create-user` printed its help, said "ok" and created nothing.
+#[test]
+fn auth_commands_reach_the_server_or_fail() {
+    let (address, server) = mock_http_server(vec![
+        r#"{"ok":true,"username":"ana","role":"read","enabled":true}"#,
+    ]);
+    let create = |bind: &str| {
+        run_red_admin(&[
+            "auth",
+            "create-user",
+            "--user",
+            "ana",
+            "--password",
+            "made-up",
+            "--role",
+            "read",
+            "--bind",
+            bind,
+        ])
+    };
+    let output = create(&address);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(r#""username":"ana""#));
+    server.join().expect("mock HTTP server");
+
+    assert_eq!(create("127.0.0.1:1").status.code(), Some(1));
+    for args in [
+        &["auth", "create-user", "ana"][..],
+        &["auth", "creat-user", "--json"],
+        &["admin", "caches"],
+        &["admin", "cache", "swep"],
+    ] {
+        let output = run_red_admin(args);
+        assert_eq!(output.status.code(), Some(1), "red {args:?}");
+        assert!(output.stdout.is_empty(), "red {args:?}");
+    }
+    assert!(run_red_admin(&["auth"]).status.success());
+}
+
 /// B-643: `red status --bind` showed an empty database in memory.
 #[test]
 fn status_asks_the_server_that_bind_names() {

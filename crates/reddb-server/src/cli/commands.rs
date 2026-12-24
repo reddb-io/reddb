@@ -230,8 +230,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "auth",
-      summary: "Manage authentication (users, tokens, roles)",
-      usage: "red auth <subcommand>",
+      summary: "Manage the users and logins of a running server",
+      usage: "red auth <bootstrap|create-user|list-users|login> [--bind 127.0.0.1:5000]",
       flags: auth_flags(),
     },
     CommandDef {
@@ -1058,8 +1058,11 @@ fn auth_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of the server")
+            .with_default("127.0.0.1:5000"),
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token of an administrator (env: RED_ADMIN_TOKEN)"),
         FlagSchema::new("password")
             .with_short('p')
             .with_description("User password"),
@@ -1067,12 +1070,9 @@ fn auth_flags() -> Vec<FlagSchema> {
             .with_short('r')
             .with_description("User role")
             .with_choices(&["read", "write", "admin"]),
-        FlagSchema::new("name")
-            .with_short('n')
-            .with_description("API key name"),
         FlagSchema::new("user")
             .with_short('u')
-            .with_description("Target username"),
+            .with_description("Username"),
     ]
 }
 

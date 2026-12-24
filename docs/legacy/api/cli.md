@@ -553,10 +553,26 @@ for certificate storage and unsealing.
 
 ## red auth
 
-`red auth` displays command help. A zero exit status or `"ok": true` in
-JSON output can describe that help even when no account was created.
-Use [red bootstrap](#red-bootstrap) for first use, [account management](../security/rbac.md)
-for users, and [HTTP authentication](../security/tokens.md) for sessions and keys.
+Manage the users of a running server over HTTP. The answer is the JSON of the server. A refusal
+ends with exit code 1.
+
+```bash
+red auth login --user admin --password <password> --bind 127.0.0.1:5000
+red auth create-user --user alice --password <password> --role write --token <token>
+red auth list-users --token <token>
+```
+
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--bind` | `-b` | HTTP address of the server. Defaults to `127.0.0.1:5000` |
+| `--token` | `-t` | Login token of an administrator (env: `RED_ADMIN_TOKEN`) |
+| `--user` | `-u` | Username |
+| `--password` | `-p` | Password. Other users of the machine can see it while the command runs |
+| `--role` | `-r` | `read`, `write` or `admin`. Defaults to `read` |
+
+`red auth bootstrap --password <password>` creates the first administrator of a server that
+accepts it over HTTP. For a new database, prefer [red bootstrap](#red-bootstrap). See also
+[account management](../security/rbac.md) and [HTTP authentication](../security/tokens.md).
 
 ## red admin
 
