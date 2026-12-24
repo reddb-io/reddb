@@ -64,7 +64,7 @@ pub struct HypertableSpec {
     /// `add_retention_policy` call.
     pub default_ttl_ns: Option<u64>,
     /// Every stored row has its chunk in the list, so a query may skip what the
-    /// list doesn't cover. The lists of versions before v1.62.25 can miss the
+    /// list doesn't cover. The lists of versions before v1.62.26 can miss the
     /// chunks that were new when the server crashed.
     pub chunks_complete: bool,
 }

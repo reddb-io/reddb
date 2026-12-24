@@ -183,7 +183,7 @@ pub struct PersistedPhysicalHypertable {
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PersistedPhysicalHypertableChunk>,
     pub projection_seal: Option<ProjectionSeal>,
-    /// Every stored row has its chunk in `chunks`. Versions before v1.62.25
+    /// Every stored row has its chunk in `chunks`. Versions before v1.62.26
     /// don't write this, and their lists can miss chunks.
     pub chunks_complete: bool,
 }
