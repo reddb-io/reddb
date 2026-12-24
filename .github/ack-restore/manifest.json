@@ -1,0 +1,32 @@
+{
+  "base": "5133f5b195ee15d577c00c6687ec31fb2448aac6",
+  "change": "2b18a3e08098fc7cd1de2bd71788917626b32a73",
+  "parent": "5133f5b195ee15d577c00c6687ec31fb2448aac6",
+  "sha256": "c551bc46744d5f34070dd471a67682c3a22a6826caa7daabecb4a904a46f0f2e",
+  "sides": {
+    "base": {
+      "tree": "013f5b7dfd552d3305ddfd36ccfcf6a3c6225554",
+      "blobs": {
+        ".changeset/volatile-fanout-ack-error.md": null,
+        "crates/reddb-server/src/runtime/primary_queue_store.rs": "c7cdae115134cbe83504ad49afcc1a10df89ae9a",
+        "crates/reddb-server/src/storage/unified/store/row_publication.rs": "0916b1c1709abb0c560c24dbd42e85440aebc448",
+        "crates/reddb-server/src/runtime/queue_hot_index.rs": "e32ac138a2869f82b483f90ba8ea87b80ad5443a",
+        "crates/reddb-server/src/runtime/transactional_replication.rs": "860fce66d8172b0ee476e89a81f196f19969e0ea",
+        "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f",
+        "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3"
+      }
+    },
+    "candidate": {
+      "tree": "c075d67c787dea26f95e05a06f1b05f3c8e2ebd9",
+      "blobs": {
+        ".changeset/volatile-fanout-ack-error.md": "b780712720382429f9d86541c8dd124b8ca31e18",
+        "crates/reddb-server/src/runtime/primary_queue_store.rs": "b40c329190abef1926eaba6b9ea6792ce7860f27",
+        "crates/reddb-server/src/storage/unified/store/row_publication.rs": "3ccef80cc57fdc78378e0fcf8eef602598db2976",
+        "crates/reddb-server/src/runtime/queue_hot_index.rs": "e32ac138a2869f82b483f90ba8ea87b80ad5443a",
+        "crates/reddb-server/src/runtime/transactional_replication.rs": "860fce66d8172b0ee476e89a81f196f19969e0ea",
+        "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f",
+        "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3"
+      }
+    }
+  }
+}

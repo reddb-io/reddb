@@ -1,0 +1,557 @@
+diff --git a/crates/reddb-server/src/runtime/transactional_replication.rs b/crates/reddb-server/src/runtime/transactional_replication.rs
+--- a/crates/reddb-server/src/runtime/transactional_replication.rs
++++ b/crates/reddb-server/src/runtime/transactional_replication.rs
+@@ -3829,0 +3830,352 @@
++    // Exercise the primary's actual logical spool and the Replica-mode applier.
++    fn fourth_ack_boundary(reverse: bool, third: &str, fourth: &str) {
++        use crate::runtime::impl_queue::{row_text, row_u64};
++        use crate::runtime::primary_queue_store::PrimaryQueueStore;
++        use crate::runtime::queue_storage_index::META_COLLECTION;
++        use reddb_types::Value;
++        const Q: &str = "fifo_acks";
++        const ACK: &str = "queue_acked_lc";
++        const OFFSET: &str = "queue_group_offset_lc";
++        const PENDING: &str = "queue_pending_lc";
++        type Row = (u64, String, String, Option<u64>, Option<u64>, Option<u64>);
++        fn rows(rt: &RedDBRuntime) -> Vec<Row> {
++            let mut result =
++                crate::runtime::vcs_queue::metadata_rows(rt.db().store().as_ref(), |r| {
++                    row_text(r, "queue").as_deref() == Some(Q)
++                        && matches!(row_text(r, "kind").as_deref(), Some(ACK | OFFSET | PENDING))
++                })
++                .unwrap()
++                .into_iter()
++                .map(|(eid, r)| {
++                    (
++                        eid.raw(),
++                        row_text(&r, "group").unwrap(),
++                        row_text(&r, "kind").unwrap(),
++                        row_u64(&r, "message_id"),
++                        row_u64(&r, "committed_position"),
++                        row_u64(&r, "committed_message_id"),
++                    )
++                })
++                .collect::<Vec<_>>();
++            result.sort_unstable();
++            result
++        }
++        fn collect(record: &ChangeRecord, out: &mut Vec<(u64, bool)>) {
++            if record.operation == ChangeOperation::Transaction {
++                for bytes in record
++                    .refresh_records
++                    .as_ref()
++                    .expect("transaction members")
++                {
++                    collect(&ChangeRecord::decode(bytes).unwrap(), out);
++                }
++            } else if record.collection == META_COLLECTION {
++                assert!(matches!(
++                    record.operation,
++                    ChangeOperation::Insert | ChangeOperation::Delete
++                ));
++                out.push((
++                    record.entity_id,
++                    record.operation == ChangeOperation::Insert,
++                ));
++            }
++        }
++        fn replay(
++            primary_rt: &RedDBRuntime,
++            replica_rt: &RedDBRuntime,
++            since: u64,
++        ) -> (u64, Vec<ChangeRecord>) {
++            let primary = primary_rt.primary_replication().unwrap();
++            primary.sync_durable_projections().unwrap();
++            let entries = primary
++                .logical_wal_spool
++                .as_ref()
++                .unwrap()
++                .read_since(since, 1000)
++                .unwrap();
++            let thread = std::thread::current();
++            let case = thread.name().unwrap().rsplit("::").next().unwrap();
++            let path =
++                std::path::PathBuf::from(std::env::var_os("ACK_SPOOL_DIR").unwrap()).join(case);
++            std::fs::create_dir_all(&path).unwrap();
++            let mut decoded = Vec::new();
++            let mut end = since;
++            for (lsn, bytes) in &entries {
++                std::fs::write(path.join(format!("{lsn}.bin")), &bytes[..]).unwrap();
++            }
++            for (lsn, bytes) in entries {
++                let record = ChangeRecord::decode(&bytes).unwrap();
++                let mut events = Vec::new();
++                collect(&record, &mut events);
++                println!("ACK_EMITTED case={case} since={since} lsn={lsn} bytes={} op={:?} collection={} id={} meta={events:?}",bytes.len(),record.operation,record.collection,record.entity_id);
++                let applied = crate::replication::logical::LogicalChangeApplier::apply_record(
++                    &replica_rt.db(),
++                    &record,
++                    crate::replication::logical::ApplyMode::Replica,
++                );
++                println!("ACK_APPLIED case={case} since={since} lsn={lsn} ok={} meta={events:?} state={:?}",applied.is_ok(),rows(replica_rt));
++                applied.expect("apply exact spool entry");
++                end = lsn;
++                decoded.push(record);
++            }
++            (end, decoded)
++        }
++        fn read(rt: &RedDBRuntime, group: &str) -> Vec<(String, String, String)> {
++            let res = rt
++                .execute_query(&format!(
++                    "QUEUE READ fifo_acks GROUP {group} CONSUMER consumer1 COUNT 8"
++                ))
++                .unwrap();
++            res.result
++                .records
++                .iter()
++                .map(|r| {
++                    let text = |key: &str| match r.get(key) {
++                        Some(Value::Text(x)) => x.to_string(),
++                        x => panic!("{key} {x:?}"),
++                    };
++                    (text("message_id"), text("payload"), text("delivery_id"))
++                })
++                .collect()
++        }
++        let dir = tempfile::tempdir().unwrap();
++        let pp = dir.path().join("primary.rdb");
++        let rp = dir.path().join("replica.rdb");
++        fn delta(before: &[Row], after: &[Row], records: &[ChangeRecord]) -> bool {
++            let mut changes = Vec::new();
++            for record in records {
++                collect(record, &mut changes);
++            }
++            let mut expected = after
++                .iter()
++                .filter(|r| !before.contains(r))
++                .map(|r| (r.0, true))
++                .chain(
++                    before
++                        .iter()
++                        .filter(|r| !after.contains(r))
++                        .map(|r| (r.0, false)),
++                )
++                .collect::<Vec<_>>();
++            expected.sort_unstable();
++            println!("ACK_DELTA emitted={changes:?} expected={expected:?}");
++            changes.sort_unstable();
++            changes == expected
++        }
++        let opts = RedDBOptions::persistent(&pp)
++            .with_storage_profile(
++                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
++            )
++            .unwrap()
++            .with_replication(crate::replication::ReplicationConfig::primary())
++            .with_group_commit_max_wal_bytes(1);
++        let primary = RedDBRuntime::with_options(opts).unwrap();
++        let replica = b91_open_replica(&rp);
++        primary
++            .execute_query(
++                "CREATE QUEUE fifo_acks FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++            )
++            .unwrap();
++        let groups = ["g1", "g2", "g3", "g_hold", "g_after", "g_audit"];
++        for group in groups {
++            primary
++                .execute_query(&format!("QUEUE GROUP CREATE fifo_acks {group}"))
++                .unwrap();
++        }
++        primary
++            .execute_query("QUEUE PUSH fifo_acks BATCH ('first','second','third','fourth')")
++            .unwrap();
++        let data = read(&primary, "g1");
++        let g2 = read(&primary, "g2");
++        let g3 = read(&primary, "g3");
++        let hold = read(&primary, "g_hold");
++        let ids = data
++            .iter()
++            .map(|r| r.0.parse::<u64>().unwrap())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            data.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
++            ["first", "second", "third", "fourth"]
++        );
++        for group in [&g2, &g3, &hold] {
++            assert_eq!(group.len(), 4);
++            assert!(group
++                .iter()
++                .zip(&data)
++                .all(|(a, b)| a.0 == b.0 && a.1 == b.1));
++        }
++        let handles = |stage: &str| {
++            let now = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos() as u64;
++            let mut live = Vec::new();
++            for (group, leases) in [("g1", &data), ("g2", &g2), ("g3", &g3), ("g_hold", &hold)] {
++                for (index, r) in leases.iter().enumerate() {
++                    let got = primary
++                        .queue_hot_index()
++                        .volatile()
++                        .fanout_resolve_delivery(Q, &r.2, now);
++                    let ok = got.as_ref().is_some_and(|l| {
++                        l.group == group && l.message_id == ids[index] && l.delivery_id == r.2
++                    });
++                    println!("ACK_HANDLE stage={stage} group={group} index={index} id={} delivery={} live={ok} snapshot={got:?}",ids[index],r.2);
++                    if ok {
++                        live.push((group, index));
++                    }
++                }
++            }
++            live
++        };
++        PrimaryQueueStore::new(primary.clone())
++            .ack_volatile_fanout_batch(Q, "g_hold", &[ids[0]])
++            .unwrap();
++        let before_live = handles("seed");
++        let (cursor, _) = replay(&primary, &replica, 0);
++        let before = rows(&primary);
++        println!("ACK_SEED reverse={reverse} third={third} fourth={fourth} ids={ids:?} cursor={cursor} primary={before:?} replica={:?}",rows(&replica));
++        assert_eq!(before, rows(&replica));
++        assert_eq!(before.len(), 1);
++        let i = usize::from(reverse);
++        let commands = [("g1", i), ("g1", 1 - i), (third, 2), (fourth, 3)];
++        assert!(commands.iter().all(|c| before_live.contains(c)));
++        assert!(ids[..3].iter().all(|id| *id != ids[3]));
++        println!("ACK_BEGIN phase=fifo commands={commands:?} before_live={before_live:?}");
++        let writers = commands
++            .iter()
++            .map(|&(group, n)| {
++                let ps = PrimaryQueueStore::new(primary.clone());
++                let id = ids[n];
++                move || {
++                    ps.ack_volatile_fanout_batch(Q, group, &[id])
++                        .map_err(|err| err.to_string())
++                }
++            })
++            .collect::<Vec<_>>();
++        let (replies, widths) = primary.db().store().test_fifo_acks(writers, true);
++        let confirmed = commands
++            .iter()
++            .zip(&replies)
++            .filter_map(|(cmd, r)| r.is_ok().then_some(*cmd))
++            .collect::<Vec<_>>();
++        let stored = rows(&primary);
++        println!("ACK_WRITERS widths={widths:?} replies={replies:?} confirmed={confirmed:?} primary={stored:?}");
++        let live = handles("fifo");
++        let mut expected_live = before_live.clone();
++        expected_live.retain(|v| !confirmed.contains(v));
++        let (position, batch) = replay(&primary, &replica, cursor);
++        let first_ok = delta(&before, &stored, &batch);
++        println!("ACK_PHASE phase=fifo lsn={cursor}..{position} primary={stored:?} replica={:?} live={live:?} expected_live={expected_live:?}",rows(&replica));
++        let matched = rows(&replica) == stored;
++        // A fresh group and a new publication, after every original caller has returned.
++        let fresh = read(&primary, "g_after");
++        assert_eq!(fresh.len(), 4);
++        assert!(fresh
++            .iter()
++            .zip(&data)
++            .all(|(a, b)| a.0 == b.0 && a.1 == b.1));
++        println!(
++            "ACK_BEGIN phase=after primary={:?} replica={:?} id={}",
++            rows(&primary),
++            rows(&replica),
++            ids[0]
++        );
++        let after = PrimaryQueueStore::new(primary.clone())
++            .ack_volatile_fanout_batch(Q, "g_after", &[ids[0]])
++            .map_err(|e| e.to_string());
++        let after_live = handles("after");
++        let last = rows(&primary);
++        let (end, again) = replay(&primary, &replica, position);
++        let last_ok = delta(&stored, &last, &again);
++        println!("ACK_PHASE phase=after lsn={position}..{end} primary={last:?} replica={:?} reply={after:?} live={after_live:?}",rows(&replica));
++        let again_matched = rows(&replica) == last;
++        primary.checkpoint().unwrap();
++        replica.checkpoint().unwrap();
++        drop(primary);
++        drop(replica);
++        let mut delivery_ok = true;
++        let mut cold_ok = true;
++        for (role, rt) in [
++            ("primary", b91_open_primary(&pp)),
++            ("replica", b91_open_replica(&rp)),
++        ] {
++            let cold = rows(&rt);
++            cold_ok &= cold == last;
++            println!("ACK_REOPEN role={role} rows={cold:?}");
++            for group in groups {
++                let expected = data
++                    .iter()
++                    .enumerate()
++                    .filter(|(n, _)| {
++                        !(group == "g_hold" && *n == 0
++                            || group == "g_after" && *n == 0 && after.is_ok()
++                            || confirmed.contains(&(group, *n)))
++                    })
++                    .map(|(_, r)| (r.0.clone(), r.1.clone()))
++                    .collect::<Vec<_>>();
++                let actual = read(&rt, group)
++                    .into_iter()
++                    .map(|(id, value, _)| (id, value))
++                    .collect::<Vec<_>>();
++                println!(
++                    "ACK_READ role={role} group={group} actual={actual:?} expected={expected:?}"
++                );
++                delivery_ok &= actual == expected;
++            }
++        }
++        let handles_ok = live == expected_live && after_live == expected_live;
++        println!("ACK_RESULT metadata={matched} subsequent={again_matched} delta={first_ok} subsequent_delta={last_ok} cold={cold_ok} delivery={delivery_ok} handles={handles_ok}");
++        assert!(delivery_ok && cold_ok && matched && again_matched && first_ok && last_ok);
++        assert!(after.is_ok());
++        assert_eq!(widths, [1, 1, 1]);
++        assert!(replies[0].is_ok() && replies[1].is_err() && replies[2] == replies[1]);
++        assert!(replies[1]
++            .as_ref()
++            .unwrap_err()
++            .contains("injected row publication failure"));
++        assert!(
++            handles_ok,
++            "volatile lease mismatch after failed publication"
++        );
++    }
++
++    #[test]
++    fn fanout_fourth_forward_third_g1_fourth_g1() {
++        fourth_ack_boundary(false, "g1", "g1");
++    }
++
++    #[test]
++    fn fanout_fourth_forward_third_g1_fourth_g3() {
++        fourth_ack_boundary(false, "g1", "g3");
++    }
++
++    #[test]
++    fn fanout_fourth_forward_third_g2_fourth_g1() {
++        fourth_ack_boundary(false, "g2", "g1");
++    }
++
++    #[test]
++    fn fanout_fourth_forward_third_g2_fourth_g3() {
++        fourth_ack_boundary(false, "g2", "g3");
++    }
++
++    #[test]
++    fn fanout_fourth_reverse_third_g1_fourth_g1() {
++        fourth_ack_boundary(true, "g1", "g1");
++    }
++
++    #[test]
++    fn fanout_fourth_reverse_third_g1_fourth_g3() {
++        fourth_ack_boundary(true, "g1", "g3");
++    }
++
++    #[test]
++    fn fanout_fourth_reverse_third_g2_fourth_g1() {
++        fourth_ack_boundary(true, "g2", "g1");
++    }
++
++    #[test]
++    fn fanout_fourth_reverse_third_g2_fourth_g3() {
++        fourth_ack_boundary(true, "g2", "g3");
++    }
++
+diff --git a/crates/reddb-server/src/storage/unified/store/row_publication.rs b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+--- a/crates/reddb-server/src/storage/unified/store/row_publication.rs
++++ b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+@@ -62,0 +63,2 @@
++    #[cfg(test)]
++    test_ack_flush: parking_lot::Mutex<Option<(bool, Vec<usize>)>>,
+@@ -217,0 +220,40 @@
++    // Hold leader election until all real writers are queued in the requested order.
++    #[cfg(test)]
++    pub(crate) fn test_fifo_acks<T: Send, F: FnOnce() -> T + Send>(
++        &self,
++        writers: Vec<F>,
++        fail_second: bool,
++    ) -> (Vec<T>, Vec<usize>) {
++        let queue = &self.row_publications;
++        *queue.test_ack_flush.lock() = Some((fail_second, Vec::new()));
++        let results = std::thread::scope(|scope| {
++            let mut state = queue.state.lock();
++            assert!(!state.active && state.requests.is_empty());
++            state.active = true;
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
++            let count = writers.len();
++            let mut handles = Vec::new();
++            for writer in writers {
++                handles.push(scope.spawn(writer));
++                while state.requests.len() < handles.len() && std::time::Instant::now() < deadline {
++                    queue.changed.wait_until(&mut state, deadline);
++                }
++                if state.requests.len() != handles.len() {
++                    break;
++                }
++            }
++            let observed = state.requests.len();
++            state.active = false;
++            queue.changed.notify_all();
++            drop(state);
++            let replies = handles
++                .into_iter()
++                .map(|h| h.join().unwrap())
++                .collect::<Vec<_>>();
++            assert_eq!(observed, count, "unexpected FIFO membership");
++            replies
++        });
++        let (_, widths) = queue.test_ack_flush.lock().take().unwrap();
++        (results, widths)
++    }
++
+@@ -229,0 +272,2 @@
++            #[cfg(test)]
++            if self.test_fail_deferred_wal_append.load(Ordering::Acquire) { println!("ACK_DIRECT_PATH fenced=true"); }
+@@ -401,0 +446,14 @@
++        #[cfg(test)]
++        if rows.iter().any(|row| {
++            row.inserts
++                .iter()
++                .any(|(name, _, _)| name == "red.queue.meta")
++        }) {
++            if let Some((fail, widths)) = self.row_publications.test_ack_flush.lock().as_mut() {
++                widths.push(rows.len());
++                if *fail && widths.len() == 2 {
++                    self.test_fail_deferred_wal_append
++                        .store(true, Ordering::Release);
++                }
++            }
++        }
+diff --git a/crates/reddb-server/src/runtime/primary_queue_store.rs b/crates/reddb-server/src/runtime/primary_queue_store.rs
+--- a/crates/reddb-server/src/runtime/primary_queue_store.rs
++++ b/crates/reddb-server/src/runtime/primary_queue_store.rs
+@@ -567,0 +568,5 @@
++        #[cfg(test)]
++        if queue=="fifo_acks" {
++            assert!(store.vault_publication_lock.is_owned_by_current_thread());
++            println!("ACK_RESEEDED group={group} ids={acked_msg_ids:?} fenced=true hot={}",hot.test_pending_ids(queue));
++        }
+@@ -1218,0 +1224,13 @@
++            #[cfg(test)]
++            if queue_owned=="fifo_acks" {
++                use crate::runtime::impl_queue::{row_text,row_u64};
++                let mut persisted=crate::runtime::vcs_queue::metadata_rows(store, |r| {
++                    row_text(r,"queue").as_deref()==Some("fifo_acks") &&
++                    matches!(row_text(r,"kind").as_deref(),Some("queue_acked_lc" | "queue_group_offset_lc" | "queue_pending_lc"))
++                }).unwrap().into_iter().map(|(eid,r)| (eid.raw(),row_text(&r,"group").unwrap(),row_text(&r,"kind").unwrap(),
++                    row_u64(&r,"message_id"),row_u64(&r,"committed_position"),row_u64(&r,"committed_message_id"))).collect::<Vec<_>>();
++                persisted.sort_unstable();
++                let hot=adapter.runtime.queue_hot_index();
++                let valid=hot.volatile().fanout_validate_ack_by_keys(&queue_owned,&group_owned,&ids_owned,now_unix_ns()).is_ok();
++                println!("ACK_PREPARE group={group_owned} ids={ids_owned:?} valid={valid} previous={} stored={persisted:?} hot={}", previous.len(),hot.test_pending_ids(&queue_owned));
++            }
+@@ -1236,0 +1255,7 @@
++            #[cfg(test)]
++            if queue_owned=="fifo_acks" {
++                println!("ACK_PLANNED group={group_owned} ids={ids_owned:?} inserts={:?} deletes={:?} hot={}",
++                    rows.inserts.iter().map(|(_,e,_)|e.id.raw()).collect::<Vec<_>>(),
++                    rows.deletes.iter().map(|(_,id)|id.raw()).collect::<Vec<_>>(),
++                    adapter.runtime.queue_hot_index().test_pending_ids(&queue_owned));
++            }
+@@ -1239,0 +1265,5 @@
++        #[cfg(test)]
++        if queue=="fifo_acks" && published.is_err() {
++            drop(store.vault_publication_lock.lock());
++            println!("ACK_INVALIDATE group={group} ids={message_ids:?}");
++        }
+@@ -6436,0 +6467,58 @@
++    }
++
++    #[test]
++    fn fanout_reentrant_direct_failure_preserves_delivery() {
++        let rt = boot();
++        let queue = "direct_leases";
++        rt.execute_query(
++            "CREATE QUEUE direct_leases FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++        )
++        .unwrap();
++        for group in ["g1", "g2"] {
++            rt.execute_query(&format!("QUEUE GROUP CREATE {queue} {group}"))
++                .unwrap();
++        }
++        push(&rt, queue, "one");
++        let handle = |group: &str| {
++            let rows = rt
++                .execute_query(&format!(
++                    "QUEUE READ {queue} GROUP {group} CONSUMER c COUNT 1"
++                ))
++                .unwrap();
++            let Some(Value::Text(id)) = rows.result.records[0].get("delivery_id") else {
++                panic!("handle")
++            };
++            let lease = rt
++                .queue_hot_index()
++                .volatile()
++                .fanout_resolve_delivery(queue, id.as_ref(), now_unix_ns())
++                .unwrap();
++            (id.to_string(), format!("{lease:?}"))
++        };
++        let active = handle("g1");
++        let other = handle("g2");
++        let ps = PrimaryQueueStore::new(rt.clone());
++        let storage = rt.db().store();
++        let _guard = storage.vault_publication_lock.lock();
++        storage
++            .test_fail_deferred_wal_append
++            .store(true, std::sync::atomic::Ordering::Release);
++        let err = ps
++            .ack_volatile_fanout_delivery(queue, &active.0)
++            .expect_err("injected failure");
++        assert!(err.to_string().contains("injected row publication failure"));
++        let mut live = 0;
++        for (id, earlier) in [&active, &other] {
++            let current =
++                rt.queue_hot_index()
++                    .volatile()
++                    .fanout_resolve_delivery(queue, id, now_unix_ns());
++            let identical = current
++                .as_ref()
++                .is_some_and(|v| format!("{v:?}") == *earlier);
++            println!(
++                "ACK_DIRECT id={id} original={earlier} after={current:?} identical={identical}"
++            );
++            live += usize::from(identical);
++        }
++        assert_eq!(live, 2, "direct volatile leases not preserved");
+diff --git a/crates/reddb-server/src/runtime/queue_hot_index.rs b/crates/reddb-server/src/runtime/queue_hot_index.rs
+--- a/crates/reddb-server/src/runtime/queue_hot_index.rs
++++ b/crates/reddb-server/src/runtime/queue_hot_index.rs
+@@ -654,0 +655,36 @@
++    #[cfg(test)]
++    pub(crate) fn test_pending_ids(&self, queue: &str) -> String {
++        let slot = self.slot(queue);
++        let s = slot.lock();
++        let Some(p) = s.pending.as_ref() else {
++            return "unseeded".to_owned();
++        };
++        let mut offsets = p
++            .group_offsets
++            .iter()
++            .map(|(g, o)| {
++                (
++                    g.clone(),
++                    o.watermark,
++                    o.entity_ids.iter().map(|e| e.raw()).collect::<Vec<_>>(),
++                )
++            })
++            .collect::<Vec<_>>();
++        offsets.sort_unstable();
++        let mut acks = p
++            .acked_by_group
++            .iter()
++            .flat_map(|(g, m)| {
++                m.iter().map(move |(id, v)| {
++                    (
++                        g.clone(),
++                        *id,
++                        v.iter().map(|e| e.raw()).collect::<Vec<_>>(),
++                    )
++                })
++            })
++            .collect::<Vec<_>>();
++        acks.sort_unstable();
++        format!("offsets={offsets:?} acks={acks:?}")
++    }
++
