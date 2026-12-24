@@ -74,3 +74,32 @@ fn a_variable_that_is_never_read_is_named_in_the_log() {
     let log = log_until(&folder.path().join("other.rdb"), &[], READY);
     assert!(!log.contains("has no effect"), "{log}");
 }
+
+/// B-578 and B-660: the file sets the format of the log and the backups of a
+/// new database. Later the stored values win, and the log says so.
+#[test]
+fn the_configuration_file_counts_on_the_first_start() {
+    let folder = tempfile::tempdir().expect("folder");
+    let data = folder.path().join("data.rdb");
+    let file = folder.path().join("config.json");
+    let path = file.to_str().expect("path");
+    let write = |format: &str, seconds: u64| {
+        let text = format!(
+            r#"{{"logging": {{"format": "{format}"}}, "backup": {{"interval_secs": {seconds}}}}}"#
+        );
+        std::fs::write(&file, text).expect("write the file");
+    };
+    let is_json = |log: &str| log.lines().any(|line| line.starts_with('{'));
+
+    write("json", 901);
+    let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
+    assert!(is_json(&log), "{log}");
+    assert!(!log.contains("they win"), "{log}");
+
+    write("pretty", 902);
+    let log = log_until(&data, &[("REDDB_CONFIG_FILE", path)], READY);
+    assert!(is_json(&log), "the stored format stays: {log}");
+    for text in ["they win", "`logging.format`", "`backup.interval_secs`"] {
+        assert!(log.contains(text), "{text}: {log}");
+    }
+}

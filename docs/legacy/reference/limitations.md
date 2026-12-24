@@ -155,11 +155,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In our test, all confirmed rows of the tables were in the export. `red dump` can't export
   vectors or graphs.
-- **The configuration file doesn't set most settings. If you turned on backups there, you have
-  none** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). This is the file
-  `/etc/reddb/config.json`, or the one in `REDDB_CONFIG_FILE`. At its first start, a database
-  stores its own default for most settings, and the file doesn't replace a stored value. There
-  is no error. A block named `"red"` around the settings is ignored completely.
+- **Up to v1.62.26, the configuration file doesn't set most settings. If you turned on backups
+  there, you have none.** This is the file `/etc/reddb/config.json`, or the one in
+  `REDDB_CONFIG_FILE`. At its first start, a database stores its own default for most settings,
+  and the file doesn't replace a stored value. There is no error. A block named `"red"` around
+  the settings is ignored completely, in every version.
+
+  In later versions, the file sets the values of a **new** database. A database that was
+  created before keeps its stored values, and the log names the settings of the file that
+  don't count.
 
   **Check your backups first:** look for a new `.snapshot` file in your backup store. If there
   is none, [turn on regular backups with two settings](../operations/backup.md#make-online-backups-regularly)
@@ -169,12 +173,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   |---|---|
   | `backup.enabled`, `backup.interval_secs` | `PUT /config`, then a restart, as described in the link above |
   | `durability.mode` | `REDDB_DURABILITY` |
-  | `logging.level`, `logging.format` | `--log-level` and `--log-format`, or `RUST_LOG` for the level |
+  | `logging.level`, `logging.format` | `--log-level` and `--log-format`, or `RUST_LOG` for the level. After v1.62.26, the file or `SET CONFIG` works too |
   | `slow_query.threshold_ms` | `RED_SLOW_QUERY_THRESHOLD_MS` |
-  | `storage.*`, `search.*`, `query.*`, `queue.*` | the file doesn't set them |
+  | `storage.*`, `search.*`, `query.*`, `queue.*` | `SET CONFIG` |
 
-  `SHOW CONFIG` shows the stored value. For `logging.*` and `slow_query.*`, the server doesn't
-  use that value, so check the log itself.
+  `SHOW CONFIG` shows the stored value. The server doesn't use the one of `slow_query.*`, and
+  up to v1.62.26 not the one of `logging.*` either, so check the log itself.
 - **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
   `RED_ADMIN_TOKEN` is set,** even with the right token (measured in v1.62.24). A database that
   you created with `red bootstrap` already has a policy. In this state, policies can't be

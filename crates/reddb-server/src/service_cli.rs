@@ -2171,6 +2171,10 @@ fn build_runtime_with_bootstrap(
         &runtime,
     );
     let telemetry_guard = crate::telemetry::init(merged);
+    crate::runtime::config_overlay::log_unused_settings(
+        &runtime.db().store(),
+        &crate::runtime::config_overlay::config_file_path(),
+    );
     for warning in crate::utils::ignored_variable_warnings() {
         tracing::warn!("{warning}");
     }
