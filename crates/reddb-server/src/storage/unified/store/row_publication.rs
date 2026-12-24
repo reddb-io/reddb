@@ -37,10 +37,17 @@ struct Request {
 
 type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
 
-// Preparation is read-only and runs under the publication fence. Earlier plans
-// have not mutated the store yet; a planner must account for their reservations.
-type RowPreparation =
-    Box<dyn FnOnce(&UnifiedStore, &[RowPublication]) -> Result<RowPublication, StoreError> + Send>;
+// Preparation cannot change storage. If it reserves derived cache state, register
+// its invalidation here so a later planner cannot observe a failed reservation.
+type DiscardPlan = Box<dyn FnOnce() + Send>;
+type RowPreparation = Box<
+    dyn FnOnce(
+            &UnifiedStore,
+            &[RowPublication],
+            &mut Option<DiscardPlan>,
+        ) -> Result<RowPublication, StoreError>
+        + Send,
+>;
 
 #[derive(Default)]
 struct QueueState {
@@ -129,7 +136,7 @@ impl UnifiedStore {
             return self.publish_row_group(vec![rows]);
         }
         let bytes = self.row_publication_bytes(&rows)?;
-        self.enqueue_row_preparation(Box::new(move |_, _| Ok(rows)), bytes)
+        self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes)
     }
 
     /// Prepare independent rows under the checkpoint fence and return the
@@ -141,11 +148,26 @@ impl UnifiedStore {
             + Send
             + 'static,
     ) -> Result<T, StoreError> {
+        self.prepare_rows_with_discard(move |store, previous, _| prepare(store, previous))
+    }
+
+    /// Run the registered discard under the publication fence after a failed
+    /// write or rejected plan. Successful publications drop the callback.
+    pub(crate) fn prepare_rows_with_discard<T: Send + 'static>(
+        &self,
+        prepare: impl FnOnce(
+                &UnifiedStore,
+                &[RowPublication],
+                &mut Option<DiscardPlan>,
+            ) -> Result<(RowPublication, T), StoreError>
+            + Send
+            + 'static,
+    ) -> Result<T, StoreError> {
         let output = Arc::new(parking_lot::Mutex::new(None));
         let prepared_output = Arc::clone(&output);
         self.enqueue_row_preparation(
-            Box::new(move |store, previous| {
-                let (rows, value) = prepare(store, previous)?;
+            Box::new(move |store, previous, discard| {
+                let (rows, value) = prepare(store, previous, discard)?;
                 *prepared_output.lock() = Some(value);
                 Ok(rows)
             }),
@@ -227,7 +249,13 @@ impl UnifiedStore {
             || self.vault_publication_lock.is_owned_by_current_thread()
         {
             let _publication = self.vault_publication_lock.lock();
-            return self.publish_row_group(vec![prepare(self, &[])?]);
+            let mut discard = None;
+            let result = prepare(self, &[], &mut discard)
+                .and_then(|rows| self.publish_row_group(vec![rows]));
+            if let (Err(_), Some(discard)) = (&result, discard) {
+                discard();
+            }
+            return result;
         }
         let result = Arc::new(parking_lot::Mutex::new(None));
         let queue = &self.row_publications;
@@ -346,56 +374,77 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = Vec::new();
         let mut results = Vec::new();
+        // Ordinary row writers do not allocate any discard callbacks.
+        let mut discards = Vec::new();
         let mut bytes = 0u64;
-        let flush = |rows: &mut Vec<RowPublication>, results: &mut Vec<PublicationResult>| {
+        let flush = |rows: &mut Vec<RowPublication>,
+                     results: &mut Vec<PublicationResult>,
+                     discards: &mut Vec<DiscardPlan>| {
             let published = self
                 .publish_row_group(std::mem::take(rows))
                 .map_err(|error| error.to_string());
+            if published.is_err() {
+                for discard in discards.drain(..) {
+                    discard();
+                }
+            } else {
+                discards.clear();
+            }
             for result in results.drain(..) {
                 *result.lock() = Some(published.clone());
             }
             published
         };
         for request in requests {
-            // Reject a bad request alone, before it joins the group.
-            let prepared = (request.prepare)(self, &rows).and_then(|prepared| {
+            let mut discard = None;
+            let prepared = (request.prepare)(self, &rows, &mut discard).and_then(|prepared| {
                 self.validate_row_publication(&prepared)?;
-                Ok(prepared)
+                let size = if request.bytes == 0 {
+                    self.row_publication_bytes(&prepared)?
+                } else {
+                    request.bytes
+                };
+                Ok((prepared, size))
             });
-            match prepared {
-                Ok(prepared) => {
-                    let prepared_bytes = if request.bytes == 0 {
-                        match self.row_publication_bytes(&prepared) {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                *request.result.lock() = Some(Err(error.to_string()));
-                                continue;
-                            }
-                        }
-                    } else {
-                        request.bytes
-                    };
-                    // Enforce the same byte budget as prebuilt requests. One
-                    // oversized request is allowed only in its own publication.
-                    if !rows.is_empty()
-                        && bytes.saturating_add(prepared_bytes)
-                            > self.config.group_commit.max_wal_bytes
-                    {
-                        if let Err(error) = flush(&mut rows, &mut results) {
-                            *request.result.lock() = Some(Err(error));
+            let (prepared, size) = match prepared {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(discard) = discard {
+                        // Finish the valid prefix before discarding a shared cache.
+                        if !rows.is_empty() {
+                            let _ = flush(&mut rows, &mut results, &mut discards);
                             bytes = 0;
-                            continue;
                         }
-                        bytes = 0;
+                        discard();
                     }
-                    bytes = bytes.saturating_add(prepared_bytes);
-                    rows.push(prepared);
-                    results.push(request.result);
+                    *request.result.lock() = Some(Err(error.to_string()));
+                    continue;
                 }
-                Err(error) => *request.result.lock() = Some(Err(error.to_string())),
+            };
+            // A single oversized request may publish alone. Its preparation
+            // already observed the preceding group, so it cannot be retried
+            // independently if that group fails.
+            if !rows.is_empty()
+                && bytes.saturating_add(size) > self.config.group_commit.max_wal_bytes
+            {
+                if let Err(error) = flush(&mut rows, &mut results, &mut discards) {
+                    if let Some(discard) = discard {
+                        discard();
+                    }
+                    *request.result.lock() = Some(Err(error));
+                    bytes = 0;
+                    continue;
+                }
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(size);
+            rows.push(prepared);
+            results.push(request.result);
+            if let Some(discard) = discard {
+                discards.push(discard);
             }
         }
-        let _ = flush(&mut rows, &mut results);
+        let _ = flush(&mut rows, &mut results, &mut discards);
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
@@ -651,7 +700,7 @@ impl UnifiedStore {
                 // Commit directly through the WAL coordinator for every mode
                 // (avoiding redundant `flush_paged_state()` rewrites in
                 // `DurabilityMode::Strict` while still strictly fsyncing the
-                // WAL batch — `B-47`).
+                // WAL batch â€” `B-47`).
                 let mode = self.effective_durability_mode();
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
@@ -744,7 +793,7 @@ mod tests {
             .store(true, Ordering::Release);
         store.publish_prepared_group(vec![
             Request {
-                prepare: Box::new(move |_, previous| {
+                prepare: Box::new(move |_, previous, _| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
                         versioned_update: None,
@@ -758,7 +807,7 @@ mod tests {
                 enqueued_at: None,
             },
             Request {
-                prepare: Box::new(|_, previous| {
+                prepare: Box::new(|_, previous, _| {
                     assert_eq!(previous.len(), 1, "earlier reservation is visible");
                     Err(StoreError::Io(std::io::Error::other("invalid request")))
                 }),
@@ -767,7 +816,7 @@ mod tests {
                 enqueued_at: None,
             },
             Request {
-                prepare: Box::new(|_, previous| {
+                prepare: Box::new(|_, previous, _| {
                     assert_eq!(previous.len(), 1, "rejected request has no plan");
                     Ok(RowPublication {
                         versioned_update: None,
@@ -805,19 +854,75 @@ mod tests {
     }
 
     #[test]
+    fn split_failure_discards_both_plans_before_preparing_the_next_request() {
+        let store = UnifiedStore::new();
+        store.create_collection("keys").expect("collection");
+        let staged = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let results: Vec<_> = (0..4)
+            .map(|_| Arc::new(parking_lot::Mutex::new(None)))
+            .collect();
+        let requests = results
+            .iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let staged = Arc::clone(&staged);
+                Request {
+                    prepare: Box::new(move |store, previous, discard| {
+                        assert!(store.vault_publication_lock.is_owned_by_current_thread());
+                        if index == 2 {
+                            // Preparing the third request forces a flush of the second.
+                            assert_eq!(previous.len(), 1);
+                            store
+                                .test_fail_deferred_wal_append
+                                .store(true, Ordering::Release);
+                        }
+                        if index == 3 {
+                            assert!(previous.is_empty());
+                            assert_eq!(*staged.lock(), [0]);
+                            assert_eq!(store.get_collection("keys").expect("keys").count(), 1);
+                        }
+                        staged.lock().push(index);
+                        *discard = Some(Box::new(move || staged.lock().retain(|&i| i != index)));
+                        Ok(RowPublication {
+                            inserts: vec![("keys".into(), row(index), None)],
+                            ..Default::default()
+                        })
+                    }),
+                    bytes: u64::MAX,
+                    result: Arc::clone(result),
+                    enqueued_at: None,
+                }
+            })
+            .collect();
+        store.publish_prepared_group(requests);
+        let replies = results
+            .iter()
+            .map(|result| result.lock().take().expect("reply"))
+            .collect::<Vec<_>>();
+        assert!(replies[0].is_ok() && replies[3].is_ok());
+        assert!(replies[1]
+            .as_ref()
+            .unwrap_err()
+            .contains("injected row publication failure"));
+        assert_eq!(replies[1], replies[2]);
+        assert_eq!(*staged.lock(), [0, 3]);
+        assert_eq!(store.get_collection("keys").expect("keys").count(), 2);
+    }
+
+    #[test]
     fn rejected_preparation_does_not_abort_valid_publications() {
         let store = UnifiedStore::new();
         let invalid = Arc::new(parking_lot::Mutex::new(None));
         let valid = Arc::new(parking_lot::Mutex::new(None));
         store.publish_prepared_group(vec![
             Request {
-                prepare: Box::new(|_, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
+                prepare: Box::new(|_, _, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
                 bytes: 0,
                 result: Arc::clone(&invalid),
                 enqueued_at: None,
             },
             Request {
-                prepare: Box::new(|_, previous| {
+                prepare: Box::new(|_, previous, _| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
                         versioned_update: None,
@@ -855,7 +960,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(key, result)| Request {
-                    prepare: Box::new(move |_, _| {
+                    prepare: Box::new(move |_, _, _| {
                         Ok(RowPublication {
                             versioned_update: None,
                             replacements: Vec::new(),
