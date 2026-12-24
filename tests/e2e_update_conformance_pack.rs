@@ -537,6 +537,14 @@ fn explicit_document_update_emits_event_and_cdc_identity() {
         r#"INSERT INTO conformance_docs DOCUMENT VALUES ({"name":"doc","score":10}) RETURNING rid"#,
     );
     let rid = uint_field(only_record(&inserted), "rid");
+    // This subscription includes both operations. Read the insert while it
+    // is the only event, so the update can be checked against the same RID.
+    let insert = read_event_payload(&rt, "conformance_doc_events");
+    assert_eq!(insert["op"].as_str(), Some("insert"));
+    assert_eq!(insert["collection"].as_str(), Some("conformance_docs"));
+    assert_eq!(insert["rid"].as_u64(), Some(rid));
+    assert_eq!(insert["kind"].as_str(), Some("document"));
+    assert_eq!(insert["after"]["score"].as_i64(), Some(10));
     let start_lsn = rt.cdc_current_lsn();
 
     exec(

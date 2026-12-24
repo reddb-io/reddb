@@ -1076,6 +1076,7 @@ impl RedDBRuntime {
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
         runtime.rehydrate_tenant_tables()?;
+        runtime.warn_about_foreign_key_tenancy();
         // Auto-index declared table PRIMARY KEY columns so O(1) point
         // lookups, unique admission, and ON CONFLICT work out of the box.
         runtime.rehydrate_primary_key_indexes();
@@ -1622,6 +1623,7 @@ impl RedDBRuntime {
                 );
         }
 
+        runtime.warn_about_event_filters();
         runtime.apply_backup_schedule();
 
         // Load EC registry from red.config and start worker

@@ -642,6 +642,9 @@ LIMIT 100
 
 `QUEUE MOVE` snapshots eligible source messages, applies the optional predicate, then removes from the source and appends to the destination as one replay operation. If the destination cannot accept the selected batch, the source remains unchanged. A `WHERE` clause requires an explicit `LIMIT`; without `WHERE`, the default limit is one message. Each committed move emits a `queue/move` audit event with source, destination, selected count, and committed count.
 
+A user with an access policy needs `queue:dlq:move` on the source queue and `queue:enqueue` on the target queue.
+The dead letter queue in `CREATE QUEUE` and `ALTER QUEUE` needs `queue:enqueue` too, and `create` if it doesn't exist yet.
+
 ## Tenancy and row policies
 
 A queue can be shared by several tenants. Name the field of the message that

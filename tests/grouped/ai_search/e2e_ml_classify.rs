@@ -169,24 +169,22 @@ fn semantic_cache_roundtrip_via_sql() {
 }
 
 #[test]
-fn embed_returns_null_without_provider_config() {
+fn embed_reports_a_missing_provider_key() {
     with_provider_process(None, check_missing_provider);
 }
 
 fn check_missing_provider() {
-    // EMBED needs `red.config` entries for a provider. With none set
-    // the scalar degrades to Null rather than panicking or crossing
-    // the network. Negative-path guard — proves the wiring reaches
-    // the runtime and fails closed.
+    // EMBED needs a provider with a key. Without one it says so, before it
+    // opens a connection.
     let rt = rt();
-    let q = rt.runtime();
-    let r = q
+    let error = rt
+        .runtime()
         .execute(ExecuteQueryInput {
             query: "SELECT EMBED('hello world', 'openai') AS emb".into(),
         })
-        .expect("call should not error");
-    let emb = r.result.records[0].get("emb").expect("emb present");
-    assert!(matches!(emb, Value::Null), "expected Null, got {emb:?}");
+        .expect_err("a missing key is an error");
+    let text = error.to_string();
+    assert!(text.contains("missing openai API key"), "{text}");
 }
 
 #[test]

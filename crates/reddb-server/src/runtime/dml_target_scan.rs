@@ -29,6 +29,7 @@ pub(super) struct DmlTargetScan<'a> {
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
+    side_values: super::side_values::SideValues,
 }
 
 /// Whether the snapshot's index fallback applies to a read of `table`. A
@@ -128,6 +129,7 @@ impl<'a> DmlTargetScan<'a> {
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
+            side_values: Default::default(),
         }
     }
 
@@ -153,6 +155,7 @@ impl<'a> DmlTargetScan<'a> {
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::TABLE
                 }),
+            side_values: Default::default(),
         }
     }
 
@@ -184,6 +187,11 @@ impl<'a> DmlTargetScan<'a> {
             .get_collection(self.table)
             .ok_or_else(|| RedDBError::NotFound(self.table.to_string()))?;
         let compiled_filter = self.compiled_filter();
+        // An index and the bounds of a segment know only what the point stores.
+        let reads_tags = self.target.is_none()
+            && self.filter.is_some_and(|filter| {
+                super::side_values::SideValues::tags_read_by(self.runtime, self.table, filter)
+            });
 
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -247,7 +255,8 @@ impl<'a> DmlTargetScan<'a> {
         let can_retry = self.filter.is_some_and(dml_filter_can_retry)
             && (compiled_filter.is_some() || matches!(self.target, Some(UpdateTarget::Documents)))
             && !super::function_budget::stored_function_active();
-        let scan_required = self.target.is_none() && self.limit.is_some()
+        let scan_required = reads_tags
+            || self.target.is_none() && self.limit.is_some()
             || snapshot
                 .as_ref()
                 .is_some_and(|ctx| snapshot_requires_index_fallback_for(ctx, self.table))
@@ -315,7 +324,8 @@ impl<'a> DmlTargetScan<'a> {
         let mut predicate_failure = None;
         if let Some(filter) = self.filter {
             let mut owned_zone_preds = Vec::new();
-            if !(matches!(self.target, Some(UpdateTarget::Documents))
+            if !(reads_tags
+                || matches!(self.target, Some(UpdateTarget::Documents))
                 || self.target.is_none() && self.limit.is_some())
             {
                 query_exec::extract_zone_predicates(filter, &mut owned_zone_preds);
@@ -949,6 +959,11 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
+    /// Whether the condition of this scan holds for one row.
+    pub(super) fn row_matches(&self, entity: &crate::storage::UnifiedEntity) -> RedDBResult<bool> {
+        self.matches_filter(entity, self.compiled_filter().as_ref())
+    }
+
     fn matches_filter(
         &self,
         entity: &crate::storage::UnifiedEntity,
@@ -958,9 +973,20 @@ impl<'a> DmlTargetScan<'a> {
             return super::having_exists::DeletePredicate {
                 filter,
                 exists: Some(plan),
+                side_values: &self.side_values,
             }
             .matches(self.runtime, self.table, entity);
         }
+        let complete;
+        let entity = match self.filter {
+            Some(filter) => {
+                complete =
+                    self.side_values
+                        .complete(self.runtime, self.table, filter, None, entity)?;
+                complete.as_ref()
+            }
+            None => entity,
+        };
         match (self.filter, compiled_filter) {
             (_, Some(compiled)) => compiled
                 .try_evaluate(entity)?

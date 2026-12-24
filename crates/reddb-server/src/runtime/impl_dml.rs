@@ -2266,7 +2266,8 @@ impl RedDBRuntime {
                                 node_links: Vec::new(),
                                 vector_links: Vec::new(),
                             };
-                            let output = self.create_document_inner(input, true)?;
+                            let output =
+                                self.create_document_inner(input, true, query.suppress_events)?;
                             if query.returning.is_some() {
                                 let fields = output
                                     .entity
@@ -3181,10 +3182,10 @@ impl RedDBRuntime {
                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
             }
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             augmented_query = augmented;
             &augmented_query
         } else {
@@ -4666,10 +4667,10 @@ impl RedDBRuntime {
             // filter from `query` via `effective_delete_filter`, which
             // respects the updated value.
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             return self.execute_delete_inner(raw_query, &augmented);
         }
         self.execute_delete_inner(raw_query, query)
@@ -4755,6 +4756,7 @@ impl RedDBRuntime {
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
+        let side_values = Default::default();
         let affected = self.delete_target_rows(
             &query.table,
             &ids_to_delete,
@@ -4764,6 +4766,7 @@ impl RedDBRuntime {
                 .map(|filter| super::having_exists::DeletePredicate {
                     filter,
                     exists: exists.as_ref(),
+                    side_values: &side_values,
                 }),
             needs_delete_events,
             query.returning.as_ref().map(|_| &mut returned),
@@ -6965,6 +6968,7 @@ mod tests {
                     vector_links: vec![],
                 },
                 true,
+                false,
             )
         };
         for binary in [false, true] {

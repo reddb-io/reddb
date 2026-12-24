@@ -42,7 +42,7 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
     table_name: Option<&str>,
     table_alias: Option<&str>,
 ) -> Result<bool, H::Error> {
-    evaluate_filter_truth(filter, &|filter| {
+    evaluate_conditions(filter, &|filter| {
         if let Some((column, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
             return match host.evaluate_expression(column)? {
                 Some(Value::Boolean(value)) => Ok(Some(value == expected)),
@@ -66,7 +66,22 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
             _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
         }
     })
-    .map(|truth| truth == Some(true))
+}
+
+/// Whether a row passes the conditions that an outer `AND` joins. They are
+/// tested in order, and the first that is not true ends the test, also when it
+/// is unknown.
+pub fn evaluate_conditions<E>(
+    filter: &Filter,
+    evaluate_leaf: &impl Fn(&Filter) -> Result<Option<bool>, E>,
+) -> Result<bool, E> {
+    match filter {
+        Filter::And(left, right) => {
+            Ok(evaluate_conditions(left, evaluate_leaf)?
+                && evaluate_conditions(right, evaluate_leaf)?)
+        }
+        _ => Ok(evaluate_filter_truth(filter, evaluate_leaf)? == Some(true)),
+    }
 }
 
 pub fn evaluate_filter_truth<E>(

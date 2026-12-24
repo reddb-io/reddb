@@ -94,9 +94,12 @@ pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
                 && else_.as_deref().is_none_or(pure_scalar_expr)
         }
         Expr::FunctionCall { name, args, .. } => {
-            PURE_SCALAR_FUNCTIONS
-                .iter()
-                .any(|pure| name.eq_ignore_ascii_case(pure))
+            (name == crate::runtime::rule_columns::FUNCTION
+                || name == crate::runtime::rule_columns::ADMITS
+                || name == crate::runtime::rule_columns::BOTH
+                || PURE_SCALAR_FUNCTIONS
+                    .iter()
+                    .any(|pure| name.eq_ignore_ascii_case(pure)))
                 && args.iter().all(pure_scalar_expr)
         }
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => false,

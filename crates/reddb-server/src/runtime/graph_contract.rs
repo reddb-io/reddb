@@ -50,6 +50,10 @@ impl RedDBRuntime {
                 "alter",
                 collection,
             )
+            .and_then(|()| {
+                let change = super::authz::privilege::Change::Extends;
+                self.check_guarded_change(&auth, "alter", &[collection], change)
+            })
             .map_err(RedDBError::Query)?;
         }
         let store = self.db().store();

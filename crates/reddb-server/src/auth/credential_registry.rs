@@ -3,8 +3,8 @@
 use super::UserId;
 use crate::api::RedDBOptions;
 use crate::storage::backend::{
-    local::local_control_record_stamp, AtomicRemoteBackend, BackendError, ConditionalPut,
-    LocalBackend,
+    local::local_control_record_stamp, AtomicRemoteBackend, BackendError, ConditionalDelete,
+    ConditionalPut, LocalBackend,
 };
 use reddb_types::encoding::hex;
 
@@ -284,6 +284,53 @@ impl CredentialRegistry {
         let grant = select(&record.grants).map(Arc::new);
         *saved = grant.clone().map(|g| (hash, g));
         Ok(grant)
+    }
+
+    /// Whether logins belong to this server alone.
+    pub(super) fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    /// End every login of `owner`. On a full disk the file cannot be written
+    /// again, but it can still be deleted.
+    pub(super) fn clear(&self, owner: &str) -> Result<(), String> {
+        let cleared = self.update(owner, |grants| {
+            let changed = !grants.is_empty();
+            grants.clear();
+            changed
+        });
+        match (cleared, self) {
+            (Ok(_), _) => Ok(()),
+            (
+                Err(error),
+                Self::Local {
+                    backend,
+                    root,
+                    cache,
+                },
+            ) => {
+                let key = format!("{root}/{owner}");
+                for _ in 0..32 {
+                    let deleted = match backend.object_version(&key) {
+                        Ok(None) => Ok(()),
+                        Ok(Some(version)) => {
+                            backend.delete_conditional(&key, ConditionalDelete::IfVersion(version))
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match deleted {
+                        Ok(()) => {
+                            cache.write().remove(owner);
+                            return Ok(());
+                        }
+                        Err(BackendError::PreconditionFailed(_)) => continue,
+                        Err(_) => return Err(error),
+                    }
+                }
+                Err(error)
+            }
+            (Err(error), _) => Err(error),
+        }
     }
 
     /// Retry only on CAS contention. The closure is pure and may run again.

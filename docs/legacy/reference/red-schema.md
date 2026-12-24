@@ -575,6 +575,7 @@ Current columns:
 | `outbox_lag_ms` | Current outbox delivery lag in milliseconds. This is `0` for the current synchronous outbox enqueue slice. |
 | `dlq_count`     | Messages currently present in `<target_queue>_outbox_dlq`. |
 | `created_at`    | Subscription catalog creation timestamp. Current metadata stores this at the source collection contract granularity. |
+| `filter_error`  | Why `where_filter` can't be tested, or `NULL`. The subscription sends no events while it has an error. |
 
 `EVENTS BACKFILL STATUS <collection>` is reserved for the backfill runtime
 slice and is not exposed by this relation yet.

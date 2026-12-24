@@ -1161,21 +1161,16 @@ fn ask_scanned_entity_allowed(
 
 pub(crate) struct AskScopeGuard {
     _snapshot: super::execution_context::CurrentSnapshotGuard,
-    prev_tenant: Option<String>,
+    _tenant: super::execution_context::SessionTenantGuard,
     prev_auth: Option<(String, crate::auth::Role)>,
     prev_principal: Option<crate::auth::UserId>,
 }
 
 impl AskScopeGuard {
     pub(crate) fn install(runtime: &RedDBRuntime, scope: &EffectiveScope) -> Self {
-        let prev_tenant = crate::runtime::impl_core::current_tenant();
         let prev_auth = crate::runtime::impl_core::current_auth_identity();
         let prev_principal = super::execution_context::current_auth_principal();
 
-        match scope.effective_scope() {
-            Some(tenant) => crate::runtime::impl_core::set_current_tenant(tenant.to_string()),
-            None => crate::runtime::impl_core::clear_current_tenant(),
-        }
         // Install the immutable credential principal as well as its SQL/RLS
         // projection. Restoring only username + role could make a later ASK
         // tool inherit an unrelated ambient principal at the deep IAM gate.
@@ -1195,7 +1190,9 @@ impl AskScopeGuard {
             _snapshot: super::execution_context::CurrentSnapshotGuard::install(
                 scope.snapshot_context(runtime),
             ),
-            prev_tenant,
+            _tenant: super::execution_context::SessionTenantGuard::install(
+                scope.effective_scope().map(str::to_string),
+            ),
             prev_auth,
             prev_principal,
         }
@@ -1204,10 +1201,6 @@ impl AskScopeGuard {
 
 impl Drop for AskScopeGuard {
     fn drop(&mut self) {
-        match self.prev_tenant.take() {
-            Some(tenant) => crate::runtime::impl_core::set_current_tenant(tenant),
-            None => crate::runtime::impl_core::clear_current_tenant(),
-        }
         crate::runtime::impl_core::clear_current_auth_identity();
         if let Some((user, role)) = self.prev_auth.take() {
             if let Some(principal) = self.prev_principal.take() {

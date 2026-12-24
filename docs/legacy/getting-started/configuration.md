@@ -335,9 +335,15 @@ permissions, key by key: under IAM the `config:write` capability, otherwise
 a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
 `secret`, `iam`, `acl`, `policy`, `replication`, `routing`, `grpc`, `redwire`,
 `logging` and `durability` namespaces (the namespace key and everything under
-it, in any case) and for `storage.time_series.max_series_per_collection`. These
-apply to every tenant, so a user of a tenant can never write them, not even as
-its admin. To choose the durability of one table, use its own option,
+it, in any case) and for `storage.time_series.max_series_per_collection`.
+
+The settings of the server apply to every tenant, so a user of a tenant can
+never write them, not even as its admin. That includes the names above and
+everything under `ask`, `cache`, `cdc`, `concurrency`, `control_events`,
+`disk_space`, `ec`, `functions`, `http`, `indexes`, `kv`, `probabilistic`,
+`query`, `queue`, `rest`, `runtime`, `schema`, `search`, `server`, `slow_query`,
+`storage`, `stream`, `system`, `timeline`, `timeseries` and `vcs`. Keep the settings of an application under a name of its
+own, such as `myapp.limit`. To choose the durability of one table, use its own option,
 `WITH (durability = '...')`. Keys must be dot-separated segments
 without spaces or `/`. HTTP writes are recorded in the control-event ledger
 with the actor, one `config.write` event per key.

@@ -271,8 +271,18 @@ fn export(
             continue;
         }
         let has_default_ttl = rt.db().collection_default_ttl_ms(collection).is_some();
+        let config = collection == "red.config";
+        let owners = if config {
+            rt.dump_owners(&mut summary.not_included)
+                .map_err(|err| format!("read collection owners: {err}"))?
+        } else {
+            Vec::new()
+        };
         let mut written = Ok(());
         rt.for_each_dump_row(collection, |entity, expiry| {
+            if config && is_owner_record(entity) {
+                return true;
+            }
             written = match &entity.data {
                 EntityData::Row(row) if is_supported(collection, contract.as_ref(), entity) => {
                     let fields = row
@@ -305,8 +315,22 @@ fn export(
         })
         .map_err(|error| format!("read '{collection}': {error}"))?;
         written?;
+        for (key, value) in owners {
+            let fields = [("key", key), ("value", value)]
+                .map(|(name, text)| (name.to_string(), encode_value(&Value::text(text), &[])));
+            summary.rows += 1;
+            let fields = fields.into_iter().collect();
+            let line = row_line(collection, contract.as_ref(), fields);
+            write_line(out, &JsonValue::Object(line))?;
+        }
     }
     Ok(())
+}
+
+/// Whether `entity` is a row that [`RedDBRuntime::dump_owners`] replaces.
+fn is_owner_record(entity: &UnifiedEntity) -> bool {
+    let key = entity.data.as_row().and_then(|row| row.get_field("key"));
+    matches!(key, Some(Value::Text(key)) if key.starts_with("collection_tenants.red.created."))
 }
 
 fn row_line(
