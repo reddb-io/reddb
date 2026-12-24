@@ -28,6 +28,17 @@ pub struct RecoveryResult {
     pub records_applied: u64,
     pub recovered_to_lsn: u64,
     pub recovered_to_time: u64,
+    /// Why nobody can say that the restored database is complete. `None`: it is.
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Completeness {
+    Complete,
+    /// The backup doesn't say how far it goes.
+    Unknown(String),
+    /// A part of the backup is gone.
+    Missing(String),
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +59,55 @@ pub struct RestorePlan {
     /// The archived segment that ends where the snapshot begins, if it is
     /// still there. It isn't replayed, but the first of `wal_segments` links to it.
     previous_wal_segment: Option<String>,
+    /// Where the last of `wal_segments` ends.
+    log_end: u64,
+    /// What the newest backup promised, or why that isn't known.
+    newest_backup: Result<reddb_file::BackupHead, String>,
+}
+
+impl RestorePlan {
+    /// Whether the chosen moment is reached, if the log was read up to `reached`
+    /// and no change after that moment was found.
+    fn completeness(&self, reached: u64) -> Completeness {
+        // A snapshot is complete for its own moment, without any log.
+        if self.target_time != 0 && self.target_time <= self.snapshot_time {
+            return Completeness::Complete;
+        }
+        let newest = match &self.newest_backup {
+            Ok(newest) => newest,
+            Err(reason) => return Completeness::Unknown(reason.clone()),
+        };
+        if newest.timeline_id != self.timeline_id {
+            return Completeness::Unknown(format!(
+                "the newest backup belongs to timeline '{}', this one to '{}'",
+                newest.timeline_id, self.timeline_id
+            ));
+        }
+        // Without a log, the position can begin again with every start of the server.
+        let has_log = newest.last_archived_lsn > 0;
+        if self.snapshot_time >= newest.snapshot_time || (has_log && reached >= newest.current_lsn)
+        {
+            return Completeness::Complete;
+        }
+        // The number can be higher than the position after a restore of the server.
+        let archived = newest.last_archived_lsn.min(newest.current_lsn);
+        if reached < archived {
+            return Completeness::Missing(format!(
+                "the log ends at position {reached}, but the backups go up to {archived}"
+            ));
+        }
+        if self.target_time == 0 || self.target_time >= newest.snapshot_time {
+            return Completeness::Missing(format!(
+                "the newest backup, `{}`, is missing",
+                newest.snapshot_key
+            ));
+        }
+        // A single server stores no log at all.
+        Completeness::Unknown(format!(
+            "the stored log ends at position {reached}, so the result can be older than the \
+             chosen time"
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +132,8 @@ pub struct PointInTimeRecovery {
     backend: Arc<dyn RemoteBackend>,
     snapshot_prefix: String,
     wal_prefix: String,
+    head_key: String,
+    allow_incomplete: bool,
 }
 
 impl PointInTimeRecovery {
@@ -80,14 +142,93 @@ impl PointInTimeRecovery {
         snapshot_prefix: impl Into<String>,
         wal_prefix: impl Into<String>,
     ) -> Self {
+        let snapshot_prefix = snapshot_prefix.into();
+        let root = reddb_file::backup_root_from_snapshot_prefix(&snapshot_prefix);
         Self {
             backend,
-            snapshot_prefix: snapshot_prefix.into(),
+            head_key: reddb_file::backup_head_key(&root),
+            snapshot_prefix,
             wal_prefix: wal_prefix.into(),
+            allow_incomplete: false,
         }
     }
 
+    /// Where the description of the newest backup is, if not next to the snapshots.
+    pub fn with_head_key(mut self, head_key: impl Into<String>) -> Self {
+        self.head_key = head_key.into();
+        self
+    }
+
+    /// Restore what is there, even if a part of the backup is missing.
+    pub fn allow_incomplete(mut self, allow: bool) -> Self {
+        self.allow_incomplete = allow;
+        self
+    }
+
+    /// The warning for a restore that ended at `reached`, or an error if a part
+    /// of the backup is missing.
+    fn check_complete(
+        &self,
+        plan: &RestorePlan,
+        reached: u64,
+    ) -> Result<Option<String>, BackendError> {
+        match plan.completeness(reached) {
+            Completeness::Complete => Ok(None),
+            Completeness::Unknown(reason) => Ok(Some(format!(
+                "nobody can say whether this restore is complete: {reason}"
+            ))),
+            Completeness::Missing(reason) if self.allow_incomplete => {
+                Ok(Some(format!("this restore is not complete: {reason}")))
+            }
+            Completeness::Missing(reason) => Err(BackendError::Internal(format!(
+                "this restore would not be complete: {reason}. Look for the missing files \
+                 first.{} To restore without them, use `red pitr-restore --allow-incomplete`, \
+                 `\"allow_incomplete\": true` in `POST /admin/restore`, or \
+                 RED_RESTORE_INCOMPLETE=true for a server that restores itself at the start",
+                self.other_log_folder(plan)
+            ))),
+        }
+    }
+
+    /// Older versions stored the log away from the backups. Another database can
+    /// have written there too, so say where it is, but don't read it unasked.
+    fn other_log_folder(&self, plan: &RestorePlan) -> String {
+        let folder = self.wal_prefix.trim_end_matches('/');
+        match &plan.newest_backup {
+            Ok(newest) if newest.wal_prefix.trim_end_matches('/') != folder => {
+                format!(" The newest backup has its log in `{}`.", newest.wal_prefix)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Whether the log goes past the chosen time. Then nothing before it is missing.
+    fn has_change_after_target(&self, plan: &RestorePlan) -> Result<bool, BackendError> {
+        if plan.target_time == 0 {
+            return Ok(false);
+        }
+        for key in plan.wal_segments.iter().rev() {
+            let (records, _) = super::archiver::load_archived_change_records_with_sha256(
+                self.backend.as_ref(),
+                key,
+            )?;
+            if records
+                .iter()
+                .any(|record| record.lsn > plan.base_lsn && record.timestamp > plan.target_time)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn plan_restore(&self, target_time: u64) -> Result<RestorePlan, BackendError> {
+        // Before the files are listed: a backup can end in between.
+        let newest_backup = match load_backup_head(self.backend.as_ref(), &self.head_key) {
+            Ok(Some(newest)) => Ok(newest),
+            Ok(None) => Err(format!("`{}` is not there", self.head_key)),
+            Err(err) => Err(err.to_string()),
+        };
         let snapshots = self.list_snapshots()?;
         let selected = snapshots
             .iter()
@@ -107,6 +248,11 @@ impl PointInTimeRecovery {
             .into_iter()
             .max_by_key(|segment| segment.lsn_end)
             .map(|segment| segment.key);
+        let log_end = needed
+            .iter()
+            .map(|segment| segment.lsn_end)
+            .max()
+            .unwrap_or(selected.base_lsn);
         let wal_segments = needed.into_iter().map(|segment| segment.key).collect();
 
         Ok(RestorePlan {
@@ -118,6 +264,8 @@ impl PointInTimeRecovery {
             target_time,
             wal_segments,
             previous_wal_segment,
+            log_end,
+            newest_backup,
             snapshot_sha256: selected.snapshot_sha256.clone(),
         })
     }
@@ -136,6 +284,12 @@ impl PointInTimeRecovery {
         plan: &RestorePlan,
         dest_path: &Path,
     ) -> Result<RecoveryResult, BackendError> {
+        // Before the download, which can replace the database of the server.
+        if let Err(missing) = self.check_complete(plan, plan.log_end) {
+            if !self.has_change_after_target(plan)? {
+                return Err(missing);
+            }
+        }
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 BackendError::Transport(format!(
@@ -199,6 +353,7 @@ impl PointInTimeRecovery {
         let mut wal_segments_replayed = 0usize;
         let mut records_applied = 0u64;
         let mut recovered_to_lsn = plan.base_lsn;
+        let mut read_to_lsn = plan.base_lsn;
         let mut recovered_to_time = plan.snapshot_time;
 
         // PLAN.md Phase 11.5 — stateful applier so restore enforces the
@@ -326,6 +481,7 @@ impl PointInTimeRecovery {
                     reached_target = true;
                     break;
                 }
+                read_to_lsn = read_to_lsn.max(record.lsn);
                 match applier.apply(&db, &record, ApplyMode::Restore) {
                     Ok(ApplyOutcome::Applied) => {
                         recovered_to_lsn = recovered_to_lsn.max(record.lsn);
@@ -353,6 +509,12 @@ impl PointInTimeRecovery {
         db.flush().map_err(|err| {
             BackendError::Internal(format!("flush restored database failed: {err}"))
         })?;
+        // A later change proves that every change before it was there.
+        let warning = if reached_target {
+            None
+        } else {
+            self.check_complete(plan, read_to_lsn)?
+        };
 
         Ok(RecoveryResult {
             snapshot_used: plan.snapshot_id,
@@ -360,6 +522,7 @@ impl PointInTimeRecovery {
             records_applied,
             recovered_to_lsn,
             recovered_to_time,
+            warning,
         })
     }
 
@@ -444,9 +607,7 @@ impl PointInTimeRecovery {
     }
 
     fn load_current_head(&self) -> Option<reddb_file::BackupHead> {
-        let root = reddb_file::backup_root_from_snapshot_prefix(&self.snapshot_prefix);
-        let head_key = reddb_file::backup_head_key(&root);
-        load_backup_head(self.backend.as_ref(), &head_key)
+        load_backup_head(self.backend.as_ref(), &self.head_key)
             .ok()
             .flatten()
     }
@@ -632,6 +793,53 @@ mod tests {
         let result = recovery.restore_to(target_time, &restore_path);
         let _ = std::fs::remove_dir_all(&temp_dir);
         result
+    }
+
+    #[test]
+    fn a_restore_knows_whether_it_is_complete() {
+        // The second of three backups at 100, 200 and 300 is restored.
+        let check = |target_time, reached, archived, current_lsn| {
+            RestorePlan {
+                timeline_id: "main".into(),
+                snapshot_key: "2-200.snapshot".into(),
+                snapshot_id: 2,
+                snapshot_time: 200,
+                base_lsn: 20,
+                target_time,
+                wal_segments: Vec::new(),
+                snapshot_sha256: None,
+                previous_wal_segment: None,
+                log_end: reached,
+                newest_backup: Ok(reddb_file::BackupHead {
+                    timeline_id: "main".into(),
+                    snapshot_key: "3-300.snapshot".into(),
+                    snapshot_id: 3,
+                    snapshot_time: 300,
+                    current_lsn,
+                    last_archived_lsn: archived,
+                    wal_prefix: "wal/".into(),
+                }),
+            }
+            .completeness(reached)
+        };
+        use Completeness::{Complete, Missing, Unknown};
+        for target_time in [0, 250, 300, 400] {
+            assert_eq!(check(target_time, 30, 30, 30), Complete);
+            assert!(matches!(check(target_time, 20, 30, 30), Missing(_)));
+        }
+        // The log ends before the newest backup.
+        assert!(matches!(check(0, 25, 25, 30), Missing(_)));
+        assert!(matches!(check(250, 25, 25, 30), Unknown(_)));
+        // The moment of the backup itself needs no log.
+        assert_eq!(check(200, 20, 30, 30), Complete);
+        // A single server stores no log.
+        assert!(matches!(check(0, 20, 0, 30), Missing(_)));
+        assert!(matches!(check(400, 20, 0, 30), Missing(_)));
+        assert!(matches!(check(250, 20, 0, 30), Unknown(_)));
+        // It was started again before the third backup.
+        assert!(matches!(check(0, 20, 0, 5), Missing(_)));
+        // The positions began again after a restore of the server.
+        assert_eq!(check(0, 30, 90, 30), Complete);
     }
 
     #[test]
