@@ -354,6 +354,9 @@ fn a_view_does_not_give_the_columns_it_leaves_out() {
             "SELECT s.id, hidden AS x FROM s JOIN {} y ON s.id = y.n",
             "SELECT s.id FROM s JOIN {} y ON s.id = y.n WHERE y.hidden LIKE 'h%'",
             "SELECT s2.x FROM s2 JOIN {} y ON s2.x = y.hidden",
+            "SELECT s.id, base.hidden AS x FROM s JOIN {} y ON s.id = y.n",
+            "SELECT s.id FROM s JOIN {} y ON s.id = y.n WHERE base.hidden LIKE 'h%'",
+            "SELECT s2.x FROM s2 JOIN {} y ON s2.x = base.hidden",
             "SELECT * FROM s JOIN {} y ON s.id = y.n",
         ] {
             let sql = select.replace("{}", &format!("v_{name}"));
