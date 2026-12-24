@@ -8724,6 +8724,28 @@ mod parallel_group_by_tests {
         })
     }
 
+    /// A change of any schema gives the queries a new key. The projection of
+    /// the old one must not stay in memory.
+    #[test]
+    fn a_new_schema_replaces_the_cached_projections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("new-schema.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 5_000);
+        rt.checkpoint().unwrap();
+        let mut answers = Vec::new();
+        for turn in 0..3 {
+            run_sql(&rt, &format!("CREATE TABLE other_{turn} (id INT)"));
+            for _ in 0..3 {
+                answers.push(count_and_sum(&rt, LARGE_AMOUNTS));
+            }
+            let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+            assert_eq!(stats.cached_entries, 1, "turn {turn}: {stats:?}");
+        }
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+    }
+
     /// A change that comes while a query repairs the cache is hidden from that
     /// query, and the next one shows it.
     #[test]
@@ -8845,7 +8867,8 @@ mod parallel_group_by_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cache-beside-writers.rdb");
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-        seed_filtered_group_by(&rt, 12_000);
+        // Few rows: a transaction reads the whole table for each statement.
+        seed_filtered_group_by(&rt, 2_000);
         // Pairs of the same group: one of the two always has 100, the other 0.
         run_sql(&rt, "UPDATE sales SET grp = 1, amount = 100 WHERE id < 100");
         run_sql(
@@ -8854,7 +8877,7 @@ mod parallel_group_by_tests {
         );
         rt.checkpoint().unwrap();
         // Rows that are only in memory.
-        for start in (12_000..14_000).step_by(500) {
+        for start in (12_000..13_000).step_by(500) {
             let values: Vec<String> = (start..start + 500)
                 .map(|id| format!("({id}, {}, 50, 1, 'n1')", id % 13))
                 .collect();
@@ -8947,7 +8970,7 @@ mod parallel_group_by_tests {
                         format!(
                             "INSERT INTO sales (id, grp, amount, other, name) \
                              VALUES ({}, 1, 50, 1, 'n1')",
-                            old + 2_000
+                            old + 1_000
                         ),
                     ]
                 },
@@ -8966,17 +8989,18 @@ mod parallel_group_by_tests {
                         .expect("sales")
                         .force_seal()
                         .expect("seal");
-                    if turn % 5 == 0 {
+                    // `VACUUM` stops writers while it builds the indexes again.
+                    if turn % 40 == 0 {
                         run_sql(&rt, "VACUUM sales");
                     }
-                    if turn % 50 == 0 {
+                    if turn % 40 == 20 {
                         rt.checkpoint().unwrap();
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
             })
         };
-        let ends = Instant::now() + Duration::from_secs(5);
+        let ends = Instant::now() + Duration::from_secs(6);
         let readers: Vec<_> = (0..3)
             .map(|reader| {
                 let rt = rt.clone();

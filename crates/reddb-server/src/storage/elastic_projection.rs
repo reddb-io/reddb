@@ -1345,9 +1345,17 @@ impl ElasticSqlProjectionCache {
         key: SqlProjectionKey,
         generation: Arc<SqlProjectionGeneration>,
     ) -> Option<Arc<SqlProjectionGeneration>> {
-        let mut evicted_overflow = None;
+        let mut evicted = Vec::new();
         let replaced = {
             let mut state = self.state.lock();
+            // No query asks for an older schema of this table any more.
+            state.entries.retain(|old, entry| {
+                let stale = old.manager_addr == key.manager_addr && old.ddl_epoch < key.ddl_epoch;
+                if stale {
+                    evicted.push(Arc::clone(&entry.generation));
+                }
+                !stale
+            });
             state.observations.remove(&key);
             state.access_clock = state.access_clock.wrapping_add(1);
             let tick = state.access_clock;
@@ -1358,7 +1366,7 @@ impl ElasticSqlProjectionCache {
                     .min_by_key(|(_, entry)| entry.last_access_tick)
                     .map(|(k, _)| k.clone())
                 {
-                    evicted_overflow = state.entries.remove(&coldest_key).map(|e| e.generation);
+                    evicted.extend(state.entries.remove(&coldest_key).map(|e| e.generation));
                 }
             }
             state
@@ -1372,8 +1380,8 @@ impl ElasticSqlProjectionCache {
                 )
                 .map(|old| old.generation)
         };
-        if let Some(evicted) = evicted_overflow {
-            self.retire_generation(evicted);
+        for generation in evicted {
+            self.retire_generation(generation);
         }
         replaced
     }
