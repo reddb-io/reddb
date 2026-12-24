@@ -3506,6 +3506,7 @@ impl UnifiedStore {
                 pass_scope,
                 &HashMap::new(),
                 true,
+                None,
             )?;
             for _ in 0..2 {
                 let has_retired = !self.retired_btrees.lock().is_empty();
