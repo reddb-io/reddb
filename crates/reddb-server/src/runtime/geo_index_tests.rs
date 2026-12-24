@@ -429,6 +429,192 @@ fn geo_statements_with_large_cells_give_the_right_points() {
     check_through_changes(3, true);
 }
 
+/// Runs `work` as another connection than the one of the test.
+fn as_connection(id: u64, work: impl FnOnce()) {
+    use crate::runtime::mvcc::{current_connection_id, set_current_connection_id};
+    let previous = current_connection_id();
+    set_current_connection_id(id);
+    work();
+    set_current_connection_id(previous);
+}
+
+/// Moves a point next to each center away and a far one there, removes a
+/// point, takes the place of one away and adds one.
+fn change_near_centers(points: &mut Points, mut write: impl FnMut(String)) {
+    let mut random = Random(23);
+    for &center in CENTERS {
+        let near: Vec<i64> = points
+            .iter()
+            .filter(|(_, (lat, lon))| haversine_km(*lat, *lon, center.0, center.1) <= 5.0)
+            .map(|(n, _)| *n)
+            .collect();
+        let [away, removed, empty, ..] = near[..] else {
+            panic!("too few points near {center:?}");
+        };
+        let far = *points
+            .iter()
+            .find(|(_, (lat, lon))| haversine_km(*lat, *lon, center.0, center.1) > 1_000.0)
+            .expect("a far point")
+            .0;
+        for (n, place) in [(away, (12.5, 77.5)), (far, random.near(center, 0.01))] {
+            write(format!(
+                "UPDATE places SET loc = {{lat: {}, lon: {}}} WHERE n = {n}",
+                number(place.0),
+                number(place.1)
+            ));
+            points.insert(n, place);
+        }
+        write(format!("DELETE FROM places WHERE n = {removed}"));
+        points.remove(&removed);
+        write(format!("UPDATE places SET loc = NULL WHERE n = {empty}"));
+        points.remove(&empty);
+        let new = points.keys().last().expect("points") + 1;
+        let (lat, lon) = random.near(center, 0.01);
+        write(format!(
+            r#"INSERT INTO places DOCUMENT VALUES ({{"n":{new},"loc":{{"lat":{},"lon":{}}}}})"#,
+            number(lat),
+            number(lon)
+        ));
+        points.insert(new, (lat, lon));
+    }
+}
+
+fn check_near_centers(runtime: &RedDBRuntime, points: &Points) {
+    for &center in CENTERS {
+        check_circle(runtime, points, center, 5.0);
+        check_nearest(runtime, points, center, 10);
+        check_areas(runtime, points, center, 0.3);
+    }
+}
+
+/// A transaction finds the rows it changed at their new place. The others find
+/// them at the old one until it commits.
+fn check_open_transaction(saved: bool) {
+    let old = points();
+    let (_directory, runtime) = places(&old, 7, saved, "");
+    let (writer, reader) = (81_101, 81_102);
+    let write = |sql: String| {
+        run(&runtime, &sql);
+    };
+    let mut new = old.clone();
+    as_connection(writer, || {
+        run(&runtime, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        change_near_centers(&mut new, write);
+        check_near_centers(&runtime, &new);
+    });
+    as_connection(reader, || check_near_centers(&runtime, &old));
+
+    // The reader changes another row. The open transaction does not see it.
+    let moved = *old
+        .iter()
+        .find(|(n, place)| {
+            new.get(n) == Some(place) && haversine_km(place.0, place.1, 0.0, 0.0) > 500.0
+        })
+        .expect("a row that did not change")
+        .0;
+    let (mut old_moved, mut both) = (old.clone(), new.clone());
+    old_moved.insert(moved, (0.001, 0.001));
+    both.insert(moved, (0.001, 0.001));
+    as_connection(reader, || {
+        write(format!(
+            "UPDATE places SET loc = {{lat: 0.001, lon: 0.001}} WHERE n = {moved}"
+        ));
+        check_near_centers(&runtime, &old_moved);
+    });
+    as_connection(writer, || {
+        check_near_centers(&runtime, &new);
+        run(&runtime, "COMMIT");
+        check_near_centers(&runtime, &both);
+    });
+    as_connection(reader, || check_near_centers(&runtime, &both));
+
+    as_connection(writer, || {
+        run(&runtime, "BEGIN");
+        change_near_centers(&mut both.clone(), write);
+        run(&runtime, "ROLLBACK");
+        check_near_centers(&runtime, &both);
+    });
+}
+
+#[test]
+fn an_open_transaction_sees_its_own_places_in_memory() {
+    check_open_transaction(false);
+}
+
+#[test]
+fn an_open_transaction_sees_its_own_places_from_disk() {
+    check_open_transaction(true);
+}
+
+/// The rows of a table are the same with the index, without it, and in a form
+/// that no index knows. Some rows have no place.
+#[test]
+fn rows_of_a_table_are_the_same_with_and_without_the_index() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&runtime, "CREATE TABLE places (n INT, loc GEOPOINT)");
+    let points = points();
+    let mut rows: Vec<String> = points
+        .iter()
+        .map(|(n, (lat, lon))| format!("({n}, '{lat},{lon}')"))
+        .collect();
+    rows.extend((0..50).map(|n| format!("({}, NULL)", 1_000_000 + n)));
+    for rows in rows.chunks(200) {
+        let rows = rows.join(", ");
+        run(
+            &runtime,
+            &format!("INSERT INTO places (n, loc) VALUES {rows}"),
+        );
+    }
+    let read = |long: bool| -> Vec<Vec<i64>> {
+        let mut answers = Vec::new();
+        for &(lat, lon) in CENTERS {
+            let distance = format!("GEO_DISTANCE(loc, {}, {})", number(lat), number(lon));
+            let distance = if long {
+                format!("({distance} + 0)")
+            } else {
+                distance
+            };
+            for test in ["<= 0.0", "<= 0.7", "< 5.0", "<= 45.0"] {
+                let sql = format!("SELECT n FROM places WHERE {distance} {test}");
+                answers.push(numbers(&runtime, &sql));
+            }
+        }
+        answers
+    };
+    let without_index = read(false);
+    for circles in without_index.chunks(4) {
+        assert!(!circles[1].is_empty() && circles[3].len() > circles[1].len());
+    }
+    run(
+        &runtime,
+        "CREATE INDEX places_loc ON places (loc) USING H3 (7)",
+    );
+    assert_eq!(read(false), without_index, "with the index");
+    assert_eq!(read(true), without_index, "a form that no index knows");
+
+    let mut inside = Vec::new();
+    as_connection(81_103, || {
+        run(&runtime, "BEGIN");
+        for sql in [
+            "UPDATE places SET loc = '48.8566,2.3522' WHERE n = 1000001",
+            "UPDATE places SET loc = NULL WHERE n = 0",
+            "INSERT INTO places (n, loc) VALUES (2000000, '65.0,-180.0')",
+            "DELETE FROM places WHERE n = 121",
+        ] {
+            run(&runtime, sql);
+        }
+        inside = read(false);
+        assert_eq!(read(true), inside, "inside the transaction");
+    });
+    assert_ne!(inside, without_index);
+    assert_eq!(read(false), without_index, "outside the transaction");
+    as_connection(81_103, || {
+        run(&runtime, "COMMIT");
+    });
+    assert_eq!(read(false), inside, "after the commit");
+}
+
 /// A table keeps its points in a column, and its counts use the index too.
 #[test]
 fn counts_of_a_table_use_the_index() {
