@@ -20,6 +20,7 @@ mod timeline;
 mod wal;
 
 pub use basebackup::*;
+pub(crate) use rebootstrap::fsync_parent_dir;
 pub use rebootstrap::*;
 pub use relay::*;
 pub use slots::*;
@@ -181,7 +182,7 @@ fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> RdbFileResult<()> {
     Ok(())
 }
 
-fn crash_inject(point: &str) {
+pub(crate) fn crash_inject(point: &str) {
     if std::env::var(PRIMARY_REPLICA_CRASH_INJECT_ENV)
         .ok()
         .as_deref()
