@@ -1164,6 +1164,53 @@ fn revoke_takes_away_only_what_it_names() {
 }
 
 #[test]
+fn with_needs_only_the_rights_to_the_tables_it_reads() {
+    let (_dir, rt, _store) = runtime_with_auth();
+    for sql in [
+        "CREATE TABLE orders (id INT)",
+        "INSERT INTO orders (id) VALUES (1), (2)",
+        "CREATE TABLE salaries (id INT)",
+        "INSERT INTO salaries (id) VALUES (7)",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    as_user("admin", Role::Admin, || {
+        rt.execute_query("GRANT SELECT ON TABLE orders TO alice")
+    })
+    .expect("grant");
+    let read = |sql: &str| as_user("alice", Role::Write, || rt.execute_query(sql));
+
+    for (sql, rows) in [
+        ("WITH q AS (SELECT id FROM orders) SELECT * FROM q", 2),
+        ("WITH q AS (SELECT id FROM orders) SELECT id FROM q", 2),
+        (
+            "WITH q AS (SELECT id FROM orders) SELECT id FROM q WHERE id = 2",
+            1,
+        ),
+        (
+            "WITH p AS (SELECT id FROM orders), q AS (SELECT id FROM p WHERE id > 1) SELECT id FROM q",
+            1,
+        ),
+    ] {
+        let seen = read(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(seen.result.records.len(), rows, "{sql}");
+    }
+    for sql in [
+        "WITH q AS (SELECT id FROM salaries) SELECT * FROM q",
+        "WITH q AS (SELECT id FROM salaries) SELECT id FROM q",
+        "WITH q AS (SELECT id FROM orders) SELECT id FROM salaries",
+        "WITH q AS (SELECT id FROM orders) SELECT id FROM q WHERE id IN (SELECT id FROM salaries)",
+        "WITH p AS (SELECT id FROM salaries), q AS (SELECT id FROM p WHERE id > 1) SELECT id FROM q",
+        "WITH q AS (SELECT id FROM orders WHERE id IN (SELECT id FROM salaries)) SELECT id FROM q",
+        // The name of the WITH is not a way to a table of that name.
+        "WITH salaries AS (SELECT id FROM salaries) SELECT id FROM salaries",
+    ] {
+        let error = read(sql).expect_err(sql).to_string();
+        assert!(error.contains("table:salaries"), "{sql}: {error}");
+    }
+}
+
+#[test]
 fn insert_column_policy_allows_named_columns_with_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.execute_query("CREATE TABLE orders (id INT, note TEXT)")
