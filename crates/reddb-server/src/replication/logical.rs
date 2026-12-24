@@ -617,6 +617,30 @@ impl std::fmt::Display for BookmarkWaitError {
 
 impl std::error::Error for BookmarkWaitError {}
 
+/// The number of one replayed row change. Without [`Self::commit`] the change
+/// is taken back.
+struct ReplayedChange {
+    manager: std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    xid: u64,
+}
+
+impl ReplayedChange {
+    /// Call it while the storage lock is still held, so that no checkpoint
+    /// meets rows that are logged and whose number is still open.
+    fn commit(self) {
+        self.manager.commit(self.xid);
+    }
+}
+
+impl Drop for ReplayedChange {
+    fn drop(&mut self) {
+        // Nothing to do after a commit.
+        if self.manager.is_active(self.xid) {
+            self.manager.rollback(self.xid);
+        }
+    }
+}
+
 /// Shared logical change applier so replica replay and PITR converge on the
 /// same semantics. Stateful (PLAN.md Phase 11.5): tracks the last applied
 /// LSN + payload hash so duplicates / older LSNs / gaps / divergences are
@@ -1263,7 +1287,7 @@ impl LogicalChangeApplier {
                                 &self.metrics,
                                 tx_xid,
                                 None,
-                                Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                                Some((runtime.as_ref(), has_idx, &mut ts_interner, &mut tx_xids)),
                             )
                             .map_err(|source| {
                                 LogicalApplyError::Apply {
@@ -1283,7 +1307,7 @@ impl LogicalChangeApplier {
                             &self.metrics,
                             None,
                             None,
-                            Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                            Some((runtime.as_ref(), has_idx, &mut ts_interner, &mut tx_xids)),
                         )
                         .map_err(|source| LogicalApplyError::Apply {
                             lsn: rec.lsn,
@@ -1520,6 +1544,7 @@ impl LogicalChangeApplier {
             Option<&crate::RedDBRuntime>,
             bool,
             &mut crate::runtime::TimeseriesBatchInterner,
+            &mut Vec<u64>,
         )>,
     ) -> RedDBResult<()> {
         if db.options().read_only {
@@ -1561,7 +1586,7 @@ impl LogicalChangeApplier {
             None
         };
         let runtime: Option<&crate::RedDBRuntime> = match &batch_ctx {
-            Some((rt, _, _)) => *rt,
+            Some((rt, _, _, _)) => *rt,
             None => owned_runtime.as_ref(),
         };
         let indexes = runtime.map(|runtime| runtime.index_store_ref());
@@ -1584,7 +1609,7 @@ impl LogicalChangeApplier {
             None
         };
         let has_indexes = match &batch_ctx {
-            Some((_, has_idx, _)) => *has_idx,
+            Some((_, has_idx, _, _)) => *has_idx,
             None => indexes.is_some_and(|idx| idx.has_any_index_for_collection(&record.collection)),
         };
         // Decode before changing either data or indexes. Collect only affected
@@ -1624,7 +1649,7 @@ impl LogicalChangeApplier {
                         "range replication requires inline time series tags".into(),
                     ));
                 }
-                point.series_id = Some(if let Some((_, _, interner)) = batch_ctx.as_mut() {
+                point.series_id = Some(if let Some((_, _, interner, _)) = batch_ctx.as_mut() {
                     interner.intern(&store, &record.collection, &point.metric, &point.tags)?
                 } else {
                     crate::runtime::intern_timeseries_series(
@@ -1642,6 +1667,28 @@ impl LogicalChangeApplier {
                 .as_ref()
                 .is_some_and(|entity| matches!(entity.kind, EntityKind::TableRow { .. }))
         });
+        // A change of a row stores a new version and ends the earlier one. Both
+        // must become visible at the same moment, or a reader that begins in
+        // between finds neither. So the change is a transaction of its own.
+        let changes_row = incoming.as_ref().is_some_and(|entity| {
+            matches!(entity.kind, EntityKind::TableRow { .. })
+                && entity.xmax == 0
+                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
+        });
+        let mut change = None;
+        let transaction_xid = match (transaction_xid, runtime) {
+            (None, Some(runtime)) if changes_row => {
+                let manager = runtime.snapshot_manager();
+                let xid = manager.begin_in(&record.collection);
+                match batch_ctx.as_mut() {
+                    // The batch commits it when all of its rows are on disk.
+                    Some((_, _, _, xids)) => xids.push(xid),
+                    None => change = Some(ReplayedChange { manager, xid }),
+                }
+                Some(xid)
+            }
+            (transaction_xid, _) => transaction_xid,
+        };
         let metadata = record
             .metadata
             .as_ref()
@@ -2121,6 +2168,9 @@ impl LogicalChangeApplier {
                 return Err(error);
             }
             observe_committed_xid();
+        }
+        if let Some(change) = change {
+            change.commit();
         }
         // Issue #1242 — only reached on successful apply (all early `return
         // Err` paths skip this). Fenced and error records never reach here.
