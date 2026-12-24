@@ -1,0 +1,28 @@
+{
+  "base": {
+    "commit": "5133f5b195ee15d577c00c6687ec31fb2448aac6",
+    "tree": "013f5b7dfd552d3305ddfd36ccfcf6a3c6225554",
+    "blobs": {
+      "crates/reddb-server/src/runtime/primary_queue_store.rs": "c7cdae115134cbe83504ad49afcc1a10df89ae9a",
+      "crates/reddb-server/src/storage/unified/store/row_publication.rs": "0916b1c1709abb0c560c24dbd42e85440aebc448",
+      "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3",
+      "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f"
+    },
+    "additions": "17e412cd5bc8cf5a82f4648bf599de0e65ab9ef9de8e03be82313c5b04bdc1ee",
+    "with_probes": "3b72137be760a1844cf6bcc0b15f59cace2a0808",
+    "patch": "b82eb9ae9216ddc8dc43312c4680c68acb4acd891b212da61d7062c3be29974b"
+  },
+  "candidate": {
+    "commit": "dc4c1a7258b4e0a01d67ceefe8e1044949ca1832",
+    "tree": "53c12d9bf3a6098b689741c761d02dc1d9819341",
+    "blobs": {
+      "crates/reddb-server/src/runtime/primary_queue_store.rs": "b40c329190abef1926eaba6b9ea6792ce7860f27",
+      "crates/reddb-server/src/storage/unified/store/row_publication.rs": "2f991c1ec35e9e5dff35c50bb3dcde7b23104923",
+      "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3",
+      "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f"
+    },
+    "additions": "17e412cd5bc8cf5a82f4648bf599de0e65ab9ef9de8e03be82313c5b04bdc1ee",
+    "with_probes": "51914ac305a758d4d3764957155ab12ea687dd2e",
+    "patch": "a7ed2a719f971408b80f7e96e75fc1272463375241f60cbf3f1359d1b69bd73f"
+  }
+}

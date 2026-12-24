@@ -1,0 +1,269 @@
+diff --git a/crates/reddb-server/src/runtime/primary_queue_store.rs b/crates/reddb-server/src/runtime/primary_queue_store.rs
+--- a/crates/reddb-server/src/runtime/primary_queue_store.rs
++++ b/crates/reddb-server/src/runtime/primary_queue_store.rs
+@@ -6539,0 +6540,254 @@
++    #[test]
++    fn fanout_strict_recovery_probe() {
++        use crate::api::DurabilityMode;
++        let dir = tempfile::tempdir().unwrap();
++        let opts = RedDBOptions::persistent(dir.path().join("strict.rdb"))
++            .with_durability_mode(DurabilityMode::Strict);
++        let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
++        let q = "strict_leases";
++        rt.execute_query(
++            "CREATE QUEUE strict_leases FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++        )
++        .unwrap();
++        for g in ["g1", "g2"] {
++            rt.execute_query(&format!("QUEUE GROUP CREATE {q} {g}"))
++                .unwrap();
++        }
++        rt.execute_query("QUEUE PUSH strict_leases BATCH ('one','two','three')")
++            .unwrap();
++        let ps = PrimaryQueueStore::new(rt.clone());
++        let read = |group: &str| {
++            let res = rt
++                .execute_query(&format!("QUEUE READ {q} GROUP {group} CONSUMER c COUNT 3"))
++                .unwrap();
++            assert_eq!(res.result.records.len(), 3);
++            res.result
++                .records
++                .iter()
++                .map(|r| {
++                    let Some(Value::Text(id)) = r.get("delivery_id") else {
++                        panic!("delivery")
++                    };
++                    rt.queue_hot_index()
++                        .volatile()
++                        .fanout_resolve_delivery(q, id.as_ref(), now_unix_ns())
++                        .unwrap()
++                })
++                .collect::<Vec<_>>()
++        };
++        let a = read("g1");
++        let b = read("g2");
++        for handles in [&a, &b] {
++            ps.ack_volatile_fanout_delivery(q, &handles[0].delivery_id)
++                .unwrap()
++                .unwrap();
++        }
++        let storage = rt.db().store();
++        assert_eq!(storage.config().durability_mode, DurabilityMode::Strict);
++        assert!(!storage.vault_publication_lock.is_owned_by_current_thread());
++        storage
++            .test_fail_deferred_wal_append
++            .store(true, std::sync::atomic::Ordering::Release);
++        let err = ps
++            .ack_volatile_fanout_delivery(q, &a[1].delivery_id)
++            .expect_err("injected failure");
++        assert!(err.to_string().contains("injected row publication failure"));
++        println!("STRICT_ERROR {err}");
++        let mut retained = 0;
++        for handles in [&a, &b] {
++            let state = ps.snapshot_fanout_group_durable_state(q, &handles[0].group);
++            assert_eq!(state.watermark.map(|r| r.1), Some(handles[0].message_id));
++            assert!(state.residual_acked_ids.is_empty());
++            for (i, lease) in handles.iter().enumerate() {
++                let live = rt.queue_hot_index().volatile().fanout_resolve_delivery(
++                    q,
++                    &lease.delivery_id,
++                    now_unix_ns(),
++                );
++                let identical = live
++                    .as_ref()
++                    .is_some_and(|x| format!("{x:?}") == format!("{lease:?}"));
++                println!("STRICT_HANDLE group={} index={i} id={} original={lease:?} after={live:?} identical={identical}",lease.group,lease.message_id);
++                if i == 0 {
++                    assert!(live.is_none());
++                } else {
++                    retained += usize::from(identical);
++                }
++            }
++        }
++        drop(storage);
++        drop(ps);
++        rt.checkpoint().unwrap();
++        drop(rt);
++        let cold = RedDBRuntime::with_options(opts).unwrap();
++        for handles in [&a, &b] {
++            let group = &handles[0].group;
++            let actual = batch_ids(&cold, q, group, 3);
++            let expected = handles[1..]
++                .iter()
++                .map(|e| format!("'{}'", e.message_id))
++                .collect::<Vec<_>>();
++            println!("STRICT_COLD group={group} actual={actual:?} expected={expected:?}");
++            assert_eq!(actual, expected);
++        }
++        println!("STRICT_RESULT retained={retained} cold=true");
++        assert_eq!(retained, 4, "strict ACK revoked live handles");
++    }
++
++    #[test]
++    fn fanout_and_generic_success_cost() {
++        use crate::api::DurabilityMode;
++        use crate::storage::unified::store::RowPublication;
++        use std::sync::Barrier;
++        fn cpu_ns() -> u64 {
++            let mut ts = libc::timespec {
++                tv_sec: 0,
++                tv_nsec: 0,
++            };
++            // SAFETY: CLOCK_PROCESS_CPUTIME_ID writes one initialized timespec.
++            assert_eq!(
++                unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
++                0
++            );
++            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
++        }
++        fn measure(workers: usize, run: impl Fn(usize) + Sync) -> (u128, u64) {
++            let ready = Barrier::new(workers + 1);
++            let start = Barrier::new(workers + 1);
++            std::thread::scope(|scope| {
++                let mut threads = Vec::new();
++                for w in 0..workers {
++                    let (run, ready, start) = (&run, &ready, &start);
++                    threads.push(scope.spawn(move || {
++                        ready.wait();
++                        start.wait();
++                        run(w);
++                    }));
++                }
++                ready.wait();
++                let ticks = cpu_ns();
++                let clock = Instant::now();
++                start.wait();
++                for t in threads {
++                    t.join().unwrap();
++                }
++                (clock.elapsed().as_nanos(), cpu_ns() - ticks)
++            })
++        }
++        let workers: usize = std::env::var("COST_WORKERS").unwrap().parse().unwrap();
++        let n: usize = std::env::var("COST_N").unwrap().parse().unwrap();
++        let kind = std::env::var("COST_KIND").unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        let opts = RedDBOptions::persistent(dir.path().join("cost.rdb"))
++            .with_durability_mode(DurabilityMode::WalDurableGrouped);
++        let rt = RedDBRuntime::with_options(opts).unwrap();
++        let store = rt.db().store();
++        assert_eq!(
++            store.config().durability_mode,
++            DurabilityMode::WalDurableGrouped
++        );
++        let (wall, cpu, syncs) = if kind == "fanout" {
++            let q = "cost_events";
++            rt.execute_query(
++                "CREATE QUEUE cost_events FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++            )
++            .unwrap();
++            let groups = (0..workers).map(|i| format!("team{i}")).collect::<Vec<_>>();
++            for g in &groups {
++                rt.execute_query(&format!("QUEUE GROUP CREATE {q} {g}"))
++                    .unwrap();
++            }
++            let warm = 64;
++            assert_eq!(n % 64, 0);
++            for first in (0..n + warm).step_by(64) {
++                let values = (first..first + 64)
++                    .map(|i| format!("'value{i}'"))
++                    .collect::<Vec<_>>()
++                    .join(",");
++                rt.execute_query(&format!("QUEUE PUSH {q} BATCH ({values})"))
++                    .unwrap();
++            }
++            let ps = PrimaryQueueStore::new(rt.clone());
++            let mut keys = Vec::new();
++            for g in &groups {
++                let mut ids = Vec::new();
++                for _ in 0..((n + warm) / 64) {
++                    let result = rt
++                        .execute_query(&format!("QUEUE READ {q} GROUP {g} CONSUMER c COUNT 64"))
++                        .unwrap();
++                    assert_eq!(result.result.records.len(), 64);
++                    for record in &result.result.records {
++                        let Some(Value::Text(id)) = record.get("message_id") else {
++                            panic!("message")
++                        };
++                        ids.push(id.parse::<u64>().unwrap());
++                    }
++                }
++                assert_eq!(
++                    ids.iter()
++                        .copied()
++                        .collect::<std::collections::HashSet<_>>()
++                        .len(),
++                    n + warm
++                );
++                for &mid in &ids[..warm] {
++                    ps.ack_volatile_fanout_batch(q, g, &[mid]).unwrap();
++                }
++                keys.push(ids);
++            }
++            assert!(keys.iter().all(|k| k == &keys[0]));
++            let before = store.wal_fsync_count();
++            let (wall, cpu) = measure(workers, |w| {
++                for &mid in &keys[w][warm..] {
++                    ps.ack_volatile_fanout_batch(q, &groups[w], &[mid]).unwrap();
++                }
++            });
++            let syncs = store.wal_fsync_count().saturating_sub(before);
++            for g in &groups {
++                let state = ps.snapshot_fanout_group_durable_state(q, g);
++                assert_eq!(state.watermark.map(|v| v.1), keys[0].last().copied());
++                assert!(state.residual_acked_ids.is_empty());
++                assert!(batch_ids(&rt, q, g, 1).is_empty());
++            }
++            (wall, cpu, syncs)
++        } else {
++            assert_eq!(kind, "rows");
++            store.create_collection("cost_rows").expect("collection");
++            let write = |key: usize| {
++                store
++                    .prepare_and_publish_rows(move |_, _| {
++                        let entity = UnifiedEntity::table_row(
++                            EntityId::new(0),
++                            "cost_rows",
++                            0,
++                            vec![Value::Integer(key as i64)],
++                        );
++                        Ok((
++                            RowPublication {
++                                inserts: vec![("cost_rows".to_string(), entity, None)],
++                                ..Default::default()
++                            },
++                            (),
++                        ))
++                    })
++                    .unwrap();
++            };
++            for i in 0..64 {
++                write(i);
++            }
++            let before = store.wal_fsync_count();
++            let (wall, cpu) = measure(workers, |w| {
++                for i in 0..n {
++                    write(64 + w * n + i);
++                }
++            });
++            let syncs = store.wal_fsync_count().saturating_sub(before);
++            assert_eq!(
++                store.get_collection("cost_rows").unwrap().count() as usize,
++                64 + workers * n
++            );
++            (wall, cpu, syncs)
++        };
++        println!("COST_RESULT kind={kind} workers={workers} ops={} wall_ns={wall} cpu_ns={cpu} syncs={syncs} verified=true",workers*n);
++    }
++
+diff --git a/crates/reddb-server/src/storage/unified/store/row_publication.rs b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+--- a/crates/reddb-server/src/storage/unified/store/row_publication.rs
++++ b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+@@ -250,0 +251,7 @@
++            #[cfg(test)]
++            if self.test_fail_deferred_wal_append.load(Ordering::Acquire) {
++                let held = self.vault_publication_lock.is_owned_by_current_thread();
++                let backed = self.commit.is_some() || self.config.embedded_wal_path.is_some();
++                println!("STRICT_BRANCH mode={:?} caller_held={held} backed={backed}", self.config.durability_mode);
++                assert!(!held && backed && self.config.durability_mode == DurabilityMode::Strict);
++            }
