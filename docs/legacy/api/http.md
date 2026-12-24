@@ -95,6 +95,19 @@ A resource such as `"reports":{"cache_namespace":"daily_reports"}` exposes `PUT`
 
 The HTTP listener handles connections asynchronously. It admits requests up to its configured limits and dispatches synchronous database work to a worker pool. Collection REST shares this listener and the database runtime.
 
+### Long statements
+
+A request that takes longer than 30 seconds gets `503` with
+`"error_code": "handler_deadline_exceeded"`. **A write can still finish after that.** In our
+tests, `INSERT` and `DELETE` finished and an `UPDATE` changed nothing.
+
+1. **Don't repeat the write.** Otherwise rows can be stored twice.
+2. Read the affected rows until the result no longer changes.
+3. Repeat only what is missing.
+
+Better, avoid it: write [at most 10,000 rows at once](../query/insert.md#large-imports), or start
+the server with a longer limit, for example `--http-handler-timeout-ms 600000`.
+
 ## Result Caching
 
 The engine's result cache defaults to a 30-second TTL and 1,000 entries, configured through `runtime.result_cache.ttl_seconds` and `runtime.result_cache.capacity_entries`. Collection GETs can reuse eligible reads when `rest.cache.enabled` is true. Writes to a participating table invalidate its cached reads. Collection responses carry `Cache-Control: no-store` for browsers and proxies, including when the server reports an internal cache hit.
@@ -103,7 +116,10 @@ The engine's result cache defaults to a 30-second TTL and 1,000 entries, configu
 
 | Method | Path | Description |
 |:-------|:-----|:------------|
-| `GET` | `/health` | Health check |
+| `GET` | `/health` | Health with details. `503` when degraded |
+| `GET` | `/health/live` | Does the process answer? For restarts |
+| `GET` | `/health/ready` | Can the server take requests? For traffic |
+| `GET` | `/health/startup` | Has the start finished? |
 | `GET` | `/ready` | Readiness probe |
 | `GET` | `/ready/query` | Query readiness |
 | `GET` | `/ready/write` | Write readiness |
@@ -1194,6 +1210,8 @@ curl -X POST http://127.0.0.1:5000/graph/jobs \
 | `POST` | `/tick` | Run maintenance/reclaim tick (maintenance, retention, checkpoint) |
 | `POST` | `/retention/apply` | Apply retention policy |
 | `POST` | `/checkpoint` | Force WAL checkpoint |
+
+Call `/checkpoint`, `/snapshot`, `/export`, and `/tick` with `checkpoint`, while no updates are running.
 
 ## Auth
 

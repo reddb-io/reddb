@@ -164,8 +164,11 @@ operation.
 ## JavaScript example
 
 ```javascript
+import { hostname } from 'node:os'
+
+const host = hostname().replace(/[^A-Za-z0-9_]/g, '_')
 const worker = db.queue('emails').consumer({
-  consumer: `mailer-${process.env.HOSTNAME}`,
+  consumer: `mailer_${host}_${process.pid}`,
   group: 'mailers',
   waitMs: 30_000,
   retryDelay: '5s',
@@ -188,6 +191,9 @@ process.once('SIGTERM', async () => {
   await db.close()
 })
 ```
+
+In JavaScript, a consumer name can have letters, digits and `_`. For `concurrency` above 1, connect
+the client with `http://` or `https://`: a `red://` connection handles one request at a time.
 
 Create the queue and consumer group before starting application workers. See
 the [queue quickstart](../getting-started/quickstart-queue.md) for the server

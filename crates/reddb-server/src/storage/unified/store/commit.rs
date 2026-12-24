@@ -2101,10 +2101,7 @@ impl StoreCommitCoordinator {
         }
         let lane = self.primary();
         let _epoch = lane.queue.epoch.read();
-        if matches!(
-            record,
-            WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
-        ) {
+        if matches!(record, WalRecord::ProbabilisticDelta { .. }) {
             self.runtime_wal_state.store(2, Ordering::Release);
         }
         let blob = record.encode();
@@ -5352,29 +5349,6 @@ impl UnifiedStore {
             guard.commit();
         }
         Ok(())
-    }
-
-    /// Emit a [`WalRecord::VectorInsert`] for a `vector.turbo`
-    /// collection (issue #693). Returns `Ok(())` when no commit
-    /// coordinator is configured (in-memory mode) so callers don't
-    /// have to special-case the missing WAL — the in-memory index
-    /// update remains durable enough for in-memory runtimes by
-    /// construction.
-    pub(crate) fn append_vector_insert_record(
-        &self,
-        collection: &str,
-        entity_id: u64,
-        vector: &[f32],
-    ) -> std::io::Result<()> {
-        let Some(commit) = &self.commit else {
-            return Ok(());
-        };
-        let record = WalRecord::VectorInsert {
-            collection: collection.to_string(),
-            entity_id,
-            vector: vector.to_vec(),
-        };
-        commit.append_single_record(record)
     }
 
     pub(crate) fn append_probabilistic_delta_record(
@@ -11202,7 +11176,8 @@ mod bounded_wal_replay_tests {
         let mut opts = crate::RedDBOptions::persistent(&db_path);
         opts.durability_mode = DurabilityMode::WalDurableGrouped;
         opts.wal_lanes = Some(4);
-        let rt = Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
+        let mut rt =
+            Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
 
         let tables = ["b106_orders", "b106_payments", "b106_ledger", "b106_events"];
         const SEED_ROWS: i64 = 16;
@@ -11285,6 +11260,11 @@ mod bounded_wal_replay_tests {
             ckpt_runs.load(Ordering::Relaxed) >= 1,
             "expected at least one concurrent checkpoint during multi-collection writes"
         );
+        // The background cleanup of old versions writes to the WAL as well, also
+        // between the last checkpoint and the drop.
+        Arc::get_mut(&mut rt)
+            .expect("no thread uses the runtime any more")
+            .stop_background_tasks_for_test();
         rt.flush().expect("final checkpoint");
         drop(rt);
 

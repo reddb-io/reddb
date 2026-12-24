@@ -3,6 +3,7 @@
 <h2 id="lifecycle">Cold start and shutdown</h2>
 <p>On cold start, a writer restores the published generation and eligible WAL from the configured backend. With a required writer lease, the backend must support conditional writes. That lets an instance claim the writer role and fences a stale instance from publishing over a newer generation. Readiness includes the ability to serve the intended work after recovery.</p>
 <p>During graceful shutdown the configured writer can flush and publish pending state before releasing its lease. An abrupt termination follows the recovery path; recovery depends on what reached durable storage. Local files can speed up a warm start. Give a successor the <strong data-emphasis="underline">same remote database key</strong> to recover its predecessor’s data.</p>
+<p><code>POST /admin/shutdown</code> leaves the process running on purpose. Only a stop signal, such as <code>docker stop</code>, ends the process. Stop your applications first: the server still accepts writes until its process ends.</p>
 <h2 id="cold-start">Try a cold start locally</h2>
 <p>This POSIX shell exercise uses the filesystem backend to simulate remote storage. The named volume retains the backend under <code>/data/red</code>. Each container gets a fresh working file under <code>/tmp</code>. Wait for the <strong data-emphasis="underline">first writer to stop</strong> before starting its replacement.</p>
 <pre><code class="language-bash">docker pull ghcr.io/reddb-io/reddb:latest

@@ -131,6 +131,17 @@ fn select_policy(
         .map(|policy| super::masking::keep_row_policy(table, policy)))
 }
 
+/// The same for a read that runs without a nested statement. `None` too when a
+/// policy has a subquery, which such a read cannot test.
+pub(crate) fn plain_select_policy(
+    runtime: &RedDBRuntime,
+    table: &str,
+) -> RedDBResult<Option<Filter>> {
+    let role = current_auth_identity().map(|(_, role)| role.as_str().to_string());
+    let policy = select_policy(runtime, table, role.as_deref())?;
+    Ok(policy.filter(|policy| !filter_has_subquery(policy)))
+}
+
 /// The caller's role as policies name it.
 fn policy_role() -> Option<String> {
     if super::execution_context::VisitorInsert::active() {

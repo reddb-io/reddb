@@ -7319,6 +7319,101 @@ mod tests {
     }
 
     #[test]
+    fn like_prefix_reads_the_text_index_and_rechecks_the_upper_bound() {
+        let (_directory, runtime, _options) = fixture();
+        deny_scan_table(&runtime, "ordered_rows");
+        runtime.invalidate_result_cache();
+        for (pattern, expected) in [
+            ("key-3%", vec![30, 31]),
+            // The inclusive candidate range includes key-31. LIKE excludes it.
+            ("key-30%", vec![30]),
+            ("key-32%", vec![]),
+        ] {
+            let sql =
+                format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
+            assert_eq!(ids(&runtime, &sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn like_prefix_matches_an_unindexed_column_after_edits_and_with_escapes() {
+        let (_directory, runtime, _options) = fixture();
+        runtime
+            .execute_query("CREATE TABLE plain_labels (id INTEGER, label TEXT)")
+            .unwrap();
+        for table in ["ordered_rows", "plain_labels"] {
+            for (i, label) in [r"tag\a", "tag_a", "tag%", "tag", "tah", "TAG", "tagged"]
+                .iter()
+                .enumerate()
+            {
+                runtime
+                    .execute_query_with_params(
+                        &format!("INSERT INTO {table} (id, label) VALUES ($1, $2)"),
+                        &[Value::Integer(50 + i as i64), Value::text(*label)],
+                    )
+                    .unwrap();
+            }
+            runtime
+                .execute_query(&format!(
+                    "UPDATE {table} SET label = 'tagged' WHERE id = 55"
+                ))
+                .unwrap();
+            runtime
+                .execute_query(&format!("DELETE FROM {table} WHERE id = 56"))
+                .unwrap();
+        }
+        for pattern in [r"tag\%", r"tag\_%", r"tag\%%", "tag_%", "tag%", "tagged%"] {
+            let sql = |table: &str| {
+                format!(
+                "SELECT id FROM {table} WHERE label LIKE '{pattern}' ORDER BY label DESC, id LIMIT 5"
+            )
+            };
+            let expected = ids(&runtime, &sql("plain_labels"));
+            assert_eq!(ids(&runtime, &sql("ordered_rows")), expected, "{pattern}");
+            if pattern == "tagged%" {
+                assert_eq!(expected, [55]);
+            }
+        }
+    }
+
+    #[test]
+    fn like_prefix_preserves_unicode_nulls_and_patterns_after_reopening() {
+        let (_directory, runtime, options) = fixture();
+        runtime.execute_query(
+            "INSERT INTO ordered_rows (id, label) VALUES (32, 'é'), (33, 'école'), (34, 'ê'), (35, NULL), (36, 'École'), (37, 'é%')"
+        ).expect("labels");
+        let check = |db: &RedDBRuntime| {
+            for (pattern, expected) in [
+                ("é%", vec![32, 33, 37]),
+                ("É%", vec![36]),
+                ("é_", vec![37]),
+                ("%cole", vec![33, 36]),
+                ("é%le", vec![33]),
+                ("é", vec![32]),
+            ] {
+                let sql =
+                    format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
+                assert_eq!(ids(db, &sql), expected, "{sql}");
+            }
+            assert_eq!(
+                ids(db, "SELECT id FROM ordered_rows WHERE label LIKE 'é%' ORDER BY id LIMIT 1 OFFSET 1"),
+                [33]
+            );
+            assert_eq!(
+                ids(
+                    db,
+                    r#"SELECT id FROM ordered_rows WHERE label COLLATE "C" LIKE 'é%' ORDER BY id"#
+                ),
+                [32, 33, 37]
+            );
+        };
+        check(&runtime);
+        runtime.flush().expect("checkpoint");
+        drop(runtime);
+        check(&open(&options));
+    }
+
+    #[test]
     fn paged_btree_null_family_and_numeric_coercion_keep_sql_fallback() {
         use super::*;
         let (_directory, runtime, options) = fixture();

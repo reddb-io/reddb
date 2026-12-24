@@ -6,8 +6,43 @@ pub(super) const ROW_REFERENCES_MAX: usize =
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 /// Both inline (0) and vocabulary-backed (6) table names encode a table row.
-/// Only the ID and kind are needed here. Publication compares the full image.
+const TABLE_ROW_KINDS: [u8; 2] = [0, 6];
+/// Table rows, nodes (1), edges (2) and vectors (3). Not points (4), which only
+/// a whole copy packs into blocks, and not queue messages (5), whose entries
+/// for the duplicate check are not maintained in place.
+const IN_PLACE_KINDS: [u8; 5] = [0, 1, 2, 3, 6];
+
+/// The prepared write has the original kind. Keep this in step with the
+/// on-disk tags in IN_PLACE_KINDS without changing the engine's row flag.
+fn changes_in_place(kind: &reddb_engine::storage::entity::EntityKind) -> bool {
+    use reddb_engine::storage::entity::EntityKind;
+    match kind {
+        EntityKind::TableRow { .. }
+        | EntityKind::GraphNode(_)
+        | EntityKind::GraphEdge(_)
+        | EntityKind::Vector { .. } => true,
+        EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => false,
+    }
+}
+
+/// The ID of a table row, or `None` for any other kind.
 pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let (id, kind) = id_and_kind(entity)?;
+    Ok(kind
+        .is_some_and(|kind| TABLE_ROW_KINDS.contains(&kind))
+        .then_some(id))
+}
+
+/// The ID of a record that a checkpoint may write over the published one.
+/// Only the ID and kind are needed here. Publication compares the full image.
+fn in_place_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
+    let (id, kind) = id_and_kind(entity)?;
+    Ok(kind
+        .is_some_and(|kind| IN_PLACE_KINDS.contains(&kind))
+        .then_some(id))
+}
+
+fn id_and_kind(entity: &[u8]) -> std::io::Result<(EntityId, Option<u8>)> {
     let mut position = 0;
     let id = read_varu64(entity, &mut position).map_err(|_| {
         std::io::Error::new(
@@ -15,7 +50,7 @@ pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
             "invalid checkpoint WAL entity ID",
         )
     })?;
-    Ok(matches!(entity.get(position), Some(0 | 6)).then(|| EntityId::new(id)))
+    Ok((EntityId::new(id), entity.get(position).copied()))
 }
 
 #[derive(Clone, Copy)]
@@ -34,7 +69,7 @@ pub(super) struct CheckpointWalRow {
     reference: WalRowReference,
 }
 
-/// Precomputed checkpoint proof metadata for one table row inside a flat
+/// Precomputed checkpoint proof metadata for one record inside a flat
 /// `BulkUpsertEntityRecords` WAL action (`M-15` Slice 2).
 ///
 /// `offset` is relative to byte 0 of the encoded action; `checksum` is the
@@ -78,8 +113,11 @@ impl PreparedBulkWalAction {
                 format_version,
             )?;
         let mut row_refs = Vec::with_capacity(flat_refs.len());
-        for flat in flat_refs {
-            if !flat.is_table_row {
+        // The encoder emits one span per input entity, in input order.
+        debug_assert_eq!(flat_refs.len(), entities.len());
+        for (flat, entity) in flat_refs.into_iter().zip(entities) {
+            debug_assert_eq!(flat.entity_id, entity.id);
+            if !changes_in_place(&entity.kind) {
                 continue;
             }
             let end = flat.offset + flat.length as usize;
@@ -273,7 +311,7 @@ impl CheckpointWalBatch {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
             })?;
             let entity = frame.map_or(record, |frame| frame.entity);
-            let Some(id) = table_row_id(entity)? else {
+            let Some(id) = in_place_id(entity)? else {
                 return Ok(());
             };
             let bytes = collection.len().saturating_add(192);
@@ -1801,6 +1839,103 @@ mod tests {
                 assert!(
                     err.contains("stale replacement"),
                     "unexpected oracle error: {err}"
+                );
+            }
+        }
+
+        /// The prepared and the scanned way must keep a proof for the same
+        /// kinds: every one but points and queue messages.
+        #[test]
+        fn rows_nodes_edges_and_vectors_have_a_checkpoint_proof() {
+            use reddb_engine::storage::entity::{
+                EdgeData, EntityData, EntityKind, GraphEdgeKind, GraphNodeKind, NodeData,
+                QueueMessageData, TimeSeriesData, TimeSeriesPointKind, VectorData,
+            };
+            let kinds = [
+                (
+                    EntityKind::TableRow {
+                        table: Arc::from("rows"),
+                        row_id: 1,
+                    },
+                    EntityData::Row(crate::storage::RowData::new(Vec::new())),
+                ),
+                (
+                    EntityKind::GraphNode(Box::new(GraphNodeKind {
+                        label: "a".into(),
+                        node_type: "person".into(),
+                    })),
+                    EntityData::Node(Box::new(NodeData::new())),
+                ),
+                (
+                    EntityKind::GraphEdge(Box::new(GraphEdgeKind {
+                        label: "knows".into(),
+                        from_node: "1".into(),
+                        to_node: "2".into(),
+                        weight: 1_000,
+                    })),
+                    EntityData::Edge(Box::new(EdgeData::new(1.0))),
+                ),
+                (
+                    EntityKind::Vector {
+                        collection: "points".into(),
+                    },
+                    EntityData::Vector(Box::new(VectorData::new(vec![1.0, 0.5]))),
+                ),
+                (
+                    EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+                        series: "cpu".into(),
+                        metric: "idle".into(),
+                    })),
+                    EntityData::TimeSeries(Box::new(TimeSeriesData {
+                        metric: "idle".into(),
+                        series_id: None,
+                        timestamp_ns: 7,
+                        value: 0.5,
+                        tags: Default::default(),
+                        fields: Default::default(),
+                    })),
+                ),
+                (
+                    EntityKind::QueueMessage {
+                        queue: "jobs".into(),
+                        position: 1,
+                    },
+                    EntityData::QueueMessage(Box::new(QueueMessageData {
+                        payload: reddb_types::Value::Integer(1),
+                        priority: None,
+                        enqueued_at_ns: 7,
+                        attempts: 0,
+                        max_attempts: 3,
+                        acked: false,
+                    })),
+                ),
+            ];
+            let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
+            for (id, (kind, data)) in (1u64..).zip(kinds) {
+                let copied = matches!(
+                    kind,
+                    EntityKind::QueueMessage { .. } | EntityKind::TimeSeriesPoint(_)
+                );
+                let entity = UnifiedEntity::new(EntityId::new(id), kind, data);
+                let name = entity.kind.storage_type();
+                let prepared = PreparedBulkWalAction::build(
+                    "mixed",
+                    std::slice::from_ref(&entity),
+                    format_version,
+                )
+                .expect("build");
+                let expected = if copied { vec![] } else { vec![entity.id] };
+                let ids: Vec<_> = prepared.row_refs.iter().map(|row| row.entity_id).collect();
+                assert_eq!(ids, expected, "prepared {name}");
+                let actions = [prepared.action_bytes().to_vec()];
+                let (_, batch) = CheckpointWalBatch::encode(1, &actions, 1).expect("scan");
+                let ids: Vec<_> = batch.rows.iter().map(|row| row.id).collect();
+                assert_eq!(ids, expected, "scanned {name}");
+                // Its published entries must be known to be complete too.
+                assert_eq!(
+                    super::super::super::checkpoint_cold_append::classified_row(&entity),
+                    !copied,
+                    "{name}"
                 );
             }
         }

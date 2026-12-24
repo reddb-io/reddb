@@ -17,12 +17,13 @@ docker run --rm \
 
 This server has no login. Keep `127.0.0.1:`, so that only your computer can reach it.
 
-Connect with `red connect 127.0.0.1:55055` (or POST to
-`http://127.0.0.1:5000/query`).
+Connect with `red connect 127.0.0.1:55055`. To use HTTP instead, POST one statement at a time
+to `http://127.0.0.1:5000/query` as JSON, for example `{"query":"QUEUE LEN tasks"}` after you
+create the queue. Omit the trailing `;` in HTTP requests.
 
 ## 2. Create a queue and a consumer group
 
-Failed messages retry up to three times before landing in `failed_tasks`:
+Jobs that reach the attempt limit go to the dead-letter queue, `failed_tasks`.
 
 ```sql
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3;
@@ -57,19 +58,27 @@ or it will be redelivered. Treat `delivery_id` as opaque and return it unchanged
 
 ## 5. Run an application worker
 
-Official SDKs provide a long-running worker that performs the server-side
-wait, invokes the handler, ACKs success, and NACKs failure. JavaScript example:
+The worker waits for a job, runs your handler, then acknowledges success or requests a retry
+on failure. Install `@reddb-io/client` with npm and save this example as `worker.mjs`.
+Run `node worker.mjs` to process the remaining job. You should see `Processing job-2`.
 
 ```javascript
+import { connect } from '@reddb-io/client'
+
+const db = await connect('http://127.0.0.1:5000')
 const worker = db.queue('tasks').consumer({
-  consumer: 'worker-1',
+  consumer: 'worker_1',
   group: 'workers',
   waitMs: 30_000,
   retryDelay: '5s',
   // Keep this comfortably below the queue's LOCK_DEADLINE_MS.
   leaseHeartbeatMs: 10_000,
-  async handleMessage(message, { signal }) {
-    await processJob(message.payload, { signal })
+  async handleMessage(message) {
+    console.log('Processing', message.payload)
+  },
+  // Without this function, the first failed job stops the worker.
+  onError(error, message) {
+    console.error('job failed', message?.payload, error.message)
   },
 })
 
@@ -82,10 +91,13 @@ process.once('SIGTERM', async () => {
 ```
 
 `QUEUE READ ... WAIT` is a server-side wait, not interval polling. The worker
-is sequential by default and only reads the next delivery after ACK/NACK. Run
-one worker on a dedicated connection in each pod; two pods already give two
-independent consumers. Handlers must be idempotent because delivery is at
+is sequential by default and only reads the next delivery after ACK/NACK. Give each
+worker its own connection and a distinct consumer name, such as `worker_2` for a second pod.
+Handlers must be idempotent because delivery is at
 least once.
+
+A complete example with retries is in
+[Use a RedDB Server from JavaScript](/guides/javascript-server.md#process-jobs).
 
 ## Where to go next
 

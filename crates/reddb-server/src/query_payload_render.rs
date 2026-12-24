@@ -469,7 +469,7 @@ pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
         Value::EnumValue(i) => write_i64(out, i64::from(*i)),
         Value::Port(p) => write_i64(out, i64::from(*p)),
         Value::PageRef(p) => write_exact_u64(out, u64::from(*p)),
-        Value::Float(v) if v.is_finite() => write_json_f64(out, *v),
+        Value::Float(v) if v.is_finite() => JsonValue::Number(*v).write_compact_to(out),
         Value::Float(v) => {
             let token = if v.is_nan() {
                 "NaN"
@@ -506,7 +506,7 @@ pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
                 if idx > 0 {
                     out.write_str(",")?;
                 }
-                write_json_f64(out, f64::from(*v))?;
+                JsonValue::Number(f64::from(*v)).write_compact_to(out)?;
             }
             out.write_str("]")
         }
@@ -533,15 +533,6 @@ fn write_exact_u64<W: std::fmt::Write + ?Sized>(out: &mut W, value: u64) -> std:
         out.write_str("{\"$uint\":\"")?;
         reddb_types::serde_json::write_u64(out, value)?;
         out.write_str("\"}")
-    }
-}
-
-#[inline]
-fn write_json_f64<W: std::fmt::Write + ?Sized>(out: &mut W, value: f64) -> std::fmt::Result {
-    if value.fract() == 0.0 {
-        reddb_types::serde_json::write_i64(out, value as i64)
-    } else {
-        write!(out, "{value}")
     }
 }
 
@@ -673,4 +664,26 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
     }
     out.write_str("]}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_numbers_keep_their_value() {
+        for (number, text) in [
+            (1e20, "100000000000000000000"),
+            (-1e20, "-100000000000000000000"),
+            (9_223_372_036_854_775_808.0, "9223372036854775808"),
+            (3.0, "3"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ] {
+            let value = Value::Float(number);
+            let mut out = String::new();
+            write_storage_value_json(&mut out, &value).expect("write");
+            assert_eq!(out, text);
+            assert_eq!(out, storage_value_to_json(&value).to_string_compact());
+        }
+    }
 }

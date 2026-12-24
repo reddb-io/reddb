@@ -7,7 +7,7 @@ use super::histogram::{Bucket, ColumnValue, Histogram, MostCommonValues};
 use crate::api::CatalogSnapshot;
 use crate::storage::unified::entity::{EntityId, RowData};
 use crate::storage::UnifiedStore;
-use crate::storage::{EntityData, EntityKind, UnifiedEntity};
+use crate::storage::{EntityData, EntityKind, StoreError, UnifiedEntity};
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
 pub(crate) const STATS_COLLECTION: &str = "red.query.stats_catalog";
@@ -17,6 +17,9 @@ const DEFAULT_BUCKETS: usize = 100;
 const DEFAULT_MCV_SIZE: usize = 100;
 const MAX_STAT_VALUE_BYTES: usize = 4096;
 const MAX_HISTOGRAM_SAMPLE_BYTES: usize = 1024 * 1024;
+/// How many columns one read of the rows covers. Each one keeps samples, so this
+/// bounds the memory, and the number of reads stays small for wide documents.
+const COLUMNS_PER_READ: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AnalyzedColumnStats {
@@ -45,17 +48,23 @@ pub(crate) struct PersistedPlannerStats {
     pub mcvs: HashMap<(String, String), MostCommonValues>,
 }
 
-pub(crate) fn analyze_collection(store: &UnifiedStore, table: &str) -> Option<AnalyzedTableStats> {
-    let manager = store.get_collection(table)?;
+/// Reads every stored row, also those that a restart left only on disk.
+pub(crate) fn analyze_collection(
+    store: &UnifiedStore,
+    table: &str,
+) -> Result<Option<AnalyzedTableStats>, StoreError> {
+    let Some(manager) = store.get_collection(table) else {
+        return Ok(None);
+    };
     if let Some(schema) = manager.column_schema() {
-        if let Some(stats) = analyze_schema_collection(table, &manager, &schema) {
-            return Some(stats);
+        if let Some(stats) = analyze_schema_collection(table, &manager, &schema)? {
+            return Ok(Some(stats));
         }
     }
     let mut row_count = 0usize;
     let mut total_bytes = 0usize;
     let mut names = BTreeSet::new();
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         row_count += 1;
         for_each_entity_field(entity, |name, value| {
             if !names.contains(name) {
@@ -64,38 +73,33 @@ pub(crate) fn analyze_collection(store: &UnifiedStore, table: &str) -> Option<An
             total_bytes = total_bytes.saturating_add(name.len() + approximate_value_size(value));
         });
         true
-    });
-    let samples = sample_indices(row_count, DEFAULT_SAMPLE_TARGET);
-    let columns = names
-        .into_iter()
-        .map(|column| {
-            analyze_column_values(&column, &samples, |visit| {
-                manager.for_each_entity(|entity| {
-                    let value = match &entity.data {
-                        EntityData::Row(row) => row.get_field(&column),
-                        EntityData::Node(node) => node.properties.get(&column),
-                        _ => None,
-                    };
-                    visit(value);
-                    true
-                });
-            })
-        })
-        .collect();
-    Some(AnalyzedTableStats {
+    })?;
+    let names: Vec<String> = names.into_iter().collect();
+    let columns = analyze_columns(&manager, &names, row_count, |entity, names, observe| {
+        for (index, name) in names.iter().enumerate() {
+            let value = match &entity.data {
+                EntityData::Row(row) => row.get_field(name),
+                EntityData::Node(node) => node.properties.get(name),
+                _ => None,
+            };
+            observe(index, value);
+        }
+        true
+    })?;
+    Ok(Some(AnalyzedTableStats {
         table: table.to_string(),
         row_count: row_count as u64,
         avg_row_size: total_bytes.checked_div(row_count).unwrap_or(0) as u64,
         page_count: (row_count as u64 / DEFAULT_ROWS_PER_PAGE).max(1),
         columns,
-    })
+    }))
 }
 
 fn analyze_schema_collection(
     table: &str,
     manager: &reddb_engine::storage::manager::SegmentManager,
     schema: &Arc<Vec<String>>,
-) -> Option<AnalyzedTableStats> {
+) -> Result<Option<AnalyzedTableStats>, StoreError> {
     let expected_rows = manager.count();
     let sample_all = expected_rows <= DEFAULT_SAMPLE_TARGET;
     let samples = if sample_all {
@@ -112,7 +116,7 @@ fn analyze_schema_collection(
     let mut total_bytes = 0usize;
     let mut sample_pos = 0usize;
     let mut homogeneous = true;
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::Row(row) = &entity.data else {
             homogeneous = false;
             return false;
@@ -141,29 +145,29 @@ fn analyze_schema_collection(
             analyzer.observe(Some(value), sampled);
         }
         true
-    });
+    })?;
     if !homogeneous {
-        return None;
+        return Ok(None);
     }
     if row_count == 0 {
-        return Some(AnalyzedTableStats {
+        return Ok(Some(AnalyzedTableStats {
             table: table.to_string(),
             row_count: 0,
             avg_row_size: 0,
             page_count: 1,
             columns: Vec::new(),
-        });
+        }));
     }
     let mut columns: Vec<AnalyzedColumnStats> =
         analyzers.into_iter().map(ColumnAnalyzer::finish).collect();
     columns.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    Some(AnalyzedTableStats {
+    Ok(Some(AnalyzedTableStats {
         table: table.to_string(),
         row_count: row_count as u64,
         avg_row_size: total_bytes.checked_div(row_count).unwrap_or(0) as u64,
         page_count: (row_count as u64 / DEFAULT_ROWS_PER_PAGE).max(1),
         columns,
-    })
+    }))
 }
 
 pub(crate) fn analyze_entity_fields(
@@ -316,15 +320,15 @@ pub(crate) fn load_persisted_stats(
         return loaded;
     };
 
-    for entity in manager.query_all(|_| true) {
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
         let Some(row) = entity.data.as_row() else {
-            continue;
+            return true;
         };
         let Some(kind) = text_field(row, "kind") else {
-            continue;
+            return true;
         };
         let Some(table_name) = text_field(row, "table") else {
-            continue;
+            return true;
         };
         match kind {
             "table" => {
@@ -336,12 +340,15 @@ pub(crate) fn load_persisted_stats(
             }
             "column" => {
                 let Some(column_name) = text_field(row, "column") else {
-                    continue;
+                    return true;
                 };
                 let min_value = row.get_field("min_value").and_then(non_null_value);
                 let max_value = row.get_field("max_value").and_then(non_null_value);
 
                 let entry = loaded.tables.entry(table_name.to_string()).or_default();
+                // An `ANALYZE` after a restart used to add a second set of
+                // entries. The newest one counts.
+                entry.columns.retain(|column| column.name != column_name);
                 entry.columns.push(ColumnStats {
                     name: column_name.to_string(),
                     distinct_count: u64_field(row, "distinct_count").unwrap_or(0),
@@ -370,6 +377,10 @@ pub(crate) fn load_persisted_stats(
             }
             _ => {}
         }
+        true
+    });
+    if let Err(error) = read {
+        tracing::warn!(%error, "stored table statistics cannot be read");
     }
 
     loaded
@@ -387,16 +398,36 @@ fn analyze_column(
     })
 }
 
-pub(crate) fn analyze_column_scan(
-    column: &str,
+/// Reads the rows once for every [`COLUMNS_PER_READ`] of the `names`. `visit`
+/// gets a row and some of the names, and reports the value of each one by its
+/// position. It returns false for an entity that is not a row.
+pub(crate) fn analyze_columns(
+    manager: &reddb_engine::storage::manager::SegmentManager,
+    names: &[String],
     row_count: usize,
-    scan: impl FnOnce(&mut dyn FnMut(Option<&Value>)),
-) -> AnalyzedColumnStats {
-    analyze_column_values(
-        column,
-        &sample_indices(row_count, DEFAULT_SAMPLE_TARGET),
-        scan,
-    )
+    mut visit: impl FnMut(&UnifiedEntity, &[String], &mut dyn FnMut(usize, Option<&Value>)) -> bool,
+) -> Result<Vec<AnalyzedColumnStats>, StoreError> {
+    let samples = sample_indices(row_count, DEFAULT_SAMPLE_TARGET);
+    let mut columns = Vec::with_capacity(names.len());
+    for names in names.chunks(COLUMNS_PER_READ) {
+        let mut analyzers: Vec<ColumnAnalyzer> =
+            names.iter().map(|name| ColumnAnalyzer::new(name)).collect();
+        let mut row = 0usize;
+        let mut sample_pos = 0usize;
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let sampled = samples.get(sample_pos) == Some(&row);
+            let is_row = visit(entity, names, &mut |index, value| {
+                analyzers[index].observe(value, sampled)
+            });
+            if is_row {
+                row += 1;
+                sample_pos += usize::from(sampled);
+            }
+            true
+        })?;
+        columns.extend(analyzers.into_iter().map(ColumnAnalyzer::finish));
+    }
+    Ok(columns)
 }
 
 struct ColumnAnalyzer {
@@ -713,7 +744,7 @@ fn persisted_table_stats_match(store: &UnifiedStore, stats: &AnalyzedTableStats)
     let mut table_rows = 0usize;
     let mut matched_cols = 0usize;
     let mut all_match = true;
-    manager.for_each_entity(|entity| {
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -795,20 +826,27 @@ fn persisted_table_stats_match(store: &UnifiedStore, stats: &AnalyzedTableStats)
         }
         true
     });
-    all_match && table_rows == 1 && matched_cols == expected_cols.len()
+    read.is_ok() && all_match && table_rows == 1 && matched_cols == expected_cols.len()
 }
 
 fn clear_existing_table_stats(store: &UnifiedStore, table: &str) {
     let Some(manager) = store.get_collection(STATS_COLLECTION) else {
         return;
     };
-    let existing = manager.query_all(|entity| {
-        entity.data.as_row().is_some_and(|row| {
+    let mut existing = Vec::new();
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+        if entity.data.as_row().is_some_and(|row| {
             text_field(row, "table") == Some(table) && text_field(row, "kind").is_some()
-        })
+        }) {
+            existing.push(entity.id);
+        }
+        true
     });
-    for entity in existing {
-        let _ = store.delete(STATS_COLLECTION, entity.id);
+    if let Err(error) = read {
+        tracing::warn!(%error, table, "stored table statistics cannot be read");
+    }
+    for id in existing {
+        let _ = store.delete(STATS_COLLECTION, id);
     }
 }
 

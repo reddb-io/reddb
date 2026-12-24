@@ -12,7 +12,7 @@ pub(crate) fn create_row_reply(
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
     let input =
-        crate::application::entity_payload::parse_create_row_input(request.collection, &payload)
+        crate::application::entity_payload::parse_client_row_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
 
     runtime
@@ -145,33 +145,16 @@ pub(crate) fn create_kv_reply(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Status::invalid_argument("field 'key' must be a string"))?
         .to_string();
-    let value = match payload.get("value") {
-        Some(crate::serde_json::Value::String(s)) => reddb_types::Value::text(s.clone()),
-        Some(crate::serde_json::Value::Number(n)) => {
-            if n.fract().abs() < f64::EPSILON {
-                reddb_types::Value::Integer(*n as i64)
-            } else {
-                reddb_types::Value::Float(*n)
-            }
-        }
-        Some(crate::serde_json::Value::Bool(b)) => reddb_types::Value::Boolean(*b),
-        _ => reddb_types::Value::Null,
-    };
-    let tags = payload
-        .get("tags")
-        .and_then(|value| value.as_array())
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_str().map(ToOwned::to_owned))
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
+    let value = crate::application::entity_payload::parse_kv_value(&payload)
+        .map_err(entity_error_to_status)?;
+    let tags = crate::application::entity_payload::json_string_array_field(&payload, "tags")
+        .map_err(Status::invalid_argument)?;
 
     let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime.runtime);
     runtime
         .runtime
         .check_write(crate::runtime::write_gate::WriteKind::Dml)
+        .and_then(|()| runtime.runtime.check_direct_write())
         .map_err(entity_error_to_status)?;
     ops.set_with_tags(&request.collection, &key, value, None, &tags, false)
         .map(|(_, id)| EntityReply {
@@ -205,7 +188,7 @@ pub(crate) fn bulk_create_rows_fast(
     for payload_json in request.payload_json {
         let payload = parse_json_payload(&payload_json)?;
         rows.push(
-            crate::application::entity_payload::parse_create_row_input(
+            crate::application::entity_payload::parse_client_row_input(
                 collection.clone(),
                 &payload,
             )

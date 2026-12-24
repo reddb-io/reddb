@@ -1553,6 +1553,9 @@ impl RedDBRuntime {
                         },
                     ) {
                         Ok(Some((mut pending, actions))) => {
+                            if let Some(update) = &item.autocommit_update {
+                                self.snapshot_manager().note_logged(update.xid);
+                            }
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
@@ -1585,6 +1588,11 @@ impl RedDBRuntime {
                                 }
                                 return Err(crate::RedDBError::Internal(error.to_string()));
                             }
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                collection,
+                                crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                            );
                             if let Some(update) = &item.autocommit_update {
                                 crate::runtime::mvcc_lifecycle::publish_autocommit_update(
                                     self, item, update,
@@ -1721,6 +1729,8 @@ impl RedDBRuntime {
             store
                 .context_index()
                 .index_entity(&applied.collection, &applied.entity);
+            self.db()
+                .refresh_turbo_vector(&applied.collection, &applied.entity);
         }
         // Secondary-index maintenance for SQL UPDATE / JSON-Patch flows.
         // Skip when pre_mutation_fields is empty (entity wasn't a row, or
@@ -2299,6 +2309,10 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 }
 
 impl RuntimeEntityPort for RedDBRuntime {
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        RedDBRuntime::check_direct_write(self)
+    }
+
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(
@@ -2628,11 +2642,10 @@ impl RuntimeEntityPort for RedDBRuntime {
                 _ => None,
             };
             refresh_context_index(&db, &input.collection, id)?;
-            // Issue #693 — vector.turbo write path. Order matters and
-            // matches the write sequence the next slice (#673) will
-            // attach kill-points to: WAL append → in-memory index update
-            // → TurboExtent append. The legacy `vector` path is the
-            // `None` branch and is untouched.
+            // The entity is in the WAL already, with its dense vector, and the
+            // index is rebuilt from the entities after a restart. So the index
+            // needs no WAL record of its own: it cost one more disk wait for
+            // each vector, also inside a transaction.
             let turbo = db.turbo_state(&input.collection);
             let dense_for_turbo = dense_for_turbo
                 .and_then(|dense| self.defer_turbo_insert(turbo.as_ref()?, id, dense));
@@ -2643,20 +2656,9 @@ impl RuntimeEntityPort for RedDBRuntime {
                 state.ensure_populated(&db.store(), &input.collection)?;
                 // Issue #694 — named crash boundaries for #673.
                 use crate::runtime::turbo_crash_inject::{fire, injected_io_error, InjectionPoint};
-                fire(InjectionPoint::BeforeWalFsync);
-                let wal_result = injected_io_error(InjectionPoint::BeforeWalFsync).map_or_else(
-                    || {
-                        db.store()
-                            .append_vector_insert_record(&input.collection, id.raw(), &dense)
-                    },
-                    Err,
-                );
                 fire(InjectionPoint::BeforeIndexCommit);
                 let mut index = state.index.write();
-                index.insert(id, dense.clone());
-                if let Err(error) = wal_result {
-                    return Err(error.into());
-                }
+                index.insert_slice(id, &dense);
                 // Mirror the encoded codes into the per-collection
                 // TurboExtent when one is available. The bytes are the
                 // 4-bit-packed code groups (`n_byte_groups`) plus the

@@ -3,8 +3,12 @@ use crate::application::entity::{
     CreateNodeGraphLinkInput, CreateNodeInput, CreateNodeTableLinkInput, CreateRowInput,
     CreateVectorInput,
 };
-use crate::application::ttl_payload::parse_top_level_ttl_metadata_entries;
+use crate::application::ttl_payload::{
+    parse_top_level_ttl_metadata_entries, INTERNAL_EXPIRES_AT_KEY, INTERNAL_TTL_MILLIS_KEY,
+    INTERNAL_TTL_SECONDS_KEY,
+};
 use crate::json::{Map, Value as JsonValue};
+use crate::runtime::query_request::ParamValue;
 use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
 use crate::storage::unified::MetadataValue;
 use crate::storage::EntityId;
@@ -14,11 +18,108 @@ use reddb_types::Value;
 const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 const TREE_METADATA_PREFIX: &str = "red.tree.";
 
+/// Everything that can stand beside `fields` in the payload of a row.
+const ROW_ENVELOPE_KEYS: [&str; 9] = [
+    "fields",
+    "metadata",
+    "links",
+    "ttl",
+    "ttl_ms",
+    "expires_at",
+    INTERNAL_TTL_SECONDS_KEY,
+    INTERNAL_TTL_MILLIS_KEY,
+    INTERNAL_EXPIRES_AT_KEY,
+];
+
+/// A row as the client libraries send it: `{"fields": {...}}`, or only the columns.
+///
+/// A flat row can have columns such as `ttl` or `metadata`. They stay columns, as over
+/// RedWire. An object named `fields` always holds the row.
+pub(crate) fn parse_client_row_input(
+    collection: String,
+    payload: &JsonValue,
+) -> RedDBResult<CreateRowInput> {
+    match payload.as_object() {
+        Some(row)
+            if !matches!(row.get("fields"), Some(JsonValue::Object(_)))
+                && row
+                    .keys()
+                    .any(|key| !ROW_ENVELOPE_KEYS.contains(&key.as_str())) =>
+        {
+            Ok(CreateRowInput {
+                collection,
+                fields: row_values(row)?,
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            })
+        }
+        _ => parse_create_row_input(collection, payload),
+    }
+}
+
+/// `value` of `{"key": ..., "value": ..., "tags": [...]}`. HTTP and gRPC both
+/// read it here, so they store the same.
+pub(crate) fn parse_kv_value(payload: &JsonValue) -> RedDBResult<Value> {
+    match payload.get("value") {
+        None => Ok(Value::Null),
+        // More digits than a whole number or a float can hold.
+        Some(JsonValue::Decimal(digits)) => Ok(Value::Json(digits.clone().into_bytes())),
+        Some(value) => json_to_storage_value(value),
+    }
+}
+
+pub(crate) fn json_string_array_field(
+    payload: &JsonValue,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    match payload.get(field) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("field '{field}' must be an array of strings"))
+            })
+            .collect(),
+        _ => Err(format!("field '{field}' must be an array of strings")),
+    }
+}
+
+fn row_values(row: &Map<String, JsonValue>) -> RedDBResult<Vec<(String, Value)>> {
+    row.iter()
+        .map(|(key, value)| Ok((key.clone(), row_value(value)?)))
+        .collect()
+}
+
+/// The clients write values that JSON doesn't have as `{"$int": "..."}`, `{"$bytes": "..."}`
+/// and so on.
+fn row_value(value: &JsonValue) -> RedDBResult<Value> {
+    match value {
+        JsonValue::Object(object)
+            if object.len() == 1 && object.keys().all(|key| key.starts_with('$')) =>
+        {
+            Ok(Value::from(ParamValue::decode_json_lossy(value)))
+        }
+        _ => json_to_storage_value(value),
+    }
+}
+
 pub(crate) fn parse_create_row_input(
     collection: String,
     payload: &JsonValue,
 ) -> RedDBResult<CreateRowInput> {
-    let fields = parse_required_value_map(payload, "fields", "row create payload")?;
+    let fields = payload
+        .get("fields")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| {
+            RedDBError::Query(
+                "row create payload must contain an object field named 'fields'".to_string(),
+            )
+        })
+        .and_then(row_values)?;
     let metadata = parse_metadata_entries(payload)?;
     let mut node_links = Vec::new();
     let mut vector_links = Vec::new();
@@ -213,26 +314,6 @@ fn parse_optional_value_map(
     Ok(Vec::new())
 }
 
-fn parse_required_value_map(
-    payload: &JsonValue,
-    field: &str,
-    context: &str,
-) -> RedDBResult<Vec<(String, Value)>> {
-    let object = payload
-        .get(field)
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| {
-            RedDBError::Query(format!(
-                "{context} must contain an object field named '{field}'"
-            ))
-        })?;
-    let mut out = Vec::with_capacity(object.len());
-    for (key, value) in object {
-        out.push((key.clone(), json_to_storage_value(value)?));
-    }
-    Ok(out)
-}
-
 fn parse_metadata_entries(payload: &JsonValue) -> RedDBResult<Vec<(String, MetadataValue)>> {
     let mut out = Vec::new();
     if let Some(metadata) = payload.get("metadata").and_then(JsonValue::as_object) {
@@ -403,6 +484,58 @@ mod tests {
             .metadata
             .iter()
             .any(|(key, value)| { key == "_ttl_ms" && matches!(value, MetadataValue::Int(1500)) }));
+    }
+
+    fn client_row(json: &str) -> RedDBResult<CreateRowInput> {
+        let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+        parse_client_row_input("users".to_string(), &payload)
+    }
+
+    #[test]
+    fn a_client_row_can_be_flat_or_inside_fields() {
+        for json in [
+            r#"{"id": 1, "name": "Ada"}"#,
+            r#"{"fields": {"id": 1, "name": "Ada"}}"#,
+        ] {
+            let row = client_row(json).expect(json);
+            assert_eq!(row.fields.len(), 2, "{json}");
+            assert!(row.fields.contains(&("id".to_string(), Value::Integer(1))));
+            assert!(row
+                .fields
+                .contains(&("name".to_string(), Value::text("Ada"))));
+            assert!(row.metadata.is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_flat_client_row_keeps_columns_that_look_like_options() {
+        let row = client_row(r#"{"id": 1, "ttl": 60, "metadata": {"a": 1}, "fields": "x"}"#)
+            .expect("flat row");
+        assert_eq!(row.fields.len(), 4);
+        assert!(row.metadata.is_empty());
+
+        // Only options, and no row.
+        for json in [r#"{}"#, r#"{"ttl": 60}"#, r#"{"fields": 1}"#, r#"[1]"#] {
+            let error = client_row(json).expect_err(json).to_string();
+            assert!(error.contains("named 'fields'"), "{json}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_client_row_keeps_exact_values() {
+        for json in [
+            r#"{"id": {"$int": "9007199254740993"}, "doc": {"a": 1}}"#,
+            r#"{"fields": {"id": {"$int": "9007199254740993"}, "doc": {"a": 1}}}"#,
+        ] {
+            let row = client_row(json).expect(json);
+            assert!(row
+                .fields
+                .contains(&("id".to_string(), Value::Integer(9_007_199_254_740_993))));
+            assert!(row
+                .fields
+                .iter()
+                .any(|(name, value)| name == "doc" && matches!(value, Value::Json(_))));
+        }
     }
 
     #[test]

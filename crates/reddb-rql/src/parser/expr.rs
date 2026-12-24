@@ -585,9 +585,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             Token::LBrace | Token::LBracket | Token::JsonLiteral(_)
         ) {
-            let value = self
-                .parse_literal_value()
-                .map_err(|e| ParseError::new(e.message, self.position()))?;
+            let value = self.parse_literal_value()?;
             return Ok(Expr::Literal {
                 value,
                 span: Span::new(start, self.position()),
@@ -1845,11 +1843,13 @@ impl<'a> Parser<'a> {
                 let span = Span::new(start, self.position());
                 return Ok((in_select_expr(left, query, negated, span), true));
             } else if !self.check(&Token::RParen) {
+                let words = self.tokens_consumed;
                 loop {
                     values.push(self.parse_expr_prec(0)?);
                     if !self.consume(&Token::Comma)? {
                         break;
                     }
+                    self.next_in_item(words)?;
                 }
             }
             self.expect(Token::RParen)?;

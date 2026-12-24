@@ -1,13 +1,19 @@
 # RedDB Helm Chart
 
 Production-hardened official Helm chart for [RedDB](https://github.com/reddb-io/reddb),
-compatible with **Artifact Hub**, **`helm/chart-releaser-action`**, and **OCI**
-(`oci://ghcr.io/reddb-io/charts/reddb`).
+installed from the source of a release.
 
 The chart runs one unified container image (`ghcr.io/reddb-io/reddb`) and
 selects any of four deployment topologies through Kubernetes values.
 
 ## Quick Start
+
+Get the chart with the source of the release:
+
+```bash
+git clone --depth 1 --branch v1.62.24 https://github.com/reddb-io/reddb.git
+cd reddb
+```
 
 Auth is on by default, so create the vault passphrase first. **Back it up:** every
 restart needs the same value, and without it the vault cannot be opened.
@@ -17,11 +23,13 @@ kubectl create secret generic reddb-vault \
   --from-literal=vault-passphrase="$(openssl rand -base64 32)"
 
 # 1. Standalone single-writer (dev/edge)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
+helm install reddb ./charts/reddb \
   --set auth.vaultPassphrase.existingSecret=reddb-vault
 
-# 2. Serverless writer with bounded memory, remote backend, and lease
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
+# 2. Serverless writer with bounded memory, remote backend, and lease.
+#    The official images don't include S3: build one with the Cargo feature backend-s3,
+#    and set image.repository and image.tag.
+helm install reddb ./charts/reddb \
   --set mode=serverless \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set storage.memoryBudget=256MiB \
@@ -32,8 +40,9 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set serverless.lease.required=true
 
 # 3. Primary + configurable N read replicas (1P+NR).
+#    Each pod needs its own node, so this one needs 4 nodes.
 #    Then follow "Replica credentials": replica pods wait for them.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
+helm install reddb ./charts/reddb \
   --set mode=primary-replica \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set replica.replicaCount=3 \
@@ -41,7 +50,7 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
 
 # 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret).
 #    Clusters do not support auth yet: anyone who can reach the client Service has full access.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
+helm install reddb ./charts/reddb \
   --set mode=cluster \
   --set auth.enabled=false \
   --set cluster.replicaCount=3 \
@@ -53,8 +62,6 @@ The chart generates the admin password. With the release name `reddb`, read it w
 ```bash
 kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
 ```
-
-*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4` with `./charts/reddb` when installing from a local checkout.)*
 
 ## Replica credentials
 

@@ -427,6 +427,22 @@ fn retention_and_checkpoint_outcomes() {
     assert_eq!(manager.checkpoint_projection_state().2, untracked + 1);
 }
 
+fn a_checkpoint_counts_a_logged_writer_as_committed() {
+    let manager = SnapshotManager::new();
+    let (logged, open) = (manager.begin(), manager.begin());
+    manager.note_logged(logged);
+    let excluded = |manager: &SnapshotManager| manager.checkpoint_excluded_state().1;
+    assert_eq!(excluded(&manager), HashSet::from([open]));
+    assert!(manager.is_active(logged), "readers do not see it yet");
+    manager.commit(logged);
+    assert_eq!(excluded(&manager), HashSet::from([open]));
+    // The log could not be written after all.
+    let failed = manager.begin();
+    manager.note_logged(failed);
+    manager.rollback(failed);
+    assert_eq!(excluded(&manager), HashSet::from([open, failed]));
+}
+
 fn unique_keys_follow_outcomes() {
     let manager = SnapshotManager::new();
     let creator = manager.begin();
@@ -550,6 +566,10 @@ pub const CASES: &[(&str, fn())] = &[
     (
         "mvcc_retention_and_checkpoint_outcomes",
         retention_and_checkpoint_outcomes,
+    ),
+    (
+        "mvcc_a_checkpoint_counts_a_logged_writer_as_committed",
+        a_checkpoint_counts_a_logged_writer_as_committed,
     ),
     (
         "mvcc_unique_keys_follow_outcomes",

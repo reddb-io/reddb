@@ -226,6 +226,7 @@
   - [Permission Recipes](/guides/permissions-cookbook.md)
   - [Builds, Targets, and CI Speed](/guides/builds-and-ci-speed.md)
   - [JavaScript and TypeScript Driver](/guides/javascript-typescript-driver.md)
+  - [Use a Server from JavaScript](/guides/javascript-server.md)
   - [Running Benchmarks](/guides/benchmarks.md)
   - [Ask Your Database (AI Tutorial)](/guides/ask-your-database.md)
   - [RAG in 20 lines](/guides/rag-in-20-lines.md)

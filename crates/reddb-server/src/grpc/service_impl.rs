@@ -917,7 +917,21 @@ impl RedDb for GrpcRuntime {
         Box<dyn tokio_stream::Stream<Item = Result<GrpcWalStreamChunk, Status>> + Send + 'static>,
     >;
 
-    async fn health(&self, _request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
+    async fn health(&self, request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
+        if request
+            .metadata()
+            .get(HEALTH_PROBE)
+            .is_some_and(|value| value == "live")
+        {
+            // Match GET /health/live. Building the full catalogue and runtime
+            // diagnostics can outlast the probe deadline just after recovery.
+            return Ok(Response::new(HealthReply {
+                healthy: true,
+                state: "alive".into(),
+                checked_at_unix_ms: crate::health::HealthReport::healthy().checked_at_unix_ms
+                    as u64,
+            }));
+        }
         let report = self.native_use_cases().health();
         Ok(Response::new(HealthReply {
             healthy: report.is_healthy(),
@@ -3424,7 +3438,10 @@ impl RedDb for GrpcRuntime {
         request: Request<UpdateEntityRequest>,
     ) -> Result<Response<EntityReply>, Status> {
         let request = request.into_inner();
-        Ok(Response::new(patch_entity_reply(self, request)?))
+        let service = self.clone();
+        self.replicated_write(move || patch_entity_reply(&service, request))
+            .await
+            .map(Response::new)
     }
 
     async fn create_snapshot(
@@ -6238,6 +6255,86 @@ mod tests {
             ] {
                 assert_eq!(code, tonic::Code::PermissionDenied, "{id}");
             }
+        }
+    }
+    /// B-738: `CreateKv` stored whole numbers, lists and objects as `NULL`.
+    #[tokio::test]
+    async fn create_kv_stores_the_same_values_as_http() {
+        use reddb_types::Value;
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let http = crate::server::RedDBServer::new(runtime.clone());
+        let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let create = |payload: String| {
+            grpc.create_kv(Request::new(JsonCreateRequest {
+                collection: "items".to_string(),
+                payload_json: payload,
+            }))
+        };
+        let stored = |key: &str| {
+            grpc.entity_use_cases()
+                .get_kv("items", key)
+                .expect("read")
+                .map(|(value, _)| value)
+        };
+        let json = |text: &str| Value::Json(text.as_bytes().to_vec());
+
+        for (written, expected) in [
+            ("0", Value::Integer(0)),
+            ("42", Value::Integer(42)),
+            ("-42", Value::Integer(-42)),
+            ("2.0", Value::Integer(2)),
+            ("9007199254740992", Value::Integer(9_007_199_254_740_992)),
+            ("9007199254740993", Value::Integer(9_007_199_254_740_993)),
+            ("-9007199254740993", Value::Integer(-9_007_199_254_740_993)),
+            ("9223372036854775807", Value::Integer(i64::MAX)),
+            ("-9223372036854775808", Value::Integer(i64::MIN)),
+            ("9223372036854775809", json("9223372036854775809")),
+            ("1e18", Value::Integer(1_000_000_000_000_000_000)),
+            ("1e30", json("1e30")),
+            ("1.5", Value::Float(1.5)),
+            ("-1.5", Value::Float(-1.5)),
+            ("1e-17", Value::Float(1e-17)),
+            ("true", Value::Boolean(true)),
+            ("false", Value::Boolean(false)),
+            ("null", Value::Null),
+            (r#""text""#, Value::text("text")),
+            (r#""""#, Value::text("")),
+            ("[]", json("[]")),
+            (r#"[1,"a",null]"#, json(r#"[1,"a",null]"#)),
+            ("{}", json("{}")),
+            (r#"{"a":{"b":[1,2]}}"#, json(r#"{"a":{"b":[1,2]}}"#)),
+        ] {
+            let reply = create(format!(
+                r#"{{"key":"grpc","value":{written},"tags":["t"]}}"#
+            ))
+            .await
+            .expect(written);
+            assert!(reply.into_inner().ok, "{written}");
+            let body = format!(r#"{{"value":{written},"tags":["t"]}}"#);
+            let status = http
+                .handle_put_kv("items", "http", body.into_bytes())
+                .status;
+            assert!(status == 200 || status == 201, "{written}: {status}");
+            assert_eq!(stored("grpc"), Some(expected.clone()), "gRPC: {written}");
+            assert_eq!(stored("http"), Some(expected), "HTTP: {written}");
+        }
+
+        create(r#"{"key":"no_value"}"#.to_string())
+            .await
+            .expect("a key without a value");
+        assert_eq!(stored("no_value"), Some(Value::Null));
+
+        for tags in [r#""red""#, "7", r#"["red",7]"#] {
+            let refused = create(format!(r#"{{"key":"tagged","value":1,"tags":{tags}}}"#))
+                .await
+                .expect_err(tags);
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{tags}");
+            let body = format!(r#"{{"value":1,"tags":{tags}}}"#);
+            let status = http
+                .handle_put_kv("items", "tagged", body.into_bytes())
+                .status;
+            assert_eq!(status, 400, "{tags}");
+            assert_eq!(stored("tagged"), None, "{tags}");
         }
     }
 }

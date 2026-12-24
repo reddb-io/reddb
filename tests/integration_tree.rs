@@ -1,8 +1,8 @@
 mod support;
 
 use reddb::application::ExecuteQueryInput;
-use reddb::storage::EntityKind;
-use reddb::RedDBRuntime;
+use reddb::storage::{EntityKind, StorageDeployPreset};
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 use support::{checkpoint_and_reopen, PersistentDbPath};
@@ -134,6 +134,120 @@ fn test_tree_definition_survives_reopen() {
         ),
     );
     assert!(uint(&inserted, "node_id") > root_id);
+}
+
+/// Copy the files of an open database, without its lock files.
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).expect("folder") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            std::fs::create_dir_all(&target).expect("create folder");
+            copy_folder(&entry.path(), &target);
+        } else if !entry.file_name().to_string_lossy().ends_with(".lock") {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+/// B-598: after a restart the rows are on disk. Every tree command must see
+/// them, in every preset, after a normal stop and after a crash.
+#[test]
+fn a_tree_works_after_a_restart() {
+    const TEAMS: u64 = 4;
+    const MEMBERS: u64 = 4;
+    let open = |preset: Option<StorageDeployPreset>, folder: &std::path::Path| {
+        let mut options = RedDBOptions::persistent(folder.join("data.rdb"));
+        if let Some(preset) = preset {
+            options = options
+                .with_storage_profile(preset.selection())
+                .expect("storage preset");
+        }
+        RedDBRuntime::with_options(options).expect("open the database")
+    };
+    let is_valid = |rt: &RedDBRuntime, when: &str| {
+        let answer = exec(rt, "TREE VALIDATE forest.org");
+        let records = &answer.result.records;
+        assert_eq!(bools(&answer, "ok"), [true], "{when}: {records:?}");
+    };
+    let count = |rt: &RedDBRuntime| {
+        let (mut nodes, mut edges) = (0_u64, 0_u64);
+        rt.db()
+            .store()
+            .get_collection("forest")
+            .expect("forest")
+            .try_for_each_entity(usize::MAX, |entity| {
+                match entity.kind {
+                    EntityKind::GraphNode(_) => nodes += 1,
+                    EntityKind::GraphEdge(_) => edges += 1,
+                    _ => {}
+                }
+                true
+            })
+            .expect("read the graph");
+        (nodes, edges)
+    };
+    let insert = |rt: &RedDBRuntime, parent: u64, label: &str| {
+        let sql = format!("TREE INSERT INTO forest.org PARENT {parent} LABEL {label}");
+        uint(&exec(rt, &sql), "node_id")
+    };
+
+    for preset in [
+        None,
+        Some(StorageDeployPreset::Embedded),
+        Some(StorageDeployPreset::Serverless),
+    ] {
+        let directory = tempfile::tempdir().expect("test folder");
+        let [live, crashed] = ["live", "crashed"].map(|name| {
+            let folder = directory.path().join(name);
+            std::fs::create_dir(&folder).expect("folder");
+            folder
+        });
+        let rt = open(preset, &live);
+        let create = "CREATE TREE org IN forest ROOT LABEL company MAX_CHILDREN 25";
+        let root = uint(&exec(&rt, create), "root_id");
+        let teams: Vec<u64> = (0..TEAMS).map(|_| insert(&rt, root, "team")).collect();
+        for team in &teams {
+            for _ in 0..MEMBERS {
+                insert(&rt, *team, "member");
+            }
+        }
+        // Not part of the tree.
+        exec(
+            &rt,
+            "INSERT INTO forest NODE (label, node_type) VALUES ('other', 'Host')",
+        );
+        let whole = (1 + TEAMS + TEAMS * MEMBERS + 1, TEAMS + TEAMS * MEMBERS);
+        assert_eq!(count(&rt), whole);
+        rt.checkpoint().expect("checkpoint");
+        // The state of the disk at this moment is what a crash leaves.
+        copy_folder(&live, &crashed);
+        drop(rt);
+
+        for folder in [&live, &crashed] {
+            let when = format!("{preset:?} {}", folder.display());
+            let rt = open(preset, folder);
+            is_valid(&rt, &when);
+            assert_eq!(count(&rt), whole, "{when}");
+            let added = insert(&rt, teams[0], "member");
+            exec(
+                &rt,
+                &format!("TREE MOVE forest.org NODE {added} TO PARENT {}", teams[1]),
+            );
+            is_valid(&rt, &when);
+            exec(&rt, &format!("TREE DELETE forest.org NODE {}", teams[1]));
+            is_valid(&rt, &when);
+            let left = 1 + MEMBERS;
+            assert_eq!(count(&rt), (whole.0 - left, whole.1 - left), "{when}");
+            rt.checkpoint().expect("checkpoint");
+            drop(rt);
+
+            let rt = open(preset, folder);
+            is_valid(&rt, &when);
+            exec(&rt, "DROP TREE org IN forest");
+            assert_eq!(count(&rt), (1, 0), "{when}: only the other node stays");
+        }
+    }
 }
 
 #[test]

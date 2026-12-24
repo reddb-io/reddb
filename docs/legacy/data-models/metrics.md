@@ -133,6 +133,8 @@ not an ordinary Prometheus label. `namespace` is an operational grouping inside
 a tenant. Labels remain metric dimensions and participate in filtering,
 grouping, and cardinality budgeting.
 
+To separate groups of users in metrics, give each group its own collection or its own tenant.
+
 ## Metric Kinds
 
 The v0 target supports:

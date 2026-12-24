@@ -39,12 +39,12 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter,
     evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
     extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
-    hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
+    hash_in_lookup_by_key, hash_in_miss_answers_filter, hash_miss_answers_filter,
+    hide_nested_fields, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
-pub(super) use json_writers::execute_runtime_serialize_single_entity;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
 
@@ -213,12 +213,8 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     // ── FAST ENTITY-ID PATH: point lookup for WHERE rid = N ──
     //
-    // Previously this path emitted only `pre_serialized_json` and
-    // left `records` empty, which broke every consumer that walks
-    // `result.records` (including the embedded runtime API, the
-    // Secret decryption post-pass, and the CLI).  We now materialize
-    // a `UnifiedRecord` as well — JSON callers still get the fast
-    // pre-serialized blob, but non-HTTP callers see the row too.
+    // The row leaves the server as a record, like the row of a scan, so
+    // every interface writes its values in the same way.
     if effective_filter.is_some()
         && !query.distinct
         && query.order_by.is_empty()
@@ -243,8 +239,7 @@ fn execute_runtime_table_query_materialized_with_exists(
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?
                     .filter(|entity| db.entity_visible_at_read(&query.table, entity))
             {
-                // Before either form of the row exists. Neither is built by
-                // the scan, which masks its own rows.
+                // The scan, which masks its own rows, does not build this one.
                 let schema = db
                     .store()
                     .get_collection(&query.table)
@@ -260,9 +255,6 @@ fn execute_runtime_table_query_materialized_with_exists(
                 // column would otherwise come back missing.
                 let explicit_cols = extract_select_column_names(&effective_projections);
                 let whole_row = selects_whole_row(&effective_projections);
-                // This text has every column of the row, so it answers only
-                // `SELECT *`. gRPC sends it instead of the records.
-                let json = whole_row.then(|| execute_runtime_serialize_single_entity(&entity));
                 let mut records: Vec<UnifiedRecord> = if explicit_cols.is_empty() {
                     runtime_table_record_from_entity(entity)
                         .into_iter()
@@ -310,7 +302,7 @@ fn execute_runtime_table_query_materialized_with_exists(
                         rows_scanned: 1,
                         ..Default::default()
                     },
-                    pre_serialized_json: json,
+                    pre_serialized_json: None,
                 });
             }
             return Ok(UnifiedResult::default());
