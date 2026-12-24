@@ -22,7 +22,6 @@ use super::indexed_scan::{
 use super::*;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
-use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
@@ -1402,20 +1401,25 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     })
 }
 
+/// Which rows a geo predicate is tested on.
 #[derive(Clone, Copy)]
-struct GeoDistancePredicate<'a> {
-    column: &'a str,
-    center_lat: f64,
-    center_lon: f64,
-    radius_km: f64,
+enum GeoRows {
+    /// Load each candidate.
+    ById,
+    /// Walk the table past the other rows: cheaper when there are few others.
+    Candidates,
+    /// The whole table.
+    All,
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it. The whole filter tests each.
 fn execute_geo_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     effective_projections: &[Projection],
-    candidate_ids: &std::collections::HashSet<u64>,
+    candidates: &[EntityId],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let manager = db
         .store()
@@ -1427,50 +1431,77 @@ fn execute_geo_candidate_scan(
     let hydrate_store = db.store();
     let schema = manager.column_schema();
     let mut records = Vec::new();
-    crate::runtime::function_budget::try_scan(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-        |entity| {
-            if !candidate_ids.contains(&entity.id.raw()) {
-                return true;
-            }
-            if !db.entity_visible_at_read(&query.table, entity) {
-                return true;
-            }
-            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                hydrate_store.as_ref(),
-                entity,
-            );
-            if !cluster_scatter_read_accepts(
-                table_name,
-                hydrated.as_ref(),
-                schema.as_deref().map(Vec::as_slice),
-            ) {
-                return true;
-            }
-            let hydrated = crate::runtime::masking::mask_entity_cow(
-                table_name,
-                hydrated,
-                schema.as_deref().map(Vec::as_slice),
-            );
-            let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                return true;
-            };
-            let Ok(Some(complete)) = super::helpers::with_vector_metadata(db, &record, table_name)
-            else {
-                return true;
-            };
-            if super::super::join_filter::evaluate_runtime_filter_with_db(
-                Some(db),
-                &complete,
-                filter,
-                Some(table_name),
-                Some(table_alias),
-            ) {
-                records.push(record);
-            }
-            true
-        },
-    )?;
+    let mut scan = |rows: GeoRows| {
+        records.clear();
+        crate::runtime::function_budget::try_scan(
+            |visit| match rows {
+                GeoRows::ById => {
+                    manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
+                        !crate::storage::unified::SegmentManager::scan_entity_visible(
+                            snapshot.as_ref(),
+                            entity,
+                        ) || visit(entity)
+                    })
+                }
+                GeoRows::Candidates | GeoRows::All => {
+                    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
+                }
+            },
+            |entity| {
+                if matches!(rows, GeoRows::Candidates)
+                    && candidates.binary_search(&entity.id).is_err()
+                {
+                    return true;
+                }
+                if !db.entity_visible_at_read(&query.table, entity) {
+                    return true;
+                }
+                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                    hydrate_store.as_ref(),
+                    entity,
+                );
+                if !cluster_scatter_read_accepts(
+                    table_name,
+                    hydrated.as_ref(),
+                    schema.as_deref().map(Vec::as_slice),
+                ) {
+                    return true;
+                }
+                let hydrated = crate::runtime::masking::mask_entity_cow(
+                    table_name,
+                    hydrated,
+                    schema.as_deref().map(Vec::as_slice),
+                );
+                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
+                    return true;
+                };
+                let Ok(Some(complete)) =
+                    super::helpers::with_vector_metadata(db, &record, table_name)
+                else {
+                    return true;
+                };
+                if super::super::join_filter::evaluate_runtime_filter_with_db(
+                    Some(db),
+                    &complete,
+                    filter,
+                    Some(table_name),
+                    Some(table_alias),
+                ) {
+                    records.push(record);
+                }
+                true
+            },
+        )
+    };
+    if candidates.len().saturating_mul(4) < manager.count() {
+        scan(GeoRows::ById)?;
+        // A change since the snapshot can have moved a row away from its cell.
+        if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
+            scan(GeoRows::All)?;
+        }
+    } else {
+        scan(GeoRows::Candidates)?;
+    }
 
     crate::runtime::window_phase::apply(
         Some(db),
@@ -1519,196 +1550,6 @@ fn execute_geo_candidate_scan(
 
     cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
-}
-
-/// Candidate ids for any geo predicate in `filter` that an H3 index can
-/// prune: `GEO_DISTANCE(col, lat, lon) < r` and
-/// `GEO_WITHIN(col, POLYGON(...))`. The returned set is a *superset* of
-/// the matching rows — the full WHERE expression still runs over every
-/// candidate, so the index only ever removes work, never answers.
-fn geo_h3_candidate_ids(
-    filter: &Filter,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    match filter {
-        Filter::CompareExpr { lhs, op, rhs } => {
-            if let Some(predicate) = geo_distance_predicate(lhs, *op, rhs)
-                .or_else(|| geo_distance_predicate(rhs, flipped_compare_op_for_geo(*op), lhs))
-            {
-                return geo_distance_predicate_candidate_ids(predicate, table, idx_store);
-            }
-            let predicate = geo_within_truth_test(lhs, *op, rhs)
-                .or_else(|| geo_within_truth_test(rhs, flipped_compare_op_for_geo(*op), lhs))?;
-            geo_within_predicate_candidate_ids(&predicate, table, idx_store)
-        }
-        Filter::And(left, right) => {
-            let left_ids = geo_h3_candidate_ids(left, table, idx_store);
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store);
-            match (left_ids, right_ids) {
-                (Some(mut left), Some(right)) => {
-                    left.retain(|id| right.contains(id));
-                    Some(left)
-                }
-                (Some(ids), None) | (None, Some(ids)) => Some(ids),
-                (None, None) => None,
-            }
-        }
-        Filter::Or(left, right) => {
-            let mut left_ids = geo_h3_candidate_ids(left, table, idx_store)?;
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store)?;
-            left_ids.extend(right_ids);
-            Some(left_ids)
-        }
-        Filter::Not(_) => None,
-        _ => None,
-    }
-}
-
-fn geo_distance_predicate<'a>(
-    lhs: &'a Expr,
-    op: CompareOp,
-    rhs: &'a Expr,
-) -> Option<GeoDistancePredicate<'a>> {
-    if !matches!(op, CompareOp::Lt | CompareOp::Le) {
-        return None;
-    }
-    let radius_km = literal_f64(rhs)?;
-    if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-        return None;
-    }
-    let Expr::FunctionCall { name, args, .. } = lhs else {
-        return None;
-    };
-    if !(name.eq_ignore_ascii_case("GEO_DISTANCE") || name.eq_ignore_ascii_case("HAVERSINE")) {
-        return None;
-    }
-    let [Expr::Column { field, .. }, lat, lon] = args.as_slice() else {
-        return None;
-    };
-    let column = match field {
-        FieldRef::TableColumn { column, .. } => column.as_str(),
-        _ => return None,
-    };
-    Some(GeoDistancePredicate {
-        column,
-        center_lat: literal_f64(lat)?,
-        center_lon: literal_f64(lon)?,
-        radius_km,
-    })
-}
-
-fn literal_f64(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Literal {
-            value: Value::Float(value),
-            ..
-        } => Some(*value),
-        Expr::Literal {
-            value: Value::Integer(value),
-            ..
-        } => Some(*value as f64),
-        Expr::Literal {
-            value: Value::UnsignedInteger(value),
-            ..
-        } => Some(*value as f64),
-        _ => None,
-    }
-}
-
-fn flipped_compare_op_for_geo(op: CompareOp) -> CompareOp {
-    match op {
-        CompareOp::Eq => CompareOp::Eq,
-        CompareOp::Ne => CompareOp::Ne,
-        CompareOp::Lt => CompareOp::Gt,
-        CompareOp::Le => CompareOp::Ge,
-        CompareOp::Gt => CompareOp::Lt,
-        CompareOp::Ge => CompareOp::Le,
-    }
-}
-
-fn geo_distance_predicate_candidate_ids(
-    predicate: GeoDistancePredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = h3_cover_cells_for_geo_predicate(
-        predicate.center_lat,
-        predicate.center_lon,
-        predicate.radius_km,
-        resolution,
-    );
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// Candidate ids for `GEO_WITHIN(col, POLYGON(...))`, taken from the same
-/// H3 polyfill cover the `SEARCH SPATIAL WITHIN POLYGON` verb uses. A
-/// polygon whose cover exceeds the shared cap yields `None`, sending the
-/// query down the exact full scan.
-fn geo_within_predicate_candidate_ids(
-    predicate: &GeoWithinPredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = crate::geo::h3::polygon_to_cover_cells(
-        &predicate.vertices,
-        resolution,
-        crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-    )?;
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// The resolution of the H3 index registered on `(table, column)`, if any.
-fn h3_index_resolution(
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<u8> {
-    match idx_store.find_index_for_column(table, column)?.method {
-        super::index_store::IndexMethodKind::H3 { resolution } => Some(resolution),
-        _ => None,
-    }
-}
-
-/// Entity ids stored under `cells` in the column's disk B-tree index.
-fn h3_cell_candidate_ids(
-    cells: &[u64],
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    if cells.is_empty() {
-        return None;
-    }
-    let keys: Vec<_> = cells
-        .iter()
-        .filter_map(|cell| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*cell)))
-        .collect();
-    if keys.is_empty() {
-        return None;
-    }
-    let ids = idx_store
-        .sorted
-        .in_lookup_limited(table, column, &keys, usize::MAX)?;
-    Some(ids.into_iter().map(|id| id.raw()).collect())
-}
-
-pub(crate) fn h3_cover_cells_for_geo_predicate(
-    lat: f64,
-    lon: f64,
-    radius_km: f64,
-    resolution: u8,
-) -> Vec<u64> {
-    let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-    if cell == 0 {
-        return Vec::new();
-    }
-    let Some(k) = crate::geo::h3::radius_cover_ring(radius_km, resolution) else {
-        return Vec::new();
-    };
-    crate::geo::h3::grid_disk(cell, k)
 }
 
 /// How long a statement keeps looking for a moment without writers of its
@@ -2462,17 +2303,28 @@ fn execute_runtime_canonical_table_query_inner(
     // `WHERE GEO_WITHIN(col, POLYGON(...))` the same polyfill cover as SEARCH
     // SPATIAL WITHIN POLYGON. The full WHERE expression is still evaluated
     // after candidate pruning, so the index remains a pure optimization.
-    if let (false, Some(idx_store), Some(ref filter)) =
+    if let (false, Some(_), Some(ref filter)) =
         (requires_mvcc_index_fallback, index_store, &effective_filter)
     {
         if !is_universal_query_source(&query.table) {
-            if let Some(candidate_ids) = geo_h3_candidate_ids(filter, &query.table, idx_store) {
+            let candidates = db
+                .runtime
+                .get()
+                .and_then(|runtime| runtime.upgrade())
+                .and_then(|runtime| {
+                    runtime.existing_h3_filter_candidate_ids(
+                        &query.table,
+                        query.alias.as_deref().unwrap_or(&query.table),
+                        filter,
+                    )
+                });
+            if let Some(candidates) = candidates {
                 return execute_geo_candidate_scan(
                     db,
                     query,
                     filter,
                     &effective_projections,
-                    &candidate_ids,
+                    &candidates,
                 );
             }
         }

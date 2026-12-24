@@ -2155,6 +2155,8 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 pub(crate) mod fast_hash;
+#[cfg(test)]
+mod geo_index_tests;
 mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
