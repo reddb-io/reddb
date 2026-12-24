@@ -283,7 +283,53 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 | `CACHE TTL '5m'` | No | Cache this answer for the supplied TTL |
 | `NOCACHE` | No | Bypass the global ASK cache default |
 | `PLAN` | No | Return the first typed action (metadata tool or candidate query) without executing it and without synthesis |
+| `EFFORT level` | No | Request a named plan budget of `LOW` (1), `MEDIUM` (2), `HIGH` (3), `XHIGH` (5) or `XXHIGH` (7) steps |
 | `STEPS n` | No | Per-query plan-step budget, clamped to `ai.ask.max_plan_steps` in `red.config` |
+| `BUDGET usd` | No | Limit estimated model spending for this turn in USD, with up to six decimal places |
+
+Use either `EFFORT` or `STEPS` on a question. Both override `ai.ask.effort`.
+Without a recognized default, the planner uses the server ceiling,
+`ai.ask.max_plan_steps` (3 by default). That ceiling applies to every level.
+For example, `XXHIGH` can use all seven steps only when the ceiling is at least 7.
+
+Each retrieval refinement, metadata lookup, exploratory query, final query
+or additional evidence read costs one step. Planning reserves a step for
+the final query. The planner can finish early. A single model response may
+propose several evidence reads, and synthesis uses a separate model call.
+The level controls the plan budget independently of provider reasoning settings.
+Factual answers report the effective limit in `reasoning.max_plan_steps` and
+the actual count in `reasoning.executed_steps`.
+
+### Limit estimated spending
+
+```sql
+ASK 'Why did revenue drop last month?' EFFORT HIGH BUDGET 0.01;
+```
+
+This asks for up to three plan steps and sets a separate one-cent ceiling.
+`BUDGET` also works alone or with `STEPS`. Each new turn starts with a fresh
+balance. Omitting the clause keeps the existing behavior. Tenant daily caps
+and all server limits still apply.
+
+RedDB reserves the estimated input cost and limits the model's output tokens
+to what remains. Planning (including `PLAN` and planner-enabled `EXPLAIN`),
+synthesis, citation retries, provider failover and evidence review share the
+balance. A failed request keeps its reservation. If the provider omits usage,
+the missing counts retain their estimates. Automatic transport retries are off
+for budgeted turns. Retrieval uses local keyword extraction and skips remote
+embeddings and model-based entity extraction.
+
+An unaffordable mandatory call returns a `budget_usd` quota error. An optional
+review can stop early and keep the cited draft. `BUDGET 0` permits a cache hit
+when no planning call is needed. Successful budgeted rows include `budget_usd`
+and `budget_used_usd` for the whole turn. The existing `cost_usd` field keeps
+its previous scope.
+
+The default estimate is $1 per million tokens in either direction. Configure
+[`ai.ask.pricing`](../getting-started/configuration.md#ask-budget-prices)
+to use model-specific rates. Tokenization, provider fees and reported usage
+can differ from the estimate. If reported usage exceeds the balance, RedDB
+stops further calls. Use a provider-side spending limit for a billing guarantee.
 
 > [!NOTE]
 > `EXECUTE` and `AS RQL` were removed (ADR 0068, #1751). Read-only candidates
@@ -293,6 +339,12 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 ### Examples
 
 ```sql
+-- Reserve the sole step for a direct answer
+ASK 'What is the status of order 812?' EFFORT LOW
+
+-- Allow more discovery and evidence reads within the server ceiling
+ASK 'Why did production fall in May?' EFFORT XXHIGH
+
 -- Compare all visible user collections by their authorized row counts
 ASK 'Qual collection tem a maior quantidade de linhas?'
 

@@ -54,6 +54,7 @@ export type QueryParam =
 export interface AskSource {
   urn: string
   payload: string
+  review?: { span: string; sql: string; position: number; cut: boolean; limited: boolean }
 }
 
 export interface AskCitation {
@@ -92,12 +93,27 @@ export interface AskReasoningStep {
 
 export interface AskReasoning {
   summary: string
-  evidence_policy: 'final_query_only'
+  /** Effective plan budget after applying the server cap. */
+  max_plan_steps?: number
+  /** Includes retrieval refinements, tool calls, the final query and evidence reads. */
+  executed_steps?: number
+  evidence_policy: 'final_query_only' | 'final_query_and_review'
+  review?: {
+    engine: 'chat' | 'systemone'
+    calls: number
+    reads: number
+    edits: number
+    comparison_edits: number
+    additional_sources: number
+  }
   steps: AskReasoningStep[]
 }
 
 export interface AskQueryResult {
   answer: string
+  /** Optional per-turn USD ceiling and cumulative estimate when BUDGET was used. */
+  budget_usd?: number
+  budget_used_usd?: number
   cache_hit: boolean
   citations: AskCitation[]
   completion_tokens: number

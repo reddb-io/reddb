@@ -68,6 +68,15 @@ runs:
             exit 1
             ;;
         esac
+    - name: Embedded JavaScript SDK smoke tests
+      if: inputs.lane == 'all' || inputs.lane == 'wire'
+      shell: bash
+      env:
+        REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+      run: |
+        # Without a binary the test file skips itself and still passes.
+        test -x "$REDDB_BINARY_PATH"
+        node drivers/js/test/smoke.test.mjs
     - uses: ./.github/actions/test-native-drivers
       if: inputs.lane == 'all' || inputs.lane == 'native'
       with:
