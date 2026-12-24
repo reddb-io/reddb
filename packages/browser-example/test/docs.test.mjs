@@ -50,14 +50,16 @@ test('Cloud sign-in confines inference to the authorized local sample', {
   skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
 }, async () => verifyCloudLogin(browser, url))
 
-async function finished(page) {
+async function finished(page, { createSample = true } = {}) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
   await dialog.waitFor()
   const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
-  const create = dialog.getByRole('button', { name: 'Create local database' })
-  // A restored sample can be scanning the full graph before the first result appears.
-  await ready.or(create).first().waitFor({ timeout: 120000 })
-  if (await create.isVisible()) await create.click()
+  if (createSample) {
+    const create = dialog.getByRole('button', { name: 'Create local database' })
+    // A restored sample can be scanning the full graph before the first result appears.
+    await ready.or(create).first().waitFor({ timeout: 120000 })
+    if (await create.isVisible()) await create.click()
+  }
   // The first open restores the sample into the browser's private filesystem.
   await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
@@ -1398,7 +1400,7 @@ test('old browser bookmarks use the reader console and drawer without creating a
     await editor.fill('SELECT $1 AS answer')
     await page.getByLabel('Parameters (JSON array)').fill('[42]')
     await editor.press('Control+Enter')
-    await finished(page)
+    await finished(page, { createSample: false })
     assert.deepEqual(await cells(page), ['42'])
     await page.getByRole('button', { name: 'JSON view' }).click()
     assert.deepEqual(JSON.parse(await page.locator('.json-document').innerText()).rows, [[42]])
@@ -1419,7 +1421,7 @@ test('an existing playground file is offered by name and opens only after select
     await editor.fill('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)')
     await editor.press('Control+Enter')
     await page.getByRole('button', { name: 'Start with an empty database' }).click()
-    await finished(page)
+    await finished(page, { createSample: false })
     await closeExplorer(page)
     await page.evaluate(async ({ root, legacy }) => {
       const engine = await import(new URL('browser/docs-engine.js', root))
@@ -1448,7 +1450,7 @@ test('an existing playground file is offered by name and opens only after select
     await page.getByRole('tab', { name: 'Queries' }).click()
     await editor.fill('SELECT body FROM notes')
     await editor.press('Control+Enter')
-    await finished(page)
+    await finished(page, { createSample: false })
     assert.deepEqual(await cells(page), ['saved locally'])
   } finally { await page.close() }
 })
