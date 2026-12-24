@@ -2207,7 +2207,7 @@ fn try_execute_direct_table_radix_join(
                 // Every 256 rows: stop when all workers together are over the row
                 // limit, or when the query is cancelled or out of time.
                 let must_stop = |rows: usize| {
-                    if rows % 256 != 0 {
+                    if !rows.is_multiple_of(256) {
                         return false;
                     }
                     if cancel_ref.is_active() && cancel_ref.check().is_err() {
