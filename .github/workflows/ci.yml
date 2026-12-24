@@ -50,3 +50,32 @@ jobs:
           echo "7f4b394768bc7405da7be9f06b494495eaeb307d524c705c00ba434a64859b3d  bin/red-linux-x86_64" | sha256sum -c
           chmod 700 bin/red-*; nproc
           TMPDIR=$PWD/tmp timeout 4000 python3 -I .github/expiry.py $PWD/bin/red-ttl $PWD/bin/red-linux-x86_64
+  backlog:
+    name: Old rows under steady updates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - run: |
+          mkdir out; cp backlog.py out/
+          for n in 862ad482f:main 293566a8c:fixed 7edce0ed9:hurry; do
+            git checkout -q "${n%%:*}"
+            cargo build --locked --release --bin red && cp target/release/red "out/red-${n##*:}"
+          done
+      - run: |
+          cd out; lscpu | grep "Model name"; nproc
+          for n in main hurry fixed; do timeout 900 python3 -u backlog.py ./red-$n $n 10000 2000 300 0 || bad=1; done
+          for n in hurry main; do timeout 900 python3 -u backlog.py ./red-$n $n 100000 2000 300 0 || bad=1; done
+          for n in main hurry; do timeout 900 python3 -u backlog.py ./red-$n $n 10000 4000 180 0-3 || bad=1; done
+          [ -z "$bad" ]
+      - if: ${{ !cancelled() }}
+        run: cat out/backlog.jsonl >> "$GITHUB_STEP_SUMMARY"; tail -n 60 out/server.log
