@@ -3703,6 +3703,7 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let mut published = 0;
+        let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -3737,7 +3738,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -3745,7 +3746,7 @@ impl RedDBRuntime {
         // A later storage/constraint error must still finish index and CDC
         // maintenance for earlier published chunks, as the chunked path did.
         let published_mutations = &prepared[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
@@ -3935,6 +3936,7 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let mut published = 0;
+        let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -3983,7 +3985,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -3991,7 +3993,7 @@ impl RedDBRuntime {
         // Earlier chunks may have been published when a later constraint
         // check fails. Finish their indexes and events before returning it.
         let published_mutations = &applied_chunk[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }

@@ -8,6 +8,7 @@
 //! they keep calling them by bare name.
 
 use super::impl_dml_update_analysis::*;
+use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
@@ -133,6 +134,12 @@ impl RedDBRuntime {
             (!compiled.has_fallback()).then_some(compiled)
         });
 
+        // A primary logs what it sends to its replicas together with the rows.
+        // A statement that collects its writes does that at its end.
+        let mut records = (!UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| self.statement_records(ids.len()))
+            .flatten();
+
         // Zero-clone bulk autocommit DELETE fast path:
         // When we already hold `TableExclusive` + `reserve_table_bulk_write` +
         // `vault_publication_lock`, and no pre-images, RETURNING, logical PG
@@ -214,12 +221,20 @@ impl RedDBRuntime {
                     missed.is_empty(),
                     "zero-clone bulk delete missed growing rows under publication fence"
                 );
-                if let Err(error) =
-                    store.persist_bulk_stamp_xmax(collection, stamp, None, &matched_ids)
-                {
+                if let Err(error) = self.log_deletions(
+                    collection,
+                    &old_keys,
+                    records.as_mut(),
+                    || {
+                        store
+                            .persist_bulk_stamp_xmax(collection, stamp, None, &matched_ids)
+                            .map_err(|error| RedDBError::Internal(error.to_string()))
+                    },
+                    |()| matched_ids.clone(),
+                ) {
                     let _ = manager.set_xmax_batch_growing_in_place(&matched_ids, 0, None);
                     self.snapshot_manager().rollback(stamp);
-                    return Err(RedDBError::Internal(error.to_string()));
+                    return Err(error);
                 }
                 self.snapshot_manager().commit(stamp);
                 manager.remove_metadata_expiry_batch(&matched_ids);
@@ -234,12 +249,10 @@ impl RedDBRuntime {
                 }
                 index_result?;
                 self.invalidate_result_cache_for_table(collection);
-                let lsns = self.cdc_emit_batch_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    collection,
-                    &matched_ids,
-                    "entity",
-                )?;
+                let lsns = self.announce_deletions(collection, &matched_ids, records.is_some())?;
+                if let Some(records) = records {
+                    records.send()?;
+                }
                 let affected = matched_ids.len() as u64;
                 let changes: Vec<(EntityId, u64)> = matched_ids.into_iter().zip(lsns).collect();
                 drop(row_locks);
@@ -374,7 +387,13 @@ impl RedDBRuntime {
                 let entities = publication.apply()?;
                 // Never dirty tree pages before this batch has durable WAL.
                 // Checkpoint and WAL replay merge the resident replacements.
-                self.persist_delete_postimages(collection, &entities)?;
+                self.log_deletions(
+                    collection,
+                    &old_keys,
+                    records.as_mut(),
+                    || self.persist_delete_postimages(collection, &entities),
+                    |()| entities.iter().map(|entity| entity.id).collect(),
+                )?;
                 Ok(entities)
             })();
             let entities = match persistence {
@@ -403,14 +422,10 @@ impl RedDBRuntime {
                 // With event capture, visibility and index removal wait for
                 // the outer WAL append. Failure there restores the preimages.
                 publication.finish_autocommit()?;
-                if old_keys.is_empty() && !tombstoned_ids.is_empty() {
+                if (old_keys.is_empty() || records.is_some()) && !tombstoned_ids.is_empty() {
                     self.invalidate_result_cache_for_table(collection);
-                    let lsns = self.cdc_emit_batch_no_cache_invalidate(
-                        crate::replication::cdc::ChangeOperation::Delete,
-                        collection,
-                        &tombstoned_ids,
-                        "entity",
-                    )?;
+                    let lsns =
+                        self.announce_deletions(collection, &tombstoned_ids, records.is_some())?;
                     for (id, lsn) in tombstoned_ids.into_iter().zip(lsns) {
                         changes.push((id, lsn));
                     }
@@ -432,9 +447,20 @@ impl RedDBRuntime {
             }
         }
 
-        let deleted_ids = store
-            .delete_batch(collection, &physical_delete_ids)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let deleted_ids = self.log_deletions(
+            collection,
+            &old_keys,
+            records.as_mut(),
+            || {
+                store
+                    .delete_batch(collection, &physical_delete_ids)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))
+            },
+            Vec::clone,
+        )?;
+        if records.is_some() {
+            store.confirm_removals_logged_elsewhere(collection, &deleted_ids);
+        }
         #[cfg(test)]
         if !deleted_ids.is_empty() {
             self.index_store_ref().mutation_test_hook(
@@ -456,6 +482,12 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
             }
             store.context_index().remove_entity(*id);
+            if records.is_some() {
+                self.invalidate_result_cache_for_table(collection);
+                let lsns = self.announce_deletions(collection, &[*id], true)?;
+                changes.extend(lsns.into_iter().map(|lsn| (*id, lsn)));
+                continue;
+            }
             changes.push((
                 *id,
                 self.cdc_emit_with_identity(
@@ -468,6 +500,9 @@ impl RedDBRuntime {
                 )?,
             ));
         }
+        if let Some(records) = records {
+            records.send()?;
+        }
 
         Ok(DeleteBatchResult {
             affected,
@@ -476,6 +511,50 @@ impl RedDBRuntime {
             returned,
             _reservations: owned_reservations,
         })
+    }
+
+    /// Runs `write`, which stages and logs the deletion of rows. On a primary
+    /// (`statement`), what it logs and the records of the deleted rows become
+    /// one log batch. The caller holds the publication fence.
+    fn log_deletions<T>(
+        &self,
+        collection: &str,
+        old_keys: &HashMap<EntityId, Vec<(String, String)>>,
+        statement: Option<&mut StatementRecords<'_>>,
+        write: impl FnOnce() -> RedDBResult<T>,
+        deleted: impl FnOnce(&T) -> Vec<EntityId>,
+    ) -> RedDBResult<T> {
+        let Some(statement) = statement else {
+            return write();
+        };
+        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let written = write();
+        let actions = capture.finish();
+        let written = written?;
+        let records = self.deletion_records(collection, &deleted(&written), old_keys);
+        let logged = self.log_rows_and_records(actions, records, 0)?;
+        statement.last_lsn = self.finish_logged_records(logged)?.max(statement.last_lsn);
+        Ok(written)
+    }
+
+    /// Change events for deleted rows, and their records unless they are
+    /// logged already.
+    fn announce_deletions(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        records_logged: bool,
+    ) -> RedDBResult<Vec<u64>> {
+        let operation = crate::replication::cdc::ChangeOperation::Delete;
+        if !records_logged {
+            return self.cdc_emit_batch_no_cache_invalidate(operation, collection, ids, "entity");
+        }
+        Ok(self.inner.cdc.emit_batch_same_collection(
+            operation,
+            collection,
+            "entity",
+            ids.iter().map(|id| id.raw()),
+        ))
     }
 
     fn delete_candidate_matches_filter(
@@ -514,9 +593,13 @@ impl RedDBRuntime {
 
     /// Flushes context-index updates and CDC for each applied mutation.
     /// Returns one LSN per entity in the same order as `applied`.
+    ///
+    /// `records` holds the records of these rows if
+    /// [`Self::persist_update_chunk`] has logged them.
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        records: Option<StatementRecords<'_>>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<Vec<u64>> {
         if applied.is_empty() {
@@ -550,11 +633,21 @@ impl RedDBRuntime {
         );
         let mut lsns = Vec::with_capacity(applied.len());
         for item in applied {
+            let kind = update_cdc_item_kind(self, &item.collection, &item.entity);
+            if records.is_some() {
+                lsns.push(self.inner.cdc.emit(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &item.collection,
+                    item.entity.logical_id().raw(),
+                    kind,
+                ));
+                continue;
+            }
             let lsn = self.cdc_emit_prebuilt_with_columns(
                 crate::replication::cdc::ChangeOperation::Update,
                 &item.collection,
                 &item.entity,
-                update_cdc_item_kind(self, &item.collection, &item.entity),
+                kind,
                 item.metadata.as_ref(),
                 false,
                 None,
@@ -562,24 +655,64 @@ impl RedDBRuntime {
             )?;
             lsns.push(lsn);
         }
+        if let Some(records) = records {
+            records.send()?;
+        }
         Ok(lsns)
+    }
+
+    /// Stores new versions and logs what the replicas get for them in the same
+    /// batch, so a crash keeps both or neither (B-452).
+    pub(crate) fn persist_updates_with_records(
+        &self,
+        applied: &[AppliedEntityMutation],
+        kind: fn(&Self, &str, &UnifiedEntity) -> &'static str,
+        statement: &mut StatementRecords<'_>,
+    ) -> RedDBResult<()> {
+        let write = || {
+            self.persist_applied_entity_mutations(applied)?;
+            let records = applied
+                .iter()
+                .map(|item| {
+                    self.prebuilt_record(
+                        0,
+                        crate::replication::cdc::ChangeOperation::Update,
+                        &item.collection,
+                        &item.entity,
+                        kind(self, &item.collection, &item.entity),
+                        item.metadata.as_ref(),
+                        &item.pre_mutation_fields,
+                    )
+                })
+                .collect::<RedDBResult<Vec<_>>>()?;
+            self.stage_or_publish_logical_records(records)
+        };
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            // The statement logs its rows and records at its end.
+            write()
+        } else {
+            self.with_deferred_store_wal_for_dml_chunk(&mut statement.last_lsn, write)
+        }
     }
 
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        records: Option<&mut StatementRecords<'_>>,
     ) -> RedDBResult<()> {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
-        if let [item] = applied {
+        if let Some(records) = records {
+            self.persist_updates_with_records(applied, update_cdc_item_kind, records)?;
+        } else if let [item] = applied {
             if !self.try_publish_grouped_update(item)? {
                 self.persist_applied_entity_mutations(applied)?;
             }
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
+            self.with_deferred_store_wal_for_dml_chunk(&mut 0, || {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }

@@ -2649,17 +2649,22 @@ impl UnifiedStore {
         if let Some(capture) = capture {
             let _ = capture.finish();
         }
-        let removed = removed?;
-        // Otherwise the next checkpoint writes the whole collection again.
+        self.confirm_removals_logged_elsewhere(collection, &removed?);
+        Ok(())
+    }
+
+    /// `removed` left memory while a caller captured the log records, and that
+    /// caller has written them. Otherwise the next checkpoint writes the whole
+    /// collection again.
+    pub(crate) fn confirm_removals_logged_elsewhere(&self, collection: &str, removed: &[EntityId]) {
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()
             && self.config.embedded_wal_path.is_none()
         {
             if let Some(manager) = self.get_collection(collection) {
-                manager.confirm_logged_removals(&removed);
+                manager.confirm_logged_removals(removed);
             }
         }
-        Ok(())
     }
 
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a

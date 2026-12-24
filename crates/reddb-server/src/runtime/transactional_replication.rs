@@ -287,6 +287,132 @@ pub(crate) struct PendingPrimaryOutbox {
     wal_coords: Option<(usize, u64, u64)>,
 }
 
+/// One outbox row: the records of a statement, or a part of them.
+struct LoggedOutbox {
+    id: EntityId,
+    first_lsn: u64,
+    last_lsn: u64,
+    records: Vec<DurableLogicalRecord>,
+}
+
+impl LoggedOutbox {
+    fn row(&self, xid: u64, cdc_lsn: u64) -> UnifiedEntity {
+        let payload = encode_outbox_payload_binary(&self.records);
+        let mut row = UnifiedEntity::new(
+            self.id,
+            EntityKind::TableRow {
+                table: Arc::from(OUTBOX_COLLECTION),
+                row_id: 0,
+            },
+            EntityData::Row(RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(
+                    [
+                        ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
+                        ("value".into(), reddb_types::Value::Blob(payload)),
+                        (
+                            "cdc_lsn".into(),
+                            reddb_types::Value::UnsignedInteger(cdc_lsn),
+                        ),
+                        (
+                            "last_lsn".into(),
+                            reddb_types::Value::UnsignedInteger(self.last_lsn),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+                schema: None,
+            }),
+        );
+        row.set_xmin(xid);
+        row
+    }
+
+    fn removal(&self) -> StoreWalAction {
+        StoreWalAction::DeleteEntityRecord {
+            collection: OUTBOX_COLLECTION.into(),
+            entity_id: self.id.raw(),
+        }
+    }
+}
+
+/// A large statement gets several outbox rows, so that no single one has to
+/// hold all of its records.
+fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRecord>> {
+    let mut parts = vec![Vec::new()];
+    let mut bytes = 0;
+    for record in records {
+        if bytes + record.bytes.len() > MAX_PENDING_BYTES && bytes > 0 {
+            parts.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += record.bytes.len();
+        parts.last_mut().expect("one part").push(record);
+    }
+    parts
+}
+
+/// Rows and their records in one log batch; see
+/// [`RedDBRuntime::log_rows_and_records`].
+#[derive(Default)]
+#[must_use = "the batch may not be on disk yet"]
+pub(super) struct LoggedRecords {
+    last_lsn: u64,
+    outboxes: Vec<LoggedOutbox>,
+    retired_deletes: Vec<StoreWalAction>,
+    pending_wal: Option<(
+        crate::storage::unified::store::PendingResultCacheAppend,
+        Vec<StoreWalAction>,
+    )>,
+}
+
+/// The records of one autocommit statement; see
+/// [`RedDBRuntime::statement_records`]. The statement announces its changes
+/// while it holds this value, and sends the records after that.
+pub(crate) struct StatementRecords<'a> {
+    runtime: &'a RedDBRuntime,
+    changes: u64,
+    /// The last record that is on disk, or 0.
+    pub(super) last_lsn: u64,
+}
+
+impl StatementRecords<'_> {
+    /// The end of a statement that updated only this one entity.
+    pub(crate) fn announce_update(
+        self,
+        collection: &str,
+        entity: &crate::storage::UnifiedEntity,
+        changed_columns: Option<Vec<String>>,
+    ) -> RedDBResult<()> {
+        self.runtime.invalidate_result_cache();
+        self.runtime.inner.cdc.emit_with_columns(
+            crate::replication::cdc::ChangeOperation::Update,
+            collection,
+            entity.logical_id().raw(),
+            "entity",
+            changed_columns,
+        );
+        self.send()
+    }
+
+    pub(super) fn send(mut self) -> RedDBResult<()> {
+        self.runtime
+            .send_logged_records(std::mem::take(&mut self.last_lsn))
+    }
+}
+
+impl Drop for StatementRecords<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .inner
+            .changes_to_announce
+            .fetch_sub(self.changes, Ordering::AcqRel);
+        // The statement failed after it had stored rows. They stay.
+        let _ = self.runtime.send_logged_records(self.last_lsn);
+    }
+}
+
 // Every replicated commit builds one `PendingFsync` and consumes it at once.
 // Boxing it would add an allocation to the commit path.
 #[allow(clippy::large_enum_variant)]
@@ -354,14 +480,12 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
-        if self.primary_replication().is_none() {
+        if self.primary_replication().is_none() || self.keep_records_for_statement(&mut records) {
             return Ok(());
         }
         let target_lsn =
             self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
-        self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast()
-            .map_err(|error| self.stored_but_not_replicated(error))
+        self.send_logged_records(target_lsn)
     }
 
     /// Keep both sides of a dead-letter move and all group metadata in one
@@ -557,10 +681,10 @@ impl RedDBRuntime {
     }
 
     #[cfg(target_family = "wasm")]
-    fn capture_publication(&self, _record: &mut ChangeRecord) {}
+    pub(super) fn capture_publication(&self, _record: &mut ChangeRecord) {}
 
     #[cfg(not(target_family = "wasm"))]
-    fn capture_publication(&self, record: &mut ChangeRecord) {
+    pub(super) fn capture_publication(&self, record: &mut ChangeRecord) {
         if self.primary_replication().is_none() || record.collection.is_empty() {
             return;
         }
@@ -602,22 +726,18 @@ impl RedDBRuntime {
                 .or_default()
                 .push(xid, record);
         }
-        if self.primary_replication().is_none() {
+        let mut records = vec![record];
+        if self.primary_replication().is_none() || self.keep_records_for_statement(&mut records) {
             return Ok(());
         }
         // This path also retains already-running autocommits when an earlier
         // transaction's projection failed. Never skip an unpublished prefix.
-        let target_lsn = self.persist_logical_outbox_grouped(
-            vec![record],
-            0,
-            DeferredStoreWalActions::default(),
-        )?;
+        let target_lsn =
+            self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
         if defer {
             return Ok(());
         }
-        self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast()
-            .map_err(|error| self.stored_but_not_replicated(error))
+        self.send_logged_records(target_lsn)
     }
 
     pub(super) fn stage_published_delete(
@@ -1201,7 +1321,7 @@ impl RedDBRuntime {
                         ("value".into(), reddb_types::Value::Blob(payload_bytes)),
                         (
                             "cdc_lsn".into(),
-                            reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
+                            reddb_types::Value::UnsignedInteger(self.cdc_lsn_to_keep()),
                         ),
                         ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
                     ]
@@ -1483,7 +1603,7 @@ impl RedDBRuntime {
                         ("value".into(), reddb_types::Value::Blob(payload_bytes)),
                         (
                             "cdc_lsn".into(),
-                            reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
+                            reddb_types::Value::UnsignedInteger(self.cdc_lsn_to_keep()),
                         ),
                         (
                             "last_lsn".into(),
@@ -1880,270 +2000,297 @@ impl RedDBRuntime {
     /// share ONE `.rdb` WAL fsync per wave.
     fn persist_logical_outbox_grouped(
         &self,
+        records: Vec<ChangeRecord>,
+        outbox_xid: u64,
+        actions: DeferredStoreWalActions,
+    ) -> RedDBResult<u64> {
+        let logged = self.log_rows_and_records(actions, records, outbox_xid)?;
+        self.finish_logged_records(logged)
+    }
+
+    /// Puts rows (`actions`) and their records for the replicas into the log
+    /// as one batch, so a crash keeps both or neither. The rows must have been
+    /// staged under the same hold of `vault_publication_lock`.
+    ///
+    /// The batch need not be on disk when this returns. Call
+    /// [`Self::finish_logged_records`] without the lock to wait for it.
+    pub(super) fn log_rows_and_records(
+        &self,
+        mut actions: DeferredStoreWalActions,
         mut records: Vec<ChangeRecord>,
         outbox_xid: u64,
-        mut actions: DeferredStoreWalActions,
-    ) -> RedDBResult<u64> {
+    ) -> RedDBResult<LoggedRecords> {
         let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        forget_outdated_rows(&store, &mut records)?;
         if records.is_empty() {
-            let _storage = store.vault_publication_lock.lock();
             store
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            return Ok(0);
+            return Ok(LoggedRecords::default());
         }
-
-        let (first_lsn, last, outbox_id, durable_records, retired_deletes, pending_wal) = {
-            let _storage = store.vault_publication_lock.lock();
-            forget_outdated_rows(&store, &mut records)?;
-            if records.is_empty() {
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                return Ok(0);
-            }
-            let _publication = self.inner.logical_publication.lock();
-            let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
-            if outbox_xid != 0 {
-                if records.len() > MAX_PENDING_RECORDS
-                    || records
-                        .iter()
-                        .map(|record| record.encode_compact().len())
-                        .sum::<usize>()
-                        > MAX_PENDING_BYTES
-                {
-                    return Err(PendingLogicalChanges::limit_error());
-                }
-                records = vec![ChangeRecord::for_transaction(
-                    0,
-                    crate::utils::now_unix_millis(),
-                    records,
-                )
-                .with_term(self.current_replication_term())];
-            }
-            for (index, record) in records.iter_mut().enumerate() {
-                record.lsn = first.checked_add(index as u64 + 1).ok_or_else(|| {
-                    RedDBError::Internal("logical replication LSN exhausted".into())
-                })?;
-            }
-            let durable_records: Vec<DurableLogicalRecord> = records
-                .iter()
-                .map(DurableLogicalRecord::from_record)
-                .collect();
-            if outbox_xid != 0
-                && durable_records.iter().any(|record| {
-                    record.bytes.len().saturating_mul(2).saturating_add(96)
-                        > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
-                })
+        let _publication = self.inner.logical_publication.lock();
+        let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        if outbox_xid != 0 {
+            if records.len() > MAX_PENDING_RECORDS
+                || records
+                    .iter()
+                    .map(|record| record.encode_compact().len())
+                    .sum::<usize>()
+                    > MAX_PENDING_BYTES
             {
-                return Err(RedDBError::InvalidOperation(
-                    "transaction exceeds replication transport limit; ROLLBACK is required".into(),
-                ));
+                return Err(PendingLogicalChanges::limit_error());
             }
-            let first_lsn = durable_records.first().expect("nonempty outbox").lsn;
-            let last = durable_records.last().expect("nonempty outbox").lsn;
-            let payload_bytes = encode_outbox_payload_binary(&durable_records);
-            let outbox_id = store.next_entity_id();
-            let mut outbox = UnifiedEntity::new(
-                outbox_id,
-                EntityKind::TableRow {
-                    table: Arc::from(OUTBOX_COLLECTION),
-                    row_id: 0,
-                },
-                EntityData::Row(RowData {
-                    columns: Vec::new(),
-                    named: Some(Box::new(
-                        [
-                            ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
-                            ("value".into(), reddb_types::Value::Blob(payload_bytes)),
-                            (
-                                "cdc_lsn".into(),
-                                reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
-                            ),
-                            ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    )),
-                    schema: None,
-                }),
-            );
-            outbox.set_xmin(outbox_xid);
+            records =
+                vec![
+                    ChangeRecord::for_transaction(0, crate::utils::now_unix_millis(), records)
+                        .with_term(self.current_replication_term()),
+                ];
+        }
+        for (index, record) in records.iter_mut().enumerate() {
+            record.lsn = first
+                .checked_add(index as u64 + 1)
+                .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+        }
+        let durable_records: Vec<DurableLogicalRecord> = records
+            .iter()
+            .map(DurableLogicalRecord::from_record)
+            .collect();
+        if outbox_xid != 0
+            && durable_records.iter().any(|record| {
+                record.bytes.len().saturating_mul(2).saturating_add(96)
+                    > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
+            })
+        {
+            return Err(RedDBError::InvalidOperation(
+                "transaction exceeds replication transport limit; ROLLBACK is required".into(),
+            ));
+        }
+        let last = durable_records.last().expect("nonempty outbox").lsn;
+        let cdc_lsn = self.cdc_lsn_to_keep();
+        let outboxes: Vec<LoggedOutbox> = split_outbox(durable_records)
+            .into_iter()
+            .map(|records| LoggedOutbox {
+                id: store.next_entity_id(),
+                first_lsn: records.first().expect("nonempty outbox").lsn,
+                last_lsn: records.last().expect("nonempty outbox").lsn,
+                records,
+            })
+            .collect();
+        let mut retired_deletes = Vec::new();
+        if let Some(primary) = self.primary_replication() {
+            let durable_head = primary.durable_projection_lsn();
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                // O(1) amortized retirement from the in-memory ordered queue
+                // instead of scanning all of `red.storage.metadata` under
+                // both global locks on every primary commit.
+                while retired_deletes.len() < 64
+                    && tracker
+                        .unretired
+                        .front()
+                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
+                {
+                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
+                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                        collection: OUTBOX_COLLECTION.into(),
+                        entity_id: old_id.raw(),
+                    });
+                }
+            } else {
+                drop(tracker);
+                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+                    let _ =
+                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                            if !self.snapshot_manager().is_active(entity.xmin) {
+                                if let EntityData::Row(row) = &entity.data {
+                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
+                                        == Some(OUTBOX_KEY);
+                                    let old_last_lsn =
+                                        row.get_field("last_lsn").and_then(|v| match v {
+                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                            _ => None,
+                                        });
+                                    if is_outbox
+                                        && old_last_lsn
+                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
+                                    {
+                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                            collection: OUTBOX_COLLECTION.into(),
+                                            entity_id: entity.id.raw(),
+                                        });
+                                    }
+                                }
+                            }
+                            true
+                        });
+                }
+            }
+        }
+        store.get_or_create_collection(OUTBOX_COLLECTION);
+        for outbox in &outboxes {
             let action = StoreWalAction::upsert_entity(
                 OUTBOX_COLLECTION,
-                &outbox,
+                &outbox.row(outbox_xid, cdc_lsn),
                 None,
                 store.format_version(),
             );
-            let mut retired_deletes = Vec::new();
-            if let Some(primary) = self.primary_replication() {
-                let durable_head = primary.durable_projection_lsn();
-                let mut tracker = self.inner.outbox_tracker.lock();
-                if tracker.seeded {
-                    // O(1) amortized retirement from the in-memory ordered queue
-                    // instead of scanning all of `red.storage.metadata` under
-                    // both global locks on every primary commit.
-                    while retired_deletes.len() < 64
-                        && tracker
-                            .unretired
-                            .front()
-                            .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
-                    {
-                        let (_, old_id) = tracker.unretired.pop_front().expect("checked");
-                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                            collection: OUTBOX_COLLECTION.into(),
-                            entity_id: old_id.raw(),
-                        });
-                    }
-                } else {
-                    drop(tracker);
-                    if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                        let _ = manager.try_for_each_entity(
-                            usize::MAX,
-                            &mut |entity: &UnifiedEntity| {
-                                if !self.snapshot_manager().is_active(entity.xmin) {
-                                    if let EntityData::Row(row) = &entity.data {
-                                        let is_outbox =
-                                            row.get_field("key").and_then(|v| v.as_text())
-                                                == Some(OUTBOX_KEY);
-                                        let old_last_lsn =
-                                            row.get_field("last_lsn").and_then(|v| match v {
-                                                reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                                _ => None,
-                                            });
-                                        if is_outbox
-                                            && old_last_lsn
-                                                .is_some_and(|old_lsn| old_lsn <= durable_head)
-                                        {
-                                            retired_deletes.push(
-                                                StoreWalAction::DeleteEntityRecord {
-                                                    collection: OUTBOX_COLLECTION.into(),
-                                                    entity_id: entity.id.raw(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                true
-                            },
-                        );
-                    }
-                }
-            }
-            store.get_or_create_collection(OUTBOX_COLLECTION);
             store
                 .apply_replayed_action(&action, true)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             actions.push(action);
-            for delete_action in &retired_deletes {
-                actions.push(delete_action.clone());
-            }
-            replication_crash_point("before_wal");
-            let staged_count = {
-                let mut pending = self.inner.pending_outbox_lsns.lock();
-                pending.insert(last);
-                pending.len()
-            };
-            let sync_coalesce_target = self.primary_replication().map_or(0u8, |primary| {
-                u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
-            });
-            let pending_wal = match store
-                .enqueue_deferred_store_wal_actions_with_sync_target(actions, sync_coalesce_target)
-            {
-                Ok(pending) => pending,
-                Err(error) => {
-                    self.inner.outbox_tracker.lock().invalidate();
-                    self.inner.pending_outbox_lsns.lock().remove(&last);
-                    self.inner.pending_outbox_cv.notify_all();
-                    store
-                        .apply_replayed_action(
-                            &StoreWalAction::DeleteEntityRecord {
-                                collection: OUTBOX_COLLECTION.into(),
-                                entity_id: outbox_id.raw(),
-                            },
-                            true,
-                        )
-                        .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
-                    return Err(RedDBError::Internal(error.to_string()));
-                }
-            };
-            self.inner
-                .logical_allocated_lsn
-                .store(last, Ordering::Release);
-            COMMIT_RECEIPTS.with(|frames| {
-                for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
-                    if *runtime == Arc::as_ptr(&self.inner) as usize {
-                        *receipt = Some(last);
-                    }
-                }
-            });
-            let durable_records = if pending_wal.is_none() {
-                for delete_action in &retired_deletes {
-                    let _ = store.apply_replayed_action(delete_action, true);
-                }
-                {
-                    let mut tracker = self.inner.outbox_tracker.lock();
-                    if tracker.seeded {
-                        tracker.unretired.push_back((last, outbox_id));
-                        tracker
-                            .ready_to_publish
-                            .insert(first_lsn, (outbox_id, last, durable_records));
-                    }
-                }
-                self.inner.pending_outbox_lsns.lock().remove(&last);
-                self.inner.pending_outbox_cv.notify_all();
-                Vec::new()
-            } else {
-                durable_records
-            };
-            (
-                first_lsn,
-                last,
-                outbox_id,
-                durable_records,
-                retired_deletes,
-                pending_wal,
-            )
+        }
+        for delete_action in &retired_deletes {
+            actions.push(delete_action.clone());
+        }
+        replication_crash_point("before_wal");
+        let staged_count = {
+            let mut pending = self.inner.pending_outbox_lsns.lock();
+            let others = pending.len();
+            pending.extend(outboxes.iter().map(|outbox| outbox.last_lsn));
+            others + 1
         };
+        let sync_coalesce_target = self.primary_replication().map_or(0u8, |primary| {
+            u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
+        });
+        let pending_wal = match store
+            .enqueue_deferred_store_wal_actions_with_sync_target(actions, sync_coalesce_target)
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.inner.outbox_tracker.lock().invalidate();
+                self.forget_pending_outboxes(outboxes.iter().map(|outbox| outbox.last_lsn));
+                for outbox in &outboxes {
+                    store
+                        .apply_replayed_action(&outbox.removal(), true)
+                        .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                }
+                return Err(RedDBError::Internal(error.to_string()));
+            }
+        };
+        self.inner
+            .logical_allocated_lsn
+            .store(last, Ordering::Release);
+        COMMIT_RECEIPTS.with(|frames| {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
+                if *runtime == Arc::as_ptr(&self.inner) as usize {
+                    *receipt = Some(last);
+                }
+            }
+        });
+        let mut logged = LoggedRecords {
+            last_lsn: last,
+            outboxes,
+            retired_deletes,
+            pending_wal,
+        };
+        if logged.pending_wal.is_none() {
+            for delete_action in &logged.retired_deletes {
+                let _ = store.apply_replayed_action(delete_action, true);
+            }
+            self.note_durable_records(&mut logged);
+        }
+        Ok(logged)
+    }
 
-        if let Some((mut pending, fallback_actions)) = pending_wal {
+    /// Waits until the batch is on disk and returns the position of its last
+    /// record, or 0 if it had none. After an error nothing of it is kept, and
+    /// the caller has to take back its rows.
+    pub(super) fn finish_logged_records(&self, mut logged: LoggedRecords) -> RedDBResult<u64> {
+        let last = logged.last_lsn;
+        if last == 0 {
+            return Ok(0);
+        }
+        if let Some((mut pending, fallback_actions)) = logged.pending_wal.take() {
+            let store = self.inner.db.snapshot().store();
             let flush_res = store.complete_grouped_actions(&mut pending, &fallback_actions);
             if let Err(error) = flush_res {
                 self.inner.outbox_tracker.lock().invalidate();
                 let _storage = store.vault_publication_lock.lock();
-                let _ = store.apply_replayed_action(
-                    &StoreWalAction::DeleteEntityRecord {
-                        collection: OUTBOX_COLLECTION.into(),
-                        entity_id: outbox_id.raw(),
-                    },
-                    true,
-                );
-                self.inner.pending_outbox_lsns.lock().remove(&last);
-                self.inner.pending_outbox_cv.notify_all();
+                for outbox in &logged.outboxes {
+                    let _ = store.apply_replayed_action(&outbox.removal(), true);
+                }
+                self.forget_pending_outboxes(logged.outboxes.iter().map(|outbox| outbox.last_lsn));
                 // A later writer may have left its durable record to this one.
                 let _ = self.publish_ready_outboxes_fast();
                 return Err(RedDBError::Internal(error.to_string()));
             }
-            if !retired_deletes.is_empty() {
+            if !logged.retired_deletes.is_empty() {
                 let _storage = store.vault_publication_lock.lock();
-                for delete_action in &retired_deletes {
+                for delete_action in &logged.retired_deletes {
                     let _ = store.apply_replayed_action(delete_action, true);
                 }
             }
-            {
-                let mut tracker = self.inner.outbox_tracker.lock();
-                if tracker.seeded {
-                    tracker.unretired.push_back((last, outbox_id));
-                    tracker
-                        .ready_to_publish
-                        .insert(first_lsn, (outbox_id, last, durable_records));
-                }
-            }
-            self.inner.pending_outbox_lsns.lock().remove(&last);
-            self.inner.pending_outbox_cv.notify_all();
+            self.note_durable_records(&mut logged);
         }
         replication_crash_point("after_wal");
         Ok(last)
+    }
+
+    /// The records are on disk: they may go to the replicas in their order.
+    fn note_durable_records(&self, logged: &mut LoggedRecords) {
+        let outboxes = std::mem::take(&mut logged.outboxes);
+        let written: Vec<u64> = outboxes.iter().map(|outbox| outbox.last_lsn).collect();
+        {
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                for outbox in outboxes {
+                    tracker.unretired.push_back((outbox.last_lsn, outbox.id));
+                    tracker.ready_to_publish.insert(
+                        outbox.first_lsn,
+                        (outbox.id, outbox.last_lsn, outbox.records),
+                    );
+                }
+            }
+        }
+        self.forget_pending_outboxes(written);
+    }
+
+    fn forget_pending_outboxes(&self, last_lsns: impl IntoIterator<Item = u64>) {
+        let mut pending = self.inner.pending_outbox_lsns.lock();
+        for lsn in last_lsns {
+            pending.remove(&lsn);
+        }
+        drop(pending);
+        self.inner.pending_outbox_cv.notify_all();
+    }
+
+    /// Sends records that are on disk to the replicas, after all earlier ones.
+    pub(super) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
+        if last_lsn == 0 {
+            return Ok(());
+        }
+        self.wait_for_prior_outboxes_durable(last_lsn);
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
+    }
+
+    /// The position of the change events that a restart has to continue from.
+    /// It counts the changes that are being logged and are announced later, so
+    /// a restart never gives a number twice.
+    fn cdc_lsn_to_keep(&self) -> u64 {
+        // In this order: a change that is announced in between counts twice,
+        // which only leaves out a number.
+        let announced_later = self.inner.changes_to_announce.load(Ordering::Acquire);
+        self.inner.cdc.current_lsn().saturating_add(announced_later)
+    }
+
+    /// The records of an autocommit statement on a primary that changes up to
+    /// `changes` rows and logs the records together with them. `None` if this
+    /// server sends no records, or if a transaction sends them.
+    pub(crate) fn statement_records(&self, changes: usize) -> Option<StatementRecords<'_>> {
+        if self.primary_replication().is_none() || self.current_xid().is_some() {
+            return None;
+        }
+        let changes = changes as u64;
+        self.inner
+            .changes_to_announce
+            .fetch_add(changes, Ordering::AcqRel);
+        Some(StatementRecords {
+            runtime: self,
+            changes,
+            last_lsn: 0,
+        })
     }
 
     pub(super) fn persist_logical_outbox(
@@ -2213,7 +2360,7 @@ impl RedDBRuntime {
                         ("value".into(), reddb_types::Value::Blob(payload_bytes)),
                         (
                             "cdc_lsn".into(),
-                            reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
+                            reddb_types::Value::UnsignedInteger(self.cdc_lsn_to_keep()),
                         ),
                         ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
                     ]

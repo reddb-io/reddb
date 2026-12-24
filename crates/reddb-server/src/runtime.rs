@@ -1555,6 +1555,9 @@ struct RuntimeInner {
     logical_publication: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// Rows of running statements that are logged and get their change event
+    /// afterwards. See `cdc_lsn_to_keep`.
+    changes_to_announce: std::sync::atomic::AtomicU64,
     pending_outbox_cv: parking_lot::Condvar,
     outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
     /// Transaction-scoped table UPDATE CLAIM ownership.
@@ -2216,7 +2219,7 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
-mod transactional_replication;
+pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
