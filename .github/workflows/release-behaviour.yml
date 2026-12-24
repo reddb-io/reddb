@@ -7,12 +7,16 @@ on:
     inputs:
       tag:
         description: Release tag, such as v1.2.3
-        required: true
+        default: ''
+      run:
+        description: Or the number of a Release run that built a candidate
+        default: ''
       only:
         description: Run only the checks with this text in their title
         default: ''
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -29,8 +33,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run }}
         run: |
-          gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
+          if [ -n "$RUN" ]; then
+            gh run download "$RUN" -n linux-x86_64 -D program
+          else
+            gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
+          fi
           cd program
           test "$(cut -d' ' -f1 red-linux-x86_64.sha256)" = "$(sha256sum red-linux-x86_64 | cut -d' ' -f1)"
           chmod +x red-linux-x86_64

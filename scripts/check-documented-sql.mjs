@@ -17,7 +17,6 @@ async function query(text) {
 }
 // Numbers that JSON can't hold exactly arrive as {"$decimal":"1.5"}.
 const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
-  : Array.isArray(value) ? '[' + value.map(show).join(', ') + ']'
   : value.$uint ?? value.$int ?? value.$decimal ?? JSON.stringify(value)
 
 const checks = [...functionChecks]
@@ -39,7 +38,8 @@ for (const { query: text, call, expected, includes, part } of checks) {
     actual = call && !part ? rows.map(row => show('v' in row ? row.v : Object.values(row)[0])).join(', ') : values.join(', ')
     right = part ? values.some(value => value.includes(part))
       : includes !== undefined ? values.includes(includes)
-      : expected === undefined || actual === expected
+      // A server sends arrays as JSON, without the spaces of a printed SQL array.
+      : expected === undefined || actual === (expected.startsWith('[') ? expected.replaceAll(', ', ',') : expected)
   } catch (error) { actual = error.message; right = false }
   if (right) continue
   wrong++
