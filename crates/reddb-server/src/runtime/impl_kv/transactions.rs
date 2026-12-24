@@ -369,6 +369,9 @@ impl RedDBRuntime {
         {
             events.retain(|(xid, _)| *xid < writer_xid);
         }
+        if let Some(keys) = self.inner.pending_kv_keys.write().get_mut(&connection_id) {
+            keys.retain(|(xid, _, _)| *xid < writer_xid);
+        }
     }
 }
 
