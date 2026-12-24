@@ -430,3 +430,84 @@ fn inexact_sum_preserves_the_original_scan_order() {
         after.records[0].get("total")
     );
 }
+
+/// B-588: a sealed block stores every value as `f64`. A SUM over it still has
+/// the type that the rows give, before and after a checkpoint and a restart.
+#[test]
+fn sealed_sums_keep_the_type_of_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("types.rdb");
+    let open = || {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt
+    };
+    let (whole, float) = (Value::Integer, Value::Float);
+    let tables = [
+        (
+            "whole",
+            ["10", "20", "30", "42"],
+            [whole(102), whole(50), whole(42)],
+        ),
+        (
+            "floats",
+            ["1.0", "2.0", "3.0", "4.0"],
+            [float(10.0), float(5.0), float(4.0)],
+        ),
+        // 0.5 + 0.5 is a FLOAT, and the single 2 is a whole number.
+        (
+            "mixed",
+            ["1", "0.5", "0.5", "2"],
+            [float(4.0), float(1.0), whole(2)],
+        ),
+        (
+            "fractions",
+            ["1", "0.5", "2", "3"],
+            [float(6.5), float(2.5), whole(3)],
+        ),
+    ];
+    let check = |rt: &RedDBRuntime, when: &str| {
+        for (table, _, [all, middle, last]) in &tables {
+            for (filter, expected) in [
+                ("", all),
+                (" WHERE ts >= 1", all),
+                (" WHERE ts BETWEEN 2 AND 3", middle),
+                (" WHERE ts > 3", last),
+                (" WHERE ts > 9", &Value::Null),
+            ] {
+                let sql = format!("SELECT SUM(value) AS total FROM {table}{filter}");
+                let result = rt.execute_query(&sql).expect("sum").result;
+                assert_eq!(
+                    result.records[0].get("total"),
+                    Some(expected),
+                    "{when}: {sql}"
+                );
+            }
+        }
+    };
+    {
+        let rt = open();
+        for (table, values, _) in &tables {
+            rt.execute_query(&format!(
+                "CREATE HYPERTABLE {table} TIME_COLUMN ts CHUNK_INTERVAL '1h'"
+            ))
+            .unwrap();
+            for (index, value) in values.iter().enumerate() {
+                rt.execute_query(&format!(
+                    "INSERT INTO {table} (ts, value) VALUES ({}, {value})",
+                    index + 1
+                ))
+                .unwrap();
+            }
+        }
+        check(&rt, "from the rows");
+        for (table, ..) in &tables {
+            assert_eq!(rt.seal_hypertable_chunks(table).unwrap(), 1);
+        }
+        check(&rt, "from the sealed block");
+        rt.checkpoint().unwrap();
+        check(&rt, "after a checkpoint");
+    }
+    check(&open(), "after a restart");
+}
