@@ -5,6 +5,18 @@
 <p>In Python, <code>reddb</code> includes the native binding, while <a href="https://github.com/reddb-io/reddb/tree/main/drivers/python-asyncio"><code>reddb-asyncio</code></a> is a separate asynchronous remote client. Rust uses <code>reddb-io-client</code> with Cargo features for the chosen transport. Go, .NET (including C# and F#), Java, Kotlin, PHP, Dart/Flutter, C++ and Zig also have driver implementations. The Rust crate and the JavaScript packages are published; the drivers for the other languages are not published yet, so <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/clients/drivers.md">install them from source</a>. Native integrations that need a C interface can use the <a href="https://github.com/reddb-io/reddb/blob/main/crates/reddb-ffi/include/reddb.h">shared C ABI</a>.</p>
 <p>A protocol is the language spoken over a connection. A <code>red://</code> URI selects RedWire in a driver that implements it. An <code>https://</code> endpoint uses HTTP over TLS. To use an existing PostgreSQL client, configure the server’s PostgreSQL listener and follow the <a href="{{page:postgresql}}">psql and pgx examples</a>.</p>
 <p><a href="{{page:rest-lab}}">Try the local REST API</a> with fetch and an editable table in the browser.</p>
+<h2 id="server">Query a server from JavaScript</h2>
+<p>Install <code>@reddb-io/client</code> with npm. Connect once when your program starts, and send values as parameters.</p>
+<pre><code class="language-javascript">import { connect } from '@reddb-io/client'
+
+const db = await connect('http://localhost:5000')
+await db.query('CREATE TABLE airports (code TEXT PRIMARY KEY, city TEXT)')
+await db.query('INSERT INTO airports (code, city) VALUES ($1, $2), ($3, $4)', ['LIS', 'Lisbon', 'MAD', 'Madrid'])
+
+const { rows } = await db.query('SELECT city FROM airports WHERE code = $1', ['LIS'])
+console.log(rows) // [ { city: 'Lisbon' } ]
+await db.close()</code></pre>
+<p>For logins, transactions, large imports and queue workers, follow <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/guides/javascript-server.md">Use a RedDB Server from JavaScript</a>.</p>
 <h2 id="browser-version">Run a query in the browser</h2>
 <p>Install <code>@reddb-io/browser</code> with npm. Open an in-memory database, query a literal airport code and close the database when the query finishes.</p>
 <pre><code class="language-javascript">import { openEmbedded } from '@reddb-io/browser'

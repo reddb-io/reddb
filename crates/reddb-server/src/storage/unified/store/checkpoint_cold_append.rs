@@ -22,10 +22,18 @@ pub(super) fn posting(
     Ok(Some(posting))
 }
 
+/// Whether the published indexes of this entity can be kept up to date from
+/// the entity alone. A row without column names could hide a `key`, and a
+/// queue message has entries of its own. Vectors, nodes and edges have no key.
 pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
-    matches!(&entity.data, EntityData::Row(row)
-        if row.named.is_some() || row.schema.is_some() || row.columns.is_empty())
-        && entity.branch_version().is_none()
+    let classified = match &entity.data {
+        EntityData::Row(row) => {
+            row.named.is_some() || row.schema.is_some() || row.columns.is_empty()
+        }
+        EntityData::Vector(_) | EntityData::Node(_) | EntityData::Edge(_) => true,
+        EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => false,
+    };
+    classified && entity.branch_version().is_none()
 }
 
 /// What a checkpoint publishes for a changed row, as
@@ -271,15 +279,14 @@ impl<'a> PostingPlan<'a> {
         self.change_count += added_count;
     }
 
-    /// Add and remove the planned entries, each tree's additions in one
-    /// sorted pass instead of a descent and a leaf write for every entry.
     pub(super) fn trees(&self) -> Vec<&'a Arc<BTree>> {
         self.buckets.iter().map(|bucket| bucket.tree).collect()
     }
 
-    pub(super) fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
+    /// Add and remove the planned entries, each tree's in one sorted pass
+    /// instead of a descent and a leaf write for every entry.
+    pub(super) fn apply(self) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
-        let missing = || StoreError::Serialization("validated index posting disappeared".into());
         let mut timing = PostingApplyTiming::default();
         for mut bucket in self.buckets {
             if !bucket.sorted {
@@ -305,20 +312,14 @@ impl<'a> PostingPlan<'a> {
             if !bucket.removed.is_empty() {
                 let removed_refs: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
                 let started = std::time::Instant::now();
-                if batch_removals {
-                    if !bucket
-                        .tree
-                        .delete_sorted_postings(&removed_refs)
-                        .map_err(failed)?
-                    {
-                        return Err(missing());
-                    }
-                } else {
-                    for key in &removed_refs {
-                        if !bucket.tree.delete(key).map_err(failed)? {
-                            return Err(missing());
-                        }
-                    }
+                if !bucket
+                    .tree
+                    .delete_sorted_postings(&removed_refs)
+                    .map_err(failed)?
+                {
+                    return Err(StoreError::Serialization(
+                        "validated index posting disappeared".into(),
+                    ));
                 }
                 timing.remove += started.elapsed();
                 timing.removed += bucket.removed.len();
@@ -352,7 +353,9 @@ pub(crate) struct PreparedSparseDelta {
     previous_segments: Vec<(u64, u64)>,
     snapshot_revisions: Vec<(u64, u64)>,
     untracked_visibility_revision: u64,
-    excluded_xids: std::collections::HashSet<u64>,
+    /// The transactions that created and deleted each prepared row. One of
+    /// them may be open or rolled back when the fence is taken.
+    transactions: Vec<(EntityId, u64, u64)>,
     pending_vault: std::collections::HashSet<EntityId>,
     base_max_id: Option<u64>,
     data_tree_ptr: usize,
@@ -535,6 +538,7 @@ impl UnifiedStore {
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, true);
 
         let mut rows = HashMap::with_capacity(ids.len());
+        let mut transactions = Vec::with_capacity(ids.len());
         let slot_count = 1 + secondary_handles.len();
         let mut pre_verified_postings: Vec<Vec<(Vec<u8>, EntityId)>> = (0..slot_count)
             .map(|slot| {
@@ -877,12 +881,14 @@ impl UnifiedStore {
                         paged_proof,
                         key_p,
                         entity.max_transaction_id(),
+                        (id, entity.xmin, entity.xmax),
                     ))
                 });
                 if let Some(err) = secondary_err {
                     return Err(err);
                 }
-                let Some(Some((raw, projected, paged_proof, key_p, max_xid))) = row_info else {
+                let Some(Some((raw, projected, paged_proof, key_p, max_xid, writers))) = row_info
+                else {
                     continue;
                 };
                 let alternative = projected.as_ref().filter(|_| paged_proof);
@@ -931,6 +937,7 @@ impl UnifiedStore {
                 }
                 used_bytes = used_bytes.saturating_add(row_cost);
                 changed_xid_high_water_mark = changed_xid_high_water_mark.max(max_xid);
+                transactions.push(writers);
                 if overflow_eligible {
                     overflow_chunk_bytes = overflow_chunk_bytes.saturating_add(final_bytes.len());
                     overflow_chunk.push((id, final_bytes));
@@ -1162,7 +1169,7 @@ impl UnifiedStore {
             previous_segments,
             snapshot_revisions,
             untracked_visibility_revision,
-            excluded_xids,
+            transactions,
             pending_vault,
             base_max_id,
             data_tree_ptr,
@@ -1356,7 +1363,6 @@ impl UnifiedStore {
                                 && prep.previous_segments == previous.segments
                                 && prep.untracked_visibility_revision
                                     == current.untracked_visibility_revision
-                                && prep.excluded_xids == *current.excluded_xids
                                 && prep.pending_vault == *current.pending_vault
                                 && prep.base_max_id == base_max_id
                                 && prep.prewrite_epoch.is_none_or(|epoch| {
@@ -1393,6 +1399,15 @@ impl UnifiedStore {
                                 tail_mutated.into_iter().collect();
                             superseded.extend(removed.iter().copied());
                             superseded.extend(deferred.iter().copied());
+                            // Other transactions are open now than during the
+                            // preparation. Only their rows are done again.
+                            let excluded = |xid: &u64| current.excluded_xids.contains(xid);
+                            superseded.extend(
+                                prep.transactions
+                                    .iter()
+                                    .filter(|(_, xmin, xmax)| excluded(xmin) || excluded(xmax))
+                                    .map(|(id, _, _)| *id),
+                            );
                             Some((prep, superseded))
                         });
 
@@ -1484,7 +1499,7 @@ impl UnifiedStore {
                             let deleting = removed.contains(id);
                             if eligible != (if deleting { None } else { Some(true) }) {
                                 return super::checkpoint_delta::declined(
-                                    "a changed row is in the vault or not a classified table row",
+                                    "a changed row is in the vault or not classified",
                                 );
                             }
                             // Keep the old image only while comparing this row's projections.
@@ -1628,11 +1643,7 @@ impl UnifiedStore {
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.len();
-                            let batch_removals = std::env::var_os(
-                                "REDDB_EXPERIMENTAL_CHECKPOINT_BATCH_POSTING_DELETES",
-                            )
-                            .is_some_and(|value| value == "1");
-                            let posting_timing = postings.apply(batch_removals)?;
+                            let posting_timing = postings.apply()?;
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
                             let validate_ms = projecting.duration_since(started).as_millis() as u64;
@@ -1661,7 +1672,6 @@ impl UnifiedStore {
                                     posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
-                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             } else {
@@ -1678,7 +1688,6 @@ impl UnifiedStore {
                                     posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
-                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             }

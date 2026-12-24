@@ -882,7 +882,7 @@ livenessProbe:
 readinessProbe:
   {{- if eq $probeType "exec" }}
   exec:
-    command: ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
+    command: ["/usr/local/bin/red", "health", "ready", "--http", "--bind", "127.0.0.1:5000"]
   {{- else }}
   httpGet:
     path: {{ default "/health/ready" .Values.probes.readiness.path }}

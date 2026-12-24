@@ -31,7 +31,7 @@ final-status-level = "slow"
 # Fixed-work storage campaigns reserve the runner while measuring their finite
 # I/O workload. Keep the ordinary timeout and every operation/assertion.
 [[profile.default.overrides]]
-filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection)'
+filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
 threads-required = "num-cpus"
 
 # Building a 200-table persistent catalog is intentionally CPU- and I/O-heavy:
@@ -50,10 +50,11 @@ filter = 'test(massive_catalog_forces_meta_overflow_chain)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# They fill a whole vault, or check every file of a database: 64 to 70 s on
-# a fast public runner, and past the 120 s ceiling on the slower ones.
+# They fill a whole vault, check every file of a database, or compare two write
+# paths: 64 to 98 s on a fast public runner, and past the 120 s ceiling on the
+# slower ones.
 [[profile.default.overrides]]
-filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text)'
+filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text) | test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
@@ -99,7 +100,7 @@ fail-fast = false
 # These storage correctness regressions must fail on their first execution.
 # Keep their ordinary timeouts; retries must not turn a race into a green run.
 [[profile.ci.overrides]]
-filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection)'
+filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
 threads-required = "num-cpus"
 retries = 0
 

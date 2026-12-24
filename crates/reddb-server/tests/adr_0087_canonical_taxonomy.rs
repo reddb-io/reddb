@@ -930,32 +930,8 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open runtime");
     let (supervisor, coordinator) = attach_two_node_coordinator(&rt, tokio_rt.handle().clone());
 
-    // Seed expired TTL row + expired hypertable chunk on node-1.
-    let now = now_unix_ms();
-    let past = now.saturating_sub(30_000);
-    exec(&rt, "CREATE TABLE ttl_guarded (id INT, note TEXT)");
-    exec(
-        &rt,
-        &format!(
-            "INSERT INTO ttl_guarded (id, note) VALUES (1, 'mirror-row') WITH EXPIRES AT {past}"
-        ),
-    );
-
-    exec(
-        &rt,
-        "CREATE HYPERTABLE ht_guarded TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'",
-    );
-    // The TTL follows below, so that nothing expires before node-2 owns it.
-    rt.db().hypertables().set_default_ttl_ns("ht_guarded", None);
-    let old = now.saturating_sub(120_000).saturating_mul(1_000_000);
-    // An hour ahead: it doesn't expire while the test runs.
-    let fresh = now.saturating_add(3_600_000).saturating_mul(1_000_000);
-    exec(
-        &rt,
-        &format!("INSERT INTO ht_guarded (ts, v) VALUES ({old}, 1), ({fresh}, 2)"),
-    );
-    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
-
+    // The background sweeper starts with the runtime. Until placement is
+    // known, this node owns the unassigned ranges and can expire the seed data.
     // Phase A: node-2 owns BOTH collections; node-1 is strictly a hot mirror.
     let cp_log = FileControlPlaneLog::new(&cp_path);
     commit_catalog_events(
@@ -985,6 +961,32 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         ],
     );
     coordinator.sync_from_control_log(&cp_log);
+
+    // Seed expired TTL row + expired hypertable chunk on node-1.
+    let now = now_unix_ms();
+    let past = now.saturating_sub(30_000);
+    exec(&rt, "CREATE TABLE ttl_guarded (id INT, note TEXT)");
+    exec(
+        &rt,
+        &format!(
+            "INSERT INTO ttl_guarded (id, note) VALUES (1, 'mirror-row') WITH EXPIRES AT {past}"
+        ),
+    );
+
+    exec(
+        &rt,
+        "CREATE HYPERTABLE ht_guarded TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'",
+    );
+    // Enable expiry just before checking the mirror sweep.
+    rt.db().hypertables().set_default_ttl_ns("ht_guarded", None);
+    let old = now.saturating_sub(120_000).saturating_mul(1_000_000);
+    // An hour ahead: it doesn't expire while the test runs.
+    let fresh = now.saturating_add(3_600_000).saturating_mul(1_000_000);
+    exec(
+        &rt,
+        &format!("INSERT INTO ht_guarded (ts, v) VALUES ({old}, 1), ({fresh}, 2)"),
+    );
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
 
     assert!(
         !coordinator.local_node_owns_collection_range("ttl_guarded", None),
@@ -1023,6 +1025,11 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     rt.db()
         .hypertables()
         .set_default_ttl_ns("ht_guarded", Some(5_000_000_000));
+    assert_eq!(
+        rt.db().hypertables().show_chunks("ht_guarded").len(),
+        2,
+        "both chunks must still be present before the manual sweep"
+    );
     for _ in 0..20 {
         rt.sweep_retention_tick(64);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1067,6 +1074,7 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         rt.sweep_retention_tick(64);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 1);
     assert_eq!(visible_entity_count(&rt, "ht_guarded"), 1);
 
     supervisor.stop();

@@ -741,6 +741,192 @@ mod tests {
         );
     }
 
+    /// Only table rows had a proof in the log, so every checkpoint copied a
+    /// collection of vectors, nodes or edges again, whatever its size (B-772).
+    /// Points still are: only a whole copy packs them into blocks.
+    #[test]
+    fn a_checkpoint_writes_only_the_changed_vectors_nodes_and_edges() {
+        use crate::storage::unified::store::take_republished_collections;
+        // More than the rows below which a checkpoint always copies.
+        const BATCH: usize = 700;
+        const FIRST: usize = 3 * BATCH;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("kinds.rdb");
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let mut runtime = open();
+        let run = |runtime: &RedDBRuntime, sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(120)]))
+        };
+        for sql in [
+            "CREATE VECTOR points DIM 4 METRIC cosine",
+            "CREATE COLLECTION quick KIND vector.turbo DIM 4",
+            "CREATE GRAPH people",
+            "CREATE GRAPH roads",
+            "CREATE TIMESERIES samples",
+        ] {
+            run(&runtime, sql);
+        }
+        // Reuse the same endpoints across checkpoints and restarts without
+        // depending on the in-memory graph label index.
+        let town = |name: &str| {
+            let inserted = run(
+                &runtime,
+                &format!(
+                    "INSERT INTO roads NODE (label, name) VALUES ('town-{name}', '{name}') RETURNING rid"
+                ),
+            );
+            inserted.result.records[0]
+                .get("rid")
+                .unwrap()
+                .display_string()
+        };
+        let (from_rid, to_rid) = (town("a"), town("b"));
+        assert_ne!(from_rid, to_rid);
+        let vector = |id: usize| format!("([{},{},1,0.5],'v-{id}')", id % 97 + 1, id % 89 + 1);
+        let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
+            let values =
+                |one: &dyn Fn(usize) -> String| (from..to).map(one).collect::<Vec<_>>().join(",");
+            for name in ["points", "quick"] {
+                let values = values(&vector);
+                let sql = format!("INSERT INTO {name} VECTOR (dense, content) VALUES {values}");
+                run(runtime, &sql);
+            }
+            let nodes = values(&|id| format!("('n-{id}', {id})"));
+            run(
+                runtime,
+                &format!("INSERT INTO people NODE (label, n) VALUES {nodes}"),
+            );
+            let edges = values(&|id| format!("('e-{id}', {from_rid}, {to_rid}, 1.0)"));
+            run(
+                runtime,
+                &format!("INSERT INTO roads EDGE (label, from_rid, to_rid, weight) VALUES {edges}"),
+            );
+            let points = values(&|id| format!("('idle', {id}, {})", 1_000 + id));
+            run(
+                runtime,
+                &format!("INSERT INTO samples (metric, value, timestamp) VALUES {points}"),
+            );
+        };
+        let count = |runtime: &RedDBRuntime, sql: &str| {
+            run(runtime, sql).result.records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        let copied = || -> Vec<String> {
+            take_republished_collections()
+                .into_iter()
+                .filter(|entry| {
+                    ["points:", "quick:", "people:", "roads:", "samples:"]
+                        .iter()
+                        .any(|name| entry.starts_with(name))
+                })
+                .map(|entry| entry.split(':').next().unwrap().to_string())
+                .collect()
+        };
+        let check = |runtime: &RedDBRuntime, total: usize, when: &str| {
+            // One vector, one node and one edge of the first load are deleted.
+            for (name, extra) in [("points", 0), ("quick", 0), ("people", 0), ("roads", 2)] {
+                assert_eq!(
+                    count(runtime, &format!("SELECT COUNT(*) AS n FROM {name}")),
+                    (total - 1 + extra).to_string(),
+                    "{name} {when}"
+                );
+            }
+            assert_eq!(
+                count(runtime, "SELECT COUNT(*) AS n FROM samples"),
+                total.to_string(),
+                "samples {when}"
+            );
+            assert_eq!(
+                count(
+                    runtime,
+                    "SELECT COUNT(*) AS n FROM samples WHERE value >= 100 AND value < 200"
+                ),
+                "100",
+                "values of samples {when}"
+            );
+            assert_eq!(
+                count(runtime, "SELECT COUNT(*) AS n FROM people WHERE n = 777777"),
+                "1",
+                "the changed node {when}"
+            );
+            for name in ["points", "quick"] {
+                let missing = (0..total)
+                    .filter(|id| {
+                        *id != 5
+                            && (*id < 20 || *id + 20 > total)
+                            && count(
+                                runtime,
+                                &format!(
+                                    "SELECT COUNT(*) AS n FROM {name} WHERE content = 'v-{id}'"
+                                ),
+                            ) != "1"
+                    })
+                    .collect::<Vec<_>>();
+                assert!(missing.is_empty(), "{name} {when}: {missing:?}");
+            }
+        };
+        // A statement holds a limited number of words.
+        let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
+            for start in (from..to).step_by(BATCH / 7) {
+                load(runtime, start, start + BATCH / 7);
+            }
+        };
+        load(&runtime, 0, FIRST);
+        runtime.checkpoint().unwrap();
+        copied();
+
+        let mut total = FIRST;
+        for round in 0..3 {
+            load(&runtime, total, total + BATCH);
+            total += BATCH;
+            if round == 0 {
+                run(&runtime, "DELETE FROM points WHERE content = 'v-5'");
+                run(&runtime, "DELETE FROM quick WHERE content = 'v-5'");
+                run(&runtime, "DELETE FROM people WHERE label = 'n-5'");
+                run(&runtime, "DELETE FROM roads WHERE label = 'e-5'");
+                run(
+                    &runtime,
+                    "UPDATE people NODES SET n = 777777 WHERE label = 'n-6'",
+                );
+            }
+            runtime.checkpoint().unwrap();
+            let copied = copied();
+            assert_eq!(copied, ["samples"], "round {round}");
+            check(&runtime, total, "before a restart");
+        }
+        drop(runtime);
+        runtime = open();
+        check(&runtime, total, "after a restart");
+        // A rollback leaves nothing behind in the next checkpoint.
+        run(&runtime, "BEGIN");
+        run(
+            &runtime,
+            "INSERT INTO points VECTOR (dense, content) VALUES ([1,0,0,0], 'undone')",
+        );
+        run(&runtime, "ROLLBACK");
+        load(&runtime, total, total + BATCH);
+        total += BATCH;
+        copied();
+        runtime.checkpoint().unwrap();
+        let copied = copied();
+        assert_eq!(copied, ["samples"], "after a restart");
+        drop(runtime);
+        check(&open(), total, "after the second restart");
+    }
+
     /// A checkpoint is due by volume at half a delta so that a statement of a
     /// few thousand rows still fits behind it. On a small page cache the WAL
     /// references such a delta is proven from did not: they were kept within

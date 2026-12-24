@@ -95,10 +95,10 @@ pub fn coerce(
         DataType::Boolean => parse_boolean(input),
         DataType::Text => Ok(Value::text(input.to_string())),
         DataType::Blob => Ok(Value::Blob(input.as_bytes().to_vec())),
-        DataType::Timestamp => input
-            .parse::<i64>()
-            .map(Value::Timestamp)
-            .map_err(|e| e.to_string()),
+        DataType::Timestamp => match input.parse::<i64>() {
+            Ok(seconds) => Ok(Value::Timestamp(seconds)),
+            Err(_) => parse_iso_datetime_ms(input).map(|ms| Value::Timestamp(ms.div_euclid(1000))),
+        },
         DataType::Duration => input
             .parse::<i64>()
             .map(Value::Duration)

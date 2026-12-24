@@ -356,7 +356,7 @@ fn eval_binary(
     // Logical ops use SQL three-valued logic so we eval both sides
     // and short-circuit on Null *after* type-checking; arithmetic /
     // comparison / concat short-circuit before dispatch.
-    let l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
+    let mut l = evaluate_with_literal_decoder(lhs, row, decode_literal)?;
     if op == BinOp::Eq {
         if let Some(array) = rhs.any_array_operand() {
             let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
@@ -374,7 +374,7 @@ fn eval_binary(
             return Ok(result.map_or(Value::Null, Value::Boolean));
         }
     }
-    let r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
+    let mut r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
 
     match op {
         BinOp::And => return three_valued_and(&l, &r),
@@ -416,6 +416,18 @@ fn eval_binary(
         }
     }
 
+    if let Some(result) = whole_number_arith(op, &l, &r) {
+        return result;
+    }
+
+    // Projected || used CONCAT's plain text conversion before it gained its
+    // own NULL semantics. Convert here, after NULL and before TEXT || TEXT
+    // resolution, without adding implicit casts to unrelated operators.
+    if op == BinOp::Concat {
+        prepare_concat_operand(&mut l);
+        prepare_concat_operand(&mut r);
+    }
+
     let lhs_dt = l.data_type();
     let rhs_dt = r.data_type();
     let (entry, coercions) =
@@ -435,6 +447,14 @@ fn eval_binary(
     };
 
     dispatch_binop(op, entry, l, r)
+}
+
+fn prepare_concat_operand(value: &mut Value) {
+    match value {
+        // Reuse existing text. Raw protected inputs still require host handling.
+        Value::Text(_) | Value::Secret(_) | Value::Password(_) => {}
+        _ => *value = Value::text(value.plain_text()),
+    }
 }
 
 fn dispatch_binop(
@@ -470,6 +490,37 @@ fn dispatch_binop(
         BinOp::Ge => cmp_op(op, l, r, |o| o != std::cmp::Ordering::Less),
         BinOp::And | BinOp::Or => unreachable!("handled before dispatch"),
     }
+}
+
+/// `+`, `-`, `*` and `%` of whole numbers, whatever their types. The operator
+/// catalog has no entry for `BIGINT` with `INTEGER` and would take `FLOAT`,
+/// which rounds above 2^53. A result above the `i64` range needs an unsigned
+/// operand, otherwise it doesn't fit.
+fn whole_number_arith(op: BinOp, l: &Value, r: &Value) -> Option<Result<Value, EvalError>> {
+    let whole = |value: &Value| match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
+        Value::UnsignedInteger(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    let (a, b) = (whole(l)?, whole(r)?);
+    let exact = match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Mod if b == 0 => return Some(Err(EvalError::DivisionByZero)),
+        BinOp::Mod => a.checked_rem(b),
+        _ => return None,
+    };
+    let either = |test: fn(&Value) -> bool| test(l) || test(r);
+    let value = exact.and_then(|exact| match i64::try_from(exact) {
+        Ok(n) if either(|value| matches!(value, Value::BigInt(_))) => Some(Value::BigInt(n)),
+        Ok(n) => Some(Value::Integer(n)),
+        Err(_) if either(|value| matches!(value, Value::UnsignedInteger(_))) => {
+            u64::try_from(exact).ok().map(Value::UnsignedInteger)
+        }
+        Err(_) => None,
+    });
+    Some(value.ok_or(EvalError::ArithmeticOverflow { op }))
 }
 
 fn arith_add(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalError> {
@@ -1709,19 +1760,32 @@ mod tests {
     }
 
     #[test]
-    fn integer_plus_bigint_resolves_to_preferred_float_overload() {
-        // (Integer, BigInt) has no exact match. The spine ties
-        // between +(Integer, Float, Float) (rhs cast BigInt->Float)
-        // and +(BigInt, BigInt, BigInt) (lhs cast Integer->BigInt).
-        // Float wins on the preferred-return-type tie-break, so the
-        // BigInt operand is coerced to Float and the result is Float.
-        let expr = binop(
-            BinOp::Add,
-            lit(Value::Integer(5)),
-            lit(Value::BigInt(40_000_000_000)),
-        );
-        let v = evaluate(&expr, &empty_row()).unwrap();
-        assert_eq!(v, Value::Float(40_000_000_005.0));
+    fn whole_numbers_of_different_types_are_calculated_exactly() {
+        let edge = 1i64 << 53;
+        let int = Value::Integer;
+        let big = Value::BigInt;
+        let unsigned = Value::UnsignedInteger;
+        for (op, l, r, expected) in [
+            (BinOp::Add, int(1), big(edge), Some(big(edge + 1))),
+            (BinOp::Sub, big(-edge), int(1), Some(big(-edge - 1))),
+            (BinOp::Mul, big(edge + 1), int(3), Some(big(3 * edge + 3))),
+            (BinOp::Mod, big(edge + 1), int(2), Some(big(1))),
+            (BinOp::Mod, big(i64::MIN), int(-1), Some(big(0))),
+            (BinOp::Add, unsigned(1), int(edge), Some(int(edge + 1))),
+            (
+                BinOp::Sub,
+                unsigned(u64::MAX),
+                int(1),
+                Some(unsigned(u64::MAX - 1)),
+            ),
+            (BinOp::Sub, unsigned(1), unsigned(2), Some(int(-1))),
+            (BinOp::Add, big(i64::MAX), int(1), None),
+            (BinOp::Mul, unsigned(u64::MAX), unsigned(u64::MAX), None),
+        ] {
+            let result = evaluate(&binop(op, lit(l.clone()), lit(r.clone())), &empty_row());
+            let expected = expected.ok_or(EvalError::ArithmeticOverflow { op });
+            assert_eq!(result, expected, "{l:?} {op:?} {r:?}");
+        }
     }
 
     #[test]
@@ -2120,6 +2184,41 @@ mod tests {
             evaluate(&expr, &empty_row()).unwrap(),
             Value::Text(Arc::from("42"))
         );
+    }
+
+    #[test]
+    fn concat_formats_values_without_changing_other_operators() {
+        for (value, text) in [
+            (Value::BigInt(9_007_199_254_740_993), "9007199254740993"),
+            (Value::UnsignedInteger(u64::MAX), "18446744073709551615"),
+            (Value::Float(2.5), "2.5"),
+            (Value::Decimal(-12_300), "-1.2300"),
+            (Value::Boolean(false), "false"),
+            (Value::Date(0), "1970-01-01"),
+            (Value::Blob(vec![1]), "<blob 1 bytes>"),
+            (Value::Array(vec![Value::Integer(7)]), "[7]"),
+        ] {
+            let expr = binop(
+                BinOp::Concat,
+                lit(value.clone()),
+                binop(BinOp::Concat, lit(Value::text("/")), lit(value)),
+            );
+            assert_eq!(
+                evaluate(&expr, &empty_row()).unwrap(),
+                Value::text(format!("{text}/{text}"))
+            );
+        }
+        for (op, value) in [
+            (BinOp::Add, Value::Integer(7)),
+            (BinOp::Concat, Value::Secret(Vec::new())),
+            (BinOp::Concat, Value::Password(String::new())),
+        ] {
+            let expr = binop(op, lit(Value::text("x")), lit(value));
+            assert!(matches!(
+                evaluate(&expr, &empty_row()),
+                Err(EvalError::OperatorMismatch { .. })
+            ));
+        }
     }
 
     #[test]

@@ -12,9 +12,9 @@ use reddb_rql::renderer::render_identifier;
 
 /// The line with the definitions, the first one of a dump.
 pub(crate) const KIND: &str = "reddb.definitions.v1";
-/// v1.62.24 restores the rows, says `unknown model` and this text, and ends
-/// with exit code 1. Earlier versions only count an error.
-const FOR_OLDER_VERSIONS: &str = "table definitions, which need red v1.62.25 or later";
+/// v1.62.24 and v1.62.25 restore the rows, say `unknown model` and this text,
+/// and end with exit code 1. Earlier versions only count an error.
+const FOR_OLDER_VERSIONS: &str = "table definitions, which need red v1.62.26 or later";
 
 const OPTION: &str = "--without-definitions";
 
@@ -186,7 +186,7 @@ impl Contents {
         }
     }
 
-    /// `false`: the dump comes from a version before v1.62.25.
+    /// `false`: the dump comes from a version before v1.62.26.
     pub(crate) fn has_definitions(&self) -> bool {
         self.definitions.is_some()
     }

@@ -5,6 +5,7 @@ use reddb_file::control_store::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 struct State {
@@ -25,6 +26,8 @@ pub(super) struct SnapshotInstalls {
     // A returning member fences all ranges in memory before the first write.
     durable_at: Mutex<Option<PathBuf>>,
     state: RwLock<State>,
+    // Set when nothing was left to install once. Never cleared.
+    all_finished: AtomicBool,
 }
 
 impl SnapshotInstalls {
@@ -42,6 +45,10 @@ impl SnapshotInstalls {
             .values()
             .map(std::collections::BTreeMap::len)
             .sum()
+    }
+
+    pub(super) fn were_all_finished(&self) -> bool {
+        self.all_finished.load(Ordering::Acquire)
     }
 
     pub(super) fn begin(
@@ -95,6 +102,9 @@ impl SnapshotInstalls {
         *durable = None;
         if let Some(path) = path {
             persist_range_installs(path, &pending).map_err(|e| e.to_string())?;
+        }
+        if pending.is_empty() {
+            self.all_finished.store(true, Ordering::Release);
         }
         let mut state = self.state.write();
         state.pending = pending;
@@ -180,6 +190,16 @@ impl LiveClusterCoordinator {
                 !displaced
             })
         })
+    }
+
+    /// Whether every range that this node held at its start was checked or
+    /// copied. Only asked after the runtime is attached, which marks them.
+    pub(super) fn start_copies_done(&self) -> bool {
+        let installs = &self.snapshot_installs;
+        if !installs.were_all_finished() && !self.has_active_incomplete_snapshot_installs() {
+            installs.all_finished.store(true, Ordering::Release);
+        }
+        installs.were_all_finished()
     }
 
     pub(crate) fn collection_read_generation(&self, collection: &str) -> ReadGeneration {

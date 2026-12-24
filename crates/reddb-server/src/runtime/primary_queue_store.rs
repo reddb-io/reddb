@@ -1272,8 +1272,14 @@ impl PrimaryQueueStore {
 
     fn ensure_dlq(&self, target: &str) -> Result<()> {
         let store = self.store();
-        if store.get_collection(target).is_none() {
-            store.create_collection(target).map_err(queue_error)?;
+        if store.get_collection(target).is_none()
+            && super::ddl::polymorphic_resolver::create_if_missing(
+                &self.runtime.db(),
+                target,
+                crate::catalog::CollectionModel::Queue,
+            )
+            .map_err(queue_error)?
+        {
             super::queue_storage_index::prepare_queue(&self.runtime, target)
                 .map_err(queue_error)?;
         }
@@ -3191,7 +3197,7 @@ impl QueueStore for PrimaryQueueStore {
         if let Some((entity_id, existing)) =
             self.find_pending_entry_by_key(queue, message_id, group)
         {
-            // Refresh deadline; same delivery_id.
+            // Refresh deadline; same delivery_id and count.
             let store = self.store();
             if super::vcs_queue::delete_metadata(store.as_ref(), entity_id).is_ok() {
                 let _ = self.emit_meta_delete_ids(&[entity_id]);
@@ -3210,6 +3216,9 @@ impl QueueStore for PrimaryQueueStore {
                 "lock_deadline_ns".into(),
                 Value::UnsignedInteger(deadline_ns),
             );
+            if let Some(attempts) = existing.attempts {
+                fields.insert("attempts".into(), Value::UnsignedInteger(attempts as u64));
+            }
             self.insert_meta_row(fields)?;
             self.runtime.queue_hot_index().invalidate_pending(queue);
             return Ok(existing.delivery_id);
@@ -3320,7 +3329,7 @@ impl QueueStore for PrimaryQueueStore {
         if let Some((entity_id, row)) = self.find_pending_by_delivery(delivery_id) {
             if let Some(attempts) = row.attempts.filter(|&a| a > 0) {
                 if self.read_attempts_row_only(&row.queue, row.message_id, &row.group) < attempts {
-                    let _ = self.write_attempts(&row.queue, row.message_id, &row.group, attempts);
+                    self.write_attempts(&row.queue, row.message_id, &row.group, attempts)?;
                 }
             }
             super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id)
@@ -5419,7 +5428,7 @@ mod tests {
         let path = dir.path().join("queue_attempts_reopen.rdb");
         let options = RedDBOptions::persistent(path.clone());
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-        rt.execute_query("CREATE QUEUE qretry MAX_ATTEMPTS 4 WITH DLQ qretry_dlq")
+        rt.execute_query("CREATE QUEUE qretry MAX_ATTEMPTS 2 WITH DLQ qretry_dlq")
             .expect("create");
         rt.execute_query("QUEUE GROUP CREATE qretry workers")
             .expect("group");
@@ -5453,7 +5462,7 @@ mod tests {
             1
         );
 
-        // First NACK bumps attempts 1->2 (< 4) and requeues; second READ bumps 2->3.
+        // The first NACK gives the message back, the second READ is delivery 2.
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"))
             .expect("nack 1");
         let second = rt2
@@ -5462,14 +5471,14 @@ mod tests {
         assert_eq!(second.result.records.len(), 1);
         assert_eq!(
             second.result.records[0].get("delivery_count"),
-            Some(&Value::UnsignedInteger(3))
+            Some(&Value::UnsignedInteger(2))
         );
         let did2 = match second.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id, got {other:?}"),
         };
 
-        // Second NACK bumps 3->4 (>= max_attempts=4) and promotes to DLQ.
+        // Both deliveries are used up, so the second NACK moves it to the DLQ.
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"))
             .expect("nack 2");
         let dlq = rt2
@@ -5925,7 +5934,7 @@ mod tests {
     fn volatile_lease_extend_expiry_and_nack_to_dlq() {
         let rt = boot();
         rt.execute_query(
-            "CREATE QUEUE qvol_dlq LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 60 WITH DLQ qvol_failed",
+            "CREATE QUEUE qvol_dlq LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 LOCK_DEADLINE_MS 60 WITH DLQ qvol_failed",
         )
         .expect("create");
         rt.execute_query("QUEUE GROUP CREATE qvol_dlq workers")
@@ -5964,7 +5973,7 @@ mod tests {
             other => panic!("expected delivery_id: {other:?}"),
         };
 
-        // NACK bumps 2 -> 3 >= max_attempts(3) -> durably promotes to DLQ!
+        // Delivery 2 of 2 fails -> durably promotes to DLQ!
         rt.execute_query(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"))
             .expect("nack to dlq");
         let dlq = rt

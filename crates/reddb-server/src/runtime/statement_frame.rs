@@ -200,6 +200,16 @@ pub(crate) fn statement_is_write(query: &str) -> bool {
     statement_kind(query) == "write"
 }
 
+/// Whether the text is one `VECTOR SEARCH`, by its first two words. Such a text
+/// can't write, also when the rest of it is wrong. With a `;` it may hold more
+/// than one statement, so then the answer is no.
+pub(crate) fn statement_is_vector_search(query: &str) -> bool {
+    let (first, rest) = split_command_word(query);
+    first.eq_ignore_ascii_case("VECTOR")
+        && split_command_word(rest).0.eq_ignore_ascii_case("SEARCH")
+        && !rest.contains(';')
+}
+
 fn statement_kind(query: &str) -> &'static str {
     let (first, rest) = split_command_word(query);
     if first.eq_ignore_ascii_case("KV") {

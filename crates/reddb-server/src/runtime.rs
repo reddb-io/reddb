@@ -1855,7 +1855,7 @@ impl RedDBRuntime {
     }
 
     /// Shared execution watchdog: HTTP and RedWire tickets land on the same
-    /// aggregate so one transport's wedged worker degrades readiness for all.
+    /// aggregate so one transport's wedged workers count for all.
     pub(crate) fn execution_watchdog(
         &self,
     ) -> &crate::runtime::execution_watchdog::ExecutionWatchdog {
@@ -2143,6 +2143,7 @@ pub mod continuous_materialized_view;
 mod control_event_index;
 pub mod control_events;
 pub(crate) mod control_events_retention;
+mod copy_from;
 mod correlated_scalar;
 pub(crate) mod ddl;
 mod delete_publication;
@@ -2268,6 +2269,8 @@ pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+#[cfg(test)]
+mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
@@ -2387,6 +2390,35 @@ use self::join_filter::*;
 use self::query_exec::*;
 use self::record_search::*;
 pub use self::statement_frame::EffectiveScope;
+
+/// Page hit counters include all threads and all databases in the process.
+/// Run the named test alone so its workers still share the same counters.
+#[cfg(test)]
+fn ran_page_counter_test_in_child() -> bool {
+    const CHILD: &str = "REDDB_PAGE_COUNTER_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("test name");
+    if let Some(requested) = std::env::var_os(CHILD) {
+        assert_eq!(requested, name);
+        return false;
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", name, "--nocapture", "--color=never"])
+        .env(CHILD, name)
+        .output()
+        .expect("run page counter test");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    // An unmatched libtest filter also exits successfully.
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{name} exited with {}\n{stdout}{stderr}",
+        child.status
+    );
+    eprint!("{stderr}");
+    true
+}
 
 /// Re-exports for transports + tests that need per-connection
 /// isolation, tenant / auth thread-locals, and MVCC snapshot

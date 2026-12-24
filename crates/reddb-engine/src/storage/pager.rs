@@ -1058,15 +1058,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .staged_pages_active
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                pager_io::try_read_page_bytes_at(&*file, page_id)
+                pager_io::try_read_page_image_at(&*file, page_id)
             } else {
                 None
             };
             drop(file);
             match positional {
-                Some(bytes) => {
-                    pager_io::decode_page(bytes?, page_id, self.config.verify_checksums)?
-                }
+                Some(page) => pager_io::check_page(page?, page_id, self.config.verify_checksums)?,
                 None => self.read_page_raw_exclusive(page_id)?,
             }
         } else {
@@ -1112,10 +1110,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// pages), using concurrent positional I/O when supported.
     fn read_page_raw_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
         let file = self.file_read()?;
-        let positional = pager_io::try_read_page_bytes_at(&*file, page_id);
+        let positional = pager_io::try_read_page_image_at(&*file, page_id);
         drop(file);
         match positional {
-            Some(bytes) => Ok(Page::from_bytes(bytes?)),
+            Some(page) => Ok(page?),
             None => {
                 let mut file = self.file_write()?;
                 Ok(pager_io::read_page(&mut *file, page_id, false)?)
@@ -2864,6 +2862,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
     }
 
+    /// Whether reading this page needs no storage. Never waits; see
+    /// [`super::page_cache::PageCache::contains_now`].
+    pub fn page_is_cached(&self, page_id: u32) -> bool {
+        self.cache.contains_now(page_id)
+    }
+
     /// Preallocated page-cache slots — the sizing this process derived from
     /// its page-cache budget share.
     pub fn cache_capacity(&self) -> usize {
@@ -2973,8 +2977,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 return false;
             }
         }
-        let Ok(page) = pager_io::decode_page(raw_bytes, page_id, self.config.verify_checksums)
-        else {
+        let Ok(page) = pager_io::check_page(
+            Page::from_bytes(raw_bytes),
+            page_id,
+            self.config.verify_checksums,
+        ) else {
             return false;
         };
         if self.config.verify_checksums && page.lsn() != 0 {

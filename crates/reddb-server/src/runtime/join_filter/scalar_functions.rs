@@ -255,14 +255,18 @@ fn evaluate_scalar_function_legacy(
     source: &UnifiedRecord,
 ) -> Option<Value> {
     reddb_engine::query::runtime::scalar_functions::evaluate_scalar_function_with_host(
-        &RuntimeScalarFunctionHost,
+        &RuntimeScalarFunctionHost {
+            missing_is_null: matches!(name.split(':').next(), Some("CONCAT" | "||" | "CAST")),
+        },
         name,
         args,
         source,
     )
 }
 
-struct RuntimeScalarFunctionHost;
+struct RuntimeScalarFunctionHost {
+    missing_is_null: bool,
+}
 impl reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost
     for RuntimeScalarFunctionHost
 {
@@ -270,7 +274,26 @@ impl reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost
         crate::runtime::sql_transaction_timestamp_ms()
     }
     fn resolve_argument(&self, argument: &Projection, source: &UnifiedRecord) -> Option<Value> {
-        eval_projection_value(argument, source)
+        eval_projection_value(argument, source).or_else(|| {
+            // A field omitted from a sparse row has the same SQL value as an
+            // explicit NULL. Preserve other failures, including denied inputs.
+            if !self.missing_is_null {
+                return None;
+            }
+            match argument {
+                Projection::Column(column)
+                    if !column.starts_with("LIT:") && source.get(column).is_none() =>
+                {
+                    Some(Value::Null)
+                }
+                Projection::Field(field, _)
+                    if resolve_runtime_field(source, field, None, None).is_none() =>
+                {
+                    Some(Value::Null)
+                }
+                _ => None,
+            }
+        })
     }
     fn evaluate_condition(&self, filter: &Filter, source: &UnifiedRecord) -> bool {
         evaluate_runtime_filter(source, filter, None, None)

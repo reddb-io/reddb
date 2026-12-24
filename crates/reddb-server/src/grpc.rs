@@ -55,6 +55,10 @@ use tonic::{Request, Response, Status};
 // `crate::grpc::proto::…` imports keep resolving.
 pub use reddb_grpc_proto as proto;
 
+/// The CLI asks only whether this listener can process a request. Ordinary
+/// Health and Ready calls still report the state of the database.
+pub(crate) const HEALTH_PROBE: &str = "x-reddb-health-probe";
+
 use proto::red_db_server::{RedDb, RedDbServer};
 use proto::{
     ask_stream_event, AskAnswerToken, AskReply, AskRequest, AskSources, AskStreamEvent,
@@ -316,9 +320,26 @@ impl RedDBGrpcServer {
         &self,
         listener: std::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.serve_on_with(listener, Vec::new()).await
+    }
+
+    /// Serve the connections in `kept` too. They were accepted earlier.
+    pub(crate) async fn serve_on_with(
+        &self,
+        listener: std::net::TcpListener,
+        kept: Vec<std::net::TcpStream>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio_stream::StreamExt;
+
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        self.serve_incoming(TcpListenerStream::new(listener)).await
+        let kept: Vec<_> = kept
+            .into_iter()
+            .filter_map(|stream| tokio::net::TcpStream::from_std(stream).ok())
+            .map(Ok)
+            .collect();
+        self.serve_incoming(tokio_stream::iter(kept).chain(TcpListenerStream::new(listener)))
+            .await
     }
 
     /// Serve the already-classified sockets delivered by the shared port.
