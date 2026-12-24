@@ -3319,29 +3319,29 @@ mod tests {
         const OPS: usize = 5_000;
         const CAPACITY: usize = 200_000;
 
-        // Sharded: 1 worker baseline.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s1 = Arc::clone(&sharded);
-        let sharded_serial = run_workload(1, OPS * WORKERS, move |id, page| {
-            s1.insert(id, page.clone());
-            let _ = s1.get(id);
-        });
+        // Each case counts its fastest of three turns, so a turn that shared
+        // the processors with other tests doesn't decide.
+        let mut fastest = [std::time::Duration::MAX; 3];
+        for _ in 0..3 {
+            // Sharded: 1 worker baseline, then WORKERS parallel.
+            for (case, workers) in [(0, 1), (1, WORKERS)] {
+                let sharded = Arc::new(PageCache::new(CAPACITY));
+                let took = run_workload(workers, OPS * WORKERS / workers, move |id, page| {
+                    sharded.insert(id, page.clone());
+                    let _ = sharded.get(id);
+                });
+                fastest[case] = fastest[case].min(took);
+            }
 
-        // Sharded: WORKERS parallel.
-        let sharded = Arc::new(PageCache::new(CAPACITY));
-        let s2 = Arc::clone(&sharded);
-        let sharded_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            s2.insert(id, page.clone());
-            let _ = s2.get(id);
-        });
-
-        // Legacy: WORKERS parallel.
-        let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
-        let l2 = Arc::clone(&legacy);
-        let legacy_parallel = run_workload(WORKERS, OPS, move |id, page| {
-            l2.insert(id, page.clone());
-            let _ = l2.get(id);
-        });
+            // Legacy: WORKERS parallel.
+            let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
+            let took = run_workload(WORKERS, OPS, move |id, page| {
+                legacy.insert(id, page.clone());
+                let _ = legacy.get(id);
+            });
+            fastest[2] = fastest[2].min(took);
+        }
+        let [sharded_serial, sharded_parallel, legacy_parallel] = fastest;
 
         eprintln!(
             "page_cache concurrency: sharded 1w={:?} sharded {}w={:?} legacy {}w={:?}",
