@@ -383,6 +383,16 @@ impl HardwareGovernor {
         Some(self.evaluate_sample(sample, memory_utilization_ratio, elapsed_secs))
     }
 
+    /// The same number of workers from here on, however busy the machine is.
+    #[cfg(test)]
+    pub(crate) fn stay_balanced_for_test(&self) {
+        let mut inner = self.inner.lock();
+        inner.last_sample_at = Some(Instant::now() + Duration::from_secs(3_600));
+        inner.mode = HardwareGreedMode::Balanced;
+        self.mode_code
+            .store(HardwareGreedMode::Balanced.as_u8(), Ordering::Relaxed);
+    }
+
     /// Busy from here on: no live sample is due while the test runs.
     #[cfg(test)]
     pub(crate) fn stay_busy_for_test(&self) {

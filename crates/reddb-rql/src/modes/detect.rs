@@ -86,6 +86,11 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Path;
     }
 
+    // SPARQL here only reads, so the values of a write needn't be searched.
+    if matches!(head, "insert" | "update" | "delete") && !rest.is_empty() {
+        return QueryMode::Sql;
+    }
+
     // SPARQL: has ?variable pattern or PREFIX keyword
     if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;

@@ -113,7 +113,8 @@ Supported URI shapes today:
 - `memory://`
 - `file:///absolute/path`
 
-For a remote server, use [`@reddb-io/client`](#reddb-ioclient).
+For a remote server, use [`@reddb-io/client`](#reddb-ioclient) and follow
+[Use a RedDB Server from JavaScript](./javascript-server.md).
 
 ## 3. Query and mutate data
 

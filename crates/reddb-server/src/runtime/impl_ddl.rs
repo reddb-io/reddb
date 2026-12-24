@@ -2019,6 +2019,7 @@ impl RedDBRuntime {
             ));
         }
         let snapshots = self.snapshot_manager();
+        let max_rows = materialization_limit::max_materialized_rows(&self.inner.db.snapshot())?;
         let mut entities = Vec::new();
         let mut failure = None;
         manager.try_for_each_entity(usize::MAX, |entity| {
@@ -2031,10 +2032,10 @@ impl RedDBRuntime {
                 )));
                 return false;
             }
-            if let Err(error) = materialization_limit::guard(
-                &self.inner.db.snapshot(),
+            if let Err(error) = materialization_limit::check(
                 "ALTER TABLE column default backfill",
                 entities.len().saturating_add(1),
+                max_rows,
             ) {
                 failure = Some(error);
                 return false;
