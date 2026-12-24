@@ -6058,10 +6058,80 @@ mod tests {
         (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
     }
 
+    fn why(runtime: &RedDBRuntime, filter: &Filter) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("lookup {:?}; ", named(runtime, filter));
+        let db = runtime.db().store();
+        let manager = db.get_collection("numbers").expect("numbers");
+        let _ = write!(
+            out,
+            "rows {} no rows on disk {}; ",
+            manager.count(),
+            super::super::paged_hash_index::no_rows_on_disk(&manager)
+        );
+        for (provider, range) in runtime
+            .index_store_ref()
+            .paged_btree_choices("numbers", filter)
+        {
+            {
+                let overlay = provider.overlay.read();
+                let _ = write!(
+                    out,
+                    "overlay: every row {} scan required {:?} touched {} postings {}; ",
+                    overlay.holds_every_row,
+                    overlay.scan_required,
+                    overlay.touched.len(),
+                    overlay.postings.len()
+                );
+            }
+            let Some(index) =
+                db.secondary_index(&provider.collection, &provider.name, &provider.identity)
+            else {
+                out.push_str("no published index; ");
+                continue;
+            };
+            let mut key = [0; super::SECONDARY_KEY_BYTES_MAX];
+            let mut cursor = index
+                .ordered_range(
+                    range.lower.as_ref().map(Vec::as_slice),
+                    range.upper.as_ref().map(Vec::as_slice),
+                )
+                .expect("range");
+            while let Some((_, id)) = cursor.next_posting(&mut key).expect("posting") {
+                let entity = manager.try_get(id, usize::MAX).expect("row");
+                let _ = write!(
+                    out,
+                    "{}:{:?} ",
+                    id.raw(),
+                    entity.map(|entity| (entity.xmin, entity.xmax))
+                );
+            }
+        }
+        out
+    }
+
     fn sorted_ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         let mut found = ids(runtime, sql);
         found.sort_unstable();
         found
+    }
+
+    #[test]
+    fn zz_ballast() {
+        let seconds: u64 = match std::env::var("BALLAST") {
+            Ok(seconds) => seconds.parse().expect("seconds"),
+            Err(_) => return,
+        };
+        let memory = vec![1u8; 1 << 30];
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        assert_eq!(
+            memory
+                .iter()
+                .step_by(4096)
+                .map(|b| *b as usize)
+                .sum::<usize>(),
+            (1 << 30) / 4096
+        );
     }
 
     #[test]
@@ -6088,10 +6158,16 @@ mod tests {
         }
         clear_current_connection_id();
         let verify = |runtime: &RedDBRuntime, when: &str| {
-            assert!(
-                named(runtime, &v_between(10, 19)).0.is_some(),
-                "{when}: the index did not answer"
-            );
+            if named(runtime, &v_between(10, 19)).0.is_none() {
+                for round in 0..4 {
+                    println!("DIAG {when} {round}: {}", why(runtime, &v_between(10, 19)));
+                    if round == 2 {
+                        runtime.flush().expect("one more checkpoint");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                panic!("{when}: the index did not answer");
+            }
             for (condition, expected) in [
                 ("v BETWEEN 10 AND 19", (12..20).collect::<Vec<_>>()),
                 ("v >= 5000", vec![11]),
