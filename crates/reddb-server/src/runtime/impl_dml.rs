@@ -3528,6 +3528,11 @@ impl RedDBRuntime {
             }
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeUpdateTableLock,
+            );
             _table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
