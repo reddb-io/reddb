@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ef037729d14b3dd98e10ef714ba4c6e0694efb25
+          ref: e76dcfa10465c5096fba05f6077957d8430cd0f3
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,7 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/queue/) + test(/presence_integration_tests/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test transactional_replication -E 'test(/queue/) + test(/replica/) + test(/row_publication/) + test(/direct_store_writer/) + test(/keyed_write/) + test(/insert_admission/) + binary(transactional_replication)'
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
