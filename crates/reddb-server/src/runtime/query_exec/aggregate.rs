@@ -268,12 +268,25 @@ fn indexed_aggregate_rows<'a>(
     let Some(manager) = db.store().get_collection(table) else {
         return Ok(None);
     };
+    // The inclusive upper bound can be a nonmatch. Only use this range to
+    // find candidates. The aggregate still evaluates the original LIKE.
+    let prefix_range = if matches!(&filter, Filter::Like { .. })
+        && query.having.is_none()
+        && query.having_expr.is_none()
+        && query.order_by.is_empty()
+        && is_scalar_count_query(query)
+    {
+        super::table::like_prefix_candidates(db, table, &filter)
+    } else {
+        None
+    };
+    let lookup_filter = prefix_range.as_ref().unwrap_or(&filter);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if !matches!(query.source, None | Some(TableSource::Name(_)))
         || query.as_of.is_some()
         || query.expand.is_some()
         || query.sessionize.is_some()
-        || !aggregate_filter_can_repeat(&filter)
+        || !aggregate_filter_can_repeat(lookup_filter)
         || crate::runtime::function_budget::stored_function_active()
         || snapshot.as_ref().is_some_and(|ctx| {
             crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(ctx, table)
@@ -308,7 +321,7 @@ fn indexed_aggregate_rows<'a>(
             }
         }
     }
-    let ids = match index_store.paged_btree_lookup(table, &filter)? {
+    let ids = match index_store.paged_btree_lookup(table, lookup_filter)? {
         Some(ids) => Some(ids),
         None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
             // No row under the key answers the filter only when the literal
@@ -320,7 +333,7 @@ fn indexed_aggregate_rows<'a>(
                 None
             }
             Some(ids) => Some(ids),
-            None => super::try_sorted_index_lookup(&filter, table, index_store, None)?,
+            None => super::try_sorted_index_lookup(lookup_filter, table, index_store, None)?,
         },
     };
     // A candidate is read on its own, which costs many times what the same

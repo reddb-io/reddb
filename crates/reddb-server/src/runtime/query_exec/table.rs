@@ -2071,7 +2071,7 @@ fn snapshot_index_is_stale(
 // A plain TEXT prefix has the same byte order in LIKE and in the index.
 // BETWEEN admits the upper endpoint too. Only use it to find candidates,
 // keeping the original LIKE predicate for the row check before LIMIT.
-fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Filter> {
+pub(super) fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Filter> {
     let Filter::Like { field, pattern } = filter else {
         return None;
     };
