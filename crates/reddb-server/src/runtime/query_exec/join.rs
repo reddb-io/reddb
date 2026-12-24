@@ -3426,6 +3426,7 @@ pub(crate) fn evaluate_runtime_join_filter_with_db(
 fn evaluate_join_condition(
     condition: &Expr,
     field: &impl Fn(&FieldRef) -> Option<Value>,
+    has_odd_value: impl Fn() -> bool,
 ) -> RedDBResult<Value> {
     let row = JoinConditionRow {
         field,
@@ -3437,6 +3438,7 @@ fn evaluate_join_condition(
         Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
             "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
         ))),
+        Err(error) if error.is_wrong_type() && has_odd_value() => Ok(Value::Null),
         Err(error) => {
             let secret = row.sensitive.get()
                 || super::super::expr_eval::expression_contains_secret_literal(condition);
@@ -3470,6 +3472,10 @@ fn try_evaluate_runtime_join_filter_with_db(
             right_table_alias,
         )
     };
+    let tables = [
+        (left_table_name, left_table_alias),
+        (right_table_name, right_table_alias),
+    ];
     let truth = |value: Option<Value>| match value {
         Some(Value::Boolean(value)) => Ok(Some(value)),
         Some(Value::Null) | None => Ok(None),
@@ -3491,7 +3497,9 @@ fn try_evaluate_runtime_join_filter_with_db(
         } = filter
         {
             if super::super::where_subquery::needs_null_logic(lhs) {
-                return truth(Some(evaluate_join_condition(lhs, &field_value)?));
+                return truth(Some(evaluate_join_condition(lhs, &field_value, || {
+                    super::super::expr_eval::has_odd_value(db, lhs, record, &tables)
+                })?));
             }
         }
         if let Some((operand, expected)) = reddb_rql::sql_lowering::boolean_column_test(filter) {
@@ -3500,18 +3508,37 @@ fn try_evaluate_runtime_join_filter_with_db(
                     .map(super::super::join_filter::try_secret_runtime_input)
                     .transpose()?
                     .flatten(),
-                expression => super::super::expr_eval::try_evaluate_runtime_expr_with_db(
-                    db,
-                    expression,
-                    record,
-                    left_table_name,
-                    left_table_alias,
+                expression => super::super::expr_eval::try_evaluate_condition_expr_with_db(
+                    db, expression, record, &tables,
                 )?,
             };
             return truth(value).map(|value| value.map(|value| value == expected));
         }
+        if let Filter::CompareExpr { lhs, op, rhs } = filter {
+            // A column of either side names its table, and is found by it.
+            let side = |expression: &Expr| {
+                super::super::expr_eval::try_evaluate_condition_expr_with_db(
+                    db, expression, record, &tables,
+                )
+            };
+            if *op == CompareOp::Eq && rhs.any_array_operand().is_some() {
+                return truth(side(&reddb_rql::sql_lowering::filter_to_expr(filter))?);
+            }
+            let (Some(left), Some(right)) = (side(lhs)?, side(rhs)?) else {
+                return Ok(None);
+            };
+            if reddb_engine::query::runtime::filter::is_null_without_null_input(
+                [(lhs, &left), (rhs, &right)],
+                field_value,
+            ) {
+                return Ok(None);
+            }
+            let left = literal_beside_number(lhs, left, (rhs, &right));
+            let right = literal_beside_number(rhs, right, (lhs, &left));
+            refuse_unnamed_variant(&left, &right)?;
+            return Ok(Some(compare_runtime_values(&left, &right, *op)));
+        }
         evaluate_runtime_join_filter_leaf(
-            db,
             record,
             filter,
             left_table_name,
@@ -3524,7 +3551,6 @@ fn try_evaluate_runtime_join_filter_with_db(
 }
 
 fn evaluate_runtime_join_filter_leaf(
-    db: Option<&RedDB>,
     record: &UnifiedRecord,
     filter: &Filter,
     left_table_name: Option<&str>,
@@ -3578,37 +3604,8 @@ fn evaluate_runtime_join_filter_leaf(
                 _ => false,
             }
         }
-        Filter::CompareExpr { lhs, op, rhs } => {
-            // Join-record expression evaluation: delegate to the
-            // single-side expr_eval walker using the LEFT table's
-            // scope — join-scoped field references embed their own
-            // table qualifier, so the walker resolves them via
-            // resolve_runtime_field's qualified-column path.
-            let l = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
-                db,
-                lhs,
-                record,
-                left_table_name,
-                left_table_alias,
-            )?;
-            let r = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
-                db,
-                rhs,
-                record,
-                left_table_name,
-                left_table_alias,
-            )?;
-            match (l, r) {
-                (Some(lv), Some(rv)) => {
-                    let lv = literal_beside_number(lhs, lv, (rhs, &rv));
-                    let rv = literal_beside_number(rhs, rv, (lhs, &lv));
-                    compare(&lv, &rv, *op)?
-                }
-                _ => false,
-            }
-        }
-        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
-            unreachable!("boolean filter is handled before leaf evaluation")
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) | Filter::CompareExpr { .. } => {
+            unreachable!("handled before leaf evaluation")
         }
         Filter::IsNull(field) => resolve_runtime_join_field(
             record,

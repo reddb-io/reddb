@@ -63,9 +63,60 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                     host.try_compare_values(left, right, CompareOp::Eq)
                 })
             }
+            // A side without a value makes the comparison unknown, so that a
+            // NOT around it does not match every row.
+            Filter::CompareExpr { lhs, op, rhs } => {
+                let left = host.evaluate_expression(lhs)?;
+                let right = host.evaluate_expression(rhs)?;
+                let (Some(left), Some(right)) = (left, right) else {
+                    return Ok(None);
+                };
+                let is_unknown =
+                    is_null_without_null_input([(lhs, &left), (rhs, &right)], |field| {
+                        resolve_runtime_field(record, field, table_name, table_alias)
+                    });
+                if is_unknown {
+                    return Ok(None);
+                }
+                let left = literal_beside_number(lhs, left, (rhs, &right));
+                let right = literal_beside_number(rhs, right, (lhs, &left));
+                host.try_compare_values(&left, &right, *op).map(Some)
+            }
             _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
         }
     })
+}
+
+/// Whether a side of a comparison is NULL although the row has a value in every
+/// column that the comparison reads: a function found nothing, or a CASE has no
+/// branch for the row. That makes the comparison unknown.
+pub fn is_null_without_null_input(
+    sides: [(&Expr, &Value); 2],
+    column: impl Fn(&FieldRef) -> Option<Value>,
+) -> bool {
+    if sides.iter().all(|(_, value)| !value.is_null()) {
+        return false;
+    }
+    let mut null_inputs = 0;
+    for (expression, _) in sides {
+        crate::query::parameters::visit_expr(expression, &mut |part| {
+            null_inputs += match part {
+                Expr::Literal { value, .. } => i32::from(value.is_null()),
+                Expr::Column { field, .. } => {
+                    i32::from(column(field).is_none_or(|value| value.is_null()))
+                }
+                // `ARRAY[…]` without a type starts with a NULL in its place.
+                Expr::FunctionCall { name, args, .. }
+                    if name == reddb_types::sql_array::ARRAY_CONSTRUCTOR
+                        && matches!(args.first(), Some(Expr::Literal { value, .. }) if value.is_null()) =>
+                {
+                    -1
+                }
+                _ => 0,
+            };
+        });
+    }
+    null_inputs == 0
 }
 
 /// Whether a row passes the conditions that an outer `AND` joins. They are
@@ -145,21 +196,8 @@ fn evaluate_filter_leaf<H: FilterHost>(
                 _ => false,
             })
         }
-        Filter::CompareExpr { lhs, op, rhs } => Ok(
-            match (
-                host.evaluate_expression(lhs)?,
-                host.evaluate_expression(rhs)?,
-            ) {
-                (Some(left), Some(right)) => {
-                    let left = literal_beside_number(lhs, left, (rhs, &right));
-                    let right = literal_beside_number(rhs, right, (lhs, &left));
-                    compare_runtime_values(&left, &right, *op)?
-                }
-                _ => false,
-            },
-        ),
-        Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
-            unreachable!("boolean filter is handled before leaf evaluation")
+        Filter::And(..) | Filter::Or(..) | Filter::Not(..) | Filter::CompareExpr { .. } => {
+            unreachable!("handled before leaf evaluation")
         }
         Filter::IsNull(field) => Ok(
             resolve_filter_field(record, field, table_name, table_alias)?
@@ -353,7 +391,7 @@ pub(in crate::query) fn evaluate_text_predicate(name: &str, args: &[Value]) -> O
         runtime_value_text_cow(value),
         runtime_value_text_cow(pattern),
     ) else {
-        return Some(Value::Boolean(false));
+        return None;
     };
     let matched = match name {
         "LIKE" => like_matches(&value, &pattern),

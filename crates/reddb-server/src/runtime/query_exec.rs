@@ -571,7 +571,7 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
                 return;
             }
             if let Expr::FunctionCall { name, .. } = expr {
-                if !is_projection_function(name) {
+                if !reddb_rql::known_functions::is_function(name) {
                     unknown = Some(name.to_ascii_lowercase());
                 }
             }
@@ -581,47 +581,6 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
         }
     }
     Ok(())
-}
-
-fn is_projection_function(name: &str) -> bool {
-    if matches!(
-        name,
-        reddb_rql::sql_lowering::AGGREGATE_FILTER | reddb_rql::sql_lowering::ARRAY_AGG_DISTINCT
-    ) || reddb_rql::sql_lowering::array_agg_order(name).is_some()
-        || reddb_types::sql_array::is_array_function(name)
-        || reddb_rql::sql_lowering::is_sql_json_function(name)
-        || reddb_rql::sql_lowering::is_sql_temporal_function(name)
-        || reddb_types::function_catalog::FUNCTION_CATALOG
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(name))
-    {
-        return true;
-    }
-
-    let name = name.to_ascii_uppercase();
-    reddb_engine::query::runtime::aggregation::is_aggregate_function(&name)
-        // Legacy scalar dispatch and native contextual calls outside the signature catalog.
-        || matches!(
-            name.as_str(),
-            "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
-                | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
-                | "__COLLATE_C" | "LIKE" | "ILIKE" | "ENDS_WITH"
-                | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
-                | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
-                | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
-                | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
-                | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
-                | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
-                | "TS_ADAPTIVE_STATS" | "TS_ADAPTIVE_RESET" | "TS_ADAPTIVE_WINDOW"
-                | "TS_HLL_MERGE_EVAL"
-                | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
-                | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
-                | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
-                | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
-                | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
-                | "HLL_COUNT" | "TDIGEST_QUANTILE"
-                | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
-        )
 }
 
 /// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue

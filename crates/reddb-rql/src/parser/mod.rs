@@ -56,6 +56,7 @@ mod probabilistic_commands;
 mod queue;
 mod search_commands;
 mod table;
+pub(crate) use table::is_aggregate_function;
 pub use table::is_computed_array_aggregate;
 mod timeseries;
 mod tree;
@@ -170,6 +171,10 @@ pub struct Parser<'a> {
     pub(crate) max_tokens: usize,
     /// EXISTS expressions are currently admitted in table HAVING predicates.
     allow_exists: bool,
+    /// Whether to accept a function call that can't have a value, and what is
+    /// wrong with the first one.
+    stored: bool,
+    refused_call: Option<String>,
 }
 
 /// Placeholder style locked in by the first placeholder seen.
@@ -229,6 +234,8 @@ impl<'a> Parser<'a> {
             extra_in_tokens: 0,
             max_tokens: limits.max_tokens,
             allow_exists: false,
+            stored: false,
+            refused_call: None,
         })
     }
 
@@ -839,6 +846,18 @@ impl<'a> Parser<'a> {
 pub fn parse(input: &str) -> Result<QueryWithCte, ParseError> {
     let mut parser = Parser::new(input)?;
     parser.parse_with_cte()
+}
+
+/// Parse a definition that an earlier version stored.
+///
+/// Those versions accepted calls of unknown functions and with a wrong number of
+/// arguments. Such a definition must not stop the database from opening, so
+/// what is wrong with the first such call is returned with it.
+pub fn parse_stored(input: &str) -> Result<(QueryWithCte, Option<String>), ParseError> {
+    let mut parser = Parser::new(input)?;
+    parser.stored = true;
+    let parsed = parser.parse_with_cte()?;
+    Ok((parsed, parser.refused_call))
 }
 
 /// Parse the stored condition of an event subscription.
