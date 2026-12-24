@@ -14,6 +14,7 @@ import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
 import { collectionGroups, families } from '../../docs-site/catalog.mjs'
+import { demoFlights, functionGroups } from '../../docs-site/functions.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 import { verifyCloudLogin } from './docs-cloud.mjs'
 
@@ -123,7 +124,7 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures, locations }
     }, url)
-    const expected = [...collectionArticles, 'reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
+    const expected = [...collectionArticles, 'reference/transactions/', 'reference/functions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'queues', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
@@ -603,7 +604,7 @@ test('guides and the console describe current behavior without RedDB release num
   const page = await browser.newPage()
   try {
     for (const path of [...collectionArticles, '', 'guide/getting-started/', 'guide/drivers/', 'guide/queues/', 'guide/collection-models/',
-      'guide/server/', 'guide/cluster/', 'guide/serverless/', 'deployment/', 'types/overview/', 'reference/directed-path-edges/']) {
+      'guide/server/', 'guide/cluster/', 'guide/serverless/', 'deployment/', 'types/', 'types/overview/', 'reference/functions/', 'reference/directed-path-edges/']) {
       await page.goto(url + path)
       // Allow loopback addresses such as 127.0.0.1 in commands.
       assert.doesNotMatch(await page.locator('body').innerText(), /(?<![\w.])v?\d+\.\d+\.\d+\b(?!\.\d)/, path)
@@ -772,6 +773,7 @@ test('multi-statement type examples work in an empty scratch database', async ()
       }
       await page.goto(url + 'types/primitives/')
       assert.deepEqual(await run('enum'), [['enum(1)']])
+      assert.deepEqual(await run('a-vector-in-a-table'), [['Gate map']])
       assert.ok((await run('vector'))[0].includes('Gate map'))
       await page.goto(url + 'types/secrets/')
       await run('password')
@@ -780,6 +782,60 @@ test('multi-statement type examples work in an empty scratch database', async ()
       await assert.rejects(run('secret'), /vault/)
     })
   } finally { await page.close() }
+})
+
+test('function examples run without a database and need no download', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  const downloads = []
+  page.on('request', request => {
+    if (/flight-sample|flight-directory-/.test(request.url())) downloads.push(request.url())
+  })
+  try {
+    await page.goto(url + 'reference/functions/')
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    const pairs = await page.locator('.reader-pair:has([data-example^="fn-"])').all()
+    assert.equal(pairs.length, functionGroups.filter(group => group.run).length)
+    for (const pair of pairs) {
+      const expected = await pair.locator('mark[data-highlight]').innerText()
+      await pair.locator('[data-run]').click()
+      await finished(page, { createSample: false })
+      assert.deepEqual(await cells(page), [expected])
+      await closeExplorer(page)
+    }
+    assert.deepEqual(downloads, [])
+  } finally { await page.close() }
+})
+
+test('every documented function call returns its documented result', async () => {
+  // The engine wraps numbers that JSON can't hold exactly, as in {"$decimal":"1.5"}.
+  const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
+    : value.$uint ?? value.$decimal ?? JSON.stringify(value)
+  const failures = []
+  await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async () => {}, async db => {
+    for (const statement of demoFlights.split(';').filter(part => part.trim())) await db.query(statement)
+    await db.query('CREATE TABLE demo_logins (pw PASSWORD)')
+    await db.query('CREATE TABLE demo_points (position GEOPOINT)')
+    for (const { table, window, run, sql, intro, functions } of functionGroups) {
+      const example = run?.[1] ?? sql.split(';').filter(part => part.trim()).at(-1)
+      const [, mark] = /<mark>(.*?)<\/mark>/.exec(intro)
+      const { rows } = await db.query(example)
+      if (!rows.flat().map(show).includes(mark)) failures.push(example + ' → ' + JSON.stringify(rows, (_, v) => show(v)))
+      for (const [call, , expected, , options] of functions) {
+        if (options?.server) continue
+        const query = window ? `SELECT ${call} AS v, id FROM demo_flights ORDER BY id`
+          : table ? `SELECT ${call} AS v FROM demo_flights`
+          : call.startsWith('GEO_WITHIN') ? `SELECT position FROM demo_points WHERE ${call}`
+          : call.startsWith('VERIFY_PASSWORD') ? `SELECT ${call} AS v FROM demo_logins`
+          : `SELECT ${call} AS v`
+        try {
+          const { rows } = await db.query(query)
+          const actual = rows.map(row => show(row[0])).join(', ')
+          if (expected !== undefined && actual !== expected) failures.push(`${call} → ${actual}, documented as ${expected}`)
+        } catch (error) { failures.push(call + ' → ' + error.message) }
+      }
+    }
+  })
+  assert.deepEqual(failures, [])
 })
 
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {

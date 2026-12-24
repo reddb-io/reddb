@@ -18,6 +18,7 @@ const docsName = /^reddb-docs-(samples-v1-[1-9][0-9]*|restored-[0-9a-f-]{36})$/
 const personalName = /^(reddb-docs-local-[0-9a-f-]{36}|reddb-browser-sql-playground-v1|reddb-browser-restored-[0-9a-f-]{36})$/
 let database: Database | undefined
 let scalar: Runtime | undefined
+let memory: Database | undefined
 let selected = ''
 try {
   const saved = sessionStorage.getItem(selectionKey) ?? ''
@@ -391,10 +392,17 @@ export async function query(sql: string, report?: Progress, params: unknown[] = 
     const runtime = scalar ??= await createRuntime({ worker: databaseWorker() })
     try { return await runtime.executeScalar(sql) }
     catch (error) {
+      // The scalar runtime knows a subset of the functions. The embedded engine has them all and needs no file.
+      if (error instanceof BrowserError && error.message.startsWith('unknown function')) {
+        memory ??= await openEmbedded({ worker: databaseWorker() })
+        return memory.query(sql)
+      }
       if (!(error instanceof BrowserError && error.code === 'QUERY_UNSUPPORTED')) throw error
     }
     await scalar?.close()
+    await memory?.close()
     scalar = undefined
+    memory = undefined
   }
   const db = database ?? await connect(report)
   report?.()
@@ -408,6 +416,8 @@ export async function query(sql: string, report?: Progress, params: unknown[] = 
 window.addEventListener('pagehide', () => {
   void database?.close().catch(() => {})
   void scalar?.close().catch(() => {})
+  void memory?.close().catch(() => {})
   database = undefined
   scalar = undefined
+  memory = undefined
 })

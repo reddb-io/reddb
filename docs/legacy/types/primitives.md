@@ -153,11 +153,12 @@ CREATE TABLE demo_stages (
   stage ENUM('ready','boarding','closed')
 );
 INSERT INTO demo_stages (stage)
-VALUES ('boarding');
-SELECT stage FROM demo_stages;
+VALUES ('ready'), ('boarding');
+SELECT stage FROM demo_stages
+WHERE stage = 'boarding';
 ```
 
-Don't compare an `ENUM` column in a `WHERE` yet: `stage = 'boarding'` finds nothing and `stage <> 'boarding'` matches every row. See the [known issues](https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues).
+To filter, compare with the label, as in `WHERE stage = 'boarding'` or `WHERE stage IN ('ready','boarding')`. A label that isn't in the list is an error.
 
 ## Array
 
@@ -182,6 +183,20 @@ INSERT INTO demo_guides VECTOR (dense, content)
 VALUES ([0,1], 'Bus stops');
 VECTOR SEARCH demo_guides
 SIMILAR TO [1,0] MODE EXACT LIMIT 1;
+```
+
+### A vector in a table
+
+A table column can hold a vector next to other fields. `VECTOR(2)` accepts exactly two numbers and refuses any other length. Without a length, each row can have a different one. This query returns <mark>Gate map</mark>. To rank rows by similarity, use a vector collection as above.
+
+```sql
+CREATE TABLE demo_guide_rows (
+  title TEXT, position VECTOR(2)
+);
+INSERT INTO demo_guide_rows (title, position)
+VALUES ('Gate map', [1,0]), ('Bus stops', [0,1]);
+SELECT title FROM demo_guide_rows
+WHERE position = CAST([1,0] AS VECTOR);
 ```
 
 ## BigInt

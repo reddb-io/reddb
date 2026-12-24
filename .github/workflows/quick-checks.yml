@@ -70,6 +70,8 @@ jobs:
           python -m unittest discover -s scripts -p test_check_images.py
       - name: Verify native release promotion offline
         run: python -B -m unittest discover -s scripts -p test_release_artifacts.py -v
+      - name: Check that the docs name every type and function
+        run: node --test scripts/docs-coverage.test.mjs
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder
