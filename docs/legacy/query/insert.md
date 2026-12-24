@@ -43,20 +43,19 @@ INSERT INTO users (name, email, age) VALUES
   ($4, $5, $6)
 ```
 
-**With parameters, send about 100 rows in one `INSERT`.** A statement with too many rows is refused
-with `parser token limit exceeded`, and stores nothing. Split it into several. The limit depends on
-the number of columns:
+**Send about 100 rows in one `INSERT`.** A statement with too many rows is refused with
+`parser token limit exceeded`, and stores nothing. Split it into several. How many rows fit depends
+on the number of columns:
 
-| Columns | Rows that fit, with parameters |
-|--:|--:|
-| 2 | 1,023 |
-| 5 | 481 |
-| 10 | 253 |
-| 20 | 131 |
-| 50 | 53 |
+| Columns | Rows that fit, with parameters | Rows that fit, values written in the statement |
+|--:|--:|--:|
+| 2 | 1,023 | 1,364 |
+| 5 | 481 | 681 |
+| 10 | 253 | 371 |
+| 20 | 131 | 194 |
+| 50 | 53 | 79 |
 
-The same limit applies to an `INSERT` with `RETURNING` or `ON CONFLICT`, and between `BEGIN` and
-`COMMIT`. For more rows at once, use [bulk insert](#bulk-insert). For vectors, see
+For more rows at once, use [bulk insert](#bulk-insert). For vectors, see
 [Insert vectors in batches](../data-models/vectors.md#insert-vectors-in-batches).
 
 ### Get or Create a Row
@@ -198,8 +197,8 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
 
 ### Large imports
 
-- **Keep each bulk request at 10,000 rows or fewer.** An `INSERT` can also have 10,000 rows if
-  its values are written in the statement. With parameters, [far fewer fit](#multiple-rows).
+- **Use [bulk requests](#bulk-insert) with 10,000 rows or fewer.** One `INSERT` can hold
+  [far fewer](#multiple-rows).
 - **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
   the server may stop saving in the background: memory, log and files grow, and the start after
   a crash takes long. Do this while no other client updates data.
