@@ -178,11 +178,15 @@ pub(super) fn try_read(
     loop {
         crate::runtime::query_budget::charge(0)?;
         let mut target = top.saturating_add(spare);
-        if !end.promises(accepted.len(), top, top.saturating_add(SPARE_MAX)) {
-            target = target.min(unmatched_max(&end));
-            if target <= end.spent() {
-                return Ok(None);
-            }
+        let most = if end.promises(accepted.len(), top, top.saturating_add(SPARE_MAX)) {
+            // What was read counted on all of it.
+            end.limit()
+        } else {
+            unmatched_max(&end)
+        };
+        target = target.min(most);
+        if target <= end.spent() {
+            return Ok(None);
         }
         let next = end.read(target);
         crate::runtime::query_budget::charge(0)?;
