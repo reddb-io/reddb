@@ -26,6 +26,7 @@ thread_local! {
     #[cfg(test)]
     static DOCUMENT_BEFORE_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static DEFERRED_UPDATES: std::cell::RefCell<Option<Vec<DeferredUpdate>>> = const { std::cell::RefCell::new(None) };
+    static STATEMENT_UPDATES: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
@@ -148,8 +149,14 @@ impl GraphInsertWriter {
     }
 
     fn commit(&mut self) {
-        self.manager.commit(self.xid);
+        let xid = self.finish();
+        self.manager.commit(xid);
+    }
+
+    /// Leaves it to the caller to commit the returned id, together with others.
+    fn finish(&mut self) -> u64 {
         self.finished = true;
+        self.xid
     }
 }
 
@@ -195,6 +202,36 @@ impl Drop for DeferredUpdate {
 
 struct DeferredUpdates;
 
+/// An `UPDATE` with more rows than one part takes puts its parts into the log
+/// one after another. While this lives none of them is visible, then all are.
+/// After an error those that are in the log stay, like after a restart.
+pub(super) struct StatementUpdates(
+    std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+);
+
+impl StatementUpdates {
+    pub(super) fn begin(runtime: &RedDBRuntime) -> Self {
+        STATEMENT_UPDATES.with(|slot| {
+            assert!(
+                slot.replace(Some(Vec::new())).is_none(),
+                "the parts of two statements cannot mix"
+            );
+        });
+        Self(runtime.snapshot_manager())
+    }
+
+    pub(super) fn active() -> bool {
+        STATEMENT_UPDATES.with(|slot| slot.borrow().is_some())
+    }
+}
+
+impl Drop for StatementUpdates {
+    fn drop(&mut self) {
+        let xids = STATEMENT_UPDATES.with(|slot| slot.take());
+        self.0.commit_all(xids.unwrap_or_default());
+    }
+}
+
 /// What a commit needs of a resident version of a row it wrote.
 struct RowVersion {
     id: crate::storage::unified::entity::EntityId,
@@ -223,14 +260,24 @@ impl DeferredUpdates {
         Self
     }
 
-    fn commit(self) {
-        DEFERRED_UPDATES.with(|slot| {
-            for mut pending in slot.borrow_mut().take().expect("update WAL scope") {
-                let update = &pending.update;
-                update.commit();
-                pending.committed = true;
+    /// The changes are in the log. Returns the ids to commit, or none while
+    /// the statement has more parts to store.
+    fn finish(self, manager: &crate::storage::transaction::snapshot::SnapshotManager) -> Vec<u64> {
+        let pending = DEFERRED_UPDATES.with(|slot| slot.borrow_mut().take());
+        let mut pending = pending.expect("update WAL scope");
+        let mut xids = Vec::with_capacity(pending.len());
+        for update in &mut pending {
+            xids.extend(update.update.finish());
+            update.committed = true;
+        }
+        STATEMENT_UPDATES.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(statement) => {
+                manager.note_logged_later(xids.iter().copied());
+                statement.append(&mut xids);
+                Vec::new()
             }
-        });
+            None => xids,
+        })
     }
 
     fn prepare(&self) -> RedDBResult<()> {
@@ -531,22 +578,20 @@ impl RedDBRuntime {
                     pending = store
                         .enqueue_deferred_store_wal_actions(actions)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    let mut written = updates.finish(&self.snapshot_manager());
                     if pending.is_none() {
-                        writer.commit();
+                        written.push(writer.finish());
                     }
-                    updates.commit();
-                    return Ok(());
+                    return Ok(written);
                 }
                 store
                     .append_deferred_store_wal_actions(actions)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 self.publish_turbo_batch(connection_id);
-                if let Some(writer) = &mut graph_writer {
-                    writer.commit();
-                }
-                writer.commit();
-                updates.commit();
-                Ok(())
+                let mut written = updates.finish(&self.snapshot_manager());
+                written.extend(graph_writer.as_mut().map(GraphInsertWriter::finish));
+                written.push(writer.finish());
+                Ok(written)
             })
             .and_then(|()| {
                 if let Some((append, _)) = pending {
@@ -851,11 +896,9 @@ impl RedDBRuntime {
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            updates.commit();
-            Ok(())
+            let mut written = updates.finish(&self.snapshot_manager());
+            written.extend(graph_writer.as_mut().map(GraphInsertWriter::finish));
+            Ok(written)
         });
         self.flush_deferred_cache_invalidation();
         published?;
@@ -959,7 +1002,9 @@ impl RedDBRuntime {
             return false;
         }
         let snapshots = self.snapshot_manager();
-        !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
+        // A writer whose record is in the log can't fail any more. It looked for
+        // conflicts already, so whoever comes later has to give way.
+        snapshots.is_logged(xid) || (!snapshots.is_active(xid) && !snapshots.is_aborted(xid))
     }
 
     pub(crate) fn check_autocommit_predecessor(

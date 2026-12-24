@@ -3771,41 +3771,21 @@ impl RedDBRuntime {
             // Standalone UNIQUE keys are admitted for the whole statement
             // before any chunk is published.
             self.enforce_unique_update_post_images(&query.table, &compiled_plan, &prepared)?;
+            let _visible_together = (prepared.len() > UPDATE_APPLY_CHUNK_SIZE)
+                .then(|| super::mvcc_lifecycle::StatementUpdates::begin(self));
             // This is the cancellation boundary. Once durable publication
             // starts, finish the prepared statement rather than exposing a
             // timeout with only a prefix of its chunks committed.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, prepared.len());
             for chunk in prepared.chunks(UPDATE_APPLY_CHUNK_SIZE) {
-                if compiled_plan.row_touches_unique_columns
-                    || compiled_plan
-                        .row_contract_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.has_expressions)
-                {
-                    let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
-                    for item in chunk {
-                        let fields =
-                            crate::application::ports::entity_row_fields_snapshot(&item.entity);
-                        let previous_id =
-                            item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                        let previous = (!item.pre_mutation_fields.is_empty())
-                            .then_some(item.pre_mutation_fields.as_slice());
-                        contract.enforce_updated_row_uniqueness(
-                            &fields,
-                            previous,
-                            Some(previous_id),
-                        )?;
-                    }
-                }
                 self.persist_update_chunk(chunk)?;
                 published += chunk.len();
             }
             Ok(())
         })();
-        // A later storage/constraint error must still finish index and CDC
-        // maintenance for earlier published chunks, as the chunked path did.
+        // A later storage error must still finish index and CDC maintenance
+        // for earlier published chunks, as the chunked path did.
         let published_mutations = &prepared[..published];
         let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
         if !query.suppress_events {
@@ -4022,36 +4002,17 @@ impl RedDBRuntime {
                     &applied_chunk,
                 )?;
             }
+            // Commits before `_publication` ends.
+            let _visible_together = (applied_chunk.len() > UPDATE_APPLY_CHUNK_SIZE)
+                .then(|| super::mvcc_lifecycle::StatementUpdates::begin(self));
             for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
-                if compiled_plan.row_touches_unique_columns
-                    || compiled_plan
-                        .row_contract_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.has_expressions)
-                {
-                    let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
-                    for item in chunk {
-                        let fields =
-                            crate::application::ports::entity_row_fields_snapshot(&item.entity);
-                        let previous_id =
-                            item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                        let previous = (!item.pre_mutation_fields.is_empty())
-                            .then_some(item.pre_mutation_fields.as_slice());
-                        contract.enforce_updated_row_uniqueness(
-                            &fields,
-                            previous,
-                            Some(previous_id),
-                        )?;
-                    }
-                }
                 self.persist_update_chunk(chunk)?;
                 published += chunk.len();
             }
             Ok(())
         })();
-        // Earlier chunks may have been published when a later constraint
-        // check fails. Finish their indexes and events before returning it.
+        // Earlier chunks may have been published when storing a later one
+        // fails. Finish their indexes and events before returning it.
         let published_mutations = &applied_chunk[..published];
         let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
         if !query.suppress_events {
@@ -4087,6 +4048,18 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         applied: &[AppliedEntityMutation],
     ) -> RedDBResult<()> {
+        if compiled_plan.row_touches_unique_columns
+            || compiled_plan
+                .row_contract_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_expressions)
+        {
+            let db = self.db();
+            crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
+                self, &db, collection,
+            )
+            .enforce_updated_rows_uniqueness(applied)?;
+        }
         if !compiled_plan.touches_unique_index {
             return Ok(());
         }
