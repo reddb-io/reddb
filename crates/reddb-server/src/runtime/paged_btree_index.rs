@@ -7351,6 +7351,20 @@ mod tests {
             };
             let expected = ids(&runtime, &sql("plain_labels"));
             assert_eq!(ids(&runtime, &sql("ordered_rows")), expected, "{pattern}");
+            if pattern.contains('\\') {
+                let all = ids(&runtime, &format!(
+                    "SELECT id FROM plain_labels WHERE label LIKE '{pattern}' ORDER BY id"
+                ));
+                for table in ["plain_labels", "ordered_rows"] {
+                    runtime.invalidate_result_cache();
+                    let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE label LIKE '{pattern}'");
+                    let answer = runtime.execute_query(&sql).expect("escaped prefix count");
+                    assert_eq!(answer.result.records.len(), 1);
+                    let n = answer.result.records[0].get("n").unwrap().plain_text().parse::<usize>().unwrap();
+                    println!("WEB_ESCAPE value={n} sql={sql}");
+                    assert_eq!(n, all.len(), "{sql}");
+                }
+            }
             if pattern == "tagged%" {
                 assert_eq!(expected, [55]);
             }

@@ -1321,6 +1321,11 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ),
     };
     let (mut left_records, mut right_records) = inputs;
+    #[cfg(test)]
+    {
+        super::table::web_visits::record(3, left_records.len());
+        super::table::web_visits::record(4, right_records.len());
+    }
 
     let projections = effective_join_projections(query);
     if !query.group_by.is_empty()

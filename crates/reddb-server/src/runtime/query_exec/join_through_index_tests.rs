@@ -448,3 +448,157 @@ fn a_tenant_sees_its_own_rows_only() {
     clear_current_tenant();
     check(&runtime, sql, None);
 }
+
+#[test]
+fn web_integrated_visits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = RedDBRuntime::with_options(RedDBOptions::persistent(tmp.path().join("orders.rdb")))
+        .unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, created INT, status TEXT, city INT, email TEXT, note TEXT)",
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)",
+        "CREATE INDEX orders_customer ON orders (customer)",
+        "CREATE INDEX orders_created ON orders (created)",
+        "CREATE INDEX orders_status ON orders (status)",
+        "CREATE INDEX orders_city ON orders (city)",
+        "CREATE INDEX orders_email ON orders (email)",
+    ] { run(&db, sql); }
+    insert(
+        &db,
+        "customers (id,name)",
+        (0..5000).map(|i| format!("({i}, 'customer {i}')")),
+    );
+    let status = ["paid", "open", "sent", "done", "late", "held", "void"];
+    insert(
+        &db,
+        "orders (id,customer,created,status,city,email,note)",
+        (1..=100000u64).map(|i| {
+            format!(
+                "({i},{},{},'{}',{},'user{i}@example.com','note {i} {}')",
+                i * 31 % 5000,
+                i * 7919 % 100000,
+                status[(i * 13 % 7) as usize],
+                i * 17 % 100,
+                "x".repeat(40)
+            )
+        }),
+    );
+    db.checkpoint().expect("checkpoint");
+
+    use crate::runtime::query_exec::table::web_visits as v;
+    use std::sync::atomic::Ordering::Relaxed;
+    let select = |sql: &str, control: bool| {
+        db.invalidate_result_cache();
+        OFF.set(control);
+        READS.set(0);
+        v::CONTROL.store(control, Relaxed);
+        for counter in &v::COUNTS {
+            counter.store(0, Relaxed);
+        }
+        let result = db.execute_query(sql);
+        v::CONTROL.store(false, Relaxed);
+        OFF.set(false);
+        let answer = result.unwrap_or_else(|e| panic!("{sql}: {e}")).result;
+        let columns = answer.columns;
+        let rows: Vec<Vec<String>> = answer
+            .records
+            .iter()
+            .map(|record| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        record
+                            .get(column.as_str())
+                            .map(|v| v.plain_text().to_string())
+                            .unwrap_or_else(|| format!("<missing {column}>"))
+                    })
+                    .collect()
+            })
+            .collect();
+        let counts = v::COUNTS.each_ref().map(|c| c.load(Relaxed));
+        println!("WEB control={control} results={} indexed_orders={} indexed_customers={} like_tests={} join_left={} join_right={} built_pairs={} sql={sql}",rows.len(),counts[0],counts[1],counts[2],counts[3],counts[4],counts[5]);
+        println!("WEB_PROJECTION control={control} columns={columns:?} values={rows:?}");
+        (columns, rows, counts, READS.get())
+    };
+    let prefix = "SELECT id, email FROM orders WHERE email LIKE 'user1038%'";
+    let joined =
+        "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 41";
+    let by_customer: Vec<_> = (3711u64..=100000)
+        .step_by(5000)
+        .map(|id| (id, "customer 41".to_owned()))
+        .collect();
+    let emails: Vec<_> = std::iter::once(1038u64)
+        .chain(10380..=10389)
+        .map(|id| (id, format!("user{id}@example.com")))
+        .collect();
+    let mut evidence = Vec::new();
+    for control in [false, true] {
+        evidence.push((control, select(prefix, control), select(joined, control)));
+    }
+    let mut totals = Vec::new();
+    for (sql,want) in [
+        ("SELECT COUNT(*) AS n FROM orders WHERE status = 'open'", 14285),
+        ("SELECT COUNT(*) AS n FROM orders WHERE created >= 331 AND created < 14331", 14000),
+        ("SELECT COUNT(*) AS n FROM orders WHERE city = 1", 1000),
+        ("SELECT COUNT(*) AS n FROM orders WHERE email LIKE 'user1038%'",11),
+        ("SELECT COUNT(*) AS n FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 41",20),
+    ] {
+        totals.push((sql,select(sql, false),want));
+    }
+    let bounded = "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id ORDER BY o.created DESC LIMIT 10";
+    let (top_cols, top_rows, c, _) = select(bounded, false);
+
+    // Compare the SQL projection in field order. Do not match qualified columns by suffix.
+    let pairs = |columns: &[String], rows: &[Vec<String>], expected: [&str; 2], ordered: bool| {
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0], expected[0]);
+        assert_eq!(columns[1], expected[1]);
+        let mut values: Vec<_> = rows
+            .iter()
+            .map(|r| (r[0].parse::<u64>().unwrap(), r[1].clone()))
+            .collect();
+        if !ordered {
+            values.sort_unstable();
+        }
+        values
+    };
+    let join_columns = ["o.id", "c.name"];
+    for (control, (mc, mr, pc, _), (oc, orows, jc, indexed)) in evidence {
+        let mail = pairs(&mc, &mr, ["id", "email"], false);
+        let orders = pairs(&oc, &orows, join_columns, false);
+        println!("WEB_PAIRS control={control} field=email {mail:?}");
+        println!("WEB_PAIRS control={control} field=name {orders:?}");
+        assert_eq!(mail, emails);
+        assert_eq!(orders, by_customer);
+        assert_eq!(indexed, u64::from(!control));
+        if control {
+            assert_eq!(&pc[..3], &[0, 0, 100000]);
+            assert_eq!(&jc[3..5], &[100000, 5000]);
+        } else {
+            assert_eq!(&pc[..3], &[11, 0, 11]);
+            assert_eq!(&jc[..5], &[20, 1, 0, 20, 1]);
+        }
+    }
+    for (sql, (columns, rows, _, _), want) in totals {
+        assert_eq!(columns, vec!["n".to_string()], "{sql}");
+        assert_eq!(rows.len(), 1, "{sql}");
+        let value = rows[0][0].parse::<u64>().unwrap();
+        println!("WEB_COUNT value={value} sql={sql}");
+        assert_eq!(value, want, "{sql}");
+    }
+    let top = pairs(&top_cols, &top_rows, join_columns, true);
+    println!("WEB_PAIRS control=false field=name {top:?}");
+    let mut ids: Vec<_> = (1..=100000u64).collect();
+    ids.sort_unstable_by_key(|id| std::cmp::Reverse(id * 7919 % 100000));
+    assert_eq!(
+        top,
+        ids[..10]
+            .iter()
+            .map(|&id| (id, format!("customer {}", id * 31 % 5000)))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        c[5] >= 10 && c[5] < 100000,
+        "bounded pair construction {c:?}"
+    );
+}

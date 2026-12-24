@@ -142,6 +142,8 @@ impl<'a> SortedRows<'a> {
     }
 
     pub(super) fn finish(mut self) -> Vec<UnifiedRecord> {
+        #[cfg(test)]
+        super::super::table::web_visits::record(5, self.next_position);
         let clauses = &self.query.order_by;
         self.rows
             .sort_unstable_by(|left, right| left.compare(right, clauses));
