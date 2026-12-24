@@ -1971,7 +1971,13 @@ impl StoreCommitCoordinator {
         };
         let lane_id = self.select_lane_for_actions(actions);
         let lane = &self.lanes[lane_id];
+        #[cfg(all(test, target_os = "linux"))]
+        let waiting = cut_probe::about_to_read(self);
         let _epoch = lane.queue.epoch.read();
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(t) = waiting {
+            cut_probe::record(8, t);
+        }
         let generation = self.wal_generation.load(Ordering::Acquire);
         let (end, wal_bytes, references) = if let [single] = actions {
             let encoded = [single.encode()];
@@ -2464,6 +2470,8 @@ impl StoreCommitCoordinator {
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.write());
         }
+        #[cfg(all(test, target_os = "linux"))]
+        let cut_lock = cut_probe::locked();
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Err(io::Error::other(
                 "checkpoint belongs to a previous WAL generation",
@@ -2559,6 +2567,8 @@ impl StoreCommitCoordinator {
             self.runtime_wal_state
                 .store(if has_runtime { 2 } else { 1 }, Ordering::Release);
         } else {
+            #[cfg(all(test, target_os = "linux"))]
+            let reset_at = std::time::Instant::now();
             if let Err(err) = wal.truncate() {
                 // Async writers acknowledge at enqueue. Fence them before
                 // releasing the epoch if the WAL can no longer be appended.
@@ -2568,6 +2578,8 @@ impl StoreCommitCoordinator {
                 cond.notify_all();
                 return Err(err);
             }
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(2, reset_at);
             self.runtime_wal_state.store(1, Ordering::Release);
             let new_gen = self.wal_generation.load(Ordering::Acquire);
             *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
@@ -2647,8 +2659,14 @@ impl StoreCommitCoordinator {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
+            #[cfg(all(test, target_os = "linux"))]
+            let cut_at = std::time::Instant::now();
             reddb_file::StdVfs.sync_dir(parent)?;
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(7, cut_at);
         }
+        #[cfg(all(test, target_os = "linux"))]
+        cut_probe::record(1, cut_lock);
         Ok(())
     }
 
@@ -2740,6 +2758,8 @@ impl StoreCommitCoordinator {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(all(test, target_os = "linux"))]
+        let open_at = std::time::Instant::now();
         let mut temp_file = options.open(&temporary)?;
         let result = (|| -> io::Result<bool> {
             let mut has_runtime = false;
@@ -2757,6 +2777,8 @@ impl StoreCommitCoordinator {
                 drop(temp_file);
                 WalWriter::open(&temporary)?
             };
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(3, open_at);
             let mut previous = None;
             let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
@@ -2774,6 +2796,8 @@ impl StoreCommitCoordinator {
                 }
                 Ok(())
             };
+            #[cfg(all(test, target_os = "linux"))]
+            let cut_at = std::time::Instant::now();
             for item in WalReader::open(&self.wal_path)?.iter() {
                 let (offset, record) = item?;
                 if let Some((start, true)) = previous.take() {
@@ -2796,12 +2820,22 @@ impl StoreCommitCoordinator {
                 copy_frame(start, end)?;
             }
             drop(source);
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(4, cut_at);
+            #[cfg(all(test, target_os = "linux"))]
+            let cut_at = std::time::Instant::now();
             retained.sync()?;
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(5, cut_at);
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(211);
             }
+            #[cfg(all(test, target_os = "linux"))]
+            let cut_at = std::time::Instant::now();
             retained.rename_to(&self.wal_path)?;
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(6, cut_at);
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some() {
                 std::process::exit(212);
@@ -3880,7 +3914,11 @@ impl StoreCommitCoordinator {
             let mut wal = wal_mutex.lock();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
+            #[cfg(all(test, target_os = "linux"))]
+            let cut_at = std::time::Instant::now();
             wal.append_bytes_and_sync(&bytes)?;
+            #[cfg(all(test, target_os = "linux"))]
+            cut_probe::record(9, cut_at);
             #[cfg(test)]
             if let (Some(probe), Some(started)) = (probe, started) {
                 probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
@@ -11308,3 +11346,7 @@ mod bounded_wal_replay_tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "cut_probe.rs"]
+mod cut_probe;

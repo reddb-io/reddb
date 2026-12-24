@@ -1,3 +1,27 @@
+// Accumulate actual file sync calls for the invoking thread in the test binary.
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    pub(crate) static CUT_SYNCS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+macro_rules! cut_sync {
+    ($slot:expr, $call:expr) => {{
+        #[cfg(all(test, target_os = "linux"))]
+        let start = std::time::Instant::now();
+        let result = $call;
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            let ns = start.elapsed().as_nanos() as u64;
+            CUT_SYNCS.with(|s| {
+                let mut v = s.get();
+                v[$slot] += 1;
+                v[$slot + 1] += ns;
+                s.set(v);
+            });
+        }
+        result
+    }};
+}
+
 use super::record::WalRecord;
 use reddb_file::{OpenMode, StdVfs, Vfs, VfsFile};
 use std::io::{self, SeekFrom};
@@ -38,8 +62,8 @@ impl<F: VfsFile> WalGroupSync<F> {
     pub(crate) fn sync(&self) -> io::Result<()> {
         match self.method {
             WalSyncMethod::WriteThrough => Ok(()),
-            WalSyncMethod::Data => self.sync_handle.sync_data(),
-            WalSyncMethod::All => self.sync_handle.sync_all(),
+            WalSyncMethod::Data => cut_sync!(2, self.sync_handle.sync_data()),
+            WalSyncMethod::All => cut_sync!(0, self.sync_handle.sync_all()),
         }
     }
 }
@@ -425,14 +449,14 @@ impl<V: Vfs> WalWriter<V> {
                 let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
                 Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
                 if !fs_profile.is_volatile {
-                    raw.sync_all()?;
+                    cut_sync!(0, raw.sync_all())?;
                 }
                 raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
                 (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
             } else {
                 raw.write_all(&reddb_file::encode_wal_file_header())?;
                 if !fs_profile.is_volatile {
-                    raw.sync_all()?;
+                    cut_sync!(0, raw.sync_all())?;
                 }
                 (
                     reddb_file::WAL_FILE_HEADER_BYTES as u64,
@@ -458,7 +482,7 @@ impl<V: Vfs> WalWriter<V> {
                             prealloc_target_bytes,
                         )
                 {
-                    raw.sync_all()?;
+                    cut_sync!(0, raw.sync_all())?;
                 }
                 raw.seek(SeekFrom::Start(logical_end))?;
                 (logical_end, true, existing_len)
@@ -519,6 +543,11 @@ impl<V: Vfs> WalWriter<V> {
             writer.ensure_preallocated()?;
         }
         Ok(writer)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn cut_write_through(&self) -> bool {
+        self.file.get_ref().is_write_through()
     }
 
     /// Return the probed filesystem profile for this WAL file.
@@ -609,7 +638,7 @@ impl<V: Vfs> WalWriter<V> {
                 Ok(mut buffered) => {
                     Self::zero_fill_range(&mut buffered, old_vdl, target)?;
                     if !self.fs_profile.is_volatile {
-                        buffered.sync_all()?;
+                        cut_sync!(0, buffered.sync_all())?;
                     }
                     true
                 }
@@ -623,7 +652,7 @@ impl<V: Vfs> WalWriter<V> {
             if !zeroed_buffered {
                 Self::zero_fill_range(raw, old_vdl, target)?;
                 if !self.fs_profile.is_volatile {
-                    raw.sync_all()?;
+                    cut_sync!(0, raw.sync_all())?;
                 }
             }
             raw.seek(SeekFrom::Start(resume_pos))?;
@@ -733,7 +762,7 @@ impl<V: Vfs> WalWriter<V> {
                         Self::zero_fill_range(&mut buffered, needed_end, target)?;
                     }
                     if !self.fs_profile.is_volatile {
-                        buffered.sync_all()?;
+                        cut_sync!(0, buffered.sync_all())?;
                     }
                     self.file.get_mut().seek(SeekFrom::Start(needed_end))?;
                     Ok(())
@@ -846,7 +875,7 @@ impl<V: Vfs> WalWriter<V> {
             .file
             .get_ref()
             .set_len(valid_lsn)
-            .and_then(|_| self.file.get_ref().sync_all())
+            .and_then(|_| cut_sync!(0, self.file.get_ref().sync_all()))
             .and_then(|_| self.extend_v4(valid_lsn, target, valid_lsn));
         // After a failed cut or extension the old append position is unsafe.
         self.file.record_write_result(result)?;
@@ -874,7 +903,7 @@ impl<V: Vfs> WalWriter<V> {
             raw.set_len(valid_lsn)?;
             raw.seek(SeekFrom::Start(valid_lsn))?;
         }
-        self.file.get_ref().sync_all()?;
+        cut_sync!(0, self.file.get_ref().sync_all())?;
         self.current_lsn = valid_lsn;
         self.durable_lsn = valid_lsn;
         self.last_synced_size = self.preallocated_to.max(valid_lsn);
@@ -921,8 +950,8 @@ impl<V: Vfs> WalWriter<V> {
         let method = self.next_sync_method();
         let result = match method {
             WalSyncMethod::WriteThrough => Ok(()),
-            WalSyncMethod::Data => self.file.get_ref().sync_data(),
-            WalSyncMethod::All => self.file.get_ref().sync_all(),
+            WalSyncMethod::Data => cut_sync!(2, self.file.get_ref().sync_data()),
+            WalSyncMethod::All => cut_sync!(0, self.file.get_ref().sync_all()),
         };
         // A failed durability barrier has an uncertain outcome. Keep the
         // writer fenced even if a later sync would succeed.
@@ -1052,7 +1081,7 @@ impl<V: Vfs> WalWriter<V> {
         // Rewrite header through the BufWriter then drain.
         self.file.write_all(&reddb_file::encode_wal_file_header())?;
         self.file.flush()?;
-        self.file.get_ref().sync_all()?;
+        cut_sync!(0, self.file.get_ref().sync_all())?;
 
         self.current_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.durable_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
