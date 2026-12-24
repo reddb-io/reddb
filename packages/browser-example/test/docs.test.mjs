@@ -340,7 +340,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     const palette = page.getByRole('dialog', { name: 'Search documentation' })
     const input = palette.getByRole('combobox')
     const results = palette.getByRole('option')
-    await results.filter({ hasText: 'Browser playground' }).waitFor()
+    await results.filter({ hasText: 'Open SQL editor' }).waitFor()
     assert.ok(!requests.some(path => path.includes('/pagefind/')))
     assert.ok(await input.evaluate(el => el === document.activeElement))
     await input.fill('BFS Traversal')
@@ -382,8 +382,10 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await palette.waitFor({ state: 'hidden' })
     await page.keyboard.press('/')
     await input.fill('playground')
-    await results.filter({ hasText: 'Browser playground' }).click()
-    await page.waitForURL(url + 'browser/')
+    const current = page.url()
+    await results.filter({ hasText: 'Open SQL editor' }).first().click()
+    await page.getByLabel('SQL editor').waitFor()
+    assert.equal(page.url(), current)
   } finally { await page.close() }
 })
 
@@ -1378,13 +1380,42 @@ test('reading the docs and previewing setup do not install the labs or download 
   }
 })
 
+test('old browser bookmarks use the reader console and drawer without creating a sample', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'browser/')
+    await page.waitForURL(url + 'lab/#sql-editor')
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en')
+    assert.equal(await page.locator('a[href$="browser/"]').count(), 0)
+    const editor = page.getByLabel('SQL editor')
+    await editor.waitFor()
+    await page.getByRole('tab', { name: 'Local database' }).click()
+    await page.getByRole('button', { name: 'New empty database' }).click()
+    await page.getByText('Empty database opened.').waitFor()
+    const file = await page.getByRole('combobox', { name: 'Database', exact: true }).inputValue()
+    assert.match(file, /^reddb-docs-local-/)
+    await page.getByRole('tab', { name: 'Queries', exact: true }).click()
+    await editor.fill('SELECT $1 AS answer')
+    await page.getByLabel('Parameters (JSON array)').fill('[42]')
+    await editor.press('Control+Enter')
+    await finished(page)
+    assert.deepEqual(await cells(page), ['42'])
+    await page.getByRole('button', { name: 'JSON view' }).click()
+    assert.deepEqual(JSON.parse(await page.locator('.json-document').innerText()).rows, [[42]])
+    await closeExplorer(page)
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [file])
+    const worker = await (await fetch(url + 'browser/service-worker.js')).text()
+    assert.match(worker, /registration\.unregister\(\)/)
+    assert.doesNotMatch(worker, /getDirectory|removeEntry/)
+  } finally { await page.close() }
+})
+
 test('offline installers leave the airport sample for explicit database setup', async () => {
-  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
+  for (const path of ['algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
     const response = await fetch(new URL(path, url))
     assert.ok(response.ok, path)
     const script = await response.text()
     assert.ok(!script.includes('flight-sample.rdb'), path)
-    if (path === 'browser/service-worker.js') assert.ok(!script.includes('flight-directory-'), path)
     const install = script.split('\n').find(line => line.startsWith('const assets = '))
     assert.ok(install && !install.includes('/assets/syntax/'), path)
     assert.match(script, /const syntaxFiles = .*\/assets\/syntax\/javascript-/, path)

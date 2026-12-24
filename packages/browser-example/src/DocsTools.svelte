@@ -116,6 +116,8 @@
     finally { busy = false; if (connected) cloudNote = '' }
   }
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
+  let parameters = $state('')
+  const acceptsParameters = $derived(!mode && /\$\d+|\?/.test(sql))
   let preset = $state(false)
   let directCents = $state(16000)
   let title = $state('Query result'), error = $state('')
@@ -158,7 +160,7 @@
     if (drawerOpen) await resume()
   }
 
-  async function execute(inline = false) {
+  async function execute(inline = false, bindings = '') {
     if (busy || !sql.trim()) return
     busy = true; error = ''; edges = undefined; result = undefined; drawerOpen = true
     const algorithm = mode, start = source, end = target
@@ -176,6 +178,12 @@
     const flight = isFlightMode(algorithm)
     const criterion = algorithm === 'flight-fare' ? 'Lowest fare' : 'Fewest connections'
     try {
+      let values: unknown = []
+      if (bindings.trim()) {
+        try { values = JSON.parse(bindings) }
+        catch { throw new Error('Enter parameters as a JSON array, for example [1, "Lisbon"].') }
+        if (!Array.isArray(values)) throw new Error('Parameters must be a JSON array.')
+      }
       if (flight) {
         phase = 'Load airport catalog'
         statements.push(engine.catalogSql)
@@ -194,7 +202,7 @@
       statements.push(statement)
       let data: Rows
       try {
-        data = sandbox ? await sandbox.query(statement) : await engine.query(statement, report)
+        data = sandbox ? await sandbox.query(statement) : await engine.query(statement, report, values as unknown[])
         finishPhase()
       } finally { await sandbox?.close() }
       if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) collections = undefined
@@ -249,7 +257,7 @@
       if (data.columns.includes('origin') && data.columns.includes('destination')) edges = data
       if (inline) { showInline(algorithm, result); drawerOpen = false }
     } catch (e) {
-      if (needsSetup(e, () => execute(inline))) return
+      if (needsSetup(e, () => execute(inline, bindings))) return
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally { busy = false; progress = undefined }
@@ -327,6 +335,7 @@
     if (request) {
       const entry = history.find(item => item.id === request.id)
       if (!entry) return
+      parameters = ''
       sql = entry.sql; mode = entry.mode; source = entry.start; target = entry.end; preset = Boolean(entry.preset)
       if (mode === 'route-lab') directCents = entry.directCents ?? 16000
       if (isFlightMode(mode) && !sql.includes('directed_path_edges(')) mode = ''
@@ -347,6 +356,7 @@
   }
   function openExample(figure: HTMLElement, button: HTMLButtonElement) {
     if (busy) return
+    parameters = ''
     sql = figure.querySelector('code')!.textContent ?? ''
     title = figure.querySelector('figcaption span')?.textContent?.trim() || 'Example'
     mode = figure.dataset.graph || ['fareHistory', 'coordinates'].includes(figure.dataset.example!) ? figure.dataset.example! : ''
@@ -406,6 +416,13 @@
     }
     trigger.addEventListener('click', open)
     trigger.disabled = false
+    const openEditor = (event: Event) => {
+      event.preventDefault()
+      // Let the search dialog restore focus before focusing the editor.
+      requestAnimationFrame(() => void editEntry())
+    }
+    document.addEventListener('reddb:edit-sql', openEditor)
+    if (!returning && location.hash === '#sql-editor' && document.getElementById('sql-editor')) void editEntry()
     const syncContents = () => { contentsOpen = !document.body.classList.contains('menu-closed') }
     syncContents()
     document.addEventListener('reddb:contents-state', syncContents)
@@ -414,6 +431,7 @@
     document.addEventListener('click', examples)
     return () => {
       clearTimeout(expiry)
+      document.removeEventListener('reddb:edit-sql', openEditor)
       document.removeEventListener('reddb:contents-state', syncContents)
       unbindLab?.()
       unbindTransaction?.()
@@ -478,12 +496,17 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
           <form class="tools-form" bind:this={editor} onsubmit={e => {
             e.preventDefault()
-            if (!busy && sql.trim()) { title = 'Query result'; void execute() }
+            if (!busy && sql.trim()) { title = 'Query result'; void execute(false, acceptsParameters ? parameters : '') }
           }} onkeydown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.currentTarget.requestSubmit() }
           }}>
             <CodeField label="SQL editor" bind:value={sql} language="sql" gutter rows={2}
               onvaluechange={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }}/>
+            {#if acceptsParameters}
+              <label class={label()}>Parameters (JSON array)
+                <Input size="sm" bind:value={parameters} placeholder='[1, "Lisbon"]' maxlength={10000} />
+              </label>
+            {/if}
             <div class="tools-row">{#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
               {:else if mode}<span>{mode}</span><Button type="button" size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}
               <Button type="submit" size="sm" disabled={busy || !sql.trim()}>Run query</Button></div>
@@ -498,7 +521,7 @@
       </div>
     {:else}<DocsDatabase bind:busy changed={(deleted, last) => {
       if (connected && !engine.cloudConnected()) void disconnect()
-      resetResult(deleted, last); showInline()
+      parameters = ''; resetResult(deleted, last); showInline()
     }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>

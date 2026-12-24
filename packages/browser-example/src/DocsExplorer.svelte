@@ -55,14 +55,15 @@
   const singleCell = $derived(result?.columns.length === 1 && result.rows.length === 1 ? result.rows[0][0] : undefined)
   const json = $derived(singleCell !== null && typeof singleCell === 'object' ? JSON.stringify(singleCell, null, 2) : undefined)
   const view = $derived.by(() => {
+    if (preferredView === 'json') return 'json'
     if (preferredView === 'table') return 'table'
     if (result?.collectionView === 'documents' || result?.collectionView === 'kv') return result.collectionView
     if (json) return 'document'
     if (edges && (preferredView === 'graph' || result?.path || result?.collectionView === 'graph')) return 'graph'
     return 'table'
   })
-  const headings = { document: 'JSON document', documents: 'Document browser', kv: 'Key–value entries', graph: 'Graph canvas', table: 'Result table' }
-  const labels = { document: 'Document', documents: 'Document', kv: 'Key–value', graph: 'Graph', table: 'Table' }
+  const headings = { document: 'JSON document', documents: 'Document browser', kv: 'Key–value entries', graph: 'Graph canvas', table: 'Result table', json: 'JSON result' }
+  const labels = { document: 'Document', documents: 'Document', kv: 'Key–value', graph: 'Graph', table: 'Table', json: 'JSON' }
   $effect(() => { if (!open) { wide = false; preferredView = 'auto'; cityFilter = '' } })
   $effect(() => { pathOnly = Boolean(result?.path) })
   const columns = $derived(result?.columns.map((header, index) => ({ key: String(index), header })) ?? [])
@@ -173,9 +174,10 @@
       {:else if !flight || result.rows.length}
       <section class="visualization" aria-label={labels[view] + ' visualization'}>
       <div class="tools-row view-toolbar"><Heading level={3}>{headings[view]}</Heading>
-      {#if edges || json || result.collectionView}
+      {#if edges || json || result.collectionView || view === 'json'}
         <Button variant="secondary" aria-pressed={view === 'table'} onclick={() => preferredView = 'table'}>Table view</Button>
       {/if}
+      <Button variant="secondary" aria-pressed={view === 'json'} onclick={() => preferredView = 'json'}>JSON view</Button>
       {#if result.collectionView === 'documents' || result.collectionView === 'kv'}
         <Button variant="secondary" aria-pressed={view === result.collectionView} onclick={() => preferredView = 'auto'}>{labels[result.collectionView]} view</Button>
       {:else if json}
@@ -185,7 +187,10 @@
         <Button variant="secondary" aria-pressed={view === 'graph'} onclick={() => preferredView = 'graph'}>Graph view</Button>
         {#if result.path && view === 'graph' && mode !== 'route-lab'}<Checkbox label="Route only" bind:checked={pathOnly} />{/if}
       {/if}</div>
-      {#if view === 'documents' || view === 'kv'}
+      {#if view === 'json'}
+        {#if result.rows.length > 100}<p>Showing the first 100 rows.</p>{/if}
+        <pre class="json-document"><code>{JSON.stringify({ columns: result.columns, rows: result.rows.slice(0, 100) }, null, 2)}</code></pre>
+      {:else if view === 'documents' || view === 'kv'}
         {#key result}<DocsCollectionValues {result} {view}/>{/key}
       {:else if view === 'document'}
         <pre class="json-document"><code>{json}</code></pre>
