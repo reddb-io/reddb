@@ -6243,4 +6243,174 @@ mod tests {
             }
         }
     }
+    /// B-738: `CreateKv` stored whole numbers, lists and objects as `NULL`.
+    #[tokio::test]
+    async fn create_kv_stores_the_same_values_as_http() {
+        use reddb_types::Value;
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let http = crate::server::RedDBServer::new(runtime.clone());
+        let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let create = |payload: String| {
+            grpc.create_kv(Request::new(JsonCreateRequest {
+                collection: "items".to_string(),
+                payload_json: payload,
+            }))
+        };
+        let stored = |key: &str| {
+            grpc.entity_use_cases()
+                .get_kv("items", key)
+                .expect("read")
+                .map(|(value, _)| value)
+        };
+        let json = |text: &str| Value::Json(text.as_bytes().to_vec());
+
+        for (written, expected) in [
+            ("0", Value::Integer(0)),
+            ("42", Value::Integer(42)),
+            ("-42", Value::Integer(-42)),
+            ("2.0", Value::Integer(2)),
+            ("9007199254740992", Value::Integer(9_007_199_254_740_992)),
+            ("9007199254740993", Value::Integer(9_007_199_254_740_993)),
+            ("-9007199254740993", Value::Integer(-9_007_199_254_740_993)),
+            ("9223372036854775807", Value::Integer(i64::MAX)),
+            ("-9223372036854775808", Value::Integer(i64::MIN)),
+            ("9223372036854775809", json("9223372036854775809")),
+            ("1e18", Value::Integer(1_000_000_000_000_000_000)),
+            ("1e30", json("1e30")),
+            ("1.5", Value::Float(1.5)),
+            ("-1.5", Value::Float(-1.5)),
+            ("1e-17", Value::Float(1e-17)),
+            ("true", Value::Boolean(true)),
+            ("false", Value::Boolean(false)),
+            ("null", Value::Null),
+            (r#""text""#, Value::text("text")),
+            (r#""""#, Value::text("")),
+            ("[]", json("[]")),
+            (r#"[1,"a",null]"#, json(r#"[1,"a",null]"#)),
+            ("{}", json("{}")),
+            (r#"{"a":{"b":[1,2]}}"#, json(r#"{"a":{"b":[1,2]}}"#)),
+        ] {
+            let reply = create(format!(
+                r#"{{"key":"grpc","value":{written},"tags":["t"]}}"#
+            ))
+            .await
+            .expect(written);
+            assert!(reply.into_inner().ok, "{written}");
+            let body = format!(r#"{{"value":{written},"tags":["t"]}}"#);
+            let status = http
+                .handle_put_kv("items", "http", body.into_bytes())
+                .status;
+            assert!(status == 200 || status == 201, "{written}: {status}");
+            assert_eq!(stored("grpc"), Some(expected.clone()), "gRPC: {written}");
+            assert_eq!(stored("http"), Some(expected), "HTTP: {written}");
+        }
+
+        create(r#"{"key":"no_value"}"#.to_string())
+            .await
+            .expect("a key without a value");
+        assert_eq!(stored("no_value"), Some(Value::Null));
+
+        for tags in [r#""red""#, "7", r#"["red",7]"#] {
+            let refused = create(format!(r#"{{"key":"tagged","value":1,"tags":{tags}}}"#))
+                .await
+                .expect_err(tags);
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{tags}");
+            let body = format!(r#"{{"value":1,"tags":{tags}}}"#);
+            let status = http
+                .handle_put_kv("items", "tagged", body.into_bytes())
+                .status;
+            assert_eq!(status, 400, "{tags}");
+            assert_eq!(stored("tagged"), None, "{tags}");
+        }
+    }
+
+    /// B-736: `PatchEntity` ignored `operations`, `CreateDocument` ignored
+    /// `metadata`, and both answered "ok".
+    #[tokio::test]
+    async fn patch_operations_and_document_metadata_are_not_ignored() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let http = crate::server::RedDBServer::new(runtime.clone());
+        let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let document = r#"{"body":{"name":"Ada","city":"Bern"},"metadata":{"source":"import"}}"#;
+        let bulk = |payloads: &[&str]| {
+            grpc.bulk_create_documents(Request::new(JsonBulkCreateRequest {
+                collection: "people".to_string(),
+                payload_json: payloads.iter().map(|text| text.to_string()).collect(),
+            }))
+        };
+        let create = |payload: &str| {
+            grpc.create_document(Request::new(JsonCreateRequest {
+                collection: "people".to_string(),
+                payload_json: payload.to_string(),
+            }))
+        };
+        let first = create(document).await.expect("create").into_inner().id;
+        let more = bulk(&[document, document])
+            .await
+            .expect("bulk")
+            .into_inner();
+        let other = more.items[0].id;
+        for id in [first, other, more.items[1].id] {
+            let metadata = runtime
+                .db()
+                .store()
+                .get_metadata("people", EntityId::new(id))
+                .expect("metadata");
+            assert!(metadata.fields.contains_key("source"), "{id}");
+        }
+        assert_eq!(
+            create(r#"{"body":{},"metadata":7}"#)
+                .await
+                .expect_err("metadata that is not an object")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let patch = |id: u64, payload: &str| {
+            grpc.patch_entity(Request::new(UpdateEntityRequest {
+                collection: "people".to_string(),
+                id,
+                payload_json: payload.to_string(),
+            }))
+        };
+        let stored = |id: u64| {
+            let rows = runtime
+                .execute_query("SELECT rid, name, city, age FROM people")
+                .expect("read")
+                .result
+                .records;
+            rows.iter()
+                .find(|row| row.get("rid").map(|rid| rid.to_string()) == Some(id.to_string()))
+                .map(|row| {
+                    ["name", "city", "age"].map(|field| {
+                        row.get(field)
+                            .map_or(String::new(), |v| v.to_string().replace("'", ""))
+                    })
+                })
+                .expect("row")
+        };
+        let before = stored(first);
+        let change = r#"{"operations":[
+            {"op":"replace","path":"/body/name","value":"Grace"},
+            {"op":"set","path":"/body/age","value":36},
+            {"op":"unset","path":"/body/city"}]}"#;
+        assert!(patch(first, change).await.expect("patch").into_inner().ok);
+        assert_ne!(stored(first), before);
+        assert_eq!(stored(first)[0], "Grace");
+        let over_http = http.handle_patch_entity("people", other, change.as_bytes().to_vec());
+        assert_eq!(over_http.status, 200);
+        assert_eq!(stored(first), stored(other), "gRPC and HTTP");
+
+        let after = stored(first);
+        for refused in [
+            r#"{"operations":"set"}"#,
+            r#"{"operations":[{"op":"move","path":"/body/name"}]}"#,
+            r#"{"operations":[{"op":"set","path":"/body/name"}]}"#,
+            r#"{"dry_run":true,"operations":[{"op":"set","path":"/body/name","value":"X"}]}"#,
+        ] {
+            let error = patch(first, refused).await.expect_err(refused);
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{refused}");
+            assert_eq!(stored(first), after, "{refused}");
+        }
+    }
 }
