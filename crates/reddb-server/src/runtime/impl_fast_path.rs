@@ -5636,7 +5636,6 @@ impl RedDBRuntime {
             && unique_indexes.len() == 1
             && unique_indexes[0].columns.len() == 1
             && unique_indexes[0].columns[0].eq_ignore_ascii_case(&rules[0].columns[0])
-            && !idx_store.has_uuid_columns(&insert.table)
             && !self.needs_constraint_publication(&insert.table)
         {
             let col_slot = insert
