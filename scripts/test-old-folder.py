@@ -110,20 +110,39 @@ def free_port():
 
 
 class Server:
-    def __init__(self, red, folder, *flags, wait=True):
+    """A server without login, or one with a vault if `vault` is a folder for
+    its certificate and passwords."""
+
+    def __init__(self, red, folder, *flags, wait=True, vault=None):
         self.port = free_port()
+        self.headers = {"content-type": "application/json"}
         self.log = folder.parent / f"{folder.name}-{time.time_ns()}.log"
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("RED_", "REDDB_"))}
         env["RED_BACKUP_ON_SHUTDOWN"] = "0"
+        login = ["--no-auth"]
+        if vault:
+            certificate, password = vault / "certificate", vault / "password"
+            if certificate.exists():
+                env["REDDB_CERTIFICATE_FILE"] = env["RED_CERTIFICATE_FILE"] = str(certificate)
+            login = ["--vault", "true", "--bootstrap-preset", "cloud",
+                     "--cloud-head-admin", "head",
+                     "--cloud-head-admin-password-file", str(password),
+                     "--customer-admin", "customer",
+                     "--customer-admin-password-file", str(password),
+                     "--bootstrap-cert-out", str(certificate)]
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
-                [str(red), "server", "--path", str(folder / "data.rdb"), "--no-auth",
+                [str(red), "server", "--path", str(folder / "data.rdb"), *login,
                  "--no-log-file", "--http-bind", f"127.0.0.1:{self.port}",
                  "--grpc-bind", "127.0.0.1:0", "--wire-bind", "127.0.0.1:0", *flags],
                 env=env, stdout=log, stderr=log)
         RUNNING.append(self.process)
         self.ready = wait and self.wait_ready()
+        if vault and self.ready:
+            session = self.post("/auth/login", {
+                "username": "customer", "password": password.read_text()})
+            self.headers["authorization"] = f"Bearer {session['token']}"
 
     def wait_ready(self):
         deadline = time.monotonic() + 60
@@ -140,15 +159,20 @@ class Server:
     def tail(self):
         return self.log.read_text(errors="replace")[-1500:]
 
-    def query(self, sql):
+    def post(self, path, body):
         request = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/query", json.dumps({"query": sql}).encode(),
-            {"content-type": "application/json"})
+            f"http://127.0.0.1:{self.port}{path}", json.dumps(body).encode(), self.headers)
         try:
             with urllib.request.urlopen(request, timeout=30) as reply:
-                body = json.load(reply)
+                return json.load(reply)
         except urllib.error.HTTPError as error:
-            raise AssertionError(f"{sql}: {error.code} {error.read()[:400]!r}") from None
+            raise AssertionError(f"{path}: {error.code} {error.read()[:400]!r}") from None
+
+    def query(self, sql):
+        try:
+            body = self.post("/query", {"query": sql})
+        except AssertionError as error:
+            raise AssertionError(f"{sql}: {error}") from None
         assert body.get("ok", True), f"{sql}: {body}"
         return [record.get("values", {}) for record in body["result"]["records"]]
 
@@ -270,6 +294,25 @@ def check_upgrade(new, source, flags, expected, work, label):
         server.stop()
 
 
+def check_vault(old, new, work, release):
+    """A first boot with a vault and the cloud preset, and one small HLL."""
+    folder, vault = work / f"{release}-vault", work / f"{release}-vault-secrets"
+    folder.mkdir()
+    vault.mkdir()
+    (vault / "password").write_text("Synthetic-only-2026")
+    for name, red in (("old release", old), ("first start", new), ("second start", new)):
+        server = Server(red, folder, vault=vault)
+        assert server.ready, f"{release}, vault, {name}: no start\n{server.tail()}"
+        if red is old:
+            server.query("CREATE HLL visitors PRECISION 6")
+            server.query("HLL ADD visitors 'ava' 'leo' 'ava'")
+        count, info = server.query("HLL COUNT visitors"), server.query("HLL INFO visitors")
+        assert count == [{"count": 2}], f"{release}, vault, {name}: {count}"
+        assert info[0].get("precision") == 6, f"{release}, vault, {name}: {info}"
+        assert server.stop() == 0, server.tail()
+        print("ok", f"{release}, vault: {name}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -284,6 +327,11 @@ def main():
         old = args.work / f"red-{release}"
         old.write_bytes(download(release))
         old.chmod(0o755)
+        try:
+            check_vault(old.resolve(), new, args.work, release)
+        except AssertionError as error:
+            print("FAIL", release, "vault", error, flush=True)
+            failures.append(f"{release}, vault")
         for storage, flags in STORAGE.items():
             for stop in ("stopped", "killed"):
                 label = f"{release}, {storage}, {stop}"
