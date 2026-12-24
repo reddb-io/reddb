@@ -135,86 +135,111 @@ fn compare(runtime: &RedDBRuntime, random: &mut Random, middle: &str, state: &st
     used
 }
 
+// One test for each kind of column, so that they run side by side and each has
+// its own time limit.
 #[test]
-fn an_index_end_answers_as_the_full_read_does() {
-    let cases: [(&str, &str, &str, Writes); 7] = [
-        ("every row", "INTEGER", "2500", |random, _| {
-            Some(random.below(5_000).to_string())
-        }),
-        ("not null", "INTEGER NOT NULL", "50", |random, _| {
-            Some(random.below(100).to_string())
-        }),
-        ("nulls", "INTEGER", "2500", |random, _| {
-            Some(match random.below(50) {
-                0 => "NULL".into(),
-                _ => random.below(5_000).to_string(),
-            })
-        }),
-        ("left out", "INTEGER", "2500", |random, _| {
-            (random.below(50) != 0).then(|| random.below(5_000).to_string())
-        }),
-        ("float", "FLOAT", "0.0", |random, _| {
-            Some(match random.below(40) {
-                0 => "-0.0".into(),
-                1 => "0.0".into(),
-                n => format!("{}.5", i64::try_from(n * random.below(99)).unwrap() - 1_900),
-            })
-        }),
-        ("text", "TEXT", "'m'", |random, _| {
-            let letter = char::from(b'a' + u8::try_from(random.below(26)).unwrap());
-            Some(format!(
-                "'{letter}{}'",
-                "é".repeat(random.below(12) as usize)
-            ))
-        }),
-        ("time", "TIMESTAMP", "1700000500", |random, _| {
-            Some((1_700_000_000 + random.below(1_000)).to_string())
-        }),
-    ];
-    for (name, column, middle, at) in cases {
-        let mut random = Random(0x9E37_79B9_7F4A_7C15);
-        let directory = tempfile::tempdir().expect("directory");
-        let mut runtime = open(&directory);
+fn an_index_end_answers_as_the_full_read_does_for_numbers() {
+    index_end_answers_as_the_full_read("every row", "INTEGER", "2500", |random, _| {
+        Some(random.below(5_000).to_string())
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_numbers_that_are_never_null() {
+    index_end_answers_as_the_full_read("not null", "INTEGER NOT NULL", "50", |random, _| {
+        Some(random.below(100).to_string())
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_nulls() {
+    index_end_answers_as_the_full_read("nulls", "INTEGER", "2500", |random, _| {
+        Some(match random.below(50) {
+            0 => "NULL".into(),
+            _ => random.below(5_000).to_string(),
+        })
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_rows_without_a_value() {
+    index_end_answers_as_the_full_read("left out", "INTEGER", "2500", |random, _| {
+        (random.below(50) != 0).then(|| random.below(5_000).to_string())
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_decimals() {
+    index_end_answers_as_the_full_read("float", "FLOAT", "0.0", |random, _| {
+        Some(match random.below(40) {
+            0 => "-0.0".into(),
+            1 => "0.0".into(),
+            n => format!("{}.5", i64::try_from(n * random.below(99)).unwrap() - 1_900),
+        })
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_text() {
+    index_end_answers_as_the_full_read("text", "TEXT", "'m'", |random, _| {
+        let letter = char::from(b'a' + u8::try_from(random.below(26)).unwrap());
+        Some(format!(
+            "'{letter}{}'",
+            "é".repeat(random.below(12) as usize)
+        ))
+    });
+}
+
+#[test]
+fn an_index_end_answers_as_the_full_read_does_for_times() {
+    index_end_answers_as_the_full_read("time", "TIMESTAMP", "1700000500", |random, _| {
+        Some((1_700_000_000 + random.below(1_000)).to_string())
+    });
+}
+
+fn index_end_answers_as_the_full_read(name: &str, column: &str, middle: &str, at: Writes) {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let directory = tempfile::tempdir().expect("directory");
+    let mut runtime = open(&directory);
+    run(
+        &runtime,
+        &format!("CREATE TABLE t (id INTEGER, kind INTEGER, at {column})"),
+    );
+    run(&runtime, "CREATE INDEX t_at ON t (at) USING BTREE");
+    insert(&runtime, &mut random, 0..2_500, at);
+    let mut used = compare(&runtime, &mut random, middle, &format!("{name}, new"));
+    runtime.flush().expect("checkpoint");
+    used += compare(&runtime, &mut random, middle, &format!("{name}, on disk"));
+    insert(&runtime, &mut random, 2_500..3_000, at);
+    run(&runtime, "DELETE FROM t WHERE kind = 7");
+    for id in 0..60 {
+        let Some(value) = at(&mut random, id) else {
+            continue;
+        };
+        let id = id * 41;
         run(
             &runtime,
-            &format!("CREATE TABLE t (id INTEGER, kind INTEGER, at {column})"),
+            &format!("UPDATE t SET at = {value} WHERE id = {id}"),
         );
-        run(&runtime, "CREATE INDEX t_at ON t (at) USING BTREE");
-        insert(&runtime, &mut random, 0..2_500, at);
-        let mut used = compare(&runtime, &mut random, middle, &format!("{name}, new"));
-        runtime.flush().expect("checkpoint");
-        used += compare(&runtime, &mut random, middle, &format!("{name}, on disk"));
-        insert(&runtime, &mut random, 2_500..3_000, at);
-        run(&runtime, "DELETE FROM t WHERE kind = 7");
-        for id in 0..60 {
-            let Some(value) = at(&mut random, id) else {
-                continue;
-            };
-            let id = id * 41;
-            run(
-                &runtime,
-                &format!("UPDATE t SET at = {value} WHERE id = {id}"),
-            );
-        }
-        run(&runtime, "UPDATE t SET kind = 3 WHERE kind = 4");
-        used += compare(&runtime, &mut random, middle, &format!("{name}, changed"));
-        runtime.flush().expect("checkpoint");
-        used += compare(
-            &runtime,
-            &mut random,
-            middle,
-            &format!("{name}, on disk again"),
-        );
-        drop(runtime);
-        runtime = open(&directory);
-        used += compare(
-            &runtime,
-            &mut random,
-            middle,
-            &format!("{name}, opened again"),
-        );
-        assert!(used > 20, "{name}: the index answered {used} statements");
     }
+    run(&runtime, "UPDATE t SET kind = 3 WHERE kind = 4");
+    used += compare(&runtime, &mut random, middle, &format!("{name}, changed"));
+    runtime.flush().expect("checkpoint");
+    used += compare(
+        &runtime,
+        &mut random,
+        middle,
+        &format!("{name}, on disk again"),
+    );
+    drop(runtime);
+    runtime = open(&directory);
+    used += compare(
+        &runtime,
+        &mut random,
+        middle,
+        &format!("{name}, opened again"),
+    );
+    assert!(used > 20, "{name}: the index answered {used} statements");
 }
 
 fn table_with_times(directory: &tempfile::TempDir, rows: u64) -> RedDBRuntime {
