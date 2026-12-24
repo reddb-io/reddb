@@ -2118,6 +2118,7 @@ pub mod ai;
 mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
+mod ask_budget;
 pub mod ask_pipeline;
 mod ask_route;
 mod ask_threads;

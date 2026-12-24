@@ -3,12 +3,10 @@ use crate::application::SearchContextInput;
 use crate::storage::unified::context_index::{entity_tokens_for_search, tokenize_query};
 use reddb_rql::ast::Expr;
 
-#[path = "ask_budget.rs"]
-mod ask_budget;
 #[path = "ask_review.rs"]
 mod ask_review;
 
-use ask_budget::Spend;
+use super::ask_budget::Spend;
 
 const ASK_AUDIT_COLLECTION: &str = "red.ask.audit";
 const ASK_SYNTHESIS_SYSTEM_PROMPT: &str = include_str!("ai/prompts/ask_synthesis.txt");
