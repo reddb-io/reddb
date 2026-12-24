@@ -682,6 +682,103 @@ mod tests {
         }
     }
 
+    /// Temporary, only for the validation run: shows each step.
+    #[test]
+    fn show_a_restore_between_two_backups() {
+        use crate::replication::ReplicationConfig;
+        use crate::{RedDBOptions, RedDBRuntime};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let now = || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let now = crate::utils::now_unix_millis();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            now
+        };
+        let remote = folder("remote");
+        let snapshots = format!("{}/", remote.join("snapshots").display());
+        let wal = format!("{}/", remote.join("wal").display());
+        let backend = Arc::new(LocalBackend);
+        let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+            .with_replication(ReplicationConfig::primary())
+            .with_remote_backend(backend.clone(), remote.join("head.rdb").to_string_lossy())
+            .with_metadata("red.config.backup.snapshot_prefix", &snapshots)
+            .with_metadata("red.config.wal.archive.prefix", &wal)
+            .with_metadata(
+                "red.config.backup.head_key",
+                remote.join("HEAD.json").to_string_lossy(),
+            );
+        let primary = RedDBRuntime::with_options(options).unwrap();
+        let run = |sql: &str| primary.execute_query(sql).unwrap();
+        run("CREATE TABLE orders (id INTEGER, note TEXT)");
+        let mut times = Vec::new();
+        for id in 1..=6 {
+            run(&format!(
+                "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
+            ));
+            times.push(now());
+            if id % 2 == 0 {
+                let backup = primary.trigger_backup().unwrap();
+                println!("backup after {id}: {backup:?}");
+            }
+        }
+        println!("times {times:?}");
+        let recovery = PointInTimeRecovery::new(backend.clone(), &snapshots, &wal);
+        for key in backend.list(&format!("{}/", remote.display())).unwrap() {
+            println!("file {key}");
+        }
+        for segment in recovery.list_wal_segments().unwrap() {
+            println!("segment {segment:?}");
+            for record in load_archived_change_records(backend.as_ref(), &segment.key).unwrap() {
+                println!(
+                    "  lsn {} time {} {:?} {} {} members {:?}",
+                    record.lsn,
+                    record.timestamp,
+                    record.operation,
+                    record.collection,
+                    record.entity_id,
+                    record.refresh_records.as_ref().map(|members| members
+                        .iter()
+                        .map(
+                            |member| crate::replication::cdc::ChangeRecord::decode(member)
+                                .map(|m| (m.operation, m.collection, m.entity_id))
+                        )
+                        .collect::<Vec<_>>())
+                );
+            }
+        }
+        for (index, target) in times.iter().copied().enumerate().skip(2).chain([(9, 0)]) {
+            println!("== restore to order {} ({target})", index + 1);
+            println!("plan {:?}", recovery.plan_restore(target));
+            let path = folder(&format!("restored-{index}")).join("data.rdb");
+            println!("result {:?}", recovery.restore_to(target, &path));
+            let show = |when: &str, store: &crate::storage::unified::UnifiedStore| {
+                let rows = store.get_collection("orders").map(|manager| {
+                    manager
+                        .query_all(|_| true)
+                        .iter()
+                        .map(|row| (row.id.raw(), row.xmin, row.xmax))
+                        .collect::<Vec<_>>()
+                });
+                println!("{when}: (id, xmin, xmax) {rows:?}");
+            };
+            {
+                let db = RedDB::open(&path).unwrap();
+                println!("start xid {:?}", db.store().startup_xid_high_water_mark());
+                show("opened as a store", &db.store());
+            }
+            let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            println!("next xid {}", restored.snapshot_manager().peek_next_xid());
+            show("opened as a server", &restored.db().store());
+            let rows = restored.execute_query("SELECT id FROM orders").unwrap();
+            println!("SELECT finds {}", rows.result.records.len());
+        }
+    }
+
     #[test]
     fn restore_stops_at_the_first_change_after_the_target() {
         let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("restore");

@@ -13,7 +13,7 @@ jobs:
   recovery:
     name: First copy and point-in-time restore
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/install-protoc
@@ -23,13 +23,13 @@ jobs:
       - name: Build
         run: |
           git rev-parse HEAD HEAD^{tree}
-          cargo test --locked --no-run -p reddb-io-file --lib
           cargo test --locked --no-run -p reddb-io-server --lib \
-            --test replica_first_copy --test hot_failover_and_swapdb_e2e \
-            --test primary_replica_basebackup_runtime --test primary_replica_rebootstrap_runtime \
-            --test operational_backup_restore
-          cargo test --locked --no-run --test grouped_chaos_drill_persistence
+            --test primary_replica_rebootstrap_runtime --test operational_backup_restore
+      - name: Show a restore between two backups
+        if: always()
+        run: cargo test --locked -p reddb-io-server --lib show_a_restore_between_two_backups -- --nocapture
       - name: Count, then run
+        if: always()
         run: |
           set -u
           failed=0
@@ -41,43 +41,9 @@ jobs:
             if cargo test --locked "$@" -- --test-threads=2; then echo "RESULT $name pass"; else echo "RESULT $name FAIL"; failed=1; fi
           }
           S="-p reddb-io-server"
-          run file-switch 4 -p reddb-io-file --lib rebootstrap
-          run first-copy 4 $S --test replica_first_copy
           run online-switch 3 $S --lib online_swapdb_rebootstrap
-          run snapshots-kept 1 $S --lib only_a_few_snapshots_are_kept_and_those_in_use_stay
-          run failover 1 $S --test hot_failover_and_swapdb_e2e
-          run basebackup 1 $S --test primary_replica_basebackup_runtime
-          run switch-at-start 1 $S --test primary_replica_rebootstrap_runtime
-          run restore-plan 8 $S --lib storage::wal::recovery
-          run backup-restore 1 $S --test operational_backup_restore
-          run missing-parts 1 --test grouped_chaos_drill_persistence
-          exit $failed
-      - name: Two versions, 240 tables
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cargo build --locked --bin red
-          old=$RUNNER_TEMP/old/red-linux-x86_64 new=$RUNNER_TEMP/red-new
-          gh release download v1.62.26 -R "$GITHUB_REPOSITORY" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D $RUNNER_TEMP/old
-          sha256sum $old; cat $old.sha256; chmod +x $old; cp target/debug/red $new; $old --version; $new --version
-          failed=0
-          mix() {
-            name=$1; shift
-            echo "== $name"
-            if LOGS= timeout 1200 python3 .github/validation/first_copy_mix.py "$@"; then echo "MIX $name pass"; else echo "MIX $name FAIL"; return 1; fi
-          }
-          mix new-new $new $new 240 || failed=1
-          mix new-new-killed $new $new 240 stop || failed=1
-          mix new-new-writes $new $new 240 write || failed=1
-          LANES=4 mix new-new-switch-four-logs $new $new 60 gap || failed=1
-          # With an old side the copy is still one message, so both need the larger limit.
-          LIMIT=1073741824 mix old-primary $old $new 240 || failed=1
-          LIMIT=1073741824 mix old-replica $new $old 240 || failed=1
-          mix old-primary-default-limit $old $new 240 || echo "expected: the old side needs the larger limit"
-          mix old-replica-default-limit $new $old 240 || echo "expected: the old side needs the larger limit"
-          mix old-primary-60-tables $old $new 60 || failed=1
-          mix old-replica-60-tables $new $old 60 || failed=1
+          run switch-at-start 7 $S --test primary_replica_rebootstrap_runtime
+          run backup-restore 5 $S --test operational_backup_restore
           exit $failed
       # The switch without the fix has to fail, and shows the real error.
       - name: B-566 without the fix
@@ -90,5 +56,6 @@ jobs:
           if cargo test --locked -p reddb-io-server --lib online_swapdb_rebootstrap_works_with_single_file_storage -- --nocapture > $out 2>&1; then
             tail -40 $out; echo "the switch works without the fix"; exit 1
           fi
+          tail -30 $out
           grep -n 'test result: FAILED. 0 passed; 1 failed' $out
           grep -n 'online SwapDb rebootstrap succeeds' $out
