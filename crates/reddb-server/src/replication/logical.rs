@@ -1756,13 +1756,7 @@ impl LogicalChangeApplier {
         let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| crate::storage::unified::store::StoreWalCaptureGuard::begin(None));
         let mut replayed_xid = 0;
-        let row_is_gone = row_is_gone(record);
-        let operation = if row_is_gone {
-            ChangeOperation::Delete
-        } else {
-            record.operation
-        };
-        match operation {
+        match record.operation {
             ChangeOperation::Delete => {
                 // Runtime readers may still hold snapshots of this table row.
                 // Retain a durable tombstone until normal MVCC reclamation.
@@ -1796,19 +1790,21 @@ impl LogicalChangeApplier {
                 };
                 match deletion {
                     Ok(true) => {}
-                    Ok(false) | Err(crate::storage::StoreError::CollectionNotFound(_))
-                        if row_is_gone => {}
                     Ok(false) => {
                         // Target collection existed but no such entity —
                         // the delete found nothing to remove.
                         metrics.record(ApplyErrorKind::Miss);
-                        tracing::warn!(
-                            target: "reddb::replication::apply",
-                            lsn = record.lsn,
-                            collection = %record.collection,
-                            entity_id = record.entity_id,
-                            "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
-                        );
+                        // Normal for a message that was consumed before the
+                        // primary logged its insert.
+                        if record.entity_kind != "queue_message" {
+                            tracing::warn!(
+                                target: "reddb::replication::apply",
+                                lsn = record.lsn,
+                                collection = %record.collection,
+                                entity_id = record.entity_id,
+                                "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
+                            );
+                        }
                     }
                     Err(crate::storage::StoreError::CollectionNotFound(name)) => {
                         // The whole collection is absent on the replica —
@@ -2188,7 +2184,7 @@ impl LogicalChangeApplier {
                         "replication member identity mismatch".into(),
                     ));
                 }
-            } else if member.operation != ChangeOperation::Delete && !row_is_gone(member) {
+            } else if member.operation != ChangeOperation::Delete {
                 return Err(RedDBError::Internal(
                     "replication member missing entity".into(),
                 ));
@@ -2258,7 +2254,7 @@ impl LogicalChangeApplier {
                         "replication member identity mismatch".into(),
                     ));
                 }
-            } else if member.operation != ChangeOperation::Delete && !row_is_gone(member) {
+            } else if member.operation != ChangeOperation::Delete {
                 return Err(RedDBError::Internal(
                     "replication member missing entity".into(),
                 ));
@@ -2345,18 +2341,6 @@ pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
 /// may be as large as the message that brought it.
 fn max_transaction_bytes() -> usize {
     crate::transport::grpc_max_message_bytes().max(16 * 1024 * 1024)
-}
-
-/// A primary sends a new row as it is when the record is written. A queue
-/// message can already be consumed by then. What removed it has a record of its
-/// own, maybe an earlier one, so the row must not exist after this record. For a
-/// range of a cluster a missing row stays an error: its owner leaves these out.
-fn row_is_gone(record: &ChangeRecord) -> bool {
-    matches!(
-        record.operation,
-        ChangeOperation::Insert | ChangeOperation::Update
-    ) && record.entity_bytes.is_none()
-        && record.range_id.is_none()
 }
 
 fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
@@ -2737,68 +2721,24 @@ mod tests {
         );
     }
 
-    /// A consumer can take a queue message before the primary writes the record
-    /// of its insert. The replica then stopped following for good.
+    /// Only the primary can know whether the row is really gone.
     #[test]
-    fn a_row_that_is_gone_when_its_record_is_written_does_not_stop_a_replica() {
-        let without_row = |lsn: u64, id: u64, operation| {
-            let mut change = delete_record(lsn, "users", id);
-            change.operation = operation;
-            ChangeRecord::decode(&change.encode()).expect("round trip")
-        };
-        let ids = |db: &RedDB| {
-            let mut ids: Vec<u64> = db
-                .store()
-                .get_collection("users")
-                .expect("users")
-                .query_all(|row| row.xmax == 0)
-                .iter()
-                .map(|row| row.id.raw())
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
-        let changes = [
-            without_row(1, 50, ChangeOperation::Insert),
-            record(2, b"stays"),
-            record(3, b"goes"),
-            delete_record(4, "users", 60),
-            without_row(5, 60, ChangeOperation::Insert),
-            without_row(6, 3, ChangeOperation::Update),
-            ChangeRecord::for_transaction(
-                7,
-                107,
-                vec![
-                    without_row(7, 70, ChangeOperation::Insert),
-                    record(8, b"in a transaction"),
-                ],
-            ),
-        ];
-
+    fn a_replica_refuses_an_insert_without_its_row() {
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-        for change in &changes {
+        for operation in [ChangeOperation::Insert, ChangeOperation::Update] {
+            let mut change = delete_record(1, "users", 50);
+            change.operation = operation;
             applier
-                .apply(&db, change, ApplyMode::Replica)
-                .expect("the replica goes on");
+                .apply(&db, &change, ApplyMode::Replica)
+                .expect_err("the replica must stop");
         }
-        assert_eq!(ids(&db), [2, 8]);
-        assert_eq!(applier.last_applied_lsn(), 7);
-        // Only the delete that came first found nothing.
-        assert_eq!(
-            applier.metrics().apply_miss_total.load(Ordering::Relaxed),
-            1
-        );
-
-        let (batched, batched_path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
+        assert_eq!(applier.last_applied_lsn(), 0);
         applier
-            .apply_replica_batch(&batched, &changes, None)
-            .expect("the replica goes on with a batch");
-        assert_eq!(ids(&batched), [2, 8]);
-        for path in [path, batched_path] {
-            let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
-        }
+            .apply(&db, &delete_record(1, "users", 50), ApplyMode::Replica)
+            .expect("the repaired record");
+        assert_eq!(applier.last_applied_lsn(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
 
     fn open_db() -> (RedDB, std::path::PathBuf) {
