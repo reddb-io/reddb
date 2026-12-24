@@ -2164,6 +2164,7 @@ impl RedDBRuntime {
                                 return Err(error);
                             }
                         }
+                        let deletions = self.pending_deletions(conn_id);
                         let context = self.inner.transaction_state.commit(conn_id, |ctx| {
                             let mut own_xids = std::collections::HashSet::new();
                             own_xids.insert(ctx.xid);
@@ -2256,6 +2257,9 @@ impl RedDBRuntime {
                                 self.recover_transactional_replication()
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
+                                if let Some(deletions) = deletions {
+                                    self.unindex_deleted_rows(deletions);
+                                }
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {
@@ -2332,6 +2336,7 @@ impl RedDBRuntime {
                                 );
                                 let revived =
                                     self.revive_tombstones_since(conn_id, rollback.savepoint_xid);
+                                self.unindex_undone_rows(conn_id, rollback.savepoint_xid);
                                 self.inner.row_reservations.release(conn_id, rollback.savepoint_xid);
                                 reverted_updates.map(|updates| (updates, revived))
                             })?

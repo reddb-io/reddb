@@ -5407,7 +5407,21 @@ mod tests {
             const { std::cell::Cell::new(None) };
     }
 
-    struct NoScan(Arc<dyn CollectionRead + Send + Sync>);
+    /// Refuses to read the whole table from the moment on that the flag is set.
+    struct NoScan(
+        Arc<dyn CollectionRead + Send + Sync>,
+        Arc<std::sync::atomic::AtomicBool>,
+    );
+    impl NoScan {
+        fn check(&self) -> Result<(), StoreError> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Serialization(
+                    "unexpected BTREE source scan".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
     impl CollectionRead for NoScan {
         fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
             self.0.as_paged_source()
@@ -5426,14 +5440,12 @@ mod tests {
             self.0.get_record(id, limit)
         }
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-            Err(StoreError::Serialization(
-                "unexpected BTREE source scan".into(),
-            ))
+            self.check()?;
+            self.0.cursor()
         }
         fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-            Err(StoreError::Serialization(
-                "unexpected BTREE source scan".into(),
-            ))
+            self.check()?;
+            self.0.owned_cursor()
         }
     }
 
@@ -5481,6 +5493,16 @@ mod tests {
     }
 
     fn deny_scan_table(runtime: &RedDBRuntime, table: &str) {
+        prepare_scan_denial(runtime, table).store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Reads of the whole table fail once the caller sets the flag. Call it
+    /// when all rows are on disk: rows that are only in memory are lost.
+    fn prepare_scan_denial(
+        runtime: &RedDBRuntime,
+        table: &str,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let store = runtime.db().store();
         let manager = store.get_collection(table).expect("collection");
         let root = manager.backing_root_page().expect("root");
@@ -5494,12 +5516,13 @@ mod tests {
             )))
         });
         manager.install_backing(
-            Arc::new(NoScan(inner)),
+            Arc::new(NoScan(inner, Arc::clone(&denied))),
             root,
             store.format_version(),
             1024 * 1024,
             count,
         );
+        denied
     }
 
     fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
@@ -6233,6 +6256,430 @@ mod tests {
             }
             runtime.flush().expect("checkpoint");
         }
+    }
+
+    const B783: u64 = 78_301;
+
+    fn run_all(runtime: &RedDBRuntime, connection: u64, statements: &[&str]) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        set_current_connection_id(connection);
+        for sql in statements {
+            match *sql {
+                // What the server does when a client goes away.
+                "(the connection closes)" => {
+                    runtime.rollback_connection(connection).expect(sql);
+                }
+                sql => {
+                    runtime.execute_query(sql).expect(sql);
+                }
+            }
+        }
+        clear_current_connection_id();
+    }
+
+    /// `(id, v)` of the rows that `condition` finds.
+    fn pairs(runtime: &RedDBRuntime, condition: &str) -> Vec<(i64, i64)> {
+        let sql = format!("SELECT id, v FROM numbers WHERE {condition}");
+        let number = |value: Option<&Value>| match value {
+            Some(Value::Integer(number)) => *number,
+            other => panic!("{sql}: {other:?}"),
+        };
+        let mut found: Vec<_> = runtime
+            .execute_query(&sql)
+            .expect(&sql)
+            .result
+            .records
+            .iter()
+            .map(|record| (number(record.get("id")), number(record.get("v"))))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// 1,000 rows on disk with `v = id`, and two more with `v = 15`. Without
+    /// background tasks: a dead row stays until the test cleans up.
+    fn b783_numbers() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
+        let (directory, mut runtime, options) = numbers(1000);
+        drop(runtime.background_tasks.take());
+        run_all(
+            &runtime,
+            B783,
+            &["INSERT INTO numbers (id, v) VALUES (1000, 15), (1001, 15)"],
+        );
+        runtime.flush().expect("rows on disk");
+        (directory, runtime, options)
+    }
+
+    /// Every ended transaction with the rows it leaves: `None` for a row that
+    /// is gone, `Some(v)` for a new one or a new value.
+    #[allow(clippy::type_complexity)]
+    const B783_ENDED: [(&str, &[&str], &[(i64, Option<i64>)]); 16] = [
+        (
+            "a committed deletion",
+            &["BEGIN", "DELETE FROM numbers WHERE v = 13", "COMMIT"],
+            &[(13, None)],
+        ),
+        (
+            "a committed deletion of equal values",
+            &["BEGIN", "DELETE FROM numbers WHERE v = 15", "COMMIT"],
+            &[(15, None), (1000, None), (1001, None)],
+        ),
+        (
+            "an undone deletion",
+            &["BEGIN", "DELETE FROM numbers WHERE v = 13", "ROLLBACK"],
+            &[],
+        ),
+        (
+            "an undone insert",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12), (2001, 15)",
+                "ROLLBACK",
+            ],
+            &[],
+        ),
+        (
+            "an insert of a connection that closes",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "(the connection closes)",
+            ],
+            &[],
+        ),
+        (
+            "a deletion of a connection that closes",
+            &[
+                "BEGIN",
+                "DELETE FROM numbers WHERE v = 13",
+                "(the connection closes)",
+            ],
+            &[],
+        ),
+        (
+            "an insert undone up to a savepoint",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "SAVEPOINT a",
+                "INSERT INTO numbers (id, v) VALUES (2001, 14)",
+                "ROLLBACK TO SAVEPOINT a",
+                "INSERT INTO numbers (id, v) VALUES (2002, 16)",
+                "COMMIT",
+            ],
+            &[(2000, Some(12)), (2002, Some(16))],
+        ),
+        (
+            "a deletion undone up to a savepoint",
+            &[
+                "BEGIN",
+                "DELETE FROM numbers WHERE v = 12",
+                "SAVEPOINT a",
+                "DELETE FROM numbers WHERE v = 13",
+                "ROLLBACK TO SAVEPOINT a",
+                "COMMIT",
+            ],
+            &[(12, None)],
+        ),
+        (
+            "a deletion in a released savepoint",
+            &[
+                "BEGIN",
+                "SAVEPOINT a",
+                "DELETE FROM numbers WHERE v = 13",
+                "RELEASE SAVEPOINT a",
+                "COMMIT",
+            ],
+            &[(13, None)],
+        ),
+        (
+            "an insert in a released savepoint, all undone",
+            &[
+                "BEGIN",
+                "SAVEPOINT a",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "RELEASE SAVEPOINT a",
+                "ROLLBACK",
+            ],
+            &[],
+        ),
+        (
+            "a row inserted and deleted",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "DELETE FROM numbers WHERE id = 2000",
+                "COMMIT",
+            ],
+            &[],
+        ),
+        (
+            "a value deleted and inserted again",
+            &[
+                "BEGIN",
+                "DELETE FROM numbers WHERE v = 13",
+                "INSERT INTO numbers (id, v) VALUES (2000, 13)",
+                "COMMIT",
+            ],
+            &[(13, None), (2000, Some(13))],
+        ),
+        (
+            "a value deleted and inserted again, undone",
+            &[
+                "BEGIN",
+                "DELETE FROM numbers WHERE v = 13",
+                "INSERT INTO numbers (id, v) VALUES (2000, 13)",
+                "ROLLBACK",
+            ],
+            &[],
+        ),
+        (
+            "a new row whose update is undone",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "SAVEPOINT a",
+                "UPDATE numbers SET v = 5000 WHERE id = 2000",
+                "ROLLBACK TO SAVEPOINT a",
+                "COMMIT",
+            ],
+            &[(2000, Some(12))],
+        ),
+        (
+            "a new row and its update undone",
+            &[
+                "BEGIN",
+                "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+                "UPDATE numbers SET v = 14 WHERE id = 2000",
+                "ROLLBACK",
+            ],
+            &[],
+        ),
+        (
+            "a committed update",
+            &[
+                "BEGIN",
+                "UPDATE numbers SET v = 5000 WHERE v = 13",
+                "COMMIT",
+            ],
+            &[(13, Some(5000))],
+        ),
+    ];
+
+    /// What a plain read of the changes says, without any index.
+    fn b783_expected(
+        changes: &[(i64, Option<i64>)],
+        wanted: impl Fn(i64) -> bool,
+    ) -> Vec<(i64, i64)> {
+        let mut rows: std::collections::BTreeMap<i64, i64> = (0..1000).map(|n| (n, n)).collect();
+        rows.extend([(1000, 15), (1001, 15)]);
+        for (id, v) in changes {
+            match v {
+                Some(v) => rows.insert(*id, *v),
+                None => rows.remove(id),
+            };
+        }
+        rows.into_iter().filter(|(_, v)| wanted(*v)).collect()
+    }
+
+    /// The index names exactly the rows expected and answers with them.
+    fn b783_check(runtime: &RedDBRuntime, changes: &[(i64, Option<i64>)], when: &str) {
+        let ranges: [(&str, Filter, fn(i64) -> bool); 3] = [
+            ("v BETWEEN 10 AND 19", v_between(10, 19), |v| {
+                (10..=19).contains(&v)
+            }),
+            ("v BETWEEN 13 AND 13", v_between(13, 13), |v| v == 13),
+            ("v BETWEEN 4990 AND 5010", v_between(4990, 5010), |v| {
+                v >= 4990
+            }),
+        ];
+        for (condition, filter, wanted) in ranges {
+            let expected = b783_expected(changes, wanted);
+            assert_eq!(
+                named(runtime, &filter).0,
+                Some(expected.len()),
+                "{when}: rows that the index names for {condition}"
+            );
+            assert_eq!(pairs(runtime, condition), expected, "{when}: {condition}");
+        }
+        for v in [12, 13, 14, 15, 5000] {
+            let expected = b783_expected(changes, |found| found == v);
+            assert_eq!(
+                pairs(runtime, &format!("v = {v}")),
+                expected,
+                "{when}: v = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn b783_an_ended_transaction_leaves_no_index_entry_of_a_dead_row() {
+        for (case, statements, changes) in B783_ENDED {
+            let (_directory, runtime, options) = b783_numbers();
+            run_all(&runtime, B783, statements);
+            b783_check(&runtime, changes, &format!("{case}, at once"));
+            for _ in 0..4 {
+                runtime.try_reclaim_history_burst_for_test();
+            }
+            b783_check(&runtime, changes, &format!("{case}, after the clean-up"));
+            runtime.flush().expect("checkpoint");
+            b783_check(&runtime, changes, &format!("{case}, after a checkpoint"));
+            runtime.flush().expect("checkpoint without changes");
+            b783_check(
+                &runtime,
+                changes,
+                &format!("{case}, after an empty checkpoint"),
+            );
+            drop(runtime);
+            let runtime = RedDBRuntime::with_options(options).expect("reopen");
+            b783_check(&runtime, changes, &format!("{case}, after a restart"));
+        }
+    }
+
+    #[test]
+    fn b783_reads_after_an_ended_transaction_do_not_scan_the_table() {
+        for (case, statements, changes) in B783_ENDED {
+            let (_directory, runtime, _options) = b783_numbers();
+            let denied = prepare_scan_denial(&runtime, "numbers");
+            run_all(&runtime, B783, statements);
+            for _ in 0..4 {
+                runtime.try_reclaim_history_burst_for_test();
+            }
+            // From here on a read of the whole table is an error.
+            denied.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                runtime
+                    .execute_query("SELECT id, v FROM numbers WHERE v + 0 = 13")
+                    .is_err(),
+                "{case}: the whole table can still be read"
+            );
+            b783_check(&runtime, changes, case);
+        }
+    }
+
+    #[test]
+    fn b783_older_snapshots_keep_the_rows_deleted_after_them() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, runtime, _options) = b783_numbers();
+        let old = B783 + 1;
+        let old_read = |when: &str| {
+            set_current_connection_id(old);
+            assert_eq!(
+                pairs(&runtime, "v BETWEEN 10 AND 19"),
+                b783_expected(&[], |v| (10..=19).contains(&v)),
+                "{when}"
+            );
+            assert_eq!(pairs(&runtime, "v = 13"), [(13, 13)], "{when}");
+            clear_current_connection_id();
+        };
+        run_all(&runtime, old, &["BEGIN ISOLATION LEVEL REPEATABLE READ"]);
+        old_read("before the deletion");
+        run_all(
+            &runtime,
+            B783,
+            &["BEGIN", "DELETE FROM numbers WHERE v = 13"],
+        );
+        old_read("while the deletion is open");
+        assert_eq!(pairs(&runtime, "v = 13"), [(13, 13)], "still open");
+        run_all(&runtime, B783, &["COMMIT"]);
+        old_read("after the COMMIT");
+        assert!(pairs(&runtime, "v = 13").is_empty(), "a new statement");
+        for _ in 0..4 {
+            runtime.try_reclaim_history_burst_for_test();
+        }
+        old_read("after the clean-up");
+        runtime.flush().expect("checkpoint");
+        old_read("after a checkpoint");
+        run_all(&runtime, old, &["COMMIT"]);
+        assert!(pairs(&runtime, "v = 13").is_empty(), "at the end");
+        b783_check(&runtime, &[(13, None)], "at the end");
+    }
+
+    /// A transaction that fails at its end undoes its inserts as well.
+    #[test]
+    fn b783_a_refused_transaction_leaves_no_index_entry_of_its_rows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, runtime, _options) = b783_numbers();
+        run_all(
+            &runtime,
+            B783,
+            &["BEGIN", "INSERT INTO numbers (id, v) VALUES (2000, 12)"],
+        );
+        run_all(&runtime, B783 + 1, &["DELETE FROM numbers WHERE v = 13"]);
+        set_current_connection_id(B783);
+        let ended = runtime
+            .execute_query("UPDATE numbers SET v = 14 WHERE v = 13")
+            .and_then(|_| runtime.execute_query("COMMIT"));
+        if ended.is_err() {
+            // Nothing is left to undo when it was the COMMIT that failed.
+            runtime.rollback_connection(B783).expect("rollback");
+        }
+        clear_current_connection_id();
+        assert!(ended.is_err(), "both changed the row with v = 13");
+        b783_check(&runtime, &[(13, None)], "after the refusal");
+    }
+
+    /// Each round replaces one row in a transaction, and undoes an insert: a
+    /// reader finds exactly one row for every value at any moment.
+    #[test]
+    fn b783_readers_find_every_row_while_transactions_replace_them() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_directory, runtime, _options) = numbers(1000);
+        runtime.flush().expect("rows on disk");
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = [
+            "v BETWEEN 10 AND 19",
+            "v IN (10, 11, 12, 13, 14, 15, 16, 17, 18, 19)",
+        ]
+        .into_iter()
+        .map(|condition| {
+            let (runtime, stop) = (runtime.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while reads == 0 || !stop.load(Ordering::SeqCst) {
+                    let found: Vec<i64> =
+                        pairs(&runtime, condition).iter().map(|row| row.1).collect();
+                    let mut values = found.clone();
+                    values.sort_unstable();
+                    assert_eq!(
+                        values,
+                        (10..20).collect::<Vec<_>>(),
+                        "{condition}: {found:?}"
+                    );
+                    reads += 1;
+                }
+                reads
+            })
+        })
+        .collect();
+        for round in 0..300 {
+            let (v, id) = (10 + round % 10, 10_000 + round);
+            run_all(
+                &runtime,
+                B783,
+                &[
+                    "BEGIN",
+                    &format!("DELETE FROM numbers WHERE v = {v}"),
+                    &format!("INSERT INTO numbers (id, v) VALUES ({id}, {v})"),
+                    "COMMIT",
+                    "BEGIN",
+                    &format!("INSERT INTO numbers (id, v) VALUES ({}, {v})", id + 10_000),
+                    "ROLLBACK",
+                ],
+            );
+            if round % 50 == 49 {
+                runtime.checkpoint().expect("checkpoint");
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().expect("reader") > 0);
+        }
+        assert_eq!(named(&runtime, &v_between(10, 19)).0, Some(10));
+        assert_eq!(
+            pairs(&runtime, "v BETWEEN 10 AND 19"),
+            (0..10).map(|v| (10_290 + v, 10 + v)).collect::<Vec<_>>()
+        );
     }
 
     fn document_range_fixture() -> (tempfile::TempDir, RedDBRuntime) {

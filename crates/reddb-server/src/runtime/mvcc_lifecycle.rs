@@ -626,11 +626,11 @@ impl RedDBRuntime {
         // index backfill, leaving the version's secondary-index entries behind.
         let undo = self.revive_pending_versioned_updates(connection_id);
         self.revive_pending_tombstones(connection_id);
+        self.discard_pending_store_wal_actions(connection_id);
         let context = self.inner.transaction_state.rollback(connection_id);
         self.discard_pending_queue_dedup(connection_id);
         self.discard_pending_kv_watch_events(connection_id);
         self.discard_pending_queue_wakes(connection_id);
-        self.discard_pending_store_wal_actions(connection_id);
         self.release_pending_claim_locks(connection_id);
         self.discard_pending_vault_writes(connection_id)?;
         undo?;
@@ -934,7 +934,10 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Call it after the undo of updates and deletions, and before the
+    /// transaction counts as aborted.
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
+        self.unindex_undone_rows(conn_id, 0);
         self.inner.pending_commit_policies.lock().remove(&conn_id);
         self.inner.pending_logical_records.lock().remove(&conn_id);
         self.inner
