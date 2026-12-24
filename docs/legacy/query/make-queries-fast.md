@@ -30,7 +30,8 @@ Without an index, the server reads the whole table for each query:
 
 - **`HASH` is for `=` and `IN`.** It doesn't help with `<`, `>` and `BETWEEN`.
 - **`BTREE`, the default, is for ranges,** and also works for `=`. After you create it, call
-  `POST /checkpoint` once. Until then, a range can read the whole table.
+  `POST /checkpoint` once while no updates are running. Until then, a range can read the
+  whole table.
 - **An index helps when the query needs a small part of the rows.** A range over 5% of the rows
   took 340 ms with and without an index.
 - **A `BITMAP` index made none of these queries faster** in our tests, so use `HASH` for a

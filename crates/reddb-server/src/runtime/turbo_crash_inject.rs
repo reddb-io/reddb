@@ -4,38 +4,30 @@
 //! kill-point tests against. Production builds compile [`fire`] down
 //! to a no-op; test builds and the `turbo-crash-inject` feature build
 //! pull in the installable [`TurboCrashInjector`] trait so a test can
-//! observe — or panic at — any of the four named boundaries in the
+//! observe — or panic at — any of the three named boundaries in the
 //! durable-write sequence.
 //!
 //! Boundary semantics, in the INSERT write order:
 //!
-//! 1. [`InjectionPoint::BeforeWalFsync`] — fired right before the WAL
-//!    durability handshake on the per-vector `WalRecord::VectorInsert`.
-//!    A crash here loses the insert entirely (WAL replay is empty).
-//! 2. [`InjectionPoint::BeforeIndexCommit`] — fired after the WAL
-//!    insert is durable but before the in-memory `TurboQuantIndex`
-//!    observes the new vector. A crash here is recovered on boot by
-//!    WAL replay.
-//! 3. [`InjectionPoint::BeforeExtentFsync`] — fired after the
+//! 1. [`InjectionPoint::BeforeIndexCommit`] — fired after the entity,
+//!    with its vector, is in the WAL but before the in-memory
+//!    `TurboQuantIndex` observes the new vector. A crash here is
+//!    recovered on boot: the index is rebuilt from the entities.
+//! 2. [`InjectionPoint::BeforeExtentFsync`] — fired after the
 //!    in-memory index has been mutated but before the encoded codes
 //!    are appended to the persistent `TurboExtent`. A crash here is
-//!    recovered the same way (WAL replay re-encodes, the
-//!    deterministic codec seed reproduces the identical extent
-//!    bytes).
-//! 4. [`InjectionPoint::MidCheckpoint`] — fired from inside the
+//!    recovered the same way (the deterministic codec seed reproduces
+//!    the identical extent bytes).
+//! 3. [`InjectionPoint::MidCheckpoint`] — fired from inside the
 //!    checkpoint accounting loop when it encounters a turbo
-//!    `VectorInsert` record. A crash here leaves the WAL intact and
-//!    recovery resumes from the prior checkpoint LSN.
-//!
-//! This slice (#694) wires the production call sites for points 1–3
-//! in the INSERT path and point 4 in the checkpoint accounting loop.
-//! #673 attaches the actual kill-point tests against these names.
+//!    `VectorInsert` record. Versions up to v1.62.24 wrote one for each
+//!    vector. A crash here leaves the WAL intact and recovery resumes
+//!    from the prior checkpoint LSN.
 
 /// Named boundary in the durable-write / checkpoint pipeline. Stable
 /// public contract: variant names appear in #673's test assertions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InjectionPoint {
-    BeforeWalFsync,
     BeforeIndexCommit,
     BeforeExtentFsync,
     MidCheckpoint,
@@ -141,7 +133,6 @@ mod tests {
             target: InjectionPoint::BeforeIndexCommit,
         });
         let prev = install(Some(counter.clone()));
-        fire(InjectionPoint::BeforeWalFsync);
         fire(InjectionPoint::BeforeIndexCommit);
         fire(InjectionPoint::BeforeIndexCommit);
         fire(InjectionPoint::BeforeExtentFsync);
@@ -154,7 +145,7 @@ mod tests {
     fn fire_without_installed_injector_is_a_no_op() {
         let _guard = injector_test_lock().lock().unwrap();
         let prev = install(None);
-        fire(InjectionPoint::BeforeWalFsync);
+        fire(InjectionPoint::BeforeIndexCommit);
         fire(InjectionPoint::MidCheckpoint);
         let _ = install(prev);
     }

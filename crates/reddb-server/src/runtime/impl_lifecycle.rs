@@ -715,6 +715,7 @@ impl RedDBRuntime {
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
                 pending_queue_dedup: parking_lot::RwLock::new(HashMap::new()),
+                pending_queue_changes: parking_lot::RwLock::new(HashMap::new()),
                 pending_kv_watch_events: parking_lot::RwLock::new(HashMap::new()),
                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
@@ -1026,6 +1027,7 @@ impl RedDBRuntime {
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
         runtime.hydrate_table_masking_from_contracts();
+        runtime.forget_dropped_hypertables();
         assert!(runtime
             .inner
             .db

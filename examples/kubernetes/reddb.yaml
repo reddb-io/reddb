@@ -7,28 +7,50 @@
 # -----------------------------------------------------------------------------
 # Bootstrap flow (one-time, per cluster)
 # -----------------------------------------------------------------------------
-#   1. Bootstrap the writer database, not a scratch file. Run this in a
-#      one-off Pod/Job that mounts the same PVC the StatefulSet will use
-#      (`data-reddb-0` for this manifest), or bootstrap an image/volume that
-#      is copied to that PVC as-is:
-#         red bootstrap \
-#             --path /data/data.rdb \
-#             --vault \
-#             --username admin \
-#             --password-stdin \
-#             --print-certificate \
-#             --json > bootstrap.json
-#         CERT=$(jq -r .certificate bootstrap.json)
-#         # BACK THIS UP OFFLINE — there is no recovery if you lose it.
+# For a new server, ./standalone/ is simpler: it creates the administrator at the
+# first start. Use this file if you want a vault with a certificate.
 #
-#   2. Create the K8s Secret holding the certificate:
+#   1. Create the volume of the StatefulSet, and the first administrator in it:
+#
 #         kubectl create namespace reddb
+#         kubectl -n reddb apply -f - <<'EOF'
+#         apiVersion: v1
+#         kind: PersistentVolumeClaim
+#         metadata:
+#           name: data-reddb-0
+#         spec:
+#           accessModes: ["ReadWriteOnce"]
+#           resources:
+#             requests:
+#               storage: 10Gi
+#         EOF
+#
+#         # admin-password.txt has the password, without a line break at the end
+#         kubectl -n reddb run reddb-bootstrap -i -q --rm --restart=Never \
+#           --image=ghcr.io/reddb-io/reddb:1.62.24 --overrides='{"spec": {
+#             "securityContext": {"runAsNonRoot": true, "runAsUser": 10001,
+#               "runAsGroup": 10001, "fsGroup": 10001},
+#             "containers": [{"name": "reddb-bootstrap",
+#               "image": "ghcr.io/reddb-io/reddb:1.62.24",
+#               "stdin": true, "stdinOnce": true,
+#               "args": ["bootstrap", "--path", "/data/data.rdb", "--vault",
+#                 "--username", "admin", "--password-stdin", "--print-certificate"],
+#               "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+#             "volumes": [{"name": "data",
+#               "persistentVolumeClaim": {"claimName": "data-reddb-0"}}]}}' \
+#           < admin-password.txt > certificate.txt
+#
+#      Back up certificate.txt. Every restart needs it, and nobody can restore it.
+#
+#   2. Create the Secret with the certificate:
 #         kubectl -n reddb create secret generic reddb-vault \
-#             --from-literal=certificate=$CERT
-#         unset CERT
+#           --from-literal=certificate="$(tr -d '[:space:]' < certificate.txt)"
 #
 #   3. Apply this manifest:
-#         kubectl -n reddb apply -f examples/kubernetes/reddb.yaml
+#         kubectl apply -f examples/kubernetes/reddb.yaml
+#
+#      The last part, ServiceMonitor, needs the Prometheus Operator. Without it,
+#      kubectl reports `no matches for kind "ServiceMonitor"` and creates the rest.
 # -----------------------------------------------------------------------------
 ---
 apiVersion: v1
@@ -138,7 +160,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: reddb
-          image: ghcr.io/reddb-io/reddb:1.62.20
+          image: ghcr.io/reddb-io/reddb:1.62.24
           imagePullPolicy: IfNotPresent
           args:
             - server
