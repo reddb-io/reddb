@@ -2458,6 +2458,29 @@ impl StoreCommitCoordinator {
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
     ) -> io::Result<()> {
+        self.cut_wal(boundary, runtime_snapshots_durable).map(drop)
+    }
+
+    /// Cut the WAL behind writers that ran since `boundary`. `None` when
+    /// another checkpoint has cut it already. The caller holds the writers and
+    /// no page ownership epoch is open.
+    pub(super) fn truncate_behind_writers(
+        &self,
+        boundary: CheckpointWalBoundary,
+        runtime_snapshots_durable: bool,
+    ) -> io::Result<Option<super::checkpoint_wal::KeptWalFrames>> {
+        if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
+            return Ok(None);
+        }
+        self.cut_wal(boundary, runtime_snapshots_durable).map(Some)
+    }
+
+    fn cut_wal(
+        &self,
+        boundary: CheckpointWalBoundary,
+        runtime_snapshots_durable: bool,
+    ) -> io::Result<super::checkpoint_wal::KeptWalFrames> {
+        let mut kept = vec![Vec::new(); self.lanes.len()];
         self.check_write_error()?;
         // Exclusive epoch write locks in strict ascending lane order `0..K`.
         let mut _epochs = Vec::with_capacity(self.lanes.len());
@@ -2554,8 +2577,9 @@ impl StoreCommitCoordinator {
             .and_then(|bytes| boundary.primary_end().checked_add(bytes));
         let mut any_rewrite = retain_runtime || ownership_end != Some(wal.current_lsn());
         if any_rewrite {
-            let has_runtime =
+            let (has_runtime, frames) =
                 self.retain_checkpoint_wal(&mut wal, boundary.primary_end(), retain_runtime)?;
+            kept[0] = frames;
             self.runtime_wal_state
                 .store(if has_runtime { 2 } else { 1 }, Ordering::Release);
         } else {
@@ -2613,7 +2637,9 @@ impl StoreCommitCoordinator {
             let mut lane_wal = lane.wal.lock();
             if lane_boundary != lane_wal.current_lsn() {
                 any_rewrite = true;
+                let end = lane_wal.current_lsn();
                 self.retain_secondary_lane_wal(&lane.wal_path, &mut lane_wal, lane_boundary)?;
+                kept[idx].push((lane_boundary, end, header_len));
             } else if lane_wal.current_lsn() > header_len || lane_wal.durable_lsn() > header_len {
                 if let Err(err) = lane_wal.truncate() {
                     drop(lane_wal);
@@ -2649,7 +2675,11 @@ impl StoreCommitCoordinator {
                 .unwrap_or_else(|| Path::new("."));
             reddb_file::StdVfs.sync_dir(parent)?;
         }
-        Ok(())
+        Ok(super::checkpoint_wal::KeptWalFrames {
+            previous: boundary.generation,
+            generation: self.wal_generation.load(Ordering::Acquire),
+            lanes: kept,
+        })
     }
 
     /// Retain frames appended to a secondary WAL lane (`lane >= 1`) strictly at
@@ -2724,7 +2754,7 @@ impl StoreCommitCoordinator {
         wal: &mut WalWriter,
         boundary: u64,
         retain_runtime: bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, Vec<(u64, u64, u64)>)> {
         use std::io::{Read, Seek, SeekFrom, Write};
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let temporary = reddb_file::unified_wal_retain_temp_path(
@@ -2741,8 +2771,9 @@ impl StoreCommitCoordinator {
             options.mode(0o600);
         }
         let mut temp_file = options.open(&temporary)?;
-        let result = (|| -> io::Result<bool> {
+        let result = (|| -> io::Result<(bool, Vec<(u64, u64, u64)>)> {
             let mut has_runtime = false;
+            let mut frames: Vec<(u64, u64, u64)> = Vec::new();
             let mut source = std::fs::File::open(&self.wal_path)?;
             let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
             source.read_exact(&mut header)?;
@@ -2761,6 +2792,10 @@ impl StoreCommitCoordinator {
             let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
             let mut copy_frame = |start: u64, end: u64| -> io::Result<()> {
+                match frames.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => frames.push((start, end, retained.current_lsn())),
+                }
                 source.seek(SeekFrom::Start(start))?;
                 let mut remaining = end
                     .checked_sub(start)
@@ -2774,7 +2809,9 @@ impl StoreCommitCoordinator {
                 }
                 Ok(())
             };
-            for item in WalReader::open(&self.wal_path)?.iter() {
+            // Only runtime frames are kept from before the boundary.
+            let start = if retain_runtime { 0 } else { boundary };
+            for item in WalReader::open_at(&self.wal_path, start)?.iter() {
                 let (offset, record) = item?;
                 if let Some((start, true)) = previous.take() {
                     copy_frame(start, offset)?;
@@ -2807,7 +2844,7 @@ impl StoreCommitCoordinator {
                 std::process::exit(212);
             }
             *wal = retained;
-            Ok(has_runtime)
+            Ok((has_runtime, frames))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);

@@ -2634,6 +2634,15 @@ impl UnifiedStore {
             .carry_past_tail_cut(generation);
     }
 
+    /// Rows logged while a checkpoint wrote its pages stay provable after its
+    /// cut moved their records.
+    pub(super) fn follow_wal_cut(&self, kept: &super::checkpoint_wal::KeptWalFrames) {
+        self.checkpoint_durable_rows
+            .write()
+            .references
+            .follow_cut(kept);
+    }
+
     /// Called only after the WAL append succeeds. The ordinary inline KV path
     /// does not retain records here. The checkpoint's existing force_sync is
     /// the durability fence before any sparse projection changes pager pages.
