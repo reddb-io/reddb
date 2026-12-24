@@ -6414,7 +6414,7 @@ mod tests {
             .execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0")
             .expect_err("WHERE integer overflow must propagate");
         assert!(
-            overflow.to_string().contains("arithmetic overflow"),
+            overflow.to_string().contains("numeric overflow"),
             "unexpected overflow error: {overflow}"
         );
 
