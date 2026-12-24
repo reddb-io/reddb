@@ -10,6 +10,7 @@ use crate::query::planning::shape::bind_user_param_query;
 use reddb_rql::ast::{
     Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
 };
+use reddb_rql::parser::{VectorBindings, VectorParameters};
 use reddb_rql::sql_lowering::{expr_to_filter, fold_expr_to_value};
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 use reddb_types::Value;
@@ -381,7 +382,6 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
 }
 
 fn collect_vector_indices(query: &VectorQuery, out: &mut Vec<usize>) {
-    out.extend(query.params.indices());
     if let VectorSource::Subquery(inner) = &query.query_vector {
         out.extend(collect_indices(inner));
     }
@@ -427,6 +427,54 @@ pub fn bind(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamEr
     let indices = collect_indices(expr);
     validate(&indices, params.len())?;
     bind_validated_parameters(expr, params, !indices.is_empty())
+}
+
+/// Bind a parsed template before it can be planned or executed. The AST and
+/// its vector operands share one positional namespace, including in joins.
+pub fn bind_with_vectors(
+    expr: &QueryExpr,
+    vectors: &VectorBindings,
+    params: &[Value],
+) -> Result<QueryExpr, UserParamError> {
+    if vectors.searches().is_empty() {
+        return bind(expr, params);
+    }
+    let mut indices = collect_indices(expr);
+    let ordinary = !indices.is_empty();
+    indices.extend(vectors.indices());
+    validate(&indices, params.len())?;
+    let mut bound = bind_validated_parameters(expr, params, ordinary)?;
+    let mut searches = vectors.searches().iter();
+    fill_searches(&mut bound, &mut searches, params)?;
+    if searches.next().is_some() {
+        return Err(UserParamError::UnsupportedShape);
+    }
+    Ok(bound)
+}
+
+/// Visit in parser order, finishing a source before the enclosing search.
+fn fill_searches(
+    expr: &mut QueryExpr,
+    searches: &mut std::slice::Iter<'_, VectorParameters>,
+    params: &[Value],
+) -> Result<(), UserParamError> {
+    let vector = match expr {
+        QueryExpr::Vector(vector) => vector,
+        QueryExpr::Hybrid(hybrid) => {
+            fill_searches(&mut hybrid.structured, searches, params)?;
+            &mut hybrid.vector
+        }
+        QueryExpr::Join(join) => {
+            fill_searches(&mut join.left, searches, params)?;
+            return fill_searches(&mut join.right, searches, params);
+        }
+        _ => return Ok(()),
+    };
+    if let VectorSource::Subquery(inner) = &mut vector.query_vector {
+        fill_searches(inner, searches, params)?;
+    }
+    let slots = searches.next().ok_or(UserParamError::UnsupportedShape)?;
+    fill_vector_parameters(vector, slots, params)
 }
 
 /// The local executor owns the parsed AST. Validate even with no supplied
@@ -495,13 +543,13 @@ fn bind_validated_parameters(
     }
 
     if let QueryExpr::Vector(vector) = expr {
-        return Ok(QueryExpr::Vector(bind_vector_parameters(vector, params)?));
+        return Ok(QueryExpr::Vector(bind_vector_subquery(vector, params)?));
     }
 
     if let QueryExpr::Hybrid(hybrid) = expr {
         return Ok(QueryExpr::Hybrid(HybridQuery {
             structured: Box::new(bind_available_parameters(&hybrid.structured, params)?),
-            vector: bind_vector_parameters(&hybrid.vector, params)?,
+            vector: bind_vector_subquery(&hybrid.vector, params)?,
             ..hybrid.clone()
         }));
     }
@@ -1253,7 +1301,7 @@ fn bind_joined_vector_searches(
     let mut bound = join.clone();
     for side in [&mut bound.left, &mut bound.right] {
         match side.as_mut() {
-            QueryExpr::Vector(vector) => *vector = bind_vector_parameters(vector, params)?,
+            QueryExpr::Vector(vector) => *vector = bind_vector_subquery(vector, params)?,
             QueryExpr::Join(inner) => *inner = bind_joined_vector_searches(inner, params)?,
             _ => {}
         }
@@ -1262,12 +1310,22 @@ fn bind_joined_vector_searches(
 }
 
 /// Put the given values in the places of a vector search that parameters fill.
-fn bind_vector_parameters(
+fn bind_vector_subquery(
     query: &VectorQuery,
     params: &[Value],
 ) -> Result<VectorQuery, UserParamError> {
     let mut bound = query.clone();
-    let slots = std::mem::take(&mut bound.params);
+    if let VectorSource::Subquery(inner) = &mut bound.query_vector {
+        **inner = bind_available_parameters(inner, params)?;
+    }
+    Ok(bound)
+}
+
+fn fill_vector_parameters(
+    bound: &mut VectorQuery,
+    slots: &VectorParameters,
+    params: &[Value],
+) -> Result<(), UserParamError> {
     let value = |index: usize| {
         params.get(index).ok_or(UserParamError::Arity {
             expected: index + 1,
@@ -1280,9 +1338,6 @@ fn bind_vector_parameters(
             got: value_variant_name(value),
         })
     };
-    if let VectorSource::Subquery(inner) = &mut bound.query_vector {
-        **inner = bind_available_parameters(inner, params)?;
-    }
     if let Some(index) = slots.vector {
         bound.query_vector = match value(index)? {
             Value::Vector(vector) => VectorSource::Literal(vector.clone()),
@@ -1313,10 +1368,14 @@ fn bind_vector_parameters(
             }
         });
     }
+    let mut remaining = slots.filter.as_slice();
     if let Some(filter) = &mut bound.filter {
-        bind_filter_parameters(filter, &mut 0, &mut slots.filter.as_slice(), params)?;
+        bind_filter_parameters(filter, &mut 0, &mut remaining, params)?;
     }
-    Ok(bound)
+    if !remaining.is_empty() {
+        return Err(UserParamError::UnsupportedShape);
+    }
+    Ok(())
 }
 
 /// `next` counts the values from the left, as the parser did. `slots` are the
@@ -1858,6 +1917,11 @@ mod tests {
         assert_eq!(limit, 5);
     }
 
+    fn bind_search(sql: &str, params: &[Value]) -> Result<QueryExpr, UserParamError> {
+        let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
+        bind_with_vectors(&parsed.query, &vectors, params)
+    }
+
     #[test]
     fn vector_search_parameters_give_the_same_query_as_values_in_the_text() {
         let vector = Value::Vector(vec![0.5, -1.0]);
@@ -1904,7 +1968,7 @@ mod tests {
             ),
         ];
         for (with_parameters, with_values, params) in cases {
-            let bound = bind(&parse(with_parameters), &params).expect(with_parameters);
+            let bound = bind_search(with_parameters, &params).expect(with_parameters);
             let clean = |query: &QueryExpr| strip_spans(&format!("{query:?}"));
             assert_eq!(
                 clean(&bound),
@@ -1931,6 +1995,23 @@ mod tests {
             rest = &rest[end..];
         }
         out + rest
+    }
+
+    #[test]
+    fn vector_slots_follow_their_join_source_and_survive_rebinding() {
+        let sql = "FROM (VECTOR SEARCH a SIMILAR TO [0.5]) AS x \
+                   JOIN VECTOR SEARCH b SIMILAR TO $2 WHERE num = $1 AS y ON x.entity_id = y.entity_id";
+        let (parsed, slots) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
+        assert_eq!(slots.searches().len(), 2);
+        for year in [-2, 3, -4] {
+            let values = [Value::Integer(year), Value::Vector(vec![0.75])];
+            let bound = bind_with_vectors(&parsed.query, &slots, &values).expect(sql);
+            let text = sql.replace("$1", &year.to_string()).replace("$2", "[0.75]");
+            assert_eq!(
+                strip_spans(&format!("{bound:?}")),
+                strip_spans(&format!("{:?}", parse(&text)))
+            );
+        }
     }
 
     #[test]
@@ -1983,7 +2064,7 @@ mod tests {
                 "expects 2, got 1",
             ),
         ] {
-            let error = bind(&parse(sql), &params).expect_err(sql).to_string();
+            let error = bind_search(sql, &params).expect_err(sql).to_string();
             assert!(error.contains(message), "{sql}: {error}");
         }
         assert!(parse_multi("VECTOR SEARCH v SIMILAR TO $1 WHERE a = ?").is_err());

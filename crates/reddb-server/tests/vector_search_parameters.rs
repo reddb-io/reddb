@@ -7,6 +7,27 @@ use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
+// As in a downstream crate, name every public field from v1.62.24. An
+// additional required field would prevent this code from compiling.
+#[test]
+fn a_vector_query_literal_does_not_need_parameter_state() {
+    use reddb_rql::ast::{VectorQuery, VectorSearchMode, VectorSource};
+    let search = VectorQuery {
+        mode: VectorSearchMode::Exact,
+        alias: None,
+        collection: "v".into(),
+        query_vector: VectorSource::Literal(vec![1.0]),
+        k: 10,
+        filter: None,
+        metric: None,
+        include_vectors: false,
+        include_metadata: true,
+        threshold: None,
+    };
+    let expected = VectorQuery::new("v", VectorSource::Literal(vec![1.0]));
+    assert_eq!(format!("{search:?}"), format!("{expected:?}"));
+}
+
 struct Random(u64);
 
 impl Random {

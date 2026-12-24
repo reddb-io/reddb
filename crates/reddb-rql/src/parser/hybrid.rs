@@ -46,7 +46,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
 
-        let query_vector = self.parse_vector_source()?;
+        let query_vector = self.parse_vector_operand()?;
 
         // Parse vector filter
         let filter = if self.consume(&Token::Where)? {
@@ -67,6 +67,7 @@ impl<'a> Parser<'a> {
         } else {
             Default::default()
         };
+        self.finish_vector_parameters()?;
         let vector = VectorQuery {
             mode,
             alias: None,
@@ -78,7 +79,6 @@ impl<'a> Parser<'a> {
             include_vectors: false,
             include_metadata: true,
             threshold: None,
-            params: std::mem::take(&mut self.vector_params),
         };
 
         // Parse fusion strategy

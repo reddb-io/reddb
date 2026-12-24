@@ -33,7 +33,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
 
-        let query_vector = self.parse_vector_source()?;
+        let query_vector = self.parse_vector_operand()?;
 
         // Parse optional clauses
         let mut mode = None;
@@ -88,6 +88,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.finish_vector_parameters()?;
         Ok(QueryExpr::Vector(VectorQuery {
             mode: mode.unwrap_or_default(),
             alias: None,
@@ -99,8 +100,23 @@ impl<'a> Parser<'a> {
             include_vectors,
             include_metadata,
             threshold,
-            params: std::mem::take(&mut self.vector_params),
         }))
+    }
+
+    pub(super) fn finish_vector_parameters(&mut self) -> Result<(), ParseError> {
+        let slots = std::mem::take(&mut self.vector_params);
+        if let Some(searches) = &mut self.vector_bindings {
+            searches.push(slots);
+        } else if let Some(index) = slots.indices().max() {
+            return Err(ParseError::new(
+                format!(
+                    "wrong number of parameters: SQL expects {}, got 0",
+                    index + 1
+                ),
+                self.position(),
+            ));
+        }
+        Ok(())
     }
 
     /// The number of results. A parameter leaves 0 until it is bound.
@@ -144,12 +160,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse vector source: literal array, parameter, text, reference, or subquery
-    pub fn parse_vector_source(&mut self) -> Result<VectorSource, ParseError> {
+    pub(super) fn parse_vector_operand(&mut self) -> Result<VectorSource, ParseError> {
         if let Some(index) = self.optional_param_slot("VECTOR SEARCH vector")? {
             self.vector_params.vector = Some(index);
             return Ok(VectorSource::Literal(Vec::new()));
         }
+        self.parse_vector_source()
+    }
+
+    /// Parse a vector source without supplying parameter values.
+    pub fn parse_vector_source(&mut self) -> Result<VectorSource, ParseError> {
         match self.peek() {
             // Literal vector: [0.1, 0.2, 0.3]
             Token::LBracket => {
@@ -459,6 +479,21 @@ mod tests {
 
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
+    }
+
+    #[test]
+    fn a_vector_plan_requires_binding_before_execution() {
+        for sql in [
+            "VECTOR SEARCH v SIMILAR TO $1",
+            "VECTOR SEARCH v SIMILAR TO [1] WHERE n = $1",
+            "VECTOR SEARCH v SIMILAR TO [1] THRESHOLD $1",
+            "VECTOR SEARCH v SIMILAR TO [1] LIMIT $1",
+        ] {
+            let message = parse_query(sql).expect_err(sql).to_string();
+            assert!(message.contains("expects 1, got 0"), "{message}");
+            let (_, slots) = crate::parser::parse_for_binding(sql).expect(sql);
+            assert_eq!(slots.indices().collect::<Vec<_>>(), vec![0]);
+        }
     }
 
     #[test]

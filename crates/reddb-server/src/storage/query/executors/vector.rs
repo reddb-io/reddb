@@ -696,7 +696,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         let result = executor.execute(&query).unwrap();
@@ -745,7 +744,6 @@ mod tests {
             include_vectors: false,
             include_metadata: true,
             threshold: None,
-            params: Default::default(),
         };
 
         let result = executor.execute(&query).unwrap();
@@ -763,7 +761,6 @@ mod tests {
         executor.add_vector("test", 2, vec![0.0, 1.0], None); // Far from query
 
         let query = VectorQuery {
-            params: Default::default(),
             mode: Default::default(),
             alias: None,
             collection: "test".to_string(),
@@ -799,7 +796,6 @@ mod tests {
             include_vectors: true,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         let result = executor.execute(&query).unwrap();
@@ -832,7 +828,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         let result = executor.execute(&query).unwrap();
@@ -859,7 +854,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
         let query = VectorQuery {
             mode: Default::default(),
@@ -872,7 +866,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         let result = executor.execute(&query).unwrap();

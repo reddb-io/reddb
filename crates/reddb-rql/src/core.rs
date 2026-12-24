@@ -1779,32 +1779,6 @@ pub struct VectorQuery {
     pub include_metadata: bool,
     /// Minimum similarity threshold (optional)
     pub threshold: Option<f32>,
-    /// Places that a parameter fills. The binder clears them.
-    pub params: VectorParameters,
-}
-
-/// The parameters (`$1`, `?`) of a vector search, as zero-based indices.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VectorParameters {
-    /// `SIMILAR TO $1`
-    pub vector: Option<usize>,
-    /// `LIMIT $1` or `K = $1`
-    pub limit: Option<usize>,
-    /// `THRESHOLD $1`
-    pub threshold: Option<usize>,
-    /// `WHERE field = $1`: the position of the value among the values of the
-    /// filter, counted from the left, and its parameter.
-    pub filter: Vec<(usize, usize)>,
-}
-
-impl VectorParameters {
-    /// Every parameter that is used.
-    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        [self.vector, self.limit, self.threshold]
-            .into_iter()
-            .flatten()
-            .chain(self.filter.iter().map(|(_, index)| *index))
-    }
 }
 
 impl VectorQuery {
@@ -1821,7 +1795,6 @@ impl VectorQuery {
             include_vectors: false,
             include_metadata: true,
             threshold: None,
-            params: VectorParameters::default(),
         }
     }
 
