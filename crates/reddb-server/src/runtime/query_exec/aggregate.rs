@@ -4076,6 +4076,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             agg_col_indices,
             agg_slot_count: projected_slots,
             compared_slots,
+            exact_slots: 0,
         };
         let budget_active = crate::runtime::function_budget::active();
         if budget_active {
@@ -8401,6 +8402,106 @@ mod parallel_group_by_tests {
         let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
         assert_eq!(stats.cached_entries, 1, "{stats:?}");
         assert_eq!(stats.builds, 1, "{stats:?}");
+    }
+
+    #[test]
+    fn cached_numbers_keep_their_value_and_type() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("typed-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query(
+            "CREATE TABLE typed (id INT PRIMARY KEY, grp TEXT, price FLOAT, big BIGINT)",
+        )
+        .unwrap();
+        for start in (0..3_000i64).step_by(1000) {
+            let values: Vec<String> = (start..start + 1000)
+                .map(|id| {
+                    let price = match id % 4 {
+                        0 => "NULL".to_string(),
+                        1 => format!("{}.0", id % 50),
+                        2 => format!("-{}.25", id % 50),
+                        _ => format!("{}.5", id % 50),
+                    };
+                    let big = if id % 3 == 0 {
+                        9_007_199_254_740_993 + id
+                    } else {
+                        id
+                    };
+                    format!("({id}, 'g{}', {price}, {big})", id % 7)
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO typed (id, grp, price, big) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        let ask = |tail: &str| {
+            let result = rt
+                .execute_query(&format!(
+                    "SELECT grp, MIN(price) AS low, MAX(price) AS top, MIN(big) AS small,                      MAX(big) AS large FROM typed GROUP BY grp {tail}"
+                ))
+                .unwrap();
+            let mut rows: Vec<String> = result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    format!(
+                        "{:?}",
+                        ["grp", "low", "top", "small", "large"].map(|column| record.get(column))
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let want = ask("HAVING COUNT(*) > 0");
+        assert_eq!(want.len(), 7);
+        for pass in 0..4 {
+            assert_eq!(ask(""), want, "pass {pass}");
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(stats.hits > 0, "no query used the cache: {stats:?}");
+    }
+
+    #[test]
+    fn a_projection_that_cannot_be_built_is_not_tried_on_every_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("failing-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE prices (id INT PRIMARY KEY, grp INT, price DECIMAL)")
+            .unwrap();
+        for start in (0..2_000i64).step_by(1000) {
+            let values: Vec<String> = (start..start + 1000)
+                .map(|id| format!("({id}, {}, {}.25)", id % 5, id % 90))
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO prices (id, grp, price) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        for _ in 0..40 {
+            let result = rt
+                .execute_query(
+                    "SELECT grp, COUNT(*) AS cnt, SUM(price) AS total FROM prices GROUP BY grp",
+                )
+                .unwrap();
+            assert_eq!(result.result.records.len(), 5);
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert_eq!(stats.builds, 0, "{stats:?}");
+        assert!(
+            (2..=7).contains(&stats.fallback_unsupported_value),
+            "{stats:?}"
+        );
     }
 
     #[test]

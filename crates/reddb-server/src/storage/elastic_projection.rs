@@ -31,8 +31,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use reddb_engine::storage::collection_read::BorrowedRecordPayload;
 use reddb_engine::storage::entity::{EntityId, UnifiedEntity};
-use reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS;
+use reddb_engine::storage::entity_codec::{
+    GroupAggProjectionSpec, LeafVocabCache, ProjectedRowOutcome, MAX_PROJECTED_AGG_SLOTS,
+};
 use reddb_engine::storage::error::StoreError;
 use reddb_engine::storage::manager::{PinnedBackingView, SegmentManager};
 use reddb_engine::transaction::read::SnapshotContext;
@@ -457,6 +460,22 @@ struct CachedProjectionEntry {
 struct PendingObservation {
     cut: CertifiedBaseCut,
     count: u32,
+    /// Builds that failed in a row. A table that changes too fast to build a
+    /// projection, or holds a value that none can store, must not pay for a
+    /// new attempt on every query.
+    failures: u32,
+}
+
+impl PendingObservation {
+    /// The first retry comes with the next query. Later ones wait for 2, 4, …
+    /// and at most 64 more queries.
+    fn is_due(&self, min_observations: u32) -> bool {
+        let extra = match self.failures {
+            0 | 1 => 0,
+            n => 1u32 << (n - 1).min(6),
+        };
+        self.count >= min_observations.saturating_add(extra)
+    }
 }
 
 struct CacheState {
@@ -1022,14 +1041,20 @@ impl ElasticSqlProjectionCache {
                     .or_insert(PendingObservation {
                         cut: current_cut.clone(),
                         count: 0,
+                        failures: 0,
                     });
                 if obs.cut != current_cut {
                     obs.cut = current_cut.clone();
-                    obs.count = 1;
+                    // After failures the wait goes on across checkpoints.
+                    obs.count = if obs.failures > 1 {
+                        obs.count.saturating_add(1)
+                    } else {
+                        1
+                    };
                 } else {
                     obs.count = obs.count.saturating_add(1);
                 }
-                obs.count >= min_obs
+                obs.is_due(min_obs)
             };
             if should_build {
                 Ok(Action::Build {
@@ -1126,17 +1151,23 @@ impl ElasticSqlProjectionCache {
                         Ok(Some(new_gen))
                     }
                     Some(Err(reason)) => {
-                        if is_refill && self.pool.is_accepting_admissions() {
-                            // Keep an already-hot query warm across a transient
-                            // post-checkpoint refill abort so the very next query
-                            // retries building immediately instead of wasting an
-                            // extra `WarmingObservations` cold pass.
+                        // Keep an already-hot query warm across a transient
+                        // abort: the very next query retries building instead of
+                        // wasting an extra `WarmingObservations` cold pass. Only
+                        // repeated failures make it wait.
+                        if self.pool.is_accepting_admissions() {
                             let mut state = self.state.lock();
+                            let failures = state
+                                .observations
+                                .get(&key)
+                                .map_or(0, |obs| obs.failures)
+                                .saturating_add(1);
                             state.observations.insert(
                                 key,
                                 PendingObservation {
                                     cut: target_cut,
                                     count: min_obs.saturating_sub(1),
+                                    failures,
                                 },
                             );
                         }
@@ -1257,7 +1288,9 @@ impl ElasticSqlProjectionCache {
         // Walk authoritative immutable base rows in strict ascending `EntityId`
         // order using only public `PinnedBackingView` methods (zero `Arc`/`Weak`
         // reference to `backing.source`, exact 64-bit integer precision, exact
-        // non-numeric bailout).
+        // non-numeric bailout). Each row decodes only the projected columns,
+        // unless one of them holds a value that needs the full row.
+        let mut base_rows = BaseRowReader::new(request);
         let mut cursor = view.source().cursor()?;
         while let Some(rec_id) = cursor.peek_id()? {
             let raw_id = rec_id.raw();
@@ -1288,16 +1321,19 @@ impl ElasticSqlProjectionCache {
                 cursor.skip_record()?;
                 CompactProjRow::absent(raw_id)
             } else {
-                let record = cursor
-                    .next_record(limit_bytes)?
-                    .expect("invariant: peeked base physical row exists");
-                let entity = view.decode_base_record(&record, limit_bytes)?;
-                let Some(row) = compact_row_from_entity(
-                    &entity,
-                    request,
-                    &mut text_dict,
-                    &mut all_agg_values_int,
-                ) else {
+                let mut packed = None;
+                cursor.visit_next_record_payload(limit_bytes, &mut |id, payload| {
+                    packed = base_rows.pack(
+                        view,
+                        id,
+                        &payload,
+                        limit_bytes,
+                        &mut text_dict,
+                        &mut all_agg_values_int,
+                    )?;
+                    Ok(())
+                })?;
+                let Some(row) = packed else {
                     for tile in base_tiles_mut {
                         self.pool.retire_mut(tile);
                     }
@@ -2220,7 +2256,71 @@ fn decode_fold_group_key(
     }
 }
 
-#[cfg(test)]
+/// Packs saved rows into projected rows for one build.
+struct BaseRowReader<'a> {
+    request: &'a ElasticProjectionRequest<'a>,
+    spec: GroupAggProjectionSpec<'a>,
+    vocab: LeafVocabCache,
+}
+
+impl<'a> BaseRowReader<'a> {
+    fn new(request: &'a ElasticProjectionRequest<'a>) -> Self {
+        let slots = request.agg_col_names.len();
+        let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
+        agg_col_names[..slots].copy_from_slice(request.agg_col_names);
+        let mut agg_col_indices = [None; MAX_PROJECTED_AGG_SLOTS];
+        agg_col_indices[..slots].copy_from_slice(request.agg_col_indices);
+        Self {
+            request,
+            spec: GroupAggProjectionSpec {
+                group_col_name: request.group_col_name,
+                group_col_idx: request.group_col_idx,
+                agg_col_names,
+                agg_col_indices,
+                agg_slot_count: slots,
+                compared_slots: 0,
+                exact_slots: (1u8 << slots) - 1,
+            },
+            vocab: LeafVocabCache::default(),
+        }
+    }
+
+    /// `None` when a projection cannot store one of the values.
+    fn pack(
+        &mut self,
+        view: &PinnedBackingView<'_>,
+        id: EntityId,
+        payload: &BorrowedRecordPayload<'_>,
+        limit_bytes: usize,
+        text_dict: &mut TextGroupDict,
+        all_agg_values_int: &mut bool,
+    ) -> Result<Option<CompactProjRow>, StoreError> {
+        match view.project_base_record(id, payload, limit_bytes, &self.spec, &mut self.vocab)? {
+            ProjectedRowOutcome::ModerationHidden => Ok(Some(CompactProjRow::absent(id.raw()))),
+            ProjectedRowOutcome::Projected(row) => Ok(compact_row_from_projected(
+                id.raw(),
+                row.xmin,
+                row.xmax,
+                row.group_value,
+                &row.agg_values,
+                row.float_slots,
+                self.spec.agg_slot_count,
+                text_dict,
+                all_agg_values_int,
+            )),
+            ProjectedRowOutcome::NeedFullDecode => {
+                let entity = view.decode_base_record(&payload.to_owned_record(id), limit_bytes)?;
+                Ok(compact_row_from_entity(
+                    &entity,
+                    self.request,
+                    text_dict,
+                    all_agg_values_int,
+                ))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compact_row_from_projected(
     entity_id: u64,
@@ -2228,6 +2328,7 @@ fn compact_row_from_projected(
     xmax: u64,
     group_value: BorrowedGroupValue<'_>,
     agg_values: &[Option<f64>; MAX_PROJECTED_AGG_SLOTS],
+    float_slots: u8,
     agg_slot_count: usize,
     text_dict: &mut TextGroupDict,
     all_agg_values_int: &mut bool,
@@ -2248,7 +2349,9 @@ fn compact_row_from_projected(
         if let Some(f) = agg_values[slot] {
             flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
             // Exact integer representation when lossless in `f64` (<= 2^53).
-            if f.is_finite()
+            // A stored float stays a float, also when it has no fraction.
+            if float_slots & (1u8 << slot) == 0
+                && f.is_finite()
                 && f.fract() == 0.0
                 && f >= -9_007_199_254_740_992.0
                 && f <= 9_007_199_254_740_992.0
@@ -2582,6 +2685,7 @@ mod tests {
             0,
             BorrowedGroupValue::Text("tenant-7"),
             &[Some(1234.0), Some(-55.5), None, None],
+            0,
             3,
             &mut dict,
             &mut all_int,
