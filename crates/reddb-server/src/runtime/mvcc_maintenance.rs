@@ -15,12 +15,18 @@ pub(super) struct MvccMaintenance {
     /// A collection whose reclaim used up its share of the next checkpoint.
     waiting: Option<String>,
     next_checkpoint: Option<Instant>,
+    next_checkpoint_when_busy: Option<Instant>,
 }
 
 /// The shortest time between two checkpoints taken for reclaim alone. After a
 /// long one it is ten times what that took, so they hold back statements for
 /// a small part of the time at most.
 const RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
+
+/// The same on a busy machine. Without an end to the pause, a machine that
+/// other programs keep busy would never delete the expired rows of a table
+/// that gets no statements.
+const BUSY_RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
 impl RedDBRuntime {
     /// Foreground pressure and the periodic worker share one paced cursor.
@@ -44,7 +50,8 @@ impl RedDBRuntime {
     /// pause lets it through after one (B-516).
     ///
     /// On a busy machine it does little, but goes on: a server busy with its
-    /// own updates stayed busy, reclaimed nothing and only got slower.
+    /// own updates stayed busy, reclaimed nothing and only got slower. It takes
+    /// turns with the deletion of expired rows (`BusySlot`).
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
         const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
@@ -53,32 +60,39 @@ impl RedDBRuntime {
         // A tick shorter than this found next to nothing to read or remove.
         const PAUSE_AFTER: Duration = Duration::from_millis(1);
         const BUSY_TICKS: usize = 4;
-        const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
         let busy = self.hardware_governor().should_shed_background();
-        let (ticks_max, pause) = if busy {
-            (BUSY_TICKS, BUSY_PAUSE)
+        let ticks_max = if busy {
+            BUSY_TICKS
         } else {
-            (MAX_PRODUCTIVE_TICKS, PAUSE)
+            MAX_PRODUCTIVE_TICKS
+        };
+        let tick = || {
+            let started = Instant::now();
+            // Not held during the pause: statements under memory pressure
+            // share the cursor.
+            let mut state = self.inner.mvcc_maintenance.try_lock()?;
+            let reclaimed = self.reclaim_history_tick_count(&mut state, 1)?;
+            let worked = started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
+            Some((reclaimed, worked))
         };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
         let mut empty_scans = 0usize;
         loop {
-            let tick_started = Instant::now();
-            // Not held during the pause: statements under memory pressure
-            // share the cursor.
-            let Some(reclaimed) = self
-                .inner
-                .mvcc_maintenance
-                .try_lock()
-                .and_then(|mut state| self.reclaim_history_tick_count(&mut state, 1))
-            else {
+            let done = if busy {
+                self.inner.busy_slot.run(|| {
+                    let done = tick();
+                    (done, done.is_some_and(|(_, worked)| worked))
+                })
+            } else {
+                tick()
+            };
+            let Some((reclaimed, worked)) = done else {
                 break;
             };
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
-            let worked = tick_started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
             if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
                 if productive_ticks >= ticks_max {
@@ -95,11 +109,19 @@ impl RedDBRuntime {
             {
                 break;
             }
-            if worked {
-                std::thread::sleep(pause);
+            if worked && !busy {
+                std::thread::sleep(PAUSE);
             }
         }
         total_reclaimed
+    }
+
+    /// The deletion of expired rows used up its share of the next checkpoint.
+    /// A table that gets no statements would never get one.
+    pub(super) fn deletion_waits_for_checkpoint(&self, collection: &str) {
+        if let Some(mut state) = self.inner.mvcc_maintenance.try_lock() {
+            state.waiting.get_or_insert_with(|| collection.to_string());
+        }
     }
 
     /// Takes the checkpoint that reclaim of a large table waits for.
@@ -115,7 +137,12 @@ impl RedDBRuntime {
             return;
         };
         let db = self.db();
-        if state.next_checkpoint.is_some_and(|at| Instant::now() < at)
+        let next = if self.hardware_governor().should_shed_background() {
+            state.next_checkpoint_when_busy
+        } else {
+            state.next_checkpoint
+        };
+        if next.is_some_and(|at| Instant::now() < at)
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || db.options().auto_checkpoint_pages == 0
             || !self.reader_deferral_available()
@@ -148,8 +175,11 @@ impl RedDBRuntime {
         if let Err(error) = result {
             tracing::warn!(target: "reddb::checkpoint", %error, "checkpoint for reclaim failed");
         }
-        self.inner.mvcc_maintenance.lock().next_checkpoint =
-            Some(Instant::now() + RECLAIM_CHECKPOINT_EVERY.max(took * 10));
+        let mut state = self.inner.mvcc_maintenance.lock();
+        let ended = Instant::now();
+        state.next_checkpoint = Some(ended + RECLAIM_CHECKPOINT_EVERY.max(took * 10));
+        state.next_checkpoint_when_busy =
+            Some(ended + BUSY_RECLAIM_CHECKPOINT_EVERY.max(took * 20));
     }
 
     fn may_reclaim_history(&self) -> bool {
@@ -296,6 +326,7 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Instant};
     use crate::{RedDBOptions, RedDBRuntime};
 
     /// Reclaim took 512 rows a second. Over a large backlog it changed more
@@ -615,6 +646,63 @@ mod tests {
             record.get("s").unwrap().display_string(),
             (STATEMENTS * PER_STATEMENT).to_string()
         );
+    }
+
+    /// With the background workers, on a machine that stays busy.
+    #[test]
+    fn a_large_deletion_of_expired_chunks_takes_the_checkpoints_it_waits_for() {
+        use crate::storage::unified::store::{
+            MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+        };
+        const EXPIRED: usize = 2 * MAINTENANCE_ROWS_PER_CHECKPOINT;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("expired.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.hardware_governor().stay_busy_for_test();
+        runtime
+            .execute_query("CREATE HYPERTABLE expired TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '2h'")
+            .unwrap();
+        let kept = MAINTENANCE_PACED_FROM_ROWS as usize + 1_232;
+        let now = crate::utils::now_unix_nanos();
+        for (count, time) in [(EXPIRED, now - 9 * 3_600_000_000_000), (kept, now)] {
+            for start in (0..count).step_by(512) {
+                let values = (start..count.min(start + 512))
+                    .map(|v| format!("({time}, {v})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!("INSERT INTO expired (ts, v) VALUES {values}"))
+                    .unwrap();
+            }
+        }
+        runtime.checkpoint().unwrap();
+
+        let left = || {
+            let count = runtime.execute_query("SELECT COUNT(*) AS n FROM expired");
+            count.unwrap().result.records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        // No statement changes the table from here on.
+        let started = Instant::now();
+        while left() != kept.to_string() {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "{} left",
+                left()
+            );
+            // Only the pause after a checkpoint is shorter here.
+            let mut state = runtime.inner.mvcc_maintenance.lock();
+            state.next_checkpoint_when_busy = None;
+            drop(state);
+            runtime.db().store().expire_heavy_sorted_cooldown_for_test();
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Reclaim of a large table waits for a checkpoint once it used up its

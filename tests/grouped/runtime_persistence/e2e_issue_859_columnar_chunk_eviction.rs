@@ -7,8 +7,8 @@
 //! tests inject such a chunk through the public registry (the same
 //! `restore_chunk` call the boot path uses) and drive eviction + pruning
 //! over the SQL scalar surface, proving the retention path is storage-form
-//! agnostic: columnar chunks drop in O(1) metadata work (no per-row
-//! delete) and are pruned out of time-range queries exactly like row
+//! agnostic: columnar chunks leave the list once no row is left in them
+//! and are pruned out of time-range queries exactly like row
 //! chunks. No new TTL/partition subsystem is involved.
 
 use reddb::application::ExecuteQueryInput;
@@ -75,6 +75,7 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
         matches!(n, Value::Integer(1)),
         "columnar chunk must evict via the existing TTL sweep, got {n:?}"
     );
+    rt.sweep_retention_tick(64);
     assert!(
         rt.db().hypertables().show_chunks("metrics").is_empty(),
         "sweep must reclaim the columnar chunk metadata"
@@ -103,6 +104,7 @@ fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
         matches!(n, Value::Integer(1)),
         "drop_chunks_before must drop the columnar chunk, got {n:?}"
     );
+    rt.sweep_retention_tick(64);
     assert!(rt.db().hypertables().show_chunks("metrics").is_empty());
 }
 

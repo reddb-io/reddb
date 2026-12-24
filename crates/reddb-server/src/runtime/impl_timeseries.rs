@@ -81,6 +81,12 @@ impl RedDBRuntime {
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        if query.retention_ms == Some(0) {
+            let mut query = query.clone();
+            query.retention_ms = None;
+            let created = self.execute_create_timeseries(raw_query, &query)?;
+            return Ok(super::impl_ddl::say_zero_keeps_everything(created));
+        }
         for spec in &query.downsample_policies {
             crate::storage::timeseries::retention::DownsamplePolicy::parse(spec).ok_or_else(
                 || RedDBError::Query(format!("invalid downsample policy '{}'", spec)),
@@ -138,6 +144,15 @@ impl RedDBRuntime {
             );
         }
         save_timeseries_metadata(store.as_ref(), query)?;
+        // An older version can have dropped a table with this name.
+        chunk_expiry::forget(&self.inner.db.snapshot(), &query.name)?;
+        if query
+            .hypertable
+            .as_ref()
+            .is_some_and(|table| table.default_ttl_ns.is_some())
+        {
+            chunk_expiry::confirm(&self.inner.db.snapshot(), &query.name)?;
+        }
 
         let spec = match &query.hypertable {
             Some(ht) => {
@@ -145,7 +160,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     ht.time_column.clone(),
                     ht.chunk_interval_ns,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl) = ht.default_ttl_ns {
                     spec = spec.with_ttl_ns(ttl);
                 }
@@ -156,7 +172,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     "timestamp",
                     DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl_ms) = query.retention_ms {
                     spec = spec.with_ttl_ns(ttl_ms.saturating_mul(1_000_000));
                 }
@@ -274,6 +291,7 @@ impl RedDBRuntime {
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_timeseries_records(store.as_ref(), &query.name);
+        chunk_expiry::forget(&self.inner.db.snapshot(), &query.name)?;
         self.invalidate_result_cache();
         self.inner
             .db

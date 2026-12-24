@@ -10,7 +10,9 @@ use super::*;
 
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
-        let store = self.inner.db.snapshot().store();
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        chunk_expiry::forget(&db, table)?;
         if self.tenant_column(table).is_some() {
             store.try_set_config_tree(
                 &format!("tenant_tables.{table}.column"),

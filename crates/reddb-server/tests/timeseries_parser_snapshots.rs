@@ -63,11 +63,9 @@ snap!(
     "CREATE TIMESERIES m1 RETENTION"
 );
 
-// `parse_float` rejects the leading `-` outright (the unary-minus
-// operator is not consumed inside the duration slot), so the user
-// sees a clear "expected: number" error. Pin that wording so a
-// future grammar tweak that quietly accepts `-90 d` (which would
-// underflow when cast to `u64`) shows up as a snapshot diff.
+// A negative period would become 0 when cast to `u64`. Pin the refusal so a
+// future grammar tweak that quietly accepts `-90 d` shows up as a snapshot
+// diff.
 snap!(
     create_timeseries_retention_negative_value,
     "CREATE TIMESERIES m1 RETENTION -90 d"

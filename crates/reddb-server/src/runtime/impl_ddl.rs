@@ -183,6 +183,12 @@ impl RedDBRuntime {
                 "temporary tables require a PostgreSQL session".to_string(),
             ));
         }
+        if query.collection_model == CollectionModel::METRICS && query.default_ttl_ms == Some(0) {
+            let mut query = query.clone();
+            query.default_ttl_ms = None;
+            let created = self.execute_create_table(raw_query, &query)?;
+            return Ok(say_zero_keeps_everything(created));
+        }
         if query.collection_model.is_ledger() && query.default_ttl_ms.is_some() {
             return Err(RedDBError::InvalidOperation(format!(
                 "ledger collection '{}' does not allow TTL because deleting a block breaks the hash chain",
@@ -1305,6 +1311,22 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let is_zero = |operation: &AlterOperation| {
+            matches!(
+                operation,
+                AlterOperation::SetRetention { duration_ms: 0, .. }
+            )
+        };
+        if query.operations.iter().any(is_zero) {
+            let mut query = query.clone();
+            for operation in &mut query.operations {
+                if is_zero(operation) {
+                    *operation = AlterOperation::UnsetRetention;
+                }
+            }
+            let altered = self.alter_table_locked(raw_query, &query)?;
+            return Ok(say_zero_keeps_everything(altered));
+        }
         if self.participates_in_foreign_key(&query.name) {
             for op in &query.operations {
                 match op {
@@ -1540,6 +1562,35 @@ impl RedDBRuntime {
             })
             .collect();
 
+        let point_lifetime = proposed_contract.declared_model == CollectionModel::TIME_SERIES
+            && query.operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    AlterOperation::SetRetention { .. } | AlterOperation::UnsetRetention
+                )
+            });
+        let new_points = if point_lifetime {
+            " for points inserted from now on; earlier points keep their lifetime"
+        } else {
+            ""
+        };
+        let delete_older_points = |duration_ms: u64| {
+            let cutoff_ms = current_unix_ms().saturating_sub(u128::from(duration_ms));
+            if !point_lifetime || cutoff_ms == 0 {
+                return String::new();
+            }
+            let table = format!("\"{}\"", query.name.replace('"', "\"\""));
+            let delete = format!("DELETE FROM {table} WHERE timestamp < {cutoff_ms}000000;");
+            if proposed_contract.append_only {
+                format!(
+                    ". To delete the points that are already older, run: \
+                     ALTER TABLE {table} SET APPEND_ONLY = false; {delete} \
+                     ALTER TABLE {table} SET APPEND_ONLY = true;"
+                )
+            } else {
+                format!(". To delete the points that are already older, run: {delete}")
+            }
+        };
         for op in &query.operations {
             match op {
                 AlterOperation::AddColumn(col) => {
@@ -1836,12 +1887,13 @@ impl RedDBRuntime {
                         .as_ref()
                         .map_or_else(String::new, |name| format!(" using '{name}'"));
                     messages.push(format!(
-                        "retention set to {duration_ms} ms on '{}'{anchor}",
-                        query.name
+                        "retention set to {duration_ms} ms on '{}'{anchor}{new_points}{}",
+                        query.name,
+                        delete_older_points(*duration_ms)
                     ));
                 }
                 AlterOperation::UnsetRetention => {
-                    messages.push(format!("retention cleared on '{}'", query.name));
+                    messages.push(format!("retention cleared on '{}'{new_points}", query.name));
                 }
                 AlterOperation::AddAnalytics(views) => {
                     // Issue #801 — analytics lifecycle is graph-only. Reject the
@@ -1909,6 +1961,12 @@ impl RedDBRuntime {
         apply_alter_operations_to_contract(&mut contract, &query.operations);
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
+        if point_lifetime {
+            // Each point has its own lifetime now, so the time of its chunk
+            // no longer decides. Before the save, which tells the replicas.
+            let db = self.inner.db.snapshot();
+            db.hypertables().set_default_ttl_ns(&query.name, None);
+        }
         if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
             let changed: Vec<_> = rows.replacements.iter().map(|(_, row, _)| row.id).collect();
             self.inner
@@ -1922,6 +1980,13 @@ impl RedDBRuntime {
                 .db
                 .snapshot()
                 .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if point_lifetime {
+            self.inner
+                .db
+                .snapshot()
+                .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if let Some(saved_contract) = self.inner.db.snapshot().collection_contract(&query.name) {
@@ -3530,6 +3595,17 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
     }
 }
 
+/// `RETENTION 0` means no retention. It must never mean "delete everything".
+pub(super) fn say_zero_keeps_everything(mut answer: RuntimeQueryResult) -> RuntimeQueryResult {
+    if let Some(record) = answer.result.records.first_mut() {
+        if let Some(Value::Text(message)) = record.get("message").cloned() {
+            let message = format!("{message} (RETENTION 0 means no retention)");
+            record.set("message", Value::text(message));
+        }
+    }
+    answer
+}
+
 fn apply_alter_operations_to_contract(
     contract: &mut crate::physical::CollectionContract,
     operations: &[AlterOperation],
@@ -3844,10 +3920,18 @@ fn apply_alter_operations_to_contract(
                 if let Some(column) = column {
                     contract.retention_column = Some(column.clone());
                 }
+                // A point gets its lifetime when it is inserted, as with
+                // `CREATE TIMESERIES ... RETENTION`.
+                if contract.declared_model == CollectionModel::TIME_SERIES {
+                    contract.default_ttl_ms = Some(*duration_ms);
+                }
             }
             AlterOperation::UnsetRetention => {
                 contract.retention_duration_ms = None;
                 contract.retention_column = None;
+                if contract.declared_model == CollectionModel::TIME_SERIES {
+                    contract.default_ttl_ms = None;
+                }
             }
             // Issue #801 — fold analytics lifecycle into the WAL-backed
             // `analytics_config` so the change is durable and the

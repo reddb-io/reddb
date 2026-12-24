@@ -704,7 +704,7 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
     assert_eq!(
         rt.db().hypertables().show_chunks("ts_o1").len(),
         1,
-        "expected expired hypertable chunk to drop in O(1)"
+        "expected the expired chunk without rows to leave the list"
     );
 
     // Stream expired prefix swept in order; fresh tail survives.
@@ -977,17 +977,15 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         &rt,
         "CREATE HYPERTABLE ht_guarded TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'",
     );
-    rt.db()
-        .hypertables()
-        .route(
-            "ht_guarded",
-            now.saturating_sub(120_000).saturating_mul(1_000_000),
-        )
-        .expect("old chunk");
-    rt.db()
-        .hypertables()
-        .route("ht_guarded", now.saturating_mul(1_000_000))
-        .expect("fresh chunk");
+    // Enable expiry just before checking the mirror sweep.
+    rt.db().hypertables().set_default_ttl_ns("ht_guarded", None);
+    let old = now.saturating_sub(120_000).saturating_mul(1_000_000);
+    // An hour ahead: it doesn't expire while the test runs.
+    let fresh = now.saturating_add(3_600_000).saturating_mul(1_000_000);
+    exec(
+        &rt,
+        &format!("INSERT INTO ht_guarded (ts, v) VALUES ({old}, 1), ({fresh}, 2)"),
+    );
     assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 2);
 
     assert!(
@@ -1024,12 +1022,19 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         "mirror row must remain physically untouched until owner replicates delete"
     );
 
+    rt.db()
+        .hypertables()
+        .set_default_ttl_ns("ht_guarded", Some(5_000_000_000));
     assert_eq!(
         rt.db().hypertables().show_chunks("ht_guarded").len(),
         2,
         "both chunks must still be present before the manual sweep"
     );
-    rt.sweep_retention_tick(64);
+    for _ in 0..20 {
+        rt.sweep_retention_tick(64);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(visible_entity_count(&rt, "ht_guarded"), 2);
     assert_eq!(
         rt.db().hypertables().show_chunks("ht_guarded").len(),
         2,
@@ -1055,7 +1060,7 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     assert!(coordinator.local_node_owns_entity("ttl_guarded", &sample_entity));
     assert!(coordinator.local_node_owns_collection_range("ht_guarded", None));
 
-    // Now that node-1 owns the ranges, both TTL sweep and O(1) chunk drop execute normally.
+    // Now that node-1 owns the ranges, both sweeps delete.
     let _ = rt.sweep_individual_ttl_tick(64);
     assert_eq!(
         visible_entity_count(&rt, "ttl_guarded"),
@@ -1063,12 +1068,14 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         "expired row must be physically deleted on owner after sweep"
     );
 
-    rt.sweep_retention_tick(64);
-    assert_eq!(
-        rt.db().hypertables().show_chunks("ht_guarded").len(),
-        1,
-        "range owner must drop expired hypertable chunk in O(1)"
-    );
+    let started = std::time::Instant::now();
+    while rt.db().hypertables().show_chunks("ht_guarded").len() > 1 {
+        assert!(started.elapsed().as_secs() < 20, "the chunk stays");
+        rt.sweep_retention_tick(64);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(rt.db().hypertables().show_chunks("ht_guarded").len(), 1);
+    assert_eq!(visible_entity_count(&rt, "ht_guarded"), 1);
 
     supervisor.stop();
 }

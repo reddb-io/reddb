@@ -25,9 +25,7 @@ impl<'a> Parser<'a> {
         // Parse optional clauses in any order
         loop {
             if self.consume(&Token::Retention)? {
-                let value = self.parse_float()?;
-                let unit = self.parse_duration_unit()?;
-                retention_ms = Some((value * unit) as u64);
+                retention_ms = Some(self.parse_retention_ms()?);
             } else if self.consume_ident_ci("CHUNK_SIZE")? || self.consume_ident_ci("CHUNKSIZE")? {
                 chunk_size = Some(self.parse_integer()? as usize);
             } else if self.consume_ident_ci("NO")? {
@@ -114,9 +112,7 @@ impl<'a> Parser<'a> {
 
         loop {
             if self.consume(&Token::Retention)? {
-                let value = self.parse_float()?;
-                let unit = self.parse_duration_unit()?;
-                raw_retention_ms = Some((value * unit) as u64);
+                raw_retention_ms = Some(self.parse_retention_ms()?);
             } else if self.consume_ident_ci("DOWNSAMPLE")? {
                 downsample_policies.push(self.parse_downsample_policy_spec()?);
                 while self.consume(&Token::Comma)? {
@@ -401,9 +397,7 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("TTL")? {
                 ttl_ns = Some(self.parse_duration_ns_literal("TTL")?);
             } else if self.consume(&Token::Retention)? {
-                let value = self.parse_float()?;
-                let unit = self.parse_duration_unit()?;
-                retention_ms = Some((value * unit) as u64);
+                retention_ms = Some(self.parse_retention_ms()?);
             } else {
                 break;
             }
@@ -473,6 +467,20 @@ impl<'a> Parser<'a> {
             name,
             if_exists,
         }))
+    }
+
+    /// Parse the period after `RETENTION`, in milliseconds. 0 means no retention.
+    pub(crate) fn parse_retention_ms(&mut self) -> Result<u64, ParseError> {
+        let position = self.position();
+        let value = self.parse_float()?;
+        let unit = self.parse_duration_unit()?;
+        if value < 0.0 {
+            return Err(ParseError::new(
+                "RETENTION must not be negative".to_string(),
+                position,
+            ));
+        }
+        Ok((value * unit) as u64)
     }
 
     /// Parse a duration unit and return the multiplier in milliseconds

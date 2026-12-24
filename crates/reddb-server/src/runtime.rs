@@ -1321,6 +1321,7 @@ struct RuntimeInner {
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
+    busy_slot: busy_slot::BusySlot,
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
     pool: Mutex<PoolState>,
@@ -1447,6 +1448,8 @@ struct RuntimeInner {
     /// In-memory only; resets across restart.
     pub(crate) retention_sweeper:
         parking_lot::RwLock<crate::runtime::retention_sweeper::RetentionSweeperState>,
+    /// Where the deletion of expired chunks stands.
+    chunk_expiry: parking_lot::Mutex<crate::runtime::chunk_expiry::ChunkExpiry>,
     /// Per-connection transaction contexts, local tenant overrides, and the
     /// shared MVCC snapshot manager behind the Transaction State interface.
     transaction_state: crate::runtime::transaction_state::TransactionState,
@@ -2129,6 +2132,9 @@ mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
+mod busy_slot;
+mod chunk_expiry;
+pub(crate) mod chunk_list;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;

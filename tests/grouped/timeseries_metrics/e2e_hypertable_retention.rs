@@ -76,9 +76,19 @@ fn drop_chunks_before_cutoff_removes_stale() {
         "expected at least 1 dropped, got {n:?}"
     );
 
-    let db = rt.db();
-    let remaining = db.hypertables().show_chunks("metrics").len();
-    assert!(remaining <= 2, "got {remaining} remaining after drop");
+    // The background deletes the rows, then the chunks leave the list.
+    let started = std::time::Instant::now();
+    while rt.db().hypertables().show_chunks("metrics").len() > 1 {
+        assert!(started.elapsed().as_secs() < 20, "the chunks stay");
+        rt.sweep_retention_tick(1_000);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let left = q
+        .execute(ExecuteQueryInput {
+            query: "SELECT ts FROM metrics".into(),
+        })
+        .expect("rows");
+    assert_eq!(left.result.records.len(), 1);
 }
 
 #[test]

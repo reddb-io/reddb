@@ -85,14 +85,14 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
+    pub(super) fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
         self.cluster_coordinator()
             .as_ref()
             .is_none_or(|c| c.local_node_owns_collection_range(collection, None))
     }
 
     #[cfg(target_family = "wasm")]
-    fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
+    pub(super) fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
         true
     }
 
@@ -176,7 +176,7 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn execute_replicated_retention_deletes(
+    pub(super) fn execute_replicated_retention_deletes(
         &self,
         store: &crate::storage::unified::UnifiedStore,
         collection: &str,
@@ -340,7 +340,7 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn retain_owned_sweep_candidates(
+    pub(super) fn retain_owned_sweep_candidates(
         &self,
         store: &crate::storage::unified::UnifiedStore,
         collection: &str,
@@ -371,6 +371,7 @@ impl RedDBRuntime {
             return;
         }
 
+        self.expire_chunks_tick_at(now_ms);
         let db = self.inner.db.snapshot();
         let store = db.store();
         let mut collections = store.list_collections();
@@ -391,21 +392,6 @@ impl RedDBRuntime {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
-                // Even without a declarative retention policy, hypertables
-                // with `HYPERTABLE_SET_TTL` expire sealed chunks in O(1) on
-                // the range owner (never on hot mirrors).
-                if db.hypertables().get(name).is_some()
-                    && self.owns_collection_range_for_sweep(name)
-                {
-                    let now_ns = now_ms.saturating_mul(1_000_000);
-                    let dropped = db.hypertables().sweep_expired(name, now_ns).len() as u64;
-                    if dropped > 0 {
-                        self.inner
-                            .retention_sweeper
-                            .write()
-                            .record_segments_retired(name, dropped, now_ms);
-                    }
-                }
                 continue;
             };
             let Some(ts_column) =
@@ -418,10 +404,13 @@ impl RedDBRuntime {
             }
             let cutoff = super::retention_sweeper::cutoff_ms(now_ms, retention_ms);
 
-            // ADR 0087: TimeSeries / Hypertable collections drop expired sealed
-            // chunks in O(1) instead of issuing row-by-row WAL deletes. In
-            // cluster mode, only the range owner executes chunk drops.
-            if db.hypertables().get(name).is_some() && self.owns_collection_range_for_sweep(name) {
+            // The points of a time series carry their own lifetime. The rows of
+            // a hypertable don't: its chunks go with their last row, see
+            // `chunk_expiry`.
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE
+                && db.hypertables().get(name).is_some()
+                && self.owns_collection_range_for_sweep(name)
+            {
                 let cutoff_ns = u64::try_from(cutoff.max(0))
                     .unwrap_or(0)
                     .saturating_mul(1_000_000);
@@ -445,6 +434,7 @@ impl RedDBRuntime {
             // checkpoint: see `maintenance_allowance`.
             let allowance = store.maintenance_allowance(name);
             if allowance == 0 {
+                self.deletion_waits_for_checkpoint(name);
                 continue;
             }
 
@@ -1064,7 +1054,7 @@ pub(super) fn rows_of_a_table(name: &str) -> String {
     )
 }
 
-fn quote_maintenance_identifier(identifier: &str) -> String {
+pub(super) fn quote_maintenance_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 

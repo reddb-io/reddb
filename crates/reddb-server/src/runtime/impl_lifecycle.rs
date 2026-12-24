@@ -582,6 +582,7 @@ impl RedDBRuntime {
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
+                busy_slot: Default::default(),
                 indices: IndexCatalog::register_default_vector_graph(
                     options.has_capability(crate::api::Capability::Table),
                     options.has_capability(crate::api::Capability::Graph),
@@ -679,6 +680,7 @@ impl RedDBRuntime {
                 retention_sweeper: parking_lot::RwLock::new(
                     crate::runtime::retention_sweeper::RetentionSweeperState::new(),
                 ),
+                chunk_expiry: parking_lot::Mutex::default(),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
                 env_config_overrides,
                 lock_manager: Arc::new({
@@ -1432,6 +1434,7 @@ impl RedDBRuntime {
         // data is not backfilled before readiness. Queries scan until the next
         // checkpoint publishes the projection.
         runtime.prepare_paged_counts()?;
+        runtime.list_chunks_of_recovered_rows();
         runtime.revalidate_sealed_projections();
 
         // Anonymous access is the most consequential posture an operator can
@@ -1541,9 +1544,7 @@ impl RedDBRuntime {
                                 }
                             }
                             rt.try_reclaim_history_burst();
-                            if !rt.hardware_governor().should_shed_background() {
-                                rt.checkpoint_for_waiting_reclaim();
-                            }
+                            rt.checkpoint_for_waiting_reclaim();
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
@@ -1738,6 +1739,7 @@ impl RedDBRuntime {
         // retention sweeps without requiring a process restart.
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
+            let mut unlisted = runtime.tables_with_unlisted_chunks();
             runtime
                 .background_tasks
                 .as_ref()
@@ -1758,7 +1760,22 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
+                        // Once after an upgrade, one table per tick. After an
+                        // error, the next start tries again.
+                        if let Some(table) = unlisted.pop() {
+                            let stop = || stopped.load(AtomicOrdering::Acquire);
+                            if let Err(error) = rt.list_all_chunks(&table, stop) {
+                                tracing::warn!(
+                                    collection = %table,
+                                    error = %error,
+                                    "the chunk list stays incomplete, so queries read more rows"
+                                );
+                            }
+                        }
                         if rt.write_gate().is_read_only() {
+                            // Its chunk list follows the rows that the primary
+                            // deletes.
+                            rt.expire_chunks_tick_at(crate::utils::now_unix_millis());
                             continue;
                         }
                         rt.sweep_retention_tick(

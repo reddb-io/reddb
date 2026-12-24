@@ -495,7 +495,13 @@ impl RedDBRuntime {
                 return Ok(false);
             }
         }
-        if let Some(now_ms) = super::retention_sweeper::explicit_retention_now_ms(collection) {
+        if let Some(covered) = super::chunk_expiry::deletion_covers(&self.db(), collection, entity)
+        {
+            if !covered {
+                return Ok(false);
+            }
+        } else if let Some(now_ms) = super::retention_sweeper::explicit_retention_now_ms(collection)
+        {
             let expired = self
                 .db()
                 .collection_contract_arc(collection)
@@ -618,6 +624,11 @@ impl RedDBRuntime {
         {
             return Ok(false);
         }
+        let _listed = crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &self.db(),
+            &item.collection,
+            [&item.entity],
+        );
         let runtime = self.clone();
         let commit = Arc::clone(update);
         let publication = VersionedRowPublication {
