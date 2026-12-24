@@ -38,9 +38,9 @@ pub struct ParserLimits {
     /// Maximum identifier length in characters. Checked when an
     /// identifier token is constructed in the lexer.
     pub max_identifier_chars: usize,
-    /// Maximum number of tokens the parser may consume. This bounds
-    /// flat adversarial inputs such as long operator chains that do
-    /// not trip byte, identifier, or recursion-depth limits.
+    /// Token budget for a statement. Sibling VALUES rows and IN list
+    /// items reuse the same remaining budget. The input byte limit
+    /// still applies to the entire statement.
     pub max_tokens: usize,
 }
 

@@ -7057,7 +7057,7 @@ fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
     let parse = |sql: &str| {
         super::Parser::with_limits(sql, limits)
             .expect("ctor ok")
-            .parse()
+            .parse_with_cte()
             .map_err(|error| error.kind)
     };
     let many = |item: &str| vec![item; 100].join(", ");

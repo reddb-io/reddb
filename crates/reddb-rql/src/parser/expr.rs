@@ -585,9 +585,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             Token::LBrace | Token::LBracket | Token::JsonLiteral(_)
         ) {
-            let value = self
-                .parse_literal_value()
-                .map_err(|e| ParseError::new(e.message, self.position()))?;
+            let value = self.parse_literal_value()?;
             return Ok(Expr::Literal {
                 value,
                 span: Span::new(start, self.position()),

@@ -59,7 +59,7 @@ fn many_rows_with_parameters() {
 fn many_rows_of_expressions_and_long_lists() {
     let runtime = table();
     let rows = (0..ROWS)
-        .map(|row| format!("({row} + 0, 'n' || '{row}')"))
+        .map(|row| format!("(CAST({row} AS INTEGER), 'n{row}')"))
         .collect::<Vec<_>>()
         .join(",");
     let result = runtime
