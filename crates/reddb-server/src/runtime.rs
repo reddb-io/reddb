@@ -1552,7 +1552,12 @@ struct RuntimeInner {
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
+    /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
+    /// Held while logged records go into the log for the replicas, after the
+    /// two locks above if a thread needs them too. A writer that only logs its
+    /// rows holds `vault_publication_lock` and must not wait for this one.
+    logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     /// Rows of running statements that are logged and get their change event

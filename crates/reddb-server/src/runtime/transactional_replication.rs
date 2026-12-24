@@ -2669,8 +2669,9 @@ impl RedDBRuntime {
 
     /// Fast-path steady-state primary publication: drains already-encoded
     /// `DurableLogicalRecord` batches from `outbox_tracker.ready_to_publish`
-    /// under `logical_publication` WITHOUT acquiring `vault_publication_lock`,
-    /// WITHOUT scanning `red.storage.metadata`, and WITHOUT re-decoding JSON.
+    /// under `logical_sending` WITHOUT acquiring `vault_publication_lock` or
+    /// `logical_publication`, so that other writers can log their rows
+    /// meanwhile, WITHOUT scanning `red.storage.metadata`, and WITHOUT re-decoding JSON.
     ///
     /// Falls back transparently to full [`Self::recover_transactional_replication`]
     /// on boot reconciliation, unseeded tracker state, catalog DDL, or any error.
@@ -2681,13 +2682,15 @@ impl RedDBRuntime {
         if primary.needs_boot_projection_reconcile() {
             return self.recover_transactional_replication();
         }
-        let _publication = self.inner.logical_publication.lock();
+        // A record that is logged now has a later position than all that are
+        // ready, so the order stays right without `logical_publication`.
+        let sending = self.inner.logical_sending.lock();
         let published_head = primary.current_logical_lsn();
         let ready: Vec<(EntityId, u64, Vec<DurableLogicalRecord>)> = {
             let mut tracker = self.inner.outbox_tracker.lock();
             if !tracker.seeded {
                 drop(tracker);
-                drop(_publication);
+                drop(sending);
                 return self.recover_transactional_replication();
             }
             let min_inflight = self
@@ -2710,7 +2713,7 @@ impl RedDBRuntime {
                 {
                     tracker.invalidate();
                     drop(tracker);
-                    drop(_publication);
+                    drop(sending);
                     return self.recover_transactional_replication();
                 }
                 let entry = tracker
@@ -2759,6 +2762,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let storage = store.vault_publication_lock.lock();
         let publication = self.inner.logical_publication.lock();
+        let sending = self.inner.logical_sending.lock();
         let boot_reconcile = primary.needs_boot_projection_reconcile();
         if boot_reconcile {
             primary.begin_projection_repair();
@@ -2916,6 +2920,7 @@ impl RedDBRuntime {
             tracker.unretired = live_unretired.into();
             tracker.seeded = true;
         }
+        drop(sending);
         drop(publication);
         // Normal commits retire already-published outbox rows for free inside
         // the next `persist_logical_outbox` WAL batch; only pay an explicit
@@ -3105,6 +3110,64 @@ mod receipt_tests {
         };
         assert_eq!(keys, vec![key("a", "1"), key("a", "2"), key("c", "2")]);
         assert_eq!(private_changes, 2);
+    }
+
+    #[test]
+    fn writers_log_their_rows_while_records_are_sent() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("data.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .unwrap();
+        rt.execute_query("CREATE TABLE items (id INTEGER, n INTEGER)")
+            .unwrap();
+        rt.execute_query("INSERT INTO items (id, n) VALUES (0, 0), (1, 0), (2, 0)")
+            .unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let store = rt.db().store();
+        let logged = || rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        let (first, sent) = (logged(), primary.current_logical_lsn());
+        std::thread::scope(|scope| {
+            // As if another thread was writing records into the log for the
+            // replicas.
+            let sending = rt.inner.logical_sending.lock();
+            let writers: Vec<_> = (0..3)
+                .map(|id| {
+                    let rt = &rt;
+                    scope.spawn(move || {
+                        rt.execute_query(&format!("UPDATE items SET n = 1 WHERE id = {id}"))
+                            .unwrap();
+                    })
+                })
+                .collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while logged() < first + 3 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (all, still) = (logged(), primary.current_logical_lsn());
+            let free = store
+                .vault_publication_lock
+                .try_lock_for(std::time::Duration::from_secs(20))
+                .is_some();
+            let waiting = writers.iter().all(|writer| !writer.is_finished());
+            drop(sending);
+            assert_eq!(all, first + 3, "every writer logs its row and its record");
+            assert_eq!(still, sent, "nothing was sent meanwhile");
+            assert!(
+                free,
+                "a waiting writer must not hold the lock of the others"
+            );
+            assert!(waiting, "no writer answers before its record was sent");
+        });
+        assert_eq!(primary.current_logical_lsn(), first + 3);
+        let positions: Vec<u64> = primary
+            .wal_buffer
+            .read_since(first, usize::MAX)
+            .into_iter()
+            .map(|(lsn, _)| lsn)
+            .collect();
+        assert_eq!(positions, [first + 1, first + 2, first + 3]);
     }
 
     #[test]

@@ -405,10 +405,12 @@ impl RedDBRuntime {
         let store = db.store();
 
         // Drain any in-flight commit / CDC publish using strict lock order:
-        // role_transition_lock -> vault_publication_lock -> logical_publication.
+        // role_transition_lock -> vault_publication_lock -> logical_publication
+        // -> logical_sending.
         let old_primary = {
             let _publication = store.vault_publication_lock.lock();
             let _logical = self.inner.logical_publication.lock();
+            let _sending = self.inner.logical_sending.lock();
             *self.inner.replication_state.quorum.write() = None;
             self.inner.replication_state.primary.write().take()
         };
