@@ -21,8 +21,23 @@ use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate, CostE
 use logical_helpers::*;
 
 pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> CanonicalLogicalNode {
+    logical_plan_node(db, expr, false)
+}
+
+/// The plan to run: the operators of [`logical_plan_node_with_catalog`]. The
+/// index and the row estimate that a table shows in `EXPLAIN` do not change how
+/// it is read, and finding them takes snapshots of the whole catalog.
+pub(super) fn logical_plan_node_to_run(db: &RedDB, expr: &QueryExpr) -> CanonicalLogicalNode {
+    logical_plan_node(db, expr, true)
+}
+
+fn logical_plan_node(db: &RedDB, expr: &QueryExpr, to_run: bool) -> CanonicalLogicalNode {
     match expr {
-        QueryExpr::Explain(explain) => logical_plan_node_with_catalog(db, &explain.inner),
+        QueryExpr::Explain(explain) => logical_plan_node(db, &explain.inner, to_run),
+        QueryExpr::Table(query) if to_run => {
+            let rows = base_collection_cardinality(db, query.table.as_str()).rows;
+            table_plan_node_over_candidates(db, query, rows as usize)
+        }
         QueryExpr::Table(query) => reddb_engine::query::planning::build_table_plan_with_host(
             &NativeTablePlanningHost(db),
             query,
@@ -148,8 +163,8 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate("join", estimate.rows),
                 children: vec![
-                    logical_plan_node_with_catalog(db, query.left.as_ref()),
-                    logical_plan_node_with_catalog(db, query.right.as_ref()),
+                    logical_plan_node(db, query.left.as_ref(), to_run),
+                    logical_plan_node(db, query.right.as_ref(), to_run),
                 ],
             };
             if let Some(filter) = effective_filter.as_ref() {

@@ -233,7 +233,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
             }
         }
     }
-    let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(bound.clone()));
+    let plan = CanonicalPlanner::new(db).build_to_run(&QueryExpr::Join(bound.clone()));
     execute_runtime_canonical_join_node(runtime, &plan.root, &bound)
 }
 
