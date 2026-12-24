@@ -363,6 +363,15 @@ pub(super) fn execute_aggregate_query(
     index_store: Option<&IndexStore>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
+    // Rows of a query in `FROM` or `WITH` belong to no collection.
+    use reddb_rql::ast::TableSource;
+    if matches!(
+        query.source,
+        Some(TableSource::Subquery(_) | TableSource::Values { .. })
+    ) {
+        let records = super::enhanced_select::relational_inputs(db, query, index_store)?;
+        return aggregate_materialized_records(db, query, &records, exists);
+    }
     let filter_touches_masked =
         super::bound_table_filter(db, query)
             .as_ref()
@@ -450,7 +459,7 @@ pub(super) fn aggregate_materialized_records(
                 if limit_reached {
                     crate::runtime::materialization_limit::guard(
                         db,
-                        "GROUPING SETS aggregation",
+                        "aggregation",
                         group_limit.saturating_add(1),
                     )?;
                 }
@@ -12566,7 +12575,10 @@ mod b111_single_seg_group_by_tests {
     use reddb_types::Value;
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime")
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime");
+        runtime.hardware_governor().stay_balanced_for_test();
+        runtime
     }
 
     fn open_persistent(path: &std::path::Path) -> RedDBRuntime {

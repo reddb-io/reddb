@@ -45,6 +45,10 @@ fn tree_node_spec(input: crate::application::TreeNodeInput) -> RedDBResult<TreeN
 }
 
 impl RuntimeTreePort for RedDBRuntime {
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        RedDBRuntime::check_direct_write(self)
+    }
+
     fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult> {
         let raw_query = api_tree_query("create_tree", &input.collection, &input.name);
         let query = CreateTreeQuery {

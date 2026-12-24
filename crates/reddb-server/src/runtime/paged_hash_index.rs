@@ -1253,7 +1253,7 @@ enum UnfencedEntities {
 /// empty one the catalog records for a table when it is created. A table that
 /// crashes before its first checkpoint reopens with that empty base and every
 /// row replayed into memory, exactly like a table with no base at all.
-fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
+pub(super) fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
     manager.backing_root_page().unwrap_or(0) == 0
 }
 
@@ -2813,6 +2813,113 @@ mod tests {
             visits.load(Ordering::Relaxed) > 0,
             "revised contracts use the scan"
         );
+    }
+
+    /// `IN` in an UPDATE or DELETE finds its rows through a HASH index on disk,
+    /// and changes the same rows as a walk of the table.
+    #[test]
+    fn cold_update_and_delete_use_the_hash_index_for_in_lists() {
+        use crate::runtime::index_store::MutationTestPhase;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("in fixture");
+        let options = RedDBOptions::persistent(directory.path().join("in.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        for sql in [
+            "CREATE TABLE in_rows (id INTEGER PRIMARY KEY, email TEXT, n INTEGER)",
+            "CREATE INDEX in_email ON in_rows (email) USING HASH",
+        ] {
+            seed.execute_query(sql).expect(sql);
+        }
+        let rows = (0..256)
+            .map(|id| format!("({id},'mail-{id}',0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        seed.execute_query(&format!("INSERT INTO in_rows (id, email, n) VALUES {rows}"))
+            .expect("rows");
+        seed.flush().expect("checkpoint");
+        drop(seed);
+
+        let runtime = RedDBRuntime::with_options(options).expect("cold runtime");
+        let indexes = runtime.index_store_ref();
+        for column in ["id", "email"] {
+            let index = indexes
+                .find_hash_index_for_column("in_rows", column)
+                .expect("registered index");
+            assert!(indexes.hash.is_paged("in_rows", &index.hash_lookup_name()));
+        }
+        let visits = Arc::new(AtomicUsize::new(0));
+        let scanned = Arc::clone(&visits);
+        indexes.set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+            if table == "in_rows" && matches!(phase, MutationTestPhase::DmlTargetScanCandidate) {
+                scanned.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let affected = |sql: &str| runtime.execute_query(sql).expect(sql).affected_rows;
+        let changed = || {
+            runtime
+                .execute_query("SELECT id, n FROM in_rows WHERE n <> 0 ORDER BY id")
+                .expect("changed rows")
+                .result
+                .records
+                .iter()
+                .map(|record| match (record.get("id"), record.get("n")) {
+                    (Some(Value::Integer(id)), Some(Value::Integer(n))) => (*id, *n),
+                    other => panic!("unexpected row {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        // A key twice, and one that no row has.
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (3, 7, 7, 200, 9000)"),
+            3
+        );
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 1 WHERE email IN ('mail-7', 'mail-8', 'none')"),
+            2
+        );
+        // One of several conditions, on either side of the AND.
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 10 WHERE id IN (3, 7, 8) AND n = 1"),
+            2
+        );
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 10 WHERE n = 2 AND id IN (3, 7, 8)"),
+            1
+        );
+        assert_eq!(changed(), [(3, 11), (7, 12), (8, 11), (200, 1)]);
+        // A row that has moved to another key counts once, under its new key.
+        assert_eq!(affected("UPDATE in_rows SET id = 500 WHERE id IN (200)"), 1);
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (200, 500)"),
+            1
+        );
+        assert_eq!(affected("UPDATE in_rows SET n = 99 WHERE id IN (200)"), 0);
+        // Rows written after the checkpoint, and rows deleted before.
+        assert_eq!(
+            affected("INSERT INTO in_rows (id, email, n) VALUES (600, 'mail-600', 0)"),
+            1
+        );
+        assert_eq!(affected("DELETE FROM in_rows WHERE id IN (8, 10)"), 2);
+        assert_eq!(
+            affected("UPDATE in_rows SET n = n + 1 WHERE id IN (8, 10, 600)"),
+            1
+        );
+        assert_eq!(changed(), [(3, 11), (7, 12), (500, 2), (600, 1)]);
+        assert_eq!(visits.load(Ordering::Relaxed), 0, "no walk of the table");
+
+        // More keys than a walk is worth.
+        let many = (0..200).map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            affected(&format!(
+                "UPDATE in_rows SET n = 5 WHERE id IN ({})",
+                many.join(",")
+            )),
+            198
+        );
+        assert!(visits.load(Ordering::Relaxed) > 0, "long list walks");
     }
 
     #[test]

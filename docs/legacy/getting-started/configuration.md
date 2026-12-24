@@ -31,7 +31,7 @@ red server [flags]
 | `--vault` / `REDDB_VAULT=true` | | Enable encrypted auth/secret vault | `false` |
 | `--no-auth` / `REDDB_NO_AUTH=true` | | Hard-disable auth and vault for local/dev boots | `false` |
 | `--bootstrap-preset` / `REDDB_BOOTSTRAP_PRESET` | | First-boot preset: `simple`, `production`, `regulated`, `cloud` | `simple` |
-| `--bootstrap-manifest` / `REDDB_BOOTSTRAP_MANIFEST` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. | |
+| `--bootstrap-manifest` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. Set the certificate file with `REDDB_BOOTSTRAP_CERT_OUT`. | |
 
 Recommended patterns:
 
@@ -57,8 +57,8 @@ red server \
 
 ```bash
 # First boot from a mounted manifest, with no secrets on argv
-red server \
-  --path /data/reddb.rdb \
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault --require-auth \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -82,7 +82,7 @@ hand.
 |------|---------|---------|
 | `--log-dir <path>` | parent dir of `--path` + `/logs` | Directory for rotating daily log files |
 | `--log-level <level>` | `info` | trace / debug / info / warn / error (or RUST_LOG expression) |
-| `--log-format <fmt>` | `pretty` on TTY, `json` otherwise | `pretty` (coloured) or `json` (NDJSON) |
+| `--log-format <fmt>` | `pretty` | `pretty` (coloured) or `json` (NDJSON) |
 | `--log-keep-days <N>` | `14` | How many rotated files to keep — janitor purges older |
 | `--no-log-file` | off | Disables file output, stderr-only |
 
@@ -172,7 +172,7 @@ support directory next to the data file (`<data>.red/`):
 
 | Path | Contents |
 |---|---|
-| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives. On a primary or a replica, it is `.audit.log` in the folder of the data file |
 | `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
 
 Both directories are created with mode `0700`. At startup the server locks the
@@ -256,7 +256,7 @@ red replica \
 Check replication status:
 
 ```bash
-red status --bind primary-host:55055
+curl http://primary-host:5000/replication/status
 ```
 
 ## Global CLI Flags
@@ -393,9 +393,9 @@ For any setting, RedDB checks in order:
 
 **When the server starts, a setting stored in the database wins over the config file**
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
-that are not stored yet. Use `SET CONFIG` to change a stored one. There is one exception: if
-you change a `logging.*` setting in the file while the server runs, the new value replaces the
-stored one.
+that are not stored yet, and a new database stores its own default for most settings at its
+first start. **So don't use the file for backups, the log or the durability.**
+[See what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -486,11 +486,13 @@ For a container environment override, set
 
 ### Auth (`auth.*`)
 
+To require a login, [create the first user](../deployment/first-boot.md) and start the server with
+`--vault --require-auth`. Start an existing database with the same
+login options every time: `--vault --require-auth`.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
-| `auth.enabled` | `false` | Enable authentication |
 | `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
-| `auth.require_auth` | `false` | Require auth for all operations |
 | `auth.login.*` | see below | Login rate limit, source bans and account delay |
 
 Every `auth.*` key is admin-only. The login-protection keys and

@@ -5,14 +5,14 @@
 
 [package]
 name = "reddb-io-python"
-version = "1.62.24"
+version = "1.62.25"
 edition = "2021"
 description = "Native Python driver for RedDB (compiled Rust via pyo3)"
 license = "MIT"
 repository = "https://github.com/reddb-io/reddb"
 
 [lib]
-# IMPORTANT: this is the Python module name. After `pip install reddb`
+# IMPORTANT: this is the Python module name. After the install,
 # users do `import reddb`. The pymodule function in src/lib.rs MUST be
 # named `reddb` to match.
 name = "reddb"

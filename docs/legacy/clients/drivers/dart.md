@@ -2,17 +2,17 @@
 
 Pure-Dart client for RedDB. Speaks the RedWire binary protocol over TCP / TLS and the REST/HTTP transport. Works on the Dart VM (server, CLI) and Flutter (mobile, desktop, web — HTTP only on browsers since `dart:io` isn't available there).
 
-- **Package:** pub.dev: [`reddb`](https://pub.dev/packages/reddb)
+- **Package:** `reddb`, not published yet
 - **Source:** [`drivers/dart/`](https://github.com/reddb-io/reddb/tree/main/drivers/dart)
 - **Status:** Preview
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-dart pub add reddb
-# or, in pubspec.yaml:
-#   dependencies:
-#     reddb: ^1.0.0
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+dart pub add reddb --path ../reddb/drivers/dart
 ```
 
 ## Quickstart
@@ -45,13 +45,13 @@ interpolating values into SQL strings. The parameterized-query design is tracked
 import 'dart:typed_data';
 
 final rows = await db.query(
-  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS $3',
-  params: [18, 'alice', null],
+  r'SELECT * FROM users WHERE age > $1 AND name = $2 AND nick IS NULL',
+  params: [18, 'alice'],
 );
 
 final embedding = Float32List.fromList([0.12, -0.45, 0.88]);
 final hits = await db.query(
-  r'SEARCH SIMILAR $1 IN embeddings K 5',
+  r'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
   params: [embedding],
 );
 ```

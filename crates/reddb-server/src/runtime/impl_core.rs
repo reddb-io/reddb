@@ -45,8 +45,8 @@ pub(crate) use super::impl_audit_control::{
 };
 // Config/secret free helpers still called unqualified from the dispatch here.
 pub(crate) use super::impl_config_secret::{
-    insert_config_json_path, secret_sql_value_to_string, seed_storage_deploy_config,
-    show_config_json_result,
+    config_sql_value_to_json, insert_config_json_path, secret_sql_value_to_string,
+    seed_storage_deploy_config, show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
     first_column_values, query_references_outer_scope, OuterScope,
@@ -271,15 +271,46 @@ pub(super) fn query_reads_changing_state(sql: &str) -> bool {
         let begins_with = |name: &&[u8]| {
             word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name)
         };
-        // A space or a comment can stand before the parenthesis.
+        // A space, also one that is not ASCII, or a comment can stand before
+        // the parenthesis.
         if NAMES.iter().any(begins_with)
             || (CALLS.iter().any(|name| word.eq_ignore_ascii_case(name))
-                && matches!(after.trim_ascii_start().first(), Some(b'(' | b'/' | b'-')))
+                && matches!(
+                    after.trim_ascii_start().first(),
+                    Some(b'(' | b'/' | b'-' | 0x0b | 0x80..)
+                ))
         {
             return true;
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn calls_that_read_changing_state_are_found_behind_any_space() {
+    for name in ["KV", "kv", "Now"] {
+        for space in [
+            "",
+            " \t\n ",
+            "\u{0b}",
+            "\u{2003}",
+            "\u{a0}",
+            "/* note */",
+            " -- note\n ",
+        ] {
+            let sql = format!("SELECT length({name}{space}('items', 'fresh'))");
+            assert!(query_reads_changing_state(&sql), "{sql:?}");
+        }
+    }
+    for sql in [
+        "SELECT 1",
+        "SELECT my_kv(1)",
+        "SELECT kv_id, count(*) FROM t",
+        "SELECT kv FROM t",
+    ] {
+        assert!(!query_reads_changing_state(sql), "{sql}");
+    }
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {
@@ -488,7 +519,11 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| self.execute_query_with_params_inner(query, params));
+        let result = self.with_definitions(|| {
+            self.in_statement_scope(query, |query| {
+                self.execute_query_with_params_inner(query, params)
+            })
+        });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -510,8 +545,30 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| self.execute_bound_query_expr_in_frame(query, expr));
+        let result = self.with_definitions(|| {
+            self.in_statement_scope(query, |query| {
+                self.execute_bound_query_expr_in_frame(query, expr)
+            })
+        });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
+    }
+
+    /// Run a statement in the scope that its `WITHIN` prefix names, for this
+    /// call only. `run` gets the statement without the prefix.
+    fn in_statement_scope<T>(
+        &self,
+        query: &str,
+        run: impl FnOnce(&str) -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        match crate::runtime::within_clause::try_strip_within_prefix(query) {
+            Ok(Some((scope, inner))) => {
+                self.check_scope_override_privilege(&scope)?;
+                let _scope_guard = ScopeOverrideGuard::install(scope);
+                self.in_statement_scope(inner, run)
+            }
+            Ok(None) => run(query),
+            Err(message) => Err(RedDBError::Query(message)),
+        }
     }
 
     fn finish_query_lifecycle(
@@ -1575,6 +1632,7 @@ impl RedDBRuntime {
                     )));
                 }
                 super::impl_login_protection::validate_config_key_shape(key)?;
+                let json_val = config_sql_value_to_json(value)?;
                 // ADR-0068 §5 clean break: reject the removed AI config keys
                 // (old `default.*` provider/model and per-alias base_url shape)
                 // with a didactic error naming the replacement key.
@@ -1668,19 +1726,14 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
-                        let json_val = match value {
-                            Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
-                            Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
-                            Value::Float(n) => crate::serde_json::Value::Number(*n),
-                            Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
-                            _ => crate::serde_json::Value::String(value.to_string()),
-                        };
                         self.change_setting(key, &json_val)?;
                         update_current_config_value(key, value.clone());
                         if login_settings {
                             self.reload_login_settings();
                         }
+                        let note = self.backup_settings_written(std::iter::once(key.as_str()));
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
@@ -1717,7 +1770,10 @@ impl RedDBRuntime {
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
-                            &format!("config set: {key}"),
+                            &match note {
+                                Some(note) => format!("config set: {key}; {note}"),
+                                None => format!("config set: {key}"),
+                            },
                             "set",
                         ))
                     }
@@ -2197,11 +2253,8 @@ impl RedDBRuntime {
                                 self.finalize_pending_kv_watch_events(conn_id);
                                 self.finalize_pending_queue_wakes(conn_id);
                                 self.release_pending_claim_locks(conn_id);
-                                self.recover_transactional_replication().map_err(|error| {
-                                    RedDBError::Internal(format!(
-                                        "commit is locally durable; replication publication is pending: {error}"
-                                    ))
-                                })?;
+                                self.recover_transactional_replication()
+                                    .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 if had_writes {
                                     let pace_scope =
@@ -2894,36 +2947,10 @@ impl RedDBRuntime {
                     "drop_foreign_table",
                 ))
             }
-            // COPY table FROM 'path' (Phase 1.5 PG parity).
-            //
-            // Stream CSV rows through the shared `CsvImporter`. The collection
-            // is auto-created on first insert (via `insert_auto`-style path);
-            // VACUUM/ANALYZE afterwards is up to the caller.
-            QueryExpr::CopyFrom(ref q) => {
-                use crate::storage::import::{CsvConfig, CsvImporter};
-                self.check_copy_from_privilege(&q.table)?;
-                confine_copy_from_path(&q.path)?;
-                let store = self.inner.db.snapshot().store();
-                let cfg = CsvConfig {
-                    collection: q.table.clone(),
-                    has_header: q.has_header,
-                    delimiter: q.delimiter.map(|c| c as u8).unwrap_or(b','),
-                    ..CsvConfig::default()
-                };
-                let importer = CsvImporter::new(cfg);
-                let stats = importer
-                    .import_file(&q.path, store.as_ref())
-                    .map_err(|e| RedDBError::Internal(format!("COPY failed: {e}")))?;
-                // Tables are written → invalidate cached plans / result cache.
-                self.note_table_write(&q.table);
-                Ok(RuntimeQueryResult::ok_message(
-                    query.to_string(),
-                    &format!(
-                        "COPY imported {} rows into {} ({} errors skipped, {}ms)",
-                        stats.records_imported, q.table, stats.errors_skipped, stats.duration_ms
-                    ),
-                    "copy_from",
-                ))
+            QueryExpr::CopyFrom(ref copy) => {
+                self.check_copy_from_privilege(&copy.table)?;
+                confine_copy_from_path(&copy.path)?;
+                self.execute_copy_from(query, copy)
             }
             // Maintenance commands (Phase 1.2 PG parity).
             //
@@ -3336,14 +3363,17 @@ impl RedDBRuntime {
             }
         }
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(actual_model) = snapshot
-            .collections
-            .iter()
-            .find(|collection| collection.name == name)
-            .map(|collection| collection.declared_model.unwrap_or(collection.model))
-        else {
+        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
             return Ok(());
         };
+        let mut actual_model = found.declared_model.unwrap_or(found.model);
+        if found.declared_model.is_none() && actual_model != expected_model {
+            // Another client may just be creating it.
+            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
+                actual_model = contract.declared_model;
+            }
+        }
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
 

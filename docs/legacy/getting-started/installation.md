@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | ba
 Install a specific version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v0.1.2
+curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v1.62.25
 ```
 
 Install the prerelease channel:
@@ -287,7 +287,7 @@ sudo ./scripts/install-systemd-service.sh \
   --binary /usr/local/bin/red \
   --grpc \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:55055
+  --bind 127.0.0.1:55055
 ```
 
 ## Next step

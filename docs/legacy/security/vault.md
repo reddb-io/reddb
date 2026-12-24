@@ -256,9 +256,7 @@ current.
 | `RED_ADMIN_TOKEN`     | `RED_ADMIN_TOKEN_FILE`      | Token used by `/admin/*` endpoints                 |
 | `RED_S3_ACCESS_KEY`   | `RED_S3_ACCESS_KEY_FILE`    | S3 backend creds                                   |
 | `RED_S3_SECRET_KEY`   | `RED_S3_SECRET_KEY_FILE`    | S3 backend creds                                   |
-| `RED_TURSO_TOKEN`     | `RED_TURSO_TOKEN_FILE`      | Turso backend token                                |
-| `RED_D1_TOKEN`        | `RED_D1_TOKEN_FILE`         | Cloudflare D1 backend token                        |
-| `RED_BACKEND_HTTP_AUTH` | `RED_BACKEND_HTTP_AUTH_FILE` | Generic HTTP backend bearer                     |
+| `RED_HTTP_BACKEND_AUTH_HEADER` | `RED_HTTP_BACKEND_AUTH_HEADER_FILE` | `Authorization` header for the generic HTTP backend |
 
 Setting an inline variable and its `*_FILE` companion at the same time is
 invalid. Pick one form per secret. The boot sequence reads the file once, places the
@@ -270,18 +268,24 @@ For first boot, select presets with `REDDB_BOOTSTRAP_PRESET` (`simple`,
 `production`, `regulated`, or `cloud`). The legacy `REDDB_PRESET` name is
 still accepted when `REDDB_BOOTSTRAP_PRESET` is unset. `production` and
 `cloud` enable auth, require-auth, and vault unless `REDDB_NO_AUTH=true`
-or `--no-auth` is present.
+or `--no-auth` is present. `regulated` doesn't turn on the login: add
+`--vault --require-auth` and [create the first administrator](../deployment/first-boot.md#bootstrap-presets).
 
-### Rotation without restart (`SIGHUP`)
+Start an existing database with the same login options every time:
+`--vault --require-auth`.
 
-Sending `SIGHUP` to the running process re-reads every `*_FILE`
-companion in place. Used for token rotation without a pod roll:
+### Rotation without restart
+
+With `RED_ADMIN_TOKEN_FILE`, a new admin token works as soon as the file has it.
+Replace the file in one step:
 
 ```bash
 # Rotate the admin token
-echo "$NEW_TOKEN" > /run/secrets/admin-token
-kill -HUP $(pgrep red)
+printf '%s' "$NEW_TOKEN" > /run/secrets/admin-token.new
+mv /run/secrets/admin-token.new /run/secrets/admin-token
 ```
+
+The other secrets need a restart. `SIGHUP` doesn't load them.
 
 The certificate itself is **not** hot-reloadable — it sealed the vault
 when the process opened it, and changing it after the fact would
@@ -291,38 +295,25 @@ new cert with the same salt cannot exist by construction).
 
 ---
 
-## 6. Secret KV (`red.secret.*`)
+## 6. Secrets
 
-The vault exposes a key-value store for arbitrary application secrets.
-Keys must use the `red.secret.*` prefix; the parser routes them to the
-encrypted store rather than the plaintext `red.config` collection.
-
-```bash
-# Set a secret (over HTTP — same auth rules as any admin call)
-curl -X POST http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx' \
-  -H 'content-type: application/json' \
-  -d '{"value": "sk_live_..."}'
-
-# Read it back
-curl http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-
-# Delete it
-curl -X DELETE http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-```
+The vault stores secrets under a path. Choose your own path for the secrets of your
+application:
 
 ```sql
--- Or from SQL
-SET SECRET red.secret.stripe.api_key = 'sk_live_...';
-SHOW SECRETS red.secret.stripe;
+SET SECRET stripe.api_key = 'sk_live_...';
+SHOW SECRETS stripe;               -- shows the path, and *** as the value
+DELETE SECRET stripe.api_key;
 ```
+
+Paths that start with `red.secret.` belong to RedDB, for example the keys of AI providers.
+`SHOW SECRETS` doesn't list them.
 
 | Key prefix              | Purpose                                              | Access in sealed mode |
 |:------------------------|:-----------------------------------------------------|:----------------------|
 | `red.secret.aes_key`    | 32-byte AES-256 key used by `Value::Secret` columns; auto-generated on first boot | unreadable |
-| `red.secret.<your.app>.*` | Application-defined secrets (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
+| `red.secret.ai.providers.*` | Keys of AI providers | unreadable |
+| your own path, such as `stripe.api_key` | Secrets of your application (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
 | `red.config` collection with bare content keys such as `ai.*` | Plaintext, non-sensitive configuration | always readable |
 
 ### Locking down secrets by path with policies
@@ -395,21 +386,22 @@ CREATE TABLE accounts (
   password   Password           -- argon2id hash, never decrypted
 );
 
-INSERT INTO accounts VALUES (1, 'a@b.com', 'sk_live_xxx', 'hunter2');
+INSERT INTO accounts (id, email, api_token, password)
+VALUES (1, 'a@b.com', SECRET('sk_live_xxx'), PASSWORD('hunter2'));
 
--- Sealed vault: column rendered as ***
+-- Both columns are always masked
 SELECT api_token, password FROM accounts;
 -- => ('***', '***')
 
--- Unsealed vault: api_token decrypts on the fly; password stays masked
-SELECT api_token, VERIFY_PASSWORD(password, 'hunter2') AS ok
+-- Check a password
+SELECT VERIFY_PASSWORD(password, 'hunter2') AS ok
 FROM accounts WHERE id = 1;
--- => ('sk_live_xxx', true)
+-- => true
 ```
 
 | Column type | At-rest representation       | SELECT (sealed) | SELECT (unsealed) |
 |:------------|:-----------------------------|:----------------|:------------------|
-| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | plaintext         |
+| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | `***`             |
 | `Password`  | Argon2id(plaintext) hash     | `***`           | `***` — use `VERIFY_PASSWORD()` to compare |
 
 ### Behaviour when the vault is sealed
@@ -431,58 +423,17 @@ certificate, or use a `production`/`cloud` bootstrap preset.
 
 ## 7. Docker deploy
 
-The production-secure pattern uses Docker secrets + a tmpfs mount + the
-binary's supported `*_FILE` variables. This avoids every common
-secret-leakage anti-pattern.
+Mount the certificate as a Docker secret and pass only its path, with
+`REDDB_CERTIFICATE_FILE`. The certificate is then never part of the image or of
+`docker inspect`.
 
-### docker-compose.vault.yml
+The file `examples/docker-compose.vault.yml` does this. Follow
+[the steps in the Docker guide](../getting-started/docker.md#2-production-secure-vault--docker-secrets).
 
-```yaml
-# examples/docker-compose.vault.yml
-services:
-  reddb:
-    image: ghcr.io/reddb-io/reddb:latest
-    ports:
-      - "5000:5000"
-      - "5050:5050"
-    volumes:
-      - reddb-data:/data
-    environment:
-      # Point at the secret file, NOT the secret value
-      REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-      RED_ADMIN_TOKEN_FILE: /run/secrets/reddb_admin_token
-    secrets:
-      - reddb_certificate
-      - reddb_admin_token
-    command:
-      - server
-      - --path=/data/data.rdb
-      - --auth
-      - --require-auth
-      - --vault
-      - --http-bind=0.0.0.0:5000
-      - --wire-bind=0.0.0.0:5050
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "red", "doctor", "--bind", "127.0.0.1:5000"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-secrets:
-  reddb_certificate:
-    file: ./secrets/reddb_certificate.txt    # mode 0400, owned by you
-  reddb_admin_token:
-    file: ./secrets/reddb_admin_token.txt
-
-volumes:
-  reddb-data:
-```
-
-The Docker daemon mounts each secret at `/run/secrets/<name>` on a
-**tmpfs** (RAM-backed) filesystem with mode `0400`, owner `root`. The
-file is never written to the container layer, never appears in image
-history, and is unmounted on container stop.
+- **With Docker Compose,** the secret is the file on your computer, with the owner and the
+  rights that it has there. The container runs as user `65532` and must be able to read it.
+- **With Docker Swarm,** the secret comes from `docker secret create`, and Swarm mounts it
+  from memory.
 
 ### Anti-patterns (do not do these)
 
@@ -501,9 +452,9 @@ history, and is unmounted on container stop.
 
 | Pattern                                                   | Why it's safe                                     |
 |:----------------------------------------------------------|:--------------------------------------------------|
-| Docker secret + tmpfs + `*_FILE` env var                  | Cert never hits disk in the container, never appears in `docker inspect`. |
+| Docker secret + `*_FILE` env var                          | Cert is never part of the image or of `docker inspect`. |
 | K8s Secret + `secretKeyRef` env var                       | Cert injected by the kubelet at pod start; etcd-encrypted at rest if cluster is configured. |
-| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus rotation via SIGHUP without a pod roll. |
+| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus a new admin token without a pod roll. |
 | Cloud-provider secret manager + workload identity         | Cert never touches your manifests; the SDK fetches it at runtime over an authenticated channel. |
 | Vault Agent Injector (HashiCorp Vault)                    | Same as above; PKI rotation handled by Vault itself. |
 
@@ -544,6 +495,12 @@ secret never appears in `docker history`.
 
 ## 9. Kubernetes
 
+For a complete setup, use the
+[standalone example](../../../examples/kubernetes/standalone/README.md). It creates the
+administrator at the first start and keeps the vault passphrase in a Secret. For a vault with
+a certificate, follow the steps at the top of
+[reddb.yaml](../../../examples/kubernetes/reddb.yaml).
+
 ### Plain Secret + envFrom
 
 ```yaml
@@ -555,62 +512,21 @@ type: Opaque
 stringData:
   REDDB_CERTIFICATE: "4b7d1e2c3f5a6b8d9e1f2a3c5b7d9e1f2a3c5b7d9e1f2a3c5b7d9e1f2a3c5b7d"
   RED_ADMIN_TOKEN: "rdb_k_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: reddb
-spec:
-  serviceName: reddb
-  replicas: 1
-  selector:
-    matchLabels: { app: reddb }
-  template:
-    metadata:
-      labels: { app: reddb }
-    spec:
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
-        seccompProfile: { type: RuntimeDefault }
-      containers:
-      - name: reddb
-        image: ghcr.io/reddb-io/reddb:latest
-        args:
-          - server
-          - --path=/data/data.rdb
-          - --auth
-          - --require-auth
-          - --vault
-          - --http-bind=0.0.0.0:5000
-        envFrom:
-          - secretRef:
-              name: reddb-vault
-        ports:
-          - { name: http, containerPort: 5000 }
-          - { name: wire, containerPort: 5050 }
-        volumeMounts:
-          - { name: data, mountPath: /data }
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities: { drop: ["ALL"] }
-        livenessProbe:
-          httpGet: { path: /health, port: http }
-          initialDelaySeconds: 15
-        readinessProbe:
-          httpGet: { path: /health, port: http }
-          initialDelaySeconds: 5
-  volumeClaimTemplates:
-    - metadata: { name: data }
-      spec:
-        accessModes: ["ReadWriteOnce"]
-        resources: { requests: { storage: 10Gi } }
 ```
 
-### Projected volume + `*_FILE` (preferred — supports SIGHUP rotation)
+In the pod template of the StatefulSet:
+
+```yaml
+spec:
+  containers:
+  - name: reddb
+    image: ghcr.io/reddb-io/reddb:latest
+    envFrom:
+      - secretRef:
+          name: reddb-vault
+```
+
+### Projected volume + `*_FILE` (preferred)
 
 ```yaml
 spec:
@@ -639,8 +555,8 @@ spec:
 ```
 
 When the Secret is updated, the kubelet rewrites the projected files
-within ~60 seconds. A `SIGHUP` to the process picks up the new admin
-token without a pod restart. The certificate cannot rotate this way —
+within ~60 seconds. The server then uses the new admin token, without a
+pod restart. The certificate cannot rotate this way —
 it requires a full restart (see [section 12](#12-operational-hygiene)).
 
 ### Helm chart knobs
@@ -707,8 +623,7 @@ you get rotation in minutes without code changes.
 
 The pattern is consistent across providers: store the cert in the
 managed secret service, wire it into the workload through whatever
-mechanism the platform offers, and use `*_FILE` whenever possible to
-support SIGHUP rotation.
+mechanism the platform offers, and use `*_FILE` whenever possible.
 
 ### AWS Secrets Manager
 
@@ -740,7 +655,7 @@ support SIGHUP rotation.
       }
     ],
     "command": [
-      "server", "--path=/data/data.rdb", "--vault",
+      "server", "--path=/data/data.rdb", "--vault", "--require-auth",
       "--http-bind=0.0.0.0:5000"
     ]
   }]
@@ -761,7 +676,7 @@ build:
   build: []
   post-build: []
 run:
-  command: server --path /data/data.rdb --vault --http-bind 0.0.0.0:5000
+  command: server --path /data/data.rdb --vault --require-auth --http-bind 0.0.0.0:5000
   network:
     port: 5000
   env:
@@ -805,13 +720,13 @@ gcloud run deploy reddb \
   --service-account=reddb-runtime@PROJECT.iam.gserviceaccount.com \
   --update-secrets=REDDB_CERTIFICATE=reddb-certificate:latest \
   --command=server \
-  --args=--path=/data/data.rdb,--vault,--http-bind=0.0.0.0:5000
+  --args=--path=/data/data.rdb,--vault,--require-auth,--http-bind=0.0.0.0:5000
 ```
 
 The runtime service account needs `roles/secretmanager.secretAccessor`.
 Cloud Run mounts secrets as env vars by default; mount them as files
 with `--update-secrets=/etc/reddb/cert=reddb-certificate:latest` and
-set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert` to enable SIGHUP rotation.
+set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert`.
 
 #### GKE (Workload Identity + Secret Manager CSI driver)
 
@@ -925,8 +840,8 @@ spec:
 ```
 
 The Vault Agent sidecar renders the secret to `/vault/secrets/certificate`
-and re-renders on rotation, which combined with SIGHUP gives you fully
-automatic short-lived secrets.
+and writes it again on rotation. The server reads the certificate only at the
+start.
 
 #### Nomad
 
@@ -937,14 +852,13 @@ job "reddb" {
       driver = "docker"
       config {
         image = "ghcr.io/reddb-io/reddb:latest"
-        args  = ["server", "--path", "/data/data.rdb", "--vault",
+        args  = ["server", "--path", "/data/data.rdb", "--vault", "--require-auth",
                  "--http-bind", "0.0.0.0:5000"]
       }
       template {
         data        = "{{ with secret \"secret/data/reddb/certificate\" }}{{ .Data.data.value }}{{ end }}"
         destination = "secrets/certificate"
-        change_mode = "signal"
-        change_signal = "SIGHUP"
+        change_mode = "noop"
       }
       env {
         REDDB_CERTIFICATE_FILE = "${NOMAD_SECRETS_DIR}/certificate"
@@ -962,7 +876,7 @@ fly secrets set REDDB_CERTIFICATE=4b7d1e2c... -a my-reddb
 
 # fly.toml
 [env]
-  RED_HTTP_BIND_ADDR = "0.0.0.0:5000"
+  REDDB_HTTP_BIND_ADDR = "0.0.0.0:5000"
 
 [[mounts]]
   source = "reddb_data"
@@ -979,7 +893,7 @@ doppler secrets set REDDB_CERTIFICATE="4b7d1e2c..." \
   --project reddb --config prd
 
 # In your container's entrypoint:
-doppler run -- red server --path /data/data.rdb --vault \
+doppler run -- red server --path /data/data.rdb --vault --require-auth \
                           --http-bind 0.0.0.0:5000
 ```
 
@@ -1000,8 +914,8 @@ allows; do not drop below tier 4 in production.
 | Rank | Pattern                                                            | Leak vectors                          | Rotation cost |
 |:-----|:-------------------------------------------------------------------|:--------------------------------------|:--------------|
 | 1    | Cloud KMS / Secret Manager fetched at runtime via workload identity, no env var ever set | Cloud audit log + IAM only; cert never touches your manifests, CI, or container image | Minutes (rotate in cloud, app re-fetches) |
-| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + SIGHUP) |
-| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs, no SIGHUP rotation | Hours (pod restart) |
+| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + restart) |
+| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs | Hours (pod restart) |
 | 4    | Env var on operator shell (`docker run -e CERT=...`)               | `ps aux`, daemon log, shell history       | Hours (manual restart) |
 | 5    | ❌ Anything baked into the image (`ENV`, `ARG`, `COPY cert`)        | Image registry, image layer history, anyone with `docker pull` | Image rebuild + redeploy |
 
@@ -1032,7 +946,7 @@ generated:
 A database keeps its certificate for life. To get a new one, create a new
 database and move the rows. Table definitions, indexes, tenancy, masks, policies,
 settings, users, API keys and secrets don't move with them. Neither do graph properties and
-connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
+connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#what-the-export-leaves-out).
 
 Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
 miss rows.
@@ -1168,9 +1082,9 @@ next one to be issued.
 ## 14. Cross-references
 
 - [Encryption at Rest](./encryption.md) — pager-level encryption status, infrastructure-level recommendations (LUKS, KMS, bucket encryption).
-- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags, mTLS, OAuth/JWT.
+- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags and client certificates.
 - [Auth & Security Overview](./overview.md) — RBAC, RLS, multi-tenancy.
-- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM, OAuth, HMAC, mTLS.
+- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM.
 - [Multi-Tenancy](./multi-tenancy.md) — `SET TENANT`, `TENANT BY (col)`, auto-RLS.
 - [Secret Inventory & Operations](../operations/secrets.md) — every secret in the stack, rotation matrix, incident response.
 - [Docker Quickstart & Production](../getting-started/docker.md) — copy-pasteable Docker patterns.

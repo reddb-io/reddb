@@ -41,7 +41,7 @@ features:
    re-uploads of the same key with different content fail loudly
    instead of overwriting silently.
 
-`AtomicRemoteBackend` (`src/storage/backends/atomic.rs`) is the
+`AtomicRemoteBackend` (`crates/reddb-server/src/storage/backend/mod.rs`) is the
 shared trait surface. Backends that don't implement CAS still work
 for plain backup/restore but cannot enforce the writer lease — set
 `RED_LEASE_REQUIRED=false` (or omit it) and accept that the

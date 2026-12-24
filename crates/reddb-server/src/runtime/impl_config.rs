@@ -115,6 +115,14 @@ impl RedDBRuntime {
                 value,
                 ..
             } if is_red_config_collection(collection) => {
+                // The parser keeps the single quotes of `'app.color'`, so that
+                // key would be a new one that no setting reads.
+                if key.contains('\'') {
+                    let name = key.trim_matches('\'');
+                    return Err(RedDBError::Query(format!(
+                        "invalid config key {key}: write it without single quotes, for example `SET CONFIG {name} = ...`"
+                    )));
+                }
                 self.authorize_keyed_red_config_write(key)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 Some(key.as_str())
@@ -1022,9 +1030,11 @@ impl RedDBRuntime {
     pub(crate) fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
-            store
-                .create_collection(collection)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                &self.inner.db.snapshot(),
+                collection,
+                CollectionModel::CONFIG,
+            )?;
         }
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(

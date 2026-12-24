@@ -696,7 +696,8 @@ pub(super) fn stage_head(
 }
 
 pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) -> RedDBResult<()> {
-    let snapshot = runtime.snapshot_manager().fresh_read_snapshot();
+    // Without the numbers reserved for later inserts: those are no transactions.
+    let snapshot = runtime.snapshot_manager().fresh_snapshot_of_active();
     if !snapshot.in_progress.is_empty() {
         return Err(RedDBError::InvalidOperation(
             "finish active transactions before moving branch history".into(),
@@ -850,6 +851,13 @@ impl RedDBRuntime {
             }
         }
         Ok(Some(Arc::new(view)))
+    }
+
+    pub(crate) fn vcs_on_default_branch(&self) -> RedDBResult<bool> {
+        let store = self.db().store();
+        let connection = super::super::request_connection::lasting_connection_id();
+        Ok(load_workset(&store, connection)?
+            .is_none_or(|(branch, _)| branch == vc::DEFAULT_BRANCH_REF))
     }
 
     pub(crate) fn vcs_writer_epoch(&self, collection: &str) -> RedDBResult<Option<u64>> {

@@ -4,6 +4,40 @@
 //! directory refactor (parent re-exports the whole module).
 use super::*;
 
+/// Takes the rows of a join, one at a time and in the order of the join.
+pub(crate) trait JoinOutput {
+    /// About so many rows are coming.
+    fn reserve(&mut self, _rows: usize) {}
+    /// A bounded sort may already have enough strictly better matches.
+    fn can_skip_pair(&self, _left: &UnifiedRecord, _right: &UnifiedRecord) -> bool {
+        false
+    }
+    fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()>;
+}
+
+fn push_pair(
+    rows: &mut dyn JoinOutput,
+    merger: &mut JoinRecordMerger<'_>,
+    left: &UnifiedRecord,
+    right: &UnifiedRecord,
+) -> RedDBResult<()> {
+    if rows.can_skip_pair(left, right) {
+        return Ok(());
+    }
+    rows.push(merger.merge(Some(left), Some(right)))
+}
+
+impl JoinOutput for Vec<UnifiedRecord> {
+    fn reserve(&mut self, rows: usize) {
+        Vec::reserve(self, rows);
+    }
+
+    fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()> {
+        Vec::push(self, record);
+        Ok(())
+    }
+}
+
 /// Emit the Cartesian product of two record sets as a flat Vec of
 /// merged records. Shared by every runtime join loop — CROSS JOIN
 /// has no predicate, so the loop contents are identical regardless
@@ -13,12 +47,11 @@ fn cross_join_records(
     right_records: &[UnifiedRecord],
     left_query: &TableQuery,
     right_alias_or_name: Option<&str>,
-) -> RedDBResult<Vec<UnifiedRecord>> {
-    let mut records = if crate::runtime::function_budget::active() {
-        Vec::new()
-    } else {
-        Vec::with_capacity(left_records.len() * right_records.len())
-    };
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
+    if !crate::runtime::function_budget::active() {
+        records.reserve(left_records.len() * right_records.len());
+    }
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         for right_record in right_records {
@@ -28,10 +61,10 @@ fn cross_join_records(
                 Some(right_record),
                 left_query,
                 right_alias_or_name,
-            ));
+            ))?;
         }
     }
-    Ok(records)
+    Ok(())
 }
 
 pub(crate) fn execute_runtime_nested_loop_join(
@@ -45,13 +78,15 @@ pub(crate) fn execute_runtime_nested_loop_join(
     right_table_alias: Option<&str>,
     right_join_field: &FieldRef,
     join_type: JoinType,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     if matches!(join_type, JoinType::Cross) {
         return cross_join_records(
             left_records,
             right_records,
             left_query,
             right_table_alias.or(right_table_name),
+            records,
         );
     }
 
@@ -92,7 +127,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
     let every_index: Vec<usize> = (0..right_records.len()).collect();
 
     let mut matched_right = vec![false; right_records.len()];
-    let mut records = Vec::new();
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
@@ -130,7 +164,7 @@ pub(crate) fn execute_runtime_nested_loop_join(
                     Some(right_record),
                     left_query,
                     right_table_alias.or(right_table_name),
-                ));
+                ))?;
             }
         }
 
@@ -140,7 +174,7 @@ pub(crate) fn execute_runtime_nested_loop_join(
                 None,
                 left_query,
                 right_table_alias.or(right_table_name),
-            ));
+            ))?;
         }
     }
 
@@ -153,12 +187,12 @@ pub(crate) fn execute_runtime_nested_loop_join(
                     Some(right_record),
                     left_query,
                     right_table_alias.or(right_table_name),
-                ));
+                ))?;
             }
         }
     }
 
-    Ok(records)
+    Ok(())
 }
 
 /// Sentinel for empty chain in flat linked-list hash join buckets.
@@ -206,13 +240,15 @@ pub(crate) fn execute_runtime_hash_join(
     right_table_alias: Option<&str>,
     right_join_field: &FieldRef,
     join_type: JoinType,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     if matches!(join_type, JoinType::Cross) {
         return cross_join_records(
             left_records,
             right_records,
             left_query,
             right_table_alias.or(right_table_name),
+            records,
         );
     }
 
@@ -271,6 +307,7 @@ pub(crate) fn execute_runtime_hash_join(
             join_type,
             hasher,
             &mut merger,
+            records,
         );
     }
 
@@ -312,7 +349,7 @@ pub(crate) fn execute_runtime_hash_join(
     } else {
         Vec::new()
     };
-    let mut records = Vec::with_capacity(left_records.len());
+    records.reserve(left_records.len());
 
     use std::fmt::Write;
     let mut key = String::new();
@@ -339,13 +376,13 @@ pub(crate) fn execute_runtime_hash_join(
                 if need_matched_right {
                     matched_right[idx] = true;
                 }
-                records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
+                records.push(merger.merge(Some(left_record), Some(&right_records[idx])))?;
                 cur = next[idx];
             }
         }
 
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
-            records.push(merger.merge(Some(left_record), None));
+            records.push(merger.merge(Some(left_record), None))?;
         }
     }
 
@@ -353,12 +390,12 @@ pub(crate) fn execute_runtime_hash_join(
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
             if !matched {
-                records.push(merger.merge(None, Some(right_record)));
+                records.push(merger.merge(None, Some(right_record)))?;
             }
         }
     }
 
-    Ok(records)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,7 +412,8 @@ fn execute_int_hash_join(
     join_type: JoinType,
     hasher: crate::runtime::fast_hash::SeededFastBuildHasher,
     merger: &mut JoinRecordMerger<'_>,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
     let mut matched_right = if need_matched_right {
         vec![false; right_records.len()]
@@ -504,7 +542,7 @@ fn execute_int_hash_join(
         pairs.sort_unstable();
 
         let track_left = !left_matched.is_empty();
-        let mut records = Vec::with_capacity(pairs.len());
+        records.reserve(pairs.len());
         if track_left {
             for &(l_idx, r_idx) in &pairs {
                 left_matched[l_idx as usize] = true;
@@ -518,12 +556,12 @@ fn execute_int_hash_join(
                 let mut emitted = false;
                 while pair_cursor < pairs.len() && pairs[pair_cursor].0 == l_u32 {
                     let r_idx = pairs[pair_cursor].1 as usize;
-                    records.push(merger.merge(Some(left_record), Some(&right_records[r_idx])));
+                    records.push(merger.merge(Some(left_record), Some(&right_records[r_idx])))?;
                     emitted = true;
                     pair_cursor += 1;
                 }
                 if !emitted {
-                    records.push(merger.merge(Some(left_record), None));
+                    records.push(merger.merge(Some(left_record), None))?;
                 }
             }
         } else {
@@ -531,10 +569,12 @@ fn execute_int_hash_join(
                 if need_matched_right {
                     matched_right[r_idx as usize] = true;
                 }
-                records.push(merger.merge(
-                    Some(&left_records[l_idx as usize]),
-                    Some(&right_records[r_idx as usize]),
-                ));
+                push_pair(
+                    records,
+                    merger,
+                    &left_records[l_idx as usize],
+                    &right_records[r_idx as usize],
+                )?;
             }
         }
 
@@ -542,11 +582,11 @@ fn execute_int_hash_join(
             for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
                 crate::runtime::function_budget::charge(1)?;
                 if !matched {
-                    records.push(merger.merge(None, Some(right_record)));
+                    records.push(merger.merge(None, Some(right_record)))?;
                 }
             }
         }
-        return Ok(records);
+        return Ok(());
     }
 
     // Small/medium pure-integer path: flat FastHashMap<i64, u32> + contiguous next array.
@@ -566,14 +606,14 @@ fn execute_int_hash_join(
         }
     }
 
-    let mut records = Vec::with_capacity(left_records.len());
+    records.reserve(left_records.len());
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
         let emit_slice = |slice: &[u32],
                           matched: &mut bool,
                           matched_right: &mut [bool],
-                          records: &mut Vec<UnifiedRecord>,
+                          records: &mut dyn JoinOutput,
                           merger: &mut JoinRecordMerger<'_>|
          -> RedDBResult<()> {
             for &r_idx in slice {
@@ -583,7 +623,7 @@ fn execute_int_hash_join(
                 if need_matched_right {
                     matched_right[idx] = true;
                 }
-                records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
+                push_pair(records, merger, left_record, &right_records[idx])?;
             }
             Ok(())
         };
@@ -600,7 +640,7 @@ fn execute_int_hash_join(
                 right_missing,
                 &mut matched,
                 &mut matched_right,
-                &mut records,
+                records,
                 merger,
             )?,
             Some(v) => match v.as_ref() {
@@ -608,7 +648,7 @@ fn execute_int_hash_join(
                     right_nulls,
                     &mut matched,
                     &mut matched_right,
-                    &mut records,
+                    records,
                     merger,
                 )?,
                 Value::Text(s) => {
@@ -617,7 +657,7 @@ fn execute_int_hash_join(
                             right_missing,
                             &mut matched,
                             &mut matched_right,
-                            &mut records,
+                            records,
                             merger,
                         )?;
                     } else if s.as_ref() == "NULL" {
@@ -625,7 +665,7 @@ fn execute_int_hash_join(
                             right_nulls,
                             &mut matched,
                             &mut matched_right,
-                            &mut records,
+                            records,
                             merger,
                         )?;
                     } else if let Ok(n) = s.parse::<i64>() {
@@ -653,14 +693,14 @@ fn execute_int_hash_join(
                     if need_matched_right {
                         matched_right[idx] = true;
                     }
-                    records.push(merger.merge(Some(left_record), Some(&right_records[idx])));
+                    records.push(merger.merge(Some(left_record), Some(&right_records[idx])))?;
                     cur = next[pos];
                 }
             }
         }
 
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
-            records.push(merger.merge(Some(left_record), None));
+            records.push(merger.merge(Some(left_record), None))?;
         }
     }
 
@@ -668,12 +708,12 @@ fn execute_int_hash_join(
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
             if !matched {
-                records.push(merger.merge(None, Some(right_record)));
+                records.push(merger.merge(None, Some(right_record)))?;
             }
         }
     }
 
-    Ok(records)
+    Ok(())
 }
 
 pub(crate) fn execute_runtime_graph_lookup_join(
@@ -687,13 +727,15 @@ pub(crate) fn execute_runtime_graph_lookup_join(
     right_table_alias: Option<&str>,
     right_join_field: &FieldRef,
     join_type: JoinType,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     if matches!(join_type, JoinType::Cross) {
         return cross_join_records(
             left_records,
             right_records,
             left_query,
             right_table_alias.or(right_table_name),
+            records,
         );
     }
     let mut right_index: HashMap<RuntimeJoinKey, Vec<usize>> =
@@ -713,7 +755,6 @@ pub(crate) fn execute_runtime_graph_lookup_join(
     }
 
     let mut matched_right = vec![false; right_records.len()];
-    let mut records = Vec::new();
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
@@ -746,7 +787,7 @@ pub(crate) fn execute_runtime_graph_lookup_join(
                     Some(right_record),
                     left_query,
                     right_table_alias.or(right_table_name),
-                ));
+                ))?;
             }
         }
 
@@ -756,7 +797,7 @@ pub(crate) fn execute_runtime_graph_lookup_join(
                 None,
                 left_query,
                 right_table_alias.or(right_table_name),
-            ));
+            ))?;
         }
     }
 
@@ -769,12 +810,12 @@ pub(crate) fn execute_runtime_graph_lookup_join(
                     Some(right_record),
                     left_query,
                     right_table_alias.or(right_table_name),
-                ));
+                ))?;
             }
         }
     }
 
-    Ok(records)
+    Ok(())
 }
 
 pub(crate) fn execute_runtime_indexed_join(
@@ -788,13 +829,15 @@ pub(crate) fn execute_runtime_indexed_join(
     right_table_alias: Option<&str>,
     right_join_field: &FieldRef,
     join_type: JoinType,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     if matches!(join_type, JoinType::Cross) {
         return cross_join_records(
             left_records,
             right_records,
             left_query,
             right_table_alias.or(right_table_name),
+            records,
         );
     }
     let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
@@ -854,7 +897,7 @@ pub(crate) fn execute_runtime_indexed_join(
             Vec::new()
         };
         let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
-        let mut records = Vec::with_capacity(left_records.len());
+        records.reserve(left_records.len());
 
         for left_record in left_records {
             crate::runtime::function_budget::charge(1)?;
@@ -873,9 +916,7 @@ pub(crate) fn execute_runtime_indexed_join(
                                 if need_matched_right {
                                     matched_right[idx] = true;
                                 }
-                                records.push(
-                                    merger.merge(Some(left_record), Some(&right_records[idx])),
-                                );
+                                push_pair(records, &mut merger, left_record, &right_records[idx])?;
                                 cur = next[pos];
                             }
                         }
@@ -910,7 +951,7 @@ pub(crate) fn execute_runtime_indexed_join(
                                         }
                                         records.push(
                                             merger.merge(Some(left_record), Some(right_record)),
-                                        );
+                                        )?;
                                     }
                                     cur = next[pos];
                                 }
@@ -949,7 +990,7 @@ pub(crate) fn execute_runtime_indexed_join(
                                         }
                                         records.push(
                                             merger.merge(Some(left_record), Some(right_record)),
-                                        );
+                                        )?;
                                     }
                                     cur = next[pos];
                                 }
@@ -971,8 +1012,9 @@ pub(crate) fn execute_runtime_indexed_join(
                                     if need_matched_right {
                                         matched_right[idx] = true;
                                     }
-                                    records
-                                        .push(merger.merge(Some(left_record), Some(right_record)));
+                                    records.push(
+                                        merger.merge(Some(left_record), Some(right_record)),
+                                    )?;
                                 }
                             }
                         }
@@ -981,7 +1023,7 @@ pub(crate) fn execute_runtime_indexed_join(
             }
 
             if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
-                records.push(merger.merge(Some(left_record), None));
+                records.push(merger.merge(Some(left_record), None))?;
             }
         }
 
@@ -989,12 +1031,12 @@ pub(crate) fn execute_runtime_indexed_join(
             for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
                 crate::runtime::function_budget::charge(1)?;
                 if !matched {
-                    records.push(merger.merge(None, Some(right_record)));
+                    records.push(merger.merge(None, Some(right_record)))?;
                 }
             }
         }
 
-        return Ok(records);
+        return Ok(());
     }
 
     let mut index = match right_records.first().and_then(|r| right_column.value(r)) {
@@ -1044,7 +1086,7 @@ pub(crate) fn execute_runtime_indexed_join(
         Vec::new()
     };
     let mut merger = JoinRecordMerger::new(left_query, right_table_alias.or(right_table_name));
-    let mut records = Vec::with_capacity(left_records.len());
+    records.reserve(left_records.len());
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
@@ -1092,12 +1134,12 @@ pub(crate) fn execute_runtime_indexed_join(
                 if need_matched_right {
                     matched_right[index] = true;
                 }
-                records.push(merger.merge(Some(left_record), Some(right_record)));
+                records.push(merger.merge(Some(left_record), Some(right_record)))?;
             }
         }
 
         if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
-            records.push(merger.merge(Some(left_record), None));
+            records.push(merger.merge(Some(left_record), None))?;
         }
     }
 
@@ -1105,12 +1147,12 @@ pub(crate) fn execute_runtime_indexed_join(
         for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
             crate::runtime::function_budget::charge(1)?;
             if !matched {
-                records.push(merger.merge(None, Some(right_record)));
+                records.push(merger.merge(None, Some(right_record)))?;
             }
         }
     }
 
-    Ok(records)
+    Ok(())
 }
 
 /// Direct column hits follow the same qualified-before-bare precedence as field resolution.
@@ -1343,7 +1385,8 @@ pub(crate) fn execute_runtime_full_scan_join(
     right_table_alias: Option<&str>,
     right_join_field: &FieldRef,
     join_type: JoinType,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
     execute_runtime_nested_loop_join(
         left_query,
         left_records,
@@ -1355,6 +1398,7 @@ pub(crate) fn execute_runtime_full_scan_join(
         right_table_alias,
         right_join_field,
         join_type,
+        records,
     )
 }
 

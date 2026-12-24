@@ -2,6 +2,7 @@ use crate::ast::{
     BinOp, CompareOp, DeleteQuery, Expr, FieldRef, Filter, GraphQuery, InsertQuery, JoinQuery,
     PathQuery, Projection, SelectItem, Span, TableQuery, UnaryOp, UpdateQuery, VectorQuery,
 };
+use crate::projection_literal::{decode_projection_literal, projection_of, typed_literal};
 use reddb_types::types::{DataType, Value};
 use reddb_types::vector_metadata::MetadataFilter;
 
@@ -601,12 +602,22 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                     }
                 }
             }
-            if matches!(name.as_str(), "__SECRET_LITERAL" | "__TYPED_LITERAL") {
+            if let Some(value) = typed_literal(projection) {
+                return Some((Expr::lit(value.clone()), alias));
+            }
+            if name == "__TYPED_LITERAL" {
+                return None;
+            }
+            if name == "__SECRET_LITERAL" {
                 let [Projection::Expression(filter, None)] = args.as_slice() else {
                     return None;
                 };
                 let Filter::CompareExpr {
-                    lhs: lhs @ Expr::Literal { value, .. },
+                    lhs:
+                        lhs @ Expr::Literal {
+                            value: Value::Secret(_),
+                            ..
+                        },
                     op: CompareOp::Eq,
                     rhs:
                         Expr::Literal {
@@ -617,19 +628,16 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                 else {
                     return None;
                 };
-                return match (name.as_str(), value) {
-                    ("__SECRET_LITERAL", Value::Secret(_))
-                    | (
-                        "__TYPED_LITERAL",
-                        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_),
-                    ) => Some((lhs.clone(), alias)),
-                    _ => None,
-                };
+                return Some((lhs.clone(), alias));
             }
-            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+            if let ("DIV" | "||", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
                 return Some((
                     Expr::binop(
-                        BinOp::Div,
+                        if name == "DIV" {
+                            BinOp::Div
+                        } else {
+                            BinOp::Concat
+                        },
                         projection_to_expr(lhs)?.0,
                         projection_to_expr(rhs)?.0,
                     ),
@@ -687,7 +695,7 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
 }
 
 fn projection_column_to_expr(column: &str) -> Expr {
-    if let Some(value) = projection_literal_value(column) {
+    if let Some(value) = decode_projection_literal(column) {
         return Expr::Literal {
             value,
             span: Span::synthetic(),
@@ -701,20 +709,6 @@ fn projection_column_to_expr(column: &str) -> Expr {
         },
         span: Span::synthetic(),
     }
-}
-
-fn projection_literal_value(column: &str) -> Option<Value> {
-    let literal = column.strip_prefix("LIT:")?;
-    if literal.is_empty() {
-        return Some(Value::Null);
-    }
-    if let Ok(value) = literal.parse::<i64>() {
-        return Some(Value::Integer(value));
-    }
-    if let Ok(value) = literal.parse::<f64>() {
-        return Some(Value::Float(value));
-    }
-    Some(Value::text(literal.to_string()))
 }
 
 pub fn projection_to_select_item(projection: &Projection) -> Option<SelectItem> {
@@ -1120,26 +1114,17 @@ pub fn filter_to_expr(filter: &Filter) -> Expr {
 
 pub fn projection_from_literal(value: &Value) -> Option<Projection> {
     match value {
-        Value::Integer(n) => Some(Projection::Column(format!("LIT:{n}"))),
-        Value::Text(s) => Some(Projection::Column(format!("LIT:{s}"))),
         // Scalar subqueries return typed encrypted values. Carry the literal
         // in the existing expression payload instead of rendering it as text.
         Value::Secret(_) => Some(Projection::Function(
             "__SECRET_LITERAL".into(),
             vec![case_condition_projection(Expr::lit(value.clone()))],
         )),
-        Value::Timestamp(_) | Value::TimestampMs(_) | Value::Cron(_) => Some(Projection::Function(
-            "__TYPED_LITERAL".into(),
-            vec![case_condition_projection(Expr::lit(value.clone()))],
-        )),
         Value::Boolean(_) => Some(boolean_expr_projection(Expr::Literal {
             value: value.clone(),
             span: Span::synthetic(),
         })),
-        _ => Some(Projection::Column(format!(
-            "LIT:{}",
-            render_projection_literal(value)
-        ))),
+        _ => Some(projection_of(value)),
     }
 }
 
@@ -1257,9 +1242,61 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
             Value::Text(text) => reddb_types::coerce::cast_text_to_sql_json(&text),
             other => Err(format!("cannot cast {} to JSON", other.data_type())),
         },
-        Expr::Cast { inner, .. } => fold_expr_to_value(*inner),
+        Expr::Cast { inner, target, .. } => cast_constant(fold_expr_to_value(*inner)?, target),
         other => Err(format!("expression is not a foldable literal: {other:?}")),
     }
+}
+
+/// Why the constant of a `CAST` can't have the type. `None` for everything else.
+pub fn failed_constant_cast(expr: &Expr) -> Option<String> {
+    let Expr::Cast { inner, .. } = expr else {
+        return None;
+    };
+    failed_constant_cast(inner).or_else(|| {
+        fold_expr_to_value(inner.as_ref().clone()).ok()?;
+        fold_expr_to_value(expr.clone()).err()
+    })
+}
+
+fn cast_constant(value: Value, target: DataType) -> Result<Value, String> {
+    use DataType as DT;
+    let whole = matches!(target, DT::Integer | DT::BigInt | DT::UnsignedInteger);
+    let number = match (&value, target) {
+        (Value::Null, _) => return Ok(Value::Null),
+        (Value::Array(_), DT::Vector) => None,
+        // These need the column: its variants, its key, the type of its items.
+        (
+            Value::Secret(_)
+            | Value::Password(_)
+            | Value::Blob(_)
+            | Value::Json(_)
+            | Value::Array(_)
+            | Value::Vector(_),
+            _,
+        )
+        | (
+            _,
+            DT::Enum
+            | DT::Array
+            | DT::Secret
+            | DT::Password
+            | DT::TextZstd
+            | DT::BlobZstd
+            | DT::Nullable
+            | DT::Unknown,
+        ) => return Ok(value),
+        (Value::Timestamp(_) | Value::TimestampMs(_), DT::Text) => {
+            return Ok(reddb_types::coerce::sql_timestamp_text(&value).map_or(value, Value::text));
+        }
+        (Value::Integer(n), DT::Boolean) => return Ok(Value::Boolean(*n != 0)),
+        (Value::Boolean(yes), _) if whole => Some(Value::Integer(i64::from(*yes))),
+        // Cut off the fraction. The text of the number has no exponent.
+        (Value::Float(number), _) if whole => Some(Value::text(format!("{:.0}", number.trunc()))),
+        _ => None,
+    };
+    let number = number.as_ref().unwrap_or(&value);
+    reddb_types::coerce::coerce_via_catalog(number, number.data_type(), target, None)
+        .map_err(|reason| format!("cannot cast {value} to {target}: {reason}"))
 }
 
 fn projection_binop_name(op: BinOp) -> &'static str {
@@ -1269,7 +1306,8 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         BinOp::Mul => "MUL",
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
-        BinOp::Concat => "CONCAT",
+        // The operator propagates NULL. The variadic CONCAT function skips it.
+        BinOp::Concat => "||",
         BinOp::Eq
         | BinOp::Ne
         | BinOp::Lt
@@ -1556,18 +1594,12 @@ fn split_projection_function_alias(name: &str) -> (String, Option<String>) {
     }
 }
 
-fn render_projection_literal(value: &Value) -> String {
+pub(crate) fn render_projection_literal(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Integer(v) => v.to_string(),
         Value::UnsignedInteger(v) => v.to_string(),
-        Value::Float(v) => {
-            if v.fract().abs() < f64::EPSILON {
-                (*v as i64).to_string()
-            } else {
-                v.to_string()
-            }
-        }
+        Value::Float(v) => v.to_string(),
         Value::Text(v) => v.to_string(),
         Value::Boolean(true) => "true".to_string(),
         Value::Boolean(false) => "false".to_string(),
@@ -2293,7 +2325,7 @@ mod tests {
             span: Span::synthetic(),
         })
         .unwrap();
-        assert_eq!(casted, Value::Integer(5));
+        assert_eq!(casted, Value::text("5"));
 
         assert!(fold_expr_to_value(bin(BinOp::Add, col("age"), lit(Value::Integer(1)))).is_err());
         assert!(fold_expr_to_value(Expr::FunctionCall {
@@ -2302,6 +2334,69 @@ mod tests {
             span: Span::synthetic(),
         })
         .is_err());
+    }
+
+    #[test]
+    fn a_cast_converts_a_constant() {
+        let cast = |value: Value, target: DataType| Expr::Cast {
+            inner: Box::new(lit(value)),
+            target,
+            span: Span::synthetic(),
+        };
+        for (value, target, expected) in [
+            (Value::Null, DataType::Integer, Value::Null),
+            (Value::Float(2.9), DataType::Integer, Value::Integer(2)),
+            (Value::Float(-2.9), DataType::BigInt, Value::BigInt(-2)),
+            (Value::Float(-0.5), DataType::Integer, Value::Integer(0)),
+            (
+                Value::Float(1e18),
+                DataType::Integer,
+                Value::Integer(10i64.pow(18)),
+            ),
+            (Value::text("7"), DataType::Integer, Value::Integer(7)),
+            (Value::Integer(7), DataType::Float, Value::Float(7.0)),
+            (Value::Integer(7), DataType::Text, Value::text("7")),
+            (Value::Boolean(true), DataType::Integer, Value::Integer(1)),
+            (Value::Integer(2), DataType::Boolean, Value::Boolean(true)),
+            (
+                Value::text("1.5"),
+                DataType::Decimal,
+                Value::Decimal(15_000),
+            ),
+            (
+                Value::text("2024-01-01"),
+                DataType::Date,
+                Value::Date(19_723),
+            ),
+            (
+                Value::text("2024-01-01 00:00:01"),
+                DataType::Timestamp,
+                Value::Timestamp(1_704_067_201),
+            ),
+            (
+                Value::TimestampMs(0),
+                DataType::Text,
+                Value::text("1970-01-01 00:00:00+00"),
+            ),
+            (Value::text("red"), DataType::Enum, Value::text("red")),
+        ] {
+            let expr = cast(value, target);
+            assert_eq!(failed_constant_cast(&expr), None, "{expr:?}");
+            assert_eq!(fold_expr_to_value(expr.clone()), Ok(expected), "{expr:?}");
+        }
+        for (value, target) in [
+            (Value::text("x"), DataType::Integer),
+            (Value::text("2.9"), DataType::Integer),
+            (Value::Float(1e30), DataType::Integer),
+            (Value::Float(f64::NAN), DataType::Integer),
+            (Value::Float(-1.0), DataType::UnsignedInteger),
+            (Value::text("2024-13-01"), DataType::Date),
+        ] {
+            let expr = cast(value, target);
+            assert!(fold_expr_to_value(expr.clone()).is_err(), "{expr:?}");
+            assert!(failed_constant_cast(&expr).is_some(), "{expr:?}");
+        }
+        assert_eq!(failed_constant_cast(&col("age")), None);
     }
 
     #[test]
@@ -2433,7 +2528,7 @@ mod tests {
             (BinOp::Sub, "SUB"),
             (BinOp::Div, "DIV"),
             (BinOp::Mod, "MOD"),
-            (BinOp::Concat, "CONCAT"),
+            (BinOp::Concat, "||"),
         ] {
             assert!(matches!(
                 expr_to_projection(&bin(op, col("lhs"), col("rhs"))),

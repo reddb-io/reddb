@@ -4,6 +4,10 @@ RedDB speaks PostgreSQL's v3 wire protocol so existing tools — psql,
 pgAdmin, DBeaver, the JDBC driver, `pgx`, `asyncpg` — can connect
 without any RedDB-specific client.
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 ## Starting the PG listener
 
 ```bash
@@ -53,7 +57,8 @@ offers SCRAM-SHA-256-PLUS. A client can require that channel binding. For a
 server with an existing IAM user and a certificate valid for the connection host:
 
 ```sh
-REDDB_PG_AUTH_METHOD=scram-sha-256 red server --require-auth --pg-bind 127.0.0.1:5432 \
+REDDB_PG_AUTH_METHOD=scram-sha-256 red server --vault --require-auth --path ./local.rdb \
+  --pg-bind 127.0.0.1:5432 \
   --wire-tls-cert server.crt --wire-tls-key server.key
 psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&sslrootcert=root.crt&channel_binding=require'
 ```
@@ -356,7 +361,7 @@ updates and deletes for published tables. A durable slot retains the
 unconfirmed WAL position while its subscriber is disconnected. The
 `replication=database` connection also accepts `IDENTIFY_SYSTEM`.
 
-The [subscriber test](../../tests/pgwire_clients/logical_subscription.sh)
+The [subscriber test](../../../tests/pgwire_clients/logical_subscription.sh)
 exercises initial synchronization, composite key changes, aborts, savepoints,
 deletion, filtering and reconnect. It passed against PostgreSQL 17.12, 18.7
 and 19.0. [Real-client matrix](https://github.com/reddb-io/reddb/actions/runs/47604904319)

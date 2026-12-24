@@ -52,7 +52,8 @@ env:
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 concurrency:
   group: release-${{ inputs.channel || 'stable' }}-${{ github.ref }}-${{ inputs.preview_platforms && 'preview' || inputs.build_only && 'build' || 'publish' }}
-  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only }}
+  # A tag push has no inputs, and GitHub refuses an empty value here.
+  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only || false }}
 
 jobs:
   platforms:
@@ -1182,7 +1183,7 @@ jobs:
           ## Compatibility
 
           - Server, CLI, client packages, crates, and container images are published from the same tag: \`${TAG}\`.
-          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the `@reddb-io/red-*` platform packages) and checksum manifest.
+          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the \`@reddb-io/red-*\` platform packages) and checksum manifest.
           - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/legacy/clients/sdk-compatibility.md).
 
           ## Installation

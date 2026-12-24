@@ -1,6 +1,15 @@
 # Health & Observability
 
-RedDB provides comprehensive health checks, readiness probes, and runtime statistics.
+RedDB has addresses for health checks, readiness probes and runtime statistics.
+
+| Address | Use it to |
+|:--------|:----------|
+| `GET /health/live` | decide about a restart: does the process answer? |
+| `GET /health/ready` | decide about traffic: can the server take requests? |
+| `GET /health` | see details about the state |
+
+The addresses under `/health` and `/ready` need no login. If the server requires a login,
+`/stats`, `/metrics`, `/catalog/*` and `/physical/*` need a token.
 
 ## Health Check
 
@@ -8,17 +17,19 @@ RedDB provides comprehensive health checks, readiness probes, and runtime statis
 curl http://127.0.0.1:5000/health
 ```
 
-Response:
+Response, shortened:
 
 ```json
 {
-  "healthy": true,
-  "state": "running",
-  "checked_at": "2024-01-15T10:30:00Z"
+  "state": "healthy",
+  "issues": [],
+  "diagnostics": { "catalog.building_indexes": "0" },
+  "checked_at_unix_ms": 1798066980756
 }
 ```
 
-Returns HTTP 200 when healthy, 503 when degraded.
+Returns HTTP 200 when healthy, 503 when degraded. A degraded server can still answer
+queries, so don't use `/health` to decide on a restart. Use `/health/live` for that.
 
 When RedDB is started with HTTP enabled, health responses include transport
 listener readiness:
@@ -63,21 +74,25 @@ reported here when another requested listener remains active.
 curl http://127.0.0.1:5000/stats
 ```
 
-Response:
+Response, shortened:
 
 ```json
 {
-  "collection_count": 5,
-  "total_entities": 10000,
-  "total_memory_bytes": 52428800,
-  "cross_ref_count": 150,
   "active_connections": 3,
   "idle_connections": 7,
   "total_checkouts": 1500,
   "paged_mode": true,
-  "started_at_unix_ms": 1705312200000
+  "started_at_unix_ms": 1705312200000,
+  "store": {
+    "collection_count": 5,
+    "total_entities": 10000,
+    "total_memory_bytes": 52428800,
+    "cross_ref_count": 150
+  }
 }
 ```
+
+The answer also has `kv`, `result_blob_cache` and `system`.
 
 `/stats` reports instance-wide totals. For **per-collection** storage telemetry
 — including `on_disk_bytes` (reachable primary B-tree bytes) alongside
@@ -140,14 +155,14 @@ Use health and readiness probes in Kubernetes:
 ```yaml
 livenessProbe:
   httpGet:
-    path: /health
+    path: /health/live
     port: 5000
   initialDelaySeconds: 5
   periodSeconds: 10
 
 readinessProbe:
   httpGet:
-    path: /ready
+    path: /health/ready
     port: 5000
   initialDelaySeconds: 5
   periodSeconds: 5

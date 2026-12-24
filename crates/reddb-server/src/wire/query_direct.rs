@@ -253,6 +253,13 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
     let mut _columns_charge = None;
     let mut cols: Option<Vec<WireColumn>> = None;
     let mut row_count: u32 = 0;
+    let whole_rows = tq
+        .select_items
+        .iter()
+        .any(|item| matches!(item, SelectItem::Wildcard));
+    // `*` met a row with a field that the answer has no column for. Only the
+    // standard path can list the fields of every row.
+    let mut unlisted_field = false;
 
     // Inline row-emit macro — avoids a shared `FnMut` closure whose
     // state captures force every call through an indirect dispatch,
@@ -283,7 +290,9 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
                     }
                 }
                 if let Some(cols_ref) = cols.as_ref() {
-                    if body.row(entity, row, cols_ref) {
+                    if whole_rows && !lists_every_field(cols_ref, row, schema_columns.as_ref()) {
+                        unlisted_field = true;
+                    } else if body.row(entity, row, cols_ref) {
                         row_count += 1;
                     }
                 }
@@ -360,7 +369,7 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
                     return false;
                 }
             }
-            !body.failed() && (row_count as usize) < hard_limit
+            !unlisted_field && !body.failed() && (row_count as usize) < hard_limit
         });
         // A frame already contains any accepted prefix. Publish only an error
         // on a rejected predicate/read, never that partial result or a retry.
@@ -386,13 +395,16 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
                 return false;
             }
             emit_one!(entity);
-            !body.failed() && (row_count as usize) < hard_limit
+            !unlisted_field && !body.failed() && (row_count as usize) < hard_limit
         });
         if let Err(error) = scan {
             return Some(build_legacy_error_frame(error.to_string().as_bytes()).into());
         }
     }
 
+    if unlisted_field {
+        return None;
+    }
     if body.failed() {
         return Some(body.finish(row_count));
     }
@@ -1160,10 +1172,19 @@ impl RowFieldAccessor {
 
     fn value<'a>(&self, row: &'a RowData) -> Option<&'a Value> {
         match self {
-            Self::Index { index, name } => row
-                .columns
-                .get(*index)
-                .or_else(|| row.get_field(name.as_str())),
+            // A row can have its own order: after `ALTER TABLE`, or when an `INSERT`
+            // left a column out.
+            Self::Index { index, name }
+                if row
+                    .schema
+                    .as_ref()
+                    .is_none_or(|schema| schema.get(*index) == Some(name)) =>
+            {
+                row.columns
+                    .get(*index)
+                    .or_else(|| row.get_field(name.as_str()))
+            }
+            Self::Index { name, .. } => row.get_field(name.as_str()),
             Self::Name(name) => row.get_field(name.as_str()),
         }
     }
@@ -1329,6 +1350,22 @@ enum WireColumnSource {
     RowIndexTrusted { index: usize, name: Arc<str> },
     RowIndex { index: usize, name: Arc<str> },
     RowName(Arc<str>),
+}
+
+/// Whether `columns` has every field of `row`. The column list of a table keeps
+/// its first form until a restart, so a row can have a field that came later.
+fn lists_every_field(
+    columns: &[WireColumn],
+    row: &RowData,
+    table: Option<&Arc<Vec<String>>>,
+) -> bool {
+    if let (None, Some(own), Some(table)) = (&row.named, &row.schema, table) {
+        if Arc::ptr_eq(own, table) {
+            return true;
+        }
+    }
+    row.iter_fields()
+        .all(|(name, _)| columns.iter().any(|column| &*column.name == name))
 }
 
 fn resolve_wire_columns(tq: &TableQuery, row: &RowData) -> Vec<WireColumn> {
@@ -2458,5 +2495,126 @@ mod tests {
 
         assert_eq!(nrows, 500);
         assert_eq!(nrows as usize, standard.result.records.len());
+    }
+
+    /// The values of the direct answer, sorted unless the statement orders them.
+    fn direct_values(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<Value>> {
+        let response = try_handle_query_binary_direct(rt, sql).expect(sql);
+        let (columns, count, mut position) = decode_wire_header(&response);
+        let mut rows: Vec<Vec<Value>> = (0..count)
+            .map(|_| {
+                columns
+                    .iter()
+                    .map(|_| crate::wire::protocol::decode_value(&response[5..], &mut position))
+                    .collect()
+            })
+            .collect();
+        if !sql.contains("ORDER BY") {
+            rows.sort_by_key(|row| format!("{row:?}"));
+        }
+        rows
+    }
+
+    #[test]
+    fn direct_reads_compare_the_named_column_of_each_row() {
+        let rt = mk_runtime();
+        for sql in [
+            "CREATE TABLE t (id INT, city TEXT, gone INT, age INT, spare FLOAT, score FLOAT)",
+            "INSERT INTO t (id, city, gone, age, spare, score) VALUES (1, 'x', 9, 10, 0.5, 1.5)",
+            "ALTER TABLE t DROP COLUMN gone",
+            "ALTER TABLE t DROP COLUMN spare",
+            "ALTER TABLE t ADD COLUMN later INT",
+            "ALTER TABLE t ADD COLUMN extra FLOAT",
+            // Position 5, once `score`, is `extra` in these rows.
+            "INSERT INTO t (id, city, age, score, later, extra) VALUES (2, 'x', 20, 2.5, 7, 90.0), (3, 'x', 30, 3.5, 7, 80.0), (4, 'x', 40, 6.5, 7, 1.0)",
+            "CREATE INDEX t_id ON t (id) USING HASH",
+            "CREATE INDEX t_age ON t (age) USING HASH",
+            "CREATE INDEX t_age_range ON t (age) USING BTREE",
+            "CREATE INDEX t_city_age ON t (city, age) USING BTREE",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        for (sql, ids) in [
+            ("SELECT id, later FROM t WHERE id = 3", &[3][..]),
+            ("SELECT id, later FROM t WHERE age = 20", &[2]),
+            ("SELECT id, later FROM t WHERE age = 7", &[]),
+            ("SELECT id, later FROM t WHERE age BETWEEN 15 AND 35", &[2, 3]),
+            ("SELECT id, later FROM t WHERE city = 'x' AND age > 15", &[2, 3, 4]),
+            (
+                "SELECT id, later FROM t WHERE city = 'x' AND age BETWEEN 15 AND 45 AND score > 5.0 ORDER BY score DESC",
+                &[4],
+            ),
+            (
+                "SELECT id, later FROM t WHERE city = 'x' AND age BETWEEN 15 AND 45 AND score > 1.0 ORDER BY score DESC LIMIT 2",
+                &[4, 3],
+            ),
+        ] {
+            let expected: Vec<Vec<Value>> = ids
+                .iter()
+                .map(|id| vec![Value::Integer(*id), Value::Integer(7)])
+                .collect();
+            assert_eq!(direct_values(&rt, sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn whole_rows_have_the_columns_that_came_later() {
+        let rt = mk_runtime();
+        for sql in [
+            "CREATE TABLE t (id INT, a INT)",
+            "INSERT INTO t (id, a) VALUES (1, 10), (2, 20)",
+            "CREATE INDEX t_id ON t (id) USING HASH",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let columns = |sql: &str| {
+            let response = try_handle_query_binary_direct(&rt, sql)?;
+            Some(decode_wire_header(&response).0)
+        };
+        let has = |names: &[String], name: &str| names.iter().any(|column| column == name);
+        let whole = ["SELECT * FROM t WHERE id = 2", "SELECT * FROM t LIMIT 5"];
+        for sql in whole {
+            assert!(has(&columns(sql).expect(sql), "a"), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE t ADD COLUMN later INT",
+            "UPDATE t SET later = 7 WHERE id = 2",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        for sql in whole {
+            // Without a direct answer the standard path gives it.
+            assert!(
+                columns(sql).is_none_or(|names| has(&names, "later")),
+                "{sql}"
+            );
+        }
+        // The first row still has only the first columns.
+        let first = "SELECT * FROM t WHERE id = 1";
+        assert!(has(&columns(first).expect(first), "a"));
+    }
+
+    #[test]
+    fn direct_reads_find_a_row_with_a_column_left_out_after_a_restart() {
+        let directory = tempfile::tempdir().expect("database directory");
+        let path = directory.path().join("partial.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let rt = open();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, active INT, email TEXT)",
+            "INSERT INTO t (id, active, email) VALUES (1, 1, 'a')",
+            "INSERT INTO t (id, email) VALUES (2, 'b')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let rt = open();
+        for (id, email) in [(1, "a"), (2, "b")] {
+            assert_eq!(
+                direct_values(&rt, &format!("SELECT id, email FROM t WHERE id = {id}")),
+                [vec![Value::Integer(id), Value::text(email)]]
+            );
+        }
     }
 }

@@ -89,15 +89,15 @@ fn insert_rows(runtime: &RedDBRuntime, connection: u64, ids: std::ops::Range<u64
     );
 }
 
-fn insert_vectors(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
+fn insert_samples(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
     let rows: Vec<String> = ids
-        .map(|id| format!("([{}.0, 1.0], 'n_{id}')", id + 1))
+        .map(|id| format!("('idle', {id}, {})", 1_000 + id))
         .collect();
     run(
         runtime,
         1,
         &format!(
-            "INSERT INTO c VECTOR (embedding, content) VALUES {}",
+            "INSERT INTO c (metric, value, timestamp) VALUES {}",
             rows.join(",")
         ),
     );
@@ -284,6 +284,8 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
         .expect("walk");
     assert!(asked);
     assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
+    // The rows on disk are read through this reference, so it keeps the file open.
+    drop(manager);
 
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
@@ -291,22 +293,22 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// Vectors keep no WAL proof today, which makes them the committed rows that
-/// must still be refused. If they gain one, this needs another such row.
+/// Time-series points keep no delta proof. The full copy packs them into
+/// blocks. They exercise the fallback even when vectors have a WAL proof.
 #[test]
 fn committed_rows_without_a_proof_still_copy_the_collection() {
     let _turn = captured();
     let dir = tempfile::tempdir().expect("fixture directory");
     let path = dir.path().join("unproven.rdb");
     let runtime = open(&path);
-    run(&runtime, 1, "CREATE VECTOR c DIM 2 METRIC cosine");
+    run(&runtime, 1, "CREATE TIMESERIES c");
     for batch in 0..PUBLISHED / 256 {
-        insert_vectors(&runtime, batch * 256..batch * 256 + 256);
+        insert_samples(&runtime, batch * 256..batch * 256 + 256);
     }
     whole_copies(&runtime);
     for batch in 0..CHANGED / 256 {
         let first = PUBLISHED + batch * 256;
-        insert_vectors(&runtime, first..first + 256);
+        insert_samples(&runtime, first..first + 256);
     }
     let copies = whole_copies(&runtime);
     assert!(

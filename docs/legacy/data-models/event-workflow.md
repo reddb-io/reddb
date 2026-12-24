@@ -19,7 +19,7 @@ that surface them, and the Honker-inspired roadmap that scoped them in
 | Work distribution with ACK / NACK, retries, DLQ            | **Queue** (WORK mode)                  | [Queues](queues.md)               |
 | Broadcast to every consumer with ACK / DLQ per consumer    | **Queue** (FANOUT mode)                | [Queues](queues.md)               |
 | Block a worker until a message arrives (no busy poll)      | **Queue** + `QUEUE READ ... WAIT`      | [Queues](queues.md#configuration) |
-| Schedule a job for future delivery                         | **Queue** + `DELAY` / `AVAILABLE AT`   | [Queues](queues.md#push-pop)      |
+| Schedule a job for future delivery                         | **Queue** + `DELAY` / `AVAILABLE AT`   | [Queues](queues.md#push--pop)      |
 | Retry policy with per-failure delay override               | **Queue** + `RETRY_DELAY` / `WITH DLQ` | [Queues](queues.md#retry-policy)  |
 | Append-only event log with replay and per-consumer offsets | **Durable stream**                     | [Streams](streams.md)             |
 | Fire-and-forget signal — live UI hints, "config reloaded"  | **Ephemeral notification**             | [Notifications](notifications.md) |

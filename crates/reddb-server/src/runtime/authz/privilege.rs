@@ -508,8 +508,8 @@ impl UniversalCollectionReader {
 
 thread_local! {
     /// The collection whose dumped row [`RedDBRuntime::import_dump_row`] is
-    /// writing on this thread.
-    static DUMP_IMPORT: std::cell::RefCell<Option<String>> =
+    /// writing on this thread, and whether the dump tells when the row expires.
+    static DUMP_IMPORT: std::cell::RefCell<Option<(String, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1464,14 +1464,36 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Whether [`Self::import_dump_row`] is writing to `table` on this thread.
+    pub(crate) fn importing_dump(&self, table: &str) -> bool {
+        DUMP_IMPORT.with(|slot| slot.borrow().as_ref().is_some_and(|row| row.0 == table))
+    }
+
+    /// Whether that row brings its own expiry time, which can also be "never".
+    /// The default time to live of `table` doesn't apply to it then.
+    pub(crate) fn importing_own_expiry(&self, table: &str) -> bool {
+        DUMP_IMPORT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|row| row.0 == table && row.1)
+        })
+    }
+
     /// Write one row of an offline dump, system collections included. This is
     /// for `red restore`, which owns the database file. No request path may
     /// call it, and it refuses to act for a caller of the server.
+    ///
+    /// The row keeps the values that the server fills in for new ones: identity
+    /// columns and `timestamps = true`. Foreign keys aren't checked here,
+    /// because a parent can come later: [`Self::check_imported_references`].
+    /// With `own_expiry`, a row without an expiry time never expires.
+    /// It also keeps a vector of another length than its `VECTOR(n)`.
     pub fn import_dump_row(
         &self,
         row: reddb_rql::ast::InsertQuery,
+        own_expiry: bool,
     ) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
-        struct Reset(Option<String>);
+        struct Reset(Option<(String, bool)>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 DUMP_IMPORT.with(|slot| *slot.borrow_mut() = self.0.take());
@@ -1485,7 +1507,8 @@ impl RedDBRuntime {
                 "permission denied: only an offline restore can import dumped rows".into(),
             ));
         }
-        let _reset = Reset(DUMP_IMPORT.with(|slot| slot.replace(Some(row.table.clone()))));
+        let _reset =
+            Reset(DUMP_IMPORT.with(|slot| slot.replace(Some((row.table.clone(), own_expiry)))));
         self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
     }
 
@@ -1667,7 +1690,7 @@ impl RedDBRuntime {
         if statement_write_targets(expr).into_iter().any(|name| {
             crate::runtime::impl_ddl::is_system_schema_name(name)
                 && !crate::runtime::retention_sweeper::is_retention_delete(name)
-                && !DUMP_IMPORT.with(|slot| slot.borrow().as_deref() == Some(name))
+                && !self.importing_dump(name)
         }) {
             return Err(crate::runtime::red_schema::READ_ONLY_ERROR.into());
         }
@@ -5470,7 +5493,7 @@ mod b192_tests {
         let before = stored(&runtime);
         for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
             let error = with_snapshot_bundle(&bundle(user, role), || {
-                runtime.import_dump_row(row(CATALOG, "forged"))
+                runtime.import_dump_row(row(CATALOG, "forged"), false)
             })
             .expect_err(user);
             assert!(error.to_string().contains("offline restore"), "{error}");
@@ -5481,7 +5504,7 @@ mod b192_tests {
         assert_eq!(stored(&runtime), before);
 
         runtime
-            .import_dump_row(row(CATALOG, "restored"))
+            .import_dump_row(row(CATALOG, "restored"), false)
             .expect("offline restore");
         assert!(stored(&runtime).contains("restored"));
         // The permission ends with the row.

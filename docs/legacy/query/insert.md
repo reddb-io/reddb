@@ -26,6 +26,15 @@ INSERT INTO table_name (column1, column2, ...) VALUES (value1, value2, ...)
 INSERT INTO users (name, email, age, active) VALUES ($1, $2, $3, $4)
 ```
 
+Some column names are also SQL words, such as `path`, `level`, `key`, `data` or `group`.
+**Write such a column name in double quotes everywhere, in `CREATE TABLE` and in every
+`INSERT`:**
+
+```sql
+CREATE TABLE files ("path" TEXT, "level" INT);
+INSERT INTO files ("path", "level") VALUES ('/a', 1);
+```
+
 ### Multiple Rows
 
 ```sql
@@ -33,6 +42,21 @@ INSERT INTO users (name, email, age) VALUES
   ($1, $2, $3),
   ($4, $5, $6)
 ```
+
+**Send about 100 rows in one `INSERT`.** A statement with too many rows is refused with
+`parser token limit exceeded`, and stores nothing. Split it into several. How many rows fit depends
+on the number of columns:
+
+| Columns | Rows that fit, with parameters | Rows that fit, values written in the statement |
+|--:|--:|--:|
+| 2 | 1,023 | 1,364 |
+| 5 | 481 | 681 |
+| 10 | 253 | 371 |
+| 20 | 131 | 194 |
+| 50 | 53 | 79 |
+
+For more rows at once, use [bulk insert](#bulk-insert). For vectors, see
+[Insert vectors in batches](../data-models/vectors.md#insert-vectors-in-batches).
 
 ### Get or Create a Row
 
@@ -170,6 +194,18 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
     ]
   }'
 ```
+
+### Large imports
+
+- **Use [bulk requests](#bulk-insert) with 10,000 rows or fewer.** One `INSERT` can hold
+  [far fewer](#multiple-rows).
+- **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
+  the server may stop saving in the background: memory, log and files grow, and the start after
+  a crash takes long. Do this while no other client updates data.
+- **Don't use `COPY ... FROM '<file>'` for now:** it [can store wrong values](../reference/limitations.md#known-issues).
+
+**For a large file, use `/bulk/rows`.** Scripts for a [file with JSON lines](../api/ingest.md#large-files)
+and a [CSV file](../api/ingest.md#a-csv-file).
 
 ### Bulk Insert with AUTO EMBED
 
@@ -315,7 +351,7 @@ Bulk insert:
 
 > [!TIP]
 > Collections are created automatically on first insert for generic row-style data. In a cluster,
-> create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise. Model-specific
+> create the table first and write only with SQL over `POST /query`. Model-specific
 > collections such as `CREATE TIMESERIES` and `CREATE QUEUE` should still be declared explicitly so
 > RedDB can enforce the correct native semantics.
 

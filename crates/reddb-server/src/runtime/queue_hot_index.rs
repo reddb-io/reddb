@@ -358,6 +358,14 @@ impl QueueHotIndex {
         }
     }
 
+    /// Load the stored deliveries of `queue` again at the next use. Deliveries
+    /// that are only in memory stay valid.
+    pub(crate) fn reload_pending(&self, queue: &str) {
+        if let Some(slot) = self.queues.read().get(queue).cloned() {
+            slot.lock().pending = None;
+        }
+    }
+
     /// Drop cached ready order + positions for `queue` (e.g. after POP/MOVE/PURGE).
     pub(crate) fn invalidate_messages(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
@@ -388,6 +396,15 @@ impl QueueHotIndex {
             .entry(conn_id)
             .or_default()
             .insert(queue.to_string());
+    }
+
+    /// ROLLBACK TO a savepoint: the transaction goes on, and its queues can
+    /// have messages again.
+    pub(crate) fn invalidate_txn_dirty(&self, conn_id: u64) {
+        let queues = self.txn_dirty_queues.read().get(&conn_id).cloned();
+        for queue in queues.into_iter().flatten() {
+            self.invalidate_queue(&queue);
+        }
     }
 
     /// Flush and invalidate every queue touched by `conn_id`'s transaction.

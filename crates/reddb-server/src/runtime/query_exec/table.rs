@@ -958,6 +958,11 @@ pub(super) fn indexed_table_records(
     indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
 }
 
+/// False when a walk of the table can stop early, at the `LIMIT`.
+fn needs_every_row(query: &TableQuery) -> bool {
+    query.limit.is_none() || !query.order_by.is_empty()
+}
+
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
 fn visit_index_candidates(
@@ -2016,6 +2021,18 @@ fn indexed_where_can_retry(expr: &Expr) -> bool {
                 ..
             }
         ),
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
+            matches!(
+                args.as_slice(),
+                [
+                    Expr::Column { .. },
+                    Expr::Literal {
+                        value: Value::Text(_),
+                        ..
+                    }
+                ]
+            )
+        }
         Expr::FunctionCall { .. } => cron_call_window(expr).is_some(),
         Expr::BinaryOp { lhs, rhs, .. } => {
             indexed_where_can_retry(lhs) && indexed_where_can_retry(rhs)
@@ -2049,6 +2066,38 @@ fn snapshot_index_is_stale(
     snapshot
         .manager
         .real_writer_of_began_after(&snapshot.snapshot, table)
+}
+
+// A plain TEXT prefix has the same byte order in LIKE and in the index.
+// BETWEEN admits the upper endpoint too. Only use it to find candidates,
+// keeping the original LIKE predicate for the row check before LIMIT.
+fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Filter> {
+    let Filter::Like { field, pattern } = filter else {
+        return None;
+    };
+    let FieldRef::TableColumn { column, .. } = field else {
+        return None;
+    };
+    let prefix = pattern.strip_suffix('%')?;
+    if prefix.is_empty() || prefix.contains(['%', '_', '\\']) {
+        return None;
+    }
+    let contract = db.collection_contract_arc(table)?;
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || !contract.declared_columns.iter().any(|declared| {
+            declared.name == *column && declared.data_type.eq_ignore_ascii_case("TEXT")
+        })
+    {
+        return None;
+    }
+    let mut upper = prefix.to_owned();
+    let last = upper.pop()?;
+    upper.push(char::from_u32(u32::from(last) + 1)?);
+    Some(Filter::Between {
+        field: field.clone(),
+        low: Value::text(prefix),
+        high: Value::text(upper),
+    })
 }
 
 fn execute_runtime_canonical_table_query_inner(
@@ -2377,8 +2426,12 @@ fn execute_runtime_canonical_table_query_inner(
             if let Some(lookup) =
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
-                let Some(ids) =
-                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                let Some(ids) = super::expression_residual::candidates(
+                    &lookup,
+                    &query.table,
+                    store,
+                    needs_every_row(query),
+                )?
                 else {
                     return execute_table_plan_with_candidates(db, query, None);
                 };
@@ -2474,19 +2527,45 @@ fn execute_runtime_canonical_table_query_inner(
         } else {
             query.order_by.as_slice()
         };
+        let prefix_range = like_prefix_candidates(db, &query.table, filter);
+        let lookup_filter = prefix_range.as_ref().unwrap_or(filter);
         let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
             &query.table,
-            filter,
+            lookup_filter,
             key_order,
             reuse_rows.then_some(&mut validated),
         )?;
-        let (sorted_res, lookup_limit) = match paged_result {
+        let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
             None => (
-                try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
+                try_sorted_index_lookup(
+                    lookup_filter,
+                    &query.table,
+                    idx_store,
+                    sorted_lookup_limit,
+                )?,
                 sorted_lookup_limit,
             ),
         };
+        // An equality index, below, names fewer rows than a wide range.
+        let equality_column = match filter {
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                ..
+            } => Some(column.clone()),
+            _ => extract_index_candidate(filter).map(|(column, _)| column),
+        };
+        if sorted_res.is_none()
+            && needs_every_row(query)
+            && equality_column.is_none_or(|column| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, &column)
+                    .is_none()
+            })
+        {
+            sorted_res = idx_store.paged_btree_wide_lookup(&query.table, lookup_filter)?;
+            lookup_limit = None;
+        }
         if trace {
             eprintln!(
                 "sorted_index_lookup table={} filter={:?} result={:?}",
@@ -2571,10 +2650,11 @@ fn execute_runtime_canonical_table_query_inner(
                 });
             if too_early {
                 drop(entity_ids);
-                records = match try_sorted_index_lookup(filter, &query.table, idx_store, None)? {
-                    Some(ids) => read(&ids, None)?,
-                    None => None,
-                };
+                records =
+                    match try_sorted_index_lookup(lookup_filter, &query.table, idx_store, None)? {
+                        Some(ids) => read(&ids, None)?,
+                        None => None,
+                    };
             }
             let Some(records) = records else {
                 return execute_runtime_canonical_table_query_inner(db, query, None);
@@ -3021,7 +3101,14 @@ fn execute_runtime_canonical_table_query_inner(
             values,
         } = filter
         {
-            if !values.is_empty() && values.len() <= 1024 {
+            // A key costs what a walk of the table takes for about eight rows,
+            // and more when its pages are cold.
+            let keys_max = db
+                .store()
+                .get_collection(&query.table)
+                .map_or(0, |manager| manager.count() / 32)
+                .max(128);
+            if !values.is_empty() && values.len() <= keys_max.max(1024) {
                 if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
                     if values
                         .iter()
@@ -3046,32 +3133,13 @@ fn execute_runtime_canonical_table_query_inner(
                             crate::storage::unified::hash_index::HashCandidates,
                         > = match resident_ids {
                             Some(ids) => Some(ids),
-                            None if values.len() <= 128 => {
-                                // Paged hash index: probe each distinct IN key via the
-                                // admitted per-key lookup path.
-                                let mut seen_keys =
-                                    std::collections::HashSet::with_capacity(values.len());
-                                let mut combined: Vec<EntityId> = Vec::with_capacity(values.len());
-                                for value in values {
-                                    let key = super::helpers::hash_lookup_key(value)
-                                        .expect("invariant: validated IN hash keys");
-                                    if !seen_keys.insert(key.as_ref().to_vec()) {
-                                        continue;
-                                    }
-                                    let part = idx_store
-                                        .hash_lookup(
-                                            &query.table,
-                                            lookup_name.as_ref(),
-                                            key.as_ref(),
-                                        )
-                                        .map_err(|err| {
-                                            RedDBError::Internal(format!(
-                                                "paged hash IN index lookup failed: {err}"
-                                            ))
-                                        })?;
-                                    combined.extend_from_slice(&part);
-                                }
-                                Some(combined.into())
+                            None if values.len() <= keys_max => {
+                                Some(super::helpers::hash_in_lookup_by_key(
+                                    &query.table,
+                                    lookup_name.as_ref(),
+                                    values,
+                                    idx_store,
+                                )?)
                             }
                             None => None,
                         };
@@ -6282,6 +6350,37 @@ mod tests {
     fn exec(rt: &RedDBRuntime, sql: &str) {
         rt.execute_query(sql)
             .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    }
+
+    #[test]
+    fn like_prefix_declines_escaped_mixed_and_unbounded_patterns() {
+        let runtime = rt();
+        exec(&runtime, "CREATE TABLE labels (id INT, label TEXT)");
+        let candidates = |column: &str, pattern: &str| {
+            super::like_prefix_candidates(
+                &runtime.db(),
+                "labels",
+                &Filter::Like {
+                    field: FieldRef::column("labels", column),
+                    pattern: pattern.to_string(),
+                },
+            )
+        };
+        for pattern in [
+            "",
+            "%",
+            "text",
+            "_%",
+            "a%b%",
+            "a_%",
+            r"a\%",
+            r"a\_%",
+            "\u{10ffff}%",
+        ] {
+            assert!(candidates("label", pattern).is_none(), "{pattern}");
+        }
+        assert!(candidates("id", "1%").is_none());
+        assert!(candidates("label", "user1038%").is_some());
     }
 
     #[test]

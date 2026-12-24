@@ -69,12 +69,8 @@ impl From<PageError> for PagerIoError {
     }
 }
 
-pub fn decode_page(
-    buffer: [u8; PAGE_SIZE],
-    page_id: u32,
-    verify_checksum: bool,
-) -> Result<Page, PagerIoError> {
-    let page = Page::from_bytes(buffer);
+/// Check a page that was read from the file.
+pub fn check_page(page: Page, page_id: u32, verify_checksum: bool) -> Result<Page, PagerIoError> {
     // Page 0 contains independently sealed superblocks, not a page checksum.
     if verify_checksum && page_id != 0 {
         page.verify_checksum()?;
@@ -86,14 +82,14 @@ pub fn decode_page(
 /// Attempt a shared-handle positional page read without relying on the file's
 /// implicit cursor. Returns `None` if `file` does not support positional I/O,
 /// allowing callers to fall back to exclusive `seek` + `read_exact`.
-pub fn try_read_page_bytes_at<F: VfsFile>(
+pub fn try_read_page_image_at<F: VfsFile>(
     file: &F,
     page_id: u32,
-) -> Option<Result<[u8; PAGE_SIZE], PagerIoError>> {
+) -> Option<Result<Page, PagerIoError>> {
     let offset = u64::from(page_id) * PAGE_SIZE as u64;
-    let mut buffer = [0u8; PAGE_SIZE];
-    match file.read_exact_at(offset, &mut buffer)? {
-        Ok(()) => Some(Ok(buffer)),
+    let mut page = Page::zeroed();
+    match file.read_exact_at(offset, page.as_bytes_mut())? {
+        Ok(()) => Some(Ok(page)),
         Err(error) => Some(Err(PagerIoError::Io(error))),
     }
 }
@@ -105,8 +101,8 @@ pub fn try_read_page_at<F: VfsFile>(
     page_id: u32,
     verify_checksum: bool,
 ) -> Option<Result<Page, PagerIoError>> {
-    match try_read_page_bytes_at(file, page_id)? {
-        Ok(buffer) => Some(decode_page(buffer, page_id, verify_checksum)),
+    match try_read_page_image_at(file, page_id)? {
+        Ok(page) => Some(check_page(page, page_id, verify_checksum)),
         Err(error) => Some(Err(error)),
     }
 }
@@ -117,9 +113,9 @@ pub fn read_page<F: VfsFile>(
     verify_checksum: bool,
 ) -> Result<Page, PagerIoError> {
     file.seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
-    let mut buffer = [0u8; PAGE_SIZE];
-    file.read_exact(&mut buffer)?;
-    decode_page(buffer, page_id, verify_checksum)
+    let mut page = Page::zeroed();
+    file.read_exact(page.as_bytes_mut())?;
+    check_page(page, page_id, verify_checksum)
 }
 
 /// Check plaintext identity only; encrypted envelopes are authenticated by the host.

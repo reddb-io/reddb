@@ -1,16 +1,18 @@
 # Auth Methods, Tokens & Keys
 
-RedDB supports six authentication paths, each suited to a different
-deployment shape:
+`red server` supports three ways to log in:
 
 | Method | Best fit | Wire transports | RTT cost |
 |--------|----------|-----------------|----------|
 | API key (`rk_*`) | service accounts, CI | HTTP, gRPC, RedWire | 0 (header) |
 | Session token (`rs_*`) | interactive logins | HTTP, gRPC, RedWire | 1 RTT to mint |
 | SCRAM-SHA-256 | challenge/response with a password | RedWire, PG wire | 3 RTTs |
-| OAuth / OIDC JWT | external IdP federation | HTTP, gRPC, RedWire | 0 (header) |
-| HMAC-signed request | tamper-evident replay-protected calls | HTTP, gRPC, RedWire | 0 (header) |
-| Client certificate (mTLS) | zero-trust mesh | HTTPS, RedWire + TLS | 0 (TLS handshake) |
+
+- **OAuth / OIDC tokens** need [your own Rust program](#oauth--oidc-jwt) that embeds the
+  server. `red server` has no setting for them.
+- **A client certificate** can be required for HTTPS and gRPC, but it
+  [doesn't log anyone in](#client-certificate-mtls).
+- **Signed requests** aren't supported.
 
 The RedWire handshake (`Hello` → `HelloAck`) advertises the
 methods the server has enabled, so drivers pick the strongest one
@@ -271,8 +273,7 @@ The guard and the rate limit cover these transports:
 | RedWire over the WebSocket bridge, Unix sockets | SCRAM bucket | account only (no peer address) |
 | MCP `reddb_auth_login` | principal | account only (no peer address) |
 
-API keys, session tokens, OAuth JWTs and client certificates are not
-passwords and are not counted.
+API keys, session tokens and OAuth JWTs are not passwords and are not counted.
 
 A refused login answers like a rate-limited one: HTTP `429` with
 `Retry-After` and `error_code` `AUTH_LOGIN_RATE_LIMITED`, gRPC
@@ -387,84 +388,31 @@ authentication.
 
 ## OAuth / OIDC JWT
 
-Bearer tokens minted by an external identity provider (Auth0,
-Keycloak, Cognito, Azure AD, Google Identity, …). The server mounts
-a pluggable `JwtVerifier` so the operator picks the signing
-algorithm and key source (JWKS URL, shared secret, KMS).
+`red server` has no option, variable or configuration entry for tokens of an identity
+provider such as Auth0, Keycloak or Azure AD. Use [API keys](#api-keys) or users with
+passwords.
 
-Server config (`AuthConfig.oauth`):
-
-```toml
-[auth.oauth]
-issuer  = "https://auth.example.com/"
-audience = "reddb"
-username_claim = "preferred_username"      # default; falls back to `sub`
-role_claim = "https://reddb/role"           # optional, otherwise lookup user
-jwks_url = "https://auth.example.com/.well-known/jwks.json"
-```
-
-The validator enforces `iss`, `aud`, `exp`, and `nbf`. Every
-transport that already understands `Authorization: Bearer …`
-(HTTP, gRPC, RedWire) accepts JWTs without further config.
-
-```bash
-curl http://reddb:5000/collections/users/scan \
-  -H "Authorization: Bearer ${OIDC_JWT}"
-```
-
-## HMAC-signed requests
-
-When you want tamper-evidence and replay protection (e.g. cross-org
-webhook traffic), the HMAC scheme signs the canonical request and
-travels alongside the standard bearer header.
-
-Headers expected on the request:
-
-| Header | Description |
-|--------|-------------|
-| `X-RedDB-Key-Id` | API key ID (the bearer half) |
-| `X-RedDB-Timestamp` | RFC 3339 timestamp; rejected outside ±5 min window |
-| `X-RedDB-Nonce` | Single-use 128-bit random; replay cache keyed by `(key_id, nonce)` |
-| `X-RedDB-Signature` | `base64(HMAC-SHA-256(secret, "{method}\n{path}\n{timestamp}\n{nonce}\n{sha256(body)}"))` |
-
-The shared secret is the same value shown once at API-key creation
-time (`rdb_k_…`). The server resolves it via the auth store, then
-recomputes the signature against the canonical string. A mismatch is
-a 401; a stale timestamp or replayed nonce is a 401 as well.
-
-```bash
-KEY_ID="rdb_k_xxxx"
-SECRET="<from key creation>"
-TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-NONCE=$(openssl rand -hex 16)
-BODY='{"query":"SELECT 1"}'
-BODY_HASH=$(printf '%s' "$BODY" | openssl dgst -sha256 -binary | base64)
-CANONICAL="POST\n/query\n$TS\n$NONCE\n$BODY_HASH"
-SIG=$(printf "$CANONICAL" | openssl dgst -sha256 -hmac "$SECRET" -binary | base64)
-curl -X POST https://reddb:55555/query \
-  -H "X-RedDB-Key-Id: $KEY_ID" \
-  -H "X-RedDB-Timestamp: $TS" \
-  -H "X-RedDB-Nonce: $NONCE" \
-  -H "X-RedDB-Signature: $SIG" \
-  -H 'content-type: application/json' \
-  -d "$BODY"
-```
+A Rust program that embeds the server can accept such tokens. See
+[OAuth in your own Rust program](transport-tls.md#oauth-in-your-own-rust-program).
 
 ## Client certificate (mTLS)
 
-Issue every workload a client cert from your private CA, configure
-the server with that CA bundle, and the TLS handshake itself proves
-identity. Two server-side identity-mapping modes:
+With `--http-tls-client-ca` for HTTPS, or `REDDB_GRPC_TLS_CLIENT_CA` for gRPC, the server
+only accepts connections with a certificate from your CA. **The certificate doesn't log
+anyone in.** Each request still needs an API key or a session token:
 
-- **`CommonName`** — the cert's CN is looked up against the user vault.
-- **`SanRfc822Name`** — the cert's `subjectAltName rfc822Name` is the username.
+```bash
+curl https://localhost:55555/query \
+  --cacert ca.pem --cert client.pem --key client.key \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"query":"SELECT 1"}'
+```
 
-Optional X.509 OID-to-role mapping lets the cert carry the RedDB
-role inline, skipping the vault lookup. Configure via
-`AuthConfig.cert`. Drivers connecting to RedWire + TLS pass
-`cert`, `key`, and `ca` either through the URL or via the
-`tls: { ca, cert, key }` options object documented in
-[`/clients/connection-strings`](../clients/connection-strings.md).
+Without the token, the answer is `401` for HTTPS and `UNAUTHENTICATED` for gRPC when the
+server runs with `--require-auth`. The name in the certificate isn't compared with your
+users. The RedWire listener doesn't ask for a client certificate. See
+[Require client certificates](transport-tls.md#require-client-certificates).
 
 ## Open connections
 
@@ -485,7 +433,7 @@ follows them, and so do the next message of an open queue wait and the next
 change of a gRPC `KvWatch`. Without the right to read, the wait or watch ends
 with an error.
 
-A session token, an OIDC token and a client certificate only count at login. The
+A session token and an OIDC token only count at login. The
 connection stays open when they expire, or after `POST /auth/logout`. To end the
 access of a user at once, delete or disable it.
 
@@ -494,14 +442,14 @@ the login every time.
 
 ## Where each method is checked
 
-| Surface | API key | Session | SCRAM | OAuth | HMAC | mTLS |
-|---------|---------|---------|-------|-------|------|------|
-| HTTP `/auth/*` | ✅ | mints | ❌ | ✅ | ✅ | via TLS |
-| HTTP `/collections/*`, `/query` | ✅ | ✅ | ❌ | ✅ | ✅ | via TLS |
-| HTTP `/admin/*` (audit logged) | ✅ | ✅ | ❌ | ✅ | ✅ | via TLS |
-| gRPC | ✅ | ✅ | ❌ | ✅ | ✅ | n/a |
-| RedWire handshake | ✅ | mints | ✅ | ✅ | ✅ | ✅ |
-| PG wire | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ |
+| Surface | API key | Session | SCRAM |
+|---------|---------|---------|-------|
+| HTTP `/auth/*` | ✅ | mints | ❌ |
+| HTTP `/collections/*`, `/query` | ✅ | ✅ | ❌ |
+| HTTP `/admin/*` (audit logged) | ✅ | ✅ | ❌ |
+| gRPC | ✅ | ✅ | ❌ |
+| RedWire handshake | ✅ | ✅ | ✅ |
+| PG wire | ❌ | ❌ | ✅ |
 
 ## See also
 

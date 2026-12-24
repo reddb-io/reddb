@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataValue};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataValue};
 use super::segment::{
     GraphEntityKind, GrowingSegment, SegmentConfig, SegmentError, SegmentId, SegmentScanCursor,
     SegmentState, UnifiedSegment, ZoneColPred,
@@ -839,6 +839,8 @@ pub struct SegmentManager {
     visibility_map: VisibilityMap,
     uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
+    /// Another number each time the collection is opened.
+    opening: u64,
     /// Disk-backed published collection view (reader-sharded to eliminate
     /// cross-core MESI cache-line bouncing on concurrent published point reads,
     /// `M-14`).
@@ -864,6 +866,7 @@ impl SegmentManager {
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
+            opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
@@ -2171,11 +2174,21 @@ impl SegmentManager {
     /// The callback must not re-enter storage or runtime memory admission.
     #[doc(hidden)]
     pub fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
+        self.get_with_metadata(id, |entity, _| visit(entity))
+    }
+
+    /// [`Self::get_with`], with a look-up for the entity's metadata fields.
+    #[doc(hidden)]
+    pub fn get_with_metadata<T>(
+        &self,
+        id: EntityId,
+        visit: impl for<'a> FnOnce(&'a UnifiedEntity, &dyn Fn() -> Option<&'a MetadataFields>) -> T,
+    ) -> Option<T> {
         // Growing segment first (most likely for recent inserts)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             if let Some(entity) = growing.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| growing.metadata_fields(id)));
             }
         }
 
@@ -2184,7 +2197,7 @@ impl SegmentManager {
         for segment in sealed.iter() {
             let seg = segment.read();
             if let Some(entity) = seg.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| seg.metadata_fields(id)));
             }
         }
 
@@ -3527,6 +3540,7 @@ impl SegmentManager {
         (check.segments == self.checkpoint_revisions()).then_some(check.signature)
     }
 
+    /// Older servers call this when linked against a newer 1.x engine.
     /// Reuse the derived metadata fingerprint only while its rows and stats match.
     #[doc(hidden)]
     pub fn cached_physical_root(&self, seed: u64, compute: impl FnOnce() -> u64) -> u64 {
@@ -3544,6 +3558,14 @@ impl SegmentManager {
             root,
         });
         root
+    }
+
+    /// Changes with every change of the rows in memory, without reading them.
+    /// The revisions start again when the collection is opened, so the number
+    /// of the opening is part of it.
+    #[doc(hidden)]
+    pub fn content_revision(&self) -> (u64, Vec<(u64, u64)>) {
+        (self.opening, self.checkpoint_revisions())
     }
 
     /// Visit rows in the same stable ID order as sorting `query_all`, without
@@ -5172,6 +5194,23 @@ mod tests {
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
+
+    #[test]
+    fn legacy_physical_root_cache_checks_seed_and_row_revision() {
+        let manager = SegmentManager::new("events");
+        assert_eq!(manager.cached_physical_root(1, || 10), 10);
+        assert_eq!(manager.cached_physical_root(1, || 11), 10);
+        assert_eq!(manager.cached_physical_root(2, || 20), 20);
+        manager
+            .insert(UnifiedEntity::table_row(
+                EntityId::new(1),
+                "events",
+                1,
+                vec![],
+            ))
+            .unwrap();
+        assert_eq!(manager.cached_physical_root(2, || 30), 30);
+    }
 
     #[test]
     fn resident_count_visits_only_the_segment_with_an_aborted_writer() {

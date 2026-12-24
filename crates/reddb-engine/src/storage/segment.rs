@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataStorage};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
 use super::segment_key_lookup::SegmentKeyLookup;
 use super::segment_unique_key::SegmentUniqueKey;
@@ -757,6 +757,10 @@ impl GrowingSegment {
         self.published_count = (self.row_count.rows, blocked);
     }
 
+    pub(crate) fn metadata_fields(&self, id: EntityId) -> Option<&MetadataFields> {
+        self.metadata.fields(id)
+    }
+
     pub(crate) fn has_entity_metadata(&self) -> bool {
         self.metadata.entity_count() != 0
     }
@@ -1105,8 +1109,12 @@ impl GrowingSegment {
             return None;
         }
         let mut ids = Vec::new();
-        for &(sequence, id) in &self.checkpoint_mutations {
-            if sequence > revision && self.checkpoint_latest_mutations.get(&id) == Some(&sequence) {
+        // The journal is in revision order, so skip what is already known.
+        let known = self
+            .checkpoint_mutations
+            .partition_point(|&(sequence, _)| sequence <= revision);
+        for &(sequence, id) in self.checkpoint_mutations.range(known..) {
+            if self.checkpoint_latest_mutations.get(&id) == Some(&sequence) {
                 ids.push(id);
             }
         }

@@ -21,7 +21,8 @@ pub mod writer;
 pub use append_coordinator::WalAppendCoordinator;
 pub use archiver::{
     archive_change_records, archive_snapshot, load_archived_change_records, load_backup_head,
-    load_snapshot_manifest, load_unified_manifest, load_wal_segment_manifest, publish_backup_head,
+    load_scheduled_snapshot_manifest, load_snapshot_manifest, load_unified_manifest,
+    load_wal_segment_manifest, publish_backup_head, publish_scheduled_snapshot_manifest,
     publish_snapshot_manifest, publish_unified_manifest, publish_unified_manifest_for_prefix,
     publish_wal_segment_manifest, WalArchiver,
 };

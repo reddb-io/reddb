@@ -671,9 +671,11 @@ impl RedDBRuntime {
         let db = self.inner.db.snapshot();
         let store = db.store();
         if store.get_collection(SKETCHES_STATE_COLLECTION).is_none() {
-            store
-                .create_collection(SKETCHES_STATE_COLLECTION)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                &db,
+                SKETCHES_STATE_COLLECTION,
+                crate::catalog::CollectionModel::KV,
+            )?;
         }
         if db.collection_contract(SKETCHES_STATE_COLLECTION).is_none() {
             db.save_collection_contract(sketches_state_collection_contract())
@@ -2249,8 +2251,7 @@ fn projection_single_text_arg(function: &str, args: &[Projection]) -> RedDBResul
         )));
     }
     match &args[0] {
-        Projection::Column(column) => column
-            .strip_prefix("LIT:")
+        Projection::Column(column) => reddb_rql::projection_literal::literal_text(column)
             .map(ToString::to_string)
             .ok_or_else(|| {
                 RedDBError::Query(format!("{function}(...) expects a string literal argument"))

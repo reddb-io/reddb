@@ -261,9 +261,10 @@ impl RedDBServer {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
-            self.runtime.finish_red_config_writes(&writes);
+            let warning = self.runtime.finish_red_config_writes(&writes);
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
+            insert_warning(&mut obj, warning);
             obj.insert("key".to_string(), JsonValue::String(key));
             obj.insert("set".to_string(), JsonValue::Number(count as f64));
             return json_response(200, JsonValue::Object(obj));
@@ -276,9 +277,10 @@ impl RedDBServer {
             .change_setting(&key, &config_scalar_json(&value))
         {
             Ok(_) => {
-                self.runtime.finish_red_config_writes(&writes);
+                let warning = self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
+                insert_warning(&mut obj, warning);
                 obj.insert("key".to_string(), JsonValue::String(key));
                 obj.insert("value".to_string(), value);
                 json_response(200, JsonValue::Object(obj))
@@ -365,9 +367,10 @@ impl RedDBServer {
             }
         }
 
-        self.runtime.finish_red_config_writes(&writes);
+        let warning = self.runtime.finish_red_config_writes(&writes);
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
+        insert_warning(&mut object, warning);
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
         object.insert(
             "keys".to_string(),
@@ -1910,32 +1913,29 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return Vec::new();
         };
-        let entities = manager.query_all(|_| true);
         let mut out = Vec::new();
-        for entity in entities {
+        let read = manager.try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
-                continue;
+                return true;
             };
-            let Some(named) = row.named.as_ref() else {
-                continue;
-            };
-            let key = match named.get("key") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
+            let (Some(Value::Text(key)), Some(Value::Text(value))) =
+                (row.get_field("key"), row.get_field("value"))
+            else {
+                return true;
             };
             let Some(model_name) = key.strip_prefix(AI_MODEL_KEY_PREFIX) else {
-                continue;
+                return true;
             };
             if model_name.is_empty() || model_name.contains('.') {
-                continue;
+                return true;
             }
-            let value = match named.get("value") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
-            };
-            if let Ok(parsed) = crate::json::parse_json(&value) {
+            if let Ok(parsed) = crate::json::parse_json(value) {
                 out.push((model_name.to_string(), JsonValue::from(parsed)));
             }
+            true
+        });
+        if let Err(error) = read {
+            tracing::warn!(%error, "not all registered AI models can be read");
         }
         out
     }
@@ -2517,6 +2517,12 @@ fn config_scalar_json(value: &JsonValue) -> JsonValue {
     match value {
         JsonValue::Array(_) => JsonValue::String(crate::json::to_string(value).unwrap_or_default()),
         other => other.clone(),
+    }
+}
+
+fn insert_warning(answer: &mut Map<String, JsonValue>, warning: Option<String>) {
+    if let Some(warning) = warning {
+        answer.insert("warning".to_string(), JsonValue::String(warning));
     }
 }
 

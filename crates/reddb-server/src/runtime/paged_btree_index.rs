@@ -515,15 +515,36 @@ struct OverlayBtree {
     /// Bytes held, kept current by every change: memory accounting asks on
     /// every statement and must not walk the overlay to answer.
     bytes: usize,
+    /// No checkpoint has retired an entry since this overlay read every row
+    /// of a collection without rows on disk, so it has an entry for each row.
+    holds_every_row: bool,
+}
+
+/// A range read through the index admits at most one row in this many of the
+/// collection, and never fewer than [`RANGE_CANDIDATES_MIN`]. It bounds the
+/// reads that hold the publication lock, and those whose statement stops a
+/// walk of the collection early, at its `LIMIT`.
+const RANGE_SELECTIVITY: usize = 32;
+const RANGE_CANDIDATES_MIN: usize = 64;
+/// The same bound for a statement that needs every matching row and holds no
+/// lock while it reads them. A candidate costs two to three times what the
+/// same row costs a walk of the collection, so the index wins up to a third
+/// of the rows; candidates on cold pages cost more.
+const WIDE_RANGE_SELECTIVITY: usize = 5;
+/// The IDs of a wide range stay in memory: 1.6 MB, however large the table.
+const WIDE_RANGE_CANDIDATES_MAX: usize = 200_000;
+
+/// The candidates one range read admits.
+fn candidates_max(rows: usize, wide: bool) -> usize {
+    let narrow = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+    if wide {
+        narrow.max((rows / WIDE_RANGE_SELECTIVITY).min(WIDE_RANGE_CANDIDATES_MAX))
+    } else {
+        narrow
+    }
 }
 
 /// Accounting weights of the overlay's entries.
-/// A range read through the index admits at most one row in this many of the
-/// collection, and never fewer than [`RANGE_CANDIDATES_MIN`]. Measured on
-/// disk-resident rows, a candidate costs about thirty times what the same row
-/// costs a walk of the collection.
-const RANGE_SELECTIVITY: usize = 32;
-const RANGE_CANDIDATES_MIN: usize = 64;
 const OVERLAY_POSTING_BYTES: usize = 96;
 const OVERLAY_ROW_BYTES: usize = 48;
 const OVERLAY_REVISION_BYTES: usize = std::mem::size_of::<u64>();
@@ -665,13 +686,17 @@ impl OverlayBtree {
             DeferredRows::Rows(rows) => Some(rows),
             DeferredRows::None => None,
         };
+        // A checkpoint of a table that never had a row retires nothing.
+        self.holds_every_row &= self.touched.is_empty();
         if self.revision == cut && kept.is_none() {
+            let holds_every_row = self.holds_every_row;
             // Return the old allocations for destruction outside the publication lock.
             return Some(std::mem::replace(
                 self,
                 Self {
                     revision: cut,
                     delta_ring: subtree_summary::OverlayDeltaRing::at_revision(cut),
+                    holds_every_row,
                     ..Default::default()
                 },
             ));
@@ -1055,8 +1080,11 @@ fn for_each_merged_posting(
 // checks; never extract a candidate restriction from inside an OR.
 /// The column and values of `column IN (v, …)`, or of a disjunction of
 /// equalities and `IN` lists over one column, which means the same list.
-/// `None` past [`IN_LOOKUP_VALUES_MAX`] values or for any other disjunct.
-fn equality_disjunction(filter: &Filter) -> Option<(&FieldRef, Vec<reddb_types::Value>)> {
+/// `None` past `values_max` values or for any other disjunct.
+fn equality_disjunction(
+    filter: &Filter,
+    values_max: usize,
+) -> Option<(&FieldRef, Vec<reddb_types::Value>)> {
     let mut pending = vec![filter];
     let mut column: Option<&FieldRef> = None;
     let mut values = Vec::new();
@@ -1079,7 +1107,7 @@ fn equality_disjunction(filter: &Filter) -> Option<(&FieldRef, Vec<reddb_types::
             return None;
         }
         values.extend_from_slice(more);
-        if values.len() > IN_LOOKUP_VALUES_MAX {
+        if values.len() > values_max {
             return None;
         }
     }
@@ -1405,7 +1433,7 @@ impl SkipRange {
                     column: candidate, ..
                 },
                 values,
-            )) = equality_disjunction(leaf)
+            )) = equality_disjunction(leaf, IN_LOOKUP_VALUES_MIN)
             else {
                 continue;
             };
@@ -1791,20 +1819,53 @@ impl RuntimeBtreeIndex {
         Some(manager.count())
     }
 
+    /// The published postings, read without the publication lock unless this
+    /// thread holds it (`fenced`). Until the first checkpoint there are none:
+    /// every row is in the overlay, and an empty tree stands for the rows on
+    /// disk. `None` when the collection must be read instead.
+    fn postings(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        fenced: bool,
+    ) -> Option<crate::storage::unified::store::secondary_index::SecondaryIndexRead> {
+        let published = if fenced {
+            store.secondary_index(&self.collection, &self.name, &self.identity)
+        } else {
+            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+        };
+        if published.is_some()
+            || !super::paged_hash_index::no_rows_on_disk(manager)
+            || !self.overlay.read().holds_every_row
+        {
+            return published;
+        }
+        store.empty_secondary_index()
+    }
+
     fn lookup(
         &self,
         range: &Range,
         preserve_index_order: bool,
+        wide: bool,
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
-        self.lookup_with_rows(range, preserve_index_order, not_selective, distinct, None)
+        self.lookup_with_rows(
+            range,
+            preserve_index_order,
+            wide,
+            not_selective,
+            distinct,
+            None,
+        )
     }
 
     fn lookup_with_rows(
         &self,
         range: &Range,
         preserve_index_order: bool,
+        wide: bool,
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         mut reuse: Option<&mut Option<ValidatedRangeRows>>,
@@ -1832,6 +1893,7 @@ impl RuntimeBtreeIndex {
                 range,
                 limit,
                 preserve_index_order,
+                wide,
                 not_selective,
                 distinct,
                 reuse.as_deref_mut(),
@@ -1840,6 +1902,12 @@ impl RuntimeBtreeIndex {
                     if limit < ceiling && required_bytes <= ceiling =>
                 {
                     limit = limit.saturating_mul(2).max(required_bytes).min(ceiling);
+                }
+                // Without the memory for a wide range the statement walks the
+                // collection, which also reports a row that can't be read.
+                Err(_) if wide => {
+                    not_selective.set(true);
+                    return Ok(None);
                 }
                 result => return result.map_err(crate::RedDBError::from),
             }
@@ -1865,7 +1933,7 @@ impl RuntimeBtreeIndex {
         // Each group sought and each row read count: a walk that visits more
         // than a range read would admit is answered by the walk of the
         // collection. The family probes of a group are seeks that find nothing.
-        let budget = (manager.count() / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let budget = candidates_max(manager.count(), false);
         let mut spent = 0usize;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         let mut groups = 0usize;
@@ -2017,13 +2085,12 @@ impl RuntimeBtreeIndex {
         range: &Range,
         read_bytes_max: usize,
         ids_max: usize,
+        wide: bool,
         not_selective: &std::cell::Cell<bool>,
         staged: &mut Option<ValidatedRangeRows>,
     ) -> Result<Unfenced, StoreError> {
         let generation = self.generation.load(Ordering::Acquire);
-        let Some(index) =
-            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
-        else {
+        let Some(index) = self.postings(store, manager, false) else {
             return Ok(Unfenced::Fenced);
         };
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
@@ -2050,7 +2117,7 @@ impl RuntimeBtreeIndex {
                 }
             }
         }
-        let candidates_max = (manager.count() / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let candidates_max = candidates_max(manager.count(), wide);
         let mut candidates = Vec::new();
         {
             let mut cursor = index.ordered_range(
@@ -2128,6 +2195,15 @@ impl RuntimeBtreeIndex {
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
+        if candidates.len() > ids_max {
+            // Ask for the memory before the rows are read, not halfway.
+            return Err(StoreError::ReadLimitExceeded {
+                required_bytes: candidates.len() * std::mem::size_of::<EntityId>(),
+                limit_bytes: read_bytes_max,
+            });
+        }
+        // Rows on the same page one after another, not in the order of the keys.
+        candidates.sort_unstable();
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         // Charge both the vector slots and variable-sized data. If the cut
@@ -2142,7 +2218,12 @@ impl RuntimeBtreeIndex {
                 *staged = None;
             }
         }
-        for entity_id in candidates {
+        let cancel = super::query_budget::QueryCancellationHandle::capture();
+        for (position, entity_id) in candidates.into_iter().enumerate() {
+            // The walk of the collection reports the cancellation at its start.
+            if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
+                return Ok(Unfenced::Done(None));
+            }
             let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
                 return Ok(Unfenced::Fenced);
             };
@@ -2207,6 +2288,7 @@ impl RuntimeBtreeIndex {
         range: &Range,
         limit: usize,
         preserve_index_order: bool,
+        wide: bool,
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         reuse: Option<&mut Option<ValidatedRangeRows>>,
@@ -2252,6 +2334,7 @@ impl RuntimeBtreeIndex {
                     range,
                     read_bytes_max,
                     ids_max,
+                    wide,
                     not_selective,
                     &mut staged,
                 )? {
@@ -2274,6 +2357,11 @@ impl RuntimeBtreeIndex {
                     Unfenced::Fenced => break,
                 }
             }
+        }
+        if wide {
+            // The read below holds the publication lock: too long for a wide range.
+            not_selective.set(true);
+            return Ok(None);
         }
         let mut ids = Vec::new();
         ids.try_reserve_exact(ids_max)
@@ -2298,8 +2386,7 @@ impl RuntimeBtreeIndex {
                 store.vault_publication_lock.lock()
             }
         };
-        let Some(index) = store.secondary_index(&self.collection, &self.name, &self.identity)
-        else {
+        let Some(index) = self.postings(&store, &manager, true) else {
             return Ok(None);
         };
         let overlay = self.overlay.read();
@@ -2423,7 +2510,7 @@ impl RuntimeBtreeIndex {
         // the publication fence throughout. A range that covers a sizeable
         // part of the collection is answered by the walk instead. Counting
         // stops at the bound, so it never costs more than the range it admits.
-        let candidates_max = (manager.count() / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let candidates_max = candidates_max(manager.count(), false);
         let mut counted = 0usize;
         let mut count = index.ordered_range(
             range.lower.as_ref().map(Vec::as_slice),
@@ -2567,8 +2654,7 @@ impl RuntimeBtreeIndex {
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
 
         let _publication = store.vault_publication_lock.lock();
-        let Some(index) = store.secondary_index(&self.collection, &self.name, &self.identity)
-        else {
+        let Some(index) = self.postings(&store, &manager, true) else {
             return Ok(None);
         };
         let overlay = self.overlay.read();
@@ -2592,7 +2678,7 @@ impl RuntimeBtreeIndex {
 
         let rows = manager.count();
         let max_jumps = Self::effective_skip_jump_limit(rows);
-        let candidates_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let candidates_max = candidates_max(rows, false);
         let mut stats = super::index_store::SkipScanStats::default();
         let seek_family = skip.seek_ranges[0].families[0].family;
 
@@ -2728,8 +2814,7 @@ impl RuntimeBtreeIndex {
         let max_jumps = Self::effective_skip_jump_limit(rows);
 
         let _publication = store.vault_publication_lock.lock();
-        let Some(index) = store.secondary_index(&self.collection, &self.name, &self.identity)
-        else {
+        let Some(index) = self.postings(&store, &manager, true) else {
             return false;
         };
         let overlay = self.overlay.read();
@@ -2795,8 +2880,13 @@ impl RuntimeBtreeIndex {
     }
 }
 
-/// Values of an IN list read through an index one by one.
-const IN_LOOKUP_VALUES_MAX: usize = 64;
+/// Values of an IN list read through an index one by one. The equality index
+/// of a column reads a longer list faster.
+const IN_LOOKUP_VALUES_MIN: usize = 64;
+/// A longer list for a statement that has no such path: one value for this
+/// many rows of the collection. A value costs what a walk of the collection
+/// takes for about 25 rows.
+const IN_LOOKUP_ROWS_PER_VALUE: usize = 64;
 
 /// Rows read from each group by a walk of groups: one vouches for the group,
 /// the second spares the walk of the collection when the first is a version
@@ -3024,13 +3114,13 @@ impl IndexStore {
         // Release descriptor guards before admission samples memory pools.
         for (provider, range) in self.paged_btree_choices(collection, filter) {
             let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, false, &not_selective, None)? {
+            match provider.lookup(&range, false, false, &not_selective, None)? {
                 Some(candidates) => return Ok(Some(candidates)),
                 None if not_selective.get() => {}
                 None => break,
             }
         }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter)? {
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, true, false)? {
             return Ok(Some(ids));
         }
         self.paged_btree_skip_scan(collection, filter)
@@ -3139,14 +3229,17 @@ impl IndexStore {
 
     /// `column IN (v, …)` or `column = v OR column = w …`, a conjunct of
     /// `filter`, as the union of the rows
-    /// an index names for each value: at most [`IN_LOOKUP_VALUES_MAX`]
-    /// values, and no more rows in all than one range read admits. `None`
-    /// when any value is not answered by an index. The complete filter is
-    /// still applied to every row.
+    /// an index names for each value: at most [`IN_LOOKUP_VALUES_MIN`] values,
+    /// or for a `long` list one for [`IN_LOOKUP_ROWS_PER_VALUE`] rows, and no
+    /// more rows in all than one range read admits. `None` when any value is
+    /// not answered by an index. The complete filter is still applied to
+    /// every row.
     fn paged_btree_in_lookup(
         &self,
         collection: &str,
         filter: &Filter,
+        long: bool,
+        wide: bool,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
@@ -3170,7 +3263,12 @@ impl IndexStore {
         let Some(rows) = rows else {
             return Ok(None);
         };
-        let rows_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let rows_max = candidates_max(rows, wide);
+        let values_max = if long {
+            (rows / IN_LOOKUP_ROWS_PER_VALUE).max(IN_LOOKUP_VALUES_MIN)
+        } else {
+            IN_LOOKUP_VALUES_MIN
+        };
         // Inspect every IN/OR conjunct so an unindexed first conjunct does not
         // prevent a later indexed IN conjunct in the same AND from using the index.
         for leaf in leaves {
@@ -3178,7 +3276,7 @@ impl IndexStore {
                 continue;
             }
             let Some((field, values)) =
-                equality_disjunction(leaf).filter(|(_, values)| !values.is_empty())
+                equality_disjunction(leaf, values_max).filter(|(_, values)| !values.is_empty())
             else {
                 continue;
             };
@@ -3242,7 +3340,7 @@ impl IndexStore {
                 let mut any_not_selective = false;
                 for range in &ranges {
                     let not_selective = std::cell::Cell::new(false);
-                    match provider.lookup(range, false, &not_selective, None)? {
+                    match provider.lookup(range, false, wide, &not_selective, None)? {
                         Some(candidates) => {
                             ids.extend_from_slice(&candidates);
                             if ids.len() > rows_max {
@@ -3332,7 +3430,7 @@ impl IndexStore {
             found: std::cell::Cell::new(None),
         };
         let not_selective = std::cell::Cell::new(false);
-        let Some(ids) = provider.lookup(&range, true, &not_selective, Some(&walk))? else {
+        let Some(ids) = provider.lookup(&range, true, false, &not_selective, Some(&walk))? else {
             return Ok(None);
         };
         Ok(walk.found.get().map(|(groups, exhausted)| DistinctGroups {
@@ -3349,6 +3447,29 @@ impl IndexStore {
         order_by: &[OrderByClause],
     ) -> crate::RedDBResult<(Option<HashCandidates>, bool)> {
         self.paged_btree_lookup_with_rows(collection, filter, order_by, None)
+    }
+
+    /// The last index lookup before a statement walks the collection: a range
+    /// or a list with more rows than the other lookups admit. Only for a
+    /// statement that needs every matching row. One that stops at its `LIMIT`
+    /// can find its rows sooner in the walk.
+    pub(crate) fn paged_btree_wide_lookup(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> crate::RedDBResult<Option<HashCandidates>> {
+        if self.paged_btrees.read().is_empty() {
+            return Ok(None);
+        }
+        for (provider, range) in self.paged_btree_choices(collection, filter) {
+            let not_selective = std::cell::Cell::new(false);
+            match provider.lookup(&range, false, true, &not_selective, None)? {
+                Some(candidates) => return Ok(Some(candidates)),
+                None if not_selective.get() => {}
+                None => break,
+            }
+        }
+        self.paged_btree_in_lookup(collection, filter, true, true)
     }
 
     pub(super) fn paged_btree_lookup_with_rows(
@@ -3370,6 +3491,7 @@ impl IndexStore {
             match provider.lookup_with_rows(
                 &range,
                 ordered,
+                false,
                 &not_selective,
                 None,
                 reuse.as_deref_mut().filter(|_| {
@@ -3381,7 +3503,7 @@ impl IndexStore {
                 None => break,
             }
         }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter)? {
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, false, false)? {
             return Ok((Some(ids), false));
         }
         Ok((self.paged_btree_skip_scan(collection, filter)?, false))
@@ -5235,6 +5357,8 @@ impl RedDBRuntime {
                 }
                 true
             });
+            // Asked after the walk: rows that moved to disk during it count.
+            overlay.holds_every_row = super::paged_hash_index::no_rows_on_disk(&manager);
         }
         prepared.paged_btrees.write().insert(
             (index.collection.clone(), index.name.clone()),
@@ -5878,6 +6002,237 @@ mod tests {
         );
         all.sort();
         assert_eq!(all, (100..140).collect::<Vec<_>>());
+    }
+
+    /// A table on disk with a BTREE index and no checkpoint after the rows.
+    /// `v` is the number of the row.
+    fn numbers(rows: i64) -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
+        let directory = tempfile::tempdir().expect("numbers");
+        let options = RedDBOptions::persistent(directory.path().join("numbers.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("numbers");
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE numbers (id INTEGER, v INTEGER)",
+            "CREATE INDEX numbers_v ON numbers (v) USING BTREE",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        add_numbers(&runtime, 0..rows);
+        (directory, runtime, options)
+    }
+
+    fn add_numbers(runtime: &RedDBRuntime, rows: std::ops::Range<i64>) {
+        let rows: Vec<String> = rows.map(|id| format!("({id}, {id})")).collect();
+        for rows in rows.chunks(1000) {
+            let sql = format!("INSERT INTO numbers (id, v) VALUES {}", rows.join(", "));
+            runtime.execute_query(&sql).expect("insert numbers");
+        }
+    }
+
+    fn v_between(low: i64, high: i64) -> Filter {
+        Filter::Between {
+            field: FieldRef::column("numbers", "v"),
+            low: Value::Integer(low),
+            high: Value::Integer(high),
+        }
+    }
+
+    fn v_in(values: std::ops::Range<i64>) -> Filter {
+        Filter::In {
+            field: FieldRef::column("numbers", "v"),
+            values: values.map(Value::Integer).collect(),
+        }
+    }
+
+    /// The rows that the first lookup and the last one, for many rows, name.
+    fn named(runtime: &RedDBRuntime, filter: &Filter) -> (Option<usize>, Option<usize>) {
+        let store = runtime.index_store_ref();
+        let (narrow, _) = store
+            .paged_btree_lookup_for_query("numbers", filter, &[])
+            .expect("narrow lookup");
+        let wide = store
+            .paged_btree_wide_lookup("numbers", filter)
+            .expect("wide lookup");
+        (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
+    }
+
+    fn sorted_ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
+        let mut found = ids(runtime, sql);
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn b610_a_range_uses_its_index_before_the_first_checkpoint() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, runtime, options) = numbers(0);
+        // A checkpoint of the empty table leaves it without rows on disk.
+        runtime.flush().expect("checkpoint without rows");
+        add_numbers(&runtime, 0..1000);
+        assert_eq!(named(&runtime, &v_between(10, 19)).0, Some(10));
+        assert_eq!(named(&runtime, &v_in(10..20)).0, Some(10));
+
+        set_current_connection_id(61003);
+        for sql in [
+            "DELETE FROM numbers WHERE id = 10",
+            "UPDATE numbers SET v = 5000 WHERE id = 11",
+            "BEGIN",
+            "INSERT INTO numbers (id, v) VALUES (2000, 12)",
+            "UPDATE numbers SET v = 6000 WHERE id = 12",
+            "DELETE FROM numbers WHERE id = 13",
+            "ROLLBACK",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        clear_current_connection_id();
+        let verify = |runtime: &RedDBRuntime, when: &str| {
+            assert!(
+                named(runtime, &v_between(10, 19)).0.is_some(),
+                "{when}: the index did not answer"
+            );
+            for (condition, expected) in [
+                ("v BETWEEN 10 AND 19", (12..20).collect::<Vec<_>>()),
+                ("v >= 5000", vec![11]),
+                ("v IN (10, 11, 12, 5000, 6000)", vec![11, 12]),
+            ] {
+                let sql = format!("SELECT id FROM numbers WHERE {condition}");
+                assert_eq!(sorted_ids(runtime, &sql), expected, "{when}: {sql}");
+            }
+        };
+        verify(&runtime, "before the checkpoint");
+        runtime.flush().expect("checkpoint");
+        verify(&runtime, "after the checkpoint");
+
+        // Rows on disk and in memory: the new index has no published postings
+        // for the rows on disk, so it must not answer from memory alone.
+        runtime
+            .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 14)")
+            .expect("row in memory");
+        runtime
+            .execute_query("CREATE INDEX numbers_id ON numbers (id) USING BTREE")
+            .expect("second index");
+        let sql = "SELECT id FROM numbers WHERE id BETWEEN 995 AND 3000";
+        assert_eq!(sorted_ids(&runtime, sql), [995, 996, 997, 998, 999, 3000]);
+        runtime
+            .execute_query("DELETE FROM numbers WHERE id = 3000")
+            .expect("remove the row");
+        drop(runtime);
+        verify(
+            &RedDBRuntime::with_options(options).expect("reopen"),
+            "after a restart",
+        );
+    }
+
+    #[test]
+    fn b610_ranges_find_every_row_during_the_first_checkpoint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for _ in 0..5 {
+            let (_directory, runtime, _options) = numbers(400);
+            let stop = Arc::new(AtomicBool::new(false));
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (runtime, stop) = (runtime.clone(), Arc::clone(&stop));
+                    std::thread::spawn(move || {
+                        let mut reads = 0usize;
+                        while reads == 0 || !stop.load(Ordering::SeqCst) {
+                            let (narrow, wide) = named(&runtime, &v_between(100, 109));
+                            for found in [narrow, wide].into_iter().flatten() {
+                                assert_eq!(found, 10);
+                            }
+                            reads += 1;
+                        }
+                    })
+                })
+                .collect();
+            runtime.checkpoint().expect("first checkpoint");
+            stop.store(true, Ordering::SeqCst);
+            for reader in readers {
+                reader.join().expect("reader");
+            }
+            assert_eq!(named(&runtime, &v_between(100, 109)).0, Some(10));
+        }
+    }
+
+    #[test]
+    fn b610_a_wide_range_uses_its_index() {
+        let (_directory, runtime, options) = numbers(2000);
+        let verify = |runtime: &RedDBRuntime, when: &str| {
+            assert_eq!(
+                named(runtime, &v_between(100, 299)),
+                (None, Some(200)),
+                "{when}: a tenth of the rows"
+            );
+            assert_eq!(
+                named(runtime, &v_between(100, 699)),
+                (None, None),
+                "{when}: almost a third of the rows"
+            );
+        };
+        verify(&runtime, "before the first checkpoint");
+        runtime.flush().expect("checkpoint");
+        verify(&runtime, "after the checkpoint");
+        drop(runtime);
+
+        let runtime = open(&options);
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("result cache");
+        // From here on a walk of the table fails.
+        deny_scan_table(&runtime, "numbers");
+        verify(&runtime, "after a restart");
+        let range = "SELECT id FROM numbers WHERE v BETWEEN 100 AND 299";
+        let expected: Vec<i64> = (100..300).collect();
+        assert_eq!(sorted_ids(&runtime, range), expected);
+        assert_eq!(ids(&runtime, &format!("{range} ORDER BY v")), expected);
+        assert_eq!(
+            sorted_ids(&runtime, &format!("{range} AND id >= 290")),
+            (290..300).collect::<Vec<_>>()
+        );
+
+        // Without memory for the rows the statement walks the table instead.
+        let accounting = runtime.memory_accounting();
+        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
+        let _pressure = runtime
+            .try_reserve_query_buffer((available - 1024) as usize)
+            .expect("memory pressure");
+        let wide = runtime
+            .index_store_ref()
+            .paged_btree_wide_lookup("numbers", &v_between(100, 299));
+        assert!(wide.expect("no error").is_none());
+    }
+
+    #[test]
+    fn b610_a_long_list_uses_an_index() {
+        // One value for 64 rows: at most 200 values.
+        let (_directory, runtime, _options) = numbers(12_800);
+        for when in ["before the first checkpoint", "after the checkpoint"] {
+            assert_eq!(named(&runtime, &v_in(0..64)).0, Some(64), "{when}");
+            assert_eq!(named(&runtime, &v_in(0..150)), (None, Some(150)), "{when}");
+            assert_eq!(named(&runtime, &v_in(0..250)), (None, None), "{when}");
+            for method in ["BTREE", "HASH"] {
+                for values in [150, 250] {
+                    let list: Vec<String> = (0..values).map(|v| v.to_string()).collect();
+                    let sql = format!("SELECT id FROM numbers WHERE v IN ({})", list.join(", "));
+                    assert_eq!(
+                        sorted_ids(&runtime, &sql),
+                        (0..values).collect::<Vec<_>>(),
+                        "{when}, {method}"
+                    );
+                }
+                if method == "BTREE" {
+                    runtime
+                        .execute_query("CREATE INDEX numbers_hash ON numbers (v) USING HASH")
+                        .expect("equality index");
+                } else {
+                    runtime
+                        .execute_query("DROP INDEX numbers_hash ON numbers")
+                        .expect("drop the equality index");
+                }
+            }
+            runtime.flush().expect("checkpoint");
+        }
     }
 
     fn document_range_fixture() -> (tempfile::TempDir, RedDBRuntime) {
@@ -6942,6 +7297,101 @@ mod tests {
             ),
             [9, 10, 11, 80]
         );
+    }
+
+    #[test]
+    fn like_prefix_reads_the_text_index_and_rechecks_the_upper_bound() {
+        let (_directory, runtime, _options) = fixture();
+        deny_scan_table(&runtime, "ordered_rows");
+        runtime.invalidate_result_cache();
+        for (pattern, expected) in [
+            ("key-3%", vec![30, 31]),
+            // The inclusive candidate range includes key-31. LIKE excludes it.
+            ("key-30%", vec![30]),
+            ("key-32%", vec![]),
+        ] {
+            let sql =
+                format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
+            assert_eq!(ids(&runtime, &sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn like_prefix_matches_an_unindexed_column_after_edits_and_with_escapes() {
+        let (_directory, runtime, _options) = fixture();
+        runtime
+            .execute_query("CREATE TABLE plain_labels (id INTEGER, label TEXT)")
+            .unwrap();
+        for table in ["ordered_rows", "plain_labels"] {
+            for (i, label) in [r"tag\a", "tag_a", "tag%", "tag", "tah", "TAG", "tagged"]
+                .iter()
+                .enumerate()
+            {
+                runtime
+                    .execute_query_with_params(
+                        &format!("INSERT INTO {table} (id, label) VALUES ($1, $2)"),
+                        &[Value::Integer(50 + i as i64), Value::text(*label)],
+                    )
+                    .unwrap();
+            }
+            runtime
+                .execute_query(&format!(
+                    "UPDATE {table} SET label = 'tagged' WHERE id = 55"
+                ))
+                .unwrap();
+            runtime
+                .execute_query(&format!("DELETE FROM {table} WHERE id = 56"))
+                .unwrap();
+        }
+        for pattern in [r"tag\%", r"tag\_%", r"tag\%%", "tag_%", "tag%", "tagged%"] {
+            let sql = |table: &str| {
+                format!(
+                "SELECT id FROM {table} WHERE label LIKE '{pattern}' ORDER BY label DESC, id LIMIT 5"
+            )
+            };
+            let expected = ids(&runtime, &sql("plain_labels"));
+            assert_eq!(ids(&runtime, &sql("ordered_rows")), expected, "{pattern}");
+            if pattern == "tagged%" {
+                assert_eq!(expected, [55]);
+            }
+        }
+    }
+
+    #[test]
+    fn like_prefix_preserves_unicode_nulls_and_patterns_after_reopening() {
+        let (_directory, runtime, options) = fixture();
+        runtime.execute_query(
+            "INSERT INTO ordered_rows (id, label) VALUES (32, 'é'), (33, 'école'), (34, 'ê'), (35, NULL), (36, 'École'), (37, 'é%')"
+        ).expect("labels");
+        let check = |db: &RedDBRuntime| {
+            for (pattern, expected) in [
+                ("é%", vec![32, 33, 37]),
+                ("É%", vec![36]),
+                ("é_", vec![37]),
+                ("%cole", vec![33, 36]),
+                ("é%le", vec![33]),
+                ("é", vec![32]),
+            ] {
+                let sql =
+                    format!("SELECT id FROM ordered_rows WHERE label LIKE '{pattern}' ORDER BY id");
+                assert_eq!(ids(db, &sql), expected, "{sql}");
+            }
+            assert_eq!(
+                ids(db, "SELECT id FROM ordered_rows WHERE label LIKE 'é%' ORDER BY id LIMIT 1 OFFSET 1"),
+                [33]
+            );
+            assert_eq!(
+                ids(
+                    db,
+                    r#"SELECT id FROM ordered_rows WHERE label COLLATE "C" LIKE 'é%' ORDER BY id"#
+                ),
+                [32, 33, 37]
+            );
+        };
+        check(&runtime);
+        runtime.flush().expect("checkpoint");
+        drop(runtime);
+        check(&open(&options));
     }
 
     #[test]
