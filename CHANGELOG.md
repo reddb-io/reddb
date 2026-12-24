@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.62.25
+
+### Patch Changes
+
+- [`edadd30`](https://github.com/reddb-io/reddb/commit/edadd303fc7e5d74fa1456ff5a6b636a62d48641) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An `UPDATE` of one row that was confirmed while a checkpoint was running could be missing after a crash that came before the next checkpoint. The same could happen to changes that a server of a cluster had received from another one. Both are fixed.
+
+- [`5be97af`](https://github.com/reddb-io/reddb/commit/5be97afc8d75acb80a21923efeb1066412c0c850) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Loading more than a million rows into a table with a primary key no longer makes inserts and lookups by key very slow, neither during the load nor after a server that was killed during it starts again. This also affected `UNIQUE` indexes created with `USING HASH`. While the server saves a large table, an insert can still wait for that save: about 25 seconds with 3 million rows and a memory limit of 512 MiB.
+
 ## 1.62.24
 
 ### Patch Changes
