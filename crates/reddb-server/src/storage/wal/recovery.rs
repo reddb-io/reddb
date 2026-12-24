@@ -10,6 +10,7 @@ use super::{
 use crate::replication::logical::{ApplyMode, ApplyOutcome, LogicalChangeApplier};
 use crate::storage::backend::{BackendError, RemoteBackend};
 use crate::storage::RedDB;
+use reddb_types::Value;
 
 /// A point to which the database can be restored.
 #[derive(Debug, Clone)]
@@ -110,6 +111,35 @@ impl RestorePlan {
     }
 }
 
+/// How far a copy of a single-file database goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyPosition {
+    /// Set once per database file. Another value means another history.
+    created_at_unix_ms: u128,
+    /// Rises with every checkpoint, also after a restart.
+    generation: u64,
+    /// Length of the log since that checkpoint.
+    log_bytes: u64,
+}
+
+impl CopyPosition {
+    fn read(path: &Path) -> Option<Self> {
+        let copy = reddb_file::EmbeddedRdbArtifact::open(path).ok()?;
+        Some(Self {
+            created_at_unix_ms: copy.manifest.created_at_unix_ms,
+            generation: copy.selected_superblock.generation,
+            log_bytes: copy.selected_superblock.wal_live_bytes,
+        })
+    }
+
+    /// Whether `self` has everything that `other` has, and more. `None`: they
+    /// belong to different databases, so their numbers say nothing.
+    fn is_after(&self, other: &Self) -> Option<bool> {
+        (self.created_at_unix_ms == other.created_at_unix_ms)
+            .then_some((self.generation, self.log_bytes) > (other.generation, other.log_bytes))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SnapshotDescriptor {
     key: String,
@@ -134,6 +164,7 @@ pub struct PointInTimeRecovery {
     wal_prefix: String,
     head_key: String,
     allow_incomplete: bool,
+    last_copy_key: Option<String>,
 }
 
 impl PointInTimeRecovery {
@@ -150,7 +181,15 @@ impl PointInTimeRecovery {
             snapshot_prefix,
             wal_prefix: wal_prefix.into(),
             allow_incomplete: false,
+            last_copy_key: None,
         }
+    }
+
+    /// The file that a server uploads with every checkpoint. If it goes further
+    /// than the newest backup and its log, a restore without a time takes it.
+    pub(crate) fn with_last_copy(mut self, key: Option<String>) -> Self {
+        self.last_copy_key = key;
+        self
     }
 
     /// Where the description of the newest backup is, if not next to the snapshots.
@@ -220,6 +259,79 @@ impl PointInTimeRecovery {
             }
         }
         Ok(false)
+    }
+
+    /// Replaces the downloaded snapshot with the last copy of the server, if that
+    /// one goes further. Returns the position in the log that it reaches at least.
+    fn take_newer_last_copy(
+        &self,
+        plan: &RestorePlan,
+        dest_path: &Path,
+    ) -> Result<Option<u64>, BackendError> {
+        let Some(key) = self
+            .last_copy_key
+            .as_deref()
+            .filter(|_| plan.target_time == 0)
+        else {
+            return Ok(None);
+        };
+        let copy = reddb_file::ServerlessWriterLeaseTempFile::new("last-copy");
+        if !self.backend.download(key, copy.path())? {
+            return Ok(None);
+        }
+        let undecided = |reason: &str| {
+            BackendError::Internal(format!(
+                "nobody can say whether the newest backup, `{}`, or the last copy of the server, \
+                 `{key}`, has the newest rows: {reason}. To start with the last copy, set \
+                 RED_AUTO_RESTORE=false. To start with the backup, set \
+                 RED_RESTORE_TO_TIMESTAMP=9999999999999. Remove the setting after the start, and \
+                 make a new backup",
+                plan.snapshot_key
+            ))
+        };
+        let last = CopyPosition::read(copy.path())
+            .ok_or_else(|| undecided("the last copy can't be read"))?;
+        let backup = CopyPosition::read(dest_path)
+            .ok_or_else(|| undecided("the backup isn't a database in a single file"))?;
+        let is_after = last
+            .is_after(&backup)
+            .ok_or_else(|| undecided("they come from different databases"))?;
+        if !is_after {
+            return Ok(None);
+        }
+        let mut reached = plan.base_lsn;
+        if !plan.wal_segments.is_empty() {
+            // The log continues after this backup. The last copy knows how far the
+            // log was stored when it was written.
+            let db = RedDB::open(copy.path())
+                .map_err(|err| undecided(&format!("the last copy can't be opened: {err}")))?;
+            let stored = db
+                .store()
+                .try_get_config("timeline.last_archived_lsn")
+                .map_err(|err| undecided(&format!("the last copy can't be read: {err}")))?;
+            reached = match stored {
+                Some(Value::UnsignedInteger(lsn)) => lsn,
+                Some(Value::Integer(lsn)) => u64::try_from(lsn).unwrap_or(0),
+                _ => 0,
+            };
+            if reached < plan.log_end {
+                return Ok(None);
+            }
+            drop(db);
+        }
+        std::fs::copy(copy.path(), dest_path)
+            .and_then(|_| std::fs::OpenOptions::new().write(true).open(dest_path))
+            .and_then(|file| file.sync_all())
+            .map_err(|err| {
+                BackendError::Transport(format!("copy of the last state failed: {err}"))
+            })?;
+        tracing::info!(
+            target: "reddb::backup::restore",
+            backup = %plan.snapshot_key,
+            last_copy = %key,
+            "the last copy of the server is newer than its newest backup"
+        );
+        Ok(Some(reached))
     }
 
     pub fn plan_restore(&self, target_time: u64) -> Result<RestorePlan, BackendError> {
@@ -344,6 +456,17 @@ impl PointInTimeRecovery {
                     "manifest predates snapshot_sha256 field; restore proceeding without integrity check"
                 );
             }
+        }
+
+        if let Some(recovered_to_lsn) = self.take_newer_last_copy(plan, dest_path)? {
+            return Ok(RecoveryResult {
+                snapshot_used: plan.snapshot_id,
+                wal_segments_replayed: 0,
+                records_applied: 0,
+                recovered_to_lsn,
+                recovered_to_time: plan.snapshot_time,
+                warning: None,
+            });
         }
 
         let db = RedDB::open(dest_path).map_err(|err| {
@@ -793,6 +916,20 @@ mod tests {
         let result = recovery.restore_to(target_time, &restore_path);
         let _ = std::fs::remove_dir_all(&temp_dir);
         result
+    }
+
+    #[test]
+    fn copies_of_different_databases_are_not_compared() {
+        let copy = |created_at_unix_ms, generation, log_bytes| CopyPosition {
+            created_at_unix_ms,
+            generation,
+            log_bytes,
+        };
+        assert_eq!(copy(1, 5, 0).is_after(&copy(1, 4, 9)), Some(true));
+        assert_eq!(copy(1, 4, 9).is_after(&copy(1, 4, 8)), Some(true));
+        assert_eq!(copy(1, 4, 9).is_after(&copy(1, 4, 9)), Some(false));
+        assert_eq!(copy(1, 4, 9).is_after(&copy(1, 5, 0)), Some(false));
+        assert_eq!(copy(1, 9, 0).is_after(&copy(2, 4, 0)), None);
     }
 
     #[test]
