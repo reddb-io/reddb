@@ -377,6 +377,48 @@ mod tests {
 
     use super::TransactionState;
 
+    /// A snapshot shows the changes of all savepoints or of none.
+    #[test]
+    fn savepoints_become_visible_with_their_transaction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let state = TransactionState::new();
+        let manager = state.snapshot_manager();
+        let stop = AtomicBool::new(false);
+        let current = parking_lot::RwLock::new(std::sync::Arc::new(Vec::new()));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let xids = std::sync::Arc::clone(&current.read());
+                    let snapshot = manager.fresh_read_snapshot();
+                    let seen = xids.iter().filter(|xid| snapshot.sees(**xid, 0)).count();
+                    if seen != 0 && seen != xids.len() {
+                        return Some((seen, xids.len()));
+                    }
+                }
+                None
+            });
+            for _ in 0..2_000 {
+                if reader.is_finished() {
+                    break;
+                }
+                let mut xids = vec![state.begin(41, IsolationLevel::SnapshotIsolation)];
+                for index in 0..64 {
+                    let name = format!("s{index}");
+                    xids.push(state.savepoint(41, &name).expect("transaction"));
+                    if index % 2 == 0 {
+                        state.release_savepoint(41, &name).expect("savepoint");
+                    }
+                }
+                *current.write() = std::sync::Arc::new(xids);
+                state.commit(41, |_| Ok::<_, ()>(())).expect("commit");
+            }
+            stop.store(true, Ordering::Release);
+            let part = reader.join().expect("reader");
+            assert_eq!(part, None, "a snapshot showed a part of a transaction");
+        });
+    }
+
     #[test]
     fn begin_commit_and_rollback_update_snapshot_state() {
         let state = TransactionState::new();
