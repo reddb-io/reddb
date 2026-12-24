@@ -1035,10 +1035,10 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         .expect("create reader");
     auth.create_user("agent_writer", "writer-pw-123", Role::Write)
         .expect("create writer");
-    auth.create_user("fixture_checkout", "checkout-test-only-24w", Role::Admin)
+    auth.create_user("agent_admin", "admin-pw-123", Role::Admin)
         .expect("create checkout administrator");
     let checkout_tok = auth
-        .authenticate("fixture_checkout", "checkout-test-only-24w")
+        .authenticate("agent_admin", "admin-pw-123")
         .expect("auth checkout administrator")
         .token;
     let read_tok = auth
@@ -1208,7 +1208,9 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             assert_eq!(st, 200);
             let denied: serde_json::Value = serde_json::from_slice(&body).expect("checkout json");
             assert_eq!(denied["result"]["isError"], true);
-            let why = denied["result"]["content"][0]["text"].as_str().expect("reason");
+            let why = denied["result"]["content"][0]["text"]
+                .as_str()
+                .expect("reason");
             assert!(why.contains("permission denied") && why.contains("CHECKOUT"));
         }
         let token = if checkout { &checkout_tok } else { &write_tok };
