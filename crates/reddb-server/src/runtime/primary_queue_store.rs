@@ -2718,7 +2718,13 @@ impl PrimaryQueueStore {
         {
             return Ok(());
         }
-        if let Some(manager) = store.get_collection(queue) {
+        self.show_attempts(queue, message_id, attempts);
+        Ok(())
+    }
+
+    /// The count that the message itself shows. The metadata row decides.
+    fn show_attempts(&self, queue: &str, message_id: MessageId, attempts: u32) {
+        if let Some(manager) = self.store().get_collection(queue) {
             if let Some(mut entity) = manager.get(EntityId::new(message_id)) {
                 if let EntityData::QueueMessage(message) = &mut entity.data {
                     message.attempts = attempts;
@@ -2726,7 +2732,50 @@ impl PrimaryQueueStore {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Autocommit has no transaction around the rows of one queue command, so
+    /// each command must publish its rows together.
+    fn publishes_alone(&self) -> bool {
+        !UnifiedStore::deferred_store_wal_capture_active() && self.runtime.current_xid().is_none()
+    }
+
+    /// Take away the reservation of a delivery that failed and store its
+    /// attempt count, both in one WAL batch. Written one after the other, a
+    /// crash in between counted the same delivery again or lost all earlier
+    /// ones. Call under the publication lock, only when `publishes_alone`.
+    fn publish_failed_delivery(
+        &self,
+        pending_id: EntityId,
+        queue: &str,
+        group: &str,
+        message_id: MessageId,
+        attempts: u32,
+    ) -> Result<QueueMetaCdcChanges> {
+        let store = self.store();
+        let mut rows = crate::storage::unified::store::RowPublication::default();
+        rows.deletes
+            .push((QUEUE_META_COLLECTION.to_string(), pending_id));
+        for (id, _) in self.subject_rows(KIND_ATTEMPTS_LC, queue, Some(group), Some(message_id)) {
+            rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
+        }
+        let fields = HashMap::from([
+            ("kind".into(), Value::text(KIND_ATTEMPTS_LC)),
+            ("queue".into(), Value::text(queue)),
+            ("group".into(), Value::text(group)),
+            ("message_id".into(), Value::UnsignedInteger(message_id)),
+            ("attempts".into(), Value::UnsignedInteger(attempts as u64)),
+        ]);
+        rows.inserts.push((
+            QUEUE_META_COLLECTION.to_string(),
+            queue_meta_entity_with_id(store.next_entity_id(), fields),
+            None,
+        ));
+        let meta_cdc = self.capture_meta_cdc(&rows);
+        store.publish_rows(rows).map_err(queue_error)?;
+        self.show_attempts(queue, message_id, attempts);
+        self.runtime.queue_hot_index().reload_pending(queue);
+        Ok(meta_cdc)
     }
 
     fn clear_attempts(&self, queue: &str, message_id: MessageId, group: &str) {
@@ -3418,6 +3467,32 @@ impl QueueStore for PrimaryQueueStore {
         })
     }
 
+    fn release_failed(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
+        if !self.publishes_alone() {
+            self.bump_attempt(txn, delivery_id)?;
+            return self.release_pending(txn, delivery_id);
+        }
+        let store = self.store();
+        let publication = store.vault_publication_lock.lock();
+        // Looked up under the lock: a second NACK of the same delivery finds
+        // nothing and doesn't count it again.
+        let (pending_id, row) = self
+            .find_pending_by_delivery(delivery_id)
+            .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
+        let attempts = self
+            .read_attempts(&row.queue, row.message_id, &row.group)
+            .saturating_add(1);
+        let meta_cdc = self.publish_failed_delivery(
+            pending_id,
+            &row.queue,
+            &row.group,
+            row.message_id,
+            attempts,
+        )?;
+        drop(publication);
+        self.emit_meta_cdc(&meta_cdc)
+    }
+
     fn read_pending_attempt(&self, delivery_id: &str) -> Result<BumpedAttempt> {
         let (_, row) = self
             .find_pending_by_delivery(delivery_id)
@@ -3741,6 +3816,11 @@ impl QueueStore for PrimaryQueueStore {
         // monotonic `now` argument the same way so the comparison
         // happens in a single domain.
         let now_ns = instant_to_unix_ns(now);
+        let alone = self.publishes_alone();
+        let store = self.store();
+        // Another reader or a NACK must not end the same deliveries between the
+        // search and the change, or they are counted twice.
+        let publication = alone.then(|| store.vault_publication_lock.lock());
         let rows = match super::queue_storage_index::deadline_rows(&self.runtime, queue, now_ns) {
             Ok(Some(rows)) => rows,
             Ok(None) => self.subject_rows(KIND_PENDING_LC, queue, None, None),
@@ -3781,22 +3861,32 @@ impl QueueStore for PrimaryQueueStore {
                         }
                     }
                     if prior < attempts {
+                        if alone {
+                            let meta_cdc = self
+                                .publish_failed_delivery(id, queue, &group, message_id, attempts)?;
+                            // The change is stored, so the read goes on.
+                            let _ = self.emit_meta_cdc(&meta_cdc);
+                            released.push(message_id);
+                            continue;
+                        }
                         self.write_attempts(queue, message_id, &group, attempts)?;
                     }
                 }
-                if super::vcs_queue::delete_metadata(self.store().as_ref(), id).is_ok() {
+                if super::vcs_queue::delete_metadata(store.as_ref(), id).is_ok() {
                     deleted_meta.push(id);
                     released.extend(row_u64(&row, "message_id"));
                 }
             }
         }
+        drop(publication);
         if !deleted_meta.is_empty() {
             let _ = self.emit_meta_delete_ids(&deleted_meta);
+        }
+        if !released.is_empty() {
             let hot = self.runtime.queue_hot_index();
             hot.reload_pending(queue);
             // The in-memory list of a WORK queue left these messages out while
             // they were being processed.
-            let store = self.store();
             let released: Vec<(u64, MessageId)> = released
                 .into_iter()
                 .filter_map(|id| {
