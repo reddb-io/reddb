@@ -667,6 +667,21 @@ mod tests {
         }
     }
 
+    /// The second of three segments is gone. It is in the middle of the chain,
+    /// or the first one that the snapshot needs.
+    #[test]
+    fn restore_refuses_a_missing_segment() {
+        for base_lsn in [0, 1] {
+            let result = run_chain_restore("missing", base_lsn, 0, |backend, metas| {
+                let manifest = reddb_file::wal_segment_manifest_key(&metas[1].key);
+                backend.delete(&metas[1].key).expect("delete segment");
+                backend.delete(&manifest).expect("delete manifest");
+            });
+            let message = result.expect_err("a missing segment").to_string();
+            assert!(message.contains("chain"), "{message}");
+        }
+    }
+
     #[test]
     fn restore_stops_at_the_first_change_after_the_target() {
         let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("restore");
