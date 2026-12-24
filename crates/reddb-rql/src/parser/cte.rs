@@ -11,6 +11,18 @@ impl<'a> Parser<'a> {
         // Check for WITH clause
         if self.check(&Token::With) && !self.is_with_filter_context() {
             let with_clause = self.parse_with_clause()?;
+            // The binder walks the main query after inlining. CTE definitions
+            // may be removed or duplicated, so their slots cannot be used here.
+            if let Some(searches) = &mut self.vector_bindings {
+                if searches.iter().any(|s| s.indices().next().is_some()) {
+                    return Err(ParseError::new(
+                        "VECTOR SEARCH parameters in a CTE definition are not supported"
+                            .to_string(),
+                        self.position(),
+                    ));
+                }
+                searches.clear();
+            }
             let query = self.parse_query_expr()?;
 
             // Expect end of input

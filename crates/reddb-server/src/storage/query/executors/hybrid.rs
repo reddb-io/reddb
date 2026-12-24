@@ -774,7 +774,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         // With pure structural ranking (weight=0), order should be 1, 2, 3
@@ -821,7 +820,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         // Intersection of structured [1,2,3] and vectors [2,3,4] should be [2,3]
@@ -866,7 +864,6 @@ mod tests {
             include_vectors: false,
             include_metadata: false,
             threshold: None,
-            params: Default::default(),
         };
 
         // RRF with k=60
