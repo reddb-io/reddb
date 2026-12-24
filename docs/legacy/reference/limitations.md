@@ -184,9 +184,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
   addresses with the login or an API key of an administrator without a tenant.
   [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
-- **Two HTTP environment variables have no effect** (measured in v1.62.24; a fix is planned):
-  `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS`. Use the options
-  `--http-handler-timeout-ms` and `--http-retry-after-secs` of `red server`.
+- **Up to v1.62.26, two HTTP environment variables have no effect:**
+  `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS`. In these versions, use
+  the options `--http-handler-timeout-ms` and `--http-retry-after-secs` of `red server`.
 - **With many tables, `GET /health` can answer `503` permanently, although the server works**
   (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
   with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints

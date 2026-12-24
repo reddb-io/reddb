@@ -7717,6 +7717,38 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(limits.retry_after_secs_env, Some(9));
     }
 
+    /// B-507: an option that isn't given must stay unset. A default in the
+    /// option's definition hid the variable and the stored setting.
+    #[test]
+    fn http_limits_that_are_not_given_leave_the_variables_in_charge() {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::set(&[
+            ("REDDB_HTTP_HANDLER_TIMEOUT_MS", "7000"),
+            ("REDDB_HTTP_RETRY_AFTER_SECS", "9"),
+        ]);
+        for command in ["server", "replica"] {
+            let limits = build_http_limits_cli_input(&parsed_flags(command, &[])).unwrap();
+            assert_eq!(limits.handler_timeout_ms_flag, None, "{command}");
+            assert_eq!(limits.handler_timeout_ms_env, Some(7_000), "{command}");
+            assert_eq!(limits.retry_after_secs_flag, None, "{command}");
+            assert_eq!(limits.retry_after_secs_env, Some(9), "{command}");
+        }
+    }
+
+    /// The options of `red <command> <options>`, read by the real parser.
+    fn parsed_flags(command: &str, options: &[&str]) -> HashMap<String, FlagValue> {
+        let args: Vec<String> = std::iter::once(&command)
+            .chain(options)
+            .map(|arg| arg.to_string())
+            .collect();
+        let tokens = cli::token::tokenize(&args);
+        let parser =
+            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some(command)));
+        let result = parser.parse(&tokens);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.flags
+    }
+
     #[test]
     fn build_http_limits_rejects_zero_cap_flag() {
         let _lock = env_lock().lock().unwrap();
