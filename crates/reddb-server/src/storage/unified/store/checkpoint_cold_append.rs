@@ -352,7 +352,9 @@ pub(crate) struct PreparedSparseDelta {
     previous_segments: Vec<(u64, u64)>,
     snapshot_revisions: Vec<(u64, u64)>,
     untracked_visibility_revision: u64,
-    excluded_xids: std::collections::HashSet<u64>,
+    /// The transactions that created and deleted each prepared row. One of
+    /// them may be open or rolled back when the fence is taken.
+    transactions: Vec<(EntityId, u64, u64)>,
     pending_vault: std::collections::HashSet<EntityId>,
     base_max_id: Option<u64>,
     data_tree_ptr: usize,
@@ -535,6 +537,7 @@ impl UnifiedStore {
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, true);
 
         let mut rows = HashMap::with_capacity(ids.len());
+        let mut transactions = Vec::with_capacity(ids.len());
         let slot_count = 1 + secondary_handles.len();
         let mut pre_verified_postings: Vec<Vec<(Vec<u8>, EntityId)>> = (0..slot_count)
             .map(|slot| {
@@ -877,12 +880,14 @@ impl UnifiedStore {
                         paged_proof,
                         key_p,
                         entity.max_transaction_id(),
+                        (id, entity.xmin, entity.xmax),
                     ))
                 });
                 if let Some(err) = secondary_err {
                     return Err(err);
                 }
-                let Some(Some((raw, projected, paged_proof, key_p, max_xid))) = row_info else {
+                let Some(Some((raw, projected, paged_proof, key_p, max_xid, writers))) = row_info
+                else {
                     continue;
                 };
                 let alternative = projected.as_ref().filter(|_| paged_proof);
@@ -931,6 +936,7 @@ impl UnifiedStore {
                 }
                 used_bytes = used_bytes.saturating_add(row_cost);
                 changed_xid_high_water_mark = changed_xid_high_water_mark.max(max_xid);
+                transactions.push(writers);
                 if overflow_eligible {
                     overflow_chunk_bytes = overflow_chunk_bytes.saturating_add(final_bytes.len());
                     overflow_chunk.push((id, final_bytes));
@@ -1162,7 +1168,7 @@ impl UnifiedStore {
             previous_segments,
             snapshot_revisions,
             untracked_visibility_revision,
-            excluded_xids,
+            transactions,
             pending_vault,
             base_max_id,
             data_tree_ptr,
@@ -1356,7 +1362,6 @@ impl UnifiedStore {
                                 && prep.previous_segments == previous.segments
                                 && prep.untracked_visibility_revision
                                     == current.untracked_visibility_revision
-                                && prep.excluded_xids == *current.excluded_xids
                                 && prep.pending_vault == *current.pending_vault
                                 && prep.base_max_id == base_max_id
                                 && prep.prewrite_epoch.is_none_or(|epoch| {
@@ -1393,6 +1398,15 @@ impl UnifiedStore {
                                 tail_mutated.into_iter().collect();
                             superseded.extend(removed.iter().copied());
                             superseded.extend(deferred.iter().copied());
+                            // Other transactions are open now than during the
+                            // preparation. Only their rows are done again.
+                            let excluded = |xid: &u64| current.excluded_xids.contains(xid);
+                            superseded.extend(
+                                prep.transactions
+                                    .iter()
+                                    .filter(|(_, xmin, xmax)| excluded(xmin) || excluded(xmax))
+                                    .map(|(id, _, _)| *id),
+                            );
                             Some((prep, superseded))
                         });
 
