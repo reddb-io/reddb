@@ -965,6 +965,16 @@ impl RedDBRuntime {
             final_count,
         )?;
         self.publish_collection_drop(&query.name)?;
+        // A hypertable is a table too. Without this, the next table with its
+        // name would be a hypertable again.
+        self.clear_sealed_timeseries(&query.name)?;
+        let was_hypertable = self
+            .inner
+            .db
+            .snapshot()
+            .hypertables()
+            .unregister(&query.name)
+            .is_some();
 
         let orphaned_indices: Vec<String> = self
             .inner
@@ -1012,6 +1022,13 @@ impl RedDBRuntime {
             .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if was_hypertable {
+            self.inner
+                .db
+                .snapshot()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
         // Issue #119: a dropped collection vanishes from every
@@ -2002,6 +2019,7 @@ impl RedDBRuntime {
             ));
         }
         let snapshots = self.snapshot_manager();
+        let max_rows = materialization_limit::max_materialized_rows(&self.inner.db.snapshot())?;
         let mut entities = Vec::new();
         let mut failure = None;
         manager.try_for_each_entity(usize::MAX, |entity| {
@@ -2014,10 +2032,10 @@ impl RedDBRuntime {
                 )));
                 return false;
             }
-            if let Err(error) = materialization_limit::guard(
-                &self.inner.db.snapshot(),
+            if let Err(error) = materialization_limit::check(
                 "ALTER TABLE column default backfill",
                 entities.len().saturating_add(1),
+                max_rows,
             ) {
                 failure = Some(error);
                 return false;
@@ -3118,7 +3136,9 @@ impl RedDBRuntime {
             // As for a table, TRUNCATE has a permission of its own and removes
             // every message, whatever the row policies say.
             return super::queue_policies::as_server(|| {
-                self.execute_queue_command(raw_query, &purge)
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_queue_command(raw_query, &purge)
+                })
             });
         }
 
@@ -4163,9 +4183,10 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     if store.get_collection(queue).is_some() {
         return Ok(());
     }
-    store
-        .create_collection(queue)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let db = runtime.inner.db.snapshot();
+    if !polymorphic_resolver::create_if_missing(&db, queue, CollectionModel::Queue)? {
+        return Ok(());
+    }
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner

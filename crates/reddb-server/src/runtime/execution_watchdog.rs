@@ -160,6 +160,8 @@ impl ExecutionWatchdog {
         })
     }
 
+    /// Whether no execution is late. `/health/ready` tolerates late ones as
+    /// long as places are free.
     pub(crate) fn is_ready(&self) -> bool {
         self.timed_out_inflight.load(Ordering::Acquire) == 0 && !self.has_overdue_fast_slot()
     }
@@ -288,14 +290,14 @@ impl ExecutionTicket {
         }
     }
 
-    /// A parked server must say what it is waiting for: an idle process with
-    /// readiness degraded is otherwise indistinguishable from a deadlock.
+    /// A server must say what it is waiting for: an idle process with occupied
+    /// places is otherwise indistinguishable from a deadlock.
     fn report_overdue(&self) {
         tracing::warn!(
             target: "reddb::watchdog",
             statement = %self.describe(),
             running_secs = self.origin.elapsed().as_secs(),
-            "execution exceeded its deadline and is still running; readiness is degraded until it finishes"
+            "execution exceeded its deadline and is still running; it occupies one place for statements until it finishes"
         );
     }
 

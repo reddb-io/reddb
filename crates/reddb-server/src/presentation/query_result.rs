@@ -1281,6 +1281,41 @@ mod tests {
         assert!(!postgres.contains(assembly));
     }
 
+    /// B-655: a row that is read by its ID has the same JSON as in a scan. The
+    /// body of a document was in it in its stored, binary form, and values of
+    /// types such as `BIGINT` were `null`.
+    #[test]
+    fn grpc_answers_a_read_by_row_id_like_a_scan() {
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        for sql in [
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"name": "a", "deep": {"n": [1, 2.5]}})"#,
+            "CREATE TABLE t (id INT, big BIGINT, day DATE, code UUID, note TEXT)",
+            "INSERT INTO t (id, big, day, code, note) VALUES (1, 9007199254740993, '1970-01-31', '6f9619ff-8b86-d011-b42d-00cf4fc964ff', 'a')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let records = |sql: &str| {
+            let result = runtime.execute_query(sql).expect(sql);
+            let reply = proto_reply(result, &None, &None);
+            assert_eq!(reply.record_count, 1, "{sql}");
+            let json: crate::json::Value = crate::json::from_str(&reply.result_json)
+                .unwrap_or_else(|error| panic!("{sql}: {error}: {}", reply.result_json));
+            json.get("records").cloned().expect("records")
+        };
+        for table in ["docs", "t"] {
+            let rid = runtime.scan_collection(table, None, 1).expect("scan").items[0]
+                .logical_id()
+                .raw();
+            let scanned = records(&format!("SELECT * FROM {table}"));
+            for condition in ["rid", "entity_id", "_entity_id"] {
+                let sql = format!("SELECT * FROM {table} WHERE {condition} = {rid}");
+                assert_eq!(records(&sql), scanned, "{sql}");
+            }
+        }
+    }
+
     /// The pre-serialized scan fast path hands its string straight to the
     /// reply — no re-render, no clone of the record tree.
     #[test]

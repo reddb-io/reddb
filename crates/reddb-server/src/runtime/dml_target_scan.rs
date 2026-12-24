@@ -566,7 +566,59 @@ impl<'a> DmlTargetScan<'a> {
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
         }
+        if let Some(ids) = self.hash_in_lookup(filter, index_store)? {
+            return Ok(Some(ids));
+        }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
+    }
+
+    /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
+    /// a HASH index on disk. Only when every value has the declared type of the
+    /// column: then a key without an entry means that no row has it.
+    fn hash_in_lookup(
+        &self,
+        filter: &Filter,
+        index_store: &super::index_store::IndexStore,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        let (column, values) = match filter {
+            Filter::And(left, right) => {
+                return match self.hash_in_lookup(left, index_store)? {
+                    Some(ids) => Ok(Some(ids)),
+                    None => self.hash_in_lookup(right, index_store),
+                };
+            }
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                values,
+            } => (column, values),
+            _ => return Ok(None),
+        };
+        let Some(index) = index_store.find_hash_index_for_column(self.table, column) else {
+            return Ok(None);
+        };
+        let db = self.runtime.db();
+        // The same bound as SELECT: with more keys the walk costs less.
+        let keys_max = db
+            .store()
+            .get_collection(self.table)
+            .map_or(0, |manager| manager.count() / 32)
+            .max(128);
+        if values.len() > keys_max
+            || !query_exec::hash_in_miss_answers_filter(&db, self.table, filter)
+        {
+            return Ok(None);
+        }
+        let mut ids: Vec<EntityId> = query_exec::hash_in_lookup_by_key(
+            self.table,
+            &index.hash_lookup_name(),
+            values,
+            index_store,
+        )?
+        .to_vec();
+        // A row whose key changed can be listed under both keys.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids.into()))
     }
 
     fn document_numeric_hash_eq_lookup(

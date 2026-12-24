@@ -143,6 +143,9 @@ pub(super) fn apply_collection_default_ttl_metadata(
     let Some(default_ttl_ms) = runtime.db().collection_default_ttl_ms(collection) else {
         return;
     };
+    if runtime.importing_own_expiry(collection) {
+        return;
+    }
 
     let expires_at_ms = current_unix_ms().saturating_add(default_ttl_ms);
     metadata.push((

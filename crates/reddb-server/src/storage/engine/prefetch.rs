@@ -96,7 +96,7 @@ pub fn prefetch_page(
 }
 
 /// Coalesce `runs` and submit asynchronous kernel prefetch via `executor`
-/// (`io_uring` `IORING_OP_FADVISE` batch -> `posix_fadvise` / `F_RDADVISE` fallback).
+/// (`posix_fadvise` / `F_RDADVISE`).
 pub fn prefetch_runs_with_executor(
     executor: &mut ReadStreamExecutor,
     file: &std::fs::File,

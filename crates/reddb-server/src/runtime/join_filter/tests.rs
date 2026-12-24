@@ -450,6 +450,96 @@ fn left_tq() -> TableQuery {
     TableQuery::new("L")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn nested_loop_join(
+    left_query: &TableQuery,
+    left: &[UnifiedRecord],
+    left_table: Option<&str>,
+    left_alias: Option<&str>,
+    left_field: &FieldRef,
+    right: &[UnifiedRecord],
+    right_table: Option<&str>,
+    right_alias: Option<&str>,
+    right_field: &FieldRef,
+    join_type: JoinType,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let mut rows = Vec::new();
+    execute_runtime_nested_loop_join(
+        left_query,
+        left,
+        left_table,
+        left_alias,
+        left_field,
+        right,
+        right_table,
+        right_alias,
+        right_field,
+        join_type,
+        &mut rows,
+    )?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_join(
+    left_query: &TableQuery,
+    left: &[UnifiedRecord],
+    left_table: Option<&str>,
+    left_alias: Option<&str>,
+    left_field: &FieldRef,
+    right: &[UnifiedRecord],
+    right_table: Option<&str>,
+    right_alias: Option<&str>,
+    right_field: &FieldRef,
+    join_type: JoinType,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let mut rows = Vec::new();
+    execute_runtime_hash_join(
+        left_query,
+        left,
+        left_table,
+        left_alias,
+        left_field,
+        right,
+        right_table,
+        right_alias,
+        right_field,
+        join_type,
+        &mut rows,
+    )?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn indexed_join(
+    left_query: &TableQuery,
+    left: &[UnifiedRecord],
+    left_table: Option<&str>,
+    left_alias: Option<&str>,
+    left_field: &FieldRef,
+    right: &[UnifiedRecord],
+    right_table: Option<&str>,
+    right_alias: Option<&str>,
+    right_field: &FieldRef,
+    join_type: JoinType,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let mut rows = Vec::new();
+    execute_runtime_indexed_join(
+        left_query,
+        left,
+        left_table,
+        left_alias,
+        left_field,
+        right,
+        right_table,
+        right_alias,
+        right_field,
+        join_type,
+        &mut rows,
+    )?;
+    Ok(rows)
+}
+
 fn both_join_count(
     left: &[UnifiedRecord],
     right: &[UnifiedRecord],
@@ -460,13 +550,11 @@ fn both_join_count(
     label: &str,
 ) {
     let tq = left_tq();
-    let nl = execute_runtime_nested_loop_join(
-        &tq, left, None, None, lf, right, None, None, rf, join_type,
-    )
-    .unwrap_or_else(|e| panic!("nested_loop {label}: {e}"));
+    let nl = nested_loop_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
+        .unwrap_or_else(|e| panic!("nested_loop {label}: {e}"));
     assert_eq!(nl.len(), expected, "nested_loop {label}");
 
-    let hj = execute_runtime_hash_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
+    let hj = hash_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
         .unwrap_or_else(|e| panic!("hash_join {label}: {e}"));
     assert_eq!(hj.len(), expected, "hash_join {label}");
 }
@@ -570,7 +658,7 @@ fn join_semantics_null_both_sides_inner() {
     let tq = left_tq();
     let lf = jfield("k");
     let rf = jfield("k");
-    let nl = execute_runtime_nested_loop_join(
+    let nl = nested_loop_join(
         &tq,
         &left,
         None,
@@ -583,7 +671,7 @@ fn join_semantics_null_both_sides_inner() {
         JoinType::Inner,
     )
     .unwrap();
-    let hj = execute_runtime_hash_join(
+    let hj = hash_join(
         &tq,
         &left,
         None,
@@ -614,7 +702,7 @@ fn join_semantics_missing_field_nested_loop_no_inner_match() {
     let tq = left_tq();
     let lf = jfield("k");
     let rf = jfield("k");
-    let nl = execute_runtime_nested_loop_join(
+    let nl = nested_loop_join(
         &tq,
         &left,
         None,
@@ -767,7 +855,7 @@ fn join_semantics_result_columns_preserved_after_join() {
     let tq = left_tq();
     let lf = jfield("l_id");
     let rf = jfield("l_id"); // right has no "l_id" → left outer pads right with nulls
-    let nl = execute_runtime_nested_loop_join(
+    let nl = nested_loop_join(
         &tq,
         &left,
         None,
@@ -804,7 +892,7 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
     let lf = jfield("k");
     let rf = jfield("k");
 
-    let indexed_inner = execute_runtime_indexed_join(
+    let indexed_inner = indexed_join(
         &tq,
         &left,
         None,
@@ -817,7 +905,7 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         JoinType::Inner,
     )
     .expect("indexed inner join");
-    let hashed_inner = execute_runtime_hash_join(
+    let hashed_inner = hash_join(
         &tq,
         &left,
         None,
@@ -839,7 +927,7 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
     );
 
     // Left outer pads the unmatched left key (3) with a null right side.
-    let indexed_left = execute_runtime_indexed_join(
+    let indexed_left = indexed_join(
         &tq,
         &left,
         None,
@@ -873,7 +961,7 @@ fn indexed_count(
     join_type: JoinType,
 ) -> usize {
     let tq = left_tq();
-    execute_runtime_indexed_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
+    indexed_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
         .unwrap()
         .len()
 }

@@ -6521,6 +6521,240 @@ async fn postgres_reads_give_every_row_or_an_error() {
     }
 }
 
+/// A statement that needs every row of a table on one server is refused when
+/// the table has fewer copies than the cluster has servers (B-676). It read the
+/// rows that the asked server had, and a `DELETE` removed rows because of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let port = nodes[0].http_port;
+    tokio::task::spawn_blocking(move || {
+        for table in ["part", "other_part"] {
+            let policy = format!(r#"{{"collection":"{table}","replication_factor":2}}"#);
+            let (status, _, body) =
+                http_request(port, "POST", "/cluster/tiering/policy", Some(&policy));
+            assert_eq!(status, 200, "{body}");
+        }
+    })
+    .await
+    .expect("policies");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|node| node.coordinator.tiering_policies().len() == 2)
+    {
+        assert!(Instant::now() < deadline, "the policies did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let first = &runtimes[0];
+        for table in ["whole", "other_whole", "part", "other_part"] {
+            let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, n BIGINT, v TEXT)");
+            exec_sql(first, &sql).expect("CREATE TABLE");
+            for id in 1..=30 {
+                let n = 31 - id;
+                let sql = format!("INSERT INTO {table} (id, n, v) VALUES ({id}, {n}, 'a')");
+                exec_sql(first, &sql).expect("INSERT");
+            }
+        }
+        exec_sql(first, "CREATE VIEW seen AS SELECT id FROM part").expect("CREATE VIEW");
+        let rows: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
+        for runtime in &runtimes {
+            for table in ["whole", "other_whole"] {
+                assert_stored(runtime, table, &rows);
+            }
+        }
+
+        for (server, runtime) in runtimes.iter().enumerate() {
+            let refused = [
+                "SELECT a.id FROM whole a JOIN part b ON a.id = b.id",
+                "SELECT a.id FROM part a LEFT JOIN whole b ON a.id = b.id",
+                "SELECT a.id FROM part a JOIN other_part b ON a.id = b.id",
+                "WITH w AS (SELECT id FROM part) SELECT id FROM w",
+                "SELECT id FROM (SELECT id FROM part) d",
+                "SELECT id FROM whole UNION ALL SELECT id FROM part",
+                "SELECT id FROM seen",
+                "SELECT id FROM whole WHERE 30 = (SELECT COUNT(*) FROM part)",
+                "SELECT id, (SELECT COUNT(*) FROM part) AS c FROM whole",
+                "SELECT id FROM whole WHERE id IN (SELECT n FROM part)",
+                "SELECT id FROM part WHERE id NOT IN (SELECT n FROM other_part)",
+                "SELECT id FROM part WHERE EXISTS (SELECT 1 FROM other_part)",
+                "DELETE FROM whole WHERE id = 3 AND 30 > (SELECT COUNT(*) FROM part)",
+                "DELETE FROM part WHERE id = 3 AND id NOT IN (SELECT n FROM other_part)",
+            ];
+            for sql in refused {
+                let error = exec_sql(runtime, sql).expect_err(sql).to_string();
+                assert!(
+                    error.contains("part` on one server"),
+                    "{server}: {sql}: {error}"
+                );
+            }
+            for (sql, count) in [
+                ("SELECT id FROM part", 30),
+                ("SELECT a.id FROM whole a JOIN other_whole b ON a.id = b.id", 30),
+                ("WITH w AS (SELECT id FROM whole) SELECT id FROM w", 30),
+                (
+                    "SELECT id FROM part WHERE id IN (SELECT n FROM whole) AND n > 5",
+                    25,
+                ),
+                // The same key places both tables, so the partners are together.
+                (
+                    "SELECT id FROM part WHERE id IN (SELECT id FROM other_part WHERE n > 5)",
+                    25,
+                ),
+                (
+                    "SELECT id FROM part WHERE id NOT IN (SELECT id FROM other_part WHERE n > 5)",
+                    5,
+                ),
+                (
+                    "SELECT id FROM part a WHERE EXISTS (SELECT 1 FROM other_part b WHERE b.id = a.id AND b.n > 5)",
+                    25,
+                ),
+                (
+                    "SELECT id FROM part a WHERE NOT EXISTS (SELECT 1 FROM other_part b WHERE b.id = a.id AND b.n > 5)",
+                    5,
+                ),
+                (
+                    "SELECT id FROM part WHERE id = 3 AND id IN (SELECT id FROM other_part)",
+                    1,
+                ),
+            ] {
+                let found = exec_sql(runtime, sql).expect(sql).result.records.len();
+                assert_eq!(found, count, "{server}: {sql}");
+            }
+        }
+        for table in ["whole", "part"] {
+            let sql = format!("SELECT id FROM {table}");
+            assert_eq!(exec_sql(first, &sql).expect(&sql).result.records.len(), 30);
+        }
+    })
+    .await
+    .expect("statements");
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// A window function and `DISTINCT` compare rows of the whole table. Each server
+/// did that for its own rows only (B-678).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_window_function_sees_the_rows_of_every_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let port = nodes[0].http_port;
+    tokio::task::spawn_blocking(move || {
+        let policy = r#"{"collection":"part","replication_factor":2}"#;
+        let (status, _, body) = http_request(port, "POST", "/cluster/tiering/policy", Some(policy));
+        assert_eq!(status, 200, "{body}");
+    })
+    .await
+    .expect("policy");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|node| node.coordinator.tiering_policies().len() == 1)
+    {
+        assert!(Instant::now() < deadline, "the policy did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let first = &runtimes[0];
+        for table in ["whole", "part"] {
+            let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, n BIGINT, v TEXT)");
+            exec_sql(first, &sql).expect("CREATE TABLE");
+            for id in 1..=30 {
+                let n = id % 3;
+                let sql = format!("INSERT INTO {table} (id, n, v) VALUES ({id}, {n}, 'a')");
+                exec_sql(first, &sql).expect("INSERT");
+            }
+        }
+        let rows: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
+        for runtime in &runtimes {
+            assert_stored(runtime, "whole", &rows);
+        }
+        let read = |runtime: &RedDBRuntime, sql: &str| -> Vec<(i64, i64)> {
+            let mut rows: Vec<_> = exec_sql(runtime, sql)
+                .expect(sql)
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    let value = |name| val_as_i64(row.get(name)).unwrap_or(-1);
+                    (value("id"), value("w"))
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let expected = |w: &dyn Fn(i64) -> i64| -> Vec<(i64, i64)> {
+            (1..=30).map(|id| (id, w(id))).collect()
+        };
+        for (server, runtime) in runtimes.iter().enumerate() {
+            for (sql, wanted) in [
+                (
+                    "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS w FROM whole",
+                    expected(&|id| id),
+                ),
+                (
+                    "SELECT id, ROW_NUMBER() OVER (PARTITION BY n ORDER BY id) AS w FROM whole",
+                    expected(&|id| (id + 2) / 3),
+                ),
+                (
+                    "SELECT id, COUNT(*) OVER () AS w FROM whole WHERE id > 0",
+                    expected(&|_| 30),
+                ),
+                (
+                    "SELECT id, LAG(id) OVER (ORDER BY id) AS w FROM whole WHERE id > 1",
+                    (2..=30)
+                        .map(|id| (id, if id == 2 { -1 } else { id - 1 }))
+                        .collect(),
+                ),
+            ] {
+                assert_eq!(read(runtime, sql), wanted, "{server}: {sql}");
+            }
+            for (sql, count) in [
+                ("SELECT DISTINCT n FROM whole", 3),
+                ("SELECT DISTINCT n, v FROM whole WHERE n > 0", 2),
+                ("SELECT DISTINCT ON (n) n, id FROM whole ORDER BY n, id", 3),
+                // The key places the rows, so each server can answer for its own.
+                ("SELECT DISTINCT id, n FROM part", 30),
+                ("SELECT DISTINCT * FROM part", 30),
+                (
+                    "SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY n) AS w FROM part",
+                    30,
+                ),
+                (
+                    "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS w FROM part WHERE id = 7",
+                    1,
+                ),
+            ] {
+                let found = exec_sql(runtime, sql).expect(sql).result.records.len();
+                assert_eq!(found, count, "{server}: {sql}");
+            }
+            for sql in [
+                "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS w FROM part",
+                "SELECT id, COUNT(*) OVER (PARTITION BY n) AS w FROM part",
+                "SELECT DISTINCT n FROM part",
+                "SELECT DISTINCT ON (n) n, id FROM part ORDER BY n, id",
+            ] {
+                let error = exec_sql(runtime, sql).expect_err(sql).to_string();
+                assert!(
+                    error.contains("every row of `part` on one server"),
+                    "{server}: {sql}: {error}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("statements");
+    for node in nodes {
+        node.kill();
+    }
+}
+
 /// Outside a cluster nothing of this is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_without_sql_work_outside_a_cluster() {

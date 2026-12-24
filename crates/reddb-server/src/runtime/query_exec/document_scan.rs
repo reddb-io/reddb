@@ -4015,6 +4015,9 @@ mod tests {
     ///    overlay inserts/updates/deletes.
     #[test]
     fn nested_dotted_paths_mixed_numerics_and_overlay_match_stock_with_zero_page_clones() {
+        if crate::runtime::ran_page_counter_test_in_child() {
+            return;
+        }
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
@@ -4279,6 +4282,9 @@ mod tests {
     ///    legacy full-entity scan on identical resident pages.
     #[test]
     fn morsel_parallel_paged_document_scan_eliminates_page_clones_and_matches_stock() {
+        if crate::runtime::ran_page_counter_test_in_child() {
+            return;
+        }
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);

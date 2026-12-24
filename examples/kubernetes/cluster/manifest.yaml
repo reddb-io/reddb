@@ -142,7 +142,7 @@ spec:
     spec:
       serviceAccountName: reddb-cluster
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 600 # a planned stop saves everything first
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -163,7 +163,7 @@ spec:
                   app.kubernetes.io/component: cluster
       containers:
         - name: reddb
-          image: ghcr.io/reddb-io/reddb:1.62.20
+          image: ghcr.io/reddb-io/reddb:1.62.24
           imagePullPolicy: IfNotPresent
           args:
             - server
@@ -219,7 +219,7 @@ spec:
               path: /health/startup
               port: http
             periodSeconds: 5
-            failureThreshold: 30
+            failureThreshold: 360 # 30 minutes, a recovery can take long
             timeoutSeconds: 3
           readinessProbe:
             httpGet:

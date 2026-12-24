@@ -51,8 +51,8 @@ the rows that only the other lists name. `DELETE ... WHERE id NOT IN (1, 2)` fol
 `DELETE ... WHERE id NOT IN (3, 4)` deletes every row. Read the IDs first, choose the rows
 to delete in your application, and use `IN` with those.
 
-An `INSERT` with three columns works up to about 1,000 rows between `BEGIN` and `COMMIT`.
-Without `BEGIN`, 10,000 rows in one `INSERT` worked. See also
+The limit applies to an `INSERT` too: with 10 columns, [253 to 371 rows fit](../query/insert.md#multiple-rows).
+For more rows at once, use [bulk insert](../query/insert.md#bulk-insert). See also
 [the limits of the parser](../security/parser-limits.md).
 
 ## Known Issues
@@ -104,8 +104,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   1. Run `SET CONFIG durability.mode = 'strict'`. Without step 2, this protects only the rows
      that you write from now on.
-  2. Run `POST /checkpoint` until it answers `200`. In our tests, the first call sometimes
-     answered `500` with `WAL queue offset differs from writer`, and the second one worked.
+  2. Stop the updates, then run `POST /checkpoint` until it answers `200`. In our tests,
+     the first call sometimes answered `500` with `WAL queue offset differs from writer`, and the second one worked.
      After that, a killed server kept all rows, changes and deletions.
 
   If no checkpoint works, export the rows that were written in between with `SELECT`, before
@@ -424,7 +424,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   1. Start a server with `--role primary` and an empty folder, but no replica yet. Create
      the tables and indexes there. `red dump` contains only the rows of tables, documents
      and keys, so also follow the steps for
-     [everything else](../operations/cli-logical-export.md#move-tables-to-a-new-database),
+     [everything else](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#move-tables-to-a-new-database),
      such as users and rights.
   2. Stop both servers. Export the rows and import your own into the folder of the new
      primary. **Use `red` v1.62.24 or later for this.** In our test, the export of v1.62.23
@@ -441,7 +441,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   3. Start the new server with `--role primary`, and compare the number of rows in each
      table with the old database. **With tenancy or a row policy, the administrator can see
      0 rows, although they are all there.** Then compare them as in step 5 of
-     [Move tables to a new database](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+     [Move tables to a new database](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#move-tables-to-a-new-database).
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
      before the import doesn't get the imported rows, and there is no error. First read
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
@@ -702,7 +702,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   results are correct. A condition with `BETWEEN`, `<`, `<=`, `>` or `>=` on a column with a
   `BTREE` index can read the whole table instead of the index:
   - **Small ranges, up to about 3% of the rows,** are slow until the first checkpoint after
-    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index.
+    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index,
+    while no updates are running.
   - **Larger ranges** stay slow after a checkpoint, and there is no setting for this. In
     v1.62.23, they were just as slow after a restart.
 
@@ -715,13 +716,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   took 1.4 s instead of 0.2 s.
 
   To check a table, compare `entities` in `SHOW COLLECTIONS` with `SELECT COUNT(*)`. If it
-  is much higher, call `POST /checkpoint` regularly, about once for every 1,000 updates to
-  the table. With a login, this needs a user with the role `write` or `admin`. With a call
-  every second, the file stopped growing at 207 MB and the `SELECT` stayed fast. This
-  wasn't enough at 1,000 updates a second.
-
-  To repair a slow table, stop the updates and call `POST /checkpoint` once a second until
-  the two numbers match. The file itself doesn't get smaller. A restart doesn't help.
+  is much higher, stop the updates and call `POST /checkpoint` once a second until the two
+  numbers match. With a login, this needs a user with the role `write` or `admin`. The file
+  itself doesn't get smaller. A restart doesn't help. If you can't pause the updates, the
+  table keeps growing until you can.
 
   On a primary, `POST /checkpoint` doesn't remove old versions. See the next entry.
 - **On a primary, old versions of updated rows are never removed** (measured in v1.62.23;
@@ -749,10 +747,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This cleans up the primary only. The replicas keep their own old versions.
 - **The write-ahead log can grow past 1 GB** (measured in v1.62.23). Outside a cluster, the
   size of the log alone doesn't start a checkpoint. In our test with 20,000 rows and 500
-  updates a second, `data.rdb-uwal` grew to 1 GB in 30 minutes. `POST /checkpoint` makes it
-  small again: in one measurement on a single server, one call took it from 227 MB to under
-  1 MB. It also works on a primary. There, a second log, `data.rdb.logical.wal`, stays as
-  large as it was.
+  updates a second, `data.rdb-uwal` grew to 1 GB in 30 minutes. Stop the updates, then call
+  `POST /checkpoint`: it makes the log small again. In one measurement on a single server,
+  one call took it from 227 MB to under 1 MB. It also works on a primary. There, a second
+  log, `data.rdb.logical.wal`, stays as large as it was.
 - **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
   the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
   error, and `ON CONFLICT` then stores a second row or document. This affects document
@@ -782,7 +780,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   returns `NULL`.
 
   **Create the tables and indexes before the import.** If you already imported without
-  them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
+  them, [these steps](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#export-and-import-rows) correct
   it.
 - **After `red restore` into a new file, the first start with a login fails** (measured in
   v1.62.23, not fixed in v1.62.24). The server stops with `persistent database is marked
@@ -790,7 +788,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   can't create an administrator for it.
 
   Start the new server and create the administrator **before** the import, and import only
-  your own rows. [These steps](../operations/cli-logical-export.md#if-the-new-database-uses-a-login)
+  your own rows. [These steps](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#if-the-new-database-uses-a-login)
   also help if you already have the error.
 - **After `red restore`, `SERIAL` and identity columns start at 1 again** (measured in
   v1.62.23, not fixed in v1.62.24). This also happens when you create the tables first,
@@ -798,15 +796,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already exists. With a primary key, such an `INSERT` fails.
 
   Before the import,
-  [move the numbers forward](../operations/cli-logical-export.md#move-serial-and-identity-numbers-forward).
+  [move the numbers forward](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#move-serial-and-identity-numbers-forward).
 - **`red restore` refuses every row of a table with `GENERATED ALWAYS AS IDENTITY` or
   `timestamps = true`** (measured in v1.62.23, not fixed in v1.62.24). It lists an error
   for each row and ends with exit code 1. Before the import,
-  [change the table definition](../operations/cli-logical-export.md#change-the-table-definitions).
+  [change the table definition](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#change-the-table-definitions).
 - **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
   v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
   database, bring them back yourself before users can reach it. Follow
-  [these steps](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+  [these steps](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#move-tables-to-a-new-database).
 
   It also returns the default of a `DATE` column without quotes, as in
   `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
@@ -814,7 +812,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   Options such as `TTL`, `append_only`, `VERSIONED`, partitions and events are missing
   too, and a `VIRTUAL` column is shown as `STORED`. See
-  [the full list](../operations/cli-logical-export.md#change-the-table-definitions).
+  [the full list](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#change-the-table-definitions).
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
@@ -1441,6 +1439,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Don't run `DROP TREE` after a restart before you have run the two `UPDATE` statements.**
   It reports success, but leaves the nodes in the graph.
+- **Tree commands get slower when the graph has more nodes** (measured in v1.62.24). All nodes
+  of the graph count, not only those of the tree. With 2,000 other nodes in the graph, inserting
+  a node took 12 ms, moving 11 ms, deleting 11 ms and `TREE VALIDATE` 2 ms. With 20,000 other
+  nodes it was 39, 32, 30 and 12 ms. Keep a tree in a graph of its own if the other graph is large.
 - **Up to v1.62.23, a condition on a column that was added to a graph can read it
   as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
   finds nothing in `SELECT`, `UPDATE` and `DELETE`.
@@ -1687,8 +1689,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   v1.62.24; a fix is planned). If the server is killed while a transaction with inserted vectors
   is open, `VECTOR SEARCH ... MODE APPROXIMATE` can miss vectors that you insert after the
   restart. A normal restart doesn't help. The vectors are stored, and the default search and
-  `MODE EXACT` find them. **Call `POST /checkpoint` once:** after that, the search found all
-  vectors in our tests.
+  `MODE EXACT` find them. **Call `POST /checkpoint` once, while no updates are running:**
+  after that, the search found all vectors in our tests.
 - **Approximate vector search finds too little after deletes** (measured in v1.62.23 and v1.62.24;
   a fix is planned). After vectors were deleted, `VECTOR SEARCH ... MODE APPROXIMATE` can return
   fewer results than `LIMIT` asks for, or none, although matching vectors exist. A search with a
@@ -1872,11 +1874,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   the next `POST /checkpoint`, also after a restart (measured in v1.62.23 and v1.62.24). One
   empty table is enough. Reads and writes still work, and `/health/ready` and `/health/live`
   still answer 200, but a load balancer may stop sending requests. Send `POST /checkpoint`
-  right after the rebuild.
+  after the rebuild, while no updates are running.
 - After `POST /export`, `/health` and `/ready` answer 503 until the next
   `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
   v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
-  200. Send `POST /checkpoint` right after every export.
+  200. Send `POST /checkpoint` after every export, while no updates are running.
 - `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
   marks it as `failed` (measured in v1.62.23). Searches still work. The next
   write followed by a checkpoint clears the mark.

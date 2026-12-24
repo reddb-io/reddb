@@ -209,7 +209,7 @@ Recommended group design:
 | `analysts` | Read analytical tables and vectors, no writes |
 | `ingest_workers` | Insert-only data ingestion |
 | `queue_workers` | Queue processing service accounts |
-| `tenant_admins` | Tenant-scoped broad access with `tenant_match` |
+| `<tenant>_admins`, one for each tenant | Rows of their own tenant, and tables with the tenant's prefix |
 | `policy_admins` | Can manage policy documents, not necessarily data |
 
 ### PUBLIC
@@ -621,6 +621,8 @@ Policy management actions are wired today:
 }
 ```
 
+Policies and groups are managed by an administrator of the server.
+
 User lifecycle actions are also wired today. Protect platform-owned accounts
 with explicit Deny statements instead of relying on ownership flags:
 
@@ -744,21 +746,8 @@ This account cannot read the data it writes unless you add `select`.
 
 ### 4. Tenant-matched admin
 
-```json
-{
-  "version": 1,
-  "id": "tenant-admin",
-  "statements": [
-    {
-      "sid": "tenant-only",
-      "effect": "allow",
-      "actions": ["*"],
-      "resources": ["*"],
-      "condition": { "tenant_match": true }
-    }
-  ]
-}
-```
+Use [Recipe 2 of the policy page](policies.md#recipe-2--tenant-admin-no-cross-tenant). It names the allowed actions, the shared
+tables and the tenant's own tables, with one policy and one group for each tenant.
 
 Pair with declarative tenancy:
 
@@ -1062,6 +1051,7 @@ Worker:
 
 This is not the same as data admin. A policy admin can manage policy
 documents and attachments. Give data access separately.
+Policies and groups are managed by an administrator of the server.
 
 ### 15. Break-glass access
 

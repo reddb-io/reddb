@@ -113,7 +113,7 @@ reddb-grpc-proto = { workspace = true }
 # *foreign* IdP). AWS-LC avoids RustCrypto's affected crypto-bigint
 # dependency (RUSTSEC-2026-0387); OAuth tests use the same backend.
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"] }
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }

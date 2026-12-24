@@ -86,6 +86,12 @@ pub fn detect_mode(input: &str) -> QueryMode {
         return QueryMode::Path;
     }
 
+    // SPARQL here only reads and has no vectors, so the values of a write or
+    // of a vector search needn't be searched.
+    if matches!(head, "insert" | "update" | "delete" | "vector") && !rest.is_empty() {
+        return QueryMode::Sql;
+    }
+
     // SPARQL: has ?variable pattern or PREFIX keyword
     if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;

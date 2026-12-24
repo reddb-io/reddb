@@ -113,7 +113,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "health",
       summary: "Run a health check against the server",
-      usage: "red health [--bind 127.0.0.1:5050] [--grpc|--http]",
+      usage: "red health [ready] [--bind 127.0.0.1:5050] [--grpc|--http]",
       flags: health_flags(),
     },
     CommandDef {
@@ -249,7 +249,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "restore",
       summary: "Import a previously dumped JSONL file into the database",
-      usage: "red restore [--path file] -i FILE [--collection NAME]",
+      usage: "red restore [--path file] -i FILE [--collection NAME] [--without-definitions]",
       flags: restore_flags(),
     },
     CommandDef {
@@ -766,6 +766,13 @@ fn service_flags() -> Vec<FlagSchema> {
         FlagSchema::boolean("http").with_description("Install an HTTP service"),
         FlagSchema::new("grpc-bind").with_description("Explicit gRPC bind address (host:port)"),
         FlagSchema::new("http-bind").with_description("Explicit HTTP bind address (host:port)"),
+        FlagSchema::boolean("vault").with_description(
+            "Keep users in the encrypted vault. For a login, use it with --require-auth and --certificate-file",
+        ),
+        FlagSchema::boolean("require-auth").with_description("Require a login"),
+        FlagSchema::new("certificate-file").with_description(
+            "Full path of the file with the vault certificate. The unit contains only the path",
+        ),
     ]
 }
 
@@ -886,6 +893,9 @@ fn restore_flags() -> Vec<FlagSchema> {
         FlagSchema::new("collection")
             .with_short('c')
             .with_description("Override target collection name"),
+        FlagSchema::boolean("without-definitions").with_description(
+            "Restore only rows: create missing tables without types, keys, indexes and protections",
+        ),
     ]
 }
 
