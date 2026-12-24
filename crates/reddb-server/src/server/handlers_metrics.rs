@@ -2837,9 +2837,11 @@ fn materialize_metrics_rollups(
     for policy in policies {
         let rollup_collection = metrics_rollup_collection(raw_collection, &policy.target);
         if store.get_collection(&rollup_collection).is_none() {
-            store
-                .create_collection(&rollup_collection)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                &runtime.db(),
+                &rollup_collection,
+                crate::catalog::CollectionModel::TIME_SERIES,
+            )?;
         }
         if let Some(manager) = store.get_collection(&rollup_collection) {
             for entity in manager.query_all(|_| true) {
