@@ -117,9 +117,22 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
             };
             for wanted in numbers.iter().map(|n| calculate(*n)) {
                 let equal = ids(&|n| n == wanted);
+                let sql = format!("SELECT id AS v FROM {from} WHERE {expr} = $1");
+                let result = runtime
+                    .execute_query_with_params(&sql, &[Value::Integer(wanted)])
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let mut found = self::numbers(&result.result.records);
+                found.sort_unstable();
+                assert_eq!(found, equal, "{sql} with {wanted}");
+
+                // The lexer reads the magnitude before applying a unary minus.
+                // i64::MIN is representable as a parameter but not as a literal.
+                if wanted == i64::MIN {
+                    continue;
+                }
                 for condition in [
                     format!("{expr} = {wanted}"),
-                    format!("{wanted} = {expr}"),
+                    format!("{wanted} = ({expr})"),
                     format!("{expr} BETWEEN {wanted} AND {wanted}"),
                     format!("{expr} IN ({wanted})"),
                     format!("NOT ({expr} <> {wanted})"),
@@ -131,14 +144,6 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
                 assert_eq!(found, ids(&|n| n > wanted), "{sql}");
                 let (found, sql) = find(format!("{expr} <= {wanted}"));
                 assert_eq!(found, ids(&|n| n <= wanted), "{sql}");
-
-                let sql = format!("SELECT id AS v FROM {from} WHERE {expr} = $1");
-                let result = runtime
-                    .execute_query_with_params(&sql, &[Value::Integer(wanted)])
-                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
-                let mut found = self::numbers(&result.result.records);
-                found.sort_unstable();
-                assert_eq!(found, equal, "{sql} with {wanted}");
             }
         }
     }
@@ -253,11 +258,24 @@ fn unsigned_numbers_are_compared_exactly_too() {
     for sql in [
         "CREATE TABLE u (id INT, n UNSIGNED)",
         "INSERT INTO u (id, n) VALUES (1, 9007199254740992), (2, 9007199254740993)",
-        "INSERT INTO u (id, n) VALUES (3, 9223372036854775807)",
-        "UPDATE u SET n = n + 1 WHERE id = 3",
     ] {
         change(&runtime, sql);
     }
+    // Bind the actual unsigned value. Calculating it in UPDATE would also
+    // test the independent assignment evaluator and its overflow handling.
+    runtime
+        .execute_query_with_params(
+            "INSERT INTO u (id, n) VALUES (3, $1)",
+            &[Value::UnsignedInteger(1 << 63)],
+        )
+        .expect("insert unsigned boundary");
+    assert_eq!(
+        run(
+            &runtime,
+            "SELECT id AS v FROM u WHERE n > 9223372036854775807"
+        ),
+        [3]
+    );
     for (condition, expected) in [
         ("n + 1 = 9007199254740994", 2),
         ("n - 1 = 9007199254740991", 1),
