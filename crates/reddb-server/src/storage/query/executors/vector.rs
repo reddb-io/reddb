@@ -763,6 +763,7 @@ mod tests {
         executor.add_vector("test", 2, vec![0.0, 1.0], None); // Far from query
 
         let query = VectorQuery {
+            params: Default::default(),
             mode: Default::default(),
             alias: None,
             collection: "test".to_string(),
