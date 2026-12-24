@@ -571,18 +571,18 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("log-dir").with_description(
             "Directory for rotating log files (defaults to the parent of --path / ./logs)",
         ),
-        FlagSchema::new("log-level")
-            .with_description(
-                "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression",
-            )
-            .with_default("info"),
+        FlagSchema::new("log-level").with_description(
+            "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression \
+             (red.config: logging.level; default: info)",
+        ),
         FlagSchema::new("log-format")
-            .with_description("Log output format")
-            .with_choices(&["pretty", "json"])
-            .with_default("pretty"),
-        FlagSchema::new("log-keep-days")
-            .with_description("Number of rotated log files to keep")
-            .with_default("14"),
+            .with_description(
+                "Log output format (red.config: logging.format; default: pretty)",
+            )
+            .with_choices(&["pretty", "json"]),
+        FlagSchema::new("log-keep-days").with_description(
+            "Number of rotated log files to keep (red.config: logging.keep_days; default: 14)",
+        ),
         FlagSchema::boolean("no-log-file")
             .with_description("Disable rotating file logs (stderr only)"),
         FlagSchema::new("http-max-handlers").with_description(
