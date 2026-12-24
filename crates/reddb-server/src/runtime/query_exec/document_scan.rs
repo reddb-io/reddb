@@ -3576,6 +3576,124 @@ mod tests {
         }
     }
 
+    /// A bitmap knows the numbers 0 to 255. For a range above them it leaves
+    /// every larger number open: 744 of these 1,000 documents, just below the
+    /// 75% at which it gives up. All of them were decoded to return ten.
+    #[test]
+    fn b725_a_range_of_large_numbers_does_not_decode_the_undecided_documents() {
+        use crate::storage::doc_bitmap_cache::{
+            try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
+        };
+        use reddb_engine::storage::scan_metrics::CountScan;
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _btc = ScopedDocBitmapCacheOverride::force(true);
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .expect("collection");
+        for i in 0..1000i64 {
+            insert_scan_fixture(
+                &rt,
+                i as u64 + 1,
+                &[
+                    ("score", &Value::Integer(i)),
+                    ("name", &Value::text(format!("n{i}"))),
+                ],
+            );
+        }
+        rt.checkpoint().expect("page documents");
+        let db = rt.db();
+        let manager = db
+            .store()
+            .get_collection("catalog_fixture_rows")
+            .expect("manager");
+        let probe = |low: i64, borrowed: bool| {
+            let bound = |op, value| {
+                Box::new(Filter::Compare {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "score".into(),
+                    },
+                    op,
+                    value: Value::Integer(value),
+                })
+            };
+            let filter = Filter::And(bound(CompareOp::Ge, low), bound(CompareOp::Lt, low + 10));
+            let mut counters = CountScan::default();
+            let outcome = try_scan_document_collection_with_bitmap(
+                &db,
+                &manager,
+                "catalog_fixture_rows",
+                "catalog_fixture_rows",
+                &filter,
+                None,
+                usize::MAX,
+                true,
+                borrowed,
+                Some(&mut counters),
+                |_| true,
+            )
+            .expect("probe");
+            (outcome, counters.decoded)
+        };
+        for _ in 0..2 {
+            probe(13, true);
+        }
+        assert_eq!(probe(13, true), (DocBitmapScanOutcome::Handled, 10));
+        assert_eq!(
+            probe(300, true),
+            (DocBitmapScanOutcome::FallbackToRowScan, 0)
+        );
+        // Without another scan to go to, the bitmap still saves a quarter.
+        assert_eq!(probe(300, false), (DocBitmapScanOutcome::Handled, 744));
+
+        // A changed document stays in memory and has to be found as well.
+        let mut body = Vec::new();
+        document_body_codec::encode(
+            &[
+                ("score", &Value::Integer(305)),
+                ("name", &Value::text("n7")),
+            ],
+            &mut body,
+        )
+        .expect("encode document");
+        let mut changed = StdHashMap::new();
+        changed.insert("body".into(), Value::Json(body));
+        upsert_raw_document_entity(&rt, "catalog_fixture_rows", 8, changed);
+        let by_name = |sql: &str| {
+            let mut rows = query_records(&rt, sql);
+            rows.sort_by_key(|row| format!("{:?}", row.get("name")));
+            rows
+        };
+        for (condition, rows, borrowed) in [
+            ("score >= 13 AND score < 23", 10, false),
+            ("score >= 250 AND score < 260", 10, true),
+            ("score >= 300 AND score < 310", 11, true),
+            ("score > 990 AND score <= 2000", 9, true),
+            ("score = 3 OR score = 700", 2, true),
+            ("NOT (score < 300 OR score >= 310)", 11, true),
+        ] {
+            let sql = format!("SELECT name, score FROM catalog_fixture_rows WHERE {condition}");
+            let count = format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {condition}");
+            let (expected, expected_count) = {
+                let _off = ScopedBorrowedDocScanOverride::force(false);
+                let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+                (by_name(&sql), query_records(&rt, &count))
+            };
+            assert_eq!(expected.len(), rows, "{condition}");
+            // The first questions can still teach the bitmap.
+            for _ in 0..3 {
+                assert_records_eq(&by_name(&sql), &expected, &sql);
+            }
+            let _ = take_last_borrowed_doc_scan_metrics();
+            assert_records_eq(&by_name(&sql), &expected, &sql);
+            let scan = take_last_borrowed_doc_scan_metrics();
+            assert_eq!(scan.is_some(), borrowed, "{condition}");
+            assert_records_eq(&query_records(&rt, &count), &expected_count, &count);
+        }
+    }
+
     #[test]
     fn b147a_wide_scores_prune_decodes_and_unknown_scores_use_borrowed_scan() {
         use crate::storage::doc_bitmap_cache::{
