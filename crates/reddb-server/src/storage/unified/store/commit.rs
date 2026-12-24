@@ -298,6 +298,39 @@ pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
 }
 
+impl DeferredStoreWalActions {
+    /// The rows written, in the collections that are `wanted`.
+    pub(crate) fn for_each_upserted_row(
+        &self,
+        mut wanted: impl FnMut(&str) -> bool,
+        mut row: impl FnMut(&str, EntityId),
+    ) {
+        let mut last = (None, false);
+        for action in &self.actions {
+            let (collection, records) = match action {
+                StoreWalAction::UpsertEntityRecord { collection, record } => {
+                    (collection.as_str(), std::slice::from_ref(record))
+                }
+                StoreWalAction::BulkUpsertEntityRecords {
+                    collection,
+                    records,
+                } => (collection.as_str(), records.as_slice()),
+                _ => continue,
+            };
+            if last.0 != Some(collection) {
+                last = (Some(collection), wanted(collection));
+            }
+            if last.1 {
+                for record in records {
+                    if let Some(id) = StoreCommitCoordinator::record_entity_id(record) {
+                        row(collection, EntityId::new(id));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
     session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,

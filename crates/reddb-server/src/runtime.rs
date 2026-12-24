@@ -2141,6 +2141,7 @@ pub mod control_events;
 pub(crate) mod control_events_retention;
 mod correlated_scalar;
 pub(crate) mod ddl;
+mod dead_index_entries;
 mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
