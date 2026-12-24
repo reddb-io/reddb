@@ -2657,26 +2657,21 @@ mod tests {
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
         assert_eq!(live(&db), expected);
 
-        // Rows that an older fault left visible twice are repaired too: one
-        // with its first version still open, one with two later ones.
-        let manager = db.store().get_collection("users").expect("users");
-        for id in [1, 1002] {
-            let mut version = manager.get(EntityId::new(id)).expect("old version");
-            version.set_xmax(0);
-            manager.update(version).expect("open it again");
-        }
-        assert_eq!(live(&db).len(), expected.len() + 2);
-        drop(manager);
+        // Old physical versions may have been reclaimed at the first restart.
+        // The runtime test a_row_that_was_visible_twice_stays_repaired seeds
+        // duplicates before reopening. Here check a second cold replay.
         db.flush().expect("flush");
         drop(db);
         let db = RedDB::open(&path).expect("reopen");
-        assert_eq!(live(&db).len(), expected.len() + 2);
+        assert_eq!(live(&db), expected);
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
         let applier = LogicalChangeApplier::new(lsn);
         for row in 1..=ROWS {
             lsn += 1;
             apply(&db, &applier, lsn, 5000 + row, row);
             assert_eq!(live(&db).len(), expected.len());
         }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 5000 + row)).collect();
         assert_eq!(live(&db), expected);
 
