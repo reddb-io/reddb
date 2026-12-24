@@ -1426,17 +1426,34 @@ mod tests {
         fn uuid(n: usize) -> String {
             format!("00000000-0000-4000-8000-0000000000{n:02}")
         }
-        for restart in [false, true] {
-            any_key_beside_an_update(restart, "TEXT", |n| Value::text(format!("k{n}")));
-            any_key_beside_an_update(restart, "UUID", |n| Value::text(uuid(n)));
+        for since in [
+            Since::Save,
+            Since::Restart,
+            Since::NewColumn { named: true },
+            Since::NewColumn { named: false },
+        ] {
+            any_key_beside_an_update(since, "TEXT", |n| Value::text(format!("k{n}")));
+            any_key_beside_an_update(since, "UUID", |n| Value::text(uuid(n)));
             // Between the saved ones.
-            any_key_beside_an_update(restart, "BIGINT", |n| Value::Integer((n as i64 * 7) % 25));
+            any_key_beside_an_update(since, "BIGINT", |n| Value::Integer((n as i64 * 7) % 25));
         }
     }
 
+    /// What happened after the save and before the `INSERT`.
+    #[derive(Clone, Copy, Debug)]
+    enum Since {
+        Save,
+        Restart,
+        /// The saved index belongs to the definition before `ADD COLUMN`. The
+        /// `INSERT` names the new column or leaves it out.
+        NewColumn {
+            named: bool,
+        },
+    }
+
     /// Keys 0 to 19 are saved, 20 is new.
-    fn any_key_beside_an_update(restart: bool, kind: &str, key: fn(usize) -> Value) {
-        let when = format!("{kind}, restart {restart}");
+    fn any_key_beside_an_update(since: Since, kind: &str, key: fn(usize) -> Value) {
+        let when = format!("{kind}, {since:?}");
         let directory = tempfile::tempdir().expect("tempdir");
         let mut runtime = Arc::new(open_keyed(&directory));
         runtime
@@ -1444,20 +1461,35 @@ mod tests {
                 "CREATE TABLE named (name {kind} PRIMARY KEY, n BIGINT)"
             ))
             .expect("create table");
-        let insert = move |runtime: &RedDBRuntime, n: usize| {
+        let insert_into = move |runtime: &RedDBRuntime, n: usize, extra: bool| {
             let row = [key(n), Value::Integer(0)];
+            let sql = if extra {
+                "INSERT INTO named (name, n, extra) VALUES ($1, $2, 'x')"
+            } else {
+                "INSERT INTO named (name, n) VALUES ($1, $2)"
+            };
             runtime
-                .execute_query_with_params("INSERT INTO named (name, n) VALUES ($1, $2)", &row)
+                .execute_query_with_params(sql, &row)
                 .map(|result| result.affected_rows)
         };
+        let named = matches!(since, Since::NewColumn { named: true });
+        let insert = move |runtime: &RedDBRuntime, n: usize| insert_into(runtime, n, named);
         for n in 0..20 {
-            assert_eq!(insert(&runtime, n).expect("row"), 1, "{when}");
+            assert_eq!(insert_into(&runtime, n, false).expect("row"), 1, "{when}");
         }
         runtime.checkpoint().expect("publish the table");
         runtime.checkpoint().expect("publish its index");
-        if restart {
-            drop(runtime);
-            runtime = Arc::new(open_keyed(&directory));
+        match since {
+            Since::Save => {}
+            Since::Restart => {
+                drop(runtime);
+                runtime = Arc::new(open_keyed(&directory));
+            }
+            Since::NewColumn { .. } => {
+                runtime
+                    .execute_query("ALTER TABLE named ADD COLUMN extra TEXT")
+                    .expect("add column");
+            }
         }
         let (committed, is_committed) = mpsc::channel();
         let (go_on, may_go_on) = mpsc::channel::<()>();
