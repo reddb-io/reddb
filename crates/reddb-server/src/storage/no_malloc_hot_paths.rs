@@ -216,6 +216,15 @@ const COVERED_OPERATIONS: &[CoveredOperation] = &[
         measure: measure_page_cache_hit,
     },
     CoveredOperation {
+        name: "page-cache-hit-with-an-owned-copy",
+        allowed_allocs: 1,
+        exception: Some(AllocationException {
+            reason: "the caller gets a page of its own to change, and its 16 KB are on the heap",
+            follow_up_issue: 2011,
+        }),
+        measure: measure_page_cache_hit_with_an_owned_copy,
+    },
+    CoveredOperation {
         name: "blob-cache-l1-hit",
         allowed_allocs: 0,
         exception: None,
@@ -535,6 +544,16 @@ fn measure_page_cache_hit() -> AllocationCount {
     let cache = PageCacheShard::new(8);
     let page = Page::new(PageType::BTreeLeaf, 7);
     cache.insert(7, page);
+
+    let (hit, count) = measure_allocations(|| cache.with_page(7, |page| page.as_bytes()[0]));
+
+    assert!(hit.is_some());
+    count
+}
+
+fn measure_page_cache_hit_with_an_owned_copy() -> AllocationCount {
+    let cache = PageCacheShard::new(8);
+    cache.insert(7, Page::new(PageType::BTreeLeaf, 7));
 
     let (hit, count) = measure_allocations(|| cache.get(7));
 

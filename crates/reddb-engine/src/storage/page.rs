@@ -26,6 +26,7 @@
 //! - Turso `core/storage/btree.rs:54-102` - B-tree page header offsets
 //! - Turso `core/storage/sqlite3_ondisk.rs` - PageType definitions
 
+#[cfg(test)]
 use super::crc32::crc32;
 #[cfg(not(target_os = "espidf"))]
 use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
@@ -400,12 +401,10 @@ impl std::error::Error for PageError {}
 /// This is the core data structure for the storage engine.
 #[derive(Clone)]
 pub struct Page {
-    // Several pages can be live across nested B-tree calls. Keep their
-    // buffers off the ESP-IDF task stack, where they can exhaust it on INSERT.
-    #[cfg(target_os = "espidf")]
+    // Behind a pointer: a page passes through many calls and results on its
+    // way between file, cache and tree, and each could copy all of it. The
+    // buffers of nested B-tree calls would also exhaust an ESP-IDF task stack.
     data: Box<[u8; PAGE_SIZE]>,
-    #[cfg(not(target_os = "espidf"))]
-    data: [u8; PAGE_SIZE],
     /// Cached full-image BLAKE3 digest of `data`, populated lazily on first
     /// verified read and unconditionally invalidated by every `&mut self`
     /// mutator. Omitted on `espidf` to keep embedded page footprint minimal.
@@ -1045,6 +1044,29 @@ mod tests {
         }
         page.verify_checksum()
             .expect("restored page must pass verify_checksum");
+    }
+
+    /// Every call that takes or returns a page would copy a larger one, and a
+    /// few nested ones would fill the stack of a thread.
+    #[test]
+    fn a_page_keeps_its_bytes_off_the_stack() {
+        assert!(std::mem::size_of::<Page>() <= 64);
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn a_page_with_the_right_checksum_keeps_its_digest() {
+        let mut page = Page::new(PageType::BTreeLeaf, 7);
+        page.update_checksum();
+        let digest = page.image_digest();
+        page.update_checksum();
+        assert_eq!(page.cached_digest.get(), Some(&digest));
+
+        page.content_mut()[9] = 1;
+        page.update_checksum();
+        assert!(page.cached_digest.get().is_none());
+        page.verify_checksum().expect("the new checksum");
+        assert_ne!(page.image_digest(), digest);
     }
 
     #[test]
