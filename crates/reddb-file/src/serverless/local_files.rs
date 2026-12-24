@@ -23,7 +23,7 @@ use crate::layout;
 /// Ends the process at a named step, so that tests can restart from there.
 pub const SERVERLESS_LOCAL_CRASH_ENV: &str = "REDDB_FILE_SERVERLESS_LOCAL_CRASH_INJECT";
 /// Every step at which a replacement or a claim can be interrupted, in order.
-pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 11] = [
+pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 12] = [
     "downloaded",
     "replacement_noted",
     "sidecar_set_aside",
@@ -33,6 +33,7 @@ pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 11] = [
     "sidecar_installed",
     "installed",
     "done",
+    "generation_partly_uploaded",
     "claim_noted",
     "claimed",
 ];

@@ -582,6 +582,58 @@ fn an_archive_keeps_the_rows_of_every_crash() {
     assert_eq!(other.rows, ["1=A 2=A 3=A 4=A"], "{}", other.log);
 }
 
+/// After a crash the start uploads the local files. Until all of them are
+/// there and the head names them, the former generation is the valid one.
+#[test]
+fn a_kill_during_the_upload_leaves_the_former_generation_valid() {
+    let upload = [(CRASH, "generation_partly_uploaded")];
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    let head_path = store
+        .root
+        .path()
+        .join(format!("{REMOTE}.serverless/HEAD.json"));
+    let head = fs::read(&head_path).expect("head");
+    for _ in 0..3 {
+        let killed = store.run_with("a", &["rows"], &upload);
+        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+        assert_eq!(fs::read(&head_path).expect("head"), head);
+    }
+    let back = store.run("a", &["rows"]).ok();
+    assert_eq!(back.rows, [ROWS_OF_A], "{}", back.log);
+    assert!(store.set_aside("a").is_empty(), "{}", back.log);
+    assert_eq!(store.run("b", &["rows"]).ok().rows, [ROWS_OF_A]);
+
+    // The first disk is lost after such a kill.
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    let killed = store.run_with("a", &["rows"], &upload);
+    assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+    let other = store.run("b", &["rows"]).ok();
+    assert_eq!(other.rows, ["1=start 2=start 3=start"], "{}", other.log);
+}
+
+/// One folder for each time that rows were on this disk only.
+#[test]
+fn a_set_aside_folder_is_never_replaced() {
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    for (round, folders) in [(1, 1), (2, 2)] {
+        store.run("b", &["rows", "stop"]).ok();
+        let own = format!("INSERT INTO t (id, v) VALUES (4{round}, 'own')");
+        let back = store.run("a", &["rows", &own]).ok();
+        assert_eq!(store.set_aside("a").len(), folders, "{}", back.log);
+        assert!(back.log.contains(" bytes)"), "{}", back.log);
+    }
+    // Takeovers after clean stops add none.
+    store.run("a", &["stop"]).ok();
+    for _ in 0..2 {
+        store.run("b", &["rows", "stop"]).ok();
+        store.run("a", &["rows", "stop"]).ok();
+    }
+    assert_eq!(store.set_aside("a").len(), 2);
+}
+
 #[test]
 fn a_clean_restart_continues_the_archive() {
     let store = Store::new(Kind::Archive);

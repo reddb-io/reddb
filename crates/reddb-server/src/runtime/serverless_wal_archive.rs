@@ -668,6 +668,7 @@ impl ServerlessWalArchive {
             let sha256 = reddb_file::sha256_file_hex(&file.path)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.put_immutable(&file.path, &key)?;
+            reddb_file::serverless_local_crash_point("generation_partly_uploaded");
             if file.role == reddb_file::ServerlessGenerationFileRole::Data {
                 data_key = Some(key.clone());
             }
