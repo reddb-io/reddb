@@ -4461,25 +4461,21 @@ pub(super) fn load_queue_message_views_with_runtime(
                     return true;
                 }
             }
-            views.extend(queue_message_view_from_entity(entity.clone()));
+            if let Some(mut view) = queue_message_view_from_entity(entity.clone()) {
+                view.available_at_ns = read_message_available_at_ns(store, queue, view.id);
+                view.ordering_key = read_message_ordering_key(store, queue, view.id);
+                if let Some(rt) = runtime {
+                    let ps = PrimaryQueueStore::new(rt.clone());
+                    let meta_attempts = ps.read_max_recorded_attempts(queue, view.id.raw());
+                    if meta_attempts > view.attempts {
+                        view.attempts = meta_attempts;
+                    }
+                }
+                views.push(view);
+            }
             true
         },
     )?;
-    // Not during the scan: it keeps the rows of the queue locked. These reads
-    // wait for a write in progress, and that write can wait for those rows.
-    let attempts = match runtime {
-        Some(rt) if !views.is_empty() => {
-            PrimaryQueueStore::new(rt.clone()).recorded_attempts(queue)
-        }
-        _ => HashMap::new(),
-    };
-    for view in &mut views {
-        view.available_at_ns = read_message_available_at_ns(store, queue, view.id);
-        view.ordering_key = read_message_ordering_key(store, queue, view.id);
-        if let Some(&attempts) = attempts.get(&view.id.raw()) {
-            view.attempts = view.attempts.max(attempts as u32);
-        }
-    }
     Ok(views)
 }
 
