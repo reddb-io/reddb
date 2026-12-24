@@ -17,6 +17,89 @@ pub(super) use reddb_engine::query::records::{
 use reddb_rql::sql_lowering::effective_table_projections;
 use std::rc::Rc;
 
+/// How the rows of one collection are read: every reader and every write that
+/// looks for its rows prepares a stored row here before it looks at a field.
+pub(crate) struct StoredRows {
+    store: std::sync::Arc<crate::storage::UnifiedStore>,
+    /// Only a declared DOCUMENT finds its fields in a body kept as JSON text.
+    /// A TABLE with a JSON column named body has exactly the same row shape.
+    documents: bool,
+}
+
+impl StoredRows {
+    pub(crate) fn of(db: &RedDB, collection: &str) -> Self {
+        Self {
+            store: db.store(),
+            documents: db
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::Document
+                }),
+        }
+    }
+
+    pub(crate) fn are_documents(&self) -> bool {
+        self.documents
+    }
+
+    /// The row with everything a statement can name: the tags of a point, and
+    /// the fields of a document in either form of its body.
+    pub(crate) fn read<'a>(
+        &self,
+        entity: &'a UnifiedEntity,
+    ) -> std::borrow::Cow<'a, UnifiedEntity> {
+        let row = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
+            self.store.as_ref(),
+            entity,
+        );
+        match self.documents.then(|| binary_body(&row)).flatten() {
+            Some(body) => std::borrow::Cow::Owned(with_body(row.into_owned(), body)),
+            None => row,
+        }
+    }
+
+    pub(crate) fn read_owned(&self, entity: UnifiedEntity) -> UnifiedEntity {
+        let prepared = match self.read(&entity) {
+            std::borrow::Cow::Owned(row) => Some(row),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        prepared.unwrap_or(entity)
+    }
+}
+
+/// The body of a document kept as JSON text, in the form that every field
+/// lookup reads. `None` for a body that has it already or is no object.
+fn binary_body(entity: &UnifiedEntity) -> Option<Vec<u8>> {
+    let Some(Value::Json(bytes)) = entity.data.as_row()?.get_field("body") else {
+        return None;
+    };
+    if crate::document_body::is_binary_container(bytes) {
+        return None;
+    }
+    let body @ crate::json::Value::Object(_) = crate::json::from_slice(bytes).ok()? else {
+        return None;
+    };
+    crate::document_body::serialize_document_body(&body, true).ok()
+}
+
+fn with_body(mut entity: UnifiedEntity, body: Vec<u8>) -> UnifiedEntity {
+    if let EntityData::Row(row) = &mut entity.data {
+        if let Some(named) = row.named.as_mut() {
+            named.insert("body".into(), Value::Json(body));
+        } else if let Some(index) = row
+            .schema
+            .as_ref()
+            .and_then(|names| names.iter().position(|name| name == "body"))
+        {
+            row.columns[index] = Value::Json(body);
+        }
+    }
+    // The stored bloom covers the envelope only. Compiled predicates must also
+    // consider the names in the document body.
+    entity.field_bloom = reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
+    entity
+}
+
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
     let prev_rcollection = record.get("rcollection").cloned();
     let val = Value::text(collection);
@@ -80,7 +163,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
         cancel.check()?;
         let schema = manager.column_schema();
         let table_name = table.to_string();
-        let hydrate_store = db.store();
+        let stored = StoredRows::of(db, table);
         let mut entities: Vec<crate::storage::unified::entity::UnifiedEntity> =
             Vec::with_capacity(entity_count);
         crate::runtime::function_budget::try_scan(
@@ -111,10 +194,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
                             return out;
                         }
                     }
-                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                        hydrate_store.as_ref(),
-                        e,
-                    );
+                    let hydrated = stored.read(e);
                     if let Some(mut record) =
                         runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
                     {
@@ -188,6 +268,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
+    let stored = StoredRows::of(db, table);
     let mut remaining_offset = offset;
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
@@ -195,10 +276,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
             }
-            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
-                store.as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
@@ -256,6 +334,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
+            let stored = StoredRows::of(db, collection);
             crate::runtime::function_budget::try_scan(
                 |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
                 |entity| {
@@ -265,10 +344,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
                     if !db.entity_visible_at_read(collection, entity) {
                         return true;
                     }
-                    let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                        store.as_ref(),
-                        entity,
-                    );
+                    let mut hydrated = stored.read(entity).into_owned();
                     if !reader.admits_entity(&mut hydrated) {
                         return true;
                     }
@@ -300,10 +376,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             if !db.entity_visible_at_read(&collection, &entity) {
                 return None;
             }
-            let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                db.store().as_ref(),
-                &entity,
-            );
+            let mut hydrated = StoredRows::of(db, &collection).read_owned(entity);
             if !reader.admits_entity(&mut hydrated) {
                 return None;
             }
@@ -348,6 +421,7 @@ pub(crate) fn stream_runtime_table_source_scan(
         .ok_or_else(|| RedDBError::NotFound(table.to_string()))?;
     let schema = manager.column_schema();
     let table_name = table.to_string();
+    let stored = StoredRows::of(db, table);
     let table_mask = crate::runtime::masking::active_plan_for_table(&table_name);
 
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
@@ -387,10 +461,7 @@ pub(crate) fn stream_runtime_table_source_scan(
                 }) {
                     return None;
                 }
-                let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                    store.as_ref(),
-                    &entity,
-                );
+                let hydrated = stored.read(&entity);
                 let mut record =
                     runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())?;
                 if let Some(mask) = table_mask.as_deref() {
@@ -434,10 +505,7 @@ pub(crate) fn stream_runtime_table_source_scan(
     let columns: Vec<String> = entities
         .first()
         .and_then(|entity| {
-            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-                db.store().as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
         })
         .map(|mut record| {
@@ -453,12 +521,8 @@ pub(crate) fn stream_runtime_table_source_scan(
     let map_schema = schema.clone();
     let map_table = table_name.clone();
     let map_mask = table_mask.clone();
-    let hydrate_store = db.store();
     let source = entities.into_iter().filter_map(move |entity| {
-        let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
-            hydrate_store.as_ref(),
-            &entity,
-        );
+        let hydrated = stored.read(&entity);
         let mut record =
             runtime_table_record_from_entity_ref_with_schema(&hydrated, map_schema.as_ref())?;
         if let Some(mask) = map_mask.as_deref() {
