@@ -1,5 +1,6 @@
 //! Canonical native scalar traversal with optional and fallible host adapters.
 //! This preserves legacy evaluation rules; it is distinct from the typed evaluator.
+use super::super::evaluator::EvalError;
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, UnaryOp};
 use reddb_types::Value;
 
@@ -37,6 +38,8 @@ pub trait FallibleRuntimeExpressionHost {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, Self::Error>;
+    /// The answer when the result of `operation` doesn't fit into its type.
+    fn numeric_overflow(&self, operation: &str) -> Result<Option<Value>, Self::Error>;
 }
 
 struct OptionalExpressionHost<'a, H>(&'a H);
@@ -67,6 +70,9 @@ impl<H: RuntimeExpressionHost> FallibleRuntimeExpressionHost for OptionalExpress
         arguments: &[Value],
     ) -> Result<Option<Value>, Self::Error> {
         Ok(self.0.evaluate_function(name, arguments))
+    }
+    fn numeric_overflow(&self, _operation: &str) -> Result<Option<Value>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -113,13 +119,15 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         Expr::Parameter { .. } => Ok(None),
         Expr::UnaryOp { op, operand, .. } => {
             let value = resolved!(evaluate(operand)?);
-            Ok(match op {
-                UnaryOp::Neg => negate_value(&value),
-                UnaryOp::Not => match value {
+            match op {
+                UnaryOp::Neg => {
+                    negate_value(&value).or_else(|NumericOverflow| host.numeric_overflow("Neg"))
+                }
+                UnaryOp::Not => Ok(match value {
                     Value::Boolean(value) => Some(Value::Boolean(!value)),
                     _ => None,
-                },
-            })
+                }),
+            }
         }
         Expr::BinaryOp { op, lhs, rhs, .. } => {
             let left = resolved!(evaluate(lhs)?);
@@ -155,7 +163,7 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         }
         Expr::Cast { inner, target, .. } => {
             let value = resolved!(evaluate(inner)?);
-            Ok(Some(runtime_cast(&value, *target)))
+            cast(host, &value, *target)
         }
         Expr::FunctionCall { name, args, .. } => {
             let upper = name.to_uppercase();
@@ -170,13 +178,15 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             if let (Some(op), [lhs, rhs]) = (lowered_arithmetic(&upper), args.as_slice()) {
                 let left = evaluate(lhs)?.unwrap_or(Value::Null);
                 let right = evaluate(rhs)?.unwrap_or(Value::Null);
-                return Ok(Some(arith(op, left, right).unwrap_or(Value::Null)));
+                return Ok(Some(
+                    calculate(host, op, left, right)?.unwrap_or(Value::Null),
+                ));
             }
             if let Some((inner, target)) = lowered_cast(&upper, args) {
-                return Ok(Some(match evaluate(inner)? {
-                    None | Some(Value::Null) => Value::Null,
-                    Some(value) => runtime_cast(&value, target),
-                }));
+                return match evaluate(inner)? {
+                    None | Some(Value::Null) => Ok(Some(Value::Null)),
+                    Some(value) => cast(host, &value, target),
+                };
             }
             let mut values = Vec::with_capacity(args.len());
             for argument in args {
@@ -281,6 +291,37 @@ fn lowered_cast<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, reddb_typ
     Some((inner, target))
 }
 
+/// Whether `expression` only calculates with values and columns, so that it can
+/// be evaluated twice.
+pub fn only_calculates(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal { .. } | Expr::Column { .. } => true,
+        Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => only_calculates(operand),
+        Expr::BinaryOp { lhs, rhs, .. } => only_calculates(lhs) && only_calculates(rhs),
+        Expr::Cast { inner, .. } => only_calculates(inner),
+        Expr::FunctionCall { name, args, .. } => {
+            let name = name.to_uppercase();
+            match lowered_cast(&name, args) {
+                Some((inner, _)) => only_calculates(inner),
+                None => {
+                    lowered_arithmetic(&name).is_some()
+                        && args.len() == 2
+                        && args.iter().all(only_calculates)
+                }
+            }
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            branches
+                .iter()
+                .all(|(condition, value)| only_calculates(condition) && only_calculates(value))
+                && else_.as_deref().is_none_or(only_calculates)
+        }
+        _ => false,
+    }
+}
+
 fn compare_values<H: FallibleRuntimeExpressionHost>(
     host: &H,
     left: &Value,
@@ -308,13 +349,36 @@ fn compare_values<H: FallibleRuntimeExpressionHost>(
     Ok(false)
 }
 
-fn negate_value(v: &Value) -> Option<Value> {
-    match v {
-        Value::Integer(n) => n.checked_neg().map(Value::Integer),
-        Value::BigInt(n) => n.checked_neg().map(Value::BigInt),
-        Value::Float(f) => Some(Value::Float(-f)),
-        _ => None,
-    }
+/// The result of a calculation doesn't fit into its type.
+#[derive(Debug, PartialEq)]
+pub(crate) struct NumericOverflow;
+
+fn negate_value(v: &Value) -> Result<Option<Value>, NumericOverflow> {
+    Ok(Some(match v {
+        Value::Integer(n) => Value::Integer(n.checked_neg().ok_or(NumericOverflow)?),
+        Value::BigInt(n) => Value::BigInt(n.checked_neg().ok_or(NumericOverflow)?),
+        Value::Float(f) => Value::Float(-f),
+        _ => return Ok(None),
+    }))
+}
+
+fn calculate<H: FallibleRuntimeExpressionHost>(
+    host: &H,
+    op: BinOp,
+    a: Value,
+    b: Value,
+) -> Result<Option<Value>, H::Error> {
+    arith(op, a, b).or_else(|NumericOverflow| host.numeric_overflow(&format!("{op:?}")))
+}
+
+fn cast<H: FallibleRuntimeExpressionHost>(
+    host: &H,
+    value: &Value,
+    target: reddb_types::DataType,
+) -> Result<Option<Value>, H::Error> {
+    runtime_cast(value, target)
+        .map(Some)
+        .or_else(|NumericOverflow| host.numeric_overflow(&format!("CAST to {target}")))
 }
 
 fn apply_binop<H: FallibleRuntimeExpressionHost>(
@@ -343,68 +407,74 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
         )));
     }
     Ok(match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(op, a, b),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            return calculate(host, op, a, b)
+        }
+        BinOp::Concat if a.is_null() || b.is_null() => Some(Value::Null),
         BinOp::Concat => Some(Value::text(format!("{}{}", a.plain_text(), b.plain_text()))),
         _ => None,
     })
 }
 
-fn arith(op: BinOp, a: Value, b: Value) -> Option<Value> {
+/// `Ok(None)` when there is no result: an operand is no number, or the divisor
+/// is zero.
+pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, NumericOverflow> {
     if let Some(value) = timestamp_ms_arith(op, &a, &b) {
-        return Some(value);
+        return Ok(Some(value));
     }
-
     if op == BinOp::Div {
-        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
-            return result.ok();
+        match super::super::evaluator::divide_signed_integers(&a, &b) {
+            Some(Err(EvalError::ArithmeticOverflow { .. })) => return Err(NumericOverflow),
+            Some(result) => return Ok(result.ok()),
+            None => {}
         }
-    }
-    if let Some(exact) = exact_integer_arith(op, &a, &b) {
-        return Some(Value::Integer(exact));
+    } else if let (Some(left), Some(right)) = (value_as_integer(&a), value_as_integer(&b)) {
+        return integer_arith(op, &a, &b, left, right);
     }
 
-    let (la, lb) = (value_as_number(&a)?, value_as_number(&b)?);
-    let force_float = matches!(op, BinOp::Div) || la.1 || lb.1;
-    let out = match op {
-        BinOp::Add => la.0 + lb.0,
-        BinOp::Sub => la.0 - lb.0,
-        BinOp::Mul => la.0 * lb.0,
-        BinOp::Div => {
-            if lb.0 == 0.0 {
-                return None;
-            }
-            la.0 / lb.0
-        }
-        BinOp::Mod => {
-            if lb.0 == 0.0 {
-                return None;
-            }
-            la.0 % lb.0
-        }
-        _ => return None,
+    let (Some(left), Some(right)) = (value_as_f64(&a), value_as_f64(&b)) else {
+        return Ok(None);
     };
-    Some(if force_float {
-        Value::Float(out)
-    } else {
-        Value::Integer(out as i64)
-    })
+    let out = match op {
+        BinOp::Add => left + right,
+        BinOp::Sub => left - right,
+        BinOp::Mul => left * right,
+        BinOp::Div | BinOp::Mod if right == 0.0 => return Ok(None),
+        BinOp::Div => left / right,
+        BinOp::Mod => left % right,
+        _ => return Ok(None),
+    };
+    if out.is_infinite() && left.is_finite() && right.is_finite() {
+        return Err(NumericOverflow);
+    }
+    Ok(Some(Value::Float(out)))
 }
 
-/// Integers above 2^53 lose digits as `f64`. `None` when the result does not
-/// fit, or when an operand is not an integer.
-pub(super) fn exact_integer_arith(op: BinOp, a: &Value, b: &Value) -> Option<i64> {
-    let integer = |value: &Value| match value {
-        Value::Integer(n) | Value::BigInt(n) => Some(*n),
-        Value::UnsignedInteger(n) => i64::try_from(*n).ok(),
-        _ => None,
-    };
-    let (a, b) = (integer(a)?, integer(b)?);
-    match op {
-        BinOp::Add => a.checked_add(b),
-        BinOp::Sub => a.checked_sub(b),
-        BinOp::Mul => a.checked_mul(b),
-        BinOp::Mod => a.checked_rem(b),
-        _ => None,
+/// Exact: `f64` loses digits above 2^53. A result above the `i64` range needs an
+/// unsigned operand, otherwise it doesn't fit.
+fn integer_arith(
+    op: BinOp,
+    a: &Value,
+    b: &Value,
+    left: i128,
+    right: i128,
+) -> Result<Option<Value>, NumericOverflow> {
+    let out = match op {
+        BinOp::Add => left.checked_add(right),
+        BinOp::Sub => left.checked_sub(right),
+        BinOp::Mul => left.checked_mul(right),
+        BinOp::Mod if right == 0 => return Ok(None),
+        BinOp::Mod => left.checked_rem(right),
+        _ => return Ok(None),
+    }
+    .ok_or(NumericOverflow)?;
+    if let Ok(out) = i64::try_from(out) {
+        return Ok(Some(Value::Integer(out)));
+    }
+    let unsigned = |value: &Value| matches!(value, Value::UnsignedInteger(_));
+    match u64::try_from(out) {
+        Ok(out) if unsigned(a) || unsigned(b) => Ok(Some(Value::UnsignedInteger(out))),
+        _ => Err(NumericOverflow),
     }
 }
 
@@ -431,25 +501,35 @@ fn duration_ms_operand(value: &Value) -> Option<i64> {
     }
 }
 
-/// Tuple `(f64 value, is_float_literally)` preserves native arithmetic result types.
-fn value_as_number(v: &Value) -> Option<(f64, bool)> {
-    match v {
-        Value::Integer(n) | Value::BigInt(n) => Some((*n as f64, false)),
-        Value::UnsignedInteger(n) => Some((*n as f64, false)),
-        Value::Float(f) => Some((*f, true)),
-        Value::Decimal(d) => Some((reddb_types::types::decimal_to_f64(*d), true)),
-        Value::Text(s) => s
-            .parse::<i64>()
-            .map(|n| (n as f64, false))
-            .or_else(|_| s.parse::<f64>().map(|f| (f, true)))
-            .ok(),
+fn value_as_integer(value: &Value) -> Option<i128> {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
+        Value::UnsignedInteger(n) => Some(i128::from(*n)),
+        Value::Text(text) => text.parse::<i64>().ok().map(i128::from),
         _ => None,
     }
 }
 
-fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
-    use reddb_types::types::DataType as DT;
-    match (src, target) {
+fn value_as_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
+        Value::UnsignedInteger(n) => Some(*n as f64),
+        Value::Float(f) => Some(*f),
+        Value::Decimal(d) => Some(reddb_types::types::decimal_to_f64(*d)),
+        Value::Text(text) => text.parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// `CAST`. Text that is no number, and other values without a form in the target
+/// type, give `NULL`.
+pub(crate) fn runtime_cast(
+    src: &Value,
+    target: reddb_types::DataType,
+) -> Result<Value, NumericOverflow> {
+    use reddb_types::types::{f64_to_i64, DataType as DT};
+    Ok(match (src, target) {
+        (Value::Null, _) => Value::Null,
         (Value::Json(_), DT::Json) => src.clone(),
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
@@ -466,8 +546,14 @@ fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
             Value::Integer(*n as i64)
         }
         (Value::UnsignedInteger(n), DT::Float) => Value::Float(*n as f64),
-        (Value::Float(f), DT::Integer) => Value::Integer(*f as i64),
-        (Value::Float(f), DT::UnsignedInteger) if *f >= 0.0 => Value::UnsignedInteger(*f as u64),
+        (Value::Float(f), DT::Integer) => Value::Integer(f64_to_i64(*f).ok_or(NumericOverflow)?),
+        (Value::Float(f), DT::BigInt) => Value::BigInt(f64_to_i64(*f).ok_or(NumericOverflow)?),
+        (Value::Float(f), DT::UnsignedInteger) if *f >= 0.0 => {
+            if *f >= u64::MAX as f64 {
+                return Err(NumericOverflow);
+            }
+            Value::UnsignedInteger(*f as u64)
+        }
         (Value::Boolean(b), DT::Integer) => Value::Integer(if *b { 1 } else { 0 }),
         (Value::Integer(n), DT::Boolean) => Value::Boolean(*n != 0),
         (Value::Text(s), t) => match reddb_types::coerce::coerce(s, t, None) {
@@ -478,5 +564,5 @@ fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
             Ok(v) => v,
             Err(_) => Value::Null,
         },
-    }
+    })
 }

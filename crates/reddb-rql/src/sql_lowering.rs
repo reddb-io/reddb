@@ -630,10 +630,14 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                 };
                 return Some((lhs.clone(), alias));
             }
-            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+            if let ("DIV" | "||", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
                 return Some((
                     Expr::binop(
-                        BinOp::Div,
+                        if name == "DIV" {
+                            BinOp::Div
+                        } else {
+                            BinOp::Concat
+                        },
                         projection_to_expr(lhs)?.0,
                         projection_to_expr(rhs)?.0,
                     ),
@@ -1212,8 +1216,14 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
         Expr::UnaryOp { op, operand, .. } => {
             let inner = fold_expr_to_value(*operand)?;
             match (op, inner) {
-                (UnaryOp::Neg, Value::Integer(n)) => Ok(Value::Integer(-n)),
-                (UnaryOp::Neg, Value::UnsignedInteger(n)) => Ok(Value::Integer(-(n as i64))),
+                (UnaryOp::Neg, Value::Integer(n)) => n
+                    .checked_neg()
+                    .map(Value::Integer)
+                    .ok_or_else(|| "numeric overflow in Neg".to_string()),
+                (UnaryOp::Neg, Value::UnsignedInteger(n)) => 0_i64
+                    .checked_sub_unsigned(n)
+                    .map(Value::Integer)
+                    .ok_or_else(|| "numeric overflow in Neg".to_string()),
                 (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
                 (UnaryOp::Not, Value::Boolean(b)) => Ok(Value::Boolean(!b)),
                 (other_op, other) => Err(format!(
@@ -1250,7 +1260,8 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         BinOp::Mul => "MUL",
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
-        BinOp::Concat => "CONCAT",
+        // The operator propagates NULL. The variadic CONCAT function skips it.
+        BinOp::Concat => "||",
         BinOp::Eq
         | BinOp::Ne
         | BinOp::Lt
@@ -2235,6 +2246,18 @@ mod tests {
 
     #[test]
     fn fold_expr_to_value_handles_secret_constructors_unary_and_errors() {
+        for (value, expected) in [
+            (Value::Integer(i64::MIN), None),
+            (Value::UnsignedInteger(1 << 63), Some(i64::MIN)),
+            (Value::UnsignedInteger((1 << 63) + 1), None),
+        ] {
+            let folded = fold_expr_to_value(Expr::UnaryOp {
+                op: UnaryOp::Neg,
+                operand: Box::new(lit(value)),
+                span: Span::synthetic(),
+            });
+            assert_eq!(folded.ok(), expected.map(Value::Integer));
+        }
         assert_eq!(
             fold_expr_to_value(Expr::UnaryOp {
                 op: UnaryOp::Neg,
@@ -2408,7 +2431,7 @@ mod tests {
             (BinOp::Sub, "SUB"),
             (BinOp::Div, "DIV"),
             (BinOp::Mod, "MOD"),
-            (BinOp::Concat, "CONCAT"),
+            (BinOp::Concat, "||"),
         ] {
             assert!(matches!(
                 expr_to_projection(&bin(op, col("lhs"), col("rhs"))),
