@@ -618,6 +618,11 @@ impl RedDBRuntime {
         {
             return Ok(false);
         }
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &self.db(),
+            &item.collection,
+            [&item.entity],
+        );
         let runtime = self.clone();
         let commit = Arc::clone(update);
         let publication = VersionedRowPublication {
