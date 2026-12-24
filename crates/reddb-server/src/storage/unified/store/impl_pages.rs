@@ -4374,6 +4374,8 @@ impl UnifiedStore {
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
+        #[cfg(test)]
+        super::order_check::before_versions_write(self);
         *self.checkpoint_versions.write() = checkpoint_versions;
         // Every collection starts a new delta here, except those left
         // unpublished: their delta goes on.

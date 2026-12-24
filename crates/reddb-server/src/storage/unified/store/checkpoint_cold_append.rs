@@ -438,6 +438,8 @@ impl UnifiedStore {
             }
             // Match publication's lock order. It holds the tree map for writing
             // while it replaces checkpoint versions.
+            #[cfg(test)]
+            super::order_check::before_tree_read(self);
             let trees = self.btree_indices.read();
             let versions = self.checkpoint_versions.read();
             let Some(previous) = versions.get(collection) else {
