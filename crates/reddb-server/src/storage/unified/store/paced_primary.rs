@@ -1890,6 +1890,7 @@ impl UnifiedStore {
         // an unrelated group-commit fsync.
         commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.lock_publication_for_pages();
+        self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;
@@ -1982,6 +1983,7 @@ impl UnifiedStore {
         let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.lock_publication_for_pages();
+        self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;
