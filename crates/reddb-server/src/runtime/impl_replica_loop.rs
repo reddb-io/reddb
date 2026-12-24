@@ -129,6 +129,11 @@ const COPYING_AGAIN: &str = concat!(
     "so it copies everything again and shows old data until then"
 );
 
+/// Wait before a replica copies everything again after a copy that it couldn't
+/// switch to. The next copy can be as bad, and each one costs a full transfer.
+#[cfg(not(target_family = "wasm"))]
+const WAIT_AFTER_A_BAD_COPY: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn replica_health_updated_at_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3552,6 +3557,25 @@ impl RedDBRuntime {
         generated
     }
 
+    /// The state to report after a failed switch to a new copy, and the time to
+    /// wait. Only a copy that is still there can be tried again.
+    #[cfg(not(target_family = "wasm"))]
+    fn state_after_failed_switch(&self, poll_ms: u64) -> (&'static str, std::time::Duration) {
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref();
+        if data_path.is_some_and(|path| {
+            reddb_file::layout::rebootstrap_ready_marker_path(path).exists()
+                && reddb_file::layout::rebootstrap_pending_path(path).exists()
+        }) {
+            (
+                "rebootstrap_ready",
+                std::time::Duration::from_millis(poll_ms.max(250)),
+            )
+        } else {
+            ("rebootstrap_error", WAIT_AFTER_A_BAD_COPY)
+        }
+    }
+
     fn persist_replication_health(
         &self,
         state: &str,
@@ -4292,8 +4316,9 @@ impl RedDBRuntime {
                                             checkpoint_lsn,
                                             "this replica cannot switch to its new copy yet and still shows old data"
                                         );
+                                        let (state, wait) = self.state_after_failed_switch(poll_ms);
                                         persist_health_with_catchup(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!(
                                                 "{} (online swap deferred: {err})",
                                                 rebootstrap_ready_message(
@@ -4306,7 +4331,7 @@ impl RedDBRuntime {
                                             Some(catchup_mode),
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4317,15 +4342,16 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Err(err) => {
+                                        let (state, wait) = self.state_after_failed_switch(poll_ms);
                                         persist_health_with_catchup(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                             Some(catchup_mode),
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4480,8 +4506,9 @@ impl RedDBRuntime {
                                             checkpoint_lsn,
                                             "this replica cannot switch to its new copy yet and still shows old data"
                                         );
+                                        let (state, wait) = self.state_after_failed_switch(poll_ms);
                                         persist_health(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!(
                                                 "basebackup staged at checkpoint_lsn={checkpoint_lsn}; online swap deferred: {err}"
                                             ),
@@ -4489,7 +4516,7 @@ impl RedDBRuntime {
                                             oldest_available_lsn,
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4500,14 +4527,15 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Err(err) => {
+                                        let (state, wait) = self.state_after_failed_switch(poll_ms);
                                         persist_health(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
