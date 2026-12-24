@@ -241,11 +241,17 @@ red pitr-restore --snapshot-prefix /mnt/backups/reddb/clusters/dev/snapshots \
 can also fetch the newest backup itself when it starts with
 `RED_AUTO_RESTORE=true` and the same store settings.
 
-### You can only go back to the moment of a backup
+### Which moments you can go back to
 
-Everything written after the newest backup is lost with the server's disk. If
-you ask for a time between two backups, you get the earlier one, or an error on
-a primary. Restoring to any moment is planned, but it doesn't work yet.
+Everything written after the newest backup is lost with the server's disk.
+
+A single server can only go back to the moment of a backup. If you ask for a time
+between two backups, you get the earlier one.
+
+A primary also stores its replication log with every backup. From v1.62.27 on, it can go
+back to any moment between its first and its newest backup, with `--target-time` in
+milliseconds since 1970. It has to be a primary that can make an online backup, so one with
+the `embedded` preset and without a vault.
 
 The [archive for serverless databases](../deployment/serverless.md) is separate.
 It brings a database back to its latest state, not to a chosen time.
