@@ -5378,10 +5378,10 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
     };
     run(
         "CREATE TABLE orders (id INT PRIMARY KEY, created TIMESTAMP, price DECIMAL, cost MONEY, \
-         n INT)",
+         n INT, opens TIME)",
     );
-    run("INSERT INTO orders (id, created, price, cost, n) \
-         VALUES (1, '2025-01-01 00:00:00', 9, 'USD 9', 1)");
+    run("INSERT INTO orders (id, created, price, cost, n, opens) \
+         VALUES (1, '2025-01-01 00:00:00', 9, 'USD 9', 1, '10:00:00')");
     let count = || uint_at(&run("SELECT COUNT(*) AS n FROM orders WHERE n = 1"), 0, "n");
     for condition in [
         "created < 'yesterday'",
@@ -5397,6 +5397,9 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "NOT (n + 1 > 'many')",
         "NOT (COALESCE(n, 0) > 'many')",
         "NOT (COALESCE(created, created) > 'soon')",
+        "opens <> 'soon'",
+        "opens < 'soon'",
+        "opens NOT IN ('soon', '11:00:00')",
     ] {
         for sql in [
             format!("DELETE FROM orders WHERE {condition}"),
@@ -5418,6 +5421,17 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
             .to_string();
         assert!(error.contains("cannot be compared with"), "{sql}: {error}");
         assert_eq!(count(), 1, "{sql}");
+    }
+    assert!(rt
+        .execute_query("SELECT id FROM orders WHERE opens > 'soon'")
+        .is_err());
+    for condition in [
+        "opens < '24:00:00'",
+        "opens < '10:00:00.5'",
+        "opens > '9:59'",
+    ] {
+        let result = run(&format!("SELECT id FROM orders WHERE {condition}"));
+        assert_eq!(result.result.records.len(), 1, "{condition}");
     }
     // Nothing equals the text, and a read may say so.
     let result = run("SELECT id FROM orders WHERE created = 'yesterday'");
