@@ -170,6 +170,16 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE c.id = 42 OR o.id = 17", false),
         // `orders` has a `note` too.
         ("WHERE c.note = 'x3'", false),
+        // Without the name of the table: only one of the two has the column.
+        ("WHERE customer = 42", true),
+        ("WHERE customer IN (42, 43) AND region = 'r3'", true),
+        ("WHERE name = 'n42' AND total > 100", true),
+        // Both have it.
+        ("WHERE id = 42", false),
+        ("WHERE note = 'x3'", false),
+        ("WHERE big = 42", false),
+        // No table has it.
+        ("WHERE nothing = 42", false),
     ] {
         check(&runtime, &format!("{ONE} {rest}"), Some(uses_index));
     }
@@ -204,6 +214,9 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM orders o RIGHT JOIN customers c ON o.code = c.name WHERE c.id IN (42, 492, 942)", true),
         // Two types.
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.id WHERE c.id = 42", false),
+        // No table is named, as most people write it.
+        ("SELECT label, code, total FROM picks JOIN orders ON num = customer WHERE num = 105", true),
+        ("SELECT label, code, total FROM picks LEFT JOIN orders ON num = customer WHERE num IN (105, 119)", true),
         // One table twice.
         ("SELECT a.id, b.id, b.total FROM orders a JOIN orders b ON a.customer = b.id WHERE a.id < 30", true),
         // Only a qualified key of the inner join can narrow both reads.
@@ -224,6 +237,29 @@ fn every_kind_of_join_keeps_its_rows() {
         "SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 99999 AND CAST(o.code AS INT) > 1",
     ] {
         check(&runtime, sql, None);
+    }
+}
+
+/// A document can have any field, so a bare `region` can be its own.
+#[test]
+fn a_bare_condition_beside_documents_is_not_used_early() {
+    let runtime = shop();
+    run(&runtime, "CREATE DOCUMENT visits");
+    for id in 40..60 {
+        run(
+            &runtime,
+            &format!(
+                r#"INSERT INTO visits DOCUMENT VALUES ({{"customer":{id},"region":"r{}"}})"#,
+                id % 3
+            ),
+        );
+    }
+    for sql in [
+        "SELECT * FROM visits JOIN customers ON visits.customer = customers.id WHERE region = 'r2'",
+        "SELECT * FROM customers JOIN visits ON visits.customer = customers.id WHERE region = 'r2'",
+        "SELECT * FROM visits JOIN orders ON visits.customer = orders.customer WHERE region = 'r2'",
+    ] {
+        check(&runtime, sql, Some(false));
     }
 }
 
@@ -250,7 +286,7 @@ fn random_conditions_give_the_same_rows() {
         let mut conditions = Vec::new();
         for _ in 0..next(4) {
             let (a, b) = (next(460), next(40));
-            conditions.push(match next(12) {
+            conditions.push(match next(16) {
                 0 => format!("c.id = {a}"),
                 1 => format!("c.id IN ({a}, {}, {})", a + 1, a + b),
                 2 => format!("c.id BETWEEN {a} AND {}", a + b),
@@ -262,6 +298,10 @@ fn random_conditions_give_the_same_rows() {
                 8 => format!("o.id = {a}"),
                 9 => format!("o.id BETWEEN {a} AND {}", a + b),
                 10 => format!("o.total < {a}"),
+                11 => format!("customer = {a}"),
+                12 => format!("region = 'r{}'", b % 12),
+                13 => format!("name = 'n{a}'"),
+                14 => format!("total BETWEEN {a} AND {}", a + b),
                 _ => "o.id IS NOT NULL".to_string(),
             });
         }
