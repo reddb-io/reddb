@@ -653,6 +653,7 @@ impl Reader<'_> {
         if !super::super::runtime_indexes_queryable(table, indexes)
             || snapshot_requires_index_fallback_for(snapshot, table)
         {
+            tests::why("writer in flight at the start", table);
             return Ok(None);
         }
         let generation = indexes.indexed_mutation_generation_for(table);
@@ -663,11 +664,17 @@ impl Reader<'_> {
                     .manager
                     .real_writer_of_began_after(&snapshot.snapshot, table)
         };
+        if indexes.indexed_mutation_active_for(table) {
+            tests::why("index being changed", table);
+        } else if !current() {
+            tests::why("writer began after the snapshot", table);
+        }
         if !current() || !indexes.await_insert_publications(table, Some(&snapshot.snapshot)) {
             return Ok(None);
         }
         let rows_max = side.rows_max();
         let Some(found) = find(table, rows_max)?.filter(|found| found.len() <= rows_max) else {
+            tests::why("no answer from the index", table);
             return Ok(None);
         };
         // The order of a scan.
@@ -681,6 +688,7 @@ impl Reader<'_> {
         let _installed = CurrentSnapshotGuard::install(current_snapshot);
         let rows = self.read(side, conditions, Some(&ids));
         if !current() {
+            tests::why("changed during the read", table);
             return Ok(None);
         }
         rows.map(Some)
