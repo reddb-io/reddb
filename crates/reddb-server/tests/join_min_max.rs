@@ -13,7 +13,8 @@ fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Vec<String>>
     let show = |row: &reddb_server::storage::query::unified::UnifiedRecord, column: &str| match row
         .get(column)
     {
-        Some(value) if !value.is_null() => value.to_string(),
+        // Text comes in quotes.
+        Some(value) if !value.is_null() => value.to_string().trim_matches('\'').to_string(),
         _ => "NULL".to_string(),
     };
     let records = answer.result.records.iter();
