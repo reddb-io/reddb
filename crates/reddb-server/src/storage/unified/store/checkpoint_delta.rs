@@ -4241,6 +4241,90 @@ mod tests {
         b114b2_assert_scrub_clean(&dir.path().join("prepare.rdb"));
     }
 
+    /// `blobs` with 640 large rows, 600 of them prepared for a checkpoint that
+    /// has not begun, and an empty table `fresh`.
+    fn with_prepared_large_rows(
+        path: &std::path::Path,
+    ) -> (crate::RedDBRuntime, Option<super::super::PreparedPrimary>) {
+        let rt = b114b2_open_runtime(path);
+        rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("create table");
+        rt.execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, n INTEGER)")
+            .expect("create table");
+        b114b2_insert_blobs(&rt, 1..41);
+        rt.checkpoint().expect("first checkpoint");
+        b114b2_insert_blobs(&rt, 41..641);
+        let store = rt.db().store();
+        let prepared = store
+            .prepare_paced_primary(16 * 1024 * 1024)
+            .expect("preparation");
+        assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+        (rt, prepared)
+    }
+
+    fn assert_saves_and_keeps(rt: crate::RedDBRuntime, path: &std::path::Path, fresh: usize) {
+        rt.checkpoint().expect("last checkpoint");
+        for (table, rows) in [("blobs", 640), ("fresh", fresh)] {
+            let found = rt
+                .execute_query(&format!("SELECT id FROM {table}"))
+                .expect("read back");
+            assert_eq!(found.result.records.len(), rows, "{table}");
+        }
+        assert_eq!(
+            rt.db()
+                .store()
+                .ownership_active_epoch
+                .load(Ordering::Acquire),
+            0
+        );
+        rt.graceful_shutdown(false).expect("shutdown");
+        drop(rt);
+        b114b2_assert_scrub_clean(path);
+    }
+
+    /// It failed with "invalid page ownership epoch".
+    #[test]
+    fn a_table_is_copied_while_another_checkpoint_has_large_rows_prepared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("copy.rdb");
+        let (rt, prepared) = with_prepared_large_rows(&path);
+        let rows: Vec<String> = (0..2_000).map(|id| format!("({id}, {id})")).collect();
+        rt.execute_query(&format!(
+            "INSERT INTO fresh (id, n) VALUES {}",
+            rows.join(", ")
+        ))
+        .expect("fill the other table");
+        let store = rt.db().store();
+        let copied = store.paced_primary_telemetry.lock().staged_collections;
+        rt.checkpoint().expect("a checkpoint that copies a table");
+        assert_eq!(
+            store.paced_primary_telemetry.lock().staged_collections,
+            copied + 1
+        );
+        drop((prepared, store));
+        assert_saves_and_keeps(rt, &path, 2_000);
+    }
+
+    /// It failed with "invalid page ownership epoch" and began again.
+    #[test]
+    fn a_count_is_built_while_a_checkpoint_has_large_rows_prepared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("count.rdb");
+        let (rt, prepared) = with_prepared_large_rows(&path);
+        let store = rt.db().store();
+        store.unregister_secondary_index("blobs", "\0reddb/visibility-count-v1");
+        store
+            .register_count_index_deferred("blobs")
+            .expect("ask for a new count");
+        let mut build = store
+            .start_count_build("blobs")
+            .expect("count build")
+            .expect("the table has no count");
+        while !build.step(&store).expect("count batch") {}
+        drop((build, prepared, store));
+        assert_saves_and_keeps(rt, &path, 0);
+    }
+
     #[test]
     fn b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch() {
         let dir = tempfile::tempdir().expect("tempdir");

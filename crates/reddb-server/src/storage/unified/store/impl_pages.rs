@@ -1550,6 +1550,17 @@ impl UnifiedStore {
         self.flush_paged_registry_with(|| Ok(()))
     }
 
+    /// End the ownership epoch of a checkpoint in preparation, so that the
+    /// caller can begin its own. That checkpoint then writes its large rows
+    /// itself. Call it with the publication lock and before taking the pager's
+    /// ownership lock.
+    pub(super) fn end_prewrite_epoch(&self) -> Result<(), StoreError> {
+        if self.volume_deltas.is_prewrite_idle() {
+            return Ok(());
+        }
+        self.flush_paged_registry()
+    }
+
     pub(super) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
