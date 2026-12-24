@@ -5818,6 +5818,71 @@ mod presence_integration_tests {
         assert!(wrong.is_empty(), "blocked forever: {wrong:?}");
     }
 
+    #[test]
+    fn a_reader_with_a_secret_lets_a_write_in_progress_finish() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let options = |server: &str, at: usize| {
+            let file = directory.path().join(format!("{server}{at}.rdb"));
+            match server {
+                "memory" => RedDBOptions::in_memory(),
+                "disk" => RedDBOptions::persistent(file),
+                _ => RedDBOptions::persistent(file)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            }
+        };
+        let mut wrong = Vec::new();
+        // A store for each command: the lock of a blocked one is never released.
+        for server in ["memory", "disk", "primary"] {
+            for (at, read) in [
+                "SELECT id FROM t WHERE token = $secret.my.attack",
+                "SELECT COUNT(*) FROM t WHERE token = $secret.my.attack",
+                "SELECT id, $secret.my.attack AS s FROM t",
+                "UPDATE t SET id = 5 WHERE token = $secret.my.attack",
+                "DELETE FROM t WHERE token = $secret.my.attack",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rt = RedDBRuntime::with_options(options(server, at)).unwrap();
+                let read = read.replace(" t ", &format!(" t{at} "));
+                let read = match read.strip_suffix(" t") {
+                    Some(start) => format!("{start} t{at}"),
+                    None => read,
+                };
+                rt.execute_query(&format!("CREATE TABLE t{at} (id INTEGER, token TEXT)"))
+                    .unwrap();
+                rt.execute_query(&format!("INSERT INTO t{at} (id, token) VALUES (1, 'a')"))
+                    .unwrap();
+                let (finished, wait) = std::sync::mpsc::channel();
+                let (writer, write_finished) = (rt.clone(), finished.clone());
+                let (begun, wait_for_begin) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let store = writer.db().store();
+                    let _write = store.vault_publication_lock.lock();
+                    begun.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    writer
+                        .execute_query(&format!("INSERT INTO t{at} (id, token) VALUES (2, 'b')"))
+                        .unwrap();
+                    write_finished.send(()).unwrap();
+                });
+                wait_for_begin.recv().unwrap();
+                let (reader, command) = (rt.clone(), read.clone());
+                std::thread::spawn(move || {
+                    if let Err(error) = reader.execute_query(&command) {
+                        eprintln!("{command}: {error}");
+                    }
+                    finished.send(()).unwrap();
+                });
+                let limit = std::time::Duration::from_secs(10);
+                if (0..2).any(|_| wait.recv_timeout(limit).is_err()) {
+                    wrong.push(format!("{server}: {read}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "blocked forever: {wrong:?}");
+    }
+
     /// The attempts that a reader shows are those of the deliveries.
     #[test]
     fn a_reader_sees_the_attempts_of_every_message() {
