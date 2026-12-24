@@ -136,6 +136,125 @@ pub fn recover_staged_basebackup_chunks(
         .map_err(Into::into)
 }
 
+/// Bytes of the image in one message of the first copy.
+#[cfg(not(target_family = "wasm"))]
+const FIRST_COPY_PIECE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long a new replica waits while the primary serves other new replicas.
+#[cfg(not(target_family = "wasm"))]
+const FIRST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Fetch the primary's image into `image`, for a replica that has no data yet.
+///
+/// Returns the last answer's description of the copy with the side files of the
+/// first one, or `None` when the primary has no image. The image comes in
+/// pieces, so its size is not limited by the size of one message (B-508). A
+/// primary that can't do this for a new replica sends it in one message.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn fetch_first_copy(
+    client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
+    replica_id: &str,
+    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    image: &mut std::fs::File,
+) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    // Hex doubles a piece; the first one shares its message with the side files.
+    let piece_bytes = FIRST_COPY_PIECE_BYTES.min(crate::transport::grpc_max_message_bytes() / 4);
+    let mut first: Option<reddb_wire::replication::BaseBackupChunk> = None;
+    let (mut offset, mut checksum) = (0u64, 0u32);
+    let started = std::time::Instant::now();
+    loop {
+        let mut request = request_auth.request(crate::grpc::proto::Empty {});
+        let metadata = request.metadata_mut();
+        metadata.insert(
+            "x-reddb-replica-id",
+            replica_id.parse().map_err(|_| "invalid replica identity")?,
+        );
+        metadata.insert("x-reddb-snapshot-image", "1".parse()?);
+        metadata.insert(
+            "x-reddb-snapshot-max-bytes",
+            piece_bytes.to_string().parse()?,
+        );
+        metadata.insert("x-reddb-snapshot-offset", offset.to_string().parse()?);
+        if let Some(token) = first
+            .as_ref()
+            .and_then(|first| first.snapshot_token.as_ref())
+        {
+            metadata.insert("x-reddb-snapshot-token", token.parse()?);
+        }
+        let answer = match client.replication_snapshot(request).await {
+            Err(status)
+                if first.is_none()
+                    && status.code() == tonic::Code::ResourceExhausted
+                    && started.elapsed() < FIRST_COPY_WAIT =>
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            answer => answer?.into_inner(),
+        };
+        let mut piece =
+            reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+        let bytes = piece.snapshot_chunk.take();
+        let (Some(bytes), Some(expected)) = (bytes, piece.snapshot_checksum) else {
+            if first.is_some() {
+                return Err("the primary stopped sending the copy".into());
+            }
+            return fetch_first_copy_at_once(client, replica_id, request_auth, image).await;
+        };
+        if let Some(first) = &first {
+            if (
+                &piece.snapshot_token,
+                piece.snapshot_checksum,
+                piece.snapshot_total_bytes,
+            ) != (
+                &first.snapshot_token,
+                first.snapshot_checksum,
+                first.snapshot_total_bytes,
+            ) {
+                return Err("the copy changed while the replica fetched it".into());
+            }
+        }
+        if piece.snapshot_offset != offset || (bytes.is_empty() && !piece.snapshot_complete) {
+            return Err("the primary sent another part of the copy than requested".into());
+        }
+        image.write_all(&bytes)?;
+        checksum = reddb_engine::storage::crc32::crc32_update(checksum, &bytes);
+        offset += bytes.len() as u64;
+        let complete = piece.snapshot_complete;
+        let first = first.get_or_insert(piece);
+        if complete {
+            if Some(offset) != first.snapshot_total_bytes || u64::from(checksum) != expected {
+                return Err("the copy of the primary arrived damaged".into());
+            }
+            return Ok(Some(first.clone()));
+        }
+    }
+}
+
+/// The first copy from a primary that sends the whole image in one message.
+#[cfg(not(target_family = "wasm"))]
+async fn fetch_first_copy_at_once(
+    client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
+    replica_id: &str,
+    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    image: &mut std::fs::File,
+) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+    let mut request = request_auth.request(crate::grpc::proto::Empty {});
+    request.metadata_mut().insert(
+        "x-reddb-replica-id",
+        replica_id.parse().map_err(|_| "invalid replica identity")?,
+    );
+    let answer = client.replication_snapshot(request).await?.into_inner();
+    let mut copy =
+        reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+    let Some(bytes) = copy.snapshot_hex.take() else {
+        return Ok(None);
+    };
+    std::io::Write::write_all(image, &bytes)?;
+    Ok(Some(copy))
+}
+
 impl ReplicaReplication {
     pub fn new(primary_addr: String, poll_interval_ms: u64) -> Self {
         Self {
