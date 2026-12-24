@@ -4487,11 +4487,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE and ORDER BY
-                // before applying aliases. Keep its source fields available.
+                // The canonical parent still evaluates WHERE, ORDER BY and window
+                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
-                        matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
+                        matches!(
+                            p,
+                            Projection::Alias(_, _)
+                                | Projection::Field(_, Some(_))
+                                | Projection::Window { .. }
+                        )
                     })
                 {
                     Vec::new()
