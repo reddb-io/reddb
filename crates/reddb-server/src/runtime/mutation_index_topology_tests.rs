@@ -416,6 +416,22 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
 
 #[test]
 fn independent_primary_key_updates_prepare_concurrently() {
+    updates_of_two_rows_overlap("INTEGER", ["1", "2"]);
+}
+
+/// With and without a cast, which a client may add.
+#[test]
+fn updates_by_a_text_or_uuid_key_do_not_wait_for_each_other() {
+    let [one, two] = [
+        "'00000000-0000-4000-8000-000000000001'",
+        "'00000000-0000-4000-8000-000000000002'",
+    ];
+    updates_of_two_rows_overlap("TEXT", ["'one'", "'two'"]);
+    updates_of_two_rows_overlap("UUID", [one, two]);
+    updates_of_two_rows_overlap("UUID", [&format!("{one}::uuid"), &format!("{two}::uuid")]);
+}
+
+fn updates_of_two_rows_overlap(kind: &str, keys: [&str; 2]) {
     let directory = tempfile::tempdir().expect("temp directory");
     let runtime = RedDBRuntime::with_options(
         crate::RedDBOptions::persistent(directory.path().join("point-updates.rdb"))
@@ -426,10 +442,15 @@ fn independent_primary_key_updates_prepare_concurrently() {
     )
     .expect("file-backed runtime");
     runtime
-        .execute_query("CREATE TABLE point_updates (id INTEGER PRIMARY KEY, n INTEGER)")
+        .execute_query(&format!(
+            "CREATE TABLE point_updates (id {kind} PRIMARY KEY, n INTEGER)"
+        ))
         .expect("table");
     runtime
-        .execute_query("INSERT INTO point_updates (id, n) VALUES (1, 0), (2, 0)")
+        .execute_query(&format!(
+            "INSERT INTO point_updates (id, n) VALUES ({}, 0), ({}, 0)",
+            keys[0], keys[1]
+        ))
         .expect("seed");
     runtime.checkpoint().expect("checkpoint fixture");
 
@@ -448,10 +469,10 @@ fn independent_primary_key_updates_prepare_concurrently() {
             }
         })));
     std::thread::scope(|scope| {
-        let writers = [1, 2].map(|id| {
+        let writers = [(1, keys[0]), (2, keys[1])].map(|(writer, id)| {
             let runtime = &runtime;
             scope.spawn(move || {
-                crate::runtime::mvcc::set_current_connection_id(52_000 + id);
+                crate::runtime::mvcc::set_current_connection_id(52_000 + writer);
                 runtime.execute_query(&format!(
                     "UPDATE point_updates SET n = n + 1 WHERE id = {id}"
                 ))
@@ -462,7 +483,10 @@ fn independent_primary_key_updates_prepare_concurrently() {
         let database = &runtime;
         let duplicate = scope.spawn(move || {
             crate::runtime::mvcc::set_current_connection_id(52_003);
-            let result = database.execute_query("INSERT INTO point_updates (id, n) VALUES (1, 9)");
+            let result = database.execute_query(&format!(
+                "INSERT INTO point_updates (id, n) VALUES ({}, 9)",
+                keys[0]
+            ));
             inserted_send.send(()).expect("insert finished");
             result
         });
@@ -475,11 +499,11 @@ fn independent_primary_key_updates_prepare_concurrently() {
         }
         assert!(
             overlapped,
-            "independent rows must reach preparation together"
+            "{kind}: independent rows must reach preparation together"
         );
         assert!(
             !insert_finished_early,
-            "constraint writer must wait for both point updates"
+            "{kind}: constraint writer must wait for both point updates"
         );
         assert!(duplicate.join().expect("insert thread").is_err());
     });

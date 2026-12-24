@@ -3270,16 +3270,48 @@ impl RedDBRuntime {
         if crate::cluster::live_coordinator::is_cluster_range_write_scoped(&query.table) {
             return Ok(None);
         }
-        let Some(filter) = effective_update_filter(query) else {
+        let Some(mut filter) = effective_update_filter(query) else {
             return Ok(None);
         };
+        // A UUID key is written as text, with or without a cast.
+        if matches!(
+            &filter,
+            Filter::Compare {
+                op: CompareOp::Eq,
+                value: Value::Text(_),
+                ..
+            } | Filter::CompareExpr {
+                op: CompareOp::Eq,
+                rhs: Expr::Cast { .. },
+                ..
+            }
+        ) {
+            super::query_exec::bind_typed_filter(
+                &self.db(),
+                &query.table,
+                &query.table,
+                &mut filter,
+            );
+        }
         let Filter::Compare {
             field,
             op: CompareOp::Eq,
-            value: Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_),
+            value,
         } = &filter
         else {
             return Ok(None);
+        };
+        // An index has only keys of the declared type.
+        let is_key_of = |declared: reddb_types::DataType| {
+            use reddb_types::DataType;
+            matches!(
+                (value, declared),
+                (
+                    Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_),
+                    DataType::Integer | DataType::BigInt | DataType::UnsignedInteger
+                ) | (Value::Text(_), DataType::Text)
+                    | (Value::Uuid(_), DataType::Uuid)
+            )
         };
         let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
             return Ok(None);
@@ -3305,15 +3337,10 @@ impl RedDBRuntime {
                     return false;
                 };
                 field_ref_matches_update_column(field, &query.table, key)
-                    && table.columns.iter().any(|column| {
-                        column.name == *key
-                            && matches!(
-                                column.data_type,
-                                reddb_types::DataType::Integer
-                                    | reddb_types::DataType::BigInt
-                                    | reddb_types::DataType::UnsignedInteger
-                            )
-                    })
+                    && table
+                        .columns
+                        .iter()
+                        .any(|column| column.name == *key && is_key_of(column.data_type))
             })
             || self.vcs_is_versioned(&query.table)?
         {
