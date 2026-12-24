@@ -182,10 +182,23 @@ impl PointInTimeRecovery {
             }
             Completeness::Missing(reason) => Err(BackendError::Internal(format!(
                 "this restore would not be complete: {reason}. Look for the missing files \
-                 first. To restore without them, use `red pitr-restore --allow-incomplete`, \
+                 first.{} To restore without them, use `red pitr-restore --allow-incomplete`, \
                  `\"allow_incomplete\": true` in `POST /admin/restore`, or \
-                 RED_RESTORE_INCOMPLETE=true for a server that restores itself at the start"
+                 RED_RESTORE_INCOMPLETE=true for a server that restores itself at the start",
+                self.other_log_folder(plan)
             ))),
+        }
+    }
+
+    /// Older versions stored the log away from the backups. Another database can
+    /// have written there too, so say where it is, but don't read it unasked.
+    fn other_log_folder(&self, plan: &RestorePlan) -> String {
+        let folder = self.wal_prefix.trim_end_matches('/');
+        match &plan.newest_backup {
+            Ok(newest) if newest.wal_prefix.trim_end_matches('/') != folder => {
+                format!(" The newest backup has its log in `{}`.", newest.wal_prefix)
+            }
+            _ => String::new(),
         }
     }
 
