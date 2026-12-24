@@ -104,12 +104,19 @@ impl RedDBRuntime {
         flow.observe(&replicas, primary_lsn)
     }
 
-    /// PLAN.md Phase 11.4 — active commit policy. Reads
-    /// `RED_PRIMARY_COMMIT_POLICY` once at runtime construction;
-    /// future env reloads will need a reload endpoint. Default is
-    /// `Local` — current behavior, no replica blocking.
+    /// The commit policy to report: `RED_PRIMARY_COMMIT_POLICY` as it was when
+    /// the server started. A value that the server can't read counts as `Local`
+    /// here, and `configured_commit_policy` refuses the writes.
     pub fn commit_policy(&self) -> crate::replication::CommitPolicy {
-        crate::replication::CommitPolicy::from_env()
+        self.configured_commit_policy().unwrap_or_default()
+    }
+
+    fn configured_commit_policy(&self) -> RedDBResult<crate::replication::CommitPolicy> {
+        self.inner
+            .commit_settings
+            .policy
+            .clone()
+            .map_err(RedDBError::InvalidConfig)
     }
 
     /// Issue #1001 — resolve the *effective* commit policy for one collection by
@@ -254,6 +261,42 @@ impl RedDBRuntime {
         }
     }
 
+    /// The commit policy, if writes on this server wait for replicas. A policy
+    /// that the server can't use is no reason to wait: `check_write` refuses the
+    /// write. In a cluster the coordinator applies the policy to the statements
+    /// that it takes; other writes do not wait there yet.
+    pub(crate) fn policy_to_wait_for(&self) -> Option<crate::replication::CommitPolicy> {
+        use crate::replication::CommitPolicy;
+        let policy = match self.validated_request_commit_policy(None) {
+            Ok(CommitPolicy::Local | CommitPolicy::AckN(0)) | Err(_) => return None,
+            Ok(policy) => policy,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        Some(policy)
+    }
+
+    /// Run a write that is not one SQL statement, and return its answer when the
+    /// configured commit policy is met. A write that was not `stored` does not
+    /// wait. A transaction waits at COMMIT.
+    pub(crate) fn write_under_commit_policy<T>(
+        &self,
+        write: impl FnOnce() -> T,
+        stored: impl FnOnce(&T) -> bool,
+    ) -> RedDBResult<T> {
+        let policy = match self.policy_to_wait_for() {
+            Some(policy) if self.current_xid().is_none() => policy,
+            _ => return Ok(write()),
+        };
+        let (answer, lsn) = self.with_commit_lsn(write);
+        if stored(&answer) {
+            self.enforce_commit_policy_for_policy(lsn, policy)?;
+        }
+        Ok(answer)
+    }
+
     /// Enforce the requested durability. A missed synchronous threshold is
     /// an uncertain replica outcome after local commit, never success and
     /// never a claim that the source transaction rolled back.
@@ -261,8 +304,7 @@ impl RedDBRuntime {
         &self,
         post_lsn: u64,
     ) -> RedDBResult<crate::replication::AwaitOutcome> {
-        let policy = crate::replication::CommitPolicy::from_env_strict()
-            .map_err(RedDBError::InvalidConfig)?;
+        let policy = self.configured_commit_policy()?;
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
 
@@ -311,12 +353,9 @@ impl RedDBRuntime {
             crate::replication::CommitPolicy::AckN(n) if n > 0 => n,
             _ => return Ok(crate::replication::AwaitOutcome::NotRequired),
         };
-        let timeout_ms = std::env::var("RED_REPLICATION_ACK_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(5_000);
-        let outcome =
-            self.await_replica_acks(post_lsn, n, std::time::Duration::from_millis(timeout_ms));
+        let timeout = self.inner.commit_settings.ack_timeout;
+        let timeout_ms = timeout.as_millis() as u64;
+        let outcome = self.await_replica_acks(post_lsn, n, timeout);
         if let crate::replication::AwaitOutcome::TimedOut { observed, required } = &outcome {
             use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
             let fields = vec![
@@ -402,8 +441,7 @@ impl RedDBRuntime {
         &self,
         request: Option<crate::replication::CommitPolicy>,
     ) -> RedDBResult<crate::replication::CommitPolicy> {
-        let configured = crate::replication::CommitPolicy::from_env_strict()
-            .map_err(RedDBError::InvalidConfig)?;
+        let configured = self.configured_commit_policy()?;
         if let Some(request) = request {
             reject_incomparable_commit_policies(configured, request)?;
         }

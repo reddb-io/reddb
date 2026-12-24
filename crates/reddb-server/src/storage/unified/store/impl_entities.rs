@@ -2631,6 +2631,37 @@ impl UnifiedStore {
         self.delete_batch_waiting(collection, ids, None)
     }
 
+    /// Log the removal of a row that stays in memory until its transaction ends.
+    pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
+        self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+        }])
+    }
+
+    /// Take rows out of memory without a log record: COMMIT has written their
+    /// removal already, or ROLLBACK means that the log never had them.
+    pub(crate) fn forget_rows(&self, collection: &str, ids: &[EntityId]) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let capture =
+            (!Self::deferred_store_wal_capture_active()).then(|| StoreWalCaptureGuard::begin(None));
+        let removed = self.delete_batch(collection, ids);
+        if let Some(capture) = capture {
+            let _ = capture.finish();
+        }
+        let removed = removed?;
+        // Otherwise the next checkpoint writes the whole collection again.
+        if self.config.resident_memory_bytes_max.is_some()
+            && self.commit.is_some()
+            && self.config.embedded_wal_path.is_none()
+        {
+            if let Some(manager) = self.get_collection(collection) {
+                manager.confirm_logged_removals(&removed);
+            }
+        }
+        Ok(())
+    }
+
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a
     /// collection that is being walked are left for a later pass instead of
     /// waiting for the walk under the publication fence.
@@ -2975,6 +3006,29 @@ impl UnifiedStore {
     /// and as a cheap signal in delete-heavy benchmarks.
     pub fn unindex_cross_refs_fast_path_hits(&self) -> u64 {
         self.resident.unindex_cross_refs_fast_path_hits()
+    }
+
+    /// Visit every row of a collection with its metadata, on disk and in memory,
+    /// old versions included. Writers wait only while the view is taken, not
+    /// while a large collection is read from disk.
+    pub(crate) fn for_each_stored_row(
+        &self,
+        manager: &SegmentManager,
+        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        let publication = self.vault_publication_lock.lock();
+        let Some(rows) = manager.try_paged_physical_cursor()? else {
+            manager.for_each_entity_with_metadata_in_id_order(visit);
+            return Ok(());
+        };
+        drop(publication);
+        for row in rows {
+            let (entity, metadata) = row?;
+            if !visit(&entity, metadata) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Query across all collections with a filter

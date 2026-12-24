@@ -578,13 +578,10 @@ fn operational_serverless_boot_child() -> ExitCode {
             .with_remote_backend(Arc::new(LocalBackend), remote_key)
             .with_atomic_remote_backend(Arc::new(LocalBackend));
         let boot = prepare_lease_loop_if_required(&mut options).expect("prepare production boot");
-        if id > 1 {
-            assert_ne!(
-                options.data_path.as_ref(),
-                Some(&base_path),
-                "old operational WAL must be isolated"
-            );
-        }
+        // The files of this server are kept: no other server has claimed the
+        // store in between.
+        assert_eq!(options.data_path.as_ref(), Some(&base_path));
+        assert!(options.remote_bootstrap_key.is_none());
         let runtime = RedDBRuntime::with_options(options).expect("open native serverless cache");
         assert!(runtime.db().is_paged());
         eprintln!("operational boot {id}, path {:?}", runtime.db().path());

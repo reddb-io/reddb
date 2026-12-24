@@ -25,7 +25,7 @@ pub(super) fn tables_snapshot(
     );
     let store = runtime.db().store();
     let db = runtime.db();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
     Ok(snapshot
         .collections
@@ -92,9 +92,9 @@ pub(super) fn documents_snapshot(
             .collect::<Vec<_>>(),
     );
     let store = runtime.db().store();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|c| c.model == CollectionModel::Document)
@@ -107,14 +107,15 @@ pub(super) fn documents_snapshot(
             })
         })
         .map(|collection| {
-            let (document_count, inferred_field_count) = document_counts(runtime, &collection.name);
+            let (document_count, inferred_field_count) =
+                document_counts(runtime, &collection.name)?;
             let in_memory_bytes = store
                 .get_collection(&collection.name)
                 .map(|manager| manager.stats().total_memory_bytes as u64)
                 .unwrap_or(0);
             let on_disk_bytes = on_disk_bytes_value(store.as_ref(), &collection.name);
             let internal = internal_registry.is_internal(&collection.name);
-            UnifiedRecord::with_schema(
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name),
@@ -126,9 +127,9 @@ pub(super) fn documents_snapshot(
                     on_disk_bytes,
                     Value::Boolean(internal),
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
 }
 /// Issue #745 — typed `red.kv` projection. Filtered to
 /// `model = kv`. `supports_prefix_scan` is a stable capability
@@ -149,7 +150,7 @@ pub(super) fn kv_snapshot(
     );
     let store = runtime.db().store();
     let db = runtime.db();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
     Ok(snapshot
         .collections
@@ -240,7 +241,7 @@ pub(super) fn vectors_snapshot(
             .collect::<Vec<_>>(),
     );
     let store = runtime.db().store();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
     Ok(snapshot
         .collections
@@ -314,9 +315,9 @@ pub(super) fn timeseries_snapshot(
     let store = runtime.db().store();
     let db = runtime.db();
     let registry = db.hypertables();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|c| {
@@ -391,7 +392,7 @@ pub(super) fn timeseries_snapshot(
             // pinned `NULL` (unavailable) because the retention
             // registry tracks a global `last_sweep_unix_ns` rather
             // than per-collection sweep state — see AC #3.
-            let downsample_policies = read_downsample_policies(store.as_ref(), &collection.name);
+            let downsample_policies = read_downsample_policies(store.as_ref(), &collection.name)?;
             let downsample_policies_value = if downsample_policies.is_empty() {
                 Value::Null
             } else {
@@ -411,7 +412,7 @@ pub(super) fn timeseries_snapshot(
             } else {
                 Value::text(ca_names.join(","))
             };
-            UnifiedRecord::with_schema(
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name.clone()),
@@ -454,27 +455,27 @@ pub(super) fn timeseries_snapshot(
                     ca_names_value,
                     Value::Null,
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
 }
 /// Issue #748 — read the `downsample_policies` array persisted in
 /// the `red.timeseries.meta` collection by
 /// `super::impl_timeseries::save_timeseries_metadata`. Returns the
 /// sorted list of policy spec strings (empty when none / collection
 /// is not a timeseries).
-fn read_downsample_policies(store: &UnifiedStore, collection: &str) -> Vec<String> {
+fn read_downsample_policies(store: &UnifiedStore, collection: &str) -> RedDBResult<Vec<String>> {
     const META: &str = "red.timeseries.meta";
     let Some(manager) = store.get_collection(META) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let rows = manager.query_all(|entity| {
+    let rows = stored_entities(&manager, |entity| {
         entity.data.as_row().is_some_and(|row| {
             row.get_field("series").is_some_and(
                 |value| matches!(value, Value::Text(candidate) if &**candidate == collection),
             )
         })
-    });
+    })?;
     let mut out: Vec<String> = Vec::new();
     for row in rows {
         let Some(row_data) = row.data.as_row() else {
@@ -491,7 +492,7 @@ fn read_downsample_policies(store: &UnifiedStore, collection: &str) -> Vec<Strin
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 /// Issue #748 — per-chunk hypertable metadata. One row per
 /// `(hypertable, chunk_start_ns)` covering every registered
@@ -773,9 +774,9 @@ pub(super) fn graphs_snapshot(
             .collect::<Vec<_>>(),
     );
     let store = runtime.db().store();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|c| c.model.is_graph())
@@ -789,14 +790,14 @@ pub(super) fn graphs_snapshot(
         })
         .map(|collection| {
             let (node_count, edge_count, node_labels, edge_labels) =
-                graph_counts(store.as_ref(), &collection.name);
+                graph_counts(store.as_ref(), &collection.name)?;
             let in_memory_bytes = store
                 .get_collection(&collection.name)
                 .map(|manager| manager.stats().total_memory_bytes as u64)
                 .unwrap_or(0);
             let on_disk_bytes = on_disk_bytes_value(store.as_ref(), &collection.name);
             let internal = internal_registry.is_internal(&collection.name);
-            UnifiedRecord::with_schema(
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name),
@@ -810,23 +811,26 @@ pub(super) fn graphs_snapshot(
                     on_disk_bytes,
                     Value::Boolean(internal),
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
 }
 /// Issue #746 — single-pass scan over a graph collection's segment
 /// manager that returns `(node_count, edge_count, node_labels,
 /// edge_labels)`. Labels are deduplicated and returned in sorted
 /// order so the typed projection has a stable shape across calls.
-fn graph_counts(store: &UnifiedStore, collection: &str) -> (u64, u64, Vec<String>, Vec<String>) {
+fn graph_counts(
+    store: &UnifiedStore,
+    collection: &str,
+) -> RedDBResult<(u64, u64, Vec<String>, Vec<String>)> {
     let Some(manager) = store.get_collection(collection) else {
-        return (0, 0, Vec::new(), Vec::new());
+        return Ok((0, 0, Vec::new(), Vec::new()));
     };
     let mut node_count: u64 = 0;
     let mut edge_count: u64 = 0;
     let mut node_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut edge_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for entity in manager.query_all(|_| true) {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         match &entity.kind {
             crate::storage::EntityKind::GraphNode(node) => {
                 node_count = node_count.saturating_add(1);
@@ -842,13 +846,14 @@ fn graph_counts(store: &UnifiedStore, collection: &str) -> (u64, u64, Vec<String
             }
             _ => {}
         }
-    }
-    (
+        true
+    })?;
+    Ok((
         node_count,
         edge_count,
         node_labels.into_iter().collect(),
         edge_labels.into_iter().collect(),
-    )
+    ))
 }
 /// Issue #747 — typed `red.metrics` projection. One row per metric
 /// descriptor registered through `CREATE METRIC`. `labels` / `unit` /
@@ -895,13 +900,13 @@ pub(super) fn metrics_snapshot(
 /// or text `body` field) and the distinct top-level field names seen
 /// across them. Mirrors `infer_document_columns` so the two surfaces
 /// cannot drift.
-fn document_counts(runtime: &RedDBRuntime, collection: &str) -> (u64, u64) {
+fn document_counts(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<(u64, u64)> {
     let mut document_count: u64 = 0;
     let mut field_names: HashSet<String> = HashSet::new();
     let Some(manager) = runtime.db().store().get_collection(collection) else {
-        return (0, 0);
+        return Ok((0, 0));
     };
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -926,6 +931,6 @@ fn document_counts(runtime: &RedDBRuntime, collection: &str) -> (u64, u64) {
             }
         }
         true
-    });
-    (document_count, field_names.len() as u64)
+    })?;
+    Ok((document_count, field_names.len() as u64))
 }

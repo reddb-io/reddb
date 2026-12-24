@@ -615,7 +615,7 @@ impl RedDBRuntime {
                 continue;
             };
             if query.columns.contains(&column.name) {
-                if generation == "ALWAYS" {
+                if generation == "ALWAYS" && !self.importing_dump(&query.table) {
                     return Err(RedDBError::Query(format!(
                         "cannot insert a non-default value into identity column '{}'",
                         column.name
@@ -7276,6 +7276,117 @@ mod tests {
         assert_vector_batch(&rt, 16);
         rt.execute_query("ROLLBACK").unwrap();
         assert_vector_batch(&rt, 0);
+    }
+
+    #[test]
+    fn a_vector_write_waits_for_the_disk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one_wait.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let row = |i: usize| format!(r#"([1,0], 'item-{i:02}', '{{"category":"batch"}}')"#);
+        let insert = |rows: std::ops::Range<usize>| {
+            let rows: Vec<String> = rows.map(row).collect();
+            format!(
+                "INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {}",
+                rows.join(", ")
+            )
+        };
+        {
+            let rt = open();
+            rt.execute_query(B143_CREATE).unwrap();
+            assert!(rt.db().turbo_state("emb").is_some());
+            // A thread of the new collection writes a marker of its own. Count
+            // only the writes of the statements.
+            for worker in rt.db().turbo_rebuild_workers.lock().drain(..) {
+                worker.join().unwrap();
+            }
+            let store = rt.db().store();
+            let waits = |statements: &[String]| {
+                let before = store.wal_fsync_count();
+                for sql in statements {
+                    rt.execute_query(sql).unwrap();
+                }
+                store.wal_fsync_count() - before
+            };
+            assert_eq!(waits(&[insert(0..1)]), 1, "one vector");
+            assert_eq!(waits(&[insert(1..4)]), 1, "one statement");
+            let transaction = [
+                "BEGIN".to_string(),
+                insert(4..8),
+                insert(8..9),
+                insert(9..16),
+                "COMMIT".to_string(),
+            ];
+            assert_eq!(waits(&transaction), 1, "one transaction");
+            assert_vector_batch(&rt, 16);
+            assert_turbo_count(&rt, 16);
+
+            rt.execute_query("BEGIN").unwrap();
+            rt.execute_query(&insert(16..20)).unwrap();
+            rt.execute_query("ROLLBACK").unwrap();
+            assert_vector_batch(&rt, 16);
+            // The end of the process, without a checkpoint.
+            std::mem::forget(rt);
+        }
+        let copy = dir.path().join("after_a_crash");
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        let path = copy.join("one_wait.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        assert_vector_batch(&rt, 16);
+        assert_turbo_count(&rt, 16);
+    }
+
+    /// Versions up to v1.62.24 wrote a vector to the log before its `COMMIT`.
+    /// After a crash its id can belong to a vector of this version.
+    #[test]
+    fn a_log_record_of_an_older_version_does_not_replace_a_vector() {
+        use crate::storage::wal::{WalRecord, WalWriter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("older.rdb");
+        let id = {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            rt.execute_query(B143_CREATE).unwrap();
+            rt.execute_query("INSERT INTO emb VECTOR (embedding, content) VALUES ([1, 0], 'east')")
+                .unwrap();
+            let found = rt.execute_query("SELECT rid FROM emb").unwrap().result;
+            let id = found.records[0].get("rid").unwrap().display_string();
+            // The end of the process, without a checkpoint.
+            std::mem::forget(rt);
+            id.parse().unwrap()
+        };
+        let copy = dir.path().join("after_a_crash");
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        let path = copy.join("older.rdb");
+        let mut log = WalWriter::open(&reddb_file::unified_wal_path(&path)).unwrap();
+        log.append(&WalRecord::VectorInsert {
+            collection: "emb".into(),
+            entity_id: id,
+            vector: vec![-1.0, 0.0],
+        })
+        .unwrap();
+        log.sync().unwrap();
+        drop(log);
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        assert_turbo_count(&rt, 1);
+        let state = rt.db().turbo_state("emb").unwrap();
+        let metric = crate::storage::engine::distance::DistanceMetric::Cosine;
+        let nearest = state.index.read().search(&[1.0, 0.0], 1, metric);
+        assert_eq!(nearest[0].entity_id.raw(), id);
+        assert!(nearest[0].score > 0.5, "{}", nearest[0].score);
     }
 
     #[test]

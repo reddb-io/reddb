@@ -154,6 +154,22 @@ test(
 
           const created = await conn.insert(`${table}_rows`, { id: 7, name: 'Linus' })
           assert.ok(created.rid != null && created.id === created.rid, `${scheme}: insert() returns rid`)
+
+          // `big` has more digits than a JavaScript number keeps.
+          const rows = [{ id: 8, big: 9007199254740993n, wide: 1e20 }, { id: 9, big: 1n, wide: 0.1 + 0.2 }]
+          const many = await conn.bulkInsert(`${table}_many`, rows)
+          assert.equal(many.affected, 2, `${scheme}: bulkInsert() affected`)
+          assert.equal(new Set(many.ids).size, 2, `${scheme}: bulkInsert() returns ids`)
+          const stored = await conn.query(`SELECT id, big, wide FROM ${table}_many ORDER BY id`)
+          assert.deepEqual(stored.rows.map((row) => [row.id, BigInt(row.big), Number(row.wide)]), [
+            [8, 9007199254740993n, 1e20],
+            [9, 1n, 0.1 + 0.2],
+          ], `${scheme}: bulkInsert() values`)
+          // Stored as numbers, and not as text.
+          for (const [condition, id] of [['big > 9007199254740992', 8], ['wide > 1e19', 8], ['wide < 1', 9]]) {
+            const found = await conn.query(`SELECT id FROM ${table}_many WHERE ${condition}`)
+            assert.deepEqual(found.rows, [{ id }], `${scheme}: ${condition}`)
+          }
         } finally {
           await conn.close()
         }

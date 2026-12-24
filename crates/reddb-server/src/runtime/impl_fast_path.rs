@@ -1733,6 +1733,14 @@ fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
     Some((head, table.split_whitespace().next()?, entity_id))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called when a fast update of this thread is logged and not yet
+    /// committed. A hook of the index store turns the fast way off.
+    pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl RedDBRuntime {
     /// Zero-parse Express path for simple `KV GET <col>.<key>` and
     /// `KV PUT <col>.<key> = '<text>'` commands, bypassing RQL lexing/parsing
@@ -4206,22 +4214,10 @@ impl RedDBRuntime {
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
-        // Materialize a record so downstream consumers that walk
-        // `result.records` (embedded runtime API, decrypt pass, CLI)
-        // see the row. Previously only `pre_serialized_json` was
-        // filled, which caused those consumers to see zero rows and
-        // skewed benchmarks.
         let records: Vec<crate::storage::query::unified::UnifiedRecord> = entity
-            .as_ref()
-            .and_then(|e| runtime_table_record_from_entity(e.clone()))
+            .and_then(runtime_table_record_from_entity)
             .into_iter()
             .collect();
-
-        let json = match entity {
-            Some(ref e) => execute_runtime_serialize_single_entity(e),
-            None => r#"{"columns":[],"record_count":0,"selection":{"scope":"any"},"records":[]}"#
-                .to_string(),
-        };
 
         Some(Ok(RuntimeQueryResult {
             query: query.to_string(),
@@ -4235,7 +4231,7 @@ impl RedDBRuntime {
                     rows_scanned: count,
                     ..Default::default()
                 },
-                pre_serialized_json: Some(json),
+                pre_serialized_json: None,
             },
             affected_rows: 0,
             statement_type: "select",
@@ -5081,11 +5077,16 @@ impl RedDBRuntime {
                 None,
                 cold_old_hint,
             ) {
-                Ok(Some((mut pending, actions))) => {
+                Ok(logged) => {
+                    snap_mgr.note_logged(xid);
                     drop(publication);
-                    store.complete_grouped_actions(&mut pending, &actions)
+                    match logged {
+                        Some((mut pending, actions)) => {
+                            store.complete_grouped_actions(&mut pending, &actions)
+                        }
+                        None => Ok(()),
+                    }
                 }
-                Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }
         };
@@ -5099,6 +5100,11 @@ impl RedDBRuntime {
                 topology_lock.read_recursive(),
             );
             return Some(Err(RedDBError::Internal(error.to_string())));
+        }
+
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_LOGGED.take() {
+            pause();
         }
 
         // Hold `begin_indexed_mutation` ONLY across the ~0.5us publish-new ->

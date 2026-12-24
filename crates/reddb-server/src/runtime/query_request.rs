@@ -1,4 +1,4 @@
-use super::{OwnedQueryResult, RedDBRuntime};
+use super::{OwnedQueryResult, RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::planner::reuse::mixes_up_values;
 use crate::storage::query::planner::shape::{bind_parameterized_query, parameterize_query_expr};
 use crate::storage::query::user_params;
@@ -343,7 +343,9 @@ impl PreparedRegistry {
         // Read before the text: a definition that changes meanwhile makes the
         // plan old, never new.
         let ddl_epoch = runtime.ddl_epoch();
-        let parsed = super::impl_core::parse_for_binding(sql)?;
+        // Each run applies the scope of a `WITHIN` prefix from the text.
+        let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
+        let parsed = super::impl_core::parse_for_binding(statement)?;
         let indices = user_params::collect_indices(&parsed);
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
@@ -364,7 +366,7 @@ impl PreparedRegistry {
         // A statement whose values would land in the wrong places reports no
         // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
-            Some(form) if !mixes_up_values(sql, &form) => (form.shape, form.parameter_count),
+            Some(form) if !mixes_up_values(statement, &form) => (form.shape, form.parameter_count),
             _ => (parsed, 0),
         };
         Ok(PreparedStatement {
@@ -564,12 +566,21 @@ pub struct BoundRequest {
 
 impl BoundRequest {
     /// The bound expression of a prepared request, or `None` for text SQL,
-    /// which the runtime parses inside its own statement frame.
+    /// which the runtime parses inside its own statement frame. It doesn't
+    /// carry the scope of a `WITHIN` prefix; see [`Self::names_a_scope`].
     pub fn prepared_expr(&self) -> Option<&QueryExpr> {
         match &self.statement {
             BoundStatement::Prepared { expr, .. } => Some(expr.as_ref()),
             BoundStatement::Sql { .. } => None,
         }
+    }
+
+    /// Whether the statement has a `WITHIN` prefix. Only `execute_bound`
+    /// applies it, so nothing else may run such a statement.
+    pub(crate) fn names_a_scope(&self) -> bool {
+        let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
+            &self.statement;
+        !matches!(super::within_clause::try_strip_within_prefix(sql), Ok(None))
     }
 }
 
@@ -690,6 +701,11 @@ impl<'a> QueryRequestExecutor<'a> {
     /// data is immutable: result clones share the complete allocation and keep
     /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
+        self.run_bound(bound)
+            .and_then(|result| self.runtime.own_query_result(result))
+    }
+
+    fn run_bound(&self, bound: BoundRequest) -> RedDBResult<RuntimeQueryResult> {
         match &bound.statement {
             BoundStatement::Sql { sql, params, .. } => {
                 check_session_read_only_sql_with_params(sql, None, params.len())?
@@ -744,13 +760,17 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
+            // The router reads the text of a statement with `WITHIN`, as it
+            // does when it is sent unprepared.
+            let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
                     BoundStatement::Prepared { sql, expr, params } => {
-                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                        let expr = (!names_a_scope).then_some(expr.as_ref());
+                        (sql.as_str(), params.as_slice(), expr)
                     }
                 };
             if let Some(cluster_result) = cluster.intercept_query_with_expr(
@@ -761,7 +781,7 @@ impl<'a> QueryRequestExecutor<'a> {
                 0,
                 false,
             )? {
-                return self.runtime.own_query_result(cluster_result);
+                return Ok(cluster_result);
             }
         }
         let result = match bound.statement {
@@ -816,7 +836,7 @@ impl<'a> QueryRequestExecutor<'a> {
             };
             self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
         }
-        self.runtime.own_query_result(result)
+        Ok(result)
     }
 
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
@@ -844,6 +864,103 @@ impl<'a> QueryRequestExecutor<'a> {
     }
 }
 
+/// What a client reads when it uses a direct write in a cluster (B-635).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
+
+impl RedDBRuntime {
+    /// `execute_query` for a transport that sends plain SQL text. A write answers
+    /// only when the configured commit policy is met.
+    pub(crate) fn execute_query_under_commit_policy(
+        &self,
+        sql: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if self.policy_to_wait_for().is_none() {
+            return self.execute_query(sql);
+        }
+        let prepared = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(self, &prepared);
+        executor.run_bound(executor.bind(QueryRequest::sql(sql, Vec::new()))?)
+    }
+
+    /// `execute_client_query` that answers a write only when the configured commit
+    /// policy is met. In a cluster the coordinator applies the policy itself.
+    pub(crate) fn execute_client_query_under_commit_policy(
+        &self,
+        sql: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return self.execute_client_query(sql);
+        }
+        self.execute_query_under_commit_policy(sql)
+    }
+
+    /// Run the SQL text of a client. In a cluster it goes to the owners of the
+    /// rows, as over `POST /query`; the plain `execute_query` would change only
+    /// what this server holds (B-635).
+    pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.cluster_coordinator() {
+            if self.is_complete_local_read(&cluster, sql) {
+                return self.execute_query(sql);
+            }
+            if let Some(result) = cluster.intercept_query(sql, &[], None, 0, false)? {
+                return Ok(result);
+            }
+        }
+        self.execute_query(sql)
+    }
+
+    /// Whether `sql` only reads, in a transaction, and this server has a copy
+    /// of every row that it can read. The owners don't know the transaction and
+    /// have no common snapshot, but the one of this server is then enough.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_complete_local_read(
+        &self,
+        cluster: &crate::cluster::live_coordinator::LiveClusterCoordinator,
+        sql: &str,
+    ) -> bool {
+        if !cluster.in_usable_transaction(self) {
+            return false;
+        }
+        let Some(expr) = parse_client_statement(sql) else {
+            return false;
+        };
+        matches!(
+            expr,
+            QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Explain(_)
+        ) && super::impl_core::query_expr_result_cache_scopes(&expr)
+            .iter()
+            .all(|collection| cluster.has_copy_of_every_range(collection))
+    }
+
+    /// Refuse a write without SQL in a cluster: nothing would send its rows to
+    /// their owners.
+    pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return Err(RedDBError::InvalidOperation(
+                DIRECT_WRITE_IN_CLUSTER.to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The statement that the runtime executes for `sql`, with its CTEs inlined.
+pub(super) fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
+    if super::impl_core::has_with_prefix(sql) {
+        reddb_rql::parser::parse(sql)
+            .ok()
+            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
+    } else {
+        parse_multi(sql).ok()
+    }
+}
+
 // Durability cannot rely on the first token: comments and WITHIN wrappers
 // must have the same contract as the statement that the runtime executes.
 fn commit_statement_kind(
@@ -867,12 +984,8 @@ fn commit_statement_kind(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
@@ -926,12 +1039,8 @@ fn check_session_read_only_sql_with_params(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     if expr.is_some_and(is_read_only_query_expr) {
@@ -1913,6 +2022,151 @@ mod fast_classify_tests {
         // Once for each change, not once for each run.
         assert_eq!(registry.parse_count(), 2);
         executor.execute(request().pinned()).unwrap();
+    }
+
+    const TENANT_ROWS: [&str; 5] = [
+        "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+        "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G'), (3, 'acme', 'B')",
+        "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        "CREATE TABLE side (num INT)",
+        "INSERT INTO side (num) VALUES (1), (2)",
+    ];
+
+    fn values(result: &crate::runtime::RuntimeQueryResult, column: &str) -> Vec<String> {
+        let mut values: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get(column).expect("column") {
+                Value::Text(text) => text.to_string(),
+                value => value.display_string(),
+            })
+            .collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let everyone = "SELECT val FROM ten";
+        let before = values(&runtime.execute_query(everyone).unwrap(), "val");
+        for (statement, column, acme, globex) in [
+            ("SELECT val FROM ten", "val", &["A", "B"][..], &["G"][..]),
+            (
+                "SELECT val FROM ten WHERE id IN (1, 2)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT val FROM ten WHERE id IN (SELECT num FROM side)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM ten WHERE id IN (1, 2, 3)",
+                "n",
+                &["2"],
+                &["1"],
+            ),
+            (
+                "WITH t AS (SELECT val FROM ten) SELECT val FROM t",
+                "val",
+                &["A", "B"],
+                &["G"],
+            ),
+        ] {
+            for (tenant, expected) in [("acme", acme), ("globex", globex)] {
+                let sql = format!("WITHIN TENANT '{tenant}' {statement}");
+                assert_eq!(
+                    values(&runtime.execute_query(&sql).unwrap(), column),
+                    expected
+                );
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                for _ in 0..2 {
+                    let result = executor
+                        .execute(QueryRequest::prepared(id, Vec::new()))
+                        .unwrap();
+                    assert_eq!(values(&result, column), expected, "{sql}");
+                    // The next statement of the connection is outside of it.
+                    let after = runtime.execute_query(everyone).unwrap();
+                    assert_eq!(values(&after, "val"), before, "after {sql}");
+                }
+            }
+        }
+
+        let by_id = "WITHIN TENANT 'acme' SELECT val FROM ten WHERE id = $1";
+        let id = registry.prepare(&runtime, by_id).unwrap().id;
+        for (row, expected) in [(1, &["A"][..]), (2, &[]), (3, &["B"])] {
+            let params = vec![ParamValue::Int64(row)];
+            let result = executor
+                .execute(QueryRequest::prepared(id, params.clone()))
+                .unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+            // The same text with values, not prepared.
+            let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+        }
+
+        // A failed run leaves no tenant behind either.
+        let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
+        let id = registry.prepare(&runtime, sql).unwrap().id;
+        assert!(executor
+            .execute(QueryRequest::prepared(id, vec![ParamValue::Int64(4)]))
+            .is_err());
+        assert_eq!(
+            values(&runtime.execute_query(everyone).unwrap(), "val"),
+            before
+        );
+        let params = vec![ParamValue::Int64(4), ParamValue::Text("C".to_string())];
+        executor
+            .execute(QueryRequest::prepared(id, params))
+            .unwrap();
+        for (tenant, expected) in [("acme", &["A", "B", "C"][..]), ("globex", &["G"])] {
+            let sql = format!("WITHIN TENANT '{tenant}' {everyone}");
+            assert_eq!(
+                values(&runtime.execute_query(&sql).unwrap(), "val"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepared_statement_cannot_name_the_tenant_of_others() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let users = crate::auth::store::AuthStore::new(crate::auth::AuthConfig::default());
+        runtime.set_auth_store(std::sync::Arc::new(users));
+        let clerk = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
+            tenant: Some("acme".to_string()),
+        };
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        with_snapshot_bundle(&clerk, || {
+            for (tenant, own) in [("acme", true), ("globex", false)] {
+                let sql =
+                    format!("WITHIN TENANT '{tenant}' SELECT val FROM ten WHERE id IN (1, 2)");
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                let prepared = executor.execute(QueryRequest::prepared(id, Vec::new()));
+                assert_eq!(prepared.is_ok(), own, "{sql}");
+                assert_eq!(runtime.execute_query(&sql).is_ok(), own, "{sql}");
+            }
+        });
     }
 
     #[test]
