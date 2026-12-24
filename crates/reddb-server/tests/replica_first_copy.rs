@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use reddb_server::auth::{AuthConfig, AuthStore};
 use reddb_server::replication::ReplicationConfig;
+use reddb_server::storage::StorageDeployPreset;
 use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 
 const ROWS: usize = 40;
@@ -161,10 +162,13 @@ fn replication_status(runtime: &RedDBRuntime) -> String {
 
 /// Write all the time while a new replica makes its first copy over a slow
 /// line, and let the primary remove every change that it doesn't have to keep.
-async fn write_during_a_slow_copy(config: ReplicationConfig) {
+async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDeployPreset) {
     let directory = tempfile::tempdir().expect("test directory");
     let primary = RedDBRuntime::with_options(
-        RedDBOptions::persistent(directory.path().join("primary.rdb")).with_replication(config),
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_storage_profile(storage.selection())
+            .expect("primary storage")
+            .with_replication(config),
     )
     .expect("primary runtime");
     for sql in [
@@ -230,6 +234,8 @@ async fn write_during_a_slow_copy(config: ReplicationConfig) {
     let replica = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(replica_path)
+                .with_storage_profile(storage.selection())
+                .expect("replica storage")
                 .with_replication(ReplicationConfig::replica(format!("http://{line}"))),
         )
         .expect("the new replica starts")
@@ -276,13 +282,19 @@ async fn write_during_a_slow_copy(config: ReplicationConfig) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_during_a_slow_first_copy_reach_the_replica() {
-    write_during_a_slow_copy(ReplicationConfig::primary()).await;
+    write_during_a_slow_copy(ReplicationConfig::primary(), StorageDeployPreset::Embedded).await;
 }
 
 /// The primary may drop the changes of a replica that is too far behind. Then
 /// the replica copies everything again and doesn't continue with a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_starts_over_when_the_changes_since_its_copy_are_gone() {
-    write_during_a_slow_copy(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(20))
-        .await;
+    let config = ReplicationConfig::primary().with_slot_retention_max_lag_lsn(20);
+    write_during_a_slow_copy(config, StorageDeployPreset::PrimaryReplicaDev).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_file_replica_starts_over_when_the_changes_since_its_copy_are_gone() {
+    let config = ReplicationConfig::primary().with_slot_retention_max_lag_lsn(20);
+    write_during_a_slow_copy(config, StorageDeployPreset::Embedded).await;
 }

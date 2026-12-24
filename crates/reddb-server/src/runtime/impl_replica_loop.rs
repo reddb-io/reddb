@@ -4286,6 +4286,12 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            target: "reddb::replication::rebootstrap",
+                                            error = %err,
+                                            checkpoint_lsn,
+                                            "this replica cannot switch to its new copy yet and still shows old data"
+                                        );
                                         persist_health_with_catchup(
                                             "rebootstrap_ready",
                                             &format!(
@@ -4468,6 +4474,12 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            target: "reddb::replication::rebootstrap",
+                                            error = %err,
+                                            checkpoint_lsn,
+                                            "this replica cannot switch to its new copy yet and still shows old data"
+                                        );
                                         persist_health(
                                             "rebootstrap_ready",
                                             &format!(
