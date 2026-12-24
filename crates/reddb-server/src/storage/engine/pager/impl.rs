@@ -602,7 +602,11 @@ impl Pager {
     /// Consecutive sequential hints ramp lookahead exponentially (`1 -> 2 -> 4 -> ...`
     /// up to `readahead_distance`) while coalescing contiguous pages into `<= 128 KiB`
     /// runs; random jumps immediately decay back to a single-page hint (`distance = 1`).
+    /// A page in the page cache needs no hint: scans ask for one per leaf.
     pub fn prefetch_hint(&self, page_id: u32) {
+        if self.core.page_is_cached(page_id) {
+            return;
+        }
         let max_pages = self
             .page_count()
             .ok()
@@ -1724,6 +1728,10 @@ mod tests {
             }
             pager.sync().expect("sync() should succeed");
         }
+        // Without the list of recently used pages: only a page on disk gets a hint.
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
 
         // Reopen cold and exercise split readahead_distance / combine_distance.
         {
@@ -1774,6 +1782,44 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_page_needs_no_read_ahead() {
+        let path = temp_db_path("read-stream-cached");
+        cleanup(&path);
+        let ids: Vec<u32> = {
+            let pager = Pager::open_default(&path).expect("open");
+            let ids = (0..8)
+                .map(|_| {
+                    let page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                    let id = page.page_id();
+                    pager.write_page(id, page).expect("write");
+                    id
+                })
+                .collect();
+            pager.sync().expect("sync");
+            ids
+        };
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
+        let pager = Pager::open_default(&path).expect("reopen");
+        pager.prefetch_hint(ids[0]);
+        let cold = pager.read_stream_snapshot().runs_submitted;
+        assert!(cold > 0, "a page on disk gets its read-ahead");
+        for id in &ids {
+            pager.read_page(*id).expect("read");
+        }
+        for id in &ids {
+            // As a scan does, with the page before it still borrowed.
+            pager
+                .with_read_page(ids[0], |_| pager.prefetch_hint(*id))
+                .expect("borrow");
+        }
+        assert_eq!(pager.read_stream_snapshot().runs_submitted, cold);
+        drop(pager);
+        cleanup(&path);
+    }
+
+    #[test]
     fn pager_read_stream_config_and_live_hit_decay_callback() {
         let path = temp_db_path("read-stream-hit-decay");
         cleanup(&path);
@@ -1790,6 +1836,10 @@ mod tests {
             }
             pager.sync().expect("sync");
         }
+        // Without the list of recently used pages: only a page on disk gets a hint.
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
 
         {
             let cfg = reddb_file::read_stream::ReadStreamConfig::new(24, 8, PAGE_SIZE);
