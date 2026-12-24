@@ -202,28 +202,32 @@ impl Page {
         &mut self.data[HEADER_SIZE..]
     }
 
-    /// Calculate and update checksum
+    /// Calculate and update checksum. A page that has the right one keeps its
+    /// cached digest: a tree writes its pages with both, and the pager comes
+    /// here again.
     pub fn update_checksum(&mut self) {
-        self.invalidate_digest();
-        // Zero out checksum field before calculating
-        reddb_file::clear_paged_page_checksum(&mut self.data);
-        // Calculate CRC32 of entire page
-        let checksum = crc32(self.as_bytes());
-        // Store checksum
-        reddb_file::set_paged_page_checksum(&mut self.data, checksum);
+        let checksum = self.calculated_checksum();
+        if reddb_file::paged_page_checksum(&self.data) != checksum {
+            self.invalidate_digest();
+            reddb_file::set_paged_page_checksum(&mut self.data, checksum);
+        }
     }
 
-    /// Verify page checksum without cloning the 16 KiB page buffer (`M-15` Slice 0).
-    pub fn verify_checksum(&self) -> Result<(), PageError> {
-        let stored = reddb_file::paged_page_checksum(&self.data);
-
+    /// CRC32 of the page with an empty checksum field.
+    fn calculated_checksum(&self) -> u32 {
         // Stream the 32-byte header (checksum bytes zeroed by the canonical
         // `reddb_file` layout helper) followed by the borrowed page tail.
         let (header, tail) = reddb_file::paged_page_checksum_parts(&self.data);
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&header);
         hasher.update(tail);
-        let calculated = hasher.finalize();
+        hasher.finalize()
+    }
+
+    /// Verify page checksum without cloning the 16 KiB page buffer (`M-15` Slice 0).
+    pub fn verify_checksum(&self) -> Result<(), PageError> {
+        let stored = reddb_file::paged_page_checksum(&self.data);
+        let calculated = self.calculated_checksum();
 
         if stored != calculated {
             Err(PageError::ChecksumMismatch {
