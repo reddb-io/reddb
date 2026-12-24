@@ -300,8 +300,12 @@ impl<'a> ViewColumns<'a> {
             let FieldRef::TableColumn { table, column } = field else {
                 return false;
             };
+            // The join also finds the table of the view by its own name.
+            if self.behind.contains(table) {
+                return false;
+            }
             if !self.is_relation(table) && scopes.contains(table) {
-                return !self.behind.contains(table);
+                return true;
             }
             // `data.city` can be a path into the column `data`.
             let name = if table.is_empty() { column } else { table };
