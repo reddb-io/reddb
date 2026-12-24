@@ -75,8 +75,19 @@ fn delivered_message_id(rt: &RedDBRuntime, queue: &str, group: &str) -> String {
 fn a_work_queue_counts_each_delivery_once_even_after_nack() {
     for limit in [1, 3, 5] {
         for with_dlq in [false, true] {
-            for durability in ["", "LEASE_DURABILITY VOLATILE"] {
-                let rt = runtime();
+            for (durability, restart) in [
+                ("", false),
+                ("LEASE_DURABILITY VOLATILE", false),
+                ("", true),
+            ] {
+                let dir = tempfile::tempdir().expect("queue directory");
+                let open = || {
+                    RedDBRuntime::with_options(RedDBOptions::persistent(
+                        dir.path().join("jobs.rdb"),
+                    ))
+                    .expect("open persistent queue")
+                };
+                let mut rt = if restart { open() } else { runtime() };
                 let target = if with_dlq { "WITH DLQ failed_jobs" } else { "" };
                 let create =
                     format!("CREATE QUEUE jobs WORK {durability} MAX_ATTEMPTS {limit} {target}");
@@ -96,6 +107,11 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                     assert_eq!(text_value(&rows[0], "payload"), "job");
                     let id = text_value(&rows[0], "delivery_id");
                     exec(&rt, &format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));
+                    if restart {
+                        rt.flush().expect("flush after NACK");
+                        drop(rt);
+                        rt = open();
+                    }
                     if with_dlq {
                         let dead = rt
                             .execute_query("QUEUE PEEK failed_jobs 2")
@@ -103,8 +119,11 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                         assert_eq!(
                             dead.result.records.len(),
                             usize::from(attempt == limit),
-                            "{create}, after {attempt}"
+                            "{create}, after {attempt}, restart={restart}"
                         );
+                        if attempt == limit {
+                            assert_eq!(text_value(&dead.result.records[0], "payload"), "job");
+                        }
                     }
                 }
                 assert!(
@@ -115,14 +134,8 @@ fn a_work_queue_counts_each_delivery_once_even_after_nack() {
                         .is_empty(),
                     "{create}"
                 );
-                assert!(
-                    rt.execute_query("QUEUE PEEK jobs 2")
-                        .expect("empty")
-                        .result
-                        .records
-                        .is_empty(),
-                    "{create}"
-                );
+                let len = rt.execute_query("QUEUE LEN jobs").expect("length");
+                assert_eq!(text_value(&len.result.records[0], "len"), "0", "{create}");
             }
         }
     }
