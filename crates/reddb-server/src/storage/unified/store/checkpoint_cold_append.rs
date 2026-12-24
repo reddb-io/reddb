@@ -319,7 +319,9 @@ impl<'a> PostingPlan<'a> {
 }
 
 /// Fewer pages than this are logged by the checkpoint itself.
-const PAGES_AHEAD_MIN: usize = 64;
+const PAGES_AHEAD_MIN: usize = 256;
+/// Rounds that log what changed while the round before was logged.
+const PAGES_AHEAD_ROUNDS: usize = 8;
 /// Pages logged ahead of a checkpoint behind one sync: a commit that arrives
 /// meanwhile waits for at most these 2 MiB.
 const PAGES_AHEAD_BATCH: usize = 128;
@@ -1055,12 +1057,17 @@ impl UnifiedStore {
         let verify_ms = prep_started.elapsed().as_millis() as u64;
 
         let logging = std::time::Instant::now();
-        let mut logged_pages = 0;
-        if let Some(mut changed) = manager.checkpoint_mutations_since(&previous_segments) {
+        let mut logged = std::collections::BTreeSet::new();
+        let mut looked_at = std::collections::HashSet::new();
+        let mut rounds = 0;
+        while rounds < PAGES_AHEAD_ROUNDS {
+            let Some(mut changed) = manager.checkpoint_mutations_since(&previous_segments) else {
+                break;
+            };
             changed.extend(manager.backing_removed_rows());
+            changed.retain(|id| looked_at.insert(*id));
             changed.sort_unstable();
-            changed.dedup();
-            let leaves = self.leaves_to_change(
+            let mut leaves = self.leaves_to_change(
                 manager,
                 &changed,
                 &data_tree,
@@ -1070,7 +1077,12 @@ impl UnifiedStore {
                     .map(|(_, _, tree, _, projector)| (tree, projector.as_ref()))
                     .collect::<Vec<_>>(),
             )?;
-            if leaves.len() >= PAGES_AHEAD_MIN {
+            leaves.retain(|page| !logged.contains(page));
+            if leaves.len() < PAGES_AHEAD_MIN {
+                break;
+            }
+            rounds += 1;
+            {
                 if prewrite_guard.epoch.is_none() {
                     prewrite_guard.epoch = self.open_prewrite_epoch(pager, commit)?;
                 }
@@ -1081,7 +1093,10 @@ impl UnifiedStore {
                     && secondary_handles.iter().all(|(_, _, tree, sealed, _)| {
                         tree.sealed_primary_image() == Some(*sealed)
                     });
-                if let Some(epoch) = prewrite_guard.epoch.filter(|_| unchanged) {
+                let Some(epoch) = prewrite_guard.epoch.filter(|_| unchanged) else {
+                    break;
+                };
+                {
                     for batch in leaves.chunks(PAGES_AHEAD_BATCH) {
                         if self.volume_deltas.is_prewrite_cancel_requested(epoch) {
                             break;
@@ -1091,7 +1106,7 @@ impl UnifiedStore {
                             .capture_pages_ahead(batch)
                             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
                         prewrite_guard.io_failed = false;
-                        logged_pages += batch.len();
+                        logged.extend(batch.iter().copied());
                     }
                 }
             }
@@ -1100,8 +1115,9 @@ impl UnifiedStore {
         if logged_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
             tracing::info!(
                 collection,
-                logged_pages,
+                logged_pages = logged.len(),
                 logged_ms,
+                rounds,
                 "logged the pages a checkpoint will change"
             );
         }
