@@ -2721,6 +2721,78 @@ mod tests {
     }
 
     #[test]
+    fn sealed_tombstones_make_room_for_growth_under_pressure() {
+        let budget = 128 * 1024;
+        let mut runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
+                .expect("runtime");
+        // Only the admission path should be able to reclaim these slots.
+        drop(runtime.background_tasks.take());
+        let store = runtime.db().store();
+        store.create_collection("pressure").expect("collection");
+        let manager = store.get_collection("pressure").expect("manager");
+        let ids = manager
+            .bulk_insert(
+                (1..=10)
+                    .map(|id| {
+                        UnifiedEntity::vector(
+                            crate::storage::EntityId::new(id),
+                            "pressure",
+                            vec![id as f32; 256],
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("bulk");
+        manager.force_seal().expect("seal");
+        for id in &ids[..8] {
+            manager.delete(*id).expect("delete");
+        }
+        assert!(manager.reclaimable_bytes() > 0);
+        let before = manager.stats().consolidation;
+        runtime.refresh_memory_accounting();
+        let accounting = runtime.memory_accounting();
+        let counters = accounting.enforcement_snapshot();
+        let used = accounting.total_used_bytes();
+        let growth = budget.checked_sub(used).expect("seed fits") + 1024;
+        assert!(runtime.try_reserve_memory_growth(growth).is_none());
+
+        let reservation = runtime
+            .admit_non_evictable_growth(MemoryPool::SegmentArena, "test growth", growth)
+            .expect("pressure should recover the missing KiB");
+        let after = manager.stats().consolidation;
+        let now = accounting.enforcement_snapshot();
+        assert!(after.runs_completed > before.runs_completed);
+        assert_eq!(after.tombstones_reclaimed - before.tombstones_reclaimed, 8);
+        assert!(after.bytes_reclaimed > before.bytes_reclaimed);
+        assert!(now.pressure_reclamations_triggered > counters.pressure_reclamations_triggered);
+        assert!(now.pressure_bytes_reclaimed > counters.pressure_bytes_reclaimed);
+        runtime.refresh_memory_accounting();
+        let held = accounting.total_used_bytes() + growth;
+        eprintln!(
+            "used={used}, request={growth}, held={held}/{budget}, tombstones={}, reclaimed={}",
+            after.tombstones_reclaimed - before.tombstones_reclaimed,
+            now.pressure_bytes_reclaimed - counters.pressure_bytes_reclaimed,
+        );
+        assert!(held <= budget);
+        assert_eq!(manager.count(), 2);
+        for id in 1..=10 {
+            let row = manager.get(crate::storage::EntityId::new(id));
+            if id <= 8 {
+                assert!(row.is_none(), "deleted row {id}");
+            } else {
+                let row = row.expect("surviving row");
+                assert_eq!(row.id.raw(), id);
+                assert_eq!(
+                    row.data.as_vector().expect("vector").dense,
+                    vec![id as f32; 256]
+                );
+            }
+        }
+        drop(reservation);
+    }
+
+    #[test]
     fn retained_memory_pressure_cannot_admit_growth_larger_than_the_budget() {
         let budget = 128 * 1024;
         let runtime =
