@@ -86,6 +86,11 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
 /// orders have no customer, and customers from 300 on have none.
 fn shop() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    fill(&runtime);
+    runtime
+}
+
+fn fill(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, region TEXT, note TEXT, big BIGINT)",
         "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, big BIGINT, code TEXT, total INT, note TEXT)",
@@ -94,10 +99,10 @@ fn shop() -> RedDBRuntime {
         "CREATE INDEX orders_big ON orders (big) USING BTREE",
         "CREATE INDEX orders_code ON orders (code) USING HASH",
     ] {
-        run(&runtime, sql);
+        run(runtime, sql);
     }
     insert(
-        &runtime,
+        runtime,
         "customers (id, name, region, note, big)",
         (0..2_500).map(|id| {
             let big = match id % 9 {
@@ -114,11 +119,11 @@ fn shop() -> RedDBRuntime {
     );
     // A row without a value for `note`.
     run(
-        &runtime,
+        runtime,
         "INSERT INTO customers (id, name, region) VALUES (9000, 'n42', 'r3')",
     );
     insert(
-        &runtime,
+        runtime,
         "orders (id, customer, big, code, total, note)",
         (0..6_000).map(|id| {
             let mixed = (id * 7_919) % 6_000;
@@ -137,11 +142,10 @@ fn shop() -> RedDBRuntime {
         }),
     );
     insert(
-        &runtime,
+        runtime,
         "picks (num, label)",
         (100..120).map(|num| format!("({num}, 'p{num}')")),
     );
-    runtime
 }
 
 const ONE: &str =
@@ -170,6 +174,16 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE c.id = 42 OR o.id = 17", false),
         // `orders` has a `note` too.
         ("WHERE c.note = 'x3'", false),
+        // Without the name of the table: only one of the two has the column.
+        ("WHERE customer = 42", true),
+        ("WHERE customer IN (42, 43) AND region = 'r3'", true),
+        ("WHERE name = 'n42' AND total > 100", true),
+        // Both have it. A joined row shows the key of its first table.
+        ("WHERE id = 42", true),
+        ("WHERE note = 'x3'", false),
+        ("WHERE big = 42", false),
+        // No table has it.
+        ("WHERE nothing = 42", false),
     ] {
         check(&runtime, &format!("{ONE} {rest}"), Some(uses_index));
     }
@@ -204,6 +218,9 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM orders o RIGHT JOIN customers c ON o.code = c.name WHERE c.id IN (42, 492, 942)", true),
         // Two types.
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.id WHERE c.id = 42", false),
+        // No table is named, as most people write it.
+        ("SELECT label, code, total FROM picks JOIN orders ON num = customer WHERE num = 105", true),
+        ("SELECT label, code, total FROM picks LEFT JOIN orders ON num = customer WHERE num IN (105, 119)", true),
         // One table twice.
         ("SELECT a.id, b.id, b.total FROM orders a JOIN orders b ON a.customer = b.id WHERE a.id < 30", true),
         // Only a qualified key of the inner join can narrow both reads.
@@ -224,6 +241,105 @@ fn every_kind_of_join_keeps_its_rows() {
         "SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 99999 AND CAST(o.code AS INT) > 1",
     ] {
         check(&runtime, sql, None);
+    }
+}
+
+/// A row can have a column that its table does not name. A joined row shows it
+/// when the row of the other table has no value.
+#[test]
+fn a_bare_condition_finds_columns_that_no_table_names() {
+    let runtime = shop();
+    let sql = "SELECT total, name FROM orders JOIN customers ON orders.customer = customers.id                WHERE region = 'r3'";
+    let before = check(&runtime, sql, Some(true));
+    assert!(before > 0);
+    // Customer 60 is in region r5, and its new order in region r3.
+    run(
+        &runtime,
+        "INSERT INTO orders (id, customer, total, region) VALUES (9001, 60, 1, 'r3')",
+    );
+    assert_eq!(check(&runtime, sql, Some(false)), before + 1);
+    // The row keeps its column.
+    run(&runtime, "ALTER TABLE orders SET STRICT = true");
+    assert_eq!(check(&runtime, sql, Some(false)), before + 1);
+}
+
+/// After a restart a table does not know which other columns its rows have.
+#[test]
+fn a_saved_table_uses_a_bare_condition_only_when_it_is_sure() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("shop.rdb"))
+        .with_storage_profile(
+            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+        )
+        .expect("profile");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+    fill(&seed);
+    for sql in [
+        "CREATE TABLE bills (bill INT PRIMARY KEY, buyer INT, total INT) STRICT",
+        "CREATE TABLE buyers (buyer_id INT PRIMARY KEY, area TEXT) STRICT",
+        "CREATE INDEX bills_buyer ON bills (buyer) USING BTREE",
+        "INSERT INTO orders (id, customer, total, region) VALUES (9001, 60, 1, 'r3')",
+    ] {
+        run(&seed, sql);
+    }
+    insert(
+        &seed,
+        "bills (bill, buyer, total)",
+        (0..3_000).map(|id| format!("({id}, {}, {id})", id % 1_000)),
+    );
+    insert(
+        &seed,
+        "buyers (buyer_id, area)",
+        (0..1_200).map(|id| format!("({id}, 'a{}')", id % 400)),
+    );
+    seed.flush().expect("checkpoint");
+    drop(seed);
+    let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        RedDBRuntime::with_options(options)
+    })
+    .expect("opened again");
+    let shop = "SELECT total, name FROM orders JOIN customers ON orders.customer = customers.id";
+    let sql = format!("{shop} WHERE region = 'r3' AND orders.customer = 60");
+    assert_eq!(check(&runtime, &sql, Some(false)), 1);
+    check(
+        &runtime,
+        &format!("{shop} WHERE customer = 42"),
+        Some(false),
+    );
+    // The key of the first table.
+    assert_eq!(
+        check(&runtime, &format!("{shop} WHERE id = 9001"), Some(true)),
+        1
+    );
+    // `STRICT` tables have no other columns.
+    let strict = "SELECT total, area FROM bills JOIN buyers ON buyer = buyer_id";
+    assert!(check(&runtime, &format!("{strict} WHERE area = 'a7'"), Some(true)) > 0);
+    assert_eq!(
+        check(&runtime, &format!("{strict} WHERE buyer = 42"), Some(true)),
+        3
+    );
+}
+
+/// A document can have any field, so a bare `region` can be its own.
+#[test]
+fn a_bare_condition_beside_documents_is_not_used_early() {
+    let runtime = shop();
+    run(&runtime, "CREATE DOCUMENT visits");
+    for id in 40..60 {
+        run(
+            &runtime,
+            &format!(
+                r#"INSERT INTO visits DOCUMENT VALUES ({{"customer":{id},"region":"r{}"}})"#,
+                id % 3
+            ),
+        );
+    }
+    for sql in [
+        "SELECT * FROM visits JOIN customers ON visits.customer = customers.id WHERE region = 'r2'",
+        "SELECT * FROM customers JOIN visits ON visits.customer = customers.id WHERE region = 'r2'",
+        "SELECT * FROM visits JOIN orders ON visits.customer = orders.customer WHERE region = 'r2'",
+    ] {
+        check(&runtime, sql, Some(false));
     }
 }
 
@@ -250,7 +366,7 @@ fn random_conditions_give_the_same_rows() {
         let mut conditions = Vec::new();
         for _ in 0..next(4) {
             let (a, b) = (next(460), next(40));
-            conditions.push(match next(12) {
+            conditions.push(match next(16) {
                 0 => format!("c.id = {a}"),
                 1 => format!("c.id IN ({a}, {}, {})", a + 1, a + b),
                 2 => format!("c.id BETWEEN {a} AND {}", a + b),
@@ -262,6 +378,10 @@ fn random_conditions_give_the_same_rows() {
                 8 => format!("o.id = {a}"),
                 9 => format!("o.id BETWEEN {a} AND {}", a + b),
                 10 => format!("o.total < {a}"),
+                11 => format!("customer = {a}"),
+                12 => format!("region = 'r{}'", b % 12),
+                13 => format!("name = 'n{a}'"),
+                14 => format!("total BETWEEN {a} AND {}", a + b),
                 _ => "o.id IS NOT NULL".to_string(),
             });
         }
@@ -447,4 +567,21 @@ fn a_tenant_sees_its_own_rows_only() {
     assert_eq!(check(&runtime, sql, None), 0);
     clear_current_tenant();
     check(&runtime, sql, None);
+}
+
+/// The plan of a join took two snapshots of the catalog. Each one parsed the
+/// stored metadata and visited every row in memory.
+#[test]
+fn planning_a_join_reads_no_catalog() {
+    let runtime = shop();
+    let sql = "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id                WHERE c.id = 42";
+    let _ = crate::catalog::take_catalog_reads_for_test();
+    let (rows, reads) = answer(&runtime, sql, false);
+    assert!(!rows.expect("join").1.is_empty());
+    assert_eq!(reads, 1);
+    assert_eq!(crate::catalog::take_catalog_reads_for_test(), (0, 0));
+
+    // EXPLAIN still reads the catalog to name the indexes.
+    run(&runtime, &format!("EXPLAIN {sql}"));
+    assert!(crate::catalog::take_catalog_reads_for_test().1 > 0);
 }

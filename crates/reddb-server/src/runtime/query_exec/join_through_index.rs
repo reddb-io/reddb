@@ -15,10 +15,15 @@
 //!   is tested before them.
 //! - A condition on `c.note` is not used early when the other table can have a
 //!   `note` too. A joined row without a `c.note` shows that other value.
+//! - A condition on a bare `region` is used early only if the other table cannot
+//!   have a `region`, or if it is the primary key of the first table. A joined
+//!   row shows the value of its first table.
+//! - A table without `STRICT` can have rows with other columns. After a save it
+//!   no longer knows all of them, so it can have any column.
 //!
 //! In all other cases both sides are read as before.
 use super::*;
-use crate::catalog::{CollectionModel, SchemaMode};
+use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
 use crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for;
 use crate::runtime::impl_core::{capture_current_snapshot, CurrentSnapshotGuard, SnapshotContext};
@@ -80,6 +85,7 @@ fn kind_of_value(value: &Value) -> Option<Kind> {
 }
 
 struct Side<'a> {
+    db: &'a RedDB,
     table: &'a TableQuery,
     contract: std::sync::Arc<CollectionContract>,
     join_column: &'a str,
@@ -93,7 +99,7 @@ impl<'a> Side<'a> {
     /// `None` if only the normal read is right for this table.
     fn new(
         runtime: &RedDBRuntime,
-        db: &RedDB,
+        db: &'a RedDB,
         table: &'a TableQuery,
         field: &'a FieldRef,
     ) -> RedDBResult<Option<Self>> {
@@ -152,6 +158,7 @@ impl<'a> Side<'a> {
             None
         };
         let side = Self {
+            db,
             table,
             contract,
             join_column,
@@ -209,10 +216,14 @@ impl<'a> Side<'a> {
 
     /// The conditions to read this side with: its own ones, and the parts of
     /// the `WHERE` that only look at one of its columns.
-    fn conditions(&self, filter: Option<&Filter>, other: &Side<'_>) -> Vec<Filter> {
+    fn conditions(&self, filter: Option<&Filter>, other: &Side<'_>, is_first: bool) -> Vec<Filter> {
         let early = filter.into_iter().flat_map(conjuncts).filter(|part| {
-            self.compares_own_column(part, false)
-                && condition_column(part).is_some_and(|column| self.is_only_here(column, other))
+            let Some(FieldRef::TableColumn { table, column }) = condition_field(part) else {
+                return false;
+            };
+            self.compares_own_column(part, true)
+                && (((is_first || !table.is_empty()) && self.is_primary_key(column))
+                    || other.cannot_have(column))
         });
         self.own
             .iter()
@@ -222,18 +233,45 @@ impl<'a> Side<'a> {
             .collect()
     }
 
-    /// Whether a joined row always shows the value of this table for `column`.
-    fn is_only_here(&self, column: &str, other: &Side<'_>) -> bool {
-        let key = |declared: &crate::physical::DeclaredColumnContract| {
-            declared.primary_key && declared.name == column
-        };
-        self.contract.declared_columns.iter().any(key)
-            || (other.contract.schema_mode == SchemaMode::Strict
-                && !other
-                    .contract
-                    .declared_columns
-                    .iter()
-                    .any(|declared| declared.name.eq_ignore_ascii_case(column)))
+    /// Every row has a value for its primary key.
+    fn is_primary_key(&self, column: &str) -> bool {
+        self.contract
+            .declared_columns
+            .iter()
+            .any(|declared| declared.primary_key && declared.name == column)
+    }
+
+    /// Whether no row of this table can have a value for `column`.
+    fn cannot_have(&self, column: &str) -> bool {
+        let same = |name: &str| name.eq_ignore_ascii_case(column);
+        if self
+            .contract
+            .declared_columns
+            .iter()
+            .any(|declared| same(&declared.name))
+        {
+            return false;
+        }
+        let table = self.table.table.as_str();
+        if !universal_collection_may_have_fields(self.db, table, &[column.to_string()]) {
+            return true;
+        }
+        // The names of the other columns are complete only while every row is
+        // in memory.
+        self.db
+            .store()
+            .get_collection(table)
+            .is_some_and(|manager| {
+                !manager.has_backing()
+                    && !manager.has_observed_row_field(column)
+                    && !manager
+                        .column_schema()
+                        .is_some_and(|names| names.iter().any(|name| same(name)))
+                    && !manager
+                        .observed_extra_row_fields()
+                        .iter()
+                        .any(|name| same(name))
+            })
     }
 
     fn rows_max(&self) -> usize {
@@ -333,14 +371,18 @@ fn conjuncts(filter: &Filter) -> Box<dyn Iterator<Item = &Filter> + '_> {
     }
 }
 
-fn condition_column(filter: &Filter) -> Option<&str> {
+fn condition_field(filter: &Filter) -> Option<&FieldRef> {
     match filter {
         Filter::Compare { field, .. }
         | Filter::Between { field, .. }
-        | Filter::In { field, .. } => match field {
-            FieldRef::TableColumn { column, .. } => Some(column),
-            _ => None,
-        },
+        | Filter::In { field, .. } => Some(field),
+        _ => None,
+    }
+}
+
+fn condition_column(filter: &Filter) -> Option<&str> {
+    match condition_field(filter)? {
+        FieldRef::TableColumn { column, .. } => Some(column),
         _ => None,
     }
 }
@@ -415,7 +457,8 @@ pub(super) fn try_inputs(
         return Ok(None);
     };
     let filter = bind_join_filter(db, query)?;
-    let conditions = [0, 1].map(|side| sides[side].conditions(filter.as_ref(), &sides[1 - side]));
+    let conditions =
+        [0, 1].map(|side| sides[side].conditions(filter.as_ref(), &sides[1 - side], side == 0));
     let has_seek = |side: usize| {
         conditions[side].iter().any(|condition| {
             let equal = matches!(
