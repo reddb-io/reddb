@@ -4172,13 +4172,26 @@ impl RedDb for GrpcRuntime {
         let requested_snapshot_token =
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
+        // A new replica needs only the image and its side files, not the base
+        // backup, which has the same rows again in another form (B-508).
+        let image_only = snapshot_max_bytes.is_some()
+            && snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-image")?.is_some();
         let db = self.runtime.db();
         let repl = self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
         let runtime = self.runtime.clone();
         let admission = repl.wal_read_admission.clone();
-        let payload = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
+        let too_many_copies = || {
+            Status::resource_exhausted(
+                "other replicas are fetching their first copy, try again later",
+            )
+        };
+        if image_only && !resumed_snapshot_transfer && !repl.has_room_for_snapshot() {
+            return Err(too_many_copies());
+        }
+        let copies = Arc::downgrade(&repl);
+        let reply = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
             use std::io::{Read, Seek, SeekFrom};
 
             // Pin a replication slot for this replica at bootstrap start so the WAL
@@ -4208,9 +4221,16 @@ impl RedDb for GrpcRuntime {
                 _ => None,
             };
 
-            if let Some((chunk_bytes, total_bytes, snapshot_lsn)) = pinned_chunk {
+            if image_only && resumed_snapshot_transfer && pinned_chunk.is_none() {
+                // Another copy could have other bytes at the same place.
+                return Err(Status::failed_precondition(
+                    "the primary no longer has this copy, so the replica has to start again",
+                ));
+            }
+            if let Some(piece) = pinned_chunk {
+                let (chunk_bytes, total_bytes) = (piece.bytes, piece.total_bytes);
                 let basebackup_manifest = match (resumed_basebackup_lsn, &file_plan) {
-                    (Some(checkpoint_lsn), Some(plan)) => {
+                    (Some(checkpoint_lsn), Some(plan)) if !image_only => {
                         let backup =
                             reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
                         Some(
@@ -4230,7 +4250,8 @@ impl RedDb for GrpcRuntime {
                     replica_id.clone(),
                     slot_restart_lsn,
                 );
-                chunk.snapshot_lsn = Some(snapshot_lsn);
+                chunk.snapshot_lsn = Some(piece.snapshot_lsn);
+                chunk.snapshot_checksum = piece.checksum.map(u64::from);
                 if let (Some(manifest), Some(plan)) = (&basebackup_manifest, &file_plan) {
                     attach_basebackup_snapshot_fields(
                         &mut chunk,
@@ -4261,8 +4282,15 @@ impl RedDb for GrpcRuntime {
                     chunk.snapshot_chunk = Some(chunk_bytes);
                     chunk.next_snapshot_offset = Some(next_offset);
                     chunk.snapshot_complete = next_offset == total_bytes;
+                    if let (true, true, Some(token)) = (
+                        image_only,
+                        chunk.snapshot_complete,
+                        chunk.snapshot_token.as_deref(),
+                    ) {
+                        repl.unpin_replication_snapshot(token);
+                    }
                 }
-                return Ok::<Vec<u8>, Status>(chunk.encode_json());
+                return Ok::<(Vec<u8>, bool), Status>((chunk.encode_json(), false));
             }
 
             // Keep the native image and its logical cursor on one publication
@@ -4293,6 +4321,9 @@ impl RedDb for GrpcRuntime {
                 } else {
                     None
                 }
+            } else if image_only {
+                // It would hold all rows in memory, and nothing reads it.
+                None
             } else {
                 runtime
                     .create_primary_replica_basebackup(basebackup_chunk_bytes)
@@ -4378,7 +4409,8 @@ impl RedDb for GrpcRuntime {
                     chunk.snapshot_offset = 0;
                     chunk.next_snapshot_offset = chunk.snapshot_total_bytes;
                     chunk.snapshot_complete = true;
-
+                }
+                if image_only || snapshot_max_bytes.is_none() {
                     chunk.metadata_binary = read_snapshot_sidecar(
                         &crate::physical::PhysicalMetadataFile::metadata_binary_path_for(path),
                     )?;
@@ -4388,18 +4420,44 @@ impl RedDb for GrpcRuntime {
                 }
             }
             drop(publication);
+            let checksum = image_only
+                .then(|| crate::replication::primary::file_checksum(snapshot.path()))
+                .transpose()
+                .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+            chunk.snapshot_checksum = checksum.map(u64::from);
+            let mut pinned = false;
             if let Some((token, total_bytes)) = pin_after_release {
-                repl.pin_replication_snapshot(
+                pinned = repl.pin_replication_snapshot(
                     token,
                     replica_id,
                     snapshot_lsn,
                     total_bytes,
+                    checksum,
                     snapshot,
                 );
+                if image_only && !pinned {
+                    return Err(too_many_copies());
+                }
             }
-            Ok(chunk.encode_json())
+            Ok((chunk.encode_json(), pinned))
         })
         .await??;
+        let (payload, pinned) = reply;
+        if pinned {
+            // Without this, the copy of a replica that never comes back stays
+            // on the disk until another one asks.
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    if !copies
+                        .upgrade()
+                        .is_some_and(|repl| repl.drop_unused_snapshots())
+                    {
+                        return;
+                    }
+                }
+            });
+        }
         Ok(Response::new(PayloadReply {
             ok: true,
             payload: String::from_utf8(payload).unwrap_or_else(|_| "{}".to_string()),
@@ -5646,6 +5704,117 @@ mod tests {
             chunk2.basebackup_manifest.is_some(),
             "resumed chunk on timeline 2 must still resolve its basebackup manifest"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_replica_can_fetch_the_image_in_pieces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("pieces.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        runtime
+            .execute_query("CREATE TABLE items (id INT, body TEXT)")
+            .expect("create table");
+        for i in 1..=20 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, body) VALUES ({i}, '{}')",
+                    "x".repeat(400)
+                ))
+                .expect("insert");
+        }
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let fetch = |headers: Vec<(&'static str, String)>| {
+            let mut request = Request::new(Empty {});
+            for (name, value) in headers {
+                request.metadata_mut().insert(name, value.parse().unwrap());
+            }
+            let service = &service;
+            async move {
+                let answer = RedDb::replication_snapshot(service, request).await?;
+                Ok::<_, Status>(
+                    reddb_wire::replication::BaseBackupChunk::decode_json(
+                        answer.into_inner().payload.as_bytes(),
+                    )
+                    .expect("decode piece"),
+                )
+            }
+        };
+        let headers = |offset: usize, token: Option<&str>| {
+            let mut headers = vec![
+                ("x-reddb-replica-id", "new-replica".to_string()),
+                ("x-reddb-snapshot-image", "1".to_string()),
+                ("x-reddb-snapshot-max-bytes", "4096".to_string()),
+                ("x-reddb-snapshot-offset", offset.to_string()),
+            ];
+            headers.extend(token.map(|token| ("x-reddb-snapshot-token", token.to_string())));
+            headers
+        };
+
+        let first = fetch(headers(0, None)).await.expect("first piece");
+        assert!(
+            !first.snapshot_complete,
+            "the image must need several pieces"
+        );
+        assert!(first.basebackup_manifest.is_none() && first.snapshot_hex.is_none());
+        let token = first.snapshot_token.clone().expect("token");
+        let checksum = first.snapshot_checksum.expect("checksum");
+        let mut image = first.snapshot_chunk.expect("bytes");
+        assert_eq!(image.len(), 4096);
+        // Later writes must not reach the copy that is on its way.
+        runtime
+            .execute_query("DELETE FROM items WHERE id > 1")
+            .expect("delete rows");
+        runtime.checkpoint().expect("checkpoint");
+        loop {
+            let piece = fetch(headers(image.len(), Some(&token)))
+                .await
+                .expect("next piece");
+            assert_eq!(piece.snapshot_offset, image.len() as u64);
+            assert_eq!(piece.snapshot_token.as_deref(), Some(token.as_str()));
+            assert_eq!(piece.snapshot_checksum, Some(checksum));
+            assert_eq!(piece.snapshot_total_bytes, first.snapshot_total_bytes);
+            assert_eq!(piece.snapshot_lsn, first.snapshot_lsn);
+            image.extend(piece.snapshot_chunk.expect("bytes"));
+            if piece.snapshot_complete {
+                break;
+            }
+        }
+        assert_eq!(Some(image.len() as u64), first.snapshot_total_bytes);
+        // The last piece ends the copy.
+        let ended = fetch(headers(0, Some(&token))).await.expect_err("ended");
+        assert_eq!(ended.code(), tonic::Code::FailedPrecondition);
+
+        // Many requests can't make the primary keep many copies.
+        let mut codes = Vec::new();
+        for _ in 0..6 {
+            codes.push(
+                fetch(headers(0, None))
+                    .await
+                    .map_err(|error| error.code())
+                    .err(),
+            );
+        }
+        assert_eq!(codes[..4], [None; 4]);
+        assert_eq!(codes[4..], [Some(tonic::Code::ResourceExhausted); 2]);
+        assert_eq!(
+            u64::from(reddb_engine::storage::crc32::crc32(&image)),
+            checksum
+        );
+
+        // A copy the primary no longer has can't be continued from another one.
+        let lost = fetch(headers(4096, Some("snapshot:new-replica:1:4096:gone")))
+            .await
+            .expect_err("a lost copy");
+        assert_eq!(lost.code(), tonic::Code::FailedPrecondition);
+
+        // Replicas of earlier versions don't send the header.
+        let old = fetch(vec![("x-reddb-replica-id", "old-replica".to_string())])
+            .await
+            .expect("whole image");
+        assert!(old.snapshot_hex.is_some() && old.snapshot_checksum.is_none());
     }
 
     fn ask_runtime_result(answer_tokens_json: Option<&str>) -> RuntimeQueryResult {
