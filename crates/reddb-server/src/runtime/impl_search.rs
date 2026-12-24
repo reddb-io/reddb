@@ -6641,7 +6641,7 @@ mod render_prompt_tests {
 #[cfg(test)]
 mod h3_cover_agreement_tests {
     use super::explain_h3_cover_is_enumerable;
-    use crate::runtime::impl_graph_commands::h3_cover_cells;
+    use crate::geo::h3::radius_cover_cells;
 
     /// `EXPLAIN` must announce the H3 index route exactly when the executor
     /// actually takes it. These two decided the cover independently until they
@@ -6654,7 +6654,7 @@ mod h3_cover_agreement_tests {
         for res in [0u8, 5, 7, 9, 12, 15] {
             for radius_km in [0.0, 0.05, 1.0, 25.0, 500.0, 20_000.0, f64::NAN] {
                 let explained = explain_h3_cover_is_enumerable(lat, lon, radius_km, res);
-                let executed = !h3_cover_cells(lat, lon, radius_km, res).is_empty();
+                let executed = radius_cover_cells(lat, lon, radius_km, res).is_some();
                 assert_eq!(
                     explained, executed,
                     "EXPLAIN/executor disagree at res {res}, radius {radius_km} km"
