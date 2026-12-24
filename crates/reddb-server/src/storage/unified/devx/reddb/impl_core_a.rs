@@ -1197,7 +1197,7 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, Default::default(), None)?;
+        self.flush_local_data(false, None, Default::default(), None, &mut || {})?;
         self.finish_local_flush()
     }
 
@@ -1215,8 +1215,14 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared, deferral, repack_collection)?;
-        finish_cut();
+        let mut finish_cut = Some(finish_cut);
+        let mut finish = || {
+            if let Some(finish) = finish_cut.take() {
+                finish();
+            }
+        };
+        self.flush_local_data(true, prepared, deferral, repack_collection, &mut finish)?;
+        finish();
         self.finish_local_flush()
     }
 
@@ -1226,6 +1232,7 @@ impl RedDB {
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release: &mut dyn FnMut(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1248,12 +1255,13 @@ impl RedDB {
                     "metadata-publication",
                 );
                 let row_blocks = self.append_only_block_policies()?;
-                self.store.persist_checkpoint(
+                self.store.persist_checkpoint_releasing(
                     runtime_snapshots_durable,
                     prepared,
                     deferral,
                     repack_collection,
                     &row_blocks,
+                    release,
                 )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;
