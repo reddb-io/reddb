@@ -14,6 +14,10 @@ use super::*;
 /// collection if another index names the rows of a condition: it does that
 /// better if it names less than one row in this many.
 const FEW_ROWS: usize = 64;
+/// A row found through the index costs several times one of a full read. Under
+/// a condition on other columns, no more than one row in this many is looked up
+/// before two of them match, so a page without a match stays almost as fast.
+const ROWS_PER_LOOKUP_WITHOUT_MATCH: usize = 256;
 /// Attempts to prove that an index has every row, for as long as it is open.
 const PROOF_ATTEMPTS_MAX: u64 = 3;
 
@@ -48,6 +52,8 @@ pub(in crate::runtime) struct OrderedEnd {
     ascending: bool,
     /// Try just OFFSET + LIMIT before asking for spare candidates.
     pub(in crate::runtime) start_at_limit: bool,
+    /// Postings to read at most while hardly any row matches the WHERE.
+    pub(in crate::runtime) unmatched_max: usize,
     /// The WHERE excludes every row outside `range`.
     filtered: bool,
     /// NULLs come after every value, or the WHERE excludes them.
@@ -86,6 +92,19 @@ impl OrderedEnd {
 
     pub(in crate::runtime) fn spent(&self) -> usize {
         self.budget.spent
+    }
+
+    /// Whether the postings that may still be read, up to `target`, promise
+    /// `wanted` rows if as many of them match as before.
+    pub(in crate::runtime) fn promises(
+        &self,
+        matches: usize,
+        wanted: usize,
+        target: usize,
+    ) -> bool {
+        matches >= 2
+            && matches.saturating_mul(target.min(self.budget.limit))
+                >= wanted.saturating_mul(self.budget.spent)
     }
 
     pub(in crate::runtime) fn reserve(
@@ -516,6 +535,14 @@ impl IndexStore {
                 }) => filtered,
                 _ => false,
             };
+        // A condition on this column alone is met by every row of the range.
+        let residual =
+            filter.is_some() && !(filtered && filter_columns.iter().all(|name| name == column));
+        let unmatched_max = if residual {
+            manager.count() / ROWS_PER_LOOKUP_WITHOUT_MATCH
+        } else {
+            usize::MAX
+        };
         Some(OrderedEnd {
             generation: index.generation.load(Ordering::Acquire),
             revision,
@@ -528,6 +555,7 @@ impl IndexStore {
             range,
             ascending,
             start_at_limit,
+            unmatched_max,
             filtered,
             nulls_last: if filtered {
                 nulls_excluded

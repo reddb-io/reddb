@@ -98,7 +98,16 @@ pub(in crate::runtime) fn plan(
         filter.as_ref(),
         &filter_columns,
     )?;
-    Some((end, top))
+    // Too small a table to look up even a few rows that may not match.
+    (unmatched_max(&end) >= SPARE_MIN).then_some((end, top))
+}
+
+fn unmatched_max(end: &OrderedEnd) -> usize {
+    #[cfg(test)]
+    if !tests::STOP_WITHOUT_MATCHES.with(Cell::get) {
+        return usize::MAX;
+    }
+    end.unmatched_max
 }
 
 fn seen_bytes(capacity: usize) -> usize {
@@ -168,7 +177,13 @@ pub(super) fn try_read(
     let mut spare = if end.start_at_limit { 0 } else { SPARE_MIN };
     loop {
         crate::runtime::query_budget::charge(0)?;
-        let target = top.saturating_add(spare);
+        let mut target = top.saturating_add(spare);
+        if !end.promises(accepted.len(), top, top.saturating_add(SPARE_MAX)) {
+            target = target.min(unmatched_max(&end));
+            if target <= end.spent() {
+                return Ok(None);
+            }
+        }
         let next = end.read(target);
         crate::runtime::query_budget::charge(0)?;
         let Some(found) = next else {
@@ -218,14 +233,11 @@ pub(super) fn try_read(
                 return Ok(None);
             }
             // A boundary tie can cover one or more later targets.
-            loop {
+            while top.saturating_add(spare) <= end.spent() {
                 if spare == SPARE_MAX {
                     return Ok(None);
                 }
                 spare = (spare * SPARE_GROWTH).clamp(SPARE_MIN, SPARE_MAX);
-                if top.saturating_add(spare) > end.spent() {
-                    break;
-                }
             }
             if seen_charge.is_none() && !seen.borrow().is_empty() {
                 let Some(charge) = end.reserve(seen_bytes(seen.borrow().capacity())) else {
