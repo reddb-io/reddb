@@ -1703,8 +1703,11 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
-        let _ownership_guard = pager.lock_ownership_mutations();
+        // First the preparation, then the lock: it takes the lock for every
+        // page it writes, and would wait for this thread while this thread
+        // waits for it. The publication lock keeps another from starting.
         let reclaimed_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
+        let _ownership_guard = pager.lock_ownership_mutations();
         struct RegistryPublication<'a> {
             pager: &'a Pager,
             active: bool,
@@ -3828,11 +3831,12 @@ impl UnifiedStore {
                 )));
             }
         };
+        // In this order: a preparation takes the lock for every page it writes.
+        let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
+        let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         // Prevent unrelated allocations or frees from being attributed to
         // this checkpoint's ownership epoch.
-        let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
         let ownership_guard = pager.lock_ownership_mutations();
-        let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         drop(timing);
 
         struct InterruptedOwnership<'a> {
