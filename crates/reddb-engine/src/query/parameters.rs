@@ -8,7 +8,7 @@
 
 use crate::query::planning::shape::bind_user_param_query;
 use reddb_rql::ast::{
-    Expr, HybridQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
+    Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
 };
 use reddb_rql::sql_lowering::{expr_to_filter, fold_expr_to_value};
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
@@ -1138,40 +1138,33 @@ fn bind_validated_parameters(
     // SELECT LIMIT / OFFSET $N — the planner's Expr-tree binder doesn't
     // see these slots (they live on TableQuery, not inside any Expr).
     if let QueryExpr::Join(join) = expr {
-        // The binder of joins below only says that a side could not be bound.
-        for side in [&join.left, &join.right] {
-            if let QueryExpr::Vector(vector) = side.as_ref() {
-                bind_vector_parameters(vector, params)?;
+        let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
+        let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {
+            return Err(UserParamError::UnsupportedShape);
+        };
+        for (index, slot, name) in [
+            (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
+            (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
+        ] {
+            if let Some(index) = index {
+                let value = params.get(index).ok_or(UserParamError::Arity {
+                    expected: index + 1,
+                    got: params.len(),
+                })?;
+                *slot = match value {
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
+                    _ => {
+                        return Err(UserParamError::TypeMismatch {
+                            slot: name,
+                            got: value_variant_name(value),
+                        })
+                    }
+                };
             }
         }
-        if join.limit_param.is_some() || join.offset_param.is_some() {
-            let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(expr, params) else {
-                return Err(UserParamError::UnsupportedShape);
-            };
-            for (index, slot, name) in [
-                (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
-                (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
-            ] {
-                if let Some(index) = index {
-                    let value = params.get(index).ok_or(UserParamError::Arity {
-                        expected: index + 1,
-                        got: params.len(),
-                    })?;
-                    *slot = match value {
-                        Value::Null => None,
-                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                        Value::UnsignedInteger(n) => Some(*n),
-                        _ => {
-                            return Err(UserParamError::TypeMismatch {
-                                slot: name,
-                                got: value_variant_name(value),
-                            })
-                        }
-                    };
-                }
-            }
-            return Ok(QueryExpr::Join(bound));
-        }
+        return Ok(QueryExpr::Join(bound));
     }
     // Run the Expr-tree bind first, then substitute the non-Expr slots
     // post-hoc. Mirrors the SearchCommand::Similar pattern above.
@@ -1238,6 +1231,23 @@ fn bind_validated_parameters(
     }
 
     bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape)
+}
+
+/// The binder of joins only knows the parameters inside expressions, so the
+/// vector searches of a join get their values first.
+fn bind_joined_vector_searches(
+    join: &JoinQuery,
+    params: &[Value],
+) -> Result<JoinQuery, UserParamError> {
+    let mut bound = join.clone();
+    for side in [&mut bound.left, &mut bound.right] {
+        match side.as_mut() {
+            QueryExpr::Vector(vector) => *vector = bind_vector_parameters(vector, params)?,
+            QueryExpr::Join(inner) => *inner = bind_joined_vector_searches(inner, params)?,
+            _ => {}
+        }
+    }
+    Ok(bound)
 }
 
 /// Put the given values in the places of a vector search that parameters fill.
