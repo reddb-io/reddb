@@ -322,10 +322,12 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             .records
             .iter()
             .map(|row| {
-                let payload = row.get("payload").expect("payload").display_string();
+                let Some(reddb_types::Value::Json(payload)) = row.get("payload") else {
+                    panic!("no JSON payload: {row:?}");
+                };
                 let payload: serde_json::Value =
-                    serde_json::from_str(&payload).expect("JSON payload");
-                payload["lsn"].as_u64().expect("number of the event")
+                    serde_json::from_slice(payload).expect("JSON payload");
+                payload["lsn"].as_f64().expect("number of the event") as u64
             })
             .collect()
     };
