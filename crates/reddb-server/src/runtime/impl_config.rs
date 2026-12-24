@@ -1030,9 +1030,11 @@ impl RedDBRuntime {
     pub(crate) fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
-            store
-                .create_collection(collection)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                &self.inner.db.snapshot(),
+                collection,
+                CollectionModel::CONFIG,
+            )?;
         }
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
