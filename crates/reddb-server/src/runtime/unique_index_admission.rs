@@ -1333,15 +1333,17 @@ mod tests {
     /// that it is new. The `UPDATE` is where a slow disk would hold it.
     #[test]
     fn an_insert_of_a_new_key_does_not_wait_for_an_update_of_a_saved_table() {
-        insert_beside_an_update_of_a_saved_table(false);
+        insert_beside_an_update_of_a_saved_table(false, 1);
+        insert_beside_an_update_of_a_saved_table(false, 10);
     }
 
     #[test]
     fn an_insert_with_a_login_does_not_wait_for_an_update_of_a_saved_table() {
-        insert_beside_an_update_of_a_saved_table(true);
+        insert_beside_an_update_of_a_saved_table(true, 1);
+        insert_beside_an_update_of_a_saved_table(true, 10);
     }
 
-    fn insert_beside_an_update_of_a_saved_table(login: bool) {
+    fn insert_beside_an_update_of_a_saved_table(login: bool, rows: i64) {
         let (_directory, runtime) = keyed_table(true);
         let (committed, is_committed) = mpsc::channel();
         let (go_on, may_go_on) = mpsc::channel::<()>();
@@ -1360,7 +1362,10 @@ mod tests {
         let (inserted, is_inserted) = mpsc::channel();
         let insert = std::thread::spawn(move || {
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
-            let insert = || writer.execute_query_with_params(INSERT_KEYED, &row);
+            let insert = || match rows {
+                1 => writer.execute_query_with_params(INSERT_KEYED, &row),
+                rows => writer.execute_query(&insert_ids(100..100 + rows)),
+            };
             let result = if login { as_writer(insert) } else { insert() };
             let _ = inserted.send(());
             result.map(|result| (result.engine, result.affected_rows))
@@ -1375,7 +1380,7 @@ mod tests {
         };
         assert_eq!(
             insert.join().expect("insert thread").expect("insert"),
-            (engine, 1)
+            (engine, rows as u64)
         );
         assert!(
             in_between,
