@@ -856,9 +856,12 @@ def _(_s):
         s.sql("SHOW CONFIG logging.format")
         size = len(s.log.read_text(errors="replace"))
         s.restart()
+        # A query waits until the start is over, and the log has its first lines.
+        s.sql("SHOW CONFIG logging.format")
         stored = is_json(size)
         size = len(s.log.read_text(errors="replace"))
         s.restart(options=("--log-format", "json"))
+        s.sql("SHOW CONFIG logging.format")
         option = is_json(size)
         return (UNKNOWN if not option else REPAIRED if stored else STILL), f"JSON lines with the stored setting: {stored}, with --log-format json: {option}"
     finally:
@@ -878,17 +881,15 @@ def _(_s):
         s.stop()
 
 
-@check("Configuration file after the first start")
+@check("Configuration file on the first start")
 def _(_s):
     root = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
     file = root / "config.json"
     file.write_text(json.dumps({"backup": {"interval_secs": 1234}}))
-    s = Server()
+    s = Server(env={"REDDB_CONFIG_FILE": str(file)})
     _s.notes = s.notes
+    s.notes.append("-- a new database, with REDDB_CONFIG_FILE and backup.interval_secs 1234 in the file")
     try:
-        s.sql("SHOW CONFIG backup.interval_secs")
-        s.restart(env={"REDDB_CONFIG_FILE": str(file)})
-        s.notes.append("-- now with REDDB_CONFIG_FILE and backup.interval_secs 1234 in the file")
         rows = s.sql("SHOW CONFIG backup.interval_secs")
         return REPAIRED if "1234" in json.dumps(rows) else STILL
     finally:
