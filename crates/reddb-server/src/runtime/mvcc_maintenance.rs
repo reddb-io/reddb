@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use super::RedDBRuntime;
 use crate::storage::profile::DeployProfile;
-use crate::storage::unified::store::MvccReclaimCursor;
+use crate::storage::unified::store::{CleanPass, MvccReclaimCursor};
 use crate::storage::StoreError;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct MvccMaintenance {
@@ -15,7 +16,15 @@ pub(super) struct MvccMaintenance {
     /// A collection whose reclaim used up its share of the next checkpoint.
     waiting: Option<String>,
     next_checkpoint: Option<Instant>,
+    /// Collections whose last pass found nothing. Without this the passes went
+    /// on in a circle, and read every row again and again (B-800).
+    clean: HashMap<String, CleanPass>,
+    #[cfg(test)]
+    positions_read: std::collections::BTreeMap<String, usize>,
 }
+
+/// How many clean collections one tick may pass over.
+const CLEAN_CHECKS_PER_TICK: usize = 64;
 
 /// The shortest time between two checkpoints taken for reclaim alone. After a
 /// long one it is ten times what that took, so they hold back statements for
@@ -200,6 +209,22 @@ impl RedDBRuntime {
         }
     }
 
+    /// Whether a pass over the collection would find nothing, as the last did.
+    fn is_still_clean(
+        &self,
+        state: &MvccMaintenance,
+        store: &crate::storage::UnifiedStore,
+        collection: &str,
+    ) -> bool {
+        state.clean.get(collection).is_some_and(|pass| {
+            store.get_collection(collection).is_some_and(|manager| {
+                pass.still_holds(&manager, || {
+                    self.mvcc_vacuum_cutoff_xid_for(collection).ok()
+                })
+            })
+        })
+    }
+
     fn reclaim_history_tick_count(
         &self,
         state: &mut MvccMaintenance,
@@ -231,10 +256,31 @@ impl RedDBRuntime {
             if collections.is_empty() {
                 return None;
             }
+            if state.clean.len() > collections.len() {
+                state
+                    .clean
+                    .retain(|name, _| collections.binary_search(name).is_ok());
+            }
             let index = state.after_collection.as_ref().map_or(0, |after| {
                 collections.partition_point(|name| name <= after) % collections.len()
             });
-            state.current = store.mvcc_reclaim_cursor(collections[index].clone());
+            let mut skipped = None;
+            let mut next = None;
+            for offset in 0..collections.len().min(CLEAN_CHECKS_PER_TICK) {
+                let name = &collections[(index + offset) % collections.len()];
+                if !self.is_still_clean(state, &store, name) {
+                    next = Some(name);
+                    break;
+                }
+                skipped = Some(name);
+            }
+            if let Some(name) = skipped {
+                state.after_collection = Some(name.clone());
+            }
+            let Some(name) = next else {
+                return Some(0);
+            };
+            state.current = store.mvcc_reclaim_cursor(name.clone());
         }
         let cursor = state.current.as_mut()?;
         // Native GC retains one leaf and decodes one current row at a time.
@@ -261,6 +307,16 @@ impl RedDBRuntime {
             reclaim_budget,
             slices_max,
         );
+        #[cfg(test)]
+        {
+            let positions = std::mem::take(&mut cursor.positions);
+            if positions > 0 {
+                *state
+                    .positions_read
+                    .entry(cursor.collection.clone())
+                    .or_default() += positions;
+            }
+        }
         match result {
             Ok(reclaimed) => {
                 state.retry_after = None;
@@ -269,11 +325,15 @@ impl RedDBRuntime {
                         "paced MVCC history reclamation");
                 }
                 if cursor.finished() {
+                    let collection = cursor.collection.clone();
                     if cursor.waits_for_checkpoint() {
-                        state.waiting = Some(cursor.collection.clone());
+                        state.waiting = Some(collection.clone());
                     }
-                    state.after_collection = Some(cursor.collection.clone());
-                    state.current = None;
+                    match state.current.take().and_then(MvccReclaimCursor::clean_pass) {
+                        Some(pass) => state.clean.insert(collection.clone(), pass),
+                        None => state.clean.remove(&collection),
+                    };
+                    state.after_collection = Some(collection);
                 }
                 Some(reclaimed)
             }
@@ -297,6 +357,242 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
+
+    /// Positions the cleanup read since the last call, by collection.
+    fn positions_read(runtime: &RedDBRuntime) -> std::collections::BTreeMap<String, usize> {
+        std::mem::take(&mut runtime.inner.mvcc_maintenance.lock().positions_read)
+    }
+
+    /// Ticks until a full round over the collections reads nothing.
+    fn clean_up(runtime: &RedDBRuntime) {
+        let mut quiet = 0;
+        for _ in 0..100_000 {
+            assert!(runtime.try_reclaim_history_tick(), "the cleanup runs");
+            quiet = if positions_read(runtime).is_empty() {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet == 200 {
+                return;
+            }
+        }
+        panic!("the cleanup goes on and on without a change");
+    }
+
+    fn versions(runtime: &RedDBRuntime, table: &str) -> usize {
+        let store = runtime.db().store();
+        store.get_collection(table).expect("table").count()
+    }
+
+    /// The cleanup went over every table again and again (B-800).
+    #[test]
+    fn the_cleanup_reads_a_table_again_only_after_a_change() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        for saved in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("clean.rdb"))
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true)
+                    .with_auto_checkpoint(0),
+            )
+            .unwrap();
+            runtime.stop_background_tasks_for_test();
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                runtime.execute_query(sql).expect(sql)
+            };
+            for table in ["busy", "quiet"] {
+                run(
+                    1,
+                    &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
+                );
+                let rows: Vec<_> = (0..500).map(|id| format!("({id}, 0)")).collect();
+                run(
+                    1,
+                    &format!("INSERT INTO {table} (id, n) VALUES {}", rows.join(",")),
+                );
+            }
+            if saved {
+                runtime.checkpoint().unwrap();
+            }
+            clean_up(&runtime);
+
+            for id in 0..100 {
+                run(1, &format!("SELECT n FROM busy WHERE id = {id}"));
+            }
+            run(1, "SELECT COUNT(*) AS c, SUM(n) AS s FROM quiet");
+            for _ in 0..200 {
+                assert!(runtime.try_reclaim_history_tick());
+            }
+            assert_eq!(runtime.try_reclaim_history_burst(), 0);
+            // A `SELECT` can write its answer to the result cache, a table too.
+            let mut read = positions_read(&runtime);
+            read.retain(|table, _| table != "red.cache.blob_l2");
+            assert!(read.is_empty(), "saved: {saved}, only reads: {read:?}");
+
+            run(1, "UPDATE busy SET n = 1 WHERE id = 7");
+            assert_eq!(versions(&runtime, "busy"), 501, "saved: {saved}");
+            clean_up(&runtime);
+            assert_eq!(versions(&runtime, "busy"), 500, "saved: {saved}, update");
+
+            // The old version can go when the reader ends, without a write.
+            run(2, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            run(2, "SELECT n FROM busy WHERE id = 8");
+            run(1, "UPDATE busy SET n = 1 WHERE id = 8");
+            clean_up(&runtime);
+            assert_eq!(versions(&runtime, "busy"), 501, "saved: {saved}, a reader");
+            run(2, "COMMIT");
+            clean_up(&runtime);
+            assert_eq!(versions(&runtime, "busy"), 500, "saved: {saved}, no reader");
+
+            // A row whose creator is still open can go when it rolls back.
+            run(2, "BEGIN");
+            run(2, "INSERT INTO busy (id, n) VALUES (1000, 1)");
+            run(2, "DELETE FROM busy WHERE id = 9");
+            for _ in 0..200 {
+                runtime.try_reclaim_history_tick();
+            }
+            run(2, "ROLLBACK");
+            clean_up(&runtime);
+            assert_eq!(versions(&runtime, "busy"), 500, "saved: {saved}, rollback");
+
+            // A new table with the name of an old one.
+            run(1, "DROP TABLE busy");
+            run(1, "CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)");
+            run(1, "INSERT INTO busy (id, n) VALUES (1, 1), (2, 1)");
+            run(1, "UPDATE busy SET n = 2 WHERE id = 1");
+            clean_up(&runtime);
+            assert_eq!(versions(&runtime, "busy"), 2, "saved: {saved}, new table");
+        }
+    }
+
+    /// Skipping tables must not delay the one with rows to remove, on a busy
+    /// machine either: a fast `SUM` waits until its replaced rows are gone.
+    #[test]
+    fn the_cleanup_of_a_changed_table_is_no_slower_beside_unchanged_ones() {
+        const ROWS: usize = 2_000;
+        for busy in [false, true] {
+            let steps = [true, false].map(|read_all_tables| {
+                let directory = tempfile::tempdir().unwrap();
+                let mut runtime = RedDBRuntime::with_options(
+                    RedDBOptions::persistent(directory.path().join("changed.rdb"))
+                        .with_memory_budget(64 * 1024 * 1024)
+                        .with_bounded_disk_residency(true)
+                        .with_auto_checkpoint(0),
+                )
+                .unwrap();
+                runtime.stop_background_tasks_for_test();
+                let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+                let rows: Vec<_> = (0..ROWS).map(|id| format!("({id}, 1)")).collect();
+                let tables: Vec<_> = (0..30)
+                    .map(|table| format!("clean_{table:02}"))
+                    .chain(["with_deletes".to_string()])
+                    .collect();
+                for table in &tables {
+                    run(&format!(
+                        "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"
+                    ));
+                    run(&format!(
+                        "INSERT INTO {table} (id, n) VALUES {}",
+                        rows.join(",")
+                    ));
+                }
+                runtime.checkpoint().unwrap();
+                clean_up(&runtime);
+
+                for id in 0..100 {
+                    run(&format!("DELETE FROM with_deletes WHERE id = {}", id * 20));
+                }
+                runtime.checkpoint().unwrap();
+                assert_eq!(versions(&runtime, "with_deletes"), ROWS);
+                if busy {
+                    runtime.hardware_governor().stay_busy_for_test();
+                }
+                {
+                    let mut state = runtime.inner.mvcc_maintenance.lock();
+                    state.current = None;
+                    state.after_collection = None;
+                }
+                let mut steps = 0;
+                while versions(&runtime, "with_deletes") > ROWS - 100 {
+                    if read_all_tables {
+                        // As it was: no table is skipped.
+                        runtime.inner.mvcc_maintenance.lock().clean.clear();
+                    }
+                    if busy {
+                        runtime.try_reclaim_history_burst();
+                    } else {
+                        runtime.try_reclaim_history_tick();
+                    }
+                    steps += 1;
+                    assert!(steps < 10_000, "the deleted rows stay");
+                }
+                assert_eq!(
+                    run("SELECT id FROM with_deletes").result.records.len(),
+                    ROWS - 100
+                );
+                steps
+            });
+            eprintln!("busy: {busy}, steps before and now: {steps:?}");
+            assert!(steps[1] <= steps[0], "busy: {busy}, {steps:?}");
+        }
+    }
+
+    /// On a table larger than the memory it read the disk all day (B-800).
+    #[test]
+    fn the_cleanup_of_a_large_unchanged_table_reads_no_page() {
+        const ROWS: usize = 40_000;
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("large.rdb"))
+            .with_memory_budget(32 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+            runtime.stop_background_tasks_for_test();
+            runtime
+        };
+        let runtime = open();
+        runtime
+            .execute_query("CREATE TABLE large (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        for start in (0..ROWS).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, '{id:01000}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO large (id, payload) VALUES {values}"))
+                .unwrap();
+            if start % 5_000 == 0 {
+                runtime.checkpoint().unwrap();
+            }
+        }
+        runtime.checkpoint().unwrap();
+        drop(runtime);
+
+        // A restart forgets the last pass, so one more reads the table.
+        let runtime = open();
+        positions_read(&runtime);
+        let pages_of = |ticks: &dyn Fn()| {
+            let (_, metrics) = reddb_engine::storage::scan_metrics::capture(ticks);
+            metrics.logical_page_reads
+        };
+        assert!(pages_of(&|| clean_up(&runtime)) > 0, "the first pass");
+        for id in (0..ROWS).step_by(997) {
+            runtime
+                .execute_query(&format!("SELECT payload FROM large WHERE id = {id}"))
+                .unwrap();
+        }
+        let pages = pages_of(&|| {
+            for _ in 0..1_000 {
+                runtime.try_reclaim_history_tick();
+            }
+        });
+        let read = positions_read(&runtime);
+        assert!(pages == 0 && read.is_empty(), "{pages} pages, {read:?}");
+    }
 
     /// Reclaim took 512 rows a second. Over a large backlog it changed more
     /// rows between two checkpoints than a delta takes, and every checkpoint
