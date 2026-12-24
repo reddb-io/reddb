@@ -45,6 +45,9 @@ pub struct RestorePlan {
     /// fails closed when the value is `Some` and the recomputed hash
     /// doesn't match.
     pub snapshot_sha256: Option<String>,
+    /// The archived segment that ends where the snapshot begins, if it is
+    /// still there. It isn't replayed, but the first of `wal_segments` links to it.
+    previous_wal_segment: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,12 +99,15 @@ impl PointInTimeRecovery {
                 ))
             })?;
 
-        let wal_segments = self
+        let (covered, needed): (Vec<_>, Vec<_>) = self
             .list_wal_segments()?
             .into_iter()
-            .filter(|segment| segment.lsn_end > selected.base_lsn)
-            .map(|segment| segment.key)
-            .collect();
+            .partition(|segment| segment.lsn_end <= selected.base_lsn);
+        let previous_wal_segment = covered
+            .into_iter()
+            .max_by_key(|segment| segment.lsn_end)
+            .map(|segment| segment.key);
+        let wal_segments = needed.into_iter().map(|segment| segment.key).collect();
 
         Ok(RestorePlan {
             timeline_id: selected.timeline_id.clone(),
@@ -111,6 +117,7 @@ impl PointInTimeRecovery {
             base_lsn: selected.base_lsn,
             target_time,
             wal_segments,
+            previous_wal_segment,
             snapshot_sha256: selected.snapshot_sha256.clone(),
         })
     }
@@ -205,6 +212,7 @@ impl PointInTimeRecovery {
         // The first segment is allowed `prev_hash = None`; subsequent
         // segments must link explicitly. A break aborts restore.
         let mut prev_segment_sha: Option<String> = None;
+        let mut reached_target = false;
 
         for (segment_idx, segment_key) in plan.wal_segments.iter().enumerate() {
             // PLAN.md Phase 2.4 — verify segment integrity via the
@@ -255,6 +263,15 @@ impl PointInTimeRecovery {
             // Legacy segments (no manifest at all) skip the chain check
             // with a warning, same as the sha256 case.
             if let Some(m) = manifest.as_ref() {
+                // Every backup archives the log up to its own snapshot, so the
+                // first segment after a snapshot links to one that the snapshot
+                // already covers.
+                if segment_idx == 0 && m.prev_hash.is_some() {
+                    if let Some(key) = &plan.previous_wal_segment {
+                        prev_segment_sha = load_wal_segment_manifest(self.backend.as_ref(), key)?
+                            .and_then(|previous| previous.sha256);
+                    }
+                }
                 match (&m.prev_hash, &prev_segment_sha) {
                     (Some(declared), Some(actual)) => {
                         if !declared.eq_ignore_ascii_case(actual) {
@@ -303,8 +320,11 @@ impl PointInTimeRecovery {
                 if record.lsn <= plan.base_lsn {
                     continue;
                 }
+                // Stop here instead of skipping it: a later change can have an
+                // earlier time, and can't be applied without this one.
                 if plan.target_time != 0 && record.timestamp > plan.target_time {
-                    continue;
+                    reached_target = true;
+                    break;
                 }
                 match applier.apply(&db, &record, ApplyMode::Restore) {
                     Ok(ApplyOutcome::Applied) => {
@@ -324,6 +344,9 @@ impl PointInTimeRecovery {
             }
             if segment_applied {
                 wal_segments_replayed += 1;
+            }
+            if reached_target {
+                break;
             }
         }
 
@@ -506,6 +529,8 @@ mod tests {
     /// return its result. Lets the chain tests share boilerplate.
     fn run_chain_restore(
         tag: &str,
+        base_lsn: u64,
+        target_time: u64,
         mutate: impl FnOnce(&LocalBackend, &[reddb_file::WalSegmentMeta]),
     ) -> Result<RecoveryResult, BackendError> {
         use crate::replication::cdc::{change_record_from_entity, ChangeRecord};
@@ -540,7 +565,7 @@ mod tests {
                 snapshot_key: snapshot_path.to_string_lossy().to_string(),
                 snapshot_id: 1,
                 snapshot_time: 100,
-                base_lsn: 0,
+                base_lsn,
                 schema_version: crate::api::REDDB_FORMAT_VERSION,
                 format_version: crate::api::REDDB_FORMAT_VERSION,
                 snapshot_sha256: None,
@@ -550,7 +575,8 @@ mod tests {
 
         let wal_prefix = reddb_file::backup_wal_dir_prefix(&temp_dir);
         let mk = |lsn: u64| {
-            let timestamp = 100 + lsn;
+            // The second change has a later time than the third.
+            let timestamp = [101, 103, 102][lsn as usize - 1];
             let mut entity = UnifiedEntity::new(
                 EntityId::new(lsn),
                 EntityKind::TableRow {
@@ -603,23 +629,55 @@ mod tests {
             snapshot_dir.to_string_lossy().to_string(),
             wal_prefix,
         );
-        let result = recovery.restore_to(0, &restore_path);
+        let result = recovery.restore_to(target_time, &restore_path);
         let _ = std::fs::remove_dir_all(&temp_dir);
         result
     }
 
     #[test]
     fn restore_succeeds_with_intact_chain() {
-        let result = run_chain_restore("intact", |_, _| {});
+        let result = run_chain_restore("intact", 0, 0, |_, _| {});
         let r = result.expect("intact chain restore must succeed");
         assert_eq!(r.wal_segments_replayed, 3);
+    }
+
+    /// Every backup archives the log up to its own snapshot.
+    #[test]
+    fn restore_continues_from_a_snapshot_in_the_middle_of_the_chain() {
+        let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("restore");
+        assert_eq!((r.wal_segments_replayed, r.recovered_to_lsn), (1, 3));
+    }
+
+    #[test]
+    fn restore_refuses_a_segment_that_does_not_follow_the_snapshot() {
+        for missing in [false, true] {
+            let result = run_chain_restore("notnext", 2, 0, |backend, metas| {
+                let mut last =
+                    crate::storage::wal::load_wal_segment_manifest(backend, &metas[2].key)
+                        .unwrap()
+                        .unwrap();
+                last.prev_hash = Some("00".repeat(32));
+                crate::storage::wal::publish_wal_segment_manifest(backend, &last).unwrap();
+                if missing {
+                    backend.delete(&metas[1].key).unwrap();
+                }
+            });
+            let message = result.expect_err("another chain").to_string();
+            assert!(message.contains("chain"), "{message}");
+        }
+    }
+
+    #[test]
+    fn restore_stops_at_the_first_change_after_the_target() {
+        let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("restore");
+        assert_eq!((r.records_applied, r.recovered_to_lsn), (1, 1));
     }
 
     #[test]
     fn restore_fails_closed_on_chain_break() {
         // Corrupt segment 2's sidecar manifest by overwriting the
         // declared prev_hash with a value that doesn't match segment 1.
-        let result = run_chain_restore("chainbreak", |backend, metas| {
+        let result = run_chain_restore("chainbreak", 0, 0, |backend, metas| {
             let mut bad = crate::storage::wal::load_wal_segment_manifest(backend, &metas[1].key)
                 .unwrap()
                 .unwrap();
@@ -638,7 +696,7 @@ mod tests {
     fn restore_fails_closed_on_sha256_corruption() {
         // Tamper segment 2's sidecar sha256 so the integrity check
         // (Phase 2.4) fires before the chain check (Phase 11.3).
-        let result = run_chain_restore("shacorrupt", |backend, metas| {
+        let result = run_chain_restore("shacorrupt", 0, 0, |backend, metas| {
             let mut bad = crate::storage::wal::load_wal_segment_manifest(backend, &metas[1].key)
                 .unwrap()
                 .unwrap();
