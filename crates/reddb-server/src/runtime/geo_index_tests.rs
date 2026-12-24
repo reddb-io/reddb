@@ -298,6 +298,35 @@ fn check_all(runtime: &RedDBRuntime, points: &Points) {
         &format!("{} OR {}", circle(first), circle(second)),
         |lat, lon| near(lat, lon, first) || near(lat, lon, second),
     );
+    // The same tests, once in a form that no index and no short cut knows.
+    let values = |sql: String| -> Vec<String> {
+        run(runtime, &sql)
+            .result
+            .records
+            .iter()
+            .map(|row| format!("{:?} {:?}", row.get("n"), row.get("far")))
+            .collect()
+    };
+    let distance = "GEO_DISTANCE(loc, 48.8566, 2.3522)";
+    for filter in [
+        "{} > 5.0",
+        "{} >= 5",
+        "5.0 > {}",
+        "NOT ({} <= 5.0)",
+        "{} <= 5.0 AND NOT ({} < 0.7)",
+        "{} <= 5.0 OR n < 40",
+        "{} <> 0.0 AND n < 200",
+        "{} <= 5.0 AND GEO_WITHIN(loc, POLYGON((48.8 2.3), (48.9 2.3), (48.9 2.4)))",
+    ] {
+        for select in [
+            "SELECT n FROM places WHERE {} ORDER BY n",
+            "SELECT COUNT(*) AS n, MAX(n) AS far FROM places WHERE {}",
+        ] {
+            let short = select.replace("{}", &filter.replace("{}", distance));
+            let long = select.replace("{}", &filter.replace("{}", &format!("({distance} + 0)")));
+            assert_eq!(values(short.clone()), values(long), "{short}");
+        }
+    }
     let some: Points = points
         .iter()
         .filter(|(n, _)| **n >= 20)
@@ -309,6 +338,26 @@ fn check_all(runtime: &RedDBRuntime, points: &Points) {
         &format!("{} AND n >= 20", circle(first)),
         |lat, lon| near(lat, lon, first),
     );
+}
+
+/// Documents without a point in `loc`.
+fn insert_other_values(runtime: &RedDBRuntime) {
+    let values = [
+        r#","loc":null"#,
+        "",
+        r#","loc":"48.8566,2.3522""#,
+        r#","loc":{"lat":91.0,"lon":2.0}"#,
+        r#","loc":{"lat":48.0}"#,
+        r#","loc":[48.8566,2.3522]"#,
+        r#","loc":7"#,
+    ];
+    for (number, value) in values.iter().enumerate() {
+        let n = 1_000_000 + number;
+        run(
+            runtime,
+            &format!(r#"INSERT INTO places DOCUMENT VALUES ({{"n":{n}{value}}})"#),
+        );
+    }
 }
 
 /// Moves, removes and adds documents, and undoes the same kind of changes.
@@ -352,6 +401,7 @@ fn check_through_changes(resolution: u8, saved: bool) {
     let mut points = points();
     let (_directory, runtime) = places(&points, resolution, saved, "");
     check_all(&runtime, &points);
+    insert_other_values(&runtime);
     change(&runtime, &mut points, 11);
     check_all(&runtime, &points);
     if saved {
@@ -373,6 +423,53 @@ fn geo_statements_with_an_index_give_the_right_points_from_disk() {
 #[test]
 fn geo_statements_with_large_cells_give_the_right_points() {
     check_through_changes(3, true);
+}
+
+/// A table keeps its points in a column, and its counts use the index too.
+#[test]
+fn counts_of_a_table_use_the_index() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    run(
+        &runtime,
+        "CREATE TABLE shops (n INT, kind TEXT, loc GEOPOINT)",
+    );
+    let mut random = Random(5);
+    let points: Points = (0..3_000)
+        .map(|n| (n, random.near((48.8566, 2.3522), 0.5)))
+        .collect();
+    let rows: Vec<String> = points
+        .iter()
+        .map(|(n, (lat, lon))| format!("({n}, 'k{}', '{lat},{lon}')", n % 3))
+        .collect();
+    for rows in rows.chunks(500) {
+        let rows = rows.join(", ");
+        run(
+            &runtime,
+            &format!("INSERT INTO shops (n, kind, loc) VALUES {rows}"),
+        );
+    }
+    let near = "GEO_DISTANCE(loc, 48.8566, 2.3522) <= 6.0";
+    let statements = [
+        format!("SELECT COUNT(*) AS n FROM shops WHERE {near}"),
+        format!("SELECT MAX(n) AS n FROM shops WHERE {near} AND kind = 'k1'"),
+        format!("SELECT COUNT(*) AS n FROM shops WHERE {near} GROUP BY kind"),
+    ];
+    let answers = || statements.each_ref().map(|sql| numbers(&runtime, sql));
+    let without_index = answers();
+    let expected = points
+        .values()
+        .filter(|(lat, lon)| haversine_km(*lat, *lon, 48.8566, 2.3522) <= 6.0)
+        .count();
+    assert_eq!(without_index[0], [expected as i64]);
+    run(
+        &runtime,
+        "CREATE INDEX shops_loc ON shops (loc) USING H3 (7)",
+    );
+    let uses = || crate::storage::geo_envelope::geo_envelope_stats_snapshot().h3_reuses_total;
+    let before = uses();
+    assert_eq!(answers(), without_index);
+    assert!(uses() >= before + 3, "{} uses", uses() - before);
 }
 
 /// B-811: a few near rows of a large table cost a few reads.

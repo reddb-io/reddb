@@ -1415,28 +1415,13 @@ fn extract_geo_from_entity(entity: &UnifiedEntity) -> Option<(f64, f64)> {
     }
 }
 
-fn index_fields_from_entity(entity: &UnifiedEntity) -> Vec<(String, Value)> {
+fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<&'a Value> {
     match &entity.data {
-        EntityData::Row(row) => row
-            .iter_fields()
-            .map(|(field, value)| (field.to_string(), value.clone()))
-            .collect(),
-        EntityData::Node(node) => node
-            .properties
-            .iter()
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect(),
-        EntityData::Edge(edge) => edge
-            .properties
-            .iter()
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect(),
-        EntityData::TimeSeries(ts) => ts
-            .fields
-            .iter()
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect(),
-        _ => Vec::new(),
+        EntityData::Row(row) => row.get_field(name),
+        EntityData::Node(node) => node.properties.get(name),
+        EntityData::Edge(edge) => edge.properties.get(name),
+        EntityData::TimeSeries(ts) => ts.fields.get(name),
+        _ => None,
     }
 }
 
@@ -1464,19 +1449,18 @@ fn scan_collection_with_candidates(
         // both resident overlay and paged B-tree backing in ascending EntityId
         // order instead of scanning the full collection.
         if ids.len().saturating_mul(4) < manager.count() {
-            let mut sorted_ids: Vec<u64> = ids.iter().copied().collect();
+            let mut sorted_ids: Vec<EntityId> = ids.iter().copied().map(EntityId::new).collect();
             sorted_ids.sort_unstable();
             let mut out = Vec::with_capacity(sorted_ids.len());
-            for raw_id in sorted_ids {
-                if let Ok(Some(entity)) = manager.try_get(EntityId::new(raw_id), usize::MAX) {
-                    if crate::storage::unified::SegmentManager::scan_entity_visible(
-                        snapshot.as_ref(),
-                        &entity,
-                    ) {
-                        out.push(entity);
-                    }
+            let _ = manager.try_for_each_sorted_id(&sorted_ids, usize::MAX, |_, entity| {
+                if crate::storage::unified::SegmentManager::scan_entity_visible(
+                    snapshot.as_ref(),
+                    entity,
+                ) {
+                    out.push(entity.clone());
                 }
-            }
+                true
+            });
             return out;
         }
         if !manager.has_backing() {
@@ -1569,11 +1553,8 @@ impl RedDBRuntime {
         collection: &str,
         column: &str,
     ) -> Option<(f64, f64)> {
-        let fields = index_fields_from_entity(entity);
-        if let Some(value) = self
-            .inner
-            .index_store
-            .resolve_index_field_value(&fields, column)
+        if let Some(value) =
+            super::index_store::index_field_value_from(column, |name| entity_field(entity, name))
         {
             return crate::geo::recognize_geo_value(&value);
         }
