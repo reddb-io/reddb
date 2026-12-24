@@ -652,6 +652,34 @@ impl QueueHotIndex {
     // Pending Metadata Index (O(1) expired check, O(batch) read & ACK)
     // ------------------------------------------------------------------
 
+    // Count cache entries separately from visible metadata rows. A volatile
+    // FANOUT fixture with ACK only has no retries or legacy pending entries.
+    #[cfg(test)]
+    pub(crate) fn test_fanout_cache_ids(&self, queue: &str) -> Option<(usize, usize, Vec<u64>)> {
+        let slot = self.queues.read().get(queue).cloned()?;
+        let state = slot.lock();
+        let pending = state.pending.as_ref()?;
+        let ack_ids = pending
+            .acked_by_group
+            .values()
+            .flat_map(|messages| messages.values())
+            .map(Vec::len)
+            .sum();
+        let offset_ids = pending
+            .group_offsets
+            .values()
+            .map(|v| v.entity_ids.len())
+            .sum();
+        let mut extra: Vec<_> = pending
+            .extra_meta_by_msg
+            .values()
+            .flatten()
+            .map(|eid| eid.raw())
+            .collect();
+        extra.sort_unstable();
+        Some((ack_ids, offset_ids, extra))
+    }
+
     pub(crate) fn is_pending_seeded(&self, queue: &str) -> bool {
         self.queues
             .read()

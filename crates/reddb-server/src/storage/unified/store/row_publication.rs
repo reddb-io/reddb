@@ -61,6 +61,8 @@ pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
     counter_generations: [CachePaddedAtomicU64; 32],
+    #[cfg(test)]
+    test_group_sizes: parking_lot::Mutex<Option<Vec<usize>>>,
 }
 
 impl UnifiedStore {
@@ -213,6 +215,47 @@ impl UnifiedStore {
             )?;
         }
         Ok(())
+    }
+
+    // Let the real FIFO and group publisher run once both requests are waiting.
+    #[cfg(test)]
+    pub(crate) fn test_ordered_row_pair(
+        &self,
+        together: bool,
+        first: impl FnOnce() + Send,
+        second: impl FnOnce() + Send,
+    ) -> Vec<usize> {
+        let queue = &self.row_publications;
+        *queue.test_group_sizes.lock() = Some(Vec::new());
+        if together {
+            std::thread::scope(|scope| {
+                let mut state = queue.state.lock();
+                assert!(!state.active && state.requests.is_empty());
+                state.active = true;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let a = scope.spawn(first);
+                while state.requests.is_empty() && std::time::Instant::now() < deadline {
+                    queue.changed.wait_until(&mut state, deadline);
+                }
+                let one = state.requests.len();
+                let b = scope.spawn(second);
+                while state.requests.len() < 2 && std::time::Instant::now() < deadline {
+                    queue.changed.wait_until(&mut state, deadline);
+                }
+                let two = state.requests.len();
+                // Always release the writers, including on a missed deadline.
+                state.active = false;
+                queue.changed.notify_all();
+                drop(state);
+                a.join().unwrap();
+                b.join().unwrap();
+                assert_eq!((one, two), (1, 2));
+            });
+        } else {
+            first();
+            second();
+        }
+        queue.test_group_sizes.lock().take().unwrap()
     }
 
     fn enqueue_row_preparation(
@@ -399,6 +442,10 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if let Some(sizes) = self.row_publications.test_group_sizes.lock().as_mut() {
+            sizes.push(rows.len());
+        }
         self.publish_row_group_with_transients(rows, &[], None, None)
     }
 
