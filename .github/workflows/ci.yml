@@ -25,4 +25,4 @@ jobs:
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - env: { RUST_MIN_STACK: 8388608, CARGO_PROFILE_DEV_DEBUG: '0' }
         run: |
-          cargo test --locked -p reddb-io-server --lib -- updates_do_not_read_the_whole --nocapture 2>&1 | grep -v Compiling | cut -c1-600 | head -150
+          cargo test --locked -p reddb-io-server --lib -- updates_do_not_read_the_whole --nocapture > why.log 2>&1 || true; grep -E "WHY|test result|panicked|left:|right:" why.log | cut -c1-600 | head -400
