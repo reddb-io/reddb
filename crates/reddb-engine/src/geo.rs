@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 
 use reddb_types::Value;
 
-const EARTH_RADIUS_KM: f64 = 6_371.0;
+pub const EARTH_RADIUS_KM: f64 = 6_371.0;
 #[expect(
     dead_code,
     reason = "Preserve the existing native geographic constants during extraction"
