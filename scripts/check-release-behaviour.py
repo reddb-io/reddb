@@ -7,6 +7,7 @@ Each check has its own data and prints the statements, the answers and one of th
   still there   the answer is wrong
   repaired      the answer is right
   can't tell    the check could not decide; read the answer
+Run it on two versions to compare them: a check that was "repaired" must stay so.
 The program must already exist. Nothing is built, and only servers started here are stopped.
 """
 import argparse
@@ -1275,6 +1276,20 @@ def grpc_try(s, method, text, token):
         code, detail = error.code().name, error.details()
     s.note(f"gRPC {method}: {text}", f"{code} {detail}")
     return code
+
+
+@check("Every documented function and type example")
+def _(_s):
+    s = Server()
+    _s.notes = s.notes
+    try:
+        script = pathlib.Path(__file__).with_name("check-documented-sql.mjs")
+        done = subprocess.run(["node", str(script), f"http://127.0.0.1:{s.http}"], capture_output=True, text=True, encoding="utf-8", timeout=300)
+        lines = (done.stdout + done.stderr).strip().splitlines()
+        s.notes += lines[:-1]
+        return (REPAIRED if done.returncode == 0 else STILL if done.returncode == 2 else UNKNOWN), lines[-1] if lines else "no answer"
+    finally:
+        s.stop()
 
 
 def main():
