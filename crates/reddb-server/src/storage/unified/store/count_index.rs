@@ -339,7 +339,7 @@ impl CountBuild {
         // IDs are ordered, but visibility keys need not be. Sorting the
         // bounded batch lets the B-tree coalesce writes to the same leaf.
         postings.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let _publication = store.vault_publication_lock.lock();
+        let _publication = store.lock_publication_for_pages();
         let current = store.btree_indices.read().get(&self.collection).cloned();
         let spec_matches = store
             .secondary_index_specs
