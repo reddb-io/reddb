@@ -227,12 +227,14 @@ struct ManagerState {
     /// Active autocommit updates whose publication is fenced by the durable
     /// result-cache epoch. They remain active for MVCC and vacuum.
     cache_coherent_updates: HashSet<Xid>,
-    /// Oldest version required by each active transaction's captured snapshot.
+    /// The captured snapshots of each active transaction.
     /// A newer reader can exclude an older writer even after that writer commits.
-    snapshot_horizons: HashMap<Xid, Xid>,
+    transaction_views: HashMap<Xid, Vec<RetainedView>>,
     /// Captured statement frames also need history without an active SQL
-    /// transaction. Counts let nested frames retain the same horizon safely.
-    statement_horizons: HashMap<Xid, usize>,
+    /// transaction. Nested frames retain the same snapshot under their own ids.
+    statement_views: HashMap<u64, RetainedView>,
+    /// Id of the next entry of `statement_views`.
+    next_view: u64,
     /// xids that rolled back. `is_visible` MUST treat these as invisible
     /// (the writer never committed). The set is pruned lazily by VACUUM.
     aborted: HashSet<Xid>,
@@ -254,27 +256,88 @@ struct ManagerState {
     last_scoped: HashMap<Arc<str>, Xid>,
 }
 
+impl ManagerState {
+    /// The horizon of every snapshot in use.
+    fn retained_horizons(&self) -> impl Iterator<Item = Xid> + '_ {
+        self.statement_views
+            .values()
+            .chain(self.transaction_views.values().flatten())
+            .map(|view| view.horizon)
+    }
+}
+
 /// Scoped writers remembered by [`ManagerState::scopes`].
 const SCOPED_WRITER_HISTORY: usize = 8192;
+
+/// A captured snapshot that somebody may still read with.
+struct RetainedView {
+    /// Oldest writer whose predecessors it needs.
+    horizon: Xid,
+    /// The highest number it knows.
+    xid: Xid,
+    /// Numbers up to `xid` that it hides: those the pool had reserved and
+    /// not handed out, and `hidden`, the writers in flight.
+    reserved: std::ops::Range<Xid>,
+    hidden: Vec<Xid>,
+    /// See [`SnapshotRetentionGuard::reads_no_rows`].
+    reads_rows: bool,
+}
+
+impl RetainedView {
+    /// `reserved` are numbers that `snapshot` lists as in progress.
+    fn of(snapshot: &Snapshot, horizon: Xid, reserved: std::ops::Range<Xid>) -> Self {
+        Self {
+            horizon,
+            xid: snapshot.xid,
+            hidden: snapshot
+                .in_progress
+                .iter()
+                .copied()
+                .filter(|xid| !reserved.contains(xid))
+                .collect(),
+            reserved,
+            reads_rows: true,
+        }
+    }
+
+    /// Whether the changes of `writer`, which did not roll back, count.
+    fn sees(&self, writer: Xid) -> bool {
+        writer <= self.xid && !self.reserved.contains(&writer) && !self.hidden.contains(&writer)
+    }
+}
 
 /// Releases a statement's history requirement on every frame exit path.
 pub struct SnapshotRetentionGuard {
     manager: Arc<SnapshotManager>,
-    horizon: Xid,
+    view: u64,
+}
+
+impl SnapshotRetentionGuard {
+    /// The statement reads no more keyed rows with this snapshot: it only
+    /// writes. [`SnapshotManager::reads_replaced`] leaves it out from here on.
+    /// Old versions stay protected from the clean-up as before.
+    pub fn reads_no_rows(&self) {
+        if let Some(view) = self
+            .manager
+            .state
+            .write()
+            .statement_views
+            .get_mut(&self.view)
+        {
+            view.reads_rows = false;
+        }
+    }
 }
 
 impl Drop for SnapshotRetentionGuard {
     fn drop(&mut self) {
-        let mut state = self.manager.state.write();
-        let count = state
-            .statement_horizons
-            .get_mut(&self.horizon)
-            .expect("a live snapshot retention guard has a registered horizon");
-        if *count == 1 {
-            state.statement_horizons.remove(&self.horizon);
-        } else {
-            *count -= 1;
-        }
+        let view = self
+            .manager
+            .state
+            .write()
+            .statement_views
+            .remove(&self.view);
+        debug_assert!(view.is_some(), "a live retention guard has its snapshot");
     }
 }
 
@@ -497,6 +560,12 @@ impl SnapshotManager {
     }
 
     fn fresh_read_snapshot_locked(&self, state: &ManagerState) -> Snapshot {
+        self.capture_locked(state).0
+    }
+
+    /// A fresh snapshot, and those of its hidden numbers that only the pool
+    /// has reserved.
+    fn capture_locked(&self, state: &ManagerState) -> (Snapshot, std::ops::Range<Xid>) {
         let pool = self.autocommit_pool.lock();
         // Visibility uses an inclusive bound. The allocator points at the
         // next, not the last, xid; including it admits the next future writer.
@@ -505,7 +574,7 @@ impl SnapshotManager {
         // Reserved-but-unissued pool slots are future writers even though
         // their numbers can be below this snapshot's high-water mark.
         in_progress.extend(pool.next..pool.end);
-        Snapshot { xid, in_progress }
+        (Snapshot { xid, in_progress }, pool.next..pool.end)
     }
 
     /// Whether `snapshot` hides a writer that may already have written.
@@ -646,8 +715,8 @@ impl SnapshotManager {
     /// interval in which a committed writer's old versions can be reclaimed.
     pub fn fresh_retained_snapshot(self: &Arc<Self>) -> (Snapshot, SnapshotRetentionGuard) {
         let mut state = self.state.write();
-        let snapshot = self.fresh_read_snapshot_locked(&state);
-        let guard = self.retain_snapshot_locked(&snapshot, &mut state);
+        let (snapshot, reserved) = self.capture_locked(&state);
+        let guard = self.retain_snapshot_locked(&snapshot, reserved, &mut state);
         (snapshot, guard)
     }
 
@@ -658,13 +727,14 @@ impl SnapshotManager {
         snapshot: Snapshot,
     ) -> (Snapshot, SnapshotRetentionGuard) {
         let mut state = self.state.write();
-        let guard = self.retain_snapshot_locked(&snapshot, &mut state);
+        let guard = self.retain_snapshot_locked(&snapshot, 0..0, &mut state);
         (snapshot, guard)
     }
 
     fn retain_snapshot_locked(
         self: &Arc<Self>,
         snapshot: &Snapshot,
+        reserved: std::ops::Range<Xid>,
         state: &mut ManagerState,
     ) -> SnapshotRetentionGuard {
         // Deletes already visible to the snapshot need no old version. An
@@ -674,11 +744,37 @@ impl SnapshotManager {
             .iter()
             .copied()
             .fold(snapshot.xid.saturating_add(1), Xid::min);
-        *state.statement_horizons.entry(horizon).or_default() += 1;
+        let view = state.next_view;
+        state.next_view += 1;
+        state
+            .statement_views
+            .insert(view, RetainedView::of(snapshot, horizon, reserved));
         SnapshotRetentionGuard {
             manager: Arc::clone(self),
-            horizon,
+            view,
         }
+    }
+
+    /// Whether a snapshot in use still reads a row that `created` stored and
+    /// `replaced` superseded: it sees the first and not the second.
+    ///
+    /// Call it after `replaced` has committed. A snapshot is captured and
+    /// registered under one hold of the lock that the commit takes. One that
+    /// is not registered by then sees `replaced` and reads the new row, so the
+    /// answer `false` stays right. The horizons cannot answer this: snapshots
+    /// with the same horizon can hide different writers.
+    ///
+    /// Without [`fresh_retained_snapshot`](Self::fresh_retained_snapshot) or a
+    /// transaction nobody knows of a snapshot, and it does not count.
+    pub fn reads_replaced(&self, created: Xid, replaced: Xid) -> bool {
+        let state = self.state.read();
+        if state.aborted.contains(&created) {
+            return false;
+        }
+        let reads =
+            |view: &RetainedView| view.reads_rows && !view.sees(replaced) && view.sees(created);
+        state.statement_views.values().any(reads)
+            || state.transaction_views.values().flatten().any(reads)
     }
 
     /// Capture a point-in-time snapshot. Must be called after `begin()`
@@ -693,11 +789,10 @@ impl SnapshotManager {
         in_progress.extend(pool.next..pool.end);
         if state.active.contains(&xid) {
             let horizon = in_progress.iter().copied().fold(xid, Xid::min);
-            state
-                .snapshot_horizons
-                .entry(xid)
-                .and_modify(|previous| *previous = (*previous).min(horizon))
-                .or_insert(horizon);
+            let snapshot = Snapshot { xid, in_progress };
+            let view = RetainedView::of(&snapshot, horizon, pool.next..pool.end);
+            state.transaction_views.entry(xid).or_default().push(view);
+            return snapshot;
         }
         Snapshot { xid, in_progress }
     }
@@ -710,7 +805,7 @@ impl SnapshotManager {
         state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
-        state.snapshot_horizons.remove(&xid);
+        state.transaction_views.remove(&xid);
         // Also clear from aborted set in case of prior rollback_to call
         // that touched this xid (defensive; normally a no-op).
         let was_aborted = state.aborted.remove(&xid);
@@ -782,7 +877,7 @@ impl SnapshotManager {
         let mut state = self.state.write();
         self.logged.lock().remove(&xid);
         state.contested_predecessors.remove(&xid);
-        state.snapshot_horizons.remove(&xid);
+        state.transaction_views.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
         let newly_aborted = state.aborted.insert(xid);
@@ -1109,10 +1204,9 @@ impl SnapshotManager {
         state
             .active
             .iter()
-            .chain(state.snapshot_horizons.values())
-            .chain(state.statement_horizons.keys())
             .chain(state.pinned.keys())
             .copied()
+            .chain(state.retained_horizons())
             .min()
     }
 
@@ -1125,9 +1219,8 @@ impl SnapshotManager {
         state
             .active
             .iter()
-            .chain(state.snapshot_horizons.values())
-            .chain(state.statement_horizons.keys())
             .copied()
+            .chain(state.retained_horizons())
             .min()
     }
 
