@@ -3225,7 +3225,6 @@ impl SegmentManager {
         &self,
         should_seal: impl FnOnce(&GrowingSegment) -> bool,
     ) -> Result<Option<SegmentId>, SegmentError> {
-        let disk_residency = self.has_backing();
         // Keep topology publication atomic for cursors that capture growing
         // and sealed under the same lock order: growing, then sealed.
         let mut growing_slot = self.growing.write();
@@ -3234,10 +3233,9 @@ impl SegmentManager {
             if !should_seal(&growing) {
                 return Ok(None);
             }
-            if disk_residency {
-                self.next_sequence_id
-                    .fetch_max(growing.sequence_id_next(), Ordering::SeqCst);
-            }
+            // A segment can adopt high sequence numbers even without a paged
+            // backing. Pass them on before a successor can take this slot.
+            self.restore_sequence_id_next(growing.sequence_id_next());
             let seg_id = growing.id();
             let entity_count = growing.stats().entity_count as u64;
 
