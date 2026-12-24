@@ -2351,6 +2351,10 @@ fn run_cli() {
 
         "status" => {
             let json_mode = wants_json(&result.flags);
+            if flag_string(&result.flags, "path").is_none_or(|path| path.is_empty()) {
+                run_server_status_command(&result.flags, json_mode);
+                return;
+            }
             let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
                 if json_mode {
                     json_error("status", &err);
@@ -5810,6 +5814,52 @@ impl OperatorClient {
                 std::process::exit(1);
             })
         })
+    }
+}
+
+/// `red status` for a running server, from its `GET /stats`.
+fn run_server_status_command(flags: &HashMap<String, FlagValue>, json_mode: bool) {
+    let fail = |message: String| -> ! {
+        if json_mode {
+            json_error("status", &message);
+        }
+        eprintln!("error: {message}");
+        std::process::exit(1);
+    };
+    let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
+    let client = OperatorClient::new(&bind, admin_token_from_flags_or_env(flags).as_deref());
+    let (runtime, http) = client.get("status", json_mode);
+    let body = runtime
+        .block_on(http.get_text("/stats"))
+        .unwrap_or_else(|err| fail(format!("{bind}: {err}")));
+    let stats: reddb::json::Value = reddb::json::from_str(&body)
+        .unwrap_or_else(|err| fail(format!("{bind} answered with invalid JSON: {err}")));
+    let number = |value: Option<&reddb::json::Value>| value.and_then(|value| value.as_u64());
+    let store = stats.get("store");
+    let (Some(started), Some(collections), Some(entities)) = (
+        number(stats.get("started_at_unix_ms")),
+        number(store.and_then(|store| store.get("collection_count"))),
+        number(store.and_then(|store| store.get("total_entities"))),
+    ) else {
+        fail(format!("{bind} answered without the numbers of a RedDB server"));
+    };
+    let uptime_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| (now.as_millis() as u64).saturating_sub(started))
+        .unwrap_or(0);
+    if json_mode {
+        json_ok(
+            "status",
+            &format!(
+                "{{\"server\":\"{}\",\"uptime_ms\":{uptime_ms},\"collections\":{collections},\"entities\":{entities}}}",
+                json_escape(&bind)
+            ),
+        );
+    } else {
+        println!("server:      {bind}");
+        println!("uptime_ms:   {uptime_ms}");
+        println!("collections: {collections}");
+        println!("entities:    {entities}");
     }
 }
 

@@ -206,8 +206,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "status",
-      summary: "Show replication status",
-      usage: "red status [--bind 0.0.0.0:6380]",
+      summary: "Show the uptime and size of a server or of a local file",
+      usage: "red status [--bind 127.0.0.1:5000 | --path ./data.rdb]",
       flags: status_flags(),
     },
     CommandDef {
@@ -780,8 +780,7 @@ fn query_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         FlagSchema::new("path").with_description("Open a local .rdb file in embedded mode"),
         FlagSchema::new("param")
             .with_short('p')
@@ -966,7 +965,13 @@ fn salvage_flags() -> Vec<FlagSchema> {
 }
 
 fn status_flags() -> Vec<FlagSchema> {
-    data_target_flags(Some('p'))
+    let mut flags = data_target_flags(Some('p'));
+    flags.push(
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token (env: RED_ADMIN_TOKEN)"),
+    );
+    flags
 }
 
 fn inspect_flags() -> Vec<FlagSchema> {
@@ -1120,8 +1125,7 @@ fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         path,
     ]
 }

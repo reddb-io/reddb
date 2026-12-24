@@ -424,6 +424,26 @@ fn admin_collections_drop_usage_error_does_not_require_a_server() {
     );
 }
 
+/// B-643: `red status --bind` showed an empty database in memory.
+#[test]
+fn status_asks_the_server_that_bind_names() {
+    let (address, server) = mock_http_server(vec![
+        r#"{"started_at_unix_ms":1000,"store":{"collection_count":7,"total_entities":42}}"#,
+    ]);
+    let output = run_red_admin(&["status", "--bind", &address, "--json"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains(&address) && text.contains(r#""collections":7,"entities":42"#),
+        "{text}"
+    );
+    server.join().expect("mock HTTP server");
+
+    let output = run_red_admin(&["status", "--bind", "127.0.0.1:1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn admin_cache_stats_renders_the_aligned_metric_value_table() {
     let (address, server) = mock_http_server(vec![

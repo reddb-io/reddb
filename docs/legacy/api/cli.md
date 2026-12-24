@@ -380,6 +380,16 @@ no item with this `rid`, the command fails.
 red delete users 1029 --path ./data.rdb
 ```
 
+## red status
+
+Show how long a server runs and how much it holds. With `--path`, open a local file instead.
+A server with a login needs `--token` or `RED_ADMIN_TOKEN`.
+
+```bash
+red status --bind 127.0.0.1:5000
+red status --path ./data.rdb
+```
+
 ## red health
 
 Check whether a port of the server accepts a connection. The exit code is `0` if it does
