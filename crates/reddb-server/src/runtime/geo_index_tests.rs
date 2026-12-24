@@ -321,6 +321,10 @@ fn check_all(runtime: &RedDBRuntime, points: &Points) {
         for select in [
             "SELECT n FROM places WHERE {} ORDER BY n",
             "SELECT COUNT(*) AS n, MAX(n) AS far FROM places WHERE {}",
+            "SELECT n FROM places WHERE {} ORDER BY loc.lat, n LIMIT 7 OFFSET 2",
+            "SELECT n, loc.lat AS far FROM places WHERE {} ORDER BY n DESC",
+            "SELECT n, GEO_DISTANCE(loc, 48.9, 2.4) AS far FROM places WHERE {} ORDER BY far, n LIMIT 9",
+            "SELECT p.n, p.loc.lon AS far FROM places p WHERE {} ORDER BY p.n",
         ] {
             let short = select.replace("{}", &filter.replace("{}", distance));
             let long = select.replace("{}", &filter.replace("{}", &format!("({distance} + 0)")));
@@ -480,7 +484,8 @@ fn rows_near_a_point_do_not_read_the_whole_table() {
         .map(|n| (n, random.near((48.8566, 2.3522), 0.5)))
         .collect();
     let pad: String = (0..60).map(|_| format!("{:x}", random.next())).collect();
-    let (_directory, runtime) = places(&points, 7, true, &pad);
+    // Small cells, so that the index names few rows that are too far away.
+    let (_directory, runtime) = places(&points, 9, true, &pad);
     let pages = |sql: &str| {
         let (rows, metrics) =
             reddb_engine::storage::scan_metrics::capture(|| numbers(&runtime, sql));
@@ -490,5 +495,18 @@ fn rows_near_a_point_do_not_read_the_whole_table() {
     let (rows, reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 1.0"));
     let (all, all_reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 100.0"));
     assert!(rows > 0 && all == points.len(), "{rows} of {all} rows");
-    assert!(reads * 3 < all_reads, "{reads} of {all_reads} page reads");
+    for end in [
+        "ORDER BY n",
+        "ORDER BY GEO_DISTANCE(loc, 48.8566, 2.3522) LIMIT 2",
+    ] {
+        let (_, reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 1.0 {end}"));
+        assert!(
+            reads * 3 < all_reads,
+            "{end}: {reads} of {all_reads} page reads"
+        );
+    }
+    assert!(
+        reads * 3 < all_reads,
+        "{reads} of {all_reads} page reads for {rows} of {all} rows"
+    );
 }
