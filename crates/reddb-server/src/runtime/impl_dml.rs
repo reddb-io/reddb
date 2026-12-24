@@ -3528,6 +3528,11 @@ impl RedDBRuntime {
             }
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeUpdateTableLock,
+            );
             _table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
@@ -3564,7 +3569,31 @@ impl RedDBRuntime {
                     && query.target == UpdateTarget::Rows
                     && crate::runtime::impl_core::capture_current_snapshot()
                         .is_none_or(|ctx| ctx.branch.is_none()));
-            if needs_rmw_lock && !refresh_rows {
+            // A computed document UPDATE already holds the exclusive lock.
+            // Only advance an ordinary autocommit view overtaken by a writer.
+            // Keep pinned views, claims and policy checks on their original path.
+            let refresh_documents = needs_rmw_lock
+                && query.target == UpdateTarget::Documents
+                && self.current_xid().is_none()
+                && query.claim_limit.is_none()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && !super::function_budget::stored_function_active()
+                && !self.is_rls_enabled(&query.table)
+                && !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_has_timed_visibility(&query.table)
+                && crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+                    ctx.branch.is_none()
+                        && !ctx.requires_index_fallback
+                        && ctx
+                            .manager
+                            .real_writer_of_began_after(&ctx.snapshot, &query.table)
+                });
+            let refresh_targets = refresh_rows || refresh_documents;
+            if needs_rmw_lock && !refresh_targets {
                 target_scan = target_scan.with_live_table_rows();
             }
             let _topology_guard = topology_lock.read();
@@ -3573,7 +3602,7 @@ impl RedDBRuntime {
             // but never select an uncommitted physical tip. Historical
             // versions can be absent from current indexes while a writer is
             // active, so retain the snapshot-aware index fallback then.
-            let _fresh_snapshot = if refresh_rows {
+            let _fresh_snapshot = if refresh_targets {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
