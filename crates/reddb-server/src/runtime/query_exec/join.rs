@@ -1772,6 +1772,9 @@ pub(crate) fn project_runtime_join_record_with_db(
                     right_table_alias,
                 )))
             }
+            Projection::Function(name, args) if super::super::expr_eval::is_embed(name) => {
+                super::super::join_filter::try_evaluate_embed(args, source)?
+            }
             Projection::Function(name, args) => {
                 super::super::join_filter::try_evaluate_scalar_function_with_db(
                     db, name, args, source,
@@ -2177,6 +2180,9 @@ fn try_execute_direct_table_radix_join(
     let out_sources_ref = out_sources.as_slice();
     let out_schema_ref = &out_schema;
     let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+    let row_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    let emitted = std::sync::atomic::AtomicUsize::new(0);
+    let emitted_ref = &emitted;
     let cancel_ref = &cancel;
     let cancelled_ref = &cancelled_flag;
 
@@ -2198,6 +2204,19 @@ fn try_execute_direct_table_radix_join(
                 let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
                 let est: usize = l_chunk.iter().map(Vec::len).sum();
                 let mut out = Vec::with_capacity(est);
+                // Every 256 rows: stop when all workers together are over the row
+                // limit, or when the query is cancelled or out of time.
+                let must_stop = |rows: usize| {
+                    if rows % 256 != 0 {
+                        return false;
+                    }
+                    if cancel_ref.is_active() && cancel_ref.check().is_err() {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                        || emitted_ref.fetch_add(256, std::sync::atomic::Ordering::Relaxed) + 256
+                            > row_limit
+                };
 
                 for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
                     if cancel_ref.is_active()
@@ -2261,6 +2280,9 @@ fn try_execute_direct_table_radix_join(
                                     std::sync::Arc::clone(out_schema_ref),
                                     row_vals,
                                 ));
+                                if must_stop(out.len()) {
+                                    return out;
+                                }
                                 cur = next[pos];
                             }
                         } else if is_left_outer {
@@ -2293,7 +2315,7 @@ fn try_execute_direct_table_radix_join(
         cancel.check()?;
     }
 
-    crate::runtime::materialization_limit::guard(db, "join", total_emitted)?;
+    crate::runtime::materialization_limit::check("join", total_emitted, row_limit)?;
     let mut records = Vec::with_capacity(total_emitted);
     for mut batch in worker_batches {
         records.append(&mut batch);
@@ -3452,7 +3474,7 @@ fn try_evaluate_runtime_join_filter_with_db(
             "WHERE requires a boolean expression".into(),
         )),
     };
-    reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+    reddb_engine::query::runtime::filter::evaluate_conditions(filter, &|filter| {
         // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
         // row there.
         if let Filter::CompareExpr {
@@ -3496,7 +3518,6 @@ fn try_evaluate_runtime_join_filter_with_db(
         )
         .map(Some)
     })
-    .map(|truth| truth == Some(true))
 }
 
 fn evaluate_runtime_join_filter_leaf(

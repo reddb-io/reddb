@@ -1014,12 +1014,7 @@ fn resolve_columns(
 
 #[inline]
 fn read_row_field<'a>(row: &'a RowData, idx: Option<usize>, name: &str) -> Option<&'a Value> {
-    if let Some(i) = idx {
-        if let Some(v) = row.columns.get(i) {
-            return Some(v);
-        }
-    }
-    row.get_field(name)
+    row.get_field_at(idx, name)
 }
 
 #[inline]

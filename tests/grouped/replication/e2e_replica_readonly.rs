@@ -199,6 +199,7 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
     for sql in [
         "CHECKPOINT 'own'".to_string(),
         "MERGE work".to_string(),
+        "MERGE ABORT".to_string(),
         format!("RESET SOFT TO {first}"),
         format!("RESET MIXED TO {first}"),
         format!("RESET HARD TO {first}"),

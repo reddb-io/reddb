@@ -704,11 +704,16 @@ fn authorize_binding(
             .map_err(Status::permission_denied)?;
     }
 
-    // Same rule as over HTTP: these work on the files of the server, with the
-    // rows of every tenant.
-    if binding.auth == GrpcAuthClass::Write && binding.command_id.starts_with("physical.") {
+    // Same rule as over HTTP.
+    if binding.auth == GrpcAuthClass::Write
+        && crate::server::route_catalog::reaches_beyond_a_tenant(binding.command_id)
+    {
         match &resolved.identity {
-            None if runtime.auth_store.is_enabled() => {
+            // These work on the files of the server, with the rows of every
+            // tenant.
+            None if runtime.auth_store.is_enabled()
+                && binding.command_id.starts_with("physical.") =>
+            {
                 return Err(Status::unauthenticated("log in first"))
             }
             // Also with OAuth as the only login.
@@ -770,17 +775,7 @@ pub(super) fn principal_can_ack_replication(
     auth_store: &AuthStore,
     principal: &crate::auth::UserId,
 ) -> bool {
-    let resource = ResourceRef::new("cluster", "replication");
-    let outcome = auth_store.simulate(
-        principal,
-        REPLICATION_ACK_ACTION,
-        &resource,
-        crate::auth::store::SimCtx::default(),
-    );
-    matches!(
-        outcome.decision,
-        policies::Decision::Allow { .. } | policies::Decision::AdminBypass
-    )
+    auth_store.may_replicate(principal, REPLICATION_ACK_ACTION)
 }
 
 /// Issue #820: replication capabilities are policy-only. A `DefaultDeny`
@@ -801,19 +796,17 @@ fn authorize_replication_capability(
         .identity
         .clone()
         .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-    let resource = ResourceRef::new("cluster", "replication");
-    let outcome = runtime.auth_store.simulate(
-        &principal,
-        action,
-        &resource,
-        crate::auth::store::SimCtx::default(),
-    );
-    match outcome.decision {
-        policies::Decision::Allow { .. } | policies::Decision::AdminBypass => Ok((principal, role)),
-        _ => Err(Status::permission_denied(format!(
-            "policy: principal '{principal}' is not allowed to perform '{action}'"
-        ))),
+    if principal.tenant.is_some() {
+        return Err(Status::permission_denied(
+            "this reaches beyond one tenant; only a user without a tenant can do it",
+        ));
     }
+    if !runtime.auth_store.may_replicate(&principal, action) {
+        return Err(Status::permission_denied(format!(
+            "policy: principal '{principal}' is not allowed to perform '{action}'"
+        )));
+    }
+    Ok((principal, role))
 }
 
 /// Address of the socket that carried this call.
@@ -854,6 +847,10 @@ fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>
     }))
 }
 
+/// Commands of the class `Write` that change nothing. A policy can give them to
+/// a user with the role `read`.
+const ONLY_READS: [&str; 2] = ["serverless.attach", "ai.embeddings"];
+
 struct GrpcCommandPolicyEngine<'a> {
     auth_store: &'a AuthStore,
     auth: &'a AuthResult,
@@ -874,6 +871,13 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
         let Some(username) = self.username else {
             return default_allow;
         };
+        // A policy gives nothing beyond the role, as over HTTP.
+        if self.class == GrpcAuthClass::Write
+            && !role.can_write()
+            && !ONLY_READS.contains(&command.id)
+        {
+            return false;
+        }
 
         let principal = crate::auth::UserId::from_parts(self.tenant, username);
         let mut resource = ResourceRef::new(
@@ -1344,6 +1348,62 @@ mod tests {
         assert_eq!(
             context.identity,
             Some((crate::auth::UserId::scoped("acme", "alice"), Role::Read))
+        );
+    }
+
+    #[test]
+    fn a_policy_gives_a_reader_no_writing_command() {
+        use crate::auth::store::PrincipalRef;
+        let harness = Harness::new();
+        let store = &harness.grpc.auth_store;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+                )
+                .expect("policy"),
+            )
+            .expect("save policy");
+        for user in ["reader", "writer"] {
+            store
+                .attach_policy(
+                    PrincipalRef::User(crate::auth::UserId::platform(user)),
+                    "all",
+                )
+                .expect("attach");
+        }
+        let mut writing = 0;
+        for rpc in GRPC_COMMAND_BINDINGS {
+            // These two report or compute something and store nothing.
+            let reads = matches!(rpc.rpc, "ServerlessAttach" | "Embeddings");
+            let (reader, writer) = match rpc.auth {
+                GrpcAuthClass::Write if reads => (Outcome::Allow, Outcome::Allow),
+                GrpcAuthClass::Write => (Outcome::Unauthenticated, Outcome::Allow),
+                GrpcAuthClass::Admin => (Outcome::PermissionDenied, Outcome::PermissionDenied),
+                GrpcAuthClass::Open | GrpcAuthClass::Read | GrpcAuthClass::Replication(_) => {
+                    (Outcome::Allow, Outcome::Allow)
+                }
+            };
+            writing += usize::from(reader == Outcome::Unauthenticated);
+            for (principal, expected) in [
+                (Principal::Read, reader),
+                (Principal::Write, writer),
+                (Principal::Admin, Outcome::Allow),
+            ] {
+                // No policy names the replication for the administrator.
+                if matches!(rpc.auth, GrpcAuthClass::Replication(_))
+                    && principal == Principal::Admin
+                {
+                    continue;
+                }
+                let decided = harness.decide(rpc, principal);
+                assert_eq!(decided, expected, "{} as {principal:?}", rpc.rpc);
+            }
+        }
+        assert!(writing >= 48, "{writing}");
+        assert_eq!(
+            harness.decide(binding("AnalyticsJobs"), Principal::Read),
+            Outcome::Allow
         );
     }
 

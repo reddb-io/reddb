@@ -17,7 +17,7 @@ use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
 
-fn any_part(expr: &Expr, test: impl Fn(&Expr) -> bool) -> bool {
+pub(super) fn any_part(expr: &Expr, test: impl Fn(&Expr) -> bool) -> bool {
     let mut found = false;
     visit_expr(expr, &mut |part| found |= test(part));
     found
@@ -39,15 +39,23 @@ pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
-/// Whether `filter` reads other stored values with the rights of the user who
-/// runs the statement. A scan worker does not know who that is.
+/// Whether `filter` reads other stored values, or asks an AI provider, with the
+/// rights of the user who runs the statement. A scan worker does not know who
+/// that is.
 pub(super) fn reads_as_caller(filter: &Filter) -> bool {
     any_expr(filter, &|expr| {
         any_part(expr, |part| {
             matches!(part, Expr::FunctionCall { name, .. }
-                if ["KV", "CONFIG", "__KV_REF", "SEMANTIC_CACHE_GET", "SEMANTIC_CACHE_PUT"]
-                    .iter()
-                    .any(|known| name.eq_ignore_ascii_case(known))
+                if [
+                    "KV",
+                    "CONFIG",
+                    "__KV_REF",
+                    "SEMANTIC_CACHE_GET",
+                    "SEMANTIC_CACHE_PUT",
+                    "EMBED",
+                ]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
                     || super::function_access::is_checked(name))
         })
     })

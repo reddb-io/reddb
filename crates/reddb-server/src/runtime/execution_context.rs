@@ -394,6 +394,26 @@ pub fn clear_current_tenant() {
     CURRENT_TENANT_ID.with(|cell| *cell.borrow_mut() = None);
 }
 
+/// Runs work for another tenant, and then puts back the tenant of the session.
+/// [`current_tenant`] is not that tenant when an override is active.
+pub(crate) struct SessionTenantGuard {
+    outer: Option<String>,
+}
+
+impl SessionTenantGuard {
+    pub(crate) fn install(tenant: Option<String>) -> Self {
+        Self {
+            outer: CURRENT_TENANT_ID.replace(tenant),
+        }
+    }
+}
+
+impl Drop for SessionTenantGuard {
+    fn drop(&mut self) {
+        CURRENT_TENANT_ID.replace(self.outer.take());
+    }
+}
+
 /// Read the current-thread tenant id, applying overrides in priority order:
 ///   1. `WITHIN TENANT '<id>' …` per-statement override (highest)
 ///   2. `SET LOCAL TENANT '<id>'` transaction-local override (consulted
@@ -479,18 +499,23 @@ pub(crate) fn parse_set_local_tenant(query: &str) -> RedDBResult<Option<Option<S
     )))
 }
 
-pub(crate) struct TxLocalTenantGuard;
+/// The tenant of the transaction for one statement. Afterwards the previous one
+/// is active again.
+pub(crate) struct TxLocalTenantGuard {
+    outer: Option<Option<String>>,
+}
 
 impl TxLocalTenantGuard {
     pub fn install(value: Option<Option<String>>) -> Self {
-        TX_LOCAL_TENANT.with(|cell| *cell.borrow_mut() = value);
-        Self
+        Self {
+            outer: TX_LOCAL_TENANT.with(|cell| cell.replace(value)),
+        }
     }
 }
 
 impl Drop for TxLocalTenantGuard {
     fn drop(&mut self) {
-        TX_LOCAL_TENANT.with(|cell| *cell.borrow_mut() = None);
+        TX_LOCAL_TENANT.with(|cell| cell.replace(self.outer.take()));
     }
 }
 
@@ -541,6 +566,26 @@ impl ScopeOverrideGuard {
 impl Drop for ScopeOverrideGuard {
     fn drop(&mut self) {
         pop_scope_override();
+    }
+}
+
+/// Makes `tenant` the tenant of every statement until it is dropped, also in a
+/// transaction or a `WITHIN` that has its own.
+pub(crate) struct ForTenantGuard {
+    _scope: ScopeOverrideGuard,
+    _session: SessionTenantGuard,
+}
+
+impl ForTenantGuard {
+    pub(crate) fn install(tenant: &str) -> Self {
+        let scope = crate::runtime::within_clause::ScopeOverride {
+            tenant: crate::runtime::within_clause::FieldOverride::Set(tenant.to_owned()),
+            ..current_scope_override().unwrap_or_default()
+        };
+        Self {
+            _scope: ScopeOverrideGuard::install(scope),
+            _session: SessionTenantGuard::install(Some(tenant.to_owned())),
+        }
     }
 }
 
@@ -1394,6 +1439,8 @@ struct UniversalSourceContext {
     /// Such a read ran. Its result depends on every collection and on the
     /// caller's grants, so it must not enter the result cache.
     scanned: bool,
+    /// What this statement has already written to the audit log.
+    noted: std::collections::HashSet<String>,
 }
 
 thread_local! {
@@ -1411,6 +1458,7 @@ impl UniversalSourceGuard {
             cell.replace(Some(UniversalSourceContext {
                 runtime: runtime.clone(),
                 scanned: false,
+                noted: Default::default(),
             }))
         });
         Self {
@@ -1454,6 +1502,16 @@ pub(crate) fn statement_runtime() -> Option<super::RedDBRuntime> {
         cell.borrow()
             .as_ref()
             .map(|context| context.runtime.clone())
+    })
+}
+
+/// Whether `note` is new in the current statement, so that a function that runs
+/// for every row is audited once. Always true outside a statement.
+pub(crate) fn first_in_statement(note: String) -> bool {
+    UNIVERSAL_SOURCE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .is_none_or(|context| context.noted.insert(note))
     })
 }
 

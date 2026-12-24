@@ -1307,42 +1307,32 @@ impl RedDBRuntime {
             return false;
         };
         if matches!(entity.kind, EntityKind::Vector { .. }) {
-            // Vector metadata lives beside the entity, not inside VectorData.
-            // Hydrate that namespace before evaluating policy expressions;
-            // the generic entity record contains only dimension and content.
-            let Some(mut record) = super::record_search::runtime_any_record_from_entity_ref(entity)
-            else {
-                return false;
-            };
-            let loaded_metadata;
-            let metadata_ref = match preloaded_metadata {
-                Some(Some(metadata)) => metadata,
-                Some(None) => {
-                    loaded_metadata = crate::storage::Metadata::default();
-                    &loaded_metadata
-                }
+            let loaded;
+            let metadata = match preloaded_metadata {
+                Some(metadata) => metadata,
                 None => {
-                    loaded_metadata = self
-                        .inner
-                        .db
-                        .snapshot()
-                        .store()
-                        .try_get_metadata(collection, entity.id, usize::MAX)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    &loaded_metadata
+                    // Metadata that can't be read is not the same as none.
+                    match self.inner.db.snapshot().store().try_get_metadata(
+                        collection,
+                        entity.id,
+                        usize::MAX,
+                    ) {
+                        Ok(metadata) => loaded = metadata,
+                        Err(_) => return false,
+                    }
+                    loaded.as_ref()
                 }
             };
-            let metadata = crate::application::entity::metadata_to_json(metadata_ref);
-            record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
-            return super::join_filter::evaluate_runtime_filter_with_db(
+            let none = crate::storage::Metadata::default();
+            return super::query_exec::evaluate_vector_filter(
                 Some(&self.inner.db.snapshot()),
-                &record,
+                entity,
+                metadata.unwrap_or(&none),
                 filter,
-                Some(collection),
-                Some(collection),
-            );
+                collection,
+                collection,
+            )
+            .unwrap_or(false);
         }
         super::query_exec::evaluate_entity_filter_with_db(
             Some(&self.inner.db.snapshot()),

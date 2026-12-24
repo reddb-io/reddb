@@ -327,6 +327,26 @@ impl RowData {
         None
     }
 
+    /// Get the field `name`, which is at `index` in the columns of the table.
+    /// A row that was read back from the log can have its own order: then its
+    /// own names decide, not the place.
+    #[inline]
+    pub fn get_field_at(&self, index: Option<usize>, name: &str) -> Option<&Value> {
+        if self.named.is_none() {
+            let value = index
+                .filter(|&index| {
+                    self.schema
+                        .as_ref()
+                        .is_none_or(|names| names.get(index).is_some_and(|own| own == name))
+                })
+                .and_then(|index| self.columns.get(index));
+            if value.is_some() {
+                return value;
+            }
+        }
+        self.get_field(name)
+    }
+
     /// Iterate over all (name, value) pairs — works for both named and columnar.
     pub fn iter_fields(&self) -> Box<dyn Iterator<Item = (&str, &Value)> + '_> {
         if let Some(ref named) = self.named {

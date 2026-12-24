@@ -1841,6 +1841,7 @@ impl UnifiedStore {
             #[cfg(test)]
             test_require_deferred_publication_fence: std::sync::atomic::AtomicBool::new(false),
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
+            open_positions: Default::default(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             replicated_entity_limit: Default::default(),
@@ -2119,6 +2120,7 @@ impl UnifiedStore {
             #[cfg(test)]
             test_require_deferred_publication_fence: std::sync::atomic::AtomicBool::new(false),
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
+            open_positions: Default::default(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             replicated_entity_limit: Default::default(),

@@ -35,13 +35,32 @@ impl RedDBRuntime {
             })?;
 
         let command_filter = match query.where_filter.as_deref() {
-            Some(sql) => Some(parse_backfill_filter(sql)?),
+            Some(text) => Some(super::event_filter::event_filter(
+                &self.db(),
+                &query.collection,
+                text,
+            )?),
             None => None,
         };
-        let subscription_filter = subscription
-            .where_filter
-            .as_deref()
-            .and_then(parse_subscription_filter);
+        // A filter that can't be tested is an error here, never "all rows".
+        let subscription_filter = match subscription.where_filter.as_deref() {
+            Some(text) => Some(super::event_filter::event_filter(
+                &self.db(),
+                &query.collection,
+                text,
+            )?),
+            None => None,
+        };
+        let row_matches = |filter: &Option<Filter>, entity: &UnifiedEntity| match filter {
+            Some(filter) => super::dml_target_scan::DmlTargetScan::new(
+                self,
+                &query.collection,
+                Some(filter),
+                None,
+            )
+            .row_matches(entity),
+            None => Ok(true),
+        };
         let tenant_column = self.tenant_column(&query.collection);
         let rls_filter = if tenant_column.is_none()
             && crate::runtime::impl_core::rls_is_enabled(self, &query.collection)
@@ -75,15 +94,9 @@ impl RedDBRuntime {
         let mut skipped = 0u64;
 
         for entity in entities {
-            if !row_matches_filter(self, &query.collection, &entity, command_filter.as_ref()) {
-                continue;
-            }
-            if !row_matches_filter(
-                self,
-                &query.collection,
-                &entity,
-                subscription_filter.as_ref(),
-            ) {
+            if !row_matches(&command_filter, &entity)?
+                || !row_matches(&subscription_filter, &entity)?
+            {
                 continue;
             }
             if !row_matches_tenant_scope(&query.collection, &entity, tenant_column.as_deref()) {
@@ -130,18 +143,6 @@ impl RedDBRuntime {
             &effective_queue,
         ))
     }
-}
-
-fn parse_backfill_filter(sql: &str) -> RedDBResult<Filter> {
-    reddb_rql::Parser::new(sql)
-        .and_then(|mut parser| parser.parse_filter())
-        .map_err(|err| RedDBError::Query(format!("invalid EVENTS BACKFILL WHERE predicate: {err}")))
-}
-
-fn parse_subscription_filter(sql: &str) -> Option<Filter> {
-    reddb_rql::Parser::new(sql)
-        .ok()
-        .and_then(|mut parser| parser.parse_filter().ok())
 }
 
 fn row_matches_filter(

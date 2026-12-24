@@ -1615,6 +1615,64 @@ pub(super) mod tests {
         }
     }
 
+    /// Differences and conflicts hold rows as they are stored, so they are
+    /// refused to a caller who sees a column masked. Merging still works.
+    #[test]
+    fn past_states_do_not_show_a_masked_column() {
+        let (runtime, _auth) = setup_auth_runtime();
+        crate::runtime::execution_context::set_current_connection_id(8586);
+        let admin = |statement: &str| {
+            as_user("admin", Role::Admin, || runtime.execute_query(statement))
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        };
+        for statement in [
+            "CREATE TABLE people (id INT PRIMARY KEY, note TEXT, email TEXT MASKED WITH EMAIL)",
+            "ALTER TABLE people SET VERSIONED = true",
+            "INSERT INTO people (id, note, email) VALUES (1, 'a', 'alice@example.com')",
+            "CHECKPOINT 'first'",
+            "CREATE TAG 'one'",
+            "CREATE BRANCH 'side'",
+            "CHECKOUT side",
+            "UPDATE people SET note = 'b' WHERE id = 1",
+            "CHECKPOINT 'second'",
+            "CHECKOUT main",
+            "UPDATE people SET note = 'c' WHERE id = 1",
+            "CHECKPOINT 'third'",
+        ] {
+            admin(statement);
+        }
+        // Without a tenant only an administrator reads the merge.
+        let member = |who: &str, sql: &str| {
+            crate::runtime::impl_core::set_current_tenant("a".to_string());
+            let result = as_user(who, Role::Write, || runtime.execute_query(sql));
+            crate::runtime::impl_core::clear_current_tenant();
+            result
+        };
+        let check = |read: &str| {
+            assert!(seen(&admin(read)).contains(RAW), "{read}");
+            let refused = |who: &str| {
+                let error = member(who, read).expect_err(read).to_string();
+                assert!(error.contains("masked"), "{read}: {error}");
+                assert!(!error.contains(RAW), "{read}: {error}");
+            };
+            refused("writer");
+            admin("GRANT UNMASK ON TABLE people TO writer");
+            let result = member("writer", read);
+            assert!(seen(&result.expect(read)).contains(RAW), "{read}");
+            admin("REVOKE UNMASK ON TABLE people FROM writer");
+            refused("writer");
+        };
+        check("SELECT * FROM red.diff('one', 'side')");
+
+        as_user("writer", Role::Write, || {
+            runtime.execute_query("MERGE side")
+        })
+        .expect("a merge shows no values");
+        member("writer", "SELECT * FROM red.status").expect("the number of conflicts");
+        check("SELECT * FROM red.conflicts");
+        crate::runtime::execution_context::clear_current_connection_id();
+    }
+
     /// `rtenant` and `tenant` repeat the tenant field of a row, so its mask
     /// applies to them, and a condition on them does not test the real value.
     #[test]

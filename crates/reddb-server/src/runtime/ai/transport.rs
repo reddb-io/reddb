@@ -196,6 +196,7 @@ impl AiTransport {
             .max_idle_connections_per_host(config.pool_size)
             .timeout_global(Some(config.timeout))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         Self {
