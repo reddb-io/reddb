@@ -193,8 +193,8 @@ ALTER TABLE users ADD COLUMN phone Phone
 -- them: see "Known Issues" in reference/limitations.md
 ALTER TABLE users DROP COLUMN phone
 
--- Rename a column. Existing rows keep their values under the old name and
--- show NULL under the new one: see "Known Issues" in reference/limitations.md
+-- Rename a column, also in the existing rows. Refused while an index, a row
+-- policy or another setting uses the column: see "Rename a column" below
 ALTER TABLE users RENAME COLUMN name TO full_name
 
 -- Toggle append-only mode
@@ -208,6 +208,31 @@ ALTER TABLE events SET APPEND_ONLY = false
 ALTER TABLE users SET VERSIONED = true
 ALTER TABLE sessions SET VERSIONED = false
 ```
+
+### Rename a column
+
+`RENAME COLUMN` changes the declaration and every stored row in one step. While
+it runs, nobody can write to the table. It is refused, and changes nothing, when
+
+- the column does not exist, or the new name is taken. A rename that was already
+  done answers `ok` and changes nothing, so a script can run twice;
+- a unique index, a row policy, the tenancy of the table or another setting of
+  the table uses the column. Remove that first, for example with `DROP INDEX`,
+  and create it again after the rename.
+
+If a row has a value in the column, the rename is also refused when
+
+- the rows still hold values under the new name, because a column with that name
+  was dropped before;
+- any other index uses the column;
+- the statement contains other changes;
+- a transaction has changed rows of the table and is still open;
+- the table is append-only, versioned, a hypertable or has a context index, or
+  the collection is not a table. Use the steps in
+  [Rename a column safely](../migrations/cookbook.md#rename-a-column-safely).
+
+A view that names the old column shows `NULL` for it. The answer of the statement
+names those views: create them again.
 
 ## Via HTTP
 

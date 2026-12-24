@@ -1378,11 +1378,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   If you already have such a column, write `COALESCE(c1, '') = 'x'` in the
   condition, and `COALESCE(c1, '') = ''` instead of `c1 IS NULL`.
 - **After `ALTER TABLE ... RENAME COLUMN`, the existing rows show `NULL` under the
-  new name** (measured in v1.62.23). The values are not lost: the rows keep them
-  under the old name, also after an `UPDATE`, a restart or `red compact`. To
-  rename a column, use the steps in
-  [Rename a column safely](../migrations/cookbook.md#rename-a-column-safely)
-  instead. If you already renamed `a` to `b`, copy the values:
+  new name** in versions up to v1.62.24. Later versions rename the column in the
+  rows too, but don't repair a rename that an older version made. The values are
+  not lost: the rows keep them under the old name, also after an `UPDATE`, a
+  restart or `red compact`. If you renamed `a` to `b` in an older version, copy
+  the values:
   `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
   whose `b` was set to `NULL` after the rename.
 - **`ALTER TABLE ... DROP COLUMN` does not remove the values** (measured in

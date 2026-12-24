@@ -2341,6 +2341,7 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+mod rename_column;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
 pub(crate) use red_schema::render_filter_for_catalog;

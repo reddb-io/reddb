@@ -962,7 +962,7 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
         ("as_int", "", "ADD COLUMN contact INT"),
         ("as_text", "", "ADD COLUMN contact TEXT"),
         ("as_decimal", "", "ADD COLUMN contact DECIMAL"),
-        ("renamed", "", "RENAME COLUMN other TO contact"),
+        ("renamed", "", ""),
         ("dropped", "", ""),
         ("strict_int", " STRICT", "ADD COLUMN contact INT"),
         ("strict_dropped", " STRICT", ""),
@@ -1019,7 +1019,7 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
                 }
             }
             let sql = format!("SELECT n, other FROM {table}");
-            if table != "renamed" && run(runtime, "any", &sql) != Ok(1) {
+            if run(runtime, "any", &sql) != Ok(1) {
                 wrong.push(format!("{when}: {sql} does not work"));
             }
         }
@@ -1035,6 +1035,12 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
     for sql in &setup {
         runtime.execute_query(sql).expect(sql);
     }
+    // The rows still hold a `contact`, so another column cannot take the name.
+    let error = runtime
+        .execute_query("ALTER TABLE renamed RENAME COLUMN other TO contact")
+        .expect_err("the name is not free")
+        .to_string();
+    assert!(error.contains("still hold values"), "{error}");
     runtime.set_auth_store(policy());
     check(&runtime, "at once");
     runtime.checkpoint().expect("checkpoint");

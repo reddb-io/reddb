@@ -1278,8 +1278,8 @@ impl RedDBRuntime {
 
     /// Execute ALTER TABLE
     ///
-    /// ADD COLUMN with a default backfills the new field. ALTER operations
-    /// without a backfill update the table's metadata.
+    /// ADD COLUMN with a default backfills the new field, and RENAME COLUMN
+    /// renames it in the rows. Other operations update only the metadata.
     pub fn execute_alter_table(
         &self,
         raw_query: &str,
@@ -1370,7 +1370,7 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(&query.name)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
-        // This ALTER path changes only metadata. Existing rows keep their field
+        // Most changes are only metadata. Existing rows keep their field
         // layout, so adding a shadowing column would expose envelope values and
         // dropping one would continue exposing the old application values.
         if manager.count() != 0
@@ -1394,6 +1394,7 @@ impl RedDBRuntime {
 
         let mut messages = Vec::new();
         let existing_contract = self.inner.db.snapshot().collection_contract(&query.name);
+        let renames = self.check_renamed_columns(query, existing_contract.as_ref())?;
         let mut proposed_contract = existing_contract
             .clone()
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
@@ -1442,7 +1443,18 @@ impl RedDBRuntime {
                 &added_defaults,
                 super::sql_transaction_timestamp_ms(),
             )?;
-            Some(self.sql_added_column_backfill(&query.name, &manager, &defaults)?)
+            Some(self.sql_changed_rows(&query.name, &manager, |_, fields| {
+                for (name, value) in &defaults {
+                    fields.entry(name.clone()).or_insert_with(|| value.clone());
+                }
+                Ok(())
+            })?)
+        } else if self.rename_changes_rows(query, &renames, &proposed_contract, &manager)? {
+            Some(
+                self.sql_changed_rows(&query.name, &manager, |live, fields| {
+                    rename_column::rename_fields(&query.name, &renames, live, fields)
+                })?,
+            )
         } else {
             None
         };
@@ -1550,7 +1562,11 @@ impl RedDBRuntime {
                     messages.push(format!("column '{}' dropped", name));
                 }
                 AlterOperation::RenameColumn { from, to } => {
-                    messages.push(format!("column '{}' renamed to '{}'", from, to));
+                    messages.push(if renames.contains(&(from.as_str(), to.as_str())) {
+                        format!("column '{from}' renamed to '{to}'")
+                    } else {
+                        format!("column '{to}' already has its new name")
+                    });
                 }
                 AlterOperation::SetDescription { column, .. } => {
                     messages.push(match column {
@@ -1991,11 +2007,15 @@ impl RedDBRuntime {
         );
         self.schema_vocabulary_sync_descriptions(&query.name);
 
-        let message = if messages.is_empty() {
+        let mut message = if messages.is_empty() {
             format!("table '{}' altered (no operations)", query.name)
         } else {
             format!("table '{}' altered: {}", query.name, messages.join(", "))
         };
+        let left = self.left_with_old_name(&query.name, &renames);
+        if !left.is_empty() {
+            message.push_str(&format!("; create again: {}", left.join(", ")));
+        }
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
@@ -2004,18 +2024,20 @@ impl RedDBRuntime {
         ))
     }
 
-    fn sql_added_column_backfill(
+    /// The stored rows of `table` after `change`, which gets the fields of each
+    /// one and whether it is still live.
+    fn sql_changed_rows(
         &self,
         table: &str,
         manager: &crate::storage::unified::SegmentManager,
-        defaults: &[(String, Value)],
+        change: impl Fn(bool, &mut HashMap<String, Value>) -> RedDBResult<()>,
     ) -> RedDBResult<crate::storage::unified::store::RowPublication> {
         use crate::storage::unified::store::RowPublication;
         use crate::storage::unified::EntityData;
 
         if UnifiedStore::deferred_store_wal_capture_active() {
             return Err(RedDBError::InvalidOperation(
-                "cannot backfill a SQL column inside an active store publication".into(),
+                "cannot change a SQL column inside an active store publication".into(),
             ));
         }
         let snapshots = self.snapshot_manager();
@@ -2033,7 +2055,7 @@ impl RedDBRuntime {
                 return false;
             }
             if let Err(error) = materialization_limit::check(
-                "ALTER TABLE column default backfill",
+                "ALTER TABLE on the stored rows",
                 entities.len().saturating_add(1),
                 max_rows,
             ) {
@@ -2051,6 +2073,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         let mut rows = RowPublication::default();
         for mut entity in entities {
+            let live = entity.xmax == 0 || snapshots.is_aborted(entity.xmax);
             let EntityData::Row(row) = &mut entity.data else {
                 return Err(RedDBError::Query(format!(
                     "'{table}' contains non-table rows"
@@ -2060,9 +2083,7 @@ impl RedDBRuntime {
                 .iter_fields()
                 .map(|(name, value)| (name.to_owned(), value.clone()))
                 .collect();
-            for (name, value) in defaults {
-                fields.entry(name.clone()).or_insert_with(|| value.clone());
-            }
+            change(live, &mut fields)?;
             row.columns.clear();
             row.schema = None;
             row.named = Some(Box::new(fields));
@@ -3756,6 +3777,12 @@ fn apply_alter_operations_to_contract(
                         }
                     }
                     for constraint in &mut table_def.constraints {
+                        // The names that the declaration of a column gives.
+                        for kind in ["pk", "uniq", "not_null"] {
+                            if constraint.name == format!("{kind}_{from}") {
+                                constraint.name = format!("{kind}_{to}");
+                            }
+                        }
                         for column in &mut constraint.columns {
                             if *column == *from {
                                 *column = to.clone();
