@@ -1155,10 +1155,23 @@ impl ServerlessWalArchive {
         }
     }
 
+    /// The backup at a stop, made or refused, adds an entry to the event log in
+    /// the database after the flush. Without it in the archive, the stop would
+    /// not be clean.
+    pub(crate) fn archive_last_writes(&self, runtime: &RedDBRuntime) {
+        if let Err(err) = self.archive_tick(runtime, true) {
+            tracing::warn!(
+                target: "reddb::serverless::archive",
+                error = %err,
+                "could not archive the last writes of the stop"
+            );
+        }
+    }
+
     /// Tell the data folder that the bucket holds everything in it. Without
     /// this note the next start uploads the whole database again.
     pub(crate) fn note_clean_stop(&self, runtime: &RedDBRuntime) {
-        // After the flush the server itself can still have written something.
+        // Between that and now the server itself can have written something.
         if runtime.db().store().capture_wal_archive_frames().is_err() || self.out_of_wal_pending() {
             return;
         }

@@ -538,6 +538,9 @@ impl RedDBRuntime {
             // Once the lease has ended, a successor can have started before the
             // last segments arrived.
             let still_held = lease.is_held();
+            if let Some(archive) = self.serverless_wal_archive().filter(|_| still_held) {
+                archive.archive_last_writes(self);
+            }
             let _ = lease.release();
             match self.serverless_wal_archive() {
                 Some(archive) if still_held => archive.note_clean_stop(self),

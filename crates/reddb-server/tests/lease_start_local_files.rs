@@ -342,7 +342,8 @@ fn lease_start_child() -> ExitCode {
             }
             "checkpoint" => runtime.checkpoint().expect("publish"),
             "stop" => {
-                runtime.graceful_shutdown(false).expect("clean stop");
+                // The server tries to make a backup too, unless told otherwise.
+                runtime.graceful_shutdown(true).expect("clean stop");
             }
             "kill" => {}
             // Stay open until the test allows the end.
