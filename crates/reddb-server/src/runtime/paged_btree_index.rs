@@ -7380,6 +7380,13 @@ mod tests {
                 ids(db, "SELECT id FROM ordered_rows WHERE label LIKE 'é%' ORDER BY id LIMIT 1 OFFSET 1"),
                 [33]
             );
+            assert_eq!(
+                ids(
+                    db,
+                    r#"SELECT id FROM ordered_rows WHERE label COLLATE "C" LIKE 'é%' ORDER BY id"#
+                ),
+                [32, 33, 37]
+            );
         };
         check(&runtime);
         runtime.flush().expect("checkpoint");
