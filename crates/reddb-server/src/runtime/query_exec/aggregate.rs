@@ -1422,7 +1422,14 @@ fn aggregate_rows(
                                     snapshot.as_ref(),
                                     usize::MAX,
                                     true,
-                                    !initial_sensitive_query && !table_masked && super::document_scan::borrowed_doc_scan_enabled(),
+                                    // With GROUP BY the borrowed scan has declined already.
+                                    !initial_sensitive_query
+                                        && !table_masked
+                                        && !has_group_by
+                                        && aggregate_filters.iter().all(Option::is_none)
+                                        && super::document_scan::can_use_borrowed_document_scan(
+                                            db, &manager, query, table_name,
+                                        ),
                                     observed.as_mut(),
                                     visit,
                                 )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
