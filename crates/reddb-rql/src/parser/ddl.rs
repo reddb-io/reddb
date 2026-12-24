@@ -2961,7 +2961,7 @@ mod tests {
                 assert_eq!(name, "pii");
                 assert_eq!(descriptor.target_queue, "audit_events");
                 assert_eq!(descriptor.redact_fields, vec!["payload.ssn", "*.secret"]);
-                assert_eq!(descriptor.where_filter.as_deref(), Some("LEVEL = 'warn'"));
+                assert_eq!(descriptor.where_filter.as_deref(), Some("level = 'warn'"));
             }
             other => panic!("expected AddSubscription, got {other:?}"),
         }
