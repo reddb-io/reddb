@@ -8681,6 +8681,351 @@ mod parallel_group_by_tests {
         assert!(stats.hits > stats.fallbacks, "{stats:?}");
     }
 
+    const ALL_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+         WHERE amount >= -1000000 GROUP BY grp";
+    const LARGE_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+         WHERE amount >= 30 GROUP BY grp";
+
+    fn run_sql(rt: &RedDBRuntime, sql: &str) -> u64 {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .affected_rows
+    }
+
+    /// `COUNT(*)` and `SUM(amount)` over all groups of the answer.
+    fn count_and_sum(rt: &RedDBRuntime, sql: &str) -> (i64, i64) {
+        let answer = rt
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let mut totals = (0, 0);
+        for record in &answer.result.records {
+            let number = |name: &str| match record.get(name) {
+                Some(Value::Integer(number) | Value::BigInt(number)) => *number,
+                Some(Value::UnsignedInteger(number)) => *number as i64,
+                Some(Value::Float(number)) => *number as i64,
+                other => panic!("{name}: {other:?}"),
+            };
+            totals.0 += number("cnt");
+            totals.1 += number("total");
+        }
+        totals
+    }
+
+    /// Runs `work` on its own thread and connection.
+    fn on_connection<T: Send + 'static>(
+        connection: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || {
+            crate::runtime::mvcc::set_current_connection_id(connection);
+            let result = work();
+            crate::runtime::mvcc::clear_current_connection_id();
+            result
+        })
+    }
+
+    /// A change that comes while a query repairs the cache is hidden from that
+    /// query, and the next one shows it.
+    #[test]
+    fn a_change_during_a_repair_shows_in_the_next_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("change-during-repair.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 12_000);
+        run_sql(&rt, "UPDATE sales SET amount = 1000 WHERE id IN (1, 2, 14)");
+        rt.checkpoint().unwrap();
+        let cache = || rt.inner.memory_accounting.elastic_sql_projections();
+        for _ in 0..3 {
+            count_and_sum(&rt, ALL_AMOUNTS);
+        }
+        let (rows, mut sum) = count_and_sum(&rt, ALL_AMOUNTS);
+        assert!(cache().stats().hits > 0, "{:?}", cache().stats());
+
+        // The statements of another connection, and what they add to the sum.
+        let changes: [(&'static [&'static str], i64); 6] = [
+            (&["UPDATE sales SET amount = 2000 WHERE id = 1"], 1_000),
+            (
+                &[
+                    "UPDATE sales SET amount = 5000 WHERE id = 1",
+                    "VACUUM sales",
+                ],
+                3_000,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "UPDATE sales SET amount = 9000 WHERE id = 1",
+                    "ROLLBACK",
+                ],
+                0,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "DELETE FROM sales WHERE id = 1",
+                    "INSERT INTO sales (id, grp, amount, other, name) VALUES (20001, 1, 4000, 1, 'n1')",
+                    "COMMIT",
+                ],
+                -1_000,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "UPDATE sales SET amount = amount - 500 WHERE id = 20001",
+                    "UPDATE sales SET amount = amount + 500 WHERE id = 2",
+                    "COMMIT",
+                ],
+                0,
+            ),
+            // NULL leaves the range of the condition.
+            (&["UPDATE sales SET amount = NULL WHERE id = 14"], -1_000),
+        ];
+        for (turn, (statements, difference)) in changes.into_iter().enumerate() {
+            // Something to repair.
+            run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
+            sum += 1;
+            let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (other, done) = (rt.clone(), std::sync::Arc::clone(&changed));
+            cache().test_hooks.set_change_after_cut(move || {
+                let (finished, is_finished) = std::sync::mpsc::channel();
+                let writer = on_connection(73_400, move || {
+                    for sql in statements {
+                        run_sql(&other, sql);
+                    }
+                    let _ = finished.send(());
+                });
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    is_finished.recv_timeout(std::time::Duration::from_secs(60))
+                {
+                    panic!("{statements:?} waits for the reader");
+                }
+                writer.join().expect("the other connection");
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let during = count_and_sum(&rt, ALL_AMOUNTS);
+            assert!(
+                changed.load(std::sync::atomic::Ordering::SeqCst),
+                "turn {turn}: no repair, {:?}",
+                cache().stats()
+            );
+            assert_eq!(during, (rows, sum), "turn {turn}: the query beside it");
+            sum += difference;
+            let left = i64::from(turn == 5);
+            for _ in 0..2 {
+                assert_eq!(
+                    count_and_sum(&rt, ALL_AMOUNTS),
+                    (rows - left, sum),
+                    "turn {turn}: the next query"
+                );
+            }
+        }
+
+        // The test can fail: a query that does not wait for the change list
+        // gives the old sum.
+        run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
+        let ignore = |on| {
+            cache()
+                .test_hooks
+                .ignore_changes
+                .store(on, std::sync::atomic::Ordering::SeqCst)
+        };
+        ignore(true);
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum));
+        ignore(false);
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum + 1));
+    }
+
+    /// Readers beside writers that never change the count or the sum of a
+    /// committed state, with new segments, `VACUUM` and checkpoints between.
+    #[test]
+    fn the_cache_shows_whole_transactions_beside_writers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache-beside-writers.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 12_000);
+        // Pairs of the same group: one of the two always has 100, the other 0.
+        run_sql(&rt, "UPDATE sales SET grp = 1, amount = 100 WHERE id < 100");
+        run_sql(
+            &rt,
+            "UPDATE sales SET grp = 1, amount = 0 WHERE id BETWEEN 100 AND 199",
+        );
+        rt.checkpoint().unwrap();
+        // Rows that are only in memory.
+        for start in (12_000..14_000).step_by(500) {
+            let values: Vec<String> = (start..start + 500)
+                .map(|id| format!("({id}, {}, 50, 1, 'n1')", id % 13))
+                .collect();
+            run_sql(
+                &rt,
+                &format!(
+                    "INSERT INTO sales (id, grp, amount, other, name) VALUES {}",
+                    values.join(",")
+                ),
+            );
+        }
+        let table = rt.db().store().get_collection("sales").expect("sales");
+        table.force_seal().expect("seal");
+        for sql in [ALL_AMOUNTS, LARGE_AMOUNTS] {
+            for _ in 0..3 {
+                count_and_sum(&rt, sql);
+            }
+        }
+        let all = count_and_sum(&rt, ALL_AMOUNTS);
+        let large = count_and_sum(&rt, LARGE_AMOUNTS);
+        let before = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(before.hits > 0, "{before:?}");
+
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let conflicts = std::sync::Arc::new(AtomicU64::new(0));
+        // Repeats a transaction until the end and tells it which turn it is and
+        // whether the last one was stored. Returns how many were.
+        let transactions =
+            |connection: u64, statements: fn(u64) -> Vec<String>, end: &'static str| {
+                let (rt, stop, conflicts) = (rt.clone(), stop.clone(), conflicts.clone());
+                on_connection(connection, move || {
+                    let mut stored = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        run_sql(&rt, "BEGIN");
+                        let written = statements(stored)
+                            .iter()
+                            .try_for_each(|sql| rt.execute_query(sql).map(|_| ()))
+                            .and_then(|()| rt.execute_query(end).map(|_| ()));
+                        match written {
+                            Ok(()) => stored += 1,
+                            Err(error) => {
+                                assert!(error.to_string().contains("conflict"), "{error}");
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                                let _ = rt.execute_query("ROLLBACK");
+                            }
+                        }
+                    }
+                    stored
+                })
+            };
+        let writers = [
+            // Moves the 100 of a pair to the other row, and later back.
+            transactions(
+                73_501,
+                |turn| {
+                    let pair = turn % 100;
+                    let (from, to) = if turn / 100 % 2 == 0 {
+                        (pair, pair + 100)
+                    } else {
+                        (pair + 100, pair)
+                    };
+                    vec![
+                        format!("UPDATE sales SET amount = 0 WHERE id = {from}"),
+                        format!("UPDATE sales SET amount = 100 WHERE id = {to}"),
+                    ]
+                },
+                "COMMIT",
+            ),
+            transactions(
+                73_502,
+                |turn| {
+                    let first = 200 + turn * 4 % 400;
+                    vec![
+                        format!(
+                            "UPDATE sales SET amount = 1000 WHERE id BETWEEN {first} AND {}",
+                            first + 3
+                        ),
+                        format!("DELETE FROM sales WHERE id = {}", first + 1),
+                    ]
+                },
+                "ROLLBACK",
+            ),
+            // Replaces a row with a new one of the same amount and group.
+            transactions(
+                73_503,
+                |turn| {
+                    let old = 12_000 + turn;
+                    vec![
+                        format!("DELETE FROM sales WHERE id = {old}"),
+                        format!(
+                            "INSERT INTO sales (id, grp, amount, other, name) \
+                             VALUES ({}, 1, 50, 1, 'n1')",
+                            old + 2_000
+                        ),
+                    ]
+                },
+                "COMMIT",
+            ),
+        ];
+        let maintenance = {
+            let (rt, stop) = (rt.clone(), stop.clone());
+            on_connection(73_510, move || {
+                let mut turn = 0;
+                while !stop.load(Ordering::Acquire) {
+                    turn += 1;
+                    rt.db()
+                        .store()
+                        .get_collection("sales")
+                        .expect("sales")
+                        .force_seal()
+                        .expect("seal");
+                    if turn % 5 == 0 {
+                        run_sql(&rt, "VACUUM sales");
+                    }
+                    if turn % 50 == 0 {
+                        rt.checkpoint().unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let ends = Instant::now() + Duration::from_secs(5);
+        let readers: Vec<_> = (0..3)
+            .map(|reader| {
+                let rt = rt.clone();
+                on_connection(73_520 + reader, move || {
+                    let mut reads = 0;
+                    let mut check = |place: &str| {
+                        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), all, "{place}: all");
+                        assert_eq!(count_and_sum(&rt, LARGE_AMOUNTS), large, "{place}: large");
+                        reads += 2;
+                    };
+                    while Instant::now() < ends {
+                        if reader > 0 {
+                            check("outside a transaction");
+                            continue;
+                        }
+                        run_sql(&rt, "BEGIN");
+                        check("first in a transaction");
+                        std::thread::sleep(Duration::from_millis(60));
+                        check("again in a transaction");
+                        run_sql(&rt, "COMMIT");
+                    }
+                    reads
+                })
+            })
+            .collect();
+        let reads: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+        stop.store(true, Ordering::Release);
+        let stored: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+        maintenance.join().expect("maintenance");
+        let after = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        println!(
+            "reads {reads:?}, transactions {stored:?}, conflicts {}, {after:?}",
+            conflicts.load(Ordering::Relaxed)
+        );
+        for reader in reads {
+            assert!(reader.expect("reader") > 0);
+        }
+        for writer in stored {
+            assert!(writer.expect("writer") > 0);
+        }
+        assert!(after.hits > before.hits, "{after:?}");
+        assert!(
+            after.checked_snapshot_scans > before.checked_snapshot_scans,
+            "no reader met a change: {after:?}"
+        );
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), all, "at the end");
+        assert_eq!(count_and_sum(&rt, LARGE_AMOUNTS), large, "at the end");
+    }
+
     #[test]
     fn b71a_backed_checkpoint_reopen_and_elastic_projection_limit_offset_parity() {
         let dir = tempfile::tempdir().expect("tempdir");

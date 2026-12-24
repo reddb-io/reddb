@@ -1328,6 +1328,8 @@ pub struct ProjectedGroupRow<'a> {
     pub agg_values: [Option<f64>; MAX_PROJECTED_AGG_SLOTS],
     /// Bit per slot of `exact_slots` that is stored as a float.
     pub float_slots: u8,
+    /// Bit per slot of `exact_slots` that is stored as a `BIGINT`.
+    pub bigint_slots: u8,
 }
 
 /// Result of attempting zero-allocation group-aggregate projection on a single
@@ -1511,6 +1513,7 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     let exact = spec.exact_slots;
     let typed = compared | exact;
     let mut float_slots = 0u8;
+    let mut bigint_slots = 0u8;
 
     macro_rules! project_column {
         ($is_group:expr, $agg_mask:expr, $is_mod:expr) => {{
@@ -1542,6 +1545,9 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                 {
                     return Ok(ProjectedRowOutcome::NeedFullDecode);
                 }
+                if matches!(gv, BorrowedGroupValue::BigInt(_)) {
+                    bigint_slots |= $agg_mask;
+                }
                 let f = borrowed_group_value_to_agg_f64(gv);
                 group_val = Some(gv);
                 for slot in 0..agg_count {
@@ -1559,12 +1565,15 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                 group_val = Some(gv);
             } else if $agg_mask & typed != 0 {
                 use reddb_file::native_value::BorrowedNumber;
-                let f = match reader
+                let number = reader
                     .read_number()
-                    .map_err(super::metadata_codec::decode_error)?
-                {
+                    .map_err(super::metadata_codec::decode_error)?;
+                if matches!(number, BorrowedNumber::BigInt(_)) {
+                    bigint_slots |= $agg_mask;
+                }
+                let f = match number {
                     BorrowedNumber::Null => None,
-                    BorrowedNumber::Int(n)
+                    BorrowedNumber::Int(n) | BorrowedNumber::BigInt(n)
                         if $agg_mask & exact == 0 || n.unsigned_abs() < EXACT_F64_INTEGERS =>
                     {
                         Some(n as f64)
@@ -1737,6 +1746,7 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         group_value,
         agg_values: agg_vals,
         float_slots,
+        bigint_slots,
     }))
 }
 

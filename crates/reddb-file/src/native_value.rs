@@ -179,6 +179,7 @@ pub enum BorrowedGroupValue<'a> {
 pub enum BorrowedNumber {
     Null,
     Int(i64),
+    BigInt(i64),
     Float(f64),
     /// Anything else, including unsigned integers and decimals.
     Other,
@@ -360,11 +361,17 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         let tag = self.byte()?;
         match tag {
             0 => Ok(BorrowedNumber::Null),
-            2 | 43 => Ok(BorrowedNumber::Int(i64::from_le_bytes(self.fixed()?))),
+            2 => Ok(BorrowedNumber::Int(i64::from_le_bytes(self.fixed()?))),
+            43 => Ok(BorrowedNumber::BigInt(i64::from_le_bytes(self.fixed()?))),
             4 => Ok(BorrowedNumber::Float(f64::from_le_bytes(self.fixed()?))),
             0xd9 | 0xda => {
                 let n = self.variable_u64()?;
-                Ok(BorrowedNumber::Int(((n >> 1) as i64) ^ -((n & 1) as i64)))
+                let n = ((n >> 1) as i64) ^ -((n & 1) as i64);
+                Ok(if tag == 0xd9 {
+                    BorrowedNumber::BigInt(n)
+                } else {
+                    BorrowedNumber::Int(n)
+                })
             }
             other => {
                 self.skip_value_after_tag(other)?;
