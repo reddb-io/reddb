@@ -1,144 +1,185 @@
-//! `red health`: does the server behind a port still answer? A port accepts
-//! connections even when the server hangs, so the check asks a question.
+//! Ask the server a question. A listening socket can accept connections
+//! even when the server is no longer processing requests.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-/// Docker gives its check 3 seconds in our image.
+// Docker gives its check three seconds, including process startup.
 const LIMIT: Duration = Duration::from_secs(2);
 const LIVE: &str = "/health/live";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthCheck {
-    /// `GET /health/live`.
     Http,
-    /// `GET /health/ready`: also unhealthy while the server starts, or while
-    /// it can't serve requests for another reason.
     HttpReady,
-    /// The gRPC call `Health`.
     Grpc,
-    /// A port of any kind, also RedWire or PostgreSQL. One that doesn't speak
-    /// HTTP answers the question by refusing it.
+    /// No protocol specified. RedWire and PostgreSQL can reject an HTTP request
+    /// by closing the connection without sending any bytes back.
     AnyPort,
 }
 
-/// `Err` says why the server counts as unhealthy.
+/// Bound name lookup, connection, handshake and response by one deadline.
 pub fn check_health(target: &str, check: HealthCheck) -> Result<(), String> {
-    match check {
-        HealthCheck::Http => ask_http(target, LIVE, LIMIT, false),
-        HealthCheck::HttpReady => ask_http(target, "/health/ready", LIMIT, false),
-        HealthCheck::AnyPort => ask_http(target, LIVE, LIMIT, true),
-        // A server that is still starting, or whose port wants TLS, can't
-        // answer the call, but it answers the plain question.
-        HealthCheck::Grpc => {
-            ask_grpc(target, LIMIT / 2).or_else(|_| ask_http(target, LIVE, LIMIT / 2, false))
-        }
-    }
-}
-
-fn ask_http(target: &str, path: &str, limit: Duration, may_close: bool) -> Result<(), String> {
-    let deadline = Instant::now() + limit;
-    let addresses = target
-        .to_socket_addrs()
-        .map_err(|error| format!("unknown address: {error}"))?;
-    let mut last = "unknown address".to_string();
-    for address in addresses {
-        let answer = TcpStream::connect_timeout(&address, left(deadline))
-            .map_err(|error| format!("no connection: {error}"))
-            .and_then(|stream| ask_http_on(stream, target, path, deadline, may_close));
-        match answer {
-            Ok(()) => return Ok(()),
-            Err(reason) => last = reason,
-        }
-    }
-    Err(last)
-}
-
-/// Zero isn't allowed as a time limit.
-fn left(deadline: Instant) -> Duration {
-    deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1))
-}
-
-fn ask_http_on(
-    mut stream: TcpStream,
-    target: &str,
-    path: &str,
-    deadline: Instant,
-    may_close: bool,
-) -> Result<(), String> {
-    let question = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
-    let closed = || {
-        may_close
-            .then_some(())
-            .ok_or_else(|| "it closed the connection without an answer".to_string())
-    };
-    let _ = stream.set_write_timeout(Some(left(deadline)));
-    if stream.write_all(question.as_bytes()).is_err() {
-        return closed();
-    }
-    // `HTTP/1.1 200`
-    let mut start = [0u8; 12];
-    let mut filled = 0;
-    while filled < start.len() {
-        let _ = stream.set_read_timeout(Some(left(deadline)));
-        match stream.read(&mut start[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(format!("no answer within {} s", LIMIT.as_secs()));
-            }
-            Err(_) => break,
-        }
-        if !b"HTTP/1.".starts_with(&start[..filled.min(7)]) {
-            // Another protocol, such as TLS. The server reacts.
-            return Ok(());
-        }
-    }
-    if filled == 0 {
-        return closed();
-    }
-    let status = std::str::from_utf8(&start[9..]).unwrap_or_default();
-    if status.starts_with('5') || filled < start.len() {
-        return Err(format!("it answered {}", status.trim_matches('\0')));
-    }
-    Ok(())
-}
-
-fn ask_grpc(target: &str, limit: Duration) -> Result<(), String> {
-    use crate::grpc::proto::{red_db_client::RedDbClient, Empty};
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let call = async {
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{target}"))
-            .map_err(|error| error.to_string())?
-            .connect()
-            .await
-            .map_err(|error| error.to_string())?;
-        match RedDbClient::new(channel).health(Empty {}).await {
-            Ok(_) => Ok(()),
-            // An error of the connection has a source, one that the server
-            // sent has none. A witness, for example, doesn't know the call.
-            Err(status) if std::error::Error::source(&status).is_none() => Ok(()),
-            Err(status) => Err(status.to_string()),
-        }
-    };
-    let answer = runtime.block_on(async { tokio::time::timeout(limit, call).await });
-    // Looking up a name may still occupy a thread of the runtime.
+    let answer =
+        runtime.block_on(async { tokio::time::timeout(LIMIT, probe(target, check)).await });
+    // Name resolution may still be using a worker.
     runtime.shutdown_background();
-    answer.unwrap_or_else(|_| Err("no answer".to_string()))
+    answer.unwrap_or_else(|_| Err(format!("no answer within {} s", LIMIT.as_secs())))
+}
+
+async fn probe(target: &str, check: HealthCheck) -> Result<(), String> {
+    if check == HealthCheck::Grpc {
+        // Before the database opens, the gRPC listener only answers the
+        // startup liveness request. Reserve time for that response.
+        if let Ok(Ok(())) = tokio::time::timeout(LIMIT / 2, ask_grpc(target, false)).await {
+            return Ok(());
+        }
+    }
+    let mut stream = connect(target).await?;
+    let path = if check == HealthCheck::HttpReady {
+        "/health/ready"
+    } else {
+        LIVE
+    };
+    let question = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+    let question = question.as_bytes();
+    let mut first = [0u8; 1];
+    let heard = async {
+        stream.write_all(question).await?;
+        stream.read_exact(&mut first).await
+    }
+    .await;
+    if let Err(error) = heard {
+        return if check == HealthCheck::AnyPort
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+            Ok(())
+        } else {
+            Err(format!("no answer: {error}"))
+        };
+    }
+    if first == [0x15] && check != HealthCheck::AnyPort {
+        // A TLS alert is not a health response. Retry the actual request over TLS.
+        if check == HealthCheck::Grpc {
+            return ask_grpc(target, true).await;
+        }
+        return ask_https(target, question).await;
+    }
+    if check == HealthCheck::AnyPort && first != [b'H'] {
+        return Ok(());
+    }
+    let mut response = first.as_slice().chain(stream);
+    if check == HealthCheck::Grpc {
+        let expected = super::starting_port::ANSWER;
+        let mut answer = vec![0; expected.len()];
+        response
+            .read_exact(&mut answer)
+            .await
+            .map_err(|e| format!("no startup answer: {e}"))?;
+        if answer != expected {
+            return Err("expected a gRPC health reply".into());
+        }
+        return Ok(());
+    }
+    read_status(response).await
+}
+
+async fn connect(target: &str) -> Result<TcpStream, String> {
+    TcpStream::connect(target)
+        .await
+        .map_err(|e| format!("no connection: {e}"))
+}
+
+async fn read_status(mut response: impl AsyncRead + Unpin) -> Result<(), String> {
+    let mut start = [0u8; 13];
+    response
+        .read_exact(&mut start)
+        .await
+        .map_err(|e| format!("no HTTP status: {e}"))?;
+    if !matches!(&start[..9], b"HTTP/1.1 " | b"HTTP/1.0 ") || start[12] != b' ' {
+        return Err("invalid HTTP status".into());
+    }
+    if &start[9..12] != b"200" {
+        return Err(format!(
+            "HTTP status {}",
+            String::from_utf8_lossy(&start[9..12])
+        ));
+    }
+    Ok(())
+}
+
+async fn ask_https(target: &str, question: &[u8]) -> Result<(), String> {
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, RootCertStore};
+    let authority = target
+        .parse::<http::uri::Authority>()
+        .map_err(|e| e.to_string())?;
+    let host = authority.host().trim_matches(['[', ']']);
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = std::env::var_os("REDDB_HTTP_TLS_CERT") {
+        let pem = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+        for cert in rustls_pemfile::certs(&mut &pem[..]) {
+            roots
+                .add(cert.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let config =
+        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name, connect(target).await?)
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.write_all(question).await.map_err(|e| e.to_string())?;
+    read_status(tls).await
+}
+
+async fn ask_grpc(target: &str, tls: bool) -> Result<(), String> {
+    use crate::grpc::proto::{red_db_client::RedDbClient, Empty};
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let scheme = if tls { "https" } else { "http" };
+    let mut endpoint =
+        Endpoint::from_shared(format!("{scheme}://{target}")).map_err(|e| e.to_string())?;
+    if tls {
+        let mut config = ClientTlsConfig::new();
+        if let Some(path) = std::env::var_os("REDDB_GRPC_TLS_CERT") {
+            let pem = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+            config = config.ca_certificate(Certificate::from_pem(pem));
+        }
+        endpoint = endpoint.tls_config(config).map_err(|e| e.to_string())?;
+    }
+    let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+    // The Health RPC also reports degraded service. Liveness only requires
+    // that the server completed the call, just like /health/live.
+    RedDbClient::new(channel)
+        .health(Empty {})
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
 
     const ALL: [HealthCheck; 4] = [
         HealthCheck::Http,
@@ -179,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_error_of_the_server_makes_an_http_answer_unhealthy() {
+    fn an_http_check_requires_a_successful_health_response() {
         let ok = port_that_says(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
         let unknown = port_that_says(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
         let stopped =
@@ -190,20 +231,23 @@ mod tests {
             HealthCheck::AnyPort,
         ] {
             assert_eq!(check_health(&ok, check), Ok(()));
-            assert_eq!(check_health(&unknown, check), Ok(()));
+            assert!(check_health(&unknown, check).unwrap_err().contains("404"));
             let reason = check_health(&stopped, check).expect_err("stopped");
             assert!(reason.contains("503"), "{reason}");
         }
     }
 
-    /// A TLS port answers plain text with an alert. RedWire and PostgreSQL
-    /// close the connection.
     #[test]
-    fn a_port_with_another_protocol_is_healthy_when_it_reacts() {
+    fn only_an_unspecified_protocol_accepts_a_rejection_as_a_sign_of_life() {
         let tls = port_that_says(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46]);
-        for check in ALL {
-            assert_eq!(check_health(&tls, check), Ok(()), "{check:?}");
+        let other = port_that_says(b"OTHER PROTOCOL\n");
+        for check in [HealthCheck::Http, HealthCheck::HttpReady, HealthCheck::Grpc] {
+            assert!(check_health(&tls, check).is_err(), "{check:?}");
+            assert!(check_health(&other, check).is_err(), "{check:?}");
         }
+        let http = port_that_says(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        assert!(check_health(&http, HealthCheck::Grpc).is_err());
+        assert!(check_health(&tls, HealthCheck::AnyPort).is_ok());
         let closes = port_that_says(b"");
         assert_eq!(check_health(&closes, HealthCheck::AnyPort), Ok(()));
         assert!(check_health(&closes, HealthCheck::Http).is_err());

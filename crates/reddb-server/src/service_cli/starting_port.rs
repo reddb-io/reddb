@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const ASKS_LIVE: &[u8] = b"GET /health/live ";
-const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 37\r\nconnection: close\r\n\r\n{\"status\":\"alive\",\"phase\":\"starting\"}";
+pub(super) const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 37\r\nconnection: close\r\n\r\n{\"status\":\"alive\",\"phase\":\"starting\"}";
 /// Above this the oldest connection is closed. During a long start most of them
 /// are readiness checks that gave up.
 const MOST_CONNECTIONS: usize = 1024;
