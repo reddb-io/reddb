@@ -12,15 +12,14 @@ const ROWS: u64 = 20;
 const PEER: u64 = 880_001;
 const OTHER: u64 = 880_002;
 
-/// The rows the UPDATE reported, and the rows it changed. With `phase`, the
-/// rollback stops there while the UPDATE runs. Without it, the whole rollback
-/// runs while the UPDATE is in the middle of its scan.
+/// The rows the UPDATE reported, and the rows it changed. Stop the rollback
+/// between versions, or roll back during or immediately after target selection.
 fn update_during_a_rollback(
     runtime: &RedDBRuntime,
     table: &str,
     key: &str,
     saved: bool,
-    phase: Option<MutationTestPhase>,
+    phase: MutationTestPhase,
     condition: &str,
 ) -> (u64, usize) {
     let run = |sql: &str| {
@@ -57,17 +56,22 @@ fn update_during_a_rollback(
         if collection != watched {
             return;
         }
-        if phase == Some(at) && current_connection_id() == PEER {
+        if phase == MutationTestPhase::UndoVersionRemoved
+            && at == phase
+            && current_connection_id() == PEER
+        {
             let gate = gate.lock().expect("gate");
             let _ = gate.2.send(());
             let _ = gate.3.recv_timeout(Duration::from_millis(500));
-        } else if phase.is_none()
-            && at == MutationTestPhase::DmlTargetScanCandidate
-            && current_connection_id() == OTHER
-        {
+        } else if at == phase && current_connection_id() == OTHER {
             let mut gate = gate.lock().expect("gate");
             gate.0 += 1;
-            if gate.0 == ROWS / 2 {
+            if at == MutationTestPhase::DmlTargetsSelected {
+                gate.1.send(()).expect("rollback after selection");
+                gate.4
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("rollback before locking rows");
+            } else if gate.0 == ROWS / 2 {
                 let _ = gate.1.send(());
                 let _ = gate.4.recv_timeout(Duration::from_millis(500));
             }
@@ -86,13 +90,15 @@ fn update_during_a_rollback(
             run("BEGIN");
             run(&format!("UPDATE {table} SET n = n + 1 WHERE id = 11"));
             changed.send(()).expect("changed");
-            wait_rollback.recv().expect("rollback");
+            wait_rollback
+                .recv_timeout(Duration::from_secs(15))
+                .expect("rollback");
             run("ROLLBACK");
             let _ = undone.send(());
             clear_current_connection_id();
         });
         wait_changed.recv().expect("the other transaction's change");
-        if phase.is_some() {
+        if phase == MutationTestPhase::UndoVersionRemoved {
             rollback.send(()).expect("rollback");
             wait_update.recv().expect("the rollback's stop");
         }
@@ -117,9 +123,13 @@ fn an_update_keeps_a_row_whose_other_change_is_rolled_back() {
     let mut wrong = Vec::new();
     let mut number = 0;
     for (key, saved) in [("", false), ("", true), ("PRIMARY KEY", false)] {
-        for phase in [Some(MutationTestPhase::UndoVersionRemoved), None] {
+        for phase in [
+            MutationTestPhase::UndoVersionRemoved,
+            MutationTestPhase::DmlTargetScanCandidate,
+            MutationTestPhase::DmlTargetsSelected,
+        ] {
             for (condition, expected) in [("", ROWS), ("WHERE id = 11", 1)] {
-                if phase.is_none() && !key.is_empty() {
+                if phase == MutationTestPhase::DmlTargetScanCandidate && !key.is_empty() {
                     continue; // The key's index answers: there is no scan.
                 }
                 number += 1;

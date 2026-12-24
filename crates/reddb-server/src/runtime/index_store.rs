@@ -2630,6 +2630,7 @@ type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + 
 pub(crate) enum MutationTestPhase {
     DmlTargetScanCandidate,
     DmlTargetSelectionStarted,
+    DmlTargetsSelected,
     DmlIndexLookupStarted,
     DirectWireQueryStarted,
     DmlPostImageCandidate,
