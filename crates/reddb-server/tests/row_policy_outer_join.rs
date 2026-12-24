@@ -1,7 +1,10 @@
 //! Row policies in outer joins. A row that a policy hides must look exactly
 //! like a row that does not exist: the other side stays, with `NULL` columns.
 use reddb_server::auth::Role;
-use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+use reddb_server::runtime::mvcc::{
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    set_current_tenant,
+};
 use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -19,6 +22,7 @@ fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     impl Drop for Reset {
         fn drop(&mut self) {
             clear_current_auth_identity();
+            clear_current_tenant();
         }
     }
     set_current_auth_identity("clerk".to_string(), Role::Write);
@@ -180,5 +184,96 @@ fn a_table_without_a_policy_for_the_caller_is_an_empty_side() {
             let sql = format!("SELECT l.id AS a, r.id AS b FROM {join}");
             assert_eq!(pairs(as_clerk(&runtime, &sql)), expected, "{sql} {index}");
         }
+    }
+}
+
+/// The four joins of `l` with `r`, when the caller sees only row 3 of `r`.
+fn assert_only_row_3(runtime: &RedDBRuntime, read: impl Fn(&str) -> RuntimeQueryResult) {
+    let left = vec![
+        (Some(1), None),
+        (Some(2), None),
+        (Some(3), Some(3)),
+        (Some(4), None),
+    ];
+    let both = vec![(Some(3), Some(3))];
+    for index in [false, true] {
+        if index {
+            root(runtime, "CREATE INDEX r_n ON r (n) USING HASH");
+        }
+        for (kind, expected) in [
+            ("JOIN", &both),
+            ("LEFT JOIN", &left),
+            ("RIGHT JOIN", &both),
+            ("FULL OUTER JOIN", &left),
+        ] {
+            let sql = format!("SELECT l.id AS a, r.id AS b FROM l {kind} r ON l.n = r.n");
+            assert_eq!(&pairs(read(&sql)), expected, "{sql}, index {index}");
+        }
+    }
+}
+
+fn with_left(statements: &[&str]) -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    root(&runtime, "CREATE TABLE l (id INT PRIMARY KEY, n INT)");
+    root(
+        &runtime,
+        "INSERT INTO l (id, n) VALUES (1, 1), (2, 2), (3, 3), (4, 4)",
+    );
+    for sql in statements {
+        root(&runtime, sql);
+    }
+    runtime
+}
+
+#[test]
+fn a_policy_with_a_subquery_hides_rows_of_the_optional_side() {
+    let runtime = with_left(&[
+        "CREATE TABLE r (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO r (id, n) VALUES (2, 2), (3, 3), (4, 4)",
+        "CREATE TABLE block (b INT)",
+        "INSERT INTO block (b) VALUES (2), (4)",
+        "CREATE POLICY p ON r USING (n NOT IN (SELECT b FROM block))",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+    ]);
+    assert_only_row_3(&runtime, |sql| as_clerk(&runtime, sql));
+}
+
+#[test]
+fn rows_of_another_tenant_are_missing_rows() {
+    let runtime = with_left(&[
+        "CREATE TABLE r (id INT PRIMARY KEY, n INT, org TEXT) TENANT BY (org)",
+        "INSERT INTO r (id, n, org) VALUES (2, 2, 'globex'), (3, 3, 'acme'), (4, 4, 'globex')",
+    ]);
+    assert_only_row_3(&runtime, |sql| {
+        set_current_tenant("acme".to_string());
+        as_clerk(&runtime, sql)
+    });
+}
+
+#[test]
+fn a_masked_column_of_the_optional_side_stays_masked() {
+    let runtime = with_left(&[
+        "CREATE TABLE r (id INT PRIMARY KEY, n INT, pin TEXT MASKED WITH DEFAULT)",
+        "INSERT INTO r (id, n, pin) VALUES (2, 2, 'S3ONE'), (3, 3, 'S3TWO'), (4, 4, 'S3SIX')",
+        "CREATE POLICY p ON r USING (n = 3)",
+        "ALTER TABLE r ENABLE ROW LEVEL SECURITY",
+    ]);
+    assert_only_row_3(&runtime, |sql| as_clerk(&runtime, sql));
+    for kind in ["LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"] {
+        for columns in ["l.id, r.pin", "*"] {
+            let sql = format!("SELECT {columns} FROM l {kind} r ON l.n = r.n");
+            let rows = format!("{:?}", as_clerk(&runtime, &sql).result.records);
+            assert!(!rows.contains("S3"), "{sql}: {rows}");
+        }
+        // A right guess must look like a wrong one.
+        let guess = |pin: &str| {
+            pairs(as_clerk(
+                &runtime,
+                &format!(
+                    "SELECT l.id AS a, r.id AS b FROM l {kind} r ON l.n = r.n WHERE r.pin = '{pin}'"
+                ),
+            ))
+        };
+        assert_eq!(guess("S3TWO"), guess("S3NONE"), "{kind}");
     }
 }
