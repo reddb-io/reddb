@@ -486,6 +486,12 @@ impl RedDBRuntime {
         names
     }
 
+    /// Whether the rows of `table` can have a column `name`.
+    pub(super) fn may_have_column(&self, table: &TableQuery, name: &str) -> bool {
+        let table = QueryExpr::Table(table.clone());
+        is_row_field(name) || may_read(&self.inner.db.snapshot(), &table, name)
+    }
+
     /// Whether a nested SELECT in `expr` reads the current row of `scopes`.
     pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
         any_part(expr, |part| match part {

@@ -50,7 +50,7 @@ pub(crate) use super::impl_config_secret::{
     seed_storage_deploy_config, show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
-    derived_row, first_column_values, query_references_outer_scope, table_scopes, OuterScope,
+    derived_row, first_column_values, names_outer_scope, table_scopes, OuterScope,
 };
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
@@ -3398,6 +3398,39 @@ impl RedDBRuntime {
         Ok(self.rewrite_view_refs_inner(&views, expr))
     }
 
+    /// `join` is `statement` or a join inside it.
+    fn replace_views_in_join(
+        &self,
+        views: &nesting::Views,
+        join: &mut reddb_rql::ast::JoinQuery,
+        statement: &QueryExpr,
+    ) {
+        for side in [&mut join.left, &mut join.right] {
+            let body = match side.as_mut() {
+                QueryExpr::Join(inner) => {
+                    self.replace_views_in_join(views, inner, statement);
+                    continue;
+                }
+                QueryExpr::Table(table)
+                    if matches!(table.source, None | Some(TableSource::Name(_))) =>
+                {
+                    self.view_body(views, &table.table)
+                }
+                _ => None,
+            };
+            **side = match ((**side).clone(), body) {
+                (QueryExpr::Table(table), Some(body)) => super::view_select::join_view(
+                    table,
+                    body,
+                    statement,
+                    &|nested| self.names_from_around(nested),
+                    &|table, name| self.may_have_column(table, name),
+                ),
+                (other, _) => self.rewrite_view_refs_inner(views, other),
+            };
+        }
+    }
+
     /// The SELECT of the view `name`, with the views it reads replaced too.
     fn view_body(&self, views: &nesting::Views, name: &str) -> Option<QueryExpr> {
         let view = views.get(name)?;
@@ -3452,22 +3485,8 @@ impl RedDBRuntime {
                 }
             }
             QueryExpr::Join(mut jq) => {
-                for side in [&mut jq.left, &mut jq.right] {
-                    let body = match side.as_ref() {
-                        QueryExpr::Table(table)
-                            if matches!(table.source, None | Some(TableSource::Name(_))) =>
-                        {
-                            self.view_body(views, &table.table)
-                        }
-                        _ => None,
-                    };
-                    **side = match ((**side).clone(), body) {
-                        (QueryExpr::Table(table), Some(body)) => {
-                            super::view_select::join_view(table, body)
-                        }
-                        (other, _) => self.rewrite_view_refs_inner(views, other),
-                    };
-                }
+                let statement = QueryExpr::Join(jq.clone());
+                self.replace_views_in_join(views, &mut jq, &statement);
                 QueryExpr::Join(jq)
             }
             // Other variants don't carry nested QueryExpr that can reference
@@ -4066,7 +4085,8 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        if query_references_outer_scope(&query, &outer_scopes.names) {
+        // A SELECT inside this one that depends on its rows runs with them.
+        if names_outer_scope(&query, &outer_scopes.names) {
             return Err(RedDBError::Query(
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
             ));

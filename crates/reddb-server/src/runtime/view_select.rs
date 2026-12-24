@@ -15,7 +15,7 @@ use reddb_rql::ast::{
 use reddb_rql::sql_lowering::{effective_table_projections, expr_to_filter, filter_to_expr};
 
 use super::having_exists::{rewrite_expr, visit_table_exists};
-use super::impl_core_outer_scope::{relation_scopes_for_query, table_scopes};
+use super::impl_core_outer_scope::{relation_scopes_for_query, table_scopes, SelectReads};
 use super::query_exec::table_query_is_storage_free;
 
 /// The names without a table that a nested SELECT may take from the row around
@@ -60,19 +60,37 @@ pub(super) fn select_from_view(
 }
 
 /// A view as one side of a join, which knows it by its alias or its name.
-pub(super) fn join_view(side: TableQuery, body: QueryExpr) -> QueryExpr {
+/// `statement` is the whole join, and `may_have` tells whether a table can have
+/// a column with a name.
+pub(super) fn join_view(
+    side: TableQuery,
+    body: QueryExpr,
+    statement: &QueryExpr,
+    from_around: NamesFromAround<'_>,
+    may_have: &dyn Fn(&TableQuery, &str) -> bool,
+) -> QueryExpr {
     if let QueryExpr::Table(body) = &body {
-        // The join reads every column of the table, also one that a view with a
-        // list leaves out.
+        // A policy on the table is a condition of the join, so LIMIT would
+        // count rows that it hides.
         let mut same_rows = selects_all(&side)
-            && selects_all(body)
             && outer_filter(&side).is_none()
             && !has_window(&side)
+            && !has_window(body)
             && !changes_rows(body)
             && !has_window_function(body);
         visit_table_exists(body, |_| same_rows = false);
-        if same_rows {
+        // The join reads every column of the table, also one that a view with a
+        // list leaves out.
+        let same_columns = || {
+            selects_all(body)
+                || lists_own_columns(body)
+                    && ViewColumns::new(&side, body, from_around)
+                        .cover(statement, &|name| may_have(body, name))
+        };
+        if same_rows && same_columns() {
             let mut body = body.clone();
+            body.select_items = side.select_items.clone();
+            body.columns = side.columns.clone();
             let plain = match body.alias.take() {
                 Some(alias) => drop_qualifier(&mut body, &alias).is_some(),
                 None => true,
@@ -84,6 +102,19 @@ pub(super) fn join_view(side: TableQuery, body: QueryExpr) -> QueryExpr {
         }
     }
     derived(side, body)
+}
+
+/// Whether the list of `body` has only columns of its table, each under its own
+/// name.
+fn lists_own_columns(body: &TableQuery) -> bool {
+    !body.select_items.is_empty()
+        && body.select_items.iter().all(|item| {
+            matches!(item, SelectItem::Expr {
+                expr: Expr::Column { field: FieldRef::TableColumn { table, column }, .. },
+                alias,
+            } if (table.is_empty() || *table == body.table || Some(table) == body.alias.as_ref())
+                && alias.as_ref().is_none_or(|alias| alias == column))
+        })
 }
 
 fn outer_filter(query: &TableQuery) -> Option<Expr> {
@@ -259,6 +290,52 @@ impl<'a> ViewColumns<'a> {
     fn is_unchanged(&self, field: &FieldRef) -> bool {
         *field == FieldRef::column("", "*")
             || self.source(field).as_ref() == Some(&self.unqualified(field))
+    }
+
+    /// Whether the join `statement`, which has the view as one side, reads no
+    /// column that only the table of the view has.
+    fn cover(&self, statement: &QueryExpr, may_have: &dyn Fn(&str) -> bool) -> bool {
+        let scopes = relation_scopes_for_query(statement);
+        let covers = |field: &FieldRef| {
+            let FieldRef::TableColumn { table, column } = field else {
+                return false;
+            };
+            if !self.is_relation(table) && scopes.contains(table) {
+                return !self.behind.contains(table);
+            }
+            // `data.city` can be a path into the column `data`.
+            let name = if table.is_empty() { column } else { table };
+            let root = name.split('.').next().unwrap_or(name);
+            self.is_unchanged(field) || !self.is_relation(table) && !may_have(root)
+        };
+        let mut joins = vec![statement];
+        while let Some(QueryExpr::Join(join)) = joins.pop() {
+            let every_column =
+                join.return_items.is_empty() || join.return_items.contains(&SelectItem::Wildcard);
+            if join.lateral || every_column {
+                return false;
+            }
+            let reads = SelectReads::of(&QueryExpr::Join(join.clone()));
+            let mut fields = reads.fields.iter().chain(&reads.fields_after_grouping);
+            let shared = |name: &String| covers(&FieldRef::column("", name));
+            if !fields.all(covers)
+                || !join.using_columns.iter().all(shared)
+                || !reads
+                    .subqueries
+                    .iter()
+                    .all(|query| self.nested_unchanged(query, &[]))
+            {
+                return false;
+            }
+            for side in [join.left.as_ref(), join.right.as_ref()] {
+                match side {
+                    QueryExpr::Join(_) => joins.push(side),
+                    QueryExpr::Table(_) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// `filter` on the table of the view. A nested SELECT may read the view by

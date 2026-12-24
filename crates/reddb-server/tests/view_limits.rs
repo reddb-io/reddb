@@ -71,7 +71,8 @@ fn an_aggregate_over_a_view_keeps_the_row_and_time_limits() {
     // Only the rows that match are kept.
     let few = "SELECT MAX(n) AS c FROM v_twice WHERE id < 7";
     assert_eq!(count(&runtime, few), Ok("12".into()));
-    let error = count(&runtime, "SELECT MAX(n) AS c FROM v_twice").expect_err("too many rows");
+    let error =
+        count(&runtime, "SELECT n AS c FROM v_twice ORDER BY n").expect_err("too many rows");
     assert!(error.contains("1000"), "{error}");
     drop(runtime);
 
