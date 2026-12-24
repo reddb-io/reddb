@@ -5,6 +5,7 @@ use super::Parser;
 use crate::ast::{QueryExpr, VectorQuery, VectorSearchMode, VectorSource};
 use crate::lexer::Token;
 use reddb_types::distance::DistanceMetric;
+use reddb_types::types::Value;
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 
 impl<'a> Parser<'a> {
@@ -361,6 +362,12 @@ impl<'a> Parser<'a> {
             return Ok(MetadataValue::Null);
         }
         match self.peek() {
+            // A sign belongs to the number after it.
+            Token::Minus | Token::Dash | Token::Plus => match self.parse_literal_value()? {
+                Value::Integer(n) => Ok(MetadataValue::Integer(n)),
+                Value::Float(n) => Ok(MetadataValue::Float(n)),
+                _ => unreachable!("a sign is followed by a number"),
+            },
             Token::String(_) => {
                 let s = self.parse_string()?;
                 Ok(MetadataValue::String(s))
@@ -452,6 +459,25 @@ mod tests {
 
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
+    }
+
+    #[test]
+    fn vector_conditions_take_numbers_with_a_sign() {
+        let query = parse_query(
+            "VECTOR SEARCH v SIMILAR TO [1.0] WHERE a = -4 AND b > -2.5 AND c IN (+3, -1)",
+        )
+        .unwrap();
+        let QueryExpr::Vector(query) = query else {
+            panic!("expected a vector query");
+        };
+        let filter = format!("{:?}", query.filter);
+        for part in ["Integer(-4)", "Float(-2.5)", "Integer(3)", "Integer(-1)"] {
+            assert!(filter.contains(part), "{part}: {filter}");
+        }
+        let error = parse_query("VECTOR SEARCH v SIMILAR TO [1.0] WHERE a = -'x'")
+            .expect_err("a sign before a text")
+            .to_string();
+        assert!(error.contains("number after sign"), "{error}");
     }
 
     #[test]
