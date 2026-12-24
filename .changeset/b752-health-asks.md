@@ -2,6 +2,6 @@
 "@reddb-io/cli": patch
 ---
 
-`red health` now asks the server instead of only opening a connection: `GET /health/live` with `--http`, the gRPC call `Health` with `--grpc`, and without either option any reaction of the port counts, also on RedWire and PostgreSQL ports. A server that hangs is reported as `unreachable`, with the reason, after about 2 seconds. Before, the Docker image reported it as healthy, because its port still accepted connections. A server that is starting or recovering stays healthy: its HTTP and gRPC ports answer `/health/live` from the beginning. `/health`, `/health/ready` and `/health/startup` still answer only when the start is over.
+`red health --http` now asks `/health/live` and `red health --grpc` calls the gRPC Health method. Previously the Docker health check could report success even when a server accepted connections and stopped processing requests. A server that does not answer is now reported as unreachable after about two seconds.
 
-`red health ready` is new and asks `/health/ready`, so it fails while a server starts.
+During recovery the server answers liveness probes. The new `red health ready --http` command checks `/health/ready` and fails until the server is ready. Without a protocol option the command still accepts a response from a RedWire or PostgreSQL port. For private TLS endpoints, the check can read the trusted PEM certificate from `REDDB_HTTP_TLS_CERT` or `REDDB_GRPC_TLS_CERT`.
