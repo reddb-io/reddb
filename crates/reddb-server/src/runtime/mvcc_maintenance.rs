@@ -8,6 +8,71 @@ use crate::storage::unified::store::{CleanPass, MvccReclaimCursor, ReclaimSlices
 use crate::storage::StoreError;
 use std::collections::HashMap;
 
+/// Only for the measurement: sizes from the environment and a line every 10 s.
+mod measured {
+    use super::{Did, Duration, Instant, ReclaimSlices};
+    use std::sync::{Mutex, OnceLock};
+    pub(super) fn busy() -> ReclaimSlices {
+        static SIZE: OnceLock<ReclaimSlices> = OnceLock::new();
+        *SIZE.get_or_init(|| {
+            let read = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+            let mut size = ReclaimSlices::BUSY;
+            if let Some(rows) = read("SLICE_ROWS") {
+                size.rows = rows as usize;
+            }
+            if let Some(us) = read("SLICE_US") {
+                size.time = Duration::from_micros(us);
+            }
+            size
+        })
+    }
+    #[derive(Default)]
+    struct Sums {
+        since: Option<Instant>,
+        did: [usize; 4],
+        rows: usize,
+        held: Vec<u64>,
+        waited: Duration,
+        burst: Duration,
+        bursts: usize,
+    }
+    static STATE: Mutex<Option<Sums>> = Mutex::new(None);
+    pub(super) fn burst(took: Duration) {
+        let mut state = STATE.lock().unwrap();
+        let sums = state.get_or_insert_with(Sums::default);
+        sums.burst += took;
+        sums.bursts += 1;
+    }
+    pub(super) fn add(took: Duration, held: Duration, rows: usize, did: Did) {
+        let mut state = STATE.lock().unwrap();
+        let sums = state.get_or_insert_with(Sums::default);
+        let since = *sums.since.get_or_insert_with(Instant::now);
+        sums.did[did as usize] += 1;
+        sums.rows += rows;
+        sums.waited += took.saturating_sub(held);
+        if !held.is_zero() {
+            sums.held.push(held.as_micros() as u64);
+        }
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        sums.held.sort_unstable();
+        let at = |part: usize| {
+            sums.held
+                .get(sums.held.len() * part / 100)
+                .copied()
+                .unwrap_or(0)
+        };
+        eprintln!(
+            "SLICES ms={} nothing={} work={} all={} gave_up={} rows={} held_ms={} waited_ms={} p50_us={} p90_us={} p99_us={} max_us={} bursts={} burst_ms={}",
+            since.elapsed().as_millis(), sums.did[0], sums.did[1], sums.did[2], sums.did[3], sums.rows,
+            sums.held.iter().sum::<u64>() / 1000, sums.waited.as_millis(), at(50), at(90), at(99),
+            sums.held.last().copied().unwrap_or(0), sums.bursts, sums.burst.as_millis()
+        );
+        *state = None;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MvccMaintenance {
     current: Option<MvccReclaimCursor>,
@@ -77,7 +142,7 @@ impl RedDBRuntime {
 
         let busy = self.hardware_governor().should_shed_background();
         let (ticks_max, limits) = if busy {
-            (BUSY_TICKS, ReclaimSlices::BUSY)
+            (BUSY_TICKS, measured::busy())
         } else {
             (MAX_PRODUCTIVE_TICKS, ReclaimSlices::ONE)
         };
@@ -89,6 +154,7 @@ impl RedDBRuntime {
             MAX_BURST_WALL
         };
         let tick = || {
+            let started = Instant::now();
             // Not held during the pause: statements under memory pressure
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
@@ -103,6 +169,7 @@ impl RedDBRuntime {
             } else {
                 Did::Nothing
             };
+            measured::add(started.elapsed(), held, reclaimed, did);
             Some((reclaimed, did, held))
         };
         let started = Instant::now();
@@ -145,6 +212,7 @@ impl RedDBRuntime {
                 std::thread::sleep(PAUSE);
             }
         }
+        measured::burst(started.elapsed());
         total_reclaimed
     }
 
@@ -249,6 +317,12 @@ impl RedDBRuntime {
                     .map_err(|error| StoreError::Serialization(error.to_string()))
             },
         ) {
+            Ok(done) if done.removed + done.no_fence + done.walked + done.still_read > 0 => {
+                eprintln!(
+                    "BEFORE {collection} {done:?} ms={}",
+                    started.elapsed().as_millis()
+                )
+            }
             Ok(done) => tracing::debug!(
                 collection,
                 removed = done.removed,
