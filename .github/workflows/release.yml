@@ -1183,7 +1183,7 @@ jobs:
           ## Compatibility
 
           - Server, CLI, client packages, crates, and container images are published from the same tag: \`${TAG}\`.
-          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the `@reddb-io/red-*` platform packages) and checksum manifest.
+          - Official JavaScript packages are published only after the GitHub Release carries every binary asset (packaged into the \`@reddb-io/red-*\` platform packages) and checksum manifest.
           - Client/transport compatibility details live in [SDK & Client Compatibility](https://github.com/${REPO}/blob/${TAG}/docs/legacy/clients/sdk-compatibility.md).
 
           ## Installation
