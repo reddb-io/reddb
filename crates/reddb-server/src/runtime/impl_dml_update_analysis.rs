@@ -485,9 +485,10 @@ mod tests {
 
     #[test]
     fn writers_of_the_same_rows_lose_no_update() {
+        const ROWS: usize = 60;
         for writers in [2_u64, 8] {
             const STATEMENTS: usize = 20;
-            let runtime = counters(60);
+            let runtime = counters(ROWS);
             let threads: Vec<_> = (0..writers)
                 .map(|writer| {
                     let runtime = runtime.clone();
@@ -496,7 +497,7 @@ mod tests {
                             clear_current_connection_id, set_current_connection_id,
                         };
                         set_current_connection_id(875_400 + writer);
-                        let mut done = 0;
+                        let mut committed = Vec::with_capacity(STATEMENTS);
                         for statement in 0..STATEMENTS {
                             // Every other one commits later than it writes.
                             let transaction = statement % 2 == 0;
@@ -504,14 +505,16 @@ mod tests {
                             if transaction {
                                 run("BEGIN").expect("begin");
                             }
-                            let mut result = run("UPDATE counters SET n = n + 1").map(|_| ());
+                            let mut result =
+                                run("UPDATE counters SET n = n + 1").map(|r| r.affected_rows);
                             if transaction {
                                 std::thread::yield_now();
                                 let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-                                result = result.and(run(end).map(|_| ()));
+                                let closed = run(end);
+                                result = result.and_then(|rows| closed.map(|_| rows));
                             }
                             match result {
-                                Ok(()) => done += 1,
+                                Ok(rows) => committed.push((writer, statement, rows)),
                                 Err(error) => assert!(
                                     error.to_string().contains("conflict"),
                                     "unexpected error: {error}"
@@ -519,16 +522,25 @@ mod tests {
                             }
                         }
                         clear_current_connection_id();
-                        done
+                        committed
                     })
                 })
                 .collect();
-            let done: i64 = threads
+            let committed: Vec<_> = threads
                 .into_iter()
-                .map(|thread| thread.join().expect("writer"))
-                .sum();
+                .flat_map(|thread| thread.join().expect("writer"))
+                .collect();
+            let done = committed.len() as i64;
             assert!(done > 0, "no statement of {writers} writers succeeded");
-            assert_eq!(values(&runtime), vec![done; 60], "{writers} writers");
+            let actual = values(&runtime);
+            for (writer, statement, rows) in committed {
+                assert_eq!(
+                    rows, ROWS as u64,
+                    "{writers} writers, writer {writer}, statement {statement}, \
+                     {done} commits, counters {actual:?}"
+                );
+            }
+            assert_eq!(actual, vec![done; ROWS], "{writers} writers");
         }
     }
 
