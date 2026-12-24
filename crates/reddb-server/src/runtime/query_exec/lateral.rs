@@ -149,7 +149,9 @@ pub(super) fn execute_lateral_join(
             "aggregation over LATERAL JOIN is unsupported".into(),
         ));
     }
-    let left_rows = super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
+    let mut left_rows =
+        super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
+    crate::runtime::join_own_columns::fill_declared(&query.left, &mut left_rows);
     let mut output = Vec::new();
     for row in &left_rows {
         crate::runtime::function_budget::charge(1)?;
