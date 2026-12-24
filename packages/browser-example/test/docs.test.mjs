@@ -50,14 +50,16 @@ test('Cloud sign-in confines inference to the authorized local sample', {
   skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
 }, async () => verifyCloudLogin(browser, url))
 
-async function finished(page) {
+async function finished(page, { createSample = true } = {}) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
   await dialog.waitFor()
   const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
-  const create = dialog.getByRole('button', { name: 'Create local database' })
-  // A restored sample can be scanning the full graph before the first result appears.
-  await ready.or(create).first().waitFor({ timeout: 120000 })
-  if (await create.isVisible()) await create.click()
+  if (createSample) {
+    const create = dialog.getByRole('button', { name: 'Create local database' })
+    // A restored sample can be scanning the full graph before the first result appears.
+    await ready.or(create).first().waitFor({ timeout: 120000 })
+    if (await create.isVisible()) await create.click()
+  }
   // The first open restores the sample into the browser's private filesystem.
   await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
@@ -340,7 +342,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     const palette = page.getByRole('dialog', { name: 'Search documentation' })
     const input = palette.getByRole('combobox')
     const results = palette.getByRole('option')
-    await results.filter({ hasText: 'Browser playground' }).waitFor()
+    await results.filter({ hasText: 'Open SQL editor' }).waitFor()
     assert.ok(!requests.some(path => path.includes('/pagefind/')))
     assert.ok(await input.evaluate(el => el === document.activeElement))
     await input.fill('BFS Traversal')
@@ -382,8 +384,10 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await palette.waitFor({ state: 'hidden' })
     await page.keyboard.press('/')
     await input.fill('playground')
-    await results.filter({ hasText: 'Browser playground' }).click()
-    await page.waitForURL(url + 'browser/')
+    const current = page.url()
+    await results.filter({ hasText: 'Open SQL editor' }).first().click()
+    await page.getByLabel('SQL editor').waitFor()
+    assert.equal(page.url(), current)
   } finally { await page.close() }
 })
 
@@ -1378,13 +1382,85 @@ test('reading the docs and previewing setup do not install the labs or download 
   }
 })
 
+test('old browser bookmarks use the reader console and drawer without creating a sample', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'browser/')
+    await page.waitForURL(url + 'lab/#sql-editor')
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en')
+    assert.equal(await page.locator('a[href$="browser/"]').count(), 0)
+    const editor = page.getByLabel('SQL editor')
+    await editor.waitFor()
+    await page.getByRole('tab', { name: 'Local database' }).click()
+    await page.getByRole('button', { name: 'New empty database' }).click()
+    await page.getByText('Empty database opened.').waitFor()
+    const file = await page.getByRole('combobox', { name: 'Database', exact: true }).inputValue()
+    assert.match(file, /^reddb-docs-local-/)
+    await page.getByRole('tab', { name: 'Queries' }).click()
+    await editor.fill('SELECT $1 AS answer')
+    await page.getByLabel('Parameters (JSON array)').fill('[42]')
+    await editor.press('Control+Enter')
+    await finished(page, { createSample: false })
+    assert.deepEqual(await cells(page), ['42'])
+    await page.getByRole('button', { name: 'JSON view' }).click()
+    assert.deepEqual(JSON.parse(await page.locator('.json-document').innerText()).rows, [[42]])
+    await closeExplorer(page)
+    assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [file])
+    const worker = await (await fetch(url + 'browser/service-worker.js')).text()
+    assert.match(worker, /registration\.unregister\(\)/)
+    assert.doesNotMatch(worker, /getDirectory|removeEntry/)
+  } finally { await page.close() }
+})
+
+test('an existing playground file is offered by name and opens only after selection', async () => {
+  const page = await browser.newPage()
+  try {
+    const legacy = 'reddb-browser-sql-playground-v1'
+    await page.goto(url + 'lab/#sql-editor')
+    const editor = page.getByLabel('SQL editor')
+    await editor.fill('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)')
+    await editor.press('Control+Enter')
+    await page.getByRole('button', { name: 'Start with an empty database' }).click()
+    await finished(page, { createSample: false })
+    await closeExplorer(page)
+    await page.evaluate(async ({ root, legacy }) => {
+      const engine = await import(new URL('browser/docs-engine.js', root))
+      await engine.query("INSERT INTO notes (id, body) VALUES (1, 'saved locally')")
+      const bytes = await engine.backup()
+      await engine.closeFile()
+      const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('reddb-browser')
+      const file = await directory.getFileHandle(legacy + '.rdb', { create: true })
+      const writer = await file.createWritable()
+      await writer.write(bytes)
+      await writer.close()
+      await directory.getFileHandle('unrelated.rdb', { create: true })
+    }, { root: url, legacy })
+    await page.goto(url + 'browser/')
+    await page.waitForURL(url + 'lab/#sql-editor')
+    await editor.waitFor()
+    await page.getByRole('button', { name: 'Explore data' }).click()
+    await page.getByRole('button', { name: 'Create local database' }).waitFor()
+    await closeExplorer(page)
+    await page.getByRole('tab', { name: 'Local database' }).click()
+    const database = page.getByRole('combobox', { name: 'Database', exact: true })
+    assert.equal(await database.inputValue(), '')
+    assert.equal(await database.locator('option[value="unrelated"]').count(), 0)
+    await database.selectOption(legacy)
+    await page.getByText('Database opened.').waitFor()
+    await page.getByRole('tab', { name: 'Queries' }).click()
+    await editor.fill('SELECT body FROM notes')
+    await editor.press('Control+Enter')
+    await finished(page, { createSample: false })
+    assert.deepEqual(await cells(page), ['saved locally'])
+  } finally { await page.close() }
+})
+
 test('offline installers leave the airport sample for explicit database setup', async () => {
-  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
+  for (const path of ['algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
     const response = await fetch(new URL(path, url))
     assert.ok(response.ok, path)
     const script = await response.text()
     assert.ok(!script.includes('flight-sample.rdb'), path)
-    if (path === 'browser/service-worker.js') assert.ok(!script.includes('flight-directory-'), path)
     const install = script.split('\n').find(line => line.startsWith('const assets = '))
     assert.ok(install && !install.includes('/assets/syntax/'), path)
     assert.match(script, /const syntaxFiles = .*\/assets\/syntax\/javascript-/, path)
