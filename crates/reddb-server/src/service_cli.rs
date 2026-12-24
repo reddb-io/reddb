@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -15,7 +15,10 @@ use crate::{
     GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBServer, ServerOptions, StorageMode,
 };
 
+mod health_check;
 mod server_bootstrap;
+mod starting_port;
+pub use health_check::{check_health, HealthCheck};
 pub use server_bootstrap::{bootstrap_server, run_server, transport_set, BootedNode};
 
 pub const DEFAULT_ROUTER_BIND_ADDR: &str = "127.0.0.1:5050";
@@ -1619,15 +1622,13 @@ fn render_systemd_exec_start(config: &SystemdServiceConfig) -> String {
     parts.join(" ")
 }
 
-pub fn probe_listener(target: &str, timeout: Duration) -> bool {
-    let addresses: Vec<SocketAddr> = match target.to_socket_addrs() {
-        Ok(addresses) => addresses.collect(),
-        Err(_) => return false,
-    };
-
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, timeout).is_ok())
+/// Serve the connections that came in while the server was starting.
+async fn serve_kept_connections(server: RedDBServer, kept: Vec<TcpStream>) {
+    for stream in kept {
+        if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
+            tokio::spawn(server.clone().serve_edge_one(stream));
+        }
+    }
 }
 
 /// Bind a TCP listener for a transport at startup and record the
