@@ -230,7 +230,7 @@ fn validate_expressions(contract: &CollectionContract, check_types: bool) -> Sch
                 }
                 Err(_) => continue,
             };
-            if check_types && check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable) {
+            if check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable) {
                 return Err(expression_error(&column.name, "CHECK must produce BOOLEAN"));
             }
         }
