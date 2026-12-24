@@ -1,0 +1,32 @@
+{
+  "base": "5133f5b195ee15d577c00c6687ec31fb2448aac6",
+  "change": "0bffac366d1d7fb14df6c2e310b0e82d835f941b",
+  "parent": "a42d25699c24d2f7f52e230dea7136bda000fb47",
+  "sha256": "24fc184e71750be7f2be3ce30f7eefe8ed30acad8b9844bfebd65725384d5d7d",
+  "sides": {
+    "base": {
+      "tree": "013f5b7dfd552d3305ddfd36ccfcf6a3c6225554",
+      "blobs": {
+        ".changeset/fanout-ack-cleanup.md": null,
+        "crates/reddb-server/src/runtime/primary_queue_store.rs": "c7cdae115134cbe83504ad49afcc1a10df89ae9a",
+        "crates/reddb-server/src/runtime/queue_hot_index.rs": "e32ac138a2869f82b483f90ba8ea87b80ad5443a",
+        "crates/reddb-server/src/storage/unified/store/row_publication.rs": "0916b1c1709abb0c560c24dbd42e85440aebc448",
+        "crates/reddb-server/src/runtime/transactional_replication.rs": "860fce66d8172b0ee476e89a81f196f19969e0ea",
+        "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f",
+        "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3"
+      }
+    },
+    "candidate": {
+      "tree": "998287415a20c444afc3dc2d798de6af2e99f097",
+      "blobs": {
+        ".changeset/fanout-ack-cleanup.md": "847e084f9f7ab29f1ce12f44a0727a2ceca1e10e",
+        "crates/reddb-server/src/runtime/primary_queue_store.rs": "0237edb4936d0f21e3d24b141218a409c6c9e099",
+        "crates/reddb-server/src/runtime/queue_hot_index.rs": "d3d817b281e1840ea90f76d0fe433367b5749ff5",
+        "crates/reddb-server/src/storage/unified/store/row_publication.rs": "99bd4bb09b8319223d440a0889b9e7b2feaa6a3f",
+        "crates/reddb-server/src/runtime/transactional_replication.rs": "860fce66d8172b0ee476e89a81f196f19969e0ea",
+        "Cargo.lock": "2451303d577a74ca3d720e1ba728d221c37a6e3f",
+        "Cargo.toml": "ebf6280a0223cdc46285aa7bd613e86be7afe5f3"
+      }
+    }
+  }
+}
