@@ -97,7 +97,7 @@ impl Spend {
     }
 
     pub fn exhausted(&self) -> RedDBError {
-        super::cost_guard_rejection_to_error(
+        super::impl_search::cost_guard_rejection_to_error(
             LimitKind::QueryBudget,
             format!(
                 "ASK BUDGET exhausted after an estimated ${:.9}",

@@ -5212,7 +5212,7 @@ fn storage_value_i128(value: &Value) -> Option<i128> {
     }
 }
 
-fn cost_guard_rejection_to_error(
+pub(super) fn cost_guard_rejection_to_error(
     limit: crate::runtime::ai::cost_guard::LimitKind,
     detail: String,
 ) -> RedDBError {
