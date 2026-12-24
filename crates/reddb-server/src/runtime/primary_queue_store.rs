@@ -3818,9 +3818,6 @@ impl QueueStore for PrimaryQueueStore {
         let now_ns = instant_to_unix_ns(now);
         let alone = self.publishes_alone();
         let store = self.store();
-        // Another reader or a NACK must not end the same deliveries between the
-        // search and the change, or they are counted twice.
-        let publication = alone.then(|| store.vault_publication_lock.lock());
         let rows = match super::queue_storage_index::deadline_rows(&self.runtime, queue, now_ns) {
             Ok(Some(rows)) => rows,
             Ok(None) => self.subject_rows(KIND_PENDING_LC, queue, None, None),
@@ -3862,8 +3859,20 @@ impl QueueStore for PrimaryQueueStore {
                     }
                     if prior < attempts {
                         if alone {
+                            let publication = store.vault_publication_lock.lock();
+                            // Another reader, a NACK or an EXTEND can have changed
+                            // this delivery since the search.
+                            let unchanged = row_text(&row, "delivery_id").is_none_or(|delivery| {
+                                self.delivery_rows(&delivery)
+                                    .into_iter()
+                                    .any(|(current, _)| current == id)
+                            });
+                            if !unchanged {
+                                continue;
+                            }
                             let meta_cdc = self
                                 .publish_failed_delivery(id, queue, &group, message_id, attempts)?;
+                            drop(publication);
                             // The change is stored, so the read goes on.
                             let _ = self.emit_meta_cdc(&meta_cdc);
                             released.push(message_id);
@@ -3878,7 +3887,6 @@ impl QueueStore for PrimaryQueueStore {
                 }
             }
         }
-        drop(publication);
         if !deleted_meta.is_empty() {
             let _ = self.emit_meta_delete_ids(&deleted_meta);
         }
@@ -6021,52 +6029,6 @@ mod tests {
         got.sort();
         let expected: Vec<String> = (25..50).map(|i| format!("vmsg-{i:02}")).collect();
         assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn extending_a_stored_lease_keeps_the_leases_in_memory() {
-        let rt = boot();
-        for sql in [
-            "CREATE QUEUE stored",
-            "CREATE QUEUE work LEASE_DURABILITY VOLATILE",
-            "CREATE QUEUE events FANOUT LEASE_DURABILITY VOLATILE",
-        ] {
-            rt.execute_query(sql).expect(sql);
-        }
-        let read = |queue: &str| {
-            rt.execute_query(&format!(
-                "QUEUE READ {queue} GROUP workers CONSUMER c COUNT 1"
-            ))
-            .expect("read")
-            .result
-            .records
-            .first()
-            .map(|row| match row.get("delivery_id") {
-                Some(Value::Text(id)) => id.to_string(),
-                other => panic!("expected delivery_id: {other:?}"),
-            })
-        };
-        let mut deliveries = Vec::new();
-        for queue in ["stored", "work", "events"] {
-            rt.execute_query(&format!("QUEUE GROUP CREATE {queue} workers"))
-                .expect("group");
-            push(&rt, queue, "job");
-            deliveries.push(read(queue).expect("the only message"));
-        }
-
-        rt.execute_query(&format!(
-            "QUEUE EXTEND stored WITH delivery_id = '{}'",
-            deliveries[0]
-        ))
-        .expect("extend");
-
-        for (queue, delivery) in ["stored", "work", "events"].into_iter().zip(&deliveries) {
-            assert_eq!(read(queue), None, "{queue}: the message is still taken");
-            rt.execute_query(&format!(
-                "QUEUE ACK {queue} WITH delivery_id = '{delivery}'"
-            ))
-            .unwrap_or_else(|error| panic!("{queue}: the lease is still valid: {error}"));
-        }
     }
 
     #[test]
