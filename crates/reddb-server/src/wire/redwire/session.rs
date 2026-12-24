@@ -516,7 +516,7 @@ where
 
 /// Shared-execution dispatch with a watchdog ticket (staging incident
 /// 2026-11-17): a wire execution that outlives `execution_queue_timeout`
-/// degrades `/health/ready` exactly like an HTTP handler that overruns
+/// counts for `/health/ready` exactly like an HTTP handler that overruns
 /// `handler_timeout`. Without this, a wedged wire worker holds its
 /// admission permit invisibly while probes keep answering ready.
 async fn redwire_spawn_blocking_with_ticket<F, R>(
@@ -530,7 +530,7 @@ where
     R: Send + 'static,
 {
     let ticket = runtime.execution_watchdog().start();
-    // Deadline marker runs on its own task: it degrades readiness the moment
+    // Deadline marker runs on its own task: it reports the execution the moment
     // a *running* span overruns the deadline. Spans the worker spends
     // intentionally parked (QUEUE READ … WAIT on an empty queue) suspend the
     // deadline, which restarts when work resumes — a long-poll is idle by

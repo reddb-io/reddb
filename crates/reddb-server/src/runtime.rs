@@ -1853,7 +1853,7 @@ impl RedDBRuntime {
     }
 
     /// Shared execution watchdog: HTTP and RedWire tickets land on the same
-    /// aggregate so one transport's wedged worker degrades readiness for all.
+    /// aggregate so one transport's wedged workers count for all.
     pub(crate) fn execution_watchdog(
         &self,
     ) -> &crate::runtime::execution_watchdog::ExecutionWatchdog {
