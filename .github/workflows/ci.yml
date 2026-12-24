@@ -13,8 +13,12 @@ env:
   RUST_MIN_STACK: 8388608
 
 jobs:
-  pages:
-    name: Pages per tree
+  distance:
+    name: List of ${{ matrix.list }}
+    strategy:
+      fail-fast: false
+      matrix:
+        list: ['same', '262_144', '2_097_152']
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -36,7 +40,7 @@ jobs:
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           lscpu | grep 'Model name'
           df -h / /dev/shm
-          for side in "main 6a5b091ff6f95ec3cb6da47691e6c960a8fc0654 same"; do
+          for side in "main 6a5b091ff6f95ec3cb6da47691e6c960a8fc0654 ${{ matrix.list }}"; do
             read -r name commit limit <<< "$side"
             git worktree add --detach "$RUNNER_TEMP/$name" "$commit"
             python3 .github/profile/patch.py "$RUNNER_TEMP/$name" "$limit"
@@ -58,79 +62,42 @@ jobs:
             rm -rf "$CARGO_TARGET_DIR"
             df -h / | tail -1
           done
-      - name: Which tree the pages belong to
+      - name: Pages, bytes, memory and time held
+        env:
+          PROFILE_TABLES: 1
+          PROFILE_LOAD: plain
+          PROFILE_ROWS: 1000000
+          LIST: ${{ matrix.list }}
         run: |
           set -uo pipefail
+          keep='^(CASE|MIXED|CHECKPOINT|SAVED|BEFORE|RESULT|TREE|WRITTEN|CPU|VERIFIED|test result|thread|assert)'
           failed=0
-          for case in "200000 0 plain" "200000 4 plain" "200000 4 indexed" "1000000 0 plain" "1000000 4 plain" "1000000 4 indexed" "1000000 0 mixed"; do
-            read -r rows indexes load <<< "$case"
-            echo "=== version=main rows=$rows indexes=$indexes load=$load"
-            PROFILE_TABLES=1 PROFILE_SECONDS=40 PROFILE_ROWS=$rows PROFILE_INDEXES=$indexes PROFILE_LOAD=$load timeout 2400 "$RUNNER_TEMP/main.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E '^(CASE|MIXED|CHECKPOINT|RESULT|TREE|WRITTEN|CPU|VERIFIED|test result|thread|assert)' || failed=1
-            df -h /dev/shm | tail -1
-            rm -rf /dev/shm/.tmp*
+          for case in "0 4 420" "4 3 600"; do
+            read -r indexes saves seconds <<< "$case"
+            [ "$LIST" != same ] || saves=60
+            echo "=== list=$LIST indexes=$indexes"
+            export PROFILE_DIR="/dev/shm/profile-$indexes"
+            mkdir "$PROFILE_DIR"
+            PROFILE_PHASE=run PROFILE_INDEXES=$indexes PROFILE_CHECKPOINTS=$saves PROFILE_SECONDS=$seconds timeout 2700 "$RUNNER_TEMP/main.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E "$keep" || failed=1
+            df -h /dev/shm | tail -1; free -m | sed -n 2p
+            rm -rf "${PROFILE_DIR:?}"
           done
           exit $failed
-  speed:
-    name: Speed and CPU
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Prepare
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update -q
-          sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          lscpu | grep 'Model name'
-          df -h / /dev/shm
-          for side in "main 6a5b091ff6f95ec3cb6da47691e6c960a8fc0654 same" "long 6a5b091ff6f95ec3cb6da47691e6c960a8fc0654 69_632" "b801 6006bdaa3a0d764ee070c3e1080d5573325422e3 same"; do
-            read -r name commit limit <<< "$side"
-            git worktree add --detach "$RUNNER_TEMP/$name" "$commit"
-            python3 .github/profile/patch.py "$RUNNER_TEMP/$name" "$limit"
-          done
-      - name: Build
+      - name: Restart after a kill
+        if: always() && matrix.list == '2_097_152'
         env:
-          RUSTFLAGS: -C force-frame-pointers=yes -C link-arg=-fuse-ld=mold
-          CARGO_PROFILE_RELEASE_STRIP: 'none'
+          PROFILE_TABLES: 1
+          PROFILE_LOAD: plain
+          PROFILE_ROWS: 1000000
+          PROFILE_SECONDS: 400
+          PROFILE_INDEXES: 0
         run: |
-          set -euo pipefail
-          for name in main long b801; do
-            cd "$RUNNER_TEMP/$name"
-            # A folder of its own: with a shared one cargo kept the engine of
-            # the version before.
-            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$name"
-            cargo test --locked --release -p reddb-io-server --lib --no-run --message-format=json > "$RUNNER_TEMP/$name.json"
-            exe=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable // empty' "$RUNNER_TEMP/$name.json" | tail -1)
-            cp "$exe" "$RUNNER_TEMP/$name.bin"
-            rm -rf "$CARGO_TARGET_DIR"
-            df -h / | tail -1
-          done
-      - name: Without the profiler, in turns
-        run: |
-          set -euo pipefail
-          for turn in "1 main" "2 long" "3 b801" "4 b801" "5 long" "6 main"; do
-            read -r n name <<< "$turn"
-            for tables in 1 64; do
-              echo "=== turn=$n version=$name tables=$tables"
-              PROFILE_TABLES=$tables PROFILE_SECONDS=30 PROFILE_ROWS=200000 PROFILE_INDEXES=0 PROFILE_LOAD=mixed "$RUNNER_TEMP/$name.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E '^(CASE|MIXED|CHECKPOINT|RESULT|TREE|WRITTEN|CPU|VERIFIED|test result|thread|assert)'
-            done
-          done
-      - name: With the profiler
-        if: always()
-        run: |
-          set -euo pipefail
-          for name in main long b801; do
-            echo "=== profile version=$name"
-            PROFILE_TABLES=1 PROFILE_SECONDS=20 PROFILE_ROWS=200000 PROFILE_INDEXES=0 PROFILE_LOAD=mixed perf record -q -F 499 -g -o "$RUNNER_TEMP/$name.perf" -- "$RUNNER_TEMP/$name.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E '^(CASE|MIXED|CHECKPOINT|RESULT|TREE|WRITTEN|CPU|VERIFIED|test result|thread|assert)'
-            perf script -i "$RUNNER_TEMP/$name.perf" --no-inline -F comm,tid,time,ip,sym,dso 2>/dev/null | python3 .github/profile/stacks.py
+          set -uo pipefail
+          for updates in 1000 50000 200000 450000; do
+            echo "=== restart after $updates updates"
+            export PROFILE_DIR="/dev/shm/restart-$updates"
+            mkdir "$PROFILE_DIR"
+            PROFILE_PHASE=kill PROFILE_UPDATES=$updates timeout 2700 "$RUNNER_TEMP/main.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E '^(CASE|KILLED|CHECKPOINT|thread)'
+            PROFILE_PHASE=restart timeout 2700 "$RUNNER_TEMP/main.bin" --ignored --exact runtime::checkpoint_profile_test::checkpoint_profile --nocapture 2>&1 | grep -E '^(RESTART|thread|test result)'
+            rm -rf "${PROFILE_DIR:?}"
           done

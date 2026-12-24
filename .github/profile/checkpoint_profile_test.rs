@@ -29,6 +29,15 @@ fn row(id: u64) -> String {
     )
 }
 
+fn resident_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
 /// CPU seconds by thread name, and the bytes this process gave to `write`.
 fn used() -> (std::collections::BTreeMap<String, f64>, u64) {
     let mut threads = std::collections::BTreeMap::new();
@@ -64,10 +73,17 @@ fn checkpoint_profile() {
         "CASE load={load} rows={rows} four_indexes={four_indexes} list={}",
         reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
     );
-    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let directory = std::path::PathBuf::from(std::env::var("PROFILE_DIR").unwrap());
+    // `run`: load, then write until `PROFILE_CHECKPOINTS` checkpoints.
+    // `kill`: load, write `PROFILE_UPDATES` updates, stop without a checkpoint.
+    // `restart`: open that folder again.
+    let phase = std::env::var("PROFILE_PHASE").unwrap();
+    let number = |name: &str| std::env::var(name).map_or(u64::MAX, |v| v.parse().unwrap());
+    let (saves, enough) = (number("PROFILE_CHECKPOINTS"), number("PROFILE_UPDATES"));
+    let opening = Instant::now();
     let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(directory.path().join("profile.rdb"))
-            .with_memory_budget(2_048 * 1024 * 1024)
+        RedDBOptions::persistent(directory.join("profile.rdb"))
+            .with_memory_budget(8_192 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0),
@@ -75,6 +91,20 @@ fn checkpoint_profile() {
     .unwrap();
     let table = |id: u64| format!("t{}", id % tables);
     let run = |sql: &str| runtime.execute_query(sql).expect("statement");
+    if phase == "restart" {
+        let opened = opening.elapsed().as_secs_f64();
+        let log = runtime.db().store().wal_bytes();
+        let result = run("SELECT COUNT(*) AS c, SUM(amount) AS s FROM t0").result;
+        println!(
+            "RESTART open_s={opened:.2} log_bytes={log} rss_mb={} segment_mb={} first_answer_s={:.2} count={} sum={}",
+            resident_kb() / 1024,
+            runtime.db().store().segment_memory_bytes() >> 20,
+            opening.elapsed().as_secs_f64(),
+            result.records[0].get("c").unwrap().display_string(),
+            result.records[0].get("s").unwrap().display_string(),
+        );
+        return;
+    }
     for t in 0..tables {
         run(&format!(
             "CREATE TABLE t{t} (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL, a INTEGER NOT NULL, c TEXT NOT NULL, d INTEGER NOT NULL)"
@@ -150,8 +180,23 @@ fn checkpoint_profile() {
         }
         let mut seen = before.checkpoints_total;
         let mut held = before.lock_hold_ms_total;
-        while started.elapsed() < Duration::from_secs(seconds) {
+        let (mut rss, mut segment, mut log, mut sampled) = (0, 0, 0, Instant::now());
+        println!(
+            "BEFORE rss_mb={} segment_mb={}",
+            resident_kb() / 1024,
+            store.segment_memory_bytes() >> 20
+        );
+        while started.elapsed() < Duration::from_secs(seconds)
+            && seen - before.checkpoints_total < saves
+            && updates.load(Ordering::Relaxed) < enough
+        {
             std::thread::sleep(Duration::from_millis(1));
+            if sampled.elapsed() > Duration::from_millis(50) {
+                sampled = Instant::now();
+                rss = rss.max(resident_kb());
+                segment = segment.max(store.segment_memory_bytes());
+                log = log.max(store.wal_bytes());
+            }
             let now = store.volume_delta_telemetry();
             if now.checkpoints_total != seen {
                 println!(
@@ -169,6 +214,15 @@ fn checkpoint_profile() {
                     counts::take(),
                 );
                 counts::end_checkpoint();
+                println!(
+                    "SAVED updates={} written={} peak_rss_mb={} peak_segment_mb={} peak_log_mb={}",
+                    updates.load(Ordering::Relaxed),
+                    used().1 - written_before,
+                    rss / 1024,
+                    segment >> 20,
+                    log >> 20,
+                );
+                (rss, segment, log) = (0, 0, 0);
                 seen = now.checkpoints_total;
                 held = now.lock_hold_ms_total;
             }
@@ -180,6 +234,17 @@ fn checkpoint_profile() {
         ));
         stop.store(true, Ordering::Relaxed);
     });
+    if phase == "kill" {
+        println!(
+            "KILLED updates={} log_bytes={} rss_mb={} segment_mb={}",
+            updates.load(Ordering::Relaxed),
+            store.wal_bytes(),
+            resident_kb() / 1024,
+            store.segment_memory_bytes() >> 20,
+        );
+        // Without closing the database: the restart has to read the log.
+        std::process::exit(0);
+    }
     let took = started.elapsed().as_secs_f64();
     let after = store.volume_delta_telemetry();
     let (updates, inserts) = (updates.into_inner(), inserts.into_inner());

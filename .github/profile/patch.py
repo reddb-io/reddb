@@ -84,7 +84,10 @@ swap(
                             let updating_indexes = std::time::Instant::now();""",
 )
 if limit != "same":
-    text, n = re.subn(r"16 \* 1024 \* 1024", "64 * 1024 * 1024", text)
+    # Every fixed limit grows with the list, or it would start the checkpoint
+    # earlier or make it copy the whole table.
+    scale = int(limit.replace("_", "")) // 16_384
+    text, n = re.subn(r"16 \* 1024 \* 1024", f"{scale} * 16 * 1024 * 1024", text)
     assert n == 2, n
 cold.write_text(text, encoding="utf-8")
 
@@ -111,8 +114,25 @@ if limit != "same":
     old = "pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;"
     assert text.count(old) == 1
     segment.write_text(text.replace(old, old.replace("16_384", limit)), encoding="utf-8")
-    delta = store / "checkpoint_delta.rs"
-    text = delta.read_text(encoding="utf-8")
-    old = "const POSTING_CHANGES_MAX: usize = 131_072;"
-    assert text.count(old) == 1
-    delta.write_text(text.replace(old, old.replace("131_072", "524_288")), encoding="utf-8")
+
+    def change(path, pairs):
+        text = path.read_text(encoding="utf-8")
+        for old, new in pairs:
+            assert text.count(old) == 1, (path, old, text.count(old))
+            text = text.replace(old, new)
+        path.write_text(text, encoding="utf-8")
+
+    change(
+        store / "checkpoint_delta.rs",
+        [
+            ("const POSTING_CHANGES_MAX: usize = 131_072;", f"const POSTING_CHANGES_MAX: usize = {scale} * 131_072;"),
+            ("const DELTA_CHECKPOINT_ROWS: usize = 12_288;", f"const DELTA_CHECKPOINT_ROWS: usize = {scale} * 12_288;"),
+            ("const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 32 * 1024 * 1024;", f"const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = {scale} * 32 * 1024 * 1024;"),
+            ("if projected_bytes > 8 * 1024 * 1024 {", f"if projected_bytes > {scale} * 8 * 1024 * 1024 {{"),
+            ("const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;", "const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 4096 * 1024 * 1024;"),
+        ],
+    )
+    change(
+        server / "runtime/impl_catalog_accessors.rs",
+        [("resolved_bytes / 16).min(32 * 1024 * 1024)", f"resolved_bytes / 4).min({scale} * 32 * 1024 * 1024)")],
+    )
