@@ -245,7 +245,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let accounting = self.memory_accounting();
         let staging_budget = accounting
-            .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
+            .working_set_target((accounting.budget().resolved_bytes / 16).min(4 * 32 * 1024 * 1024))
             as usize;
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
