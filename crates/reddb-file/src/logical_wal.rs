@@ -45,6 +45,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::vfs::fsync_parent_dir;
+
 pub const LOGICAL_WAL_SPOOL_MAGIC: &[u8; 4] = b"RDLW";
 pub const LOGICAL_WAL_SPOOL_VERSION_V1: u8 = 1;
 pub const LOGICAL_WAL_SPOOL_VERSION_V2: u8 = 2;
@@ -291,7 +293,14 @@ pub fn rewrite_logical_wal_entries(
         current_lsn = current_lsn.max(entry.lsn);
     }
     temp.sync_all()?;
+    #[cfg(feature = "full")]
+    crate::primary_replica::crash_inject("logical_wal_rewrite_before_rename");
     fs::rename(temp_path, path)?;
+    #[cfg(feature = "full")]
+    crate::primary_replica::crash_inject("logical_wal_rewrite_after_rename");
+    // Later records go to the new file. Without this, a power failure could
+    // bring the old one back without them.
+    fsync_parent_dir(path);
     Ok(current_lsn)
 }
 

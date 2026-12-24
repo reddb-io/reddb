@@ -1,4 +1,5 @@
 use super::*;
+use crate::vfs::fsync_parent_dir;
 use serde_json::{Map, Value as JsonValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,15 +123,6 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
     discard_ready_rebootstrap_marker(data_path)?;
     let _ = fs::remove_dir_all(crate::layout::rebootstrap_staging_root(data_path));
     Ok(())
-}
-
-fn fsync_parent_dir(_path: &Path) {
-    // POSIX-only: see `Vfs::sync_dir`. Already best-effort, but on
-    // Windows it can only ever fail, so do not pretend to try.
-    #[cfg(not(windows))]
-    if let Some(parent) = _path.parent() {
-        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
-    }
 }
 
 #[cfg(test)]
