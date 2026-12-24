@@ -6895,6 +6895,24 @@ mod tests {
             );
         }
 
+        // Two acknowledgements can be saved in one step. The later one then
+        // can't delete the row that the earlier one adds, and leaves that to
+        // the next acknowledgement of the group. So each group gets one more.
+        rt.execute_query("QUEUE PUSH ev_conc 'last'").expect("push");
+        for grp in groups {
+            let read = rt
+                .execute_query(&format!(
+                    "QUEUE READ ev_conc GROUP {grp} CONSUMER c0 COUNT 16"
+                ))
+                .expect("read the last message");
+            assert_eq!(read.result.records.len(), 1, "group {grp}");
+            let Some(Value::Text(id)) = read.result.records[0].get("message_id") else {
+                panic!("no message_id");
+            };
+            rt.execute_query(&format!("QUEUE ACK ev_conc BATCH GROUP {grp} ('{id}')"))
+                .expect("acknowledge the last message");
+        }
+
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)
@@ -6907,7 +6925,7 @@ mod tests {
         let len = rt.execute_query("QUEUE LEN ev_conc").expect("len");
         assert_eq!(
             len.result.records[0].get("len"),
-            Some(&Value::UnsignedInteger(total as u64))
+            Some(&Value::UnsignedInteger(total as u64 + 1))
         );
     }
 }
