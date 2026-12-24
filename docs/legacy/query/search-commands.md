@@ -274,7 +274,7 @@ ASK 'list all users with admin access' USING ollama MODEL 'llama3'
 | `'question'` | Yes | Natural-language question |
 | `USING provider` | No | LLM provider (`openai`, `groq`, `ollama`, `anthropic`, etc.) |
 | `MODEL 'name'` | No | Specific model to use (provider-dependent) |
-| `DEPTH n` | No | Graph traversal depth for context retrieval (default from config) |
+| `DEPTH n` | No | Graph traversal depth for context retrieval: 1 by default, at most 3 |
 | `LIMIT n` | No | Maximum context results per structure type |
 | `MIN_SCORE x` | No | Minimum retrieval score before fusion |
 | `COLLECTION col` | No | Scope context retrieval to a specific collection |
@@ -392,8 +392,7 @@ Manage runtime configuration directly from the query engine. Most changes take e
 -- Set a config value
 SET CONFIG ai.default.provider = 'groq';
 SET CONFIG ai.default.model = 'llama-3.3-70b-versatile';
-SET CONFIG storage.hnsw.ef_search = 100;
-SET CONFIG search.rag.graph_depth = 3;
+SET CONFIG control_events.retention = '30d';
 ```
 
 ### SHOW CONFIG
@@ -404,7 +403,7 @@ SHOW CONFIG
 
 -- Show config subtree
 SHOW CONFIG ai
-SHOW CONFIG storage
+SHOW CONFIG control_events
 SHOW CONFIG backup
 ```
 
