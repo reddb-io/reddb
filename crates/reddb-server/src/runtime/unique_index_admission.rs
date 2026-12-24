@@ -1061,6 +1061,17 @@ mod tests {
         (directory, Arc::new(runtime))
     }
 
+    /// Run `f` as a user who may write. No fast path takes its statements.
+    fn as_writer<T>(f: impl FnOnce() -> T) -> T {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        set_current_auth_identity("writer".to_string(), crate::auth::Role::Write);
+        let result = f();
+        clear_current_auth_identity();
+        result
+    }
+
     fn insert_seven(runtime: &RedDBRuntime) -> Result<(), String> {
         let row = [Value::Integer(7), Value::text("again"), Value::Integer(100)];
         runtime
@@ -1110,7 +1121,7 @@ mod tests {
     }
 
     /// The `INSERT` stops after it asked the index, and the `UPDATE` runs.
-    fn insert_stops_for_an_update(saved: bool, update: &'static str, engine: &str) {
+    fn insert_stops_for_an_update(saved: bool, login: bool, update: &'static str, engine: &str) {
         let (directory, runtime) = keyed_table(saved);
         let (to_test, from_pause) = mpsc::channel();
         let writer = Arc::clone(&runtime);
@@ -1126,7 +1137,11 @@ mod tests {
             let in_between = is_finished.recv_timeout(Duration::from_secs(3)).is_ok();
             to_test.send((update, in_between)).expect("test waits");
         })));
-        let insert = insert_seven(&runtime);
+        let insert = if login {
+            as_writer(|| insert_seven(&runtime))
+        } else {
+            insert_seven(&runtime)
+        };
         let (update, in_between) = from_pause
             .try_recv()
             .expect("the INSERT did not stop where this test needs it");
@@ -1182,12 +1197,12 @@ mod tests {
 
     #[test]
     fn an_insert_beside_a_fast_update_of_its_key_is_refused() {
-        insert_stops_for_an_update(false, FAST_UPDATE, "runtime-dml-fast");
+        insert_stops_for_an_update(false, false, FAST_UPDATE, "runtime-dml-fast");
     }
 
     #[test]
     fn an_insert_beside_a_normal_update_of_its_key_is_refused() {
-        insert_stops_for_an_update(false, NORMAL_UPDATE, "runtime-dml");
+        insert_stops_for_an_update(false, false, NORMAL_UPDATE, "runtime-dml");
     }
 
     #[test]
@@ -1195,10 +1210,53 @@ mod tests {
         update_stops_for_two_inserts(false);
     }
 
+    #[test]
+    fn an_insert_with_a_login_beside_an_update_of_its_key_is_refused() {
+        insert_stops_for_an_update(false, true, FAST_UPDATE, "runtime-dml-fast");
+        insert_stops_for_an_update(false, true, NORMAL_UPDATE, "runtime-dml");
+    }
+
+    #[test]
+    fn a_literal_insert_with_a_login_keeps_its_rules() {
+        let (_directory, runtime) = keyed_table(true);
+        as_writer(|| {
+            let run = |sql: &str| runtime.execute_query(sql);
+            assert_eq!(
+                run("INSERT INTO keyed (id, val, n) VALUES (100, 'new', -1)")
+                    .expect("a new key")
+                    .affected_rows,
+                1
+            );
+            for refused in [
+                "INSERT INTO keyed (id, val, n) VALUES (100, 'again', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (7, 'again', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (NULL, 'no key', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (101, 'no number', 'x')",
+            ] {
+                assert!(run(refused).is_err(), "{refused}");
+            }
+            // Not every column, so this one goes the other way.
+            run("INSERT INTO keyed (id) VALUES (102)").expect("a key alone");
+        });
+        assert_eq!(
+            values(&runtime, "SELECT id FROM keyed WHERE id >= 100", "id").len(),
+            2
+        );
+    }
+
     /// Its key is after the saved ones, so the index can tell without the disk
     /// that it is new. The `UPDATE` is where a slow disk would hold it.
     #[test]
     fn an_insert_of_a_new_key_does_not_wait_for_an_update_of_a_saved_table() {
+        insert_beside_an_update_of_a_saved_table(false);
+    }
+
+    #[test]
+    fn an_insert_with_a_login_does_not_wait_for_an_update_of_a_saved_table() {
+        insert_beside_an_update_of_a_saved_table(true);
+    }
+
+    fn insert_beside_an_update_of_a_saved_table(login: bool) {
         let (_directory, runtime) = keyed_table(true);
         let (committed, is_committed) = mpsc::channel();
         let (go_on, may_go_on) = mpsc::channel::<()>();
@@ -1217,14 +1275,23 @@ mod tests {
         let (inserted, is_inserted) = mpsc::channel();
         let insert = std::thread::spawn(move || {
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
-            let result = writer.execute_query_with_params(INSERT_KEYED, &row);
+            let insert = || writer.execute_query_with_params(INSERT_KEYED, &row);
+            let result = if login { as_writer(insert) } else { insert() };
             let _ = inserted.send(());
-            result.map(|result| result.affected_rows)
+            result.map(|result| (result.engine, result.affected_rows))
         });
         let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
         go_on.send(()).expect("the UPDATE waits");
         update.join().expect("update thread").expect("update");
-        assert_eq!(insert.join().expect("insert thread").expect("insert"), 1);
+        let engine = if login {
+            "runtime-dml"
+        } else {
+            "runtime-dml-fast"
+        };
+        assert_eq!(
+            insert.join().expect("insert thread").expect("insert"),
+            (engine, 1)
+        );
         assert!(
             in_between,
             "the INSERT waited for the UPDATE of another row"
@@ -1233,8 +1300,10 @@ mod tests {
 
     #[test]
     fn inserts_beside_updates_of_a_saved_table_are_refused() {
-        insert_stops_for_an_update(true, FAST_UPDATE, "runtime-dml-fast");
-        insert_stops_for_an_update(true, NORMAL_UPDATE, "runtime-dml");
+        for login in [false, true] {
+            insert_stops_for_an_update(true, login, FAST_UPDATE, "runtime-dml-fast");
+            insert_stops_for_an_update(true, login, NORMAL_UPDATE, "runtime-dml");
+        }
         update_stops_for_two_inserts(true);
     }
 }
