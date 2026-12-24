@@ -290,10 +290,11 @@ pub struct PhysicalMetadataFile {
 mod helpers;
 mod json_codec;
 mod metadata_file;
+pub(crate) use metadata_file::check_collection_models;
 pub mod shm;
 
 pub(crate) use reddb_engine::catalog::codec::{
-    deserialize_collection_contracts, serialize_collection_contracts,
+    decoded_contract_entries, deserialize_collection_contracts, serialize_collection_contracts,
 };
 
 pub use self::shm::{

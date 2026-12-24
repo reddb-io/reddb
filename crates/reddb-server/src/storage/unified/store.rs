@@ -559,6 +559,9 @@ struct RetiredBTree {
     published: bool,
 }
 
+/// Key of the record with every collection declaration.
+pub(crate) const PHYSICAL_METADATA_KEY: &str = "physical";
+
 mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
