@@ -75,6 +75,25 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
         self.assertIn('GITHUB_STEP_SUMMARY', docs)
         self.assertNotIn('sleep', docs)
 
+    def test_native_promotion_skips_compilation_but_keeps_smoke_and_upload(self):
+        jobs = RELEASE['jobs']
+        self.assertIn('inputs.build_only', jobs['qualification']['if'])
+        self.assertIn('verify-native-sdk', jobs['qualification']['needs'])
+        for job, smoke in [('build', 'Smoke test'), ('build-static', 'Verify static linkage for distroless'),
+                           ('build-addon', 'Smoke-test Node addon')]:
+            steps = jobs[job]['steps']
+            restores = [s for s in steps if 'release_artifacts.py restore' in s.get('run', '')]
+            self.assertEqual(len(restores), 1)
+            self.assertEqual(restores[0]['if'], "needs.plan.outputs.archives != ''")
+            builds = [s for s in steps if 'cargo build' in s.get('run', '')]
+            self.assertTrue(builds)
+            for step in builds:
+                self.assertEqual(step['if'], "needs.plan.outputs.archives == ''")
+            check = next(s for s in steps if s.get('name') == smoke)
+            self.assertEqual(check.get('if'), 'matrix.smoke != false' if job == 'build' else None)
+            self.assertTrue(steps[-1]['uses'].startswith('actions/upload-artifact@'))
+            self.assertNotIn('if', steps[-1])
+
     def test_standard_native_arm_runner_is_accepted(self):
         workflow = {'on': {'workflow_dispatch': {}}, 'jobs': {'build': {'runs-on': 'ubuntu-24.04-arm'}}}
         self.assertEqual(self.check_workflow(workflow).returncode, 0)
