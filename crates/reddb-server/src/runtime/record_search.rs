@@ -1469,6 +1469,7 @@ impl<'a> JoinRecordMerger<'a> {
                     let k: &str = key;
                     if !k.starts_with('_')
                         || k == JOIN_LEFT_AGGREGATE_INPUTS
+                        || k.starts_with(join_own_columns::HIDDEN)
                         || (copy_absent && k.starts_with(JOIN_ABSENT_RELATION))
                     {
                         merged.set_arc(Arc::clone(key), value.clone());
@@ -1494,9 +1495,9 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 }
             }
-            for (name, value) in join_own_columns::named(&self.own, self.left_table_alias, &merged)
+            for (own, value) in join_own_columns::values(&self.own, self.left_table_alias, &merged)
             {
-                merged.set(&name, value);
+                own.set(&mut merged, &value);
             }
         } else if !self.left_table_alias.is_empty() {
             merged.set(
@@ -1508,7 +1509,9 @@ impl<'a> JoinRecordMerger<'a> {
         if let Some(right_record) = right {
             for (key, value) in right_record.iter_fields() {
                 let key_str: &str = key;
-                if key_str.starts_with(JOIN_ABSENT_RELATION) {
+                if key_str.starts_with(JOIN_ABSENT_RELATION)
+                    || key_str.starts_with(join_own_columns::HIDDEN)
+                {
                     merged.set_arc(Arc::clone(key), value.clone());
                 } else if merged.contains_column(key_str) {
                     if let Some(prefix) = self.right_prefix {
@@ -1523,8 +1526,8 @@ impl<'a> JoinRecordMerger<'a> {
                 }
             }
             if let Some(prefix) = self.right_prefix {
-                for (name, value) in join_own_columns::named(&self.own, prefix, right_record) {
-                    merged.set(&name, value);
+                for (own, value) in join_own_columns::values(&self.own, prefix, right_record) {
+                    own.set(&mut merged, &value);
                 }
             }
 
