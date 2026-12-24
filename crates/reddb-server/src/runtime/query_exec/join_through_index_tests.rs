@@ -85,8 +85,16 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
 /// 2,500 customers and 6,000 orders. Customer 7 has half of the orders, some
 /// orders have no customer, and customers from 300 on have none.
 fn shop() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = open(RedDBOptions::in_memory());
     fill(&runtime);
+    runtime
+}
+
+/// Without the background tasks. A write of theirs during a `JOIN` makes it
+/// read both tables once, and that is not what these tests look at.
+fn open(options: RedDBOptions) -> RedDBRuntime {
+    let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+    runtime.stop_background_tasks_for_test();
     runtime
 }
 
@@ -272,7 +280,7 @@ fn a_saved_table_uses_a_bare_condition_only_when_it_is_sure() {
             crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
         )
         .expect("profile");
-    let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+    let seed = open(options.clone());
     fill(&seed);
     for sql in [
         "CREATE TABLE bills (bill INT PRIMARY KEY, buyer INT, total INT) STRICT",
@@ -294,10 +302,11 @@ fn a_saved_table_uses_a_bare_condition_only_when_it_is_sure() {
     );
     seed.flush().expect("checkpoint");
     drop(seed);
-    let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+    let mut runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options)
     })
     .expect("opened again");
+    runtime.stop_background_tasks_for_test();
     let shop = "SELECT total, name FROM orders JOIN customers ON orders.customer = customers.id";
     let sql = format!("{shop} WHERE region = 'r3' AND orders.customer = 60");
     assert_eq!(check(&runtime, &sql, Some(false)), 1);
@@ -537,7 +546,7 @@ fn row_policies_and_masks_hold() {
 
 #[test]
 fn a_tenant_sees_its_own_rows_only() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = open(RedDBOptions::in_memory());
     for sql in [
         "CREATE TABLE buyers (id INT PRIMARY KEY, org TEXT, name TEXT) TENANT BY (org)",
         "CREATE TABLE bills (id INT PRIMARY KEY, buyer INT, org TEXT) TENANT BY (org)",
