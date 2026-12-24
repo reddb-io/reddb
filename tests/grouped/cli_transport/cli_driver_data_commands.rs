@@ -150,8 +150,10 @@ fn data_commands_without_a_database_fail() {
         .output()
         .expect("spawn red query");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"[{\"one\":1}]
-");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[{"one":1}]"#
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("isn't saved"));
 }
 
@@ -358,18 +360,21 @@ fn admin_query_output_matches_driver_row_format_golden() {
 }
 
 /// Serve `bodies` in order as `200 OK` JSON responses on a throwaway port.
-fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
+/// The handle returns the start of each request.
+fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
     let address = listener
         .local_addr()
         .expect("mock HTTP address")
         .to_string();
     let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
         for body in bodies {
             let (mut stream, _) = listener.accept().expect("accept HTTP request");
             let mut request = [0u8; 8192];
             let count = stream.read(&mut request).expect("read HTTP request");
             assert!(count > 0, "empty HTTP request");
+            requests.push(String::from_utf8_lossy(&request[..count]).into_owned());
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -379,6 +384,7 @@ fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()
                 .write_all(response.as_bytes())
                 .expect("write HTTP response");
         }
+        requests
     });
     (address, handle)
 }
@@ -506,6 +512,45 @@ fn admin_cache_stats_renders_the_aligned_metric_value_table() {
         )
     );
     server.join().expect("mock HTTP server");
+}
+
+/// B-677: the parser refused these flags of `red admin cache`.
+#[test]
+fn admin_cache_accepts_its_documented_flags() {
+    let value = support::temp_db_file("cli-cache-value");
+    std::fs::write(&value, "new").expect("write value file");
+    let file = value.display().to_string();
+    let (address, server) = mock_http_server(vec![r#"{"ok":true}"#, r#"{"ok":true}"#]);
+    let sweep = ["admin", "cache", "sweep", "--limit-entries", "10"];
+    let set = [
+        "admin",
+        "cache",
+        "compare-and-set",
+        "--namespace",
+        "ns",
+        "--key",
+        "k",
+        "--new-version",
+        "2",
+        "--expected-version",
+        "1",
+        "--value",
+        &file,
+    ];
+    for args in [&sweep[..], &set[..]] {
+        let output = run_red_admin(&[args, &["--bind", &address]].concat());
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let requests = server.join().expect("mock HTTP server");
+    assert!(requests[0].starts_with("POST /admin/blob_cache/sweep"));
+    assert!(requests[1].starts_with("POST /admin/cache/compare-and-set"));
+
+    let output = run_red_admin(&["admin", "cache", "sweep", "--limit-millis", "soon"]);
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]

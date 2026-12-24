@@ -1095,6 +1095,14 @@ fn admin_flags() -> Vec<FlagSchema> {
             .with_description("Skip destructive-command confirmation"),
         FlagSchema::boolean("if-exists")
             .with_description("Suppress errors for a missing collection"),
+        FlagSchema::new("limit-entries").with_description("Most entries of one cache sweep"),
+        FlagSchema::new("limit-millis").with_description("Most milliseconds of one cache sweep"),
+        FlagSchema::new("namespace").with_description("Cache namespace of compare-and-set"),
+        FlagSchema::new("key").with_description("Cache key of compare-and-set"),
+        FlagSchema::new("value").with_description("File with the new value of compare-and-set"),
+        FlagSchema::new("new-version").with_description("New version of compare-and-set"),
+        FlagSchema::new("expected-version")
+            .with_description("Write only if the cache has this version (compare-and-set)"),
     ]
 }
 

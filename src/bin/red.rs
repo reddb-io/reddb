@@ -5813,7 +5813,9 @@ fn run_server_status_command(flags: &HashMap<String, FlagValue>, json_mode: bool
         number(store.and_then(|store| store.get("collection_count"))),
         number(store.and_then(|store| store.get("total_entities"))),
     ) else {
-        fail(format!("{bind} answered without the numbers of a RedDB server"));
+        fail(format!(
+            "{bind} answered without the numbers of a RedDB server"
+        ));
     };
     let uptime_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5844,7 +5846,7 @@ fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let client = OperatorClient::new(&bind, token.as_deref());
 
     match subcommand {
-        "cache" => run_admin_cache_command(&client, json_mode, &args),
+        "cache" => run_admin_cache_command(flags, &client, json_mode, &args),
         "collections" => run_admin_collections_command(flags, &client, json_mode, &args),
         "indices" => run_admin_indices_command(flags, &client, json_mode, &args),
         "policies" => run_admin_policies_command(flags, &client, json_mode, &args),
@@ -6306,10 +6308,28 @@ fn admin_execute_ddl_command(
         }
     }
 }
-fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&str]) {
+
+fn run_admin_cache_command(
+    flags: &HashMap<String, FlagValue>,
+    client: &OperatorClient,
+    json_mode: bool,
+    args: &[&str],
+) {
     let subcommand = args.first().copied().unwrap_or("help");
     let sub_args = args.get(1..).unwrap_or_default();
     let command = format!("admin.cache.{subcommand}");
+    let number = |name: &str| -> Option<u64> {
+        flag_string(flags, name).map(|text| {
+            text.parse().unwrap_or_else(|_| {
+                admin_usage_error(
+                    &command,
+                    &format!("--{name} must be a whole number, got `{text}`"),
+                    "run `red admin cache help`",
+                    json_mode,
+                )
+            })
+        })
+    };
     // Text mode announces what happened before echoing the server body.
     let mut prelude: Option<String> = None;
     let result = match subcommand {
@@ -6333,80 +6353,49 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
             runtime.block_on(http.post_json("/admin/blob_cache/flush_namespace", &body))
         }
         "sweep" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .and_then(|pair| pair[1].parse::<u64>().ok())
-            };
             let mut fields = Vec::new();
-            if let Some(limit) = value("--limit-entries") {
-                fields.push(("limit_entries", JsonValue::number(limit as f64)));
-            }
-            if let Some(limit) = value("--limit-millis") {
-                fields.push(("limit_millis", JsonValue::number(limit as f64)));
+            for (flag, field) in [
+                ("limit-entries", "limit_entries"),
+                ("limit-millis", "limit_millis"),
+            ] {
+                if let Some(limit) = number(flag) {
+                    fields.push((field, JsonValue::number(limit as f64)));
+                }
             }
             prelude = Some("sweep complete".to_string());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.post_json("/admin/blob_cache/sweep", &JsonValue::object(fields)))
         }
         "compare-and-set" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .map(|pair| pair[1])
+            let required = |name: &str| {
+                flag_string(flags, name)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        admin_usage_error(
+                            &command,
+                            &format!("--{name} is required"),
+                            "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE [--expected-version N]",
+                            json_mode,
+                        )
+                    })
             };
-            let namespace = value("--namespace").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--namespace is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let key = value("--key").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--key is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let new_version = value("--new-version")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or_else(|| {
-                    admin_usage_error(
-                        "admin.cache.compare-and-set",
-                        "--new-version (u64) is required",
-                        "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                        json_mode,
-                    )
-                });
-            let value_path = value("--value").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--value FILE is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let bytes = std::fs::read(value_path).unwrap_or_else(|err| {
+            let namespace = required("namespace");
+            let key = required("key");
+            required("new-version");
+            let new_version = number("new-version").unwrap_or_default();
+            let expected_version = number("expected-version");
+            let value_path = required("value");
+            let bytes = std::fs::read(&value_path).unwrap_or_else(|err| {
                 if json_mode {
-                    json_error(
-                        "admin.cache.compare-and-set",
-                        &format!("failed to read {value_path}: {err}"),
-                    );
+                    json_error(&command, &format!("failed to read {value_path}: {err}"));
                 }
                 eprintln!("error: failed to read {value_path}: {err}");
                 std::process::exit(1);
             });
-            let expected_version =
-                value("--expected-version").and_then(|value| value.parse::<u64>().ok());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.blob_cache_compare_and_set(
-                namespace,
-                key,
+                &namespace,
+                &key,
                 &bytes,
                 new_version,
                 expected_version,
