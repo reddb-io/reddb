@@ -113,8 +113,8 @@ fn matched_release_pages() {
     sample(&db,"prime_most",most,1);
     sample(&db,"warm_most",most,11);
     for rows in SIZES {
-        for (name, kind) in [("nothing", 99), ("one_in_20", 3)] {
-            let sql = format!("SELECT id, created FROM t{rows} WHERE kind = {kind} ORDER BY created DESC LIMIT 10");
+        for (name, kind) in [("nothing", "= 99"), ("one_in_20", "= 3"), ("one_in_10", "< 2")] {
+            let sql = format!("SELECT id, created FROM t{rows} WHERE kind {kind} ORDER BY created DESC LIMIT 10");
             sample(&db,&format!("prime_{name}_{rows}"),&sql,1);
             sample(&db,&format!("warm_{name}_{rows}"),&sql,101);
         }
