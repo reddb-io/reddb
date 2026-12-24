@@ -180,7 +180,8 @@ fn checkpoint_profile() {
         }
         let mut seen = before.checkpoints_total;
         let mut held = before.lock_hold_ms_total;
-        let (mut rss, mut segment, mut log, mut sampled) = (0, 0, 0, Instant::now());
+        let (mut rss, mut segment, mut log) = (0u64, 0u64, 0u64);
+        let mut sampled = Instant::now();
         println!(
             "BEFORE rss_mb={} segment_mb={}",
             resident_kb() / 1024,
@@ -194,8 +195,8 @@ fn checkpoint_profile() {
             if sampled.elapsed() > Duration::from_millis(50) {
                 sampled = Instant::now();
                 rss = rss.max(resident_kb());
-                segment = segment.max(store.segment_memory_bytes());
-                log = log.max(store.wal_bytes());
+                segment = segment.max(store.segment_memory_bytes() as u64);
+                log = log.max(store.wal_bytes() as u64);
             }
             let now = store.volume_delta_telemetry();
             if now.checkpoints_total != seen {

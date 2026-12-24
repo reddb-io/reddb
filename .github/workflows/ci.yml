@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        list: ['same', '262_144', '2_097_152']
+        list: ['262_144', '2_097_152']
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -56,7 +56,10 @@ jobs:
             # A folder of its own: with a shared one cargo kept the engine of
             # the version before.
             export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$name"
-            cargo test --locked --release -p reddb-io-server --lib --no-run --message-format=json > "$RUNNER_TEMP/$name.json"
+            cargo test --locked --release -p reddb-io-server --lib --no-run --message-format=json > "$RUNNER_TEMP/$name.json" || {
+              jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered' "$RUNNER_TEMP/$name.json"
+              exit 1
+            }
             exe=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable // empty' "$RUNNER_TEMP/$name.json" | tail -1)
             cp "$exe" "$RUNNER_TEMP/$name.bin"
             rm -rf "$CARGO_TARGET_DIR"

@@ -129,6 +129,8 @@ if limit != "same":
             ("const DELTA_CHECKPOINT_ROWS: usize = 12_288;", f"const DELTA_CHECKPOINT_ROWS: usize = {scale} * 12_288;"),
             ("const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 32 * 1024 * 1024;", f"const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = {scale} * 32 * 1024 * 1024;"),
             ("if projected_bytes > 8 * 1024 * 1024 {", f"if projected_bytes > {scale} * 8 * 1024 * 1024 {{"),
+            # A test's constant, which would fall below zero.
+            ("const BASE: usize = 80_000 - ", "const BASE: usize = 80_000_000 - "),
             ("const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;", "const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 4096 * 1024 * 1024;"),
         ],
     )
