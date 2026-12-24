@@ -2656,22 +2656,6 @@ impl PrimaryQueueStore {
 
     /// Maximum attempt count recorded across any group for `message_id`
     /// (used by `SELECT ... FROM queue` views).
-    pub(crate) fn read_max_recorded_attempts(&self, queue: &str, message_id: MessageId) -> u32 {
-        let from_attempts = self
-            .subject_rows(KIND_ATTEMPTS_LC, queue, None, Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        let from_pending = self
-            .subject_rows(KIND_PENDING_LC, queue, None, Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        from_attempts.max(from_pending)
-    }
-
     /// Attempts per message of `queue`, for every message delivered at least once.
     pub(crate) fn recorded_attempts(&self, queue: &str) -> HashMap<MessageId, u64> {
         let mut recorded = HashMap::new();

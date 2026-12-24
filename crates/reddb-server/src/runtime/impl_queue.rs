@@ -4461,21 +4461,25 @@ pub(super) fn load_queue_message_views_with_runtime(
                     return true;
                 }
             }
-            if let Some(mut view) = queue_message_view_from_entity(entity.clone()) {
-                view.available_at_ns = read_message_available_at_ns(store, queue, view.id);
-                view.ordering_key = read_message_ordering_key(store, queue, view.id);
-                if let Some(rt) = runtime {
-                    let ps = PrimaryQueueStore::new(rt.clone());
-                    let meta_attempts = ps.read_max_recorded_attempts(queue, view.id.raw());
-                    if meta_attempts > view.attempts {
-                        view.attempts = meta_attempts;
-                    }
-                }
-                views.push(view);
-            }
+            views.extend(queue_message_view_from_entity(entity.clone()));
             true
         },
     )?;
+    // Not during the scan: it keeps the rows of the queue locked. These reads
+    // wait for a write in progress, and that write can wait for those rows.
+    let attempts = match runtime {
+        Some(rt) if !views.is_empty() => {
+            PrimaryQueueStore::new(rt.clone()).recorded_attempts(queue)
+        }
+        _ => HashMap::new(),
+    };
+    for view in &mut views {
+        view.available_at_ns = read_message_available_at_ns(store, queue, view.id);
+        view.ordering_key = read_message_ordering_key(store, queue, view.id);
+        if let Some(&attempts) = attempts.get(&view.id.raw()) {
+            view.attempts = view.attempts.max(attempts as u32);
+        }
+    }
     Ok(views)
 }
 
@@ -5709,6 +5713,68 @@ mod presence_integration_tests {
             .store()
             .get_collection("t_events_outbox_dlq")
             .is_none());
+    }
+
+    /// A reader once waited for a write while it kept the rows of the queue
+    /// locked, and the write waited for those rows. Both waited forever, and
+    /// with them every other write.
+    #[test]
+    fn reading_a_queue_does_not_block_writers_forever() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for options in [
+            RedDBOptions::in_memory(),
+            RedDBOptions::persistent(directory.path().join("queue.rdb")),
+        ] {
+            let rt = RedDBRuntime::with_options(options).unwrap();
+            rt.execute_query("CREATE QUEUE jobs").unwrap();
+            for message in 0..200 {
+                rt.execute_query(&format!("QUEUE PUSH jobs 'm{message}'"))
+                    .unwrap();
+            }
+            let (finished, wait) = std::sync::mpsc::channel();
+            for query in [
+                "SELECT id, attempts FROM QUEUE jobs",
+                "QUEUE LEN jobs",
+                "QUEUE PUSH jobs 'more'",
+                "QUEUE PUSH jobs 'even more'",
+            ] {
+                let (rt, finished) = (rt.clone(), finished.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..150 {
+                        rt.execute_query(query).unwrap();
+                    }
+                    finished.send(query).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                wait.recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("a command still waits for another one");
+            }
+            assert_eq!(queue_len(&rt, "jobs"), 500);
+        }
+    }
+
+    /// The attempts that a reader shows are those of the deliveries.
+    #[test]
+    fn a_reader_sees_the_attempts_of_every_message() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        for sql in [
+            "CREATE QUEUE jobs MAX_ATTEMPTS 5",
+            "QUEUE GROUP CREATE jobs workers",
+            "QUEUE PUSH jobs 'one'",
+            "QUEUE PUSH jobs 'two'",
+            "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        let answer = rt.execute_query("SELECT attempts FROM QUEUE jobs").unwrap();
+        let attempts: Vec<_> = answer
+            .result
+            .records
+            .iter()
+            .map(|record| record.get("attempts").expect("attempts").display_string())
+            .collect();
+        assert_eq!(attempts, ["1", "0"]);
     }
 
     fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
