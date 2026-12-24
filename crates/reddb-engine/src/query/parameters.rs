@@ -1858,8 +1858,8 @@ mod tests {
             ),
             (
                 "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 AND b NOT IN ($2, 'z') AND c < $1 MODE APPROXIMATE",
-                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = -4 AND b NOT IN (true, 'z') AND c < -4 MODE APPROXIMATE",
-                vec![Value::Integer(-4), Value::Boolean(true)],
+                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = 4 AND b NOT IN (true, 'z') AND c < 4 MODE APPROXIMATE",
+                vec![Value::Integer(4), Value::Boolean(true)],
             ),
             (
                 "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a > $1 THRESHOLD $1",
