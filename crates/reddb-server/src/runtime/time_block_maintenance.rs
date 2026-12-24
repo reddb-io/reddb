@@ -1,13 +1,23 @@
 //! Packs the finished time blocks of a hypertable.
 //!
-//! Checkpoints by write volume skip the packing, because a growing table would
-//! then be read in full again and again. Without this worker, only a manual
-//! checkpoint packed the blocks, and a count over a time range read every row
-//! (B-733).
-use std::collections::HashMap;
+//! Checkpoints by write volume skip the packing, because it reads the whole
+//! table. Without this worker, only a manual checkpoint packed the blocks, and
+//! a count over a time range read every row (B-733).
+//!
+//! A pass reads only the rows that no block holds yet. The table's proof knows
+//! them. A table without a proof is read once in full to begin with.
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::RedDBRuntime;
+use super::impl_timeseries::{
+    plain_row_time, read_saved_rows, seal_time_block, usable_projection, TIME_BLOCK_BUFFER_POINTS,
+};
+use super::{RedDBError, RedDBResult, RedDBRuntime};
+use crate::storage::timeseries::chunk::SealedChunkStorage;
+use crate::storage::timeseries::hypertable::{NewBlock, SealedColumnBlock, UnpackedRows};
+use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
+use crate::storage::unified::SegmentManager;
 
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// A table without new rows for this long is packed at once.
@@ -26,8 +36,20 @@ struct Table {
     attempts: u8,
 }
 
+/// A table that a pass can do something for.
+struct Waiting {
+    rows: u64,
+    blocks: usize,
+    /// A finished block isn't packed. Otherwise the table only has no proof.
+    finished: bool,
+}
+
 pub(super) struct TimeBlockMaintenance {
     tables: HashMap<String, Table>,
+    /// The number of rows at the last read in full. The next one waits until
+    /// the table has twice as many, so all of them together stay in proportion
+    /// to the rows that were written.
+    full_reads: HashMap<String, u64>,
     look_every: Duration,
     quiet_for: Duration,
     next_look: Instant,
@@ -45,6 +67,7 @@ impl TimeBlockMaintenance {
         let now = Instant::now();
         Self {
             tables: HashMap::new(),
+            full_reads: HashMap::new(),
             look_every,
             quiet_for,
             next_look: now,
@@ -52,7 +75,7 @@ impl TimeBlockMaintenance {
         }
     }
 
-    /// Returns whether it took a checkpoint.
+    /// Returns whether it made a pass.
     pub(super) fn tick(&mut self, rt: &RedDBRuntime) -> bool {
         let now = Instant::now();
         if now < self.next_look {
@@ -62,55 +85,87 @@ impl TimeBlockMaintenance {
         if !rt.may_pack_time_blocks() {
             return false;
         }
-        let waiting = rt.hypertables_with_finished_rows();
+        let waiting = rt.hypertables_waiting_for_blocks();
         self.tables.retain(|name, _| waiting.contains_key(name));
         let mut due = Vec::new();
-        for (name, (rows, blocks)) in waiting {
+        for (name, waiting) in waiting {
             let table = self.tables.entry(name.clone()).or_insert(Table {
-                rows,
-                blocks,
+                rows: waiting.rows,
+                blocks: waiting.blocks,
                 found: now,
                 since: now,
                 attempts: 0,
             });
-            if table.blocks != blocks {
-                table.blocks = blocks;
+            if table.blocks != waiting.blocks {
+                table.blocks = waiting.blocks;
                 table.attempts = 0;
             }
-            if table.rows != rows {
-                table.rows = rows;
+            if table.rows != waiting.rows {
+                table.rows = waiting.rows;
                 table.since = now;
             }
-            if table.attempts < ATTEMPTS
-                && (now - table.since >= self.quiet_for || now - table.found >= WAIT_MAX)
-            {
-                due.push(name);
+            // The first read in full is the shortest one. Don't wait for it.
+            let ready = !waiting.finished
+                || now - table.since >= self.quiet_for
+                || now - table.found >= WAIT_MAX;
+            if table.attempts < ATTEMPTS && ready {
+                due.push((name, waiting.rows));
             }
         }
         if due.is_empty() || now < self.next_pass {
             return false;
         }
-        for name in &due {
+        for (name, _) in &due {
             if let Some(table) = self.tables.get_mut(name) {
                 table.attempts += 1;
             }
         }
         let started = Instant::now();
-        if let Err(error) = rt.checkpoint_local_with(
-            crate::storage::unified::store::ReaderDeferral::Allowed,
-            None,
-        ) {
-            tracing::warn!(target: "reddb::checkpoint", %error, "checkpoint for finished time blocks failed");
+        if let Err(error) = self.pass(rt, &due) {
+            tracing::warn!(target: "reddb::checkpoint", %error, "packing finished time blocks failed");
         }
         let took = started.elapsed();
         tracing::debug!(
             target: "reddb::checkpoint",
             tables = due.len(),
             elapsed_ms = took.as_millis() as u64,
-            "finished time blocks packed"
+            "looked for finished time blocks"
         );
         self.next_pass = Instant::now() + PASS_EVERY.max(took * 10);
         true
+    }
+
+    fn pass(&mut self, rt: &RedDBRuntime, due: &[(String, u64)]) -> RedDBResult<()> {
+        // Blocks are packed from saved rows only.
+        if due.iter().any(|(name, _)| rt.finished_rows_in_memory(name)) {
+            rt.checkpoint_local_with_options(
+                crate::storage::unified::store::ReaderDeferral::Allowed,
+                None,
+                true,
+                || {},
+            )?;
+        }
+        let mut packed = 0;
+        for (name, rows) in due {
+            if !rt.may_pack_time_blocks() {
+                break;
+            }
+            if !rt.has_row_list(name) {
+                let last = self.full_reads.get(name).copied().unwrap_or(0);
+                if *rows < last.saturating_mul(2) {
+                    continue;
+                }
+                self.full_reads.insert(name.clone(), *rows);
+                rt.read_time_blocks_in_full(name);
+            }
+            packed += rt.pack_finished_blocks(name)?;
+        }
+        if packed > 0 {
+            rt.db()
+                .persist_metadata()
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -123,74 +178,236 @@ impl RedDBRuntime {
         }
         !db.options().read_only
             && db.options().auto_checkpoint_pages != 0
+            && self
+                .check_write(super::write_gate::WriteKind::Maintenance)
+                .is_ok()
             && self.inner.lifecycle.phase() == super::lifecycle::Phase::Ready
             && self.reader_deferral_available()
             && !self.hardware_governor().should_shed_background()
     }
 
-    /// Hypertables with finished blocks that a pass would pack, or whose packed
-    /// blocks no query can use before a pass checks them, with their number of
-    /// rows and blocks.
-    fn hypertables_with_finished_rows(&self) -> HashMap<String, (u64, usize)> {
+    /// The table and its blocks, if queries could use packed blocks of it.
+    fn packable_hypertable(
+        &self,
+        name: &str,
+    ) -> Option<(HypertableSpec, Arc<SegmentManager>, Vec<ChunkMeta>)> {
         let db = self.db();
         let registry = db.hypertables();
-        let floor = self.inner.columnar_projection_size_floor_rows.max(1) as u64;
+        let spec = registry.get(name)?;
+        let contract = db.collection_contract_arc(name)?;
+        let columnar = contract
+            .analytical_storage
+            .as_ref()
+            .is_some_and(|config| config.columnar);
+        if !contract.append_only || !columnar || spec.default_ttl_ns.is_some() {
+            return None;
+        }
+        let chunks = registry.show_chunks(name);
+        if chunks.iter().any(|chunk| chunk.ttl_override_ns.is_some())
+            || !chunks
+                .windows(2)
+                .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns)
+            || self.vcs_is_versioned(name).unwrap_or(true)
+        {
+            return None;
+        }
+        let manager = db.store().get_collection(name)?;
+        Some((spec, manager, chunks))
+    }
+
+    fn block_floor(&self) -> u64 {
+        self.inner.columnar_projection_size_floor_rows.max(1) as u64
+    }
+
+    fn hypertables_waiting_for_blocks(&self) -> HashMap<String, Waiting> {
+        let db = self.db();
+        let registry = db.hypertables();
+        let floor = self.block_floor();
         let mut found = HashMap::new();
-        for spec in registry.list() {
-            if spec.default_ttl_ns.is_some()
-                || !db
-                    .collection_contract_arc(&spec.name)
-                    .is_some_and(|contract| {
-                        contract.append_only
-                            && contract
-                                .analytical_storage
-                                .as_ref()
-                                .is_some_and(|config| config.columnar)
-                    })
-            {
+        for name in registry.names() {
+            let Some((_, manager, chunks)) = self.packable_hypertable(&name) else {
                 continue;
-            }
-            let chunks = registry.show_chunks(&spec.name);
-            let newest = chunks.iter().map(|chunk| chunk.id.start_ns).max();
-            let unpacked = chunks.iter().any(|chunk| {
-                !chunk.sealed && chunk.row_count >= floor && Some(chunk.id.start_ns) != newest
-            });
-            let unchecked = || {
-                chunks
-                    .iter()
-                    .any(|chunk| chunk.sealed && chunk.columnar_page.is_some())
-                    && db
-                        .store()
-                        .get_collection(&spec.name)
-                        .is_some_and(|manager| {
-                            super::impl_timeseries::current_projection(
-                                registry, &spec.name, &manager, &chunks,
-                            )
-                            .is_none()
-                        })
             };
             let rows: u64 = chunks.iter().map(|chunk| chunk.row_count).sum();
-            // Checking the packed blocks against the rows needs this much
-            // memory. Without it no query uses them, and the pass is in vain.
-            if (unpacked || unchecked())
-                && self
-                    .try_reserve_query_buffer((rows as usize).saturating_mul(128))
-                    .is_some()
-            {
-                found.insert(spec.name, (rows, chunks.len()));
+            // `chunks` is sorted by time. The last one still gets rows.
+            let finished = chunks
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|chunk| !chunk.sealed && chunk.row_count >= floor);
+            let without_proof = || {
+                rows >= floor
+                    && manager.has_backing()
+                    && usable_projection(registry, &name, &manager).is_none()
+            };
+            if finished || without_proof() {
+                let waiting = Waiting {
+                    rows,
+                    blocks: chunks.len(),
+                    finished,
+                };
+                found.insert(name, waiting);
             }
         }
         found
     }
+
+    fn finished_rows_in_memory(&self, name: &str) -> bool {
+        let Some((spec, manager, chunks)) = self.packable_hypertable(name) else {
+            return false;
+        };
+        let newest = chunks.last().map_or(0, |chunk| chunk.id.start_ns);
+        let Some((revision, rows, _)) = manager.base_identity() else {
+            return true;
+        };
+        !manager.visit_rows_beside_base(revision, rows, |entity| {
+            plain_row_time(entity, &spec.time_column).is_some_and(|ts| ts >= newest)
+        })
+    }
+
+    /// Whether the table's proof lists the rows that no block holds.
+    fn has_row_list(&self, name: &str) -> bool {
+        let db = self.db();
+        db.store()
+            .get_collection(name)
+            .and_then(|manager| usable_projection(db.hypertables(), name, &manager))
+            .is_some_and(|proof| proof.values.is_some())
+    }
+
+    fn read_time_blocks_in_full(&self, name: &str) {
+        let Some((spec, manager, chunks)) = self.packable_hypertable(name) else {
+            return;
+        };
+        if let Some(contract) = self.db().collection_contract_arc(name) {
+            self.check_time_blocks(&spec, &chunks, &manager, &contract, true);
+        }
+    }
+
+    /// Pack the finished blocks. Reads the saved rows between the first and the
+    /// last unpacked row of these blocks, and no others.
+    fn pack_finished_blocks(&self, name: &str) -> RedDBResult<usize> {
+        let db = self.db();
+        let registry = db.hypertables();
+        let floor = self.block_floor();
+        let mut packed = 0;
+        while self.may_pack_time_blocks() {
+            let Some((spec, manager, chunks)) = self.packable_hypertable(name) else {
+                break;
+            };
+            let Some(proof) =
+                usable_projection(registry, name, &manager).filter(|proof| proof.values.is_some())
+            else {
+                break;
+            };
+            let mut due: Vec<(&ChunkMeta, UnpackedRows)> = chunks
+                .iter()
+                .rev()
+                .skip(1)
+                .filter(|chunk| !chunk.sealed)
+                .filter_map(|chunk| Some((chunk, *proof.unpacked.get(&chunk.id.start_ns)?)))
+                .filter(|(_, rows)| rows.rows >= floor)
+                .collect();
+            due.sort_unstable_by_key(|(_, rows)| rows.ids);
+            let mut points = 0u64;
+            let fits = due
+                .iter()
+                .take_while(|(_, rows)| {
+                    let first = points == 0;
+                    points += rows.rows;
+                    first || points <= TIME_BLOCK_BUFFER_POINTS as u64
+                })
+                .count();
+            due.truncate(fits);
+            if due.is_empty() {
+                break;
+            }
+            let points: u64 = due.iter().map(|(_, rows)| rows.rows).sum();
+            let Some(_scratch) =
+                self.try_reserve_query_buffer((points as usize).saturating_mul(64))
+            else {
+                break;
+            };
+            let Some(blocks) = read_blocks(&manager, &spec, &due) else {
+                break;
+            };
+            let analytical = db
+                .collection_contract_arc(name)
+                .and_then(|contract| contract.analytical_storage.clone());
+            let mut new = Vec::with_capacity(due.len());
+            for (chunk, rows) in due {
+                let mut points = blocks.get(&chunk.id.start_ns).cloned().unwrap_or_default();
+                // Equal times keep the order of the row IDs, as in a full check.
+                points.sort_by_key(|(ts, _)| *ts);
+                let (SealedChunkStorage::Columnar(bytes), clock_proof) =
+                    seal_time_block(name, analytical.as_ref(), registry, chunk, &points)?
+                else {
+                    return Ok(packed);
+                };
+                let page = db.write_column_block_page(&bytes).map_err(|error| {
+                    RedDBError::Internal(format!("columnar page write failed: {error}"))
+                })?;
+                new.push(NewBlock {
+                    start_ns: chunk.id.start_ns,
+                    rows,
+                    page,
+                    block: Arc::new(SealedColumnBlock::new(bytes, clock_proof)),
+                });
+            }
+            let count = new.len();
+            if !registry.publish_new_blocks(name, &proof, new) {
+                break;
+            }
+            packed += count;
+        }
+        Ok(packed)
+    }
+}
+
+/// The time and value of each unpacked row, by the start of its block. `None`
+/// if the saved rows aren't the listed ones any more.
+fn read_blocks(
+    manager: &SegmentManager,
+    spec: &HypertableSpec,
+    due: &[(&ChunkMeta, UnpackedRows)],
+) -> Option<BTreeMap<u64, Vec<(u64, f64)>>> {
+    let mut blocks: BTreeMap<u64, Vec<(u64, f64)>> = due
+        .iter()
+        .map(|(chunk, rows)| (chunk.id.start_ns, Vec::with_capacity(rows.rows as usize)))
+        .collect();
+    // `due` is sorted by the first row ID. Read rows of two blocks only once.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (_, rows) in due {
+        match ranges.last_mut() {
+            Some(range) if rows.ids.0 <= range.1 => range.1 = range.1.max(rows.ids.1),
+            _ => ranges.push(rows.ids),
+        }
+    }
+    for (first, last) in ranges {
+        let complete = read_saved_rows(manager, first, last, |entity| {
+            let Some(ts) = plain_row_time(entity, &spec.time_column) else {
+                return false;
+            };
+            if let Some(points) = blocks.get_mut(&spec.chunk_start(ts)) {
+                points.push((ts, super::impl_timeseries::plain_row_value(entity)));
+            }
+            true
+        });
+        if !complete {
+            return None;
+        }
+    }
+    due.iter()
+        .all(|(chunk, rows)| blocks[&chunk.id.start_ns].len() as u64 == rows.rows)
+        .then_some(blocks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-    use crate::storage::schema::Value;
     use crate::RedDBOptions;
     use reddb_engine::storage::scan_metrics;
+    use reddb_types::Value;
 
     const SECOND: u64 = 1_000_000_000;
     /// Blocks of 100 seconds with one row a second. Three are finished.
@@ -205,13 +422,13 @@ mod tests {
         rt
     }
 
-    fn filled(path: &std::path::Path) -> RedDBRuntime {
+    fn filled(path: &std::path::Path, seconds: u64) -> RedDBRuntime {
         let rt = open(path);
         run(
             &rt,
             "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '100s'",
         );
-        insert(&rt, 0..310);
+        insert(&rt, 0..seconds);
         rt
     }
 
@@ -241,14 +458,24 @@ mod tests {
         (scan.resident, scan.decoded)
     }
 
-    fn sum(rt: &RedDBRuntime, filter: &str) -> f64 {
+    fn sum(rt: &RedDBRuntime, filter: &str) -> Value {
         let sql = format!("SELECT SUM(value) AS s FROM cpu WHERE {filter}");
         let result = rt.execute_query(&sql).expect(&sql).result;
-        match result.records[0].get("s") {
-            Some(Value::Integer(sum) | Value::BigInt(sum)) => *sum as f64,
-            Some(Value::Float(sum)) => *sum,
-            other => panic!("{sql}: {other:?}"),
-        }
+        result.records[0].get("s").expect("sum").clone()
+    }
+
+    /// Checks `COUNT` and `SUM` of the finished blocks on another connection.
+    fn seen(rt: &RedDBRuntime, connection: u64, rows: i64, total: i64) {
+        set_current_connection_id(connection);
+        count(rt, FINISHED, rows);
+        assert_eq!(sum(rt, FINISHED), Value::Integer(total));
+        clear_current_connection_id();
+    }
+
+    fn on(rt: &RedDBRuntime, connection: u64, sql: &str) {
+        set_current_connection_id(connection);
+        run(rt, sql);
+        clear_current_connection_id();
     }
 
     fn save_by_volume(rt: &RedDBRuntime) {
@@ -256,11 +483,22 @@ mod tests {
             .expect("checkpoint by write volume");
     }
 
+    fn worker() -> TimeBlockMaintenance {
+        TimeBlockMaintenance::new(Duration::ZERO, Duration::ZERO)
+    }
+
+    /// Makes a pass now, if there is work. Returns the rows that it read.
+    fn pass(worker: &mut TimeBlockMaintenance, rt: &RedDBRuntime) -> Option<u64> {
+        worker.next_pass = Instant::now();
+        let (done, metrics) = scan_metrics::capture(|| worker.tick(rt));
+        done.then_some(metrics.projection_rows_checked)
+    }
+
     #[test]
     fn finished_blocks_stay_usable_while_the_open_block_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("blocks.rdb");
-        let rt = filled(&path);
+        let rt = filled(&path, 310);
         rt.checkpoint().expect("checkpoint");
         assert_eq!(rt.columnar_chunk_count("cpu"), 3);
         assert_eq!(count(&rt, FINISHED, 300), (0, 0));
@@ -270,7 +508,7 @@ mod tests {
             insert(&rt, second..second + 1);
             assert_eq!(count(&rt, FINISHED, 300), (second - 309, 0));
         }
-        assert_eq!(sum(&rt, FINISHED), 300.0);
+        assert_eq!(sum(&rt, FINISHED), Value::Integer(300));
         save_by_volume(&rt);
         assert_eq!(count(&rt, FINISHED, 300), (0, 0));
         insert(&rt, 315..320);
@@ -284,98 +522,148 @@ mod tests {
         // A late row in a finished block counts too.
         insert(&rt, 50..51);
         assert_eq!(count(&rt, FINISHED, 301), (2, 0));
-        assert_eq!(sum(&rt, FINISHED), 301.0);
+        assert_eq!(sum(&rt, FINISHED), Value::Integer(301));
         save_by_volume(&rt);
         count(&rt, FINISHED, 301);
-        assert_eq!(sum(&rt, FINISHED), 301.0);
-        assert_eq!(
-            count(&rt, "ts >= 100000000000 AND ts < 300000000000", 200),
-            (0, 0)
-        );
+        assert_eq!(sum(&rt, FINISHED), Value::Integer(301));
+        // Only ranges with the time of the late row can't use the blocks, also
+        // after a full check and a restart.
+        let others = "ts >= 100000000000 AND ts < 300000000000";
+        assert_eq!(count(&rt, others, 200), (0, 0));
         rt.checkpoint().expect("checkpoint");
         count(&rt, FINISHED, 301);
+        assert_eq!(count(&rt, others, 200), (0, 0));
         drop(rt);
         let rt = open(&path);
         count(&rt, FINISHED, 301);
         count(&rt, "ts >= 0", 322);
+        assert_eq!(count(&rt, others, 200), (0, 0));
     }
 
     #[test]
     fn transactions_get_exact_counts_from_finished_blocks() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let rt = filled(&dir.path().join("blocks.rdb"));
+        let rt = filled(&dir.path().join("blocks.rdb"), 310);
         rt.checkpoint().expect("checkpoint");
-        let on = |connection: u64, sql: &str| {
-            set_current_connection_id(connection);
-            run(&rt, sql);
-            clear_current_connection_id();
-        };
-        let seen = |connection: u64, expected: i64| {
-            set_current_connection_id(connection);
-            count(&rt, FINISHED, expected);
-            assert_eq!(sum(&rt, FINISHED), expected as f64);
-            clear_current_connection_id();
-        };
         let late = "INSERT INTO cpu (ts, value) VALUES (50000000000, 1)";
 
-        on(1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
-        seen(1, 300);
+        on(&rt, 1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        seen(&rt, 1, 300, 300);
         // Another connection adds rows, and a third one hasn't committed yet.
-        on(2, late);
-        on(3, "BEGIN");
-        on(3, late);
+        on(&rt, 2, late);
+        on(&rt, 3, "BEGIN");
+        on(&rt, 3, late);
         for saved in [false, true] {
             if saved {
                 save_by_volume(&rt);
             }
-            seen(1, 300);
-            seen(2, 301);
-            seen(3, 302);
+            seen(&rt, 1, 300, 300);
+            seen(&rt, 2, 301, 301);
+            seen(&rt, 3, 302, 302);
         }
-        on(3, "ROLLBACK");
-        seen(1, 300);
-        seen(2, 301);
+        on(&rt, 3, "ROLLBACK");
+        seen(&rt, 1, 300, 300);
+        seen(&rt, 2, 301, 301);
         save_by_volume(&rt);
-        on(1, "COMMIT");
-        on(4, "BEGIN");
-        on(4, late);
+        on(&rt, 1, "COMMIT");
+        // The row of an open transaction isn't saved. Later rows are.
+        on(&rt, 4, "BEGIN");
+        on(&rt, 4, late);
+        insert(&rt, 310..312);
         save_by_volume(&rt);
-        seen(2, 301);
-        on(4, "COMMIT");
-        seen(1, 302);
-        seen(2, 302);
+        let others = "ts >= 100000000000 AND ts < 300000000000";
+        assert_eq!(count(&rt, others, 200).1, 0);
+        seen(&rt, 2, 301, 301);
+        on(&rt, 4, "COMMIT");
+        seen(&rt, 1, 302, 302);
+        seen(&rt, 2, 302, 302);
+        save_by_volume(&rt);
+        seen(&rt, 1, 302, 302);
         rt.checkpoint().expect("checkpoint");
-        seen(1, 302);
+        seen(&rt, 1, 302, 302);
+    }
+
+    /// The blocks know who wrote their rows, not who deleted them.
+    #[test]
+    fn old_and_new_readers_agree_with_deletes_and_updates_in_finished_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = filled(&dir.path().join("blocks.rdb"), 310);
+        let mut worker = worker();
+        assert!(pass(&mut worker, &rt).is_some());
+        assert_eq!(count(&rt, FINISHED, 300), (0, 0));
+        on(&rt, 1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        seen(&rt, 1, 300, 300);
+
+        on(&rt, 2, "ALTER TABLE cpu SET APPEND_ONLY = false");
+        on(&rt, 2, "DELETE FROM cpu WHERE ts = 50000000000");
+        on(&rt, 2, "UPDATE cpu SET value = 5 WHERE ts = 150000000000");
+        let check = |step: &str| {
+            println!("{step}");
+            seen(&rt, 1, 300, 300);
+            seen(&rt, 2, 299, 303);
+        };
+        check("changed");
+        save_by_volume(&rt);
+        check("saved by volume");
+        // Packing is allowed again.
+        on(&rt, 2, "ALTER TABLE cpu SET APPEND_ONLY = true");
+        insert(&rt, 310..410);
+        pass(&mut worker, &rt);
+        check("after a pass");
+        rt.checkpoint().expect("checkpoint");
+        check("after a manual checkpoint");
+        insert(&rt, 410..1000);
+        pass(&mut worker, &rt);
+        check("after a pass over a larger table");
+
+        on(&rt, 1, "COMMIT");
+        seen(&rt, 1, 299, 303);
+        rt.checkpoint().expect("checkpoint");
+        insert(&rt, 1000..2100);
+        pass(&mut worker, &rt);
+        seen(&rt, 1, 299, 303);
+        seen(&rt, 2, 299, 303);
     }
 
     #[test]
-    fn finished_blocks_are_packed_once_without_a_manual_checkpoint() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let rt = filled(&dir.path().join("blocks.rdb"));
-        let mut worker = TimeBlockMaintenance::new(Duration::ZERO, Duration::ZERO);
-        assert!(worker.tick(&rt));
-        assert_eq!(rt.columnar_chunk_count("cpu"), 3);
-        assert_eq!(count(&rt, FINISHED, 300), (0, 0));
+    fn a_pass_reads_only_the_rows_of_the_new_blocks() {
+        for finished in [3u64, 30] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("blocks.rdb");
+            let rows = finished * 100 + 10;
+            let rt = filled(&path, rows);
+            let mut worker = worker();
+            // The table is read in full once, to begin with.
+            assert_eq!(pass(&mut worker, &rt), Some(rows + finished * 100));
+            assert_eq!(rt.columnar_chunk_count("cpu"), finished as usize);
+            assert_eq!(count(&rt, FINISHED, 300), (0, 0));
+            // Rows in the open block are no reason for another pass.
+            assert_eq!(pass(&mut worker, &rt), None);
+            insert(&rt, rows..rows + 40);
+            save_by_volume(&rt);
+            assert_eq!(pass(&mut worker, &rt), None);
 
-        // Rows in the open block are no reason for another pass.
-        let mut again = || {
-            worker.next_pass = Instant::now();
-            worker.tick(&rt)
-        };
-        assert!(!again());
-        insert(&rt, 310..350);
-        assert!(!again());
-        insert(&rt, 400..410);
-        assert!(again());
-        assert_eq!(rt.columnar_chunk_count("cpu"), 4);
-        assert_eq!(count(&rt, "ts >= 0 AND ts < 400000000000", 350), (0, 0));
-        assert!(!again());
+            // The block is finished, partly from memory.
+            insert(&rt, rows + 40..rows + 100);
+            assert_eq!(pass(&mut worker, &rt), Some(100));
+            assert_eq!(rt.columnar_chunk_count("cpu"), finished as usize + 1);
+            let packed = format!("ts >= 0 AND ts < {}", (finished + 1) * 100 * SECOND);
+            let total = (finished as i64 + 1) * 100;
+            assert_eq!(count(&rt, &packed, total), (0, 0));
+            assert_eq!(sum(&rt, &packed), Value::Integer(total));
+            assert_eq!(pass(&mut worker, &rt), None);
+
+            drop(rt);
+            let rt = open(&path);
+            assert_eq!(count(&rt, &packed, total), (0, 0));
+            assert_eq!(sum(&rt, &packed), Value::Integer(total));
+        }
     }
 
     #[test]
     fn a_table_that_always_gets_rows_is_packed_after_the_longest_wait() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let rt = filled(&dir.path().join("blocks.rdb"));
+        let rt = filled(&dir.path().join("blocks.rdb"), 310);
         let mut worker = TimeBlockMaintenance::new(Duration::ZERO, Duration::from_secs(3600));
         assert!(!worker.tick(&rt));
         insert(&rt, 310..311);
