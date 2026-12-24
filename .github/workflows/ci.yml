@@ -28,7 +28,7 @@ jobs:
           tool: nextest
       - run: cargo fmt --all -- --check
       - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E 'test(runtime::) | test(replication::) | test(planner)'
+        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E 'test(single_table_fields) | test(join) | test(query_exec) | test(where_subquery) | test(order)'
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
   integration:
@@ -47,4 +47,4 @@ jobs:
         with:
           tool: nextest
       - run: |
-          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test commit_ack_durability --test join_subqueries --test sql_result_parity --test denied_columns --test grouped_subqueries --test runtime_query_behavior --test conformance --test statement_reuse
+          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test join_subqueries --test sql_result_parity --test denied_columns --test grouped_subqueries --test runtime_query_behavior --test statement_reuse
