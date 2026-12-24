@@ -258,6 +258,8 @@ pub struct PhysicalHypertable {
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PhysicalHypertableChunk>,
     pub projection_seal: Option<reddb_file::physical_metadata::ProjectionSeal>,
+    /// See [`crate::storage::timeseries::HypertableSpec::chunks_complete`].
+    pub chunks_complete: bool,
 }
 
 #[derive(Debug, Clone)]
