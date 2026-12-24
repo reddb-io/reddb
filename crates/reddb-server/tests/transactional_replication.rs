@@ -14,6 +14,14 @@ fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRec
 }
 
 fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
+    let mut records = every_logical_record(runtime);
+    records.retain(|record| !is_catalog_create_envelope(record));
+    records
+}
+
+fn every_logical_record(
+    runtime: &RedDBRuntime,
+) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let path = plan.wal_segment_path(1);
     if !path.exists() {
@@ -26,7 +34,6 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
         .map(|record| {
             reddb_server::replication::cdc::ChangeRecord::decode(&record.payload).expect("record")
         })
-        .filter(|record| !is_catalog_create_envelope(record))
         .collect()
 }
 
@@ -233,6 +240,234 @@ fn transaction_projection_crash_child() {
     std::fs::write(marker, b"").expect("marker");
     std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
     runtime.execute_query("COMMIT").expect("commit");
+    panic!("expected crash point");
+}
+
+/// Statements of one crash test: the collections, then the change.
+#[cfg(debug_assertions)]
+const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
+    (
+        "update of one row",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "UPDATE changed SET n = 1 WHERE id = 7",
+    ),
+    (
+        "update of one row by key",
+        &["CREATE TABLE changed (id INT PRIMARY KEY, n INT)"],
+        "UPDATE changed SET n = 1 WHERE id = 7",
+    ),
+    (
+        "update of every row",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "UPDATE changed SET n = 1",
+    ),
+    (
+        "delete of one row",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "DELETE FROM changed WHERE id = 7",
+    ),
+    (
+        "delete of many rows",
+        &["CREATE TABLE changed (id INT PRIMARY KEY, n INT)"],
+        "DELETE FROM changed WHERE id <= 30",
+    ),
+    (
+        "insert",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert with events",
+        &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "update with events",
+        &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
+        "UPDATE changed SET n = 1 WHERE id <= 3",
+    ),
+    (
+        "delete with events",
+        &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
+        "DELETE FROM changed WHERE id <= 3",
+    ),
+];
+
+/// A primary that stops at any moment of a statement must not keep a change
+/// that its replicas never get, and must not send one that it lost (B-452).
+#[test]
+#[cfg(debug_assertions)]
+fn a_statement_and_its_records_survive_a_crash_together() {
+    let run = |runtime: &RedDBRuntime, sql: &str| {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let rows = |runtime: &RedDBRuntime| -> Vec<String> {
+        run(runtime, "SELECT id, n FROM changed ORDER BY id")
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                ["id", "n"]
+                    .map(|name| row.get(name).expect(name).display_string())
+                    .join("=")
+            })
+            .collect()
+    };
+    // The numbers of the change events, as a subscriber reads them.
+    let events = |runtime: &RedDBRuntime| -> Vec<u64> {
+        run(runtime, "SELECT payload FROM QUEUE sent LIMIT 1000")
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                let Some(reddb_types::Value::Json(payload)) = row.get("payload") else {
+                    panic!("no JSON payload: {row:?}");
+                };
+                let payload: serde_json::Value =
+                    serde_json::from_slice(payload).expect("JSON payload");
+                payload["lsn"].as_f64().expect("number of the event") as u64
+            })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (index, (name, setup, statement)) in STATEMENTS_AT_A_CRASH.iter().enumerate() {
+        for point in ["before_wal", "after_wal", "after_projection"] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = directory.path().join("primary.rdb");
+            let options =
+                RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+            let with_events = setup[0].contains("EVENTS");
+            let (before, events_before) = {
+                let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+                for sql in *setup {
+                    run(&primary, sql);
+                }
+                for id in 1..=60 {
+                    run(
+                        &primary,
+                        &format!("INSERT INTO changed (id, n) VALUES ({id}, 0)"),
+                    );
+                }
+                let events = if with_events {
+                    events(&primary)
+                } else {
+                    Vec::new()
+                };
+                (rows(&primary), events)
+            };
+            let status =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", "statement_crash_child", "--nocapture"])
+                    .env("REDDB_STATEMENT_CRASH_PATH", &path)
+                    .env("REDDB_STATEMENT_CRASH_CASE", index.to_string())
+                    .env("REDDB_STATEMENT_CRASH_POINT", point)
+                    .status()
+                    .expect("crash child");
+            assert_eq!(status.code(), Some(173), "{name}: crash at {point}");
+            assert!(
+                path.with_extension("running").exists(),
+                "{name}, {point}: the process stopped before the statement"
+            );
+
+            let primary = RedDBRuntime::with_options(options.clone()).expect("recover");
+            let replica =
+                RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+            for sql in *setup {
+                run(&replica, sql);
+            }
+            let mut applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
+            for record in every_logical_record(&primary) {
+                if is_catalog_create_envelope(&record) {
+                    // The replica has these collections already.
+                    let last = applier.last_applied_lsn();
+                    assert!(
+                        last == 0 || record.lsn == last + 1,
+                        "{name}, {point}: record {} after {last}",
+                        record.lsn
+                    );
+                    applier =
+                        reddb_server::replication::logical::LogicalChangeApplier::new(record.lsn);
+                    continue;
+                }
+                applier
+                    .apply(
+                        replica.db().as_ref(),
+                        &record,
+                        reddb_server::replication::logical::ApplyMode::Replica,
+                    )
+                    .expect("apply");
+            }
+            let (here, there) = (rows(&primary), rows(&replica));
+            if here != there {
+                wrong.push(format!(
+                    "{name}, {point}: primary {} rows, replica {} rows, only here {:?}, only there {:?}",
+                    here.len(),
+                    there.len(),
+                    here.iter().filter(|row| !there.contains(row)).take(3).collect::<Vec<_>>(),
+                    there.iter().filter(|row| !here.contains(row)).take(3).collect::<Vec<_>>(),
+                ));
+            }
+            let kept = here != before;
+            if kept != (point != "before_wal") {
+                wrong.push(format!(
+                    "{name}, {point}: the primary has the change: {kept}"
+                ));
+            }
+            if with_events {
+                let (sent, received) = (events(&primary), events(&replica));
+                if sent != received {
+                    wrong.push(format!(
+                        "{name}, {point}: {} events on the primary, {} on the replica",
+                        sent.len(),
+                        received.len()
+                    ));
+                }
+                if (sent.len() > events_before.len()) != kept {
+                    wrong.push(format!(
+                        "{name}, {point}: the primary has the change: {kept}, new events: {}",
+                        sent.len() - events_before.len()
+                    ));
+                }
+                // The next event may not repeat a number.
+                run(&primary, "INSERT INTO changed (id, n) VALUES (200, 0)");
+                let all = events(&primary);
+                let last = sent.iter().max().copied().unwrap_or(0);
+                if all.len() != sent.len() + 1 || all.iter().max().copied().unwrap_or(0) <= last {
+                    wrong.push(format!(
+                        "{name}, {point}: event numbers before {last}, after {:?}",
+                        all.iter().max()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn statement_crash_child() {
+    let Ok(path) = std::env::var("REDDB_STATEMENT_CRASH_PATH") else {
+        return;
+    };
+    let case: usize = std::env::var("REDDB_STATEMENT_CRASH_CASE")
+        .expect("case")
+        .parse()
+        .expect("number of the case");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    // Opening the store publishes records too. Only this statement may stop there.
+    let marker = std::path::Path::new(&path).with_extension("running");
+    std::fs::write(marker, b"").expect("marker");
+    let point = std::env::var("REDDB_STATEMENT_CRASH_POINT").expect("crash point");
+    std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
+    runtime
+        .execute_query(STATEMENTS_AT_A_CRASH[case].2)
+        .expect("statement");
     panic!("expected crash point");
 }
 
