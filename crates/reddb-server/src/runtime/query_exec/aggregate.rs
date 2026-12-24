@@ -6369,26 +6369,50 @@ fn columnar_range_state(
         }
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let mut newer_rows = 0u64;
     if let Some(revision) = proof.backing_revision {
-        // This proof covers a clean immutable base only. Pin its identity
-        // while checking the revision, visibility and absence of an overlay.
-        let store = db.store();
-        let _publication = store.vault_publication_lock.lock();
-        let Some(_pin) = manager.clean_backing_cut() else {
+        if snapshot.as_ref().is_some_and(|ctx| {
+            ctx.serializable_reader.is_some()
+                || ctx.branch.is_some()
+                || !ctx.own_xids.is_empty()
+                || proof.writer_range.is_some_and(|(lo, hi)| {
+                    !ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
+                })
+        }) {
             return Ok(None);
-        };
-        if manager.backing_revision() != revision
-            || manager.count() as u64 != proof.rows
-            || snapshot.as_ref().is_some_and(|ctx| {
-                ctx.serializable_reader.is_some()
-                    || ctx.branch.is_some()
-                    || !ctx.own_xids.is_empty()
-                    || proof.writer_range.is_some_and(|(lo, hi)| {
-                        !ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
-                    })
-            })
-        {
+        }
+        // The blocks hold rows of an immutable base. Rows that arrived since
+        // then are in memory and are read one by one.
+        let mut visited = 0u64;
+        let complete = manager.visit_rows_beside_base(revision, proof.rows, |entity| {
+            visited += 1;
+            let Some(ts) =
+                crate::runtime::impl_timeseries::plain_row_time(entity, &proof.time_column)
+            else {
+                return false;
+            };
+            if ts >= start
+                && ts <= end
+                && crate::storage::unified::SegmentManager::scan_entity_visible(
+                    snapshot.as_ref(),
+                    entity,
+                )
+            {
+                newer_rows += 1;
+            }
+            // The order of the additions can change a sum.
+            newer_rows == 0 || !need_sum
+        });
+        if !complete {
             return Ok(None);
+        }
+        if visited != 0 && !need_sum {
+            reddb_engine::storage::scan_metrics::record_count(
+                reddb_engine::storage::scan_metrics::CountScan {
+                    resident: visited,
+                    ..Default::default()
+                },
+            );
         }
     } else if manager
         .resident_row_count(snapshot.as_ref())
@@ -6398,6 +6422,7 @@ fn columnar_range_state(
         return Ok(None);
     }
     let mut state = SlottedAggState::new(plan);
+    state.count = newer_rows;
     let mut sum = 0.0;
     let mut clock_resolved = 0u64;
     let mut clock_fallback = 0u64;

@@ -569,16 +569,16 @@ impl RedDBRuntime {
             let Some(manager) = db.store().get_collection(name) else {
                 continue;
             };
-            let backing = manager.has_backing().then(|| manager.backing_revision());
-            if registry.sql_projection(name).is_some_and(|p| {
-                p.source.ptr_eq(&Arc::downgrade(&manager))
-                    && p.backing_revision == backing
-                    && p.revisions == manager.checkpoint_revisions()
+            let chunks = registry.show_chunks(name);
+            if current_projection(registry, name, &manager, &chunks).is_some_and(|proof| {
+                proof.revisions == manager.checkpoint_revisions()
+                    || (proof.backing_revision.is_some()
+                        && (registry.projection_seal(name).is_some()
+                            || manager.clean_backing_cut().is_none()))
             }) {
                 hypertable_block_cache::note_projection_hit();
                 continue;
             }
-            let chunks = registry.show_chunks(name);
             let has_sealed_columnar = chunks.iter().any(|c| c.sealed && c.columnar_page.is_some());
             if chunks.is_empty()
                 || !has_sealed_columnar
@@ -601,6 +601,96 @@ impl RedDBRuntime {
             }
         }
         changed
+    }
+
+    /// Collect the rows that a checkpoint is about to add to the base of each
+    /// proof. The caller holds the publication lock until `carry_projections`.
+    pub(super) fn projections_before_checkpoint(&self) -> Vec<SavedRows> {
+        let db = self.db();
+        let registry = db.hypertables();
+        let snapshots = self.snapshot_manager();
+        // The checkpoint leaves out the rows of unfinished transactions.
+        let left_out = snapshots.checkpoint_excluded_state().1;
+        let mut found = Vec::new();
+        for name in registry.names() {
+            let Some(proof) = registry.sql_projection(&name) else {
+                continue;
+            };
+            let (Some(revision), Some(manager)) = (proof.backing_revision, proof.source.upgrade())
+            else {
+                continue;
+            };
+            let mut saved = SavedRows {
+                name,
+                rows: 0,
+                times: None,
+                writers: None,
+                proof: Arc::clone(&proof),
+            };
+            let complete = manager.visit_rows_beside_base(revision, proof.rows, |entity| {
+                if entity.xmin != 0 && left_out.contains(&entity.xmin) {
+                    return true;
+                }
+                let Some(ts) = plain_row_time(entity, &proof.time_column) else {
+                    return false;
+                };
+                if !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity) {
+                    return false;
+                }
+                saved.rows += 1;
+                let (first, last) = saved.times.get_or_insert((ts, ts));
+                *first = (*first).min(ts);
+                *last = (*last).max(ts);
+                if entity.xmin != 0 {
+                    let (min, max) = saved.writers.get_or_insert((entity.xmin, entity.xmin));
+                    *min = (*min).min(entity.xmin);
+                    *max = (*max).max(entity.xmin);
+                }
+                true
+            });
+            // All collected rows must get into the base, or an equal number of
+            // rows would not mean the same rows. So drop the proof if one of
+            // its writers began during the visit and isn't finished.
+            let unfinished = saved.writers.is_some_and(|(_, max)| {
+                let now = snapshots.checkpoint_excluded_state().1;
+                now.iter().any(|xid| *xid <= max && !left_out.contains(xid))
+            });
+            if complete && !unfinished {
+                found.push(saved);
+            }
+        }
+        found
+    }
+
+    /// Keep the proofs whose base got exactly the collected rows. Without this,
+    /// each checkpoint by write volume would stop the use of every block.
+    pub(super) fn carry_projections(&self, saved: Vec<SavedRows>) {
+        let db = self.db();
+        let registry = db.hypertables();
+        for saved in saved {
+            let Some((revision, rows, _)) = saved
+                .proof
+                .source
+                .upgrade()
+                .and_then(|manager| manager.base_identity())
+            else {
+                continue;
+            };
+            if saved.proof.backing_revision == Some(revision)
+                || saved.proof.rows + saved.rows != rows
+                || !registry
+                    .sql_projection(&saved.name)
+                    .is_some_and(|now| Arc::ptr_eq(&now, &saved.proof))
+            {
+                continue;
+            }
+            registry.publish_sql_projection(
+                &saved.name,
+                saved
+                    .proof
+                    .with_saved_rows(revision, saved.rows, saved.times, saved.writers),
+            );
+        }
     }
 
     /// Read-only snapshot of hypertable zone-map block pruning and projection
@@ -1684,6 +1774,60 @@ fn value_as_usize(value: &Value) -> Option<usize> {
 
 /// The timestamp, the row and the value of one stored point. `time_col` names
 /// the time axis; the value column follows the `value` convention.
+/// The proof for `chunks`, if it holds each of their blocks and the saved base
+/// is still the same.
+pub(super) fn current_projection(
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    name: &str,
+    manager: &Arc<crate::storage::unified::SegmentManager>,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+) -> Option<Arc<SqlProjection>> {
+    let proof = registry.sql_projection(name)?;
+    let base = manager.base_identity().map(|(revision, _, _)| revision);
+    let mut blocks = proof.blocks.iter();
+    let same = chunks
+        .iter()
+        .filter(|chunk| chunk.sealed && chunk.columnar_page.is_some())
+        .all(|chunk| {
+            let known = blocks.next().and_then(std::sync::Weak::upgrade);
+            registry
+                .shared_block(&chunk.id)
+                .zip(known)
+                .is_some_and(|(block, known)| Arc::ptr_eq(&block, &known))
+        });
+    (same
+        && blocks.next().is_none()
+        && proof.source.ptr_eq(&Arc::downgrade(manager))
+        && proof.backing_revision == base)
+        .then_some(proof)
+}
+
+/// Rows that a checkpoint adds to the base of a proof.
+pub(super) struct SavedRows {
+    name: String,
+    rows: u64,
+    times: Option<(u64, u64)>,
+    writers: Option<(u64, u64)>,
+    proof: Arc<SqlProjection>,
+}
+
+/// The time of a row that a block can describe, and `None` for any other row.
+pub(crate) fn plain_row_time(entity: &UnifiedEntity, time_column: &str) -> Option<u64> {
+    let EntityData::Row(row) = &entity.data else {
+        return None;
+    };
+    if !matches!(entity.kind, EntityKind::TableRow { .. })
+        || entity.branch_version().is_some()
+        || matches!(row.get_field("body"), Some(Value::Json(_)))
+    {
+        return None;
+    }
+    match row.get_field(time_column) {
+        Some(Value::Integer(ts) | Value::BigInt(ts)) => u64::try_from(*ts).ok(),
+        _ => None,
+    }
+}
+
 fn stored_point<'a>(
     entity: &'a UnifiedEntity,
     time_col: &str,
@@ -1908,12 +2052,17 @@ fn verified_projection(
     manager: &Arc<crate::storage::unified::SegmentManager>,
     contract: &crate::physical::CollectionContract,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
-    let backing_revision = manager.has_backing().then(|| manager.backing_revision());
-    let pin = if backing_revision.is_some() {
-        Some(manager.clean_backing_cut()?)
-    } else {
-        None
-    };
+    // With a saved base, the proof is about its rows only. Writers can go on.
+    let base = manager.base_identity();
+    let backing_revision = base.map(|(revision, _, _)| revision);
+    if let Some((revision, rows, _)) = base {
+        if !manager.visit_rows_beside_base(revision, rows, |entity| {
+            plain_row_time(entity, &spec.time_column).is_some()
+        }) {
+            return None;
+        }
+    }
+    let pin = manager.clean_backing_cut();
     let mut sealed_chunks: Vec<&crate::storage::timeseries::ChunkMeta> =
         Vec::with_capacity(chunks.len());
     let mut unsealed_windows: Vec<(u64, u64)> = Vec::new();
@@ -1933,7 +2082,7 @@ fn verified_projection(
         backing_revision,
         writer_range: None,
         time_column: spec.time_column.clone(),
-        rows: manager.count() as u64,
+        rows: base.map_or_else(|| manager.count() as u64, |(_, rows, _)| rows),
         sum_exact: true,
         blocks: Vec::with_capacity(sealed_chunks.len()),
         unsealed_windows,
@@ -1953,8 +2102,8 @@ fn verified_projection(
     }
     let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
     let current = |p: &SqlProjection| {
-        manager.checkpoint_revisions() == p.revisions
-            && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
+        manager.base_identity().map(|(revision, _, _)| revision) == backing_revision
+            && (backing_revision.is_some() || manager.checkpoint_revisions() == p.revisions)
     };
     if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
@@ -1981,6 +2130,10 @@ fn verified_projection(
     let mut points = Vec::with_capacity(manager.count());
     manager
         .try_for_each_entity(usize::MAX, |entity| {
+            // Not saved yet.
+            if base.is_some_and(|(_, _, max)| max.is_none_or(|max| entity.id.raw() > max)) {
+                return true;
+            }
             let EntityData::Row(row) = &entity.data else {
                 return false;
             };

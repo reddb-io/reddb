@@ -316,6 +316,8 @@ impl RedDBRuntime {
         checkpoint_phase(started, "persist_probabilistic_snapshots");
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
+        checkpoint_phase(started, "collect_time_blocks");
+        let saved_rows = self.projections_before_checkpoint();
         checkpoint_phase(started, "persist_data");
         let mut on_cut_complete = Some(on_cut_complete);
         self.inner
@@ -332,6 +334,7 @@ impl RedDBRuntime {
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
+                    self.carry_projections(saved_rows);
                     publication.unlock_fair();
                     if !already_owned {
                         store.record_publication_lock_timings(

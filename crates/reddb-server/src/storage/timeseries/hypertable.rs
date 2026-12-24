@@ -407,8 +407,26 @@ struct RegistryInner {
     projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
 }
 
+impl RegistryInner {
+    /// A proof about the saved rows stays true when a row arrives in memory:
+    /// the query reads those rows itself.
+    fn forget_resident_projection(&mut self, hypertable: &str) {
+        if self
+            .sql_projections
+            .get(hypertable)
+            .is_some_and(|proof| proof.backing_revision.is_none())
+        {
+            self.sql_projections.remove(hypertable);
+        }
+    }
+}
+
 /// A process-local proof of which rows produced these exact immutable blocks.
 /// Never restore it from a page or infer it from a chunk's routing statistics.
+///
+/// With a `backing_revision` it describes the saved base alone. Rows that are
+/// only in memory are not part of it.
+#[derive(Clone)]
 pub(crate) struct SqlProjection {
     pub source: std::sync::Weak<crate::storage::unified::SegmentManager>,
     pub revisions: Vec<(u64, u64)>,
@@ -436,6 +454,37 @@ impl SqlProjection {
         !self.unsealed_windows.iter().any(|&(u_start, u_end_excl)| {
             u_start < u_end_excl && start_ns < u_end_excl && end_ns >= u_start
         })
+    }
+
+    /// The same proof for a base that a checkpoint made from this one by adding
+    /// `rows` rows with times in `times` and writers in `writers`. The blocks
+    /// don't hold those rows, so ranges that touch `times` can't use them.
+    pub(crate) fn with_saved_rows(
+        &self,
+        backing_revision: u64,
+        rows: u64,
+        times: Option<(u64, u64)>,
+        writers: Option<(u64, u64)>,
+    ) -> Self {
+        let mut next = self.clone();
+        next.backing_revision = Some(backing_revision);
+        next.rows += rows;
+        next.writer_range = match (self.writer_range, writers) {
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+            (one, other) => one.or(other),
+        };
+        if let Some((first, last)) = times {
+            let mut added = (first, last.saturating_add(1));
+            next.unsealed_windows.retain(|&(start, end)| {
+                let apart = end < added.0 || start > added.1;
+                if !apart {
+                    added = (added.0.min(start), added.1.max(end));
+                }
+                apart
+            });
+            next.unsealed_windows.push(added);
+        }
+        next
     }
 }
 
@@ -508,7 +557,7 @@ impl HypertableRegistry {
         };
         let spec = guard.specs.get(hypertable)?.clone();
         guard.projection_seals.remove(hypertable);
-        guard.sql_projections.remove(hypertable);
+        guard.forget_resident_projection(hypertable);
         let start = spec.chunk_start(timestamp_ns);
         let end = spec.chunk_end_exclusive(timestamp_ns);
         let id = ChunkId {
@@ -858,7 +907,8 @@ impl HypertableRegistry {
         if let Some(meta) = guard.chunks.get_mut(&key) {
             meta.sealed = true;
             meta.columnar_page = Some(page);
-            guard.sql_projections.remove(&id.hypertable);
+            // A proof holds its blocks weakly: replacing one ends its use.
+            guard.forget_resident_projection(&id.hypertable);
             let added = block.clock_proof_bytes();
             if added > 0 {
                 self.clock_proof_bytes

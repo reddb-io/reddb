@@ -1503,6 +1503,8 @@ impl RedDBRuntime {
                         let mut pending_checkpoint = None;
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
+                        let mut time_blocks =
+                            super::time_block_maintenance::TimeBlockMaintenance::default();
                         loop {
                             std::thread::park_timeout(tick);
                             if stopped.load(AtomicOrdering::Acquire) {
@@ -1544,6 +1546,7 @@ impl RedDBRuntime {
                             if !rt.hardware_governor().should_shed_background() {
                                 rt.checkpoint_for_waiting_reclaim();
                             }
+                            time_blocks.tick(&rt);
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
