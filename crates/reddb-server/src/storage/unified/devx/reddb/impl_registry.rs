@@ -901,6 +901,7 @@ impl RedDB {
                 time_column: spec.time_column,
                 chunk_interval_ns: spec.chunk_interval_ns,
                 default_ttl_ns: spec.default_ttl_ns,
+                chunks_complete: spec.chunks_complete,
             })
             .collect()
     }
@@ -934,6 +935,7 @@ impl RedDB {
         if let Some(ttl) = hypertable.default_ttl_ns {
             spec = spec.with_ttl_ns(ttl);
         }
+        spec.chunks_complete = hypertable.chunks_complete;
         registry.register(spec);
         if let Some(seal) = hypertable.projection_seal {
             registry.remember_projection_seal(&hypertable.name, seal);

@@ -383,6 +383,7 @@ fn hypertable_to_persisted(
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
         projection_seal: hypertable.projection_seal,
+        chunks_complete: hypertable.chunks_complete,
         chunks: hypertable
             .chunks
             .iter()
@@ -400,6 +401,7 @@ fn hypertable_from_persisted(
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
         projection_seal: hypertable.projection_seal,
+        chunks_complete: hypertable.chunks_complete,
         chunks: hypertable
             .chunks
             .into_iter()

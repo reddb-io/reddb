@@ -414,6 +414,9 @@ impl RedDBRuntime {
         table: &TableQuery,
     ) -> Option<(usize, usize)> {
         let spec = self.inner.db.snapshot().hypertables().get(&table.table)?;
+        if !spec.chunks_complete {
+            return None;
+        }
         let chunks = self
             .inner
             .db
