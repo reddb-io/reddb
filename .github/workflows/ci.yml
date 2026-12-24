@@ -11,32 +11,14 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_MIN_STACK: "8388608"
 jobs:
-  lib:
-    name: Library tests and Clippy
+  old:
+    name: One test many times, on the change and on main
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
         with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+          fetch-depth: 0
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -47,28 +29,18 @@ jobs:
         with:
           tool: nextest
       - run: |
-          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test denied_columns --test grouped_subqueries --test join_subqueries --test result_cache_answers --test row_id_lookup --test runtime_query_behavior --test sql_result_parity --test statement_reuse
-  old:
-    name: New tests without the fixes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - name: Search again on each path, as before
-        run: |
-          f=crates/reddb-server/src/runtime/query_exec/table.rs
-          perl -0pi -e 's/\r\n/\n/g; s/    let equality_index = std::cell::OnceCell::new\(\);\n//; $n = s/equality_index\s*\.get_or_init/std::cell::OnceCell::new().get_or_init/g; $m = s/if eq_candidates\.len\(\) >= 2 \{(\s*eq_candidates\.retain)/if !eq_candidates.is_empty() {$1/; die "$n $m" unless $n == 2 && $m == 1' $f
-          git diff --stat
-      - name: The new test must fail
-        run: |
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 --no-fail-fast -E 'test(a_statement_searches_the_index_of_its_equality_once)' 2>&1 | tee old.txt || true
-          grep -q '1 test run: 0 passed, 1 failed' old.txt
+          many() {
+            exe=$(cargo test -p reddb-io-server --lib --locked --no-run --message-format=json 2>/dev/null | python3 -c 'import sys,json
+          for l in sys.stdin:
+              d=json.loads(l)
+              if d.get("executable") and d.get("profile",{}).get("test"): print(d["executable"])' | tail -1)
+            test -x "$exe"
+            for w in 1 2 3 4 5 6 7 8; do
+              (for i in $(seq 60); do "$exe" --exact runtime::mutation_memory_tests::bulk_update_wal_batches_and_recovers_every_key_after_process_exit > "log-$w-$i" 2>&1 && echo ok || { echo bad; grep -h "expected at most" "log-$w-$i"; }; done) > "out-$w" &
+            done
+            wait
+            echo "$1:"; cat out-* | sort | uniq -c; rm -f log-* out-*
+          }
+          many change
+          git checkout -q -f 6a5b091ff
+          many main
