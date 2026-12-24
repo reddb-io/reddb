@@ -1,0 +1,1780 @@
+=== query_data
+# Select All Columns
+SELECT * FROM users;
+# Select Specific Columns
+SELECT name, email, age FROM users;
+# With Scalar Functions
+SELECT wallet_id,
+       MONEY_ASSET(balance) AS asset,
+       MONEY_MINOR(balance) AS minor_units
+FROM wallets;
+# With Filters
+SELECT * FROM users WHERE age > $1 AND active = $2;
+# Universal SELECT Without FROM
+SELECT * WHERE passport = $1;
+SELECT * WHERE host = $1 AND severity = 'critical';
+# Ordered Results
+SELECT * FROM users ORDER BY created_at DESC LIMIT $1;
+# With Pagination
+SELECT * FROM hosts ORDER BY ip ASC LIMIT $1 OFFSET $2;
+# Column Aliases
+SELECT name AS user_name, age AS user_age FROM users;
+SELECT MONEY('BTC 0.125') AS starting_balance
+FROM wallets
+LIMIT 1;
+# Table Aliases
+SELECT u.name, u.email FROM users AS u WHERE u.active = true;
+# Group by a Single Column
+SELECT status FROM users GROUP BY status;
+# Group by Multiple Columns
+SELECT dept, role FROM employees GROUP BY dept, role;
+# Filter and Sort Groups
+SELECT dept FROM employees GROUP BY dept HAVING dept > 5 ORDER BY dept;
+# Time-Series Grouping with `time_bucket()`
+SELECT time_bucket(5m) AS bucket,
+       avg(value) AS avg_value,
+       count(*) AS samples
+FROM cpu_metrics
+WHERE metric = $1
+GROUP BY time_bucket(5m)
+ORDER BY bucket ASC;
+# Direct approximate analytics
+SELECT
+  service,
+  APPROX_COUNT_DISTINCT(user_id) AS unique_users,
+  APPROX_PERCENTILE(latency_ms, 0.99) AS p99_ms,
+  APPROX_TOP_K(country, 5) AS top_countries
+FROM request_logs
+GROUP BY service;
+# Multi-tier composable rollups (hourly → daily without rescanning raw rows)
+INSERT INTO hourly_rollup (day, hour, service, users_hll, latency_td)
+SELECT
+  day,
+  hour,
+  service,
+  HLL_STATE(user_id),
+  TDIGEST_STATE(latency_ms)
+FROM request_logs
+GROUP BY day, hour, service;
+SELECT
+  day,
+  service,
+  HLL_COUNT(HLL_MERGE(users_hll)) AS daily_unique_users,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.50) AS daily_p50_ms,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99_ms
+FROM hourly_rollup
+GROUP BY day, service
+ORDER BY day;
+# Expand via Graph Edges
+SELECT * FROM customers WHERE passport = $1 WITH EXPAND GRAPH DEPTH 2;
+# Expand via Cross-References
+SELECT * FROM ANY WHERE name = $1 WITH EXPAND CROSS_REFS;
+# Expand All (Graph + Cross-Refs)
+SELECT * FROM hosts WITH EXPAND ALL;
+# Combine Graph and Cross-Refs Explicitly
+SELECT * FROM users WITH EXPAND GRAPH, CROSS_REFS;
+=== change_rows
+# Insert a Row
+INSERT INTO users (name, email, age, active) VALUES ($1, $2, $3, $4);
+CREATE TABLE files ("path" TEXT, "level" INT);
+INSERT INTO files ("path", "level") VALUES ('/a', 1);
+# Multiple Rows
+INSERT INTO users (name, email, age) VALUES
+  ($1, $2, $3),
+  ($4, $5, $6);
+# Get or Create a Row
+INSERT INTO accounts (email, name) VALUES ($1, $2)
+ON CONFLICT (email) DO SELECT RETURNING rid, email, name;
+# Insert a Native Time-Series Point
+CREATE TIMESERIES cpu_metrics RETENTION 7 d;
+INSERT INTO cpu_metrics (metric, value, tags, timestamp)
+  VALUES ($1, $2, $3, $4);
+# WITH TTL
+INSERT INTO sessions (token, user_id) VALUES ($1, $2) WITH TTL 1 h;
+INSERT INTO cache ("key", value) VALUES ($1, $2) WITH TTL 30 m;
+# WITH EXPIRES AT
+INSERT INTO events (name) VALUES ($1) WITH EXPIRES AT 1735689600000;
+# WITH METADATA
+INSERT INTO events (name) VALUES ($1) WITH METADATA (priority = 'high', source = 'web');
+# Combining WITH Clauses
+INSERT INTO sessions (token) VALUES ($1) WITH TTL 1 h WITH METADATA (source = 'mobile');
+# WITH AUTO EMBED
+INSERT INTO articles (title, body) VALUES ($1, $2)
+  WITH AUTO EMBED (body) USING openai;
+INSERT INTO docs (content) VALUES ($1)
+  WITH AUTO EMBED (content) USING ollama MODEL 'nomic-embed-text';
+INSERT INTO logs (message) VALUES ($1)
+  WITH AUTO EMBED (message) USING openai
+  WITH TTL 30 d
+  WITH METADATA (severity = 'high');
+# Update Rows
+UPDATE users SET age = $1 WHERE name = $2;
+UPDATE users
+SET active = true
+WHERE rid = $1
+RETURNING rid, name, active;
+# Update Documents, KV, and Graph Items
+UPDATE events
+SET reviewed = true, attempts += 1
+WHERE event_type = 'login'
+RETURNING rid, kind, reviewed, attempts;
+UPDATE events
+SET user.address.city = 'SP'
+WHERE event_type = 'login'
+RETURNING body;
+UPDATE config
+SET value += 1
+WHERE key = 'feature.rollout_percent'
+RETURNING rid, key, value;
+UPDATE social NODES
+SET score += 5
+WHERE node_type = 'person'
+RETURNING rid, label, score;
+UPDATE social EDGES
+SET weight += 0.25
+WHERE from_rid = $1
+RETURNING rid, from_rid, to_rid, weight;
+# Compound Assignment
+UPDATE accounts
+SET balance += 25, retries %= 3
+WHERE rid = $1
+RETURNING rid, balance, retries;
+# Math Functions
+UPDATE metrics
+SET root_score = SQRT(score), score = POWER(score, 2)
+WHERE score >= 0
+RETURNING rid, root_score, score;
+# Ordered Update Batches
+UPDATE jobs
+SET claimed = true
+WHERE claimed = false
+ORDER BY priority DESC
+LIMIT 25
+RETURNING rid, priority, claimed;
+# WITH TTL
+UPDATE sessions SET active = $1 WHERE id = $2 WITH TTL 2 h;
+# WITH EXPIRES AT
+UPDATE cache SET value = $1 WHERE name = $2 WITH EXPIRES AT 1735689600000;
+# WITH METADATA
+UPDATE users SET name = $1 WHERE id = $2 WITH METADATA (role = 'admin');
+# Delete with Filter
+DELETE FROM users WHERE name = $1;
+DELETE FROM users WHERE rid = $1 RETURNING rid, name;
+# Delete by Condition
+DELETE FROM sessions WHERE expired = $1;
+# Delete All Rows
+DELETE FROM temp_data;
+=== create_table
+# Example
+CREATE TABLE hosts (
+  ip IpAddr NOT NULL,
+  hostname Text NOT NULL,
+  os Text DEFAULT 'linux',
+  port Port,
+  version Semver,
+  location GeoPoint,
+  critical Boolean DEFAULT false,
+  last_seen Timestamp
+);
+# Uniqueness
+CREATE TABLE memberships (
+  id INT PRIMARY KEY,
+  organization TEXT NOT NULL,
+  username TEXT NOT NULL,
+  CONSTRAINT membership_key UNIQUE (organization, username)
+);
+# Stored generated columns and CHECK
+CREATE TABLE line_items (
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
+  total_cents INTEGER GENERATED ALWAYS AS (quantity * unit_price_cents) STORED
+);
+# Supported Column Types
+CREATE TABLE network_scan (
+  target_ip Ipv4 NOT NULL,
+  target_mac MacAddr,
+  subnet Cidr,
+  response_time Duration,
+  scan_date Date NOT NULL,
+  score Float,
+  "metadata" Json
+);
+# Default TTL
+CREATE TABLE sessions (
+  token Text NOT NULL,
+  user_id Text NOT NULL
+) WITH TTL 60m;
+# Declare Context Index Fields
+CREATE TABLE customers (
+  name Text,
+  passport Text,
+  email Text
+) WITH CONTEXT INDEX ON (passport, email);
+# Combine with TTL
+CREATE TABLE sessions (
+  token Text,
+  user_id Text
+) WITH TTL 24 h WITH CONTEXT INDEX ON (token);
+# AI policy
+CREATE TABLE articles (id INT, title TEXT, body TEXT)
+WITH (
+  EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small')
+);
+# DROP TABLE
+DROP TABLE temp_data;
+# ALTER TABLE
+ALTER TABLE users ADD COLUMN phone Phone;
+ALTER TABLE users DROP COLUMN phone;
+ALTER TABLE users RENAME COLUMN name TO full_name;
+ALTER TABLE events SET APPEND_ONLY = true;
+ALTER TABLE events SET APPEND_ONLY = false;
+ALTER TABLE users SET VERSIONED = true;
+ALTER TABLE sessions SET VERSIONED = false;
+# Quickstart
+CREATE TABLE users (id INT, email TEXT);
+CREATE COLLECTION event_log KIND stream;
+CREATE COLLECTION audit_chain KIND ledger;
+CREATE QUEUE user_jobs WORK;
+CREATE TIMESERIES cpu_metrics RETENTION 7 d;
+TRUNCATE TABLE users;
+TRUNCATE QUEUE user_jobs;
+TRUNCATE COLLECTION cpu_metrics;
+DROP TABLE IF EXISTS users;
+DROP COLLECTION IF EXISTS event_log;
+DROP COLLECTION IF EXISTS cpu_metrics;
+# Typed vs Polymorphic
+DROP TABLE users;
+TRUNCATE VECTOR embeddings;
+DROP QUEUE IF EXISTS user_jobs;
+DROP COLLECTION users;
+TRUNCATE COLLECTION IF EXISTS embeddings;
+# Streams, Ledgers, and TurboQuant Contracts (`CREATE COLLECTION ... KIND`)
+CREATE COLLECTION event_log KIND stream;
+ALTER COLLECTION event_log SET RETENTION 7 d;
+CREATE COLLECTION audit_chain KIND ledger;
+CREATE COLLECTION fast_embeddings KIND vector.turbo DIM 384 METRIC cosine;
+SELECT name, model, profile, traits FROM red.collections WHERE internal = false;
+# Universal TTL and Retention (`WITH TTL` / `RETENTION`)
+CREATE TABLE sessions (token TEXT NOT NULL, user_id TEXT NOT NULL) WITH TTL 60m;
+INSERT INTO sessions (token, user_id) VALUES ('tok_1', 'u_1') WITH TTL 15m;
+INSERT INTO sessions (token, user_id) VALUES ('tok_2', 'u_2') WITH EXPIRES AT 1798761600000;
+ALTER TABLE events SET RETENTION 30 DAYS ON occurred_at;
+ALTER COLLECTION event_log SET RETENTION 7 d;
+CREATE TIMESERIES sensor_data RETENTION 90 d;
+# AI policy options
+CREATE TABLE articles (id INT, title TEXT, body TEXT)
+WITH (
+  EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small')
+);
+# DROP Forms
+DROP TABLE users;
+DROP GRAPH identity;
+DROP VECTOR notes;
+DROP DOCUMENT logs;
+DROP TIMESERIES metrics;
+DROP KV settings;
+DROP QUEUE tasks;
+DROP COLLECTION users;
+DROP TABLE IF EXISTS users;
+DROP COLLECTION IF EXISTS users;
+# TRUNCATE Forms
+TRUNCATE TABLE users;
+TRUNCATE GRAPH identity;
+TRUNCATE VECTOR notes;
+TRUNCATE DOCUMENT logs;
+TRUNCATE TIMESERIES metrics;
+TRUNCATE KV settings;
+TRUNCATE QUEUE tasks;
+TRUNCATE COLLECTION users;
+TRUNCATE TABLE IF EXISTS users;
+TRUNCATE COLLECTION IF EXISTS users;
+# Authorization
+CREATE POLICY 'ddl-drop-users' AS '{"id":"ddl-drop-users","version":1,"statements":[{"effect":"allow","actions":["drop"],"resources":["collection:users"]}]}';
+CREATE POLICY 'ddl-truncate-deny' AS '{"id":"ddl-truncate-deny","version":1,"statements":[{"effect":"deny","actions":["truncate"],"resources":["collection:users"]}]}';
+SIMULATE alice ACTION drop ON 'collection:users';
+# Conformance Cases
+DROP TABLE users;
+DROP GRAPH identity;
+DROP VECTOR notes;
+DROP DOCUMENT logs;
+DROP TIMESERIES metrics;
+DROP KV settings;
+DROP QUEUE tasks;
+DROP COLLECTION users;
+DROP COLLECTION IF EXISTS missing;
+TRUNCATE TABLE users;
+TRUNCATE GRAPH identity;
+TRUNCATE VECTOR notes;
+TRUNCATE DOCUMENT logs;
+TRUNCATE DOCUMENT IF EXISTS logs;
+TRUNCATE TIMESERIES metrics;
+TRUNCATE KV settings;
+TRUNCATE QUEUE tasks;
+TRUNCATE COLLECTION IF EXISTS users;
+QUEUE PURGE tasks;
+CREATE POLICY 'ddl-drop-users' AS '{"id":"ddl-drop-users","version":1,"statements":[{"effect":"allow","actions":["drop"],"resources":["collection:users"]}]}';
+CREATE POLICY 'ddl-truncate-deny' AS '{"id":"ddl-truncate-deny","version":1,"statements":[{"effect":"deny","actions":["truncate"],"resources":["collection:users"]}]}';
+SIMULATE alice ACTION drop ON 'collection:users';
+=== expire_rows
+# Delete old rows from a hypertable
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
+ALTER TABLE access_log SET APPEND_ONLY = false;
+DELETE FROM access_log WHERE ts < 1714000000000000000;
+ALTER TABLE access_log SET APPEND_ONLY = true;
+# What a TTL on a hypertable does
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d';
+# Time series
+CREATE TIMESERIES sensor_data RETENTION 365 d;
+# Example
+CREATE TABLE hosts (
+  ip IpAddr NOT NULL,
+  hostname Text NOT NULL,
+  os Text DEFAULT 'linux',
+  port Port,
+  version Semver,
+  location GeoPoint,
+  critical Boolean DEFAULT false,
+  last_seen Timestamp
+);
+# Uniqueness
+CREATE TABLE memberships (
+  id INT PRIMARY KEY,
+  organization TEXT NOT NULL,
+  username TEXT NOT NULL,
+  CONSTRAINT membership_key UNIQUE (organization, username)
+);
+# Stored generated columns and CHECK
+CREATE TABLE line_items (
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
+  total_cents INTEGER GENERATED ALWAYS AS (quantity * unit_price_cents) STORED
+);
+# Supported Column Types
+CREATE TABLE network_scan (
+  target_ip Ipv4 NOT NULL,
+  target_mac MacAddr,
+  subnet Cidr,
+  response_time Duration,
+  scan_date Date NOT NULL,
+  score Float,
+  "metadata" Json
+);
+# Default TTL
+CREATE TABLE sessions (
+  token Text NOT NULL,
+  user_id Text NOT NULL
+) WITH TTL 60m;
+# Declare Context Index Fields
+CREATE TABLE customers (
+  name Text,
+  passport Text,
+  email Text
+) WITH CONTEXT INDEX ON (passport, email);
+# Combine with TTL
+CREATE TABLE sessions (
+  token Text,
+  user_id Text
+) WITH TTL 24 h WITH CONTEXT INDEX ON (token);
+# AI policy
+CREATE TABLE articles (id INT, title TEXT, body TEXT)
+WITH (
+  EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small')
+);
+# DROP TABLE
+DROP TABLE temp_data;
+# ALTER TABLE
+ALTER TABLE users ADD COLUMN phone Phone;
+ALTER TABLE users DROP COLUMN phone;
+ALTER TABLE users RENAME COLUMN name TO full_name;
+ALTER TABLE events SET APPEND_ONLY = true;
+ALTER TABLE events SET APPEND_ONLY = false;
+ALTER TABLE users SET VERSIONED = true;
+ALTER TABLE sessions SET VERSIONED = false;
+=== indexes
+# BTREE (Default)
+CREATE INDEX idx_created ON events (created_at);
+CREATE INDEX idx_price ON products (price) USING BTREE;
+# HASH
+CREATE INDEX idx_email ON users (email) USING HASH;
+CREATE UNIQUE INDEX idx_api_key ON tokens ("key") USING HASH;
+# BITMAP
+CREATE INDEX idx_status ON orders (status) USING BITMAP;
+# H3
+CREATE INDEX idx_location ON sites (location) USING H3;
+CREATE INDEX idx_location ON sites (location) USING H3 (9);
+# Unique Indexes
+CREATE UNIQUE INDEX idx_email ON users (email) USING HASH;
+# IF NOT EXISTS / IF EXISTS
+CREATE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH;
+DROP INDEX IF EXISTS idx_email ON users;
+=== views
+# Regular views
+CREATE VIEW active_users AS
+  SELECT id, email, last_seen
+  FROM users
+  WHERE status = 'active';
+SELECT * FROM active_users;
+SELECT * FROM active_users WHERE last_seen > 1767225600;
+CREATE OR REPLACE VIEW active_users AS
+  SELECT id, email, last_seen, tenant_id
+  FROM users
+  WHERE status = 'active' AND deleted_at IS NULL;
+DROP VIEW IF EXISTS active_users;
+# Stacked views
+CREATE VIEW error_events AS
+  SELECT * FROM events WHERE severity = 'error';
+CREATE VIEW auth_errors AS
+  SELECT * FROM error_events WHERE module = 'auth';
+SELECT * FROM auth_errors;
+# Nested views
+CREATE VIEW acme_users AS
+  SELECT * FROM active_users WHERE tenant_id = 'acme';
+SELECT * FROM acme_users;
+# Materialized views
+CREATE MATERIALIZED VIEW user_stats AS
+  SELECT
+    tenant_id,
+    count(*) AS total,
+    count(*) FILTER (WHERE status = 'active') AS active_count,
+    max(last_seen) AS last_activity
+  FROM users
+  GROUP BY tenant_id;
+SELECT * FROM user_stats;
+REFRESH MATERIALIZED VIEW user_stats;
+# Schedule a refresh
+CREATE MATERIALIZED VIEW service_activity AS
+SELECT service, COUNT(*) AS hits
+FROM events
+GROUP BY service
+REFRESH EVERY 1 h;
+# Views with RLS and tenancy
+CREATE TABLE orders (id INT, org TEXT, placed_at TIMESTAMP) TENANT BY (org);
+CREATE VIEW recent_orders AS
+  SELECT * FROM orders WHERE placed_at > now() - interval '7 days';
+SET TENANT 'acme';
+SELECT * FROM recent_orders;
+# Register a five-minute average
+CREATE TABLE cpu_samples (
+  id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, load DOUBLE PRECISION NOT NULL
+);
+INSERT INTO cpu_samples (id, ts, load)
+VALUES (1, 5000000000, 10.0), (2, 65000000000, 20.0);
+SELECT CA_REGISTER('five_min_load', 'cpu_samples', '5m',
+                   'avg_load', 'avg', 'load', '1m', '1d') AS ok;
+# Refresh and read a bucket
+SELECT CA_REFRESH('five_min_load', 600000000000) AS absorbed;
+SELECT CA_QUERY('five_min_load', 0, 'avg_load') AS avg_load;
+SELECT CA_LIST();
+SELECT CA_STATE('five_min_load');
+# Remove the aggregate
+SELECT CA_DROP('five_min_load') AS ok;
+=== transactions
+# Transactions & MVCC
+BEGIN;
+INSERT INTO orders (id, total) VALUES (1, 100);
+INSERT INTO social NODE (label, name) VALUES ('User', 'alice');
+QUEUE PUSH fulfillment {order_id: 1};
+COMMIT;
+# Basic usage
+BEGIN;
+INSERT INTO users (id, email) VALUES (1, 'a@b');
+UPDATE users SET email = 'x@y' WHERE id = 1;
+COMMIT;
+# Canonical reservation recipe
+CREATE TABLE inventory_units (
+  sku TEXT,
+  unit_id INT PRIMARY KEY,
+  status TEXT,
+  reservation_key TEXT
+);
+CREATE INDEX idx_inventory_units_unit_id ON inventory_units (unit_id);
+CREATE TABLE reservation_idempotency (
+  idempotency_key TEXT PRIMARY KEY,
+  reservation_id TEXT,
+  units_claimed INT
+);
+CREATE QUEUE reservation_work;
+SELECT reservation_id, units_claimed
+FROM reservation_idempotency
+WHERE idempotency_key = 'reserve-1';
+BEGIN;
+UPDATE inventory_units
+SET status = 'claimed', reservation_key = 'reserve-1'
+WHERE sku = 'sku-1' AND status = 'available'
+CLAIM EXACT 2 ORDER BY unit_id ASC
+RETURNING unit_id;
+INSERT INTO reservation_idempotency
+  (idempotency_key, reservation_id, units_claimed)
+VALUES
+  ('reserve-1', 'resv-reserve-1', 2);
+QUEUE PUSH reservation_work
+  {kind: 'reservation_claimed', reservation_id: 'resv-reserve-1'};
+COMMIT;
+# Isolation
+BEGIN;
+SELECT count(*) FROM users;
+COMMIT;
+# Savepoints
+BEGIN;
+INSERT INTO users (id, email) VALUES (1, 'a@b');
+SAVEPOINT try_risky;
+UPDATE users SET email = NULL WHERE id = 1;
+ROLLBACK TO SAVEPOINT try_risky;
+INSERT INTO users (id, email) VALUES (2, 'c@d');
+COMMIT;
+# MVCC tombstones
+BEGIN;
+QUEUE POP jobs;
+ROLLBACK;
+# Versioned UPDATE
+BEGIN;
+SELECT status FROM orders WHERE id = 1;
+UPDATE orders SET status = 'paid' WHERE id = 1;
+COMMIT;
+=== queues
+# Quick Start
+CREATE QUEUE notifications FANOUT;
+CREATE QUEUE tasks WORK;
+QUEUE READ notifications CONSUMER app_server_1 COUNT 10;
+QUEUE READ notifications CONSUMER mobile_push  COUNT 10;
+QUEUE GROUP CREATE tasks workers;
+QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5;
+QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 5;
+QUEUE ACK  tasks GROUP workers '1039';
+# Batch delivery and ACK
+QUEUE ACK tasks BATCH GROUP workers ('message-id-1', 'message-id-2');
+# Joining queued messages with business data
+SELECT q.payload
+FROM email_jobs q
+JOIN recipients r ON q.payload = r.email
+WHERE r.opened = false;
+# Creating a Queue
+CREATE QUEUE tasks;
+CREATE QUEUE tasks WORK;
+CREATE QUEUE notifications FANOUT;
+CREATE QUEUE tasks MAX_SIZE 10000;
+CREATE QUEUE events WITH TTL 24h;
+CREATE QUEUE urgent_tasks PRIORITY;
+CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3;
+CREATE QUEUE tasks WORK LEASE_DURABILITY VOLATILE;
+CREATE QUEUE updates FANOUT MAX_SIZE 50000 WITH TTL 1h;
+# Changing Mode at Runtime
+ALTER QUEUE notifications SET MODE WORK;
+ALTER QUEUE tasks SET MODE FANOUT;
+# Push (enqueue)
+QUEUE PUSH tasks {"job":"process","id":123};
+QUEUE RPUSH tasks {"job":"process","id":456};
+QUEUE LPUSH tasks {"urgent":true};
+QUEUE PUSH urgent_tasks {"job":"deploy"} PRIORITY 10;
+QUEUE PUSH tasks {"job":"invoice","account_id":"acct_123"} KEY 'acct_123';
+QUEUE PUSH tasks {"job":"reminder"} DELAY 30s;
+QUEUE PUSH tasks {"job":"reminder"} AVAILABLE AT 1735689600000;
+# Pop (dequeue)
+QUEUE POP tasks;
+QUEUE LPOP tasks;
+QUEUE RPOP tasks;
+QUEUE POP tasks COUNT 5;
+# Peek (read without removing)
+QUEUE PEEK tasks;
+QUEUE PEEK tasks 5;
+# Queue metadata
+QUEUE LEN tasks;
+TRUNCATE QUEUE tasks;
+QUEUE PURGE tasks;
+# Setup
+CREATE QUEUE orders WORK;
+QUEUE GROUP CREATE orders billing;
+QUEUE GROUP CREATE orders fulfillment;
+# Read as a consumer
+QUEUE READ orders GROUP billing     CONSUMER invoice_svc COUNT 10;
+QUEUE READ orders GROUP fulfillment CONSUMER warehouse_1 COUNT 10;
+# Acknowledgment
+QUEUE ACK  orders GROUP billing 'msg-id-abc';
+QUEUE NACK orders GROUP billing 'msg-id-abc';
+QUEUE NACK orders GROUP billing 'msg-id-abc' WITH DELAY 30s;
+# Retry policy
+CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 5 RETRY_DELAY 2s;
+ALTER QUEUE jobs SET RETRY_DELAY 5s;
+# Deliveries after a restart
+CREATE QUEUE jobs WORK MAX_ATTEMPTS 5 LEASE_DURABILITY VOLATILE;
+# Pending messages
+QUEUE PENDING orders GROUP billing;
+QUEUE CLAIM   orders GROUP billing CONSUMER invoice_svc_2 MIN_IDLE 60000;
+# Syntax
+QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1 WAIT 30s;
+QUEUE READ notifications CONSUMER mobile_push COUNT 5 WAIT 500ms;
+QUEUE ACK tasks WITH delivery_id = '<delivery_id>';
+QUEUE NACK tasks WITH delivery_id = '<delivery_id>' WITH DELAY 5s;
+QUEUE EXTEND tasks WITH delivery_id = '<delivery_id>';
+# Maximum wait cap
+SET CONFIG queue.max_wait_ms = 5000;
+QUEUE READ tasks GROUP workers CONSUMER w1 WAIT 999h;
+# Autocommit only — no `WAIT` inside a transaction
+BEGIN;
+QUEUE READ tasks GROUP workers CONSUMER w1 WAIT 10s;
+ROLLBACK;
+QUEUE READ tasks GROUP workers CONSUMER w1 COUNT 1;
+COMMIT;
+# Examples across transports
+QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1 WAIT 30s;
+QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1 WAIT 30s;
+# Priority Queues
+CREATE QUEUE alerts PRIORITY;
+QUEUE PUSH alerts {"level":"info"}     PRIORITY 1;
+QUEUE PUSH alerts {"level":"warning"}  PRIORITY 5;
+QUEUE PUSH alerts {"level":"critical"} PRIORITY 10;
+QUEUE POP alerts;
+# Dead-Letter Queue
+CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 3;
+# Inspect and replay DLQ messages
+SELECT id, payload, attempts, last_error, enqueued_at
+FROM QUEUE failed_jobs
+WHERE attempts >= 3
+LIMIT 50;
+QUEUE MOVE FROM failed_jobs TO jobs
+WHERE attempts >= 3
+LIMIT 100;
+# Tenancy and row policies
+ALTER TABLE jobs ENABLE TENANCY ON (payload.tenant);
+# Configuration
+SET CONFIG queue.max_wait_ms = 5000;
+# Introspection
+SHOW QUEUES;
+SELECT name, queue_mode, entities FROM red.collections WHERE model = 'queue';
+# CREATE — basic forms
+CREATE QUEUE jobs;
+CREATE QUEUE jobs WORK;
+CREATE QUEUE notifications FANOUT;
+CREATE QUEUE events FANOUT MAX_SIZE 5000;
+CREATE QUEUE tasks WORK WITH DLQ dead_tasks MAX_ATTEMPTS 5;
+# ALTER — mode change
+CREATE QUEUE q WORK;
+ALTER QUEUE q SET MODE FANOUT;
+ALTER QUEUE q SET MODE WORK;
+ALTER QUEUE no_such_queue SET MODE FANOUT;
+# SHOW QUEUES / red.collections
+CREATE QUEUE n FANOUT;
+SELECT queue_mode FROM red.collections WHERE name = 'n';
+CREATE QUEUE a WORK;
+CREATE QUEUE b FANOUT;
+SHOW QUEUES;
+# Edge cases
+CREATE QUEUE tasks;
+CREATE QUEUE n FANOUT;
+QUEUE PUSH n '{"msg":1}';
+QUEUE READ n CONSUMER c1 COUNT 1;
+QUEUE READ n CONSUMER c2 COUNT 1;
+CREATE QUEUE t WORK;
+QUEUE PUSH t '{"job":1}';
+QUEUE READ t GROUP workers CONSUMER w1 COUNT 1;
+QUEUE READ t GROUP workers CONSUMER w2 COUNT 1;
+CREATE QUEUE persistent FANOUT;
+SELECT queue_mode FROM red.collections WHERE name = 'persistent';
+=== events
+# Event Subscriptions
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS;
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS TO audit_log;
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS (INSERT, UPDATE);
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS REDACT (email);
+CREATE TABLE users (id INT, email TEXT, status TEXT) WITH EVENTS WHERE status = 'active';
+ALTER TABLE users ENABLE EVENTS TO audit_log;
+ALTER TABLE users DISABLE EVENTS;
+EVENTS BACKFILL users TO audit_log;
+EVENTS BACKFILL users WHERE status = 'active' TO audit_log LIMIT 1000;
+EVENTS STATUS;
+EVENTS STATUS users;
+SELECT * FROM red.subscriptions;
+# Quick Start
+CREATE TABLE users (id INT, email TEXT, name TEXT) WITH EVENTS;
+INSERT INTO users (id, email, name) VALUES (1, 'ada@example.com', 'Ada');
+QUEUE GROUP CREATE users_events sync_workers;
+QUEUE READ users_events GROUP sync_workers CONSUMER search_indexer COUNT 10;
+QUEUE ACK users_events GROUP sync_workers 'msg-id-123';
+CREATE QUEUE audit_log FANOUT;
+CREATE TABLE accounts (id INT, email TEXT, phone TEXT, status TEXT)
+  WITH EVENTS (INSERT, UPDATE, DELETE)
+  TO audit_log
+  REDACT (email, phone)
+  WHERE status = 'active';
+QUEUE GROUP CREATE audit_log auditors;
+QUEUE READ audit_log GROUP auditors CONSUMER compliance COUNT 25;
+# Declaration Syntax
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS;
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS TO audit_log;
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS (INSERT, UPDATE);
+CREATE TABLE users (id INT, email TEXT) WITH EVENTS REDACT (email);
+CREATE TABLE users (id INT, email TEXT, status TEXT) WITH EVENTS WHERE status = 'active';
+ALTER TABLE users ENABLE EVENTS TO audit_log;
+ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log;
+ALTER TABLE users DISABLE EVENTS;
+ALTER TABLE users ADD SUBSCRIPTION analytics TO warehouse_events WHERE status = 'active';
+ALTER TABLE users ADD SUBSCRIPTION masked TO pii_events REDACT (email, phone);
+ALTER TABLE users DROP SUBSCRIPTION analytics;
+# REDACT
+CREATE TABLE users (id INT, email TEXT, phone TEXT, name TEXT)
+  WITH EVENTS TO audit_log REDACT (email, phone);
+CREATE TABLE docs (id INT, body JSON)
+  WITH EVENTS TO audit_log REDACT (body.user.email);
+CREATE TABLE messages (id INT, body JSON)
+  WITH EVENTS TO audit_log REDACT (body.*.email);
+# Filters And Multiple Subscriptions
+CREATE TABLE orders (id INT, status TEXT, amount INT)
+  WITH EVENTS (INSERT, UPDATE) TO order_changes;
+CREATE TABLE orders (id INT, status TEXT, amount INT)
+  WITH EVENTS TO paid_orders WHERE status = 'paid';
+ALTER TABLE orders ADD SUBSCRIPTION audit TO audit_log;
+ALTER TABLE orders ADD SUBSCRIPTION search TO search_sync WHERE status = 'paid';
+ALTER TABLE orders ADD SUBSCRIPTION masked TO pii_events REDACT (customer_email);
+ALTER TABLE orders DROP SUBSCRIPTION search;
+# Tenant Isolation
+ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS;
+# Backfill Pattern
+EVENTS BACKFILL users WHERE created_at >= 1767225600 TO audit_log LIMIT 10000;
+=== documents
+# 2. Insert JSON documents
+INSERT INTO docs DOCUMENT VALUES ({"category":"ops","slug":"guide","title":"Runbook Guide"});
+INSERT INTO docs DOCUMENT VALUES ({"category":"db","slug":"runbook","title":"DB Runbook"});
+# 3. Your first meaningful result
+SELECT slug, title FROM docs WHERE category = 'ops' ORDER BY slug ASC;
+# SQL First
+SELECT * FROM events;
+SELECT event_type, user_id, timestamp
+FROM events
+WHERE event_type = 'login'
+ORDER BY timestamp DESC
+LIMIT 20;
+SELECT title, category
+FROM articles
+WHERE published = true
+ORDER BY rid DESC
+LIMIT 10;
+FROM ANY
+WHERE kind = 'document' AND collection = 'events'
+ORDER BY rid DESC
+LIMIT 20;
+# Creating a Document Collection
+CREATE DOCUMENT events;
+CREATE DOCUMENT IF NOT EXISTS events;
+# Creating Documents
+INSERT INTO events DOCUMENT
+VALUES ({"event_type":"login","user_id":"u_abc123"});
+# Identifier vs. data case rule
+INSERT INTO events DOCUMENT VALUES ({"UserId": 7});
+INSERT INTO Events DOCUMENT VALUES ({"UserId": 8});
+SELECT UserId FROM events;
+SELECT userid FROM events;
+# Querying Documents
+SELECT * FROM events;
+SELECT event_type, user_id, body
+FROM events
+WHERE event_type = 'login'
+LIMIT 20;
+SELECT title, index
+FROM doc_multi
+WHERE index >= 2
+ORDER BY index DESC;
+FROM ANY WHERE kind = 'document' AND collection = 'events' LIMIT 20;
+FROM ANY
+WHERE kind = 'document'
+  AND collection = 'events'
+  AND event_type = 'login'
+LIMIT 20;
+# Fields inside an object
+SELECT id, events.body.address.city AS city
+FROM events
+WHERE events.body.address.city = 'Rome'
+ORDER BY id;
+DELETE FROM events
+WHERE events.body.address.city NOT IN ('Rome')
+  AND events.body.address.city IS NOT NULL;
+# Spatial on documents
+CREATE DOCUMENT events;
+CREATE INDEX idx_loc ON events (gpsLocation) USING H3;
+CREATE INDEX idx_nested_loc ON events (location.gps) USING H3;
+SEARCH SPATIAL RADIUS 38.76 -77.15 10.0
+COLLECTION events
+COLUMN location.gps;
+CREATE DOCUMENT events;
+CREATE INDEX idx_loc ON events (gpsLocation) USING H3;
+INSERT INTO events DOCUMENT VALUES
+  ({"name":"gate","gpsLocation":{"lat":38.76,"lon":-77.15}});
+SEARCH SPATIAL RADIUS 38.76 -77.15 10.0
+COLLECTION events
+COLUMN gpsLocation;
+CREATE DOCUMENT events;
+INSERT INTO events DOCUMENT VALUES
+  ({"name":"gate","gpsLocation":{"lat":38.76,"lon":-77.15}}),
+  ({"name":"bad","gpsLocation":"38.76,-77.15"});
+CREATE INDEX idx_loc ON events (gpsLocation) USING H3;
+# SQL UPDATE on documents
+UPDATE events
+SET retries += 1
+WHERE event_type = 'login' AND retries < 5
+RETURNING rid, retries;
+UPDATE events
+SET attempts += 1, last_seen = NOW()
+WHERE status = 'pending'
+ORDER BY created_at ASC
+LIMIT 100
+RETURNING rid;
+# Practical SQL Patterns
+SELECT name, age, active
+FROM doc_flatten
+WHERE active = true;
+SELECT title, body
+FROM articles
+WHERE category = 'database'
+LIMIT 10;
+=== key_value
+# SQL First
+SELECT * FROM config;
+SELECT key, value
+FROM config
+WHERE key = 'max_retries';
+SELECT key, value
+FROM config
+WHERE key LIKE 'feature.%'
+ORDER BY key;
+FROM ANY
+WHERE kind = 'kv' AND collection = 'config'
+ORDER BY key
+LIMIT 50;
+# Querying KV with SQL
+SELECT value
+FROM config
+WHERE key = 'max_retries';
+SELECT key, value
+FROM config
+WHERE key LIKE 'feature.%'
+ORDER BY key;
+SELECT * FROM config ORDER BY key;
+FROM ANY
+WHERE kind = 'kv'
+  AND collection = 'config'
+LIMIT 100;
+# Updating KV with SQL
+UPDATE config
+SET value += 1
+WHERE key = 'rollout.percent'
+RETURNING rid, key, value;
+UPDATE config
+SET value = false
+WHERE key = 'feature.dark_mode'
+RETURNING key, value;
+# Deleting a Key
+DELETE FROM config WHERE key = 'max_retries';
+=== graphs
+# 2. Insert nodes
+INSERT INTO network NODE (label, node_type, role) VALUES ('gateway', 'Host', 'gateway');
+INSERT INTO network NODE (label, node_type, role) VALUES ('app', 'Host', 'application');
+INSERT INTO network NODE (label, node_type, role) VALUES ('db', 'Host', 'database');
+# 3. Connect them with weighted edges
+INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway', 'app', 1.0);
+INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'app', 'db', 1.0);
+INSERT INTO network EDGE (label, from, to, weight) VALUES ('connects', 'gateway', 'db', 5.0);
+# 4. Your first meaningful result
+GRAPH SHORTEST_PATH 'gateway' TO 'db' ALGORITHM dijkstra;
+# MATCH (Graph Pattern)
+MATCH (a:person)-[r:REPORTS_TO]->(b:person) RETURN a.name, b.name, r.since;
+# Examples
+MATCH (a:alice)-[r]->(b) RETURN b.label, r.label;
+MATCH (a)<-[r:FOLLOWS]-(b:person) WHERE a.label = 'bob' RETURN b.name;
+MATCH (a:person) WHERE LOWER(a.name) = 'alice' RETURN a.name, a.age;
+MATCH (a:person)-[:WORKS_AT]->(c:company)-[:LOCATED_IN]->(city)
+RETURN a.name, c.name, city.name;
+# GRAPH NEIGHBORHOOD
+GRAPH NEIGHBORHOOD 'alice' DIRECTION outgoing DEPTH 2;
+# GRAPH TRAVERSE
+GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3;
+# GRAPH SHORTEST_PATH
+GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM dijkstra;
+GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ORDER BY hop_count ASC LIMIT 1;
+# GRAPH CENTRALITY
+GRAPH CENTRALITY ALGORITHM pagerank;
+GRAPH CENTRALITY ALGORITHM pagerank ORDER BY centrality_score DESC LIMIT 10;
+# GRAPH COMMUNITY
+GRAPH COMMUNITY ALGORITHM louvain MAX_ITERATIONS 100;
+GRAPH COMMUNITY ALGORITHM louvain ORDER BY size DESC LIMIT 5;
+# GRAPH COMPONENTS
+GRAPH COMPONENTS MODE weakly_connected;
+GRAPH COMPONENTS MODE weakly_connected ORDER BY component_size DESC LIMIT 20;
+# GRAPH CYCLES
+GRAPH CYCLES MAX_LENGTH 10;
+# GRAPH CLUSTERING
+GRAPH CLUSTERING;
+# GRAPH TOPOLOGICAL_SORT
+GRAPH TOPOLOGICAL_SORT;
+# GRAPH PROPERTIES
+GRAPH PROPERTIES;
+# PATH Query
+PATH FROM alice TO charlie ALGORITHM dijkstra DIRECTION both;
+# Node Selectors
+PATH FROM 'web-server-01' TO 'db-primary' ALGORITHM bfs;
+# SQL First
+MATCH (a:person)-[r:REPORTS_TO]->(b:person)
+RETURN a.name, b.name, r.since;
+GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3;
+GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM dijkstra;
+GRAPH CENTRALITY ALGORITHM pagerank;
+PATH FROM 'web-01' TO 'db-01' ALGORITHM bfs DIRECTION both;
+# Updating Nodes and Edges
+UPDATE social NODES
+SET visits += 1
+WHERE label = 'alice'
+RETURNING rid, label, visits;
+UPDATE social EDGES
+SET weight += 0.5
+WHERE label = 'FOLLOWS' AND from_rid = 1024
+RETURNING rid, from_rid, to_rid, weight;
+# Graph Traversal
+GRAPH TRAVERSE FROM 'alice' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 3;
+GRAPH TRAVERSE FROM 'alice' STRATEGY dfs DIRECTION both MAX_DEPTH 2;
+# Shortest Path
+GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM dijkstra;
+GRAPH SHORTEST_PATH FROM 'alice' TO 'charlie' ALGORITHM bellman_ford;
+PATH FROM 'alice' TO 'charlie' ALGORITHM bfs DIRECTION both;
+# Centrality
+GRAPH CENTRALITY ALGORITHM pagerank;
+# Community Detection
+GRAPH COMMUNITY ALGORITHM louvain MAX_ITERATIONS 100;
+# Connected Components
+GRAPH COMPONENTS MODE weakly_connected;
+# Cycle Detection
+GRAPH CYCLES MAX_LENGTH 10;
+# Graph Properties
+GRAPH PROPERTIES;
+# Graph Query via SQL
+MATCH (a:person)-[r:REPORTS_TO]->(b:person) RETURN a.name, b.name, r.since;
+MATCH (a:person)-[r:COLLABORATES]->(b:person)
+WHERE a.department = 'engineering'
+RETURN a.name, b.name, r."weight";
+MATCH (svc:service)-[r:DEPENDS_ON]->(dep:service)
+RETURN svc.name, dep.name;
+FROM ANY WHERE kind = 'node' AND collection = 'social' LIMIT 20;
+FROM ANY WHERE kind = 'edge' AND collection = 'social' LIMIT 20;
+=== similar_meaning
+# 2. Insert embeddings
+INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway runbook');
+INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'database manual');
+INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.5, 0.5], 'shared note');
+# 3. Your first meaningful result
+VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 2;
+# SEARCH SIMILAR
+SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2 MIN_SCORE $3;
+VECTOR SEARCH embeddings SIMILAR TO [0.12, 0.91, 0.44] LIMIT 5;
+VECTOR SEARCH embeddings SIMILAR TO (embeddings, 42) LIMIT 5;
+VECTOR SEARCH embeddings
+SIMILAR TO (VECTOR SEARCH seed_embeddings SIMILAR TO 'remote code execution' LIMIT 1)
+LIMIT 5;
+# Semantic Search (Text-Based Similarity)
+SEARCH SIMILAR TEXT $1 COLLECTION logs LIMIT $2;
+SEARCH SIMILAR TEXT $1 COLLECTION cves LIMIT $2 USING openai;
+SEARCH SIMILAR TEXT $1 COLLECTION events USING openrouter;
+SEARCH SIMILAR TEXT $1 COLLECTION logs USING ollama;
+VECTOR SEARCH logs SIMILAR TO 'suspicious login attempt' LIMIT 10;
+VECTOR SEARCH cves SIMILAR TO 'remote code execution' LIMIT 5;
+# SEARCH TEXT
+SEARCH TEXT 'machine learning basics' IN docs LIMIT $1;
+# With Fuzzy Matching
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY;
+# SEARCH HYBRID
+SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs LIMIT $1;
+# SEARCH MULTIMODAL
+SEARCH MULTIMODAL 'passport: AB1234567' COLLECTION people LIMIT $1;
+# SEARCH INDEX
+SEARCH INDEX passport VALUE 'AB1234567' COLLECTION people LIMIT $1;
+SEARCH INDEX passport VALUE 'AB1234567' LIMIT $1 FUZZY;
+# Examples
+SEARCH CONTEXT 'AB1234567';
+SEARCH CONTEXT 'AB1234567' FIELD passport;
+SEARCH CONTEXT 'Alice' COLLECTION customers DEPTH 2 LIMIT $1;
+# ASK
+ASK 'what happened on host 10.0.0.1?' USING groq;
+ASK 'summarize all vulnerabilities' USING anthropic MODEL 'claude-sonnet-4-20250514';
+ASK 'list all users with admin access' USING ollama MODEL 'llama3';
+# Limit estimated spending
+ASK 'Why did revenue drop last month?' EFFORT HIGH BUDGET 0.01;
+# Examples
+ASK 'What is the status of order 812?' EFFORT LOW;
+ASK 'Why did production fall in May?' EFFORT XXHIGH;
+ASK 'Qual collection tem a maior quantidade de linhas?';
+ASK 'who owns passport AB1234567?' USING groq;
+ASK 'summarize all vulnerabilities' USING anthropic MODEL 'claude-sonnet-4-20250514' DEPTH 2;
+ASK 'what changed today?' COLLECTION audit_logs LIMIT 50;
+ASK 'who owns passport FDD-12313?' PLAN;
+EXPLAIN ASK 'who owns passport FDD-12313?';
+ASK 'explain the network topology' USING ollama MODEL 'llama3' STRICT ON CACHE TTL '5m' DEPTH 3 LIMIT 100 COLLECTION network;
+# How ASK Works
+ASK 'who owns passport FDD-12313?' PLAN;
+# SQL First
+SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2 MIN_SCORE $3;
+VECTOR SEARCH embeddings SIMILAR TO [0.12, 0.91, 0.44] LIMIT 5;
+VECTOR SEARCH embeddings SIMILAR TO (embeddings, 42) LIMIT 5;
+VECTOR SEARCH embeddings
+SIMILAR TO (VECTOR SEARCH seed_embeddings SIMILAR TO 'remote code execution' LIMIT 1)
+LIMIT 5;
+SEARCH TEXT 'machine learning basics' IN docs LIMIT $1;
+SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs K $1;
+FROM ANY
+WHERE kind = 'vector' AND collection = 'docs'
+LIMIT 20;
+# Similarity Search
+SEARCH SIMILAR $1
+COLLECTION docs
+LIMIT $2
+MIN_SCORE $3;
+SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2;
+VECTOR SEARCH docs SIMILAR TO 'machine learning fundamentals' LIMIT 5;
+# IVF Search
+SEARCH SIMILAR $1 COLLECTION docs LIMIT 10;
+# Text Search
+SEARCH TEXT 'machine learning basics' IN docs LIMIT $1;
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY;
+# Hybrid Search
+SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs K $1;
+# Inspecting Stored Vectors with SQL
+FROM ANY
+WHERE kind = 'vector' AND collection = 'docs'
+ORDER BY rid DESC
+LIMIT 20;
+# AUTO EMBED
+INSERT INTO docs (id, title, body)
+VALUES
+  ($1, $2, $3),
+  ($4, $5, $6)
+WITH AUTO EMBED (title, body) USING openai MODEL 'text-embedding-3-small';
+# Auto-embed over CDC
+CREATE TABLE articles (id INT, title TEXT, body TEXT)
+WITH (
+  EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small')
+);
+# Index Types & TurboQuant (`VectorIndexStrategy`)
+CREATE VECTOR guide_embeddings DIM 384 METRIC cosine;
+CREATE COLLECTION fast_embeddings KIND vector.turbo DIM 384 METRIC cosine;
+=== text_search
+# SEARCH SIMILAR
+SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2 MIN_SCORE $3;
+VECTOR SEARCH embeddings SIMILAR TO [0.12, 0.91, 0.44] LIMIT 5;
+VECTOR SEARCH embeddings SIMILAR TO (embeddings, 42) LIMIT 5;
+VECTOR SEARCH embeddings
+SIMILAR TO (VECTOR SEARCH seed_embeddings SIMILAR TO 'remote code execution' LIMIT 1)
+LIMIT 5;
+# Semantic Search (Text-Based Similarity)
+SEARCH SIMILAR TEXT $1 COLLECTION logs LIMIT $2;
+SEARCH SIMILAR TEXT $1 COLLECTION cves LIMIT $2 USING openai;
+SEARCH SIMILAR TEXT $1 COLLECTION events USING openrouter;
+SEARCH SIMILAR TEXT $1 COLLECTION logs USING ollama;
+VECTOR SEARCH logs SIMILAR TO 'suspicious login attempt' LIMIT 10;
+VECTOR SEARCH cves SIMILAR TO 'remote code execution' LIMIT 5;
+# SEARCH TEXT
+SEARCH TEXT 'machine learning basics' IN docs LIMIT $1;
+# With Fuzzy Matching
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY;
+# SEARCH HYBRID
+SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs LIMIT $1;
+# SEARCH MULTIMODAL
+SEARCH MULTIMODAL 'passport: AB1234567' COLLECTION people LIMIT $1;
+# SEARCH INDEX
+SEARCH INDEX passport VALUE 'AB1234567' COLLECTION people LIMIT $1;
+SEARCH INDEX passport VALUE 'AB1234567' LIMIT $1 FUZZY;
+# Examples
+SEARCH CONTEXT 'AB1234567';
+SEARCH CONTEXT 'AB1234567' FIELD passport;
+SEARCH CONTEXT 'Alice' COLLECTION customers DEPTH 2 LIMIT $1;
+# ASK
+ASK 'what happened on host 10.0.0.1?' USING groq;
+ASK 'summarize all vulnerabilities' USING anthropic MODEL 'claude-sonnet-4-20250514';
+ASK 'list all users with admin access' USING ollama MODEL 'llama3';
+# Limit estimated spending
+ASK 'Why did revenue drop last month?' EFFORT HIGH BUDGET 0.01;
+# Examples
+ASK 'What is the status of order 812?' EFFORT LOW;
+ASK 'Why did production fall in May?' EFFORT XXHIGH;
+ASK 'Qual collection tem a maior quantidade de linhas?';
+ASK 'who owns passport AB1234567?' USING groq;
+ASK 'summarize all vulnerabilities' USING anthropic MODEL 'claude-sonnet-4-20250514' DEPTH 2;
+ASK 'what changed today?' COLLECTION audit_logs LIMIT 50;
+ASK 'who owns passport FDD-12313?' PLAN;
+EXPLAIN ASK 'who owns passport FDD-12313?';
+ASK 'explain the network topology' USING ollama MODEL 'llama3' STRICT ON CACHE TTL '5m' DEPTH 3 LIMIT 100 COLLECTION network;
+# How ASK Works
+ASK 'who owns passport FDD-12313?' PLAN;
+# SET CONFIG
+SET CONFIG ai.default.provider = 'groq';
+SET CONFIG ai.default.model = 'llama-3.3-70b-versatile';
+SET CONFIG control_events.retention = '30d';
+# SHOW CONFIG
+SHOW CONFIG;
+SHOW CONFIG ai;
+SHOW CONFIG control_events;
+SHOW CONFIG backup;
+=== time_series
+# 2. Declare the series
+CREATE TIMESERIES metrics RETENTION 7 d CHUNK_SIZE 64 DOWNSAMPLE 1h:5m:avg;
+# 3. Ingest points
+INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 10.0, '{"host":"srv-a"}', 0);
+INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 20.0, '{"host":"srv-a"}', 60000000000);
+INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 30.0, '{"host":"srv-b"}', 300000000000);
+# 4. Your first meaningful result
+SELECT time_bucket(5m) AS bucket, avg(value) AS avg_value, count(*) AS samples FROM metrics WHERE metric = 'cpu.usage' GROUP BY time_bucket(5m);
+# Mental model
+CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d';
+# Declaration
+CREATE HYPERTABLE metrics
+  TIME_COLUMN ts
+  CHUNK_INTERVAL '1d';
+# Introspection and pruning
+SELECT LIST_HYPERTABLES();
+SELECT HYPERTABLE_PRUNE_CHUNKS('metrics', lo_ns, hi_ns);
+DROP HYPERTABLE metrics;
+# Sample fields
+CREATE HYPERTABLE host_samples TIME_COLUMN ts CHUNK_INTERVAL '1d';
+INSERT INTO host_samples (ts, host, value)
+VALUES (1714000000000000000, 'api-1', 0.42);
+# Columnar storage
+CREATE HYPERTABLE cpu
+  TIME_COLUMN ts
+  CHUNK_INTERVAL '1h';
+CREATE HYPERTABLE cpu_recent
+  TIME_COLUMN ts
+  CHUNK_INTERVAL '1h'
+  NO COLUMNAR;
+# Creating a Time-Series Collection
+CREATE TIMESERIES cpu_metrics RETENTION 90 d;
+CREATE TIMESERIES cpu_metrics
+  RETENTION 90 d
+  DOWNSAMPLE 1h:5m:avg, 1d:1h:avg;
+# Inserting Data Points
+INSERT INTO cpu_metrics (metric, value, tags)
+  VALUES ('cpu.idle', 95.2, {host: 'srv1', region: 'us-east'});
+INSERT INTO cpu_metrics (metric, value, tags, timestamp)
+  VALUES ('cpu.idle', 94.8, {"host":"srv1"}, 1704067200000000000);
+INSERT INTO cpu_metrics (metric, value, tags)
+  VALUES ('cpu.idle', 95.2, {"host":"srv1"}),
+         ('cpu.idle', 92.1, {"host":"srv2"}),
+         ('mem.used', 72.5, {"host":"srv1"});
+# Range Query
+SELECT metric, value, timestamp FROM cpu_metrics
+  WHERE metric = 'cpu.idle'
+    AND timestamp BETWEEN 1704067200000000000 AND 1704153600000000000
+  ORDER BY timestamp ASC
+  LIMIT 1000;
+# Time-Bucket Aggregation
+SELECT time_bucket(5m) AS bucket,
+       avg(value) AS avg_value,
+       max(value) AS max_value,
+       min(value) AS min_value,
+       count(*) AS samples
+  FROM cpu_metrics
+  WHERE metric = 'cpu.idle'
+    AND timestamp BETWEEN 1704067200000000000 AND 1704153600000000000
+  GROUP BY time_bucket(5m)
+  ORDER BY bucket ASC;
+# Tag Filtering
+SELECT * FROM cpu_metrics
+  WHERE metric = 'memory.used'
+    AND tags.host IN ('srv1', 'srv2')
+    AND timestamp > 1704063600000000000;
+# Storage Architecture
+CREATE TIMESERIES cpu_cold RETENTION 365 d;
+CREATE TIMESERIES cpu_recent NO COLUMNAR RETENTION 7 d;
+# Columnar Seal Example
+CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h';
+INSERT INTO cpu (ts, value) VALUES (1000000000, 10);
+INSERT INTO cpu (ts, value) VALUES (2000000000, 20);
+INSERT INTO cpu (ts, value) VALUES (3000000000, 30);
+SELECT ts, value FROM cpu WHERE ts BETWEEN 1000000000 AND 3000000000;
+# Retention Policies
+CREATE TIMESERIES sensor_data RETENTION 365 d;
+=== metrics
+# Raw Data And Source Profiles
+CREATE TABLE product_events (
+  ts INTEGER,
+  event_name TEXT,
+  actor_id TEXT,
+  session_id TEXT,
+  props TEXT
+);
+INSERT INTO product_events (ts, event_name, actor_id, session_id, props)
+  VALUES (1704067200000000000, 'signup', 'user-1', 'sess-1', '{}');
+# Create a metrics collection
+CREATE METRICS sre RETENTION 15 d DOWNSAMPLE 60s:raw:avg;
+=== past_data
+# 2. Create a versioned collection
+CREATE TABLE releases (id INT, name TEXT, status TEXT);
+ALTER TABLE releases SET VERSIONED = true;
+INSERT INTO releases (id, name, status) VALUES (1, 'reddb', 'draft');
+# 3. Commit a checkpoint
+CHECKPOINT 'cut draft release' AUTHOR 'Release Bot <rel@reddb.io>';
+# 4. Change the data, then time-travel
+UPDATE releases SET status = 'published' WHERE id = 1;
+SELECT name, status FROM releases;
+SELECT name, status FROM releases AS OF BRANCH 'main';
+# 5. Your first meaningful result
+SELECT message, height FROM red.commits ORDER BY height DESC LIMIT 3;
+# 1. Turn on versions for the table
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT, age INTEGER);
+ALTER TABLE users SET VERSIONED = true;
+SELECT collection, versioned FROM red.versioned;
+# 2. Make the first commit
+INSERT INTO users (id, name, role, age) VALUES (1, 'Alice', 'viewer', 33), (2, 'Bob', 'viewer', 41);
+CHECKPOINT 'seed users' AUTHOR 'Alice <alice@example.com>';
+# 3. Work on a branch
+CREATE BRANCH promote_admins FROM main;
+CHECKOUT promote_admins;
+UPDATE users SET role = 'admin' WHERE id = 1;
+CHECKPOINT 'promote alice to admin';
+# 4. Change something else on `main`
+CHECKOUT main;
+SELECT id, role, age FROM users ORDER BY id;
+UPDATE users SET age = 42 WHERE id = 2;
+CHECKPOINT 'correct the age of bob';
+# 5. Compare the two branches
+SELECT id, role, age FROM users AS OF BRANCH 'main' ORDER BY id;
+SELECT id, role, age FROM users AS OF BRANCH 'promote_admins' ORDER BY id;
+# 6. Merge the branch
+MERGE promote_admins;
+SELECT id, role, age FROM users ORDER BY id;
+DROP BRANCH promote_admins;
+# 7. Both branches changed the same field
+CREATE BRANCH editors FROM main;
+CHECKOUT editors;
+UPDATE users SET role = 'editor' WHERE id = 1;
+CHECKPOINT 'alice becomes editor';
+CHECKOUT main;
+UPDATE users SET role = 'owner' WHERE id = 1;
+CHECKPOINT 'alice becomes owner';
+CHECKOUT editors;
+UPDATE users SET role = 'owner' WHERE id = 1;
+CHECKPOINT 'agree on owner';
+CHECKOUT main;
+MERGE editors;
+# 8. Mark a release and read it later
+CREATE TAG 'v1.0';
+UPDATE users SET role = 'viewer' WHERE id = 1;
+CHECKPOINT 'alice is a viewer again';
+SELECT role FROM users WHERE id = 1;
+SELECT role FROM users AS OF TAG 'v1.0' WHERE id = 1;
+# 9. Undo a commit
+SELECT hash, message FROM red.commits ORDER BY height DESC LIMIT 1;
+REVERT '<hash>';
+SELECT role FROM users WHERE id = 1;
+=== row_security
+# Quick reference
+ALTER TABLE collection_name ENABLE  ROW LEVEL SECURITY;
+ALTER TABLE collection_name DISABLE ROW LEVEL SECURITY;
+# Per-user ownership
+CREATE POLICY own_rows
+  ON "documents"
+  USING (owner_id = CURRENT_USER());
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
+# Hide some values
+CREATE POLICY no_secrets
+  ON articles
+  USING (status NOT IN ('secret', 'draft') AND status IS NOT NULL);
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+# Role-scoped policies
+CREATE POLICY analyst_read
+  ON "documents"
+  FOR SELECT
+  TO analyst
+  USING (status != 'draft' AND status IS NOT NULL);
+CREATE POLICY editor_read
+  ON "documents"
+  FOR SELECT
+  TO editor
+  USING (status = 'published' OR owner_id = CURRENT_USER());
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
+# Multi-tenant with shared public rows
+CREATE POLICY tenant_or_public
+  ON articles
+  USING (org = CURRENT_TENANT() OR visibility = 'public');
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+# Action-specific policy
+CREATE POLICY read_own
+  ON orders
+  FOR SELECT
+  USING (customer_id = CURRENT_USER());
+CREATE POLICY cancel_own_pending
+  ON orders
+  FOR DELETE
+  USING (customer_id = CURRENT_USER() AND status = 'pending');
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+# Policies for other kinds of data
+CREATE POLICY own_or_public ON social
+  USING (owner = CURRENT_USER() OR visibility = 'public');
+CREATE POLICY tenant_vecs ON articles
+  USING (metadata.tenant = CURRENT_TENANT());
+CREATE POLICY my_jobs ON jobs
+  USING (payload.user_id = CURRENT_USER());
+CREATE POLICY my_hosts ON metrics
+  USING (tags.host IN ('web-1', 'web-3'));
+ALTER TABLE social ENABLE ROW LEVEL SECURITY;
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_projects ON tasks
+USING (project_id IN (SELECT project_id FROM members WHERE user_name = CURRENT_USER()));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+# Relationship with declarative tenancy
+CREATE TABLE articles (id INT, org TEXT, visibility TEXT) TENANT BY (org);
+CREATE POLICY public_reads
+  ON articles
+  FOR SELECT
+  USING (visibility = 'public');
+# The statements
+SET TENANT 'acme';
+SHOW TENANT;
+RESET TENANT;
+SET TENANT NULL;
+# Declarative tenancy
+CREATE TABLE users (
+  id INT,
+  email TEXT,
+  tenant_id TEXT
+) TENANT BY (tenant_id);
+# Dotted paths — JSON-native tenancy
+CREATE TABLE events (id INT, meta TEXT)
+  TENANT BY (meta.tenant);
+CREATE POLICY tenant_vecs ON articles
+  USING (metadata.tenant = CURRENT_TENANT());
+CREATE POLICY tenant_jobs ON jobs
+  USING (payload.tenant = CURRENT_TENANT());
+SET TENANT 'acme';
+INSERT INTO events (id) VALUES (1);
+INSERT INTO events (id, meta) VALUES (2, '{"trace_id": "abc"}');
+INSERT INTO events (id, meta) VALUES (3, '{"tenant": "globex"}');
+# Auto-fill on INSERT
+SET TENANT 'acme';
+INSERT INTO users (id, email) VALUES (1, 'a@b');
+INSERT INTO users (id, email, tenant_id) VALUES (2, 'x@y', 'globex');
+# Auto-filter on SELECT / UPDATE / DELETE
+SET TENANT 'acme';
+SELECT * FROM users;
+UPDATE users SET email='c@d' WHERE id=1;
+DELETE FROM users WHERE id=1;
+SET TENANT 'globex';
+RESET TENANT;
+# Retrofit onto existing tables
+CREATE TABLE orders (id INT, amount DECIMAL, org TEXT);
+INSERT INTO orders (id, amount, org)
+  VALUES (1, 100, 'acme'), (2, 200, 'globex');
+ALTER TABLE orders ENABLE TENANCY ON (org);
+SET TENANT 'acme';
+SELECT * FROM orders;
+ALTER TABLE orders DISABLE TENANCY;
+# Tenancy with your own policies
+CREATE POLICY own_tenant ON orders USING (org = CURRENT_TENANT());
+# Manual RLS (advanced)
+CREATE POLICY tenant_iso_plus_shared
+  ON "documents"
+  USING (org = CURRENT_TENANT() OR visibility = 'public');
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
+# The catalog pattern
+CREATE TABLE tenants (
+  id          TEXT PRIMARY KEY,
+  display_name TEXT,
+  plan         TEXT,
+  created_at   TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE orders (
+  id        INT,
+  amount    DECIMAL,
+  tenant_id TEXT
+) TENANT BY (tenant_id);
+INSERT INTO tenants (id, display_name, plan) VALUES ('acme', 'Acme Corp', 'pro');
+# Cold-start (no tenant bound)
+INSERT INTO orders (id, amount, tenant_id) VALUES (1, 100, 'acme');
+=== users_permissions
+# Creating Users
+CREATE USER alice PASSWORD 'secret' ROLE read;
+# Groups
+ATTACH POLICY 'analyst' TO GROUP analysts;
+ALTER USER alice ADD GROUP analysts;
+ALTER USER alice DROP GROUP analysts;
+# PUBLIC
+GRANT SELECT ON TABLE product_catalog TO PUBLIC;
+REVOKE SELECT ON TABLE product_catalog FROM PUBLIC;
+# Inspecting Effective Access
+SHOW POLICIES FOR USER alice;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:orders;
+SIMULATE alice ACTION select ON table:orders;
+SIMULATE alice ACTION select ON column:users.email;
+# Changing Passwords
+ALTER USER alice PASSWORD 'new-secret';
+# 1. Read One Table, Hide PII
+CREATE POLICY 'analyst-orders' AS '{
+  "version": 1,
+  "id": "analyst-orders",
+  "statements": [
+    {
+      "sid": "read-orders",
+      "effect": "allow",
+      "actions": ["select"],
+      "resources": ["table:orders"]
+    },
+    {
+      "sid": "deny-pii",
+      "effect": "deny",
+      "actions": ["select"],
+      "resources": ["column:users.email", "column:users.phone", "column:users.ssn"]
+    }
+  ]
+}';
+ATTACH POLICY 'analyst-orders' TO GROUP analysts;
+ALTER USER alice ADD GROUP analysts;
+SIMULATE alice ACTION select ON table:orders;
+SIMULATE alice ACTION select ON column:users.email;
+# 2. Multi-Tenant SaaS Reader
+CREATE TABLE orders (
+  id INT,
+  tenant_id TEXT,
+  total DECIMAL,
+  status TEXT
+) TENANT BY (tenant_id);
+ATTACH POLICY 'tenant-reader' TO GROUP tenant_readers;
+ALTER USER acme_alice ADD GROUP tenant_readers;
+SET TENANT 'acme';
+SELECT id, total, status FROM orders;
+# 3. Tenant Admin Without Platform Admin
+ATTACH POLICY 'tenant-admin' TO GROUP tenant_admins;
+ALTER USER acme_owner ADD GROUP tenant_admins;
+SIMULATE acme_owner ACTION 'policy:put' ON 'policy:analyst';
+# 4. Ingest-Only Service Account
+ATTACH POLICY 'svc-events-ingest' TO USER svc_events_ingest;
+# 5. Key-Value Writer For One Prefix
+CREATE POLICY app1_keys ON flags USING (key LIKE 'app1/%');
+ALTER TABLE flags ENABLE ROW LEVEL SECURITY;
+SIMULATE svc_app1 ACTION update ON 'table:flags';
+SIMULATE svc_app1 ACTION update ON 'table:sessions';
+KV PUT flags.'app1/dark_mode' = 'on';
+KV PUT flags.'app2/dark_mode' = 'on';
+KV GET flags.'app2/dark_mode';
+SELECT key, value FROM flags;
+# 6. Document Owner With RLS
+CREATE POLICY docs_visibility ON docs
+  USING (
+    body.owner_id = CURRENT_USER()
+    OR body.visibility = 'public'
+  );
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+SIMULATE alice ACTION select ON 'document:docs/123';
+# 7. Graph Social Reader
+CREATE POLICY visible_graph ON social
+  USING (
+    tenant = CURRENT_TENANT()
+    OR visibility = 'public'
+  );
+ALTER TABLE social ENABLE ROW LEVEL SECURITY;
+SIMULATE alice ACTION select ON 'path:social/*';
+SIMULATE alice ACTION execute ON 'graph-analytics:social/pagerank';
+# 9. Vector RAG Reader With Metadata RLS
+CREATE POLICY rag_visible_vectors ON docs
+  USING (
+    metadata.tenant = CURRENT_TENANT()
+    AND metadata.classification != 'restricted'
+    AND metadata.classification IS NOT NULL
+  );
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+SIMULATE svc_rag ACTION alter ON 'vector-index:docs/hnsw';
+# 10. Vector Ingestion Service
+SIMULATE svc_embed ACTION select ON table:docs;
+# 11. Time-Series Ingest And Reader Split
+CREATE POLICY tenant_points ON cpu_metrics
+  USING (tags.tenant = CURRENT_TENANT());
+ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
+SIMULATE svc_metrics ACTION insert ON 'point:cpu_metrics/2026-04-26T10:00:00Z';
+SIMULATE svc_metrics ACTION alter ON retention:cpu_metrics;
+# 12. Queue Producer And Worker
+ATTACH POLICY 'jobs-producer' TO USER svc_jobs_api;
+ATTACH POLICY 'jobs-worker' TO GROUP queue_workers;
+ALTER USER svc_email_worker ADD GROUP queue_workers;
+SIMULATE svc_jobs_api ACTION insert ON 'message:jobs/abc';
+SIMULATE svc_jobs_api ACTION update ON 'message:jobs/abc';
+SIMULATE svc_email_worker ACTION update ON 'consumer-group:jobs/email_workers';
+# 13. Policy Administrator Without Data Access
+SIMULATE authz_admin ACTION 'policy:put' ON 'policy:tenant-reader';
+SIMULATE authz_admin ACTION select ON table:orders;
+=== secrets
+# 6. Secrets
+SET SECRET stripe.api_key = 'sk_live_...';
+SHOW SECRETS stripe;
+DELETE SECRET stripe.api_key;
+# `Value::Secret` and `Value::Password` columns
+CREATE TABLE accounts (
+  id BIGINT PRIMARY KEY,
+  email TEXT,
+  api_token  Secret,
+  password   Password
+);
+INSERT INTO accounts (id, email, api_token, password)
+VALUES (1, 'a@b.com', SECRET('sk_live_xxx'), PASSWORD('hunter2'));
+SELECT api_token, password FROM accounts;
+SELECT VERIFY_PASSWORD(password, 'hunter2') AS ok
+FROM accounts WHERE id = 1;
+=== migrations
+# `DEPENDS ON <dep1> [, <dep2> ...]`
+CREATE MIGRATION add_score_index
+DEPENDS ON add_score_column
+AS
+  CREATE INDEX idx_users_score ON users (score);
+# `BATCH <n> ROWS`
+CREATE MIGRATION backfill_display_name BATCH 2500 ROWS
+AS
+  UPDATE users
+  SET display_name = first_name || ' ' || last_name
+  WHERE display_name IS NULL;
+# `NO ROLLBACK`
+CREATE MIGRATION drop_legacy_token_column NO ROLLBACK
+AS
+  ALTER TABLE sessions DROP COLUMN legacy_token;
+# Examples
+CREATE MIGRATION add_archived_at
+AS
+  ALTER TABLE posts ADD COLUMN archived_at TIMESTAMP;
+CREATE MIGRATION add_archived_index
+DEPENDS ON add_archived_at
+AS
+  CREATE INDEX idx_posts_archived ON posts (archived_at)
+  WHERE archived_at IS NOT NULL;
+CREATE MIGRATION extend_user_profile
+AS
+  ALTER TABLE users ADD COLUMN bio TEXT;
+  ALTER TABLE users ADD COLUMN website TEXT;
+  ALTER TABLE users ADD COLUMN avatar_url TEXT;
+CREATE MIGRATION normalize_emails BATCH 10000 ROWS
+AS
+  UPDATE users
+  SET email = lower(trim(email))
+  WHERE email != lower(trim(email));
+CREATE MIGRATION remove_pii_from_logs NO ROLLBACK
+AS
+  UPDATE access_logs SET user_agent = NULL, ip_address = NULL;
+CREATE MIGRATION redact_deleted_users BATCH 1000 ROWS NO ROLLBACK
+AS
+  UPDATE users
+  SET email = NULL, display_name = NULL
+  WHERE deleted_at IS NOT NULL AND email IS NOT NULL;
+# Applying a named migration
+APPLY MIGRATION add_archived_at;
+# Applying all pending migrations
+APPLY MIGRATION *;
+# `FOR TENANT <id>`
+APPLY MIGRATION backfill_scores FOR TENANT 'tenant-42';
+# `FOR TENANT '*'`
+APPLY MIGRATION backfill_scores FOR TENANT '*';
+# Examples
+APPLY MIGRATION create_accounts_table;
+APPLY MIGRATION *;
+APPLY MIGRATION backfill_display_name FOR TENANT 'acme-corp';
+APPLY MIGRATION backfill_display_name FOR TENANT '*';
+# `ROLLBACK MIGRATION`
+CREATE MIGRATION add_archived_at AS
+  ALTER TABLE documents ADD COLUMN archived_at TIMESTAMP;
+APPLY MIGRATION add_archived_at;
+
+
+CREATE MIGRATION remove_archived_at DEPENDS ON add_archived_at AS
+  ALTER TABLE documents DROP COLUMN archived_at;
+APPLY MIGRATION remove_archived_at;
+# `EXPLAIN MIGRATION`
+EXPLAIN MIGRATION backfill_scores;
+# Examples
+EXPLAIN MIGRATION backfill_scores;
+EXPLAIN MIGRATION *;
+=== ai_columns
+# EMBED — auto-embed over CDC
+CREATE TABLE articles (id INT, title TEXT, body TEXT)
+WITH (
+  EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small')
+);
+# MODERATE — content moderation gate (planned)
+CREATE TABLE comments (id INT, body TEXT)
+WITH (
+  MODERATE (
+    fields  = ('body'),
+    provider = 'openai',
+    model    = 'omni-moderation-latest',
+    sync     = true,
+    degraded = closed,
+    on_reject = flag
+  )
+);
+# VISION — image understanding
+CREATE TABLE photos (id INT, image_url TEXT)
+WITH (
+  VISION (
+    image_field = 'image_url',
+    outputs     = ('caption', 'tags'),
+    provider    = 'openai',
+    model       = 'gpt-4o'
+  )
+);
+# Filtering on detections
+SELECT * FROM photos WHERE CONTAINS(vision_detections, 'person') = true;
+# DDL-time validation
+CREATE TABLE t (id INT, body TEXT)
+WITH (MODERATE (fields = ('body'), provider = 'local', model = 'x'));
+=== maps
+# Prerequisites
+CREATE INDEX idx_location ON sites (location) USING H3;
+# Radius Search
+SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50;
+# Bounding Box Search
+SEARCH SPATIAL BBOX 40.0 -10.0 55.0 20.0 COLLECTION sites COLUMN location LIMIT 100;
+# Nearest Neighbor Search
+SEARCH SPATIAL NEAREST 50.8503 4.3517 K 5 COLLECTION sites COLUMN location;
+# Polygon Search (Geofencing)
+SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))
+  COLLECTION couriers COLUMN current;
+# Composable Geo Predicates
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
+FROM sites;
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
+FROM sites
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 10.0;
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
+FROM sites
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 10.0
+ORDER BY dist_km
+LIMIT 20;
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
+FROM stores
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 5.0
+  AND category = 'bakery'
+ORDER BY dist_km
+LIMIT 10;
+# H3 index acceleration
+EXPLAIN SELECT name
+FROM stores
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 5.0;
+# Heatmap recipe
+CREATE TABLE checkins (id INT, name TEXT, location GEOPOINT);
+INSERT INTO checkins (id, name, location) VALUES
+  (1, 'Louvre',        '48.8606,2.3376'),
+  (2, 'Eiffel Tower',  '48.8584,2.2945'),
+  (3, 'Sacre-Coeur',   '48.8867,2.3431'),
+  (4, 'Notre-Dame',    '48.8530,2.3499'),
+  (5, 'Marais',        '48.8566,2.3522');
+SELECT H3_CELL(location, 7) AS cell, COUNT(*) AS visits
+FROM checkins
+GROUP BY cell
+ORDER BY visits DESC
+LIMIT 20;
+# H3_PARENT — coarser resolution rollup
+CREATE TABLE events (id INT, city TEXT, location GEOPOINT);
+INSERT INTO events (id, city, location) VALUES
+  (1, 'DC',  '38.760000,-77.150000'),
+  (2, 'DC',  '38.760100,-77.150100'),
+  (3, 'DC',  '38.761000,-77.151000'),
+  (4, 'NY',  '40.712800,-74.006000');
+SELECT H3_PARENT(H3_CELL(location, 9), 4) AS region,
+       COUNT(*) AS event_count
+FROM events
+GROUP BY region
+ORDER BY event_count DESC;
+=== estimates
+# Example: Unique Visitors
+CREATE HLL daily_visitors;
+HLL ADD daily_visitors 'user_123' 'user_456' 'user_123';
+HLL COUNT daily_visitors;
+HLL MERGE all_visitors us_visitors eu_visitors;
+HLL INFO daily_visitors;
+# Example: Click Tracking
+CREATE SKETCH clicks WIDTH 2000 DEPTH 7;
+SKETCH ADD clicks 'btn_signup';
+SKETCH ADD clicks 'btn_signup' 5;
+SKETCH ADD clicks 'btn_login' 3;
+SKETCH COUNT clicks 'btn_signup';
+SKETCH INFO clicks;
+# Example: Session Tracking
+CREATE FILTER sessions CAPACITY 500000;
+FILTER ADD sessions 'sess_abc123';
+FILTER CHECK sessions 'sess_abc123';
+FILTER DELETE sessions 'sess_abc123';
+# Inspecting Standalone Sketches
+SELECT name, kind, estimate, memory_bytes, parameters
+FROM red.sketches
+ORDER BY name;
+=== functions
+# Examples
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist_km
+FROM stores
+ORDER BY dist_km
+LIMIT 10;
+SELECT branch, GEO_BEARING(coords, 40.71, -74.00) AS heading
+FROM offices;
+SELECT flight_id, GEO_MIDPOINT(departure, arrival) AS waypoint
+FROM flights;
+# Examples
+SELECT UPPER(name) FROM users;
+SELECT LOWER(email) FROM contacts;
+SELECT name, LENGTH(description) AS desc_len FROM products;
+# Examples
+SELECT name, ABS(balance) AS abs_balance FROM accounts;
+SELECT item, ROUND(price) AS rounded_price FROM products;
+# Examples
+SELECT MONEY('BTC 0.125') AS balance
+FROM wallets
+LIMIT 1;
+SELECT wallet_id,
+       MONEY(asset_code, amount_text) AS balance
+FROM imported_wallets;
+SELECT wallet_id,
+       MONEY_ASSET(balance) AS asset,
+       MONEY_MINOR(balance) AS minor_units,
+       MONEY_SCALE(balance) AS scale
+FROM wallets;
+SELECT wallet_id, balance
+FROM wallets
+WHERE MONEY_ASSET(balance) = 'USDT';
+# JSON Functions
+SELECT JSON_EXTRACT(JSON_PARSE(payload_text), '$.user.email') AS email
+FROM imported_events;
+# Examples
+SELECT COALESCE(nickname, full_name) AS display_name FROM users;
+SELECT COALESCE(phone, email, 'no contact') AS contact FROM customers;
+# Using with Aliases and ORDER BY
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
+FROM stores
+ORDER BY dist
+LIMIT 20;
+# Sketch Rollup Finalizers (Tier B Analytics)
+SELECT
+  day,
+  HLL_COUNT(HLL_MERGE(users_hll)) AS daily_unique_users,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99_ms
+FROM hourly_rollup
+GROUP BY day;
+# Aggregate vs Scalar
+SELECT name, city, GEO_DISTANCE(location, -23.55, -46.63) AS dist
+FROM stores
+ORDER BY dist;
+# Stored RQL functions
+CREATE FUNCTION total(price INTEGER, quantity INTEGER)
+RETURNS INTEGER EFFECT PURE AS 'SELECT $1 * $2';
+CALL total(12, 3);
+CREATE FUNCTION adjust(delta INTEGER, item INTEGER)
+RETURNS TABLE (id INTEGER, amount INTEGER) EFFECT WRITE AS
+'UPDATE accounts SET amount = amount + $1 WHERE id = $2;
+ SELECT id, amount FROM accounts WHERE id = $2';
+CALL adjust(5, 1);
+SHOW FUNCTION adjust;
+SHOW FUNCTIONS;
+DROP FUNCTION IF EXISTS total;
+# Cooperative execution budgets
+SET CONFIG functions.execution.work_max = 100000;
+SET CONFIG functions.execution.timeout_ms = 1000;
+=== append_only
+# Declaration
+CREATE TABLE audit_log (
+  id        BIGINT,
+  actor     TEXT,
+  action    TEXT,
+  occurred_at BIGINT
+) APPEND ONLY;
+CREATE TABLE events (
+  id     BIGINT,
+  kind   TEXT,
+  "data" JSONB
+) WITH (append_only = true);

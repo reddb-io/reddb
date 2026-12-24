@@ -3,12 +3,10 @@ use crate::application::SearchContextInput;
 use crate::storage::unified::context_index::{entity_tokens_for_search, tokenize_query};
 use reddb_rql::ast::Expr;
 
-#[path = "ask_budget.rs"]
-mod ask_budget;
 #[path = "ask_review.rs"]
 mod ask_review;
 
-use ask_budget::Spend;
+use super::ask_budget::Spend;
 
 const ASK_AUDIT_COLLECTION: &str = "red.ask.audit";
 const ASK_SYNTHESIS_SYSTEM_PROMPT: &str = include_str!("ai/prompts/ask_synthesis.txt");
@@ -2622,6 +2620,11 @@ impl RedDBRuntime {
                 crate::runtime::ai::provider_failover::FailoverExhausted { attempts: failed },
             ))
         };
+        if let Some(routed) =
+            self.execute_ask_route(raw_query, question, &scope, &slice, spend, &planner_chat)?
+        {
+            return Ok(PlannerPrepass::Handled(Box::new(routed)));
+        }
         // `ASK ... PLAN` shows the first typed action but executes no metadata
         // tool, query, or synthesis call.
         if plan_only {
@@ -3389,7 +3392,7 @@ impl RedDBRuntime {
     /// executed: ASK stays free of write side-effects, so no query runs here
     /// (a future apply-command consumes this envelope). The audit row records
     /// the how-to intent and the suggested statement kinds.
-    fn build_suggestion_envelope_result(
+    pub(super) fn build_suggestion_envelope_result(
         &self,
         raw_query: &str,
         scope: &crate::runtime::statement_frame::EffectiveScope,
@@ -3441,7 +3444,8 @@ impl RedDBRuntime {
         let kinds: Vec<&str> = suggestion.iter().map(|s| s.statement_type).collect();
         let mutating_count = suggestion.iter().filter(|s| s.mutating).count();
         let plan_summary = format!(
-            "intent=how_to; suggested=[{}]; mutating={}/{}",
+            "intent={}; suggested=[{}]; mutating={}/{}",
+            plan.intent.as_str(),
             kinds.join(","),
             mutating_count,
             suggestion.len()
@@ -3501,6 +3505,76 @@ impl RedDBRuntime {
             bookmark: None,
             notice: None,
         })
+    }
+
+    /// A fixed reply of the ASK router (ADR 0088). No model wrote it and no
+    /// data was read.
+    pub(super) fn build_routed_reply_result(
+        &self,
+        raw_query: &str,
+        scope: &crate::runtime::statement_frame::EffectiveScope,
+        question: &str,
+        route: &crate::runtime::ai::ask_router::Route,
+        answer: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let intent = route.path.as_str();
+        self.record_ask_audit(AskAuditInput {
+            scope,
+            question,
+            source_urns: &[],
+            provider: "",
+            model: "",
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cost_usd: 0.0,
+            answer,
+            citations: &[],
+            cache_hit: false,
+            effective_mode: crate::runtime::ai::strict_validator::Mode::Lenient,
+            temperature: None,
+            seed: None,
+            validation_ok: true,
+            retry_count: 0,
+            errors: &[],
+            intent: Some(intent),
+            plan_summary: Some(&format!("intent={intent}; fixed reply")),
+            executed_query: None,
+        })?;
+
+        let mut result = UnifiedResult::with_columns(vec!["answer".into(), "intent".into()]);
+        let mut record = UnifiedRecord::new();
+        record.set("answer", Value::text(answer.to_string()));
+        record.set("intent", Value::text(intent.to_string()));
+        result.push(record);
+        Ok(RuntimeQueryResult {
+            query: raw_query.to_string(),
+            mode: QueryMode::Sql,
+            statement: "ask",
+            engine: "runtime-ai",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        })
+    }
+
+    /// Count a decision model's call in the tenant's daily ASK cost.
+    pub(super) fn record_ask_decision_cost(
+        &self,
+        scope: &crate::runtime::statement_frame::EffectiveScope,
+        prompt_tokens: u32,
+    ) -> RedDBResult<()> {
+        // The decision has its own token limit, so only the cost counts here.
+        let usage = crate::runtime::ai::cost_guard::Usage {
+            estimated_cost_usd: estimate_ask_cost_usd(prompt_tokens, 0),
+            ..Default::default()
+        };
+        self.check_and_record_ask_daily_cost(
+            &ask_cost_guard_tenant_key(scope.tenant.as_deref()),
+            &usage,
+            &self.ask_cost_guard_settings(),
+        )
     }
 
     /// Honest "no matching sources" outcome (ADR 0068 Â§4, #1748). Reached only
@@ -3860,7 +3934,7 @@ impl RedDBRuntime {
         })
     }
 
-    fn ask_cost_guard_settings(&self) -> crate::runtime::ai::cost_guard::Settings {
+    pub(super) fn ask_cost_guard_settings(&self) -> crate::runtime::ai::cost_guard::Settings {
         let defaults = crate::runtime::ai::cost_guard::Settings::default();
         let daily_cap = self.config_f64("ask.daily_cost_cap_usd", f64::NAN);
         crate::runtime::ai::cost_guard::Settings {
@@ -5010,7 +5084,7 @@ fn duration_millis_u32(duration: std::time::Duration) -> u32 {
 
 const PROMPT_BYTES_PER_TOKEN: usize = 4;
 
-fn estimate_prompt_tokens(prompt: &str) -> u32 {
+pub(super) fn estimate_prompt_tokens(prompt: &str) -> u32 {
     saturating_u32(prompt.len().div_ceil(PROMPT_BYTES_PER_TOKEN)).max(1)
 }
 
@@ -5138,7 +5212,7 @@ fn storage_value_i128(value: &Value) -> Option<i128> {
     }
 }
 
-fn cost_guard_rejection_to_error(
+pub(super) fn cost_guard_rejection_to_error(
     limit: crate::runtime::ai::cost_guard::LimitKind,
     detail: String,
 ) -> RedDBError {
@@ -5518,7 +5592,7 @@ fn planner_observation_limit(max_prompt_tokens: u32, sent: usize) -> usize {
 /// bound covers database-controlled names as well as row count, so a planner
 /// round cannot grow without limit even when the visible catalog is large.
 /// `limit` counts the observation as it is sent: inside a JSON string.
-fn planner_tool_observation(result: &UnifiedResult, limit: usize) -> String {
+pub(super) fn planner_tool_observation(result: &UnifiedResult, limit: usize) -> String {
     const PREFIX: &str = "{\"rows\":[";
     const COMPLETE_SUFFIX: &str = "],\"truncated\":false}";
     const TRUNCATED_SUFFIX: &str = "],\"truncated\":true}";

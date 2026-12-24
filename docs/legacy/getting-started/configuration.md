@@ -425,6 +425,9 @@ silently re-routes to a different provider.
 | `ai.ask.model` | inference model | ASK model (wins over the provider models block) |
 | `ai.ask.planner` | `true` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
+| `ai.ask.router` | `off` | Pick a path before the ASK planner runs. `systemone` (recommended) asks a decision model, which only scores listed options and writes no text. **With `systemone`, the question and the names, columns and descriptions of your collections are sent to another company**, the one in `ai.ask.router_provider`. `chat` asks the planner model instead, so no second provider is involved. How-to, change, secret, unrelated and unclear questions are then answered without the planner |
+| `ai.ask.router_provider` | `openrouter` | Provider of the decision model, for `systemone` only. It receives the question and what the caller can see of the collections: names, columns and descriptions, never rows |
+| `ai.ask.router_model` | `typesafe/jev-1.16` | Decision model, for `systemone` only |
 | `ai.ask.effort` | — | Default ASK plan budget in steps. `low` = 1, `medium` = 2, `high` = 3, `xhigh` = 5, `xxhigh` = 7. A query can override it with either `EFFORT` or `STEPS`. Unset or unrecognized levels use the configured ceiling. |
 | `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK planning, the terminal query and any additional evidence reads |
 | `ai.ask.pricing` | unset | [USD per million input and output tokens](#ask-budget-prices) for ASK queries with `BUDGET` |

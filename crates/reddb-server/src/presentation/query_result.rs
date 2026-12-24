@@ -623,7 +623,7 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
 
 /// Fields that only some ASK outcomes carry, such as a how-to suggestion or a
 /// refused change. They join the shared envelope when the record has them.
-const ASK_OUTCOME_FIELDS: [&str; 9] = [
+const ASK_OUTCOME_FIELDS: [&str; 10] = [
     "advisory",
     "budget_usd",
     "budget_used_usd",
@@ -632,6 +632,7 @@ const ASK_OUTCOME_FIELDS: [&str; 9] = [
     "executed",
     "intent",
     "refused",
+    "route",
     "suggestion",
 ];
 
