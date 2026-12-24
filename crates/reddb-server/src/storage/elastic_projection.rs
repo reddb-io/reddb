@@ -108,6 +108,8 @@ const GROUP_KIND_TEXT: u64 = 5;
 
 const AGG_VALID_SHIFT: u32 = 4; // bits 4, 5, 6
 const AGG_IS_INT_SHIFT: u32 = 7; // bits 7, 8, 9
+const AGG_IS_BIGINT_SHIFT: u32 = 10; // bits 10, 11, 12
+const AGG_IS_UINT_SHIFT: u32 = 13; // bits 13, 14, 15
 
 /// Fixed-width `64 B` cache-line-aligned projected row packed inside `64 KiB`
 /// [`ElasticTile`] slabs (`1,024` rows/tile).
@@ -127,6 +129,8 @@ pub struct CompactProjRow {
     /// Bits 1..4: `GROUP_KIND_*`.
     /// Bits 4..7: `agg_valid` mask for slots `0..3`.
     /// Bits 7..10: `agg_is_int` mask for slots `0..3`.
+    /// Bits 10..13 and 13..16: which of those integers are stored as `BIGINT`
+    /// and as unsigned, for answers that return a stored value.
     pub flags: u64,
 }
 
@@ -180,7 +184,12 @@ impl CompactProjRow {
         if !self.agg_is_valid(slot) {
             return Value::Null;
         }
-        if self.agg_is_int(slot) {
+        let has = |shift: u32| (self.flags >> (shift + slot as u32)) & 1 != 0;
+        if has(AGG_IS_BIGINT_SHIFT) {
+            Value::BigInt(self.val_bits[slot] as i64)
+        } else if has(AGG_IS_UINT_SHIFT) {
+            Value::UnsignedInteger(self.val_bits[slot])
+        } else if self.agg_is_int(slot) {
             Value::Integer(self.val_bits[slot] as i64)
         } else {
             Value::Float(f64::from_bits(self.val_bits[slot]))
@@ -374,7 +383,46 @@ struct SqlProjectionGeneration {
     cut: CertifiedBaseCut,
     /// Position on [`ElasticSqlProjectionCache::clock`] from before
     /// `overlay_revisions` was read. A reader that took its snapshot earlier
-    /// finds every row version it may see in this generation.
+    /// finds every row version it may see in this generation, and a repair for
+    /// a reader with a snapshot may keep rows that changed while it ran.
+    ///
+    /// Two facts make this right.
+    ///
+    /// **A change is in the change list before a new snapshot shows it.** Each
+    /// change of a row in memory enters the list of its segment in the same hold
+    /// of the segment's write lock (`mark_checkpoint_entity_dirty`, or
+    /// `mark_checkpoint_mutations_overflow`, which makes the next query build
+    /// again), and `SegmentManager::checkpoint_revisions` reads the list under
+    /// that lock. Only later does `SnapshotManager` show the change:
+    /// - `UPDATE` outside a transaction: `AutocommitUpdate`, together or alone, or the
+    ///   commit of the fast path, after `install_versioned_table_row_update…`;
+    /// - `DELETE` outside a transaction: `delete_entities_batch` and
+    ///   `DeletePublication::commit`, after the last row is marked;
+    /// - `COMMIT`, for all tables of the transaction, here or replayed from a
+    ///   primary: `TransactionState::commit` and `LogicalChangeApplier`. The
+    ///   statements before it made the changes;
+    /// - `INSERT`, `COPY` and batches: `allocate_committed_xid` gives an id that
+    ///   counts as committed before the rows exist. A snapshot that shows the id
+    ///   but misses the rows is from before the end of the statement, so an
+    ///   answer without them is right. An insert has no second half;
+    /// - a change that a replica replays on its own also has such an id, and an
+    ///   update has two halves. `SnapshotManager::replays_changes` tells, and
+    ///   then a change during a repair discards it, as for a reader without a
+    ///   snapshot.
+    ///
+    /// Rows that a checkpoint moves to disk change `cut`, not the list.
+    ///
+    /// **A version that a running reader may see stays, with its values.** An
+    /// `UPDATE` adds a version and only sets `xmax` in the old one. A patch by
+    /// id changes one row in place, at once for every reader. Reclamation and
+    /// `VACUUM` remove versions with `xmax` below
+    /// `RedDBRuntime::mvcc_vacuum_cutoff_xid_for`, which is never above
+    /// `SnapshotManager::oldest_live_required_xid`. A `SELECT` outside a
+    /// transaction is in there too: `SnapshotManager::fresh_retained_snapshot`
+    /// takes and registers its snapshot under one lock, and the statement frame
+    /// holds the registration to the end, also while the statement waits for its
+    /// turn to repair. A changed version stays in its segment
+    /// (`SegmentManager::update`), so a repair finds it at any moment.
     captured_at: u64,
     /// Segment journal cut `(segment_id, checkpoint_revision)` proven applied
     /// to `base_tiles` + `overlay_tiles`. Rows may be newer than this cut, never
@@ -534,6 +582,11 @@ pub struct ElasticSqlProjectionStats {
     pub parallel_hits: u64,
     pub serial_hits: u64,
     pub covered_snapshot_scans: u64,
+    /// Scans that had to check the transactions of each row version.
+    pub checked_snapshot_scans: u64,
+    /// Those of them where only a rolled back transaction was in the way. It
+    /// stays there until a checkpoint makes the next query build again.
+    pub aborted_range_scans: u64,
     pub repairs: u64,
     pub repaired_base_slots: u64,
     pub repaired_overlay_rows: u64,
@@ -641,6 +694,30 @@ pub enum ElasticFoldGroupKey {
     Text(Arc<str>),
 }
 
+#[cfg(test)]
+type TestChange = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestHooks {
+    /// Runs once, after the next repair read the change list and before it
+    /// reads the rows.
+    change_after_cut: Mutex<Option<TestChange>>,
+    /// Leaves out the wait for the change list, to show that a test sees it.
+    pub(crate) ignore_changes: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    pub(crate) fn set_change_after_cut(&self, change: impl FnOnce() + Send + 'static) {
+        *self.change_after_cut.lock() = Some(Box::new(change));
+    }
+
+    fn take_change_after_cut(&self) -> Option<TestChange> {
+        self.change_after_cut.lock().take()
+    }
+}
+
 /// Unified disposable SQL projection cache owned by [`MemoryAccounting`] and
 /// backed by [`ElasticSlabPool`].
 pub struct ElasticSqlProjectionCache {
@@ -651,6 +728,8 @@ pub struct ElasticSqlProjectionCache {
     /// Queries that find the same outdated projection repair it one after
     /// another, so that each changed row is applied once and not once per query.
     repair_turns: [Mutex<()>; REPAIR_TURNS],
+    #[cfg(test)]
+    pub(crate) test_hooks: TestHooks,
     min_observations_to_build: AtomicU64,
     min_backed_rows: AtomicU64,
     builds: AtomicU64,
@@ -658,6 +737,8 @@ pub struct ElasticSqlProjectionCache {
     parallel_hits: AtomicU64,
     serial_hits: AtomicU64,
     covered_snapshot_scans: AtomicU64,
+    checked_snapshot_scans: AtomicU64,
+    aborted_range_scans: AtomicU64,
     repairs: AtomicU64,
     repaired_base_slots: AtomicU64,
     repaired_overlay_rows: AtomicU64,
@@ -704,6 +785,8 @@ impl ElasticSqlProjectionCache {
             }),
             clock: AtomicU64::new(0),
             repair_turns: std::array::from_fn(|_| Mutex::new(())),
+            #[cfg(test)]
+            test_hooks: TestHooks::default(),
             min_observations_to_build: AtomicU64::new(DEFAULT_MIN_OBSERVATIONS_TO_BUILD as u64),
             min_backed_rows: AtomicU64::new(DEFAULT_MIN_BACKED_ROWS),
             builds: AtomicU64::new(0),
@@ -711,6 +794,8 @@ impl ElasticSqlProjectionCache {
             parallel_hits: AtomicU64::new(0),
             serial_hits: AtomicU64::new(0),
             covered_snapshot_scans: AtomicU64::new(0),
+            checked_snapshot_scans: AtomicU64::new(0),
+            aborted_range_scans: AtomicU64::new(0),
             repairs: AtomicU64::new(0),
             repaired_base_slots: AtomicU64::new(0),
             repaired_overlay_rows: AtomicU64::new(0),
@@ -767,6 +852,8 @@ impl ElasticSqlProjectionCache {
             parallel_hits: self.parallel_hits.load(Ordering::Relaxed),
             serial_hits: self.serial_hits.load(Ordering::Relaxed),
             covered_snapshot_scans: self.covered_snapshot_scans.load(Ordering::Relaxed),
+            checked_snapshot_scans: self.checked_snapshot_scans.load(Ordering::Relaxed),
+            aborted_range_scans: self.aborted_range_scans.load(Ordering::Relaxed),
             repairs: self.repairs.load(Ordering::Relaxed),
             repaired_base_slots: self.repaired_base_slots.load(Ordering::Relaxed),
             repaired_overlay_rows: self.repaired_overlay_rows.load(Ordering::Relaxed),
@@ -905,6 +992,8 @@ impl ElasticSqlProjectionCache {
                 return Ok(None);
             }
         }
+        // See `captured_at`.
+        let hides_later_changes = snapshot.is_some_and(|ctx| !ctx.manager.replays_changes());
         if !self.pool.is_enabled() {
             self.record_fallback(FallbackReason::PoolDisabled);
             return Ok(None);
@@ -982,7 +1071,12 @@ impl ElasticSqlProjectionCache {
                         // A cut from after this reader took its snapshot holds
                         // every version it may see. Later changes are invisible to
                         // it, and its scan checks each version.
-                        if (snapshot.is_some() && prev.captured_at > entered_at)
+                        let holds_all_versions =
+                            hides_later_changes && prev.captured_at > entered_at;
+                        #[cfg(test)]
+                        let holds_all_versions = holds_all_versions
+                            || self.test_hooks.ignore_changes.load(Ordering::SeqCst);
+                        if holds_all_versions
                             || (prev.overlay_revisions == current_revisions
                                 && prev.removed_ids == current_removed)
                         {
@@ -1121,6 +1215,10 @@ impl ElasticSqlProjectionCache {
                 current_revisions,
                 current_removed,
             } => {
+                #[cfg(test)]
+                if let Some(change) = self.test_hooks.take_change_after_cut() {
+                    change();
+                }
                 let repaired = manager.try_with_pinned_backing(|view| {
                     self.repair_generation_pinned(
                         manager,
@@ -1132,7 +1230,7 @@ impl ElasticSqlProjectionCache {
                         captured_at,
                         &current_revisions,
                         &current_removed,
-                        snapshot.is_some(),
+                        hides_later_changes,
                     )
                 })?;
                 match repaired {
@@ -1170,7 +1268,7 @@ impl ElasticSqlProjectionCache {
                 };
                 let build_started = Instant::now();
                 let built = manager.try_with_pinned_backing(|view| {
-                    self.build_generation_pinned(manager, view, &key, request, snapshot.is_some())
+                    self.build_generation_pinned(manager, view, &key, request, hides_later_changes)
                 })?;
                 self.last_build_us.store(
                     build_started.elapsed().as_micros() as u64,
@@ -1295,7 +1393,7 @@ impl ElasticSqlProjectionCache {
         view: &PinnedBackingView<'_>,
         key: &SqlProjectionKey,
         request: &ElasticProjectionRequest<'_>,
-        reads_snapshot: bool,
+        hides_later_changes: bool,
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         let Some(sealed_image) = view.source().sealed_primary_image() else {
             return Ok(Err(FallbackReason::NoSealedImage));
@@ -1461,7 +1559,7 @@ impl ElasticSqlProjectionCache {
                 // A reader with a snapshot can use the last cut: it holds every
                 // version that the snapshot shows. The next query applies the
                 // changes since then.
-                if reads_snapshot {
+                if hides_later_changes {
                     break;
                 }
                 for tile in base_tiles_mut {
@@ -1643,7 +1741,7 @@ impl ElasticSqlProjectionCache {
         captured_at: u64,
         expected_revisions: &[(u64, u64)],
         expected_removed: &[EntityId],
-        reads_snapshot: bool,
+        hides_later_changes: bool,
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         // Re-verify base cut identity before copying any tiles.
         let Some(sealed_image) = view.source().sealed_primary_image() else {
@@ -1815,7 +1913,7 @@ impl ElasticSqlProjectionCache {
         // Phase 4: Without a snapshot, a change during the repair could show one
         // half of an `UPDATE`. A snapshot hides such a change, and because the
         // new generation keeps the cut from before it, the next query applies it.
-        if !reads_snapshot
+        if !hides_later_changes
             && (manager.checkpoint_revisions() != expected_revisions
                 || sorted_dedup_removed(manager).as_slice() != expected_removed)
         {
@@ -1883,10 +1981,7 @@ impl ElasticSqlProjectionCache {
         else {
             return Ok(ElasticProjectionScanOutcome::Fallback);
         };
-        let covered = generation_covered_by_snapshot(&gen, snapshot);
-        if covered {
-            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
-        }
+        let covered = self.note_coverage(&gen, snapshot);
         let scan_started = Instant::now();
         let outcome = Self::scan_generation_serial(
             &gen,
@@ -1945,10 +2040,7 @@ impl ElasticSqlProjectionCache {
             return Ok(ElasticProjectionScanOutcome::Fallback);
         };
 
-        let covered = generation_covered_by_snapshot(&gen, snapshot);
-        if covered {
-            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
-        }
+        let covered = self.note_coverage(&gen, snapshot);
 
         let scan_started = Instant::now();
         let can_parallel = !cfg!(target_family = "wasm")
@@ -2000,6 +2092,31 @@ impl ElasticSqlProjectionCache {
                 Ok(ElasticProjectionScanOutcome::Fallback)
             }
         }
+    }
+
+    /// Whether the scan can skip the check of each version, counted.
+    fn note_coverage(
+        &self,
+        gen: &SqlProjectionGeneration,
+        snapshot: Option<&SnapshotContext>,
+    ) -> bool {
+        let covered = generation_covered_by_snapshot(gen, snapshot);
+        if covered {
+            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.checked_snapshot_scans.fetch_add(1, Ordering::Relaxed);
+        if snapshot.is_some_and(|ctx| {
+            gen.max_xid <= ctx.snapshot.xid
+                && !ctx
+                    .snapshot
+                    .in_progress
+                    .iter()
+                    .any(|xid| (gen.min_xid..=gen.max_xid).contains(xid))
+        }) {
+            self.aborted_range_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        false
     }
 
     fn scan_generation_serial(
@@ -2385,6 +2502,7 @@ impl<'a> BaseRowReader<'a> {
                 row.group_value,
                 &row.agg_values,
                 row.float_slots,
+                row.bigint_slots,
                 self.spec.agg_slot_count,
                 text_dict,
                 all_agg_values_int,
@@ -2410,6 +2528,7 @@ fn compact_row_from_projected(
     group_value: BorrowedGroupValue<'_>,
     agg_values: &[Option<f64>; MAX_PROJECTED_AGG_SLOTS],
     float_slots: u8,
+    bigint_slots: u8,
     agg_slot_count: usize,
     text_dict: &mut TextGroupDict,
     all_agg_values_int: &mut bool,
@@ -2438,6 +2557,9 @@ fn compact_row_from_projected(
                 && f <= 9_007_199_254_740_992.0
             {
                 flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                if bigint_slots & (1u8 << slot) != 0 {
+                    flags |= 1u64 << (AGG_IS_BIGINT_SHIFT + slot as u32);
+                }
                 val_bits[slot] = (f as i64) as u64;
             } else {
                 *all_agg_values_int = false;
@@ -2494,18 +2616,18 @@ fn compact_row_from_entity(
                 Value::Integer(n) | Value::BigInt(n) => {
                     flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
                     flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                    if matches!(val, Value::BigInt(_)) {
+                        flags |= 1u64 << (AGG_IS_BIGINT_SHIFT + slot as u32);
+                    }
                     val_bits[slot] = *n as u64;
                 }
                 Value::UnsignedInteger(u) => {
-                    if let Ok(n) = i64::try_from(*u) {
-                        flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
-                        flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
-                        val_bits[slot] = n as u64;
-                    } else {
-                        flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
-                        *all_agg_values_int = false;
-                        val_bits[slot] = (*u as f64).to_bits();
-                    }
+                    // A larger one has no exact form here.
+                    let n = i64::try_from(*u).ok()?;
+                    flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
+                    flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                    flags |= 1u64 << (AGG_IS_UINT_SHIFT + slot as u32);
+                    val_bits[slot] = n as u64;
                 }
                 Value::Float(f) => {
                     flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
@@ -2766,6 +2888,7 @@ mod tests {
             0,
             BorrowedGroupValue::Text("tenant-7"),
             &[Some(1234.0), Some(-55.5), None, None],
+            0,
             0,
             3,
             &mut dict,
