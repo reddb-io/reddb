@@ -1513,7 +1513,7 @@ fn scan_collection_with_candidates(
 /// Current postings and page envelopes cannot prove the absence of an
 /// older visible version. Also check for writes since an autocommit frame
 /// captured its snapshot, including those racing candidate collection.
-fn spatial_snapshot_requires_scan(collection: &str) -> bool {
+pub(crate) fn spatial_snapshot_requires_scan(collection: &str) -> bool {
     super::impl_core::capture_current_snapshot().is_some_and(|ctx| {
         super::dml_target_scan::snapshot_requires_index_fallback_for(&ctx, collection)
             || ctx
@@ -1570,7 +1570,7 @@ fn scan_collection_with_geo_fallback(
 /// edge miss. Returns an empty vec — signalling the caller to fall back to
 /// the full scan — for an un-encodable coordinate or a cover so large it
 /// would be cheaper to scan the collection than to enumerate the cells.
-fn h3_cover_cells(lat: f64, lon: f64, radius_km: f64, resolution: u8) -> Vec<u64> {
+pub(crate) fn h3_cover_cells(lat: f64, lon: f64, radius_km: f64, resolution: u8) -> Vec<u64> {
     let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
     if cell == 0 {
         return Vec::new();
@@ -1677,9 +1677,9 @@ impl RedDBRuntime {
 
     /// Reuse an already-maintained `IndexMethodKind::H3` secondary index for
     /// positive spatial `Filter` predicates (`GEO_WITHIN` / `GEO_DISTANCE` /
-    /// `HAVERSINE`, including `AND` conjunctions) on Document scans/aggregates
-    /// without re-encoding coordinates. Returns sorted, deduplicated candidate
-    /// `EntityId`s when an existing H3 index covers the predicate.
+    /// `HAVERSINE`, including `AND` and `OR`) without re-encoding coordinates.
+    /// Returns sorted, deduplicated candidate `EntityId`s when an existing H3
+    /// index covers the predicate.
     pub(crate) fn existing_h3_filter_candidate_ids(
         &self,
         table_name: &str,
@@ -1811,6 +1811,18 @@ impl RedDBRuntime {
                     (Some(ids), None) | (None, Some(ids)) => Some(ids),
                     (None, None) => None,
                 }
+            }
+            Filter::Or(left, right) => {
+                let mut ids =
+                    self.existing_h3_filter_candidate_ids(table_name, table_alias, left)?;
+                ids.extend(self.existing_h3_filter_candidate_ids(
+                    table_name,
+                    table_alias,
+                    right,
+                )?);
+                ids.sort_unstable();
+                ids.dedup();
+                Some(ids)
             }
             _ => None,
         }
