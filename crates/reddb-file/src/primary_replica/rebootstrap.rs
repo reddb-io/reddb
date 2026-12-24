@@ -83,7 +83,9 @@ pub fn cleanup_rebootstrap_artifacts(data_path: impl AsRef<Path>) {
     let _ = fs::remove_file(crate::layout::rebootstrap_pending_path(data_path));
     let _ = fs::remove_file(crate::layout::rebootstrap_ready_marker_path(data_path));
     let _ = fs::remove_file(crate::layout::rebootstrap_intent_log_path(data_path));
-    let _ = fs::remove_file(crate::layout::unified_wal_path(&previous_path));
+    for log in unified_wal_lanes(&previous_path) {
+        let _ = fs::remove_file(log);
+    }
     let _ = fs::remove_file(previous_path);
 }
 
@@ -94,34 +96,93 @@ pub fn discard_ready_rebootstrap_marker(data_path: impl AsRef<Path>) -> RdbFileR
     Ok(())
 }
 
+/// Put the pending copy in the place of the active database. The replaced
+/// database and its logs stay at the previous path. After an error in the move,
+/// the active database is back at its own path.
 pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let data_path = data_path.as_ref();
     let pending_path = crate::layout::rebootstrap_pending_path(data_path);
     let previous_path = crate::layout::rebootstrap_previous_path(data_path);
-    let active_wal_path = crate::layout::unified_wal_path(data_path);
-    let previous_wal_path = crate::layout::unified_wal_path(&previous_path);
 
     if let Some(parent) = data_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    if data_path.exists() {
-        let _ = fs::remove_file(&previous_wal_path);
-        let _ = fs::remove_file(&previous_path);
-        fs::rename(data_path, &previous_path)?;
-        fsync_parent_dir(data_path);
+    let had_database = data_path.exists();
+    let promoted = replace_previous_database(data_path, &previous_path)
+        .and_then(|()| Ok(fs::rename(&pending_path, data_path)?));
+    if let Err(err) = promoted {
+        if had_database && !data_path.exists() {
+            put_previous_database_back(data_path, &previous_path)?;
+        }
+        return Err(err);
     }
-    if active_wal_path.exists() {
-        let _ = fs::remove_file(&previous_wal_path);
-        fs::rename(&active_wal_path, &previous_wal_path)?;
-        fsync_parent_dir(&active_wal_path);
-    }
-    fs::rename(&pending_path, data_path)?;
     fsync_parent_dir(data_path);
     let _ = fs::remove_file(crate::layout::shm_path(data_path));
     discard_ready_rebootstrap_marker(data_path)?;
     let _ = fs::remove_dir_all(crate::layout::rebootstrap_staging_root(data_path));
     Ok(())
+}
+
+/// Undo [`promote_rebootstrap_pending_database`] when the new copy cannot be
+/// opened: delete the copy and put the previous database back.
+pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
+    let data_path = data_path.as_ref();
+    let previous_path = crate::layout::rebootstrap_previous_path(data_path);
+    if !previous_path.exists() {
+        return Err(RdbFileError::InvalidOperation(
+            "there is no previous database to put back".into(),
+        ));
+    }
+    // The logs of the copy must never be replayed into the previous database.
+    for log in unified_wal_lanes(data_path) {
+        remove_file_if_exists(&log)?;
+    }
+    let _ = fs::remove_file(crate::layout::shm_path(data_path));
+    put_previous_database_back(data_path, &previous_path)
+}
+
+/// Every log of a database. A log that stays behind is replayed into the
+/// database that takes its path.
+fn unified_wal_lanes(data_path: &Path) -> impl Iterator<Item = PathBuf> {
+    let primary = crate::layout::unified_wal_path(data_path);
+    (0..crate::layout::MAX_WAL_LANES)
+        .map(move |lane| crate::layout::unified_wal_lane_path(&primary, lane))
+}
+
+fn replace_previous_database(data_path: &Path, previous_path: &Path) -> RdbFileResult<()> {
+    if data_path.exists() {
+        for log in unified_wal_lanes(previous_path) {
+            remove_file_if_exists(&log)?;
+        }
+        remove_file_if_exists(previous_path)?;
+        fs::rename(data_path, previous_path)?;
+        fsync_parent_dir(data_path);
+    }
+    move_logs(data_path, previous_path)
+}
+
+fn put_previous_database_back(data_path: &Path, previous_path: &Path) -> RdbFileResult<()> {
+    fs::rename(previous_path, data_path)?;
+    fsync_parent_dir(data_path);
+    move_logs(previous_path, data_path)
+}
+
+fn move_logs(from: &Path, to: &Path) -> RdbFileResult<()> {
+    for (from, to) in unified_wal_lanes(from).zip(unified_wal_lanes(to)) {
+        if from.exists() {
+            fs::rename(&from, &to)?;
+            fsync_parent_dir(&to);
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> RdbFileResult<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
 }
 
 fn fsync_parent_dir(_path: &Path) {
@@ -273,6 +334,64 @@ mod tests {
         assert!(!crate::layout::rebootstrap_ready_marker_path(&data_path).exists());
         assert!(!staging_root.exists());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn database_with_two_logs(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "reddb-file-rebootstrap-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create folder");
+        let data_path = root.join("main.rdb");
+        fs::write(&data_path, b"old").expect("write database");
+        for (lane, log) in unified_wal_lanes(&data_path).take(2).enumerate() {
+            fs::write(log, format!("old log {lane}")).expect("write log");
+        }
+        (root, data_path)
+    }
+
+    fn assert_old_database(data_path: &Path) {
+        assert_eq!(fs::read(data_path).expect("read database"), b"old");
+        let logs: Vec<_> = unified_wal_lanes(data_path).map(fs::read).collect();
+        assert_eq!(logs[0].as_deref().expect("first log"), b"old log 0");
+        assert_eq!(logs[1].as_deref().expect("second log"), b"old log 1");
+        assert!(logs[2..].iter().all(|log| log.is_err()));
+    }
+
+    #[test]
+    fn a_promotion_without_a_pending_copy_leaves_the_database_in_place() {
+        let (root, data_path) = database_with_two_logs("no-pending");
+
+        promote_rebootstrap_pending_database(&data_path).expect_err("no pending copy");
+
+        assert_old_database(&data_path);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn undo_puts_the_previous_database_and_all_its_logs_back() {
+        let (root, data_path) = database_with_two_logs("undo");
+        fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new").expect("write copy");
+        fs::write(
+            crate::layout::rebootstrap_ready_marker_path(&data_path),
+            b"ready",
+        )
+        .expect("write marker");
+
+        promote_rebootstrap_pending_database(&data_path).expect("promote");
+        assert_eq!(fs::read(&data_path).expect("read copy"), b"new");
+        assert!(unified_wal_lanes(&data_path).all(|log| !log.exists()));
+
+        // The copy wrote more logs than the old database has.
+        for log in unified_wal_lanes(&data_path).take(3) {
+            fs::write(log, b"log of the copy").expect("write log of the copy");
+        }
+        undo_rebootstrap_promotion(&data_path).expect("undo");
+
+        assert_old_database(&data_path);
+        assert!(!crate::layout::rebootstrap_previous_path(&data_path).exists());
         let _ = fs::remove_dir_all(root);
     }
 }
