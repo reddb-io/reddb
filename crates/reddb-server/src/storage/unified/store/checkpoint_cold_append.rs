@@ -694,6 +694,10 @@ impl UnifiedStore {
                 *chunk_bytes = 0;
                 return Ok(());
             }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_OVERFLOW_PAGES.take() {
+                hook();
+            }
             let started = std::time::Instant::now();
             let val_refs: Vec<&[u8]> = chunk.iter().map(|(_, b)| b.as_slice()).collect();
             guard.io_failed = true;
@@ -1733,6 +1737,13 @@ impl UnifiedStore {
         }
         outcome
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs before this thread's next preparation writes its first pages.
+    pub(super) static BEFORE_OVERFLOW_PAGES: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
