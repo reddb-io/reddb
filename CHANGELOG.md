@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.62.25
+
+### Patch Changes
+
+- [`edadd30`](https://github.com/reddb-io/reddb/commit/edadd303fc7e5d74fa1456ff5a6b636a62d48641) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An `UPDATE` of one row that was confirmed while a checkpoint was running could be missing after a crash that came before the next checkpoint. The same could happen to changes that a server of a cluster had received from another one. Both are fixed.
+
 ## 1.62.24
 
 ### Patch Changes
