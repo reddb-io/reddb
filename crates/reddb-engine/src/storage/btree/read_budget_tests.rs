@@ -425,6 +425,49 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
 }
 
+/// A checkpoint of scattered updates changes one key in each of many leaves.
+/// Those leaves are rarely in memory, so every page beyond the way to the
+/// leaf counts: a new key used to read the leaf twice and its neighbour, and
+/// a removed one the leaf three times.
+#[test]
+fn a_change_to_a_leaf_reads_only_the_way_to_it() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    // From the last key to the first every split leaves two leaves half full.
+    for key in (0..20_000_u64).rev() {
+        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
+    }
+    assert_eq!(tree_depth(&pages, &tree), 2);
+    let scattered: Vec<u64> = (0..20).map(|n| n * 2_000 + 1_001).collect();
+
+    let added: Vec<_> = scattered
+        .iter()
+        .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    pages.reads.store(1_000, AtomicOrdering::Relaxed);
+    tree.insert_sorted(&added).expect("add");
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
+    // Root and leaf, and the root again for the separator above the leaf.
+    assert!(
+        reads <= 3 * added.len(),
+        "{reads} page reads to add 20 keys"
+    );
+
+    let removed: Vec<&[u8]> = added.iter().map(|(key, _)| key.as_slice()).collect();
+    pages.reads.store(1_000, AtomicOrdering::Relaxed);
+    pages.writes.store(0, AtomicOrdering::Relaxed);
+    assert!(tree.delete_sorted_postings(&removed).expect("remove"));
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
+    assert!(
+        reads <= 2 * removed.len(),
+        "{reads} page reads to remove 20 keys"
+    );
+    assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), removed.len());
+
+    let left: Vec<u64> = (0..20_000).map(|key| key * 2).collect();
+    assert_eq!(ordered_keys(&tree), left);
+}
+
 // Deletes and splits over keys of very different lengths must never ask an
 // interior page to hold more than it can. A separator refreshed to a leaf's
 // new first key, a key rotated through the parent, a merge or a split by key
