@@ -622,20 +622,22 @@ impl std::error::Error for BookmarkWaitError {}
 struct ReplayedChange {
     manager: std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
     xid: u64,
+    committed: bool,
 }
 
 impl ReplayedChange {
     /// Call it while the storage lock is still held, so that no checkpoint
     /// meets rows that are logged and whose number is still open.
-    fn commit(self) {
+    fn commit(mut self) {
         self.manager.commit(self.xid);
+        self.committed = true;
     }
 }
 
 impl Drop for ReplayedChange {
     fn drop(&mut self) {
-        // Nothing to do after a commit.
-        if self.manager.is_active(self.xid) {
+        // Only a completed commit can skip the active-writer lookup.
+        if !self.committed && self.manager.is_active(self.xid) {
             self.manager.rollback(self.xid);
         }
     }
@@ -1230,12 +1232,17 @@ impl LogicalChangeApplier {
             let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
             let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
             let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
+            // An envelope has one writer. Independent updates need one each.
+            // A versioned insert can still add a writer after decoding.
+            let mut expected_writers = 0;
             for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
                 if let Some(members) = tx_members {
+                    expected_writers += 1;
                     for member in members {
                         collections.push(member.collection.as_str());
                     }
                 } else {
+                    expected_writers += usize::from(rec.operation == ChangeOperation::Update);
                     collections.push(rec.collection.as_str());
                 }
             }
@@ -1261,7 +1268,7 @@ impl LogicalChangeApplier {
                 })
                 .collect();
             let snapshot_manager = store.snapshot_manager.get();
-            let mut tx_xids: Vec<u64> = Vec::new();
+            let mut tx_xids = Vec::with_capacity(expected_writers);
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             if let Some(rt) = &runtime {
                 for &coll in &collections {
@@ -1667,28 +1674,33 @@ impl LogicalChangeApplier {
                 .as_ref()
                 .is_some_and(|entity| matches!(entity.kind, EntityKind::TableRow { .. }))
         });
-        // A change of a row stores a new version and ends the earlier one. Both
-        // must become visible at the same moment, or a reader that begins in
-        // between finds neither. So the change is a transaction of its own.
-        let changes_row = incoming.as_ref().is_some_and(|entity| {
-            matches!(entity.kind, EntityKind::TableRow { .. })
-                && entity.xmax == 0
-                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
-        });
+        // An enclosing transaction already publishes both versions together.
+        // Only independent replacements need to register another writer.
         let mut change = None;
-        let transaction_xid = match (transaction_xid, runtime) {
-            (None, Some(runtime)) if changes_row => {
-                let manager = runtime.snapshot_manager();
-                let xid = manager.begin_in(&record.collection);
-                match batch_ctx.as_mut() {
-                    // The batch commits it when all of its rows are on disk.
-                    Some((_, _, _, xids)) => xids.push(xid),
-                    None => change = Some(ReplayedChange { manager, xid }),
-                }
-                Some(xid)
+        let transaction_xid = transaction_xid.or_else(|| {
+            let runtime = runtime?;
+            let entity = incoming.as_ref()?;
+            if !matches!(entity.kind, EntityKind::TableRow { .. })
+                || entity.xmax != 0
+                || (record.operation != ChangeOperation::Update && entity.logical_id() == entity.id)
+            {
+                return None;
             }
-            (transaction_xid, _) => transaction_xid,
-        };
+            let manager = runtime.snapshot_manager();
+            let xid = manager.begin_in(&record.collection);
+            match batch_ctx.as_mut() {
+                // The batch commits it when all of its rows are on disk.
+                Some((_, _, _, xids)) => xids.push(xid),
+                None => {
+                    change = Some(ReplayedChange {
+                        manager,
+                        xid,
+                        committed: false,
+                    });
+                }
+            }
+            Some(xid)
+        });
         let metadata = record
             .metadata
             .as_ref()
@@ -2651,6 +2663,30 @@ mod tests {
             .records;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::UnsignedInteger(expected)));
+    }
+
+    #[test]
+    fn replica_writer_guard_aborts_only_unfinished_changes() {
+        let manager = Arc::new(crate::storage::transaction::snapshot::SnapshotManager::new());
+        let begin = || ReplayedChange {
+            manager: Arc::clone(&manager),
+            xid: manager.begin_in("users"),
+            committed: false,
+        };
+        let unfinished = begin();
+        let complete = begin();
+        let (aborted, committed) = (unfinished.xid, complete.xid);
+        assert_ne!(aborted, committed);
+        let during = manager.fresh_read_snapshot();
+        complete.commit();
+        assert!(manager.is_active(aborted));
+        drop(unfinished);
+        assert!(!manager.is_active(aborted));
+        assert!(manager.is_aborted(aborted));
+        assert!(!manager.is_active(committed));
+        assert!(!manager.is_aborted(committed));
+        assert!(!during.sees(committed, 0));
+        assert!(manager.fresh_read_snapshot().sees(committed, 0));
     }
 
     #[test]
