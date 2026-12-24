@@ -359,6 +359,11 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             remote.join("HEAD.json").to_string_lossy(),
         );
     let primary = RedDBRuntime::with_options(options).expect("primary");
+    // A database of an older version has this, and its log went to another folder.
+    primary.db().store().set_config_tree(
+        "wal",
+        &reddb_server::json!({ "archive": reddb_server::json!({ "prefix": "wal/" }) }),
+    );
     // Changes and backups must not share a millisecond with the chosen times.
     let now = || {
         let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
