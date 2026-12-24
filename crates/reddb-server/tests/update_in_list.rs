@@ -209,6 +209,13 @@ fn in_lists_change_the_same_rows_as_a_walk() {
 
 #[test]
 fn in_lists_as_parameters_and_very_long_lists() {
+    // Both deletes must find their 300 matches in a fresh pair of tables.
+    for items in [4_000, 10_000] {
+        check_long_delete(items);
+    }
+}
+
+fn check_long_delete(items: i32) {
     let dir = tempfile::tempdir().expect("folder");
     let path = dir.path().join("in.rdb");
     two_tables(&path);
@@ -239,25 +246,37 @@ fn in_lists_as_parameters_and_very_long_lists() {
     let list = [Value::Array(numbers.to_vec())];
     let _ = both("UPDATE $t SET n = n + 1 WHERE num IN ($1)", &list);
     assert_eq!(both("DELETE FROM $t WHERE num IN (-1, 7000)", &[]), Ok(0));
-    let list = |end: i32| {
-        let numbers: Vec<String> = (300..end).map(|num| num.to_string()).collect();
+    let list = |len: i32| {
+        let numbers: Vec<String> = (300..300 + len).map(|num| num.to_string()).collect();
         numbers.join(", ")
     };
-    let long = list(4_300);
+    let long = list(4_000);
     assert_eq!(
         both(&format!("UPDATE $t SET n = 9 WHERE num IN ({long})"), &[]),
         Ok(300)
     );
-    // The parser refuses a statement with more than 8,192 words and signs.
-    let refused = both(
-        &format!("DELETE FROM $t WHERE num IN ({})", list(10_300)),
-        &[],
-    );
-    assert!(refused.unwrap_err().contains("token limit"));
-    assert_eq!(
-        both(&format!("DELETE FROM $t WHERE num IN ({long})"), &[]),
-        Ok(300)
-    );
+    let read = |table: &str| {
+        rows(
+            &runtime,
+            &format!("SELECT num, email, grp, name, n FROM {table} ORDER BY num"),
+        )
+    };
+    let before = read("fast");
+    assert_eq!(before.len(), 600);
+    assert_eq!(read("walk"), before);
+
+    // Each integer before the last costs two extra tokens including its comma.
+    let delete = |len| both(&format!("DELETE FROM $t WHERE num IN ({})", list(len)), &[]);
+    let error = delete(16_386).expect_err("16,385 pairs exceed the shared IN budget");
+    assert!(error.contains("max_extra_in_tokens = 32768"), "{error}");
+    for table in ["fast", "walk"] {
+        assert_eq!(read(table), before, "{table} changed after rejection");
+    }
+
+    assert_eq!(delete(items), Ok(300));
+    for table in ["fast", "walk"] {
+        assert_eq!(read(table), before[..300], "{table} after {items} items");
+    }
 }
 
 #[test]
