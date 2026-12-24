@@ -1072,6 +1072,11 @@ mod tests {
         result
     }
 
+    fn insert_ids(ids: std::ops::Range<i64>) -> String {
+        let rows: Vec<_> = ids.map(|id| format!("({id}, 'batch', 0)")).collect();
+        format!("INSERT INTO keyed (id, val, n) VALUES {}", rows.join(", "))
+    }
+
     fn insert_seven(runtime: &RedDBRuntime) -> Result<(), String> {
         let row = [Value::Integer(7), Value::text("again"), Value::Integer(100)];
         runtime
@@ -1242,6 +1247,86 @@ mod tests {
             values(&runtime, "SELECT id FROM keyed WHERE id >= 100", "id").len(),
             2
         );
+    }
+
+    /// Eight users insert ten rows per statement. A statement that kept the
+    /// table while it waited for the disk would need a flush of its own (B-798).
+    #[test]
+    fn batches_with_a_login_share_their_flushes() {
+        const USERS: i64 = 8;
+        const STATEMENTS: i64 = 12;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("batches.rdb"))
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_group_commit_window_ms(5)
+                    .with_group_commit_max_statements(32),
+            )
+            .expect("open runtime"),
+        );
+        runtime
+            .execute_query("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)")
+            .expect("create table");
+        let store = runtime.db().store();
+        let before = store.wal_fsync_count();
+        let start = Arc::new(std::sync::Barrier::new(USERS as usize));
+        let users: Vec<_> = (0..USERS)
+            .map(|user| {
+                let (runtime, start) = (Arc::clone(&runtime), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    for statement in 0..STATEMENTS {
+                        let first = (user * STATEMENTS + statement) * 10;
+                        let sql = insert_ids(first..first + 10);
+                        let result = as_writer(|| runtime.execute_query(&sql)).expect("batch");
+                        assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 10));
+                    }
+                })
+            })
+            .collect();
+        for user in users {
+            user.join().expect("user");
+        }
+        let flushes = store.wal_fsync_count() - before;
+        let statements = (USERS * STATEMENTS) as u64;
+        assert!(flushes > 0, "nothing was flushed, so this shows nothing");
+        assert!(
+            flushes * 2 < statements,
+            "{flushes} flushes, {statements} statements"
+        );
+        let ids = values(&runtime, "SELECT id FROM keyed", "id");
+        assert_eq!(ids.len() as u64, statements * 10);
+    }
+
+    /// Two batches that share keys: one of them is stored, and all of it.
+    #[test]
+    fn one_of_two_batches_with_the_same_keys_is_stored() {
+        for saved in [false, true] {
+            let (_directory, runtime) = keyed_table(saved);
+            for round in 0..12 {
+                let first = 1000 + round * 100;
+                let start = Arc::new(std::sync::Barrier::new(2));
+                let batches: Vec<_> = [first..first + 10, first + 5..first + 15]
+                    .into_iter()
+                    .map(|ids| {
+                        let (runtime, start) = (Arc::clone(&runtime), Arc::clone(&start));
+                        std::thread::spawn(move || {
+                            start.wait();
+                            as_writer(|| runtime.execute_query(&insert_ids(ids))).is_ok()
+                        })
+                    })
+                    .collect();
+                let stored = batches
+                    .into_iter()
+                    .map(|batch| batch.join().expect("batch"))
+                    .filter(|stored| *stored)
+                    .count();
+                assert_eq!(stored, 1, "round {round}, saved {saved}");
+                let sql = format!("SELECT id FROM keyed WHERE id >= {first}");
+                assert_eq!(values(&runtime, &sql, "id").len(), 10, "round {round}");
+            }
+        }
     }
 
     /// Its key is after the saved ones, so the index can tell without the disk
