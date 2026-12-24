@@ -5,7 +5,7 @@ description: |
   Production Helm chart supporting standalone, serverless, primary/read-replica (1P+NR), and 3N+ RF=3 cluster topologies.
 type: application
 version: 0.4.3
-appVersion: "1.62.24"
+appVersion: "1.62.25"
 kubeVersion: ">=1.23.0-0"
 home: https://reddb.io
 icon: https://raw.githubusercontent.com/reddb-io/reddb/main/vendor/ds/kits/base/src/marks/reddb-icon-color.svg
