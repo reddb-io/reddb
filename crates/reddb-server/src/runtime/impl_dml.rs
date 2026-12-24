@@ -6875,7 +6875,8 @@ mod tests {
         const DOCUMENTS: &str = r#"({"code":1,"org":"x","n":5,"deep":{"org":"x"}}),
             ({"code":2,"org":"y","n":7,"deep":{"org":"y"}}),
             ({"code":3,"deep":{}}),
-            ({"code":4,"org":null,"n":-3})"#;
+            ({"code":4,"org":null,"n":-3}),
+            ({"code":5,"org":"x","n":9})"#;
         const CONDITIONS: &[&str] = &[
             "org = 'x'",
             "org <> 'x'",
@@ -6956,7 +6957,7 @@ mod tests {
                     answers.push((returned, read(&rt, all)));
                 }
                 assert_eq!(answers[0], answers[1], "{index} {statement}");
-                hits += answers[1].0.len() + 4 - answers[1].1.len();
+                hits += answers[1].0.len() + 5 - answers[1].1.len();
             }
         }
         assert!(hits > 100, "the statements have to find documents: {hits}");

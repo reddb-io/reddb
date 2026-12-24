@@ -1870,6 +1870,16 @@ fn execute_borrowed_document_select_core(
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
             let prepared = stored.read(entity);
             let entity = prepared.as_ref();
+            if matches!(prepared, std::borrow::Cow::Owned(_)) {
+                // Its body was JSON text. Now it reads like any other document.
+                match borrow_resident_document_envelope(entity) {
+                    ResidentDocBorrow::Document(doc) => {
+                        return eval_borrowed_select(&doc).map_err(|()| None);
+                    }
+                    ResidentDocBorrow::ModerationHidden => return Ok(None),
+                    ResidentDocBorrow::NeedFullDecode => {}
+                }
+            }
             let Some(record) = runtime_table_record_from_entity_ref(entity) else {
                 return Ok(None);
             };
@@ -2842,6 +2852,14 @@ pub(super) fn try_accumulate_paged_document_aggregate(
      -> Result<bool, Option<RedDBError>> {
         let prepared = stored.read(entity);
         let entity = prepared.as_ref();
+        if matches!(prepared, std::borrow::Cow::Owned(_)) {
+            // Its body was JSON text. Now it reads like any other document.
+            match borrow_resident_document_envelope(entity) {
+                ResidentDocBorrow::Document(doc) => return process_borrowed_doc(acc, &doc),
+                ResidentDocBorrow::ModerationHidden => return Ok(true),
+                ResidentDocBorrow::NeedFullDecode => {}
+            }
+        }
         let Some(record) = runtime_table_record_from_entity_ref(entity) else {
             return Ok(true);
         };
