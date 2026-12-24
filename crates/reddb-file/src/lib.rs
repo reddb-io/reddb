@@ -425,9 +425,10 @@ pub use physical_metadata::{
 #[cfg(feature = "full")]
 pub use primary_replica::{
     cleanup_rebootstrap_artifacts, decode_rebootstrap_ready_marker_json,
-    discard_ready_rebootstrap_marker, encode_rebootstrap_ready_marker_json,
-    promote_rebootstrap_pending_database, read_rebootstrap_ready_marker,
-    undo_rebootstrap_promotion, write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
+    discard_ready_rebootstrap_marker, discard_unusable_rebootstrap_copy,
+    encode_rebootstrap_ready_marker_json, promote_rebootstrap_pending_database,
+    read_rebootstrap_ready_marker, undo_rebootstrap_promotion, version_of_newer_copy,
+    write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
     PrimaryReplicaBaseBackupManifest, PrimaryReplicaFilePlan, PrimaryReplicaWalRecord,
     PrimaryReplicaWalSegment, PrimaryWalAppendCache, PromotionCandidate, RejoinDecision,
     RelayLogSegmentRef, ReplicaAck, ReplicaCatchupMode, ReplicaRebootstrapReadyMarker,
