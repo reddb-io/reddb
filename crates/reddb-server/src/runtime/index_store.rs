@@ -2628,6 +2628,7 @@ type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationTestPhase {
+    BeforeUpdateTableLock,
     DmlTargetScanCandidate,
     DmlTargetSelectionStarted,
     DmlTargetsSelected,

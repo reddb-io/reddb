@@ -1357,6 +1357,187 @@ mod tests {
         );
     }
 
+    fn document_counters() -> RedDBRuntime {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        exec(&rt, "CREATE DOCUMENT counters");
+        exec(&rt, "CREATE INDEX counters_id ON counters USING HASH (id)");
+        exec(
+            &rt,
+            r#"INSERT INTO counters DOCUMENT VALUES
+            ({"id":700,"slot":1,"n":10}), ({"id":700,"slot":2,"n":20}),
+            ({"id":800,"slot":3,"n":30}), ({"id":900,"slot":4,"n":40})"#,
+        );
+        rt
+    }
+
+    fn document_values(rt: &RedDBRuntime) -> Vec<(i64, i64, i64)> {
+        let rows = exec(rt, "SELECT slot, id, n FROM counters");
+        let mut values: Vec<_> = rows
+            .result
+            .records
+            .iter()
+            .map(|r| (i64_field(r, "slot"), i64_field(r, "id"), i64_field(r, "n")))
+            .collect();
+        values.sort_unstable();
+        values
+    }
+
+    // A peer commits between statement snapshot capture and the exclusive
+    // lock. Count discovery only on the waiting connection.
+    fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let (start, go) = mpsc::channel();
+        let (done, committed) = mpsc::channel();
+        let committed = Mutex::new(committed);
+        let caller = std::thread::current().id();
+        let explicit = rt.current_xid().is_some();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let (lookups, scans) = (probes.clone(), visits.clone());
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table != "counters" || std::thread::current().id() != caller {
+                    return;
+                }
+                match phase {
+                    MutationTestPhase::BeforeUpdateTableLock => {
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
+                            .expect("snapshot");
+                        start.send(()).unwrap();
+                        committed
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(15))
+                            .expect("peer committed");
+                        assert!(
+                            ctx.manager.real_writer_of_began_after(&ctx.snapshot, table),
+                            "peer must advance the collection past the waiting statement"
+                        );
+                    }
+                    MutationTestPhase::DmlTargetSelectionStarted if explicit => {
+                        let ctx = crate::runtime::impl_core::capture_current_snapshot()
+                            .expect("explicit transaction snapshot");
+                        assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
+                    }
+                    MutationTestPhase::DmlIndexLookupStarted => {
+                        lookups.fetch_add(1, Ordering::Relaxed);
+                    }
+                    MutationTestPhase::DmlTargetScanCandidate => {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            })));
+        let affected = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                set_current_connection_id(787_001);
+                go.recv_timeout(Duration::from_secs(15))
+                    .expect("waiting UPDATE");
+                for sql in changes {
+                    assert_eq!(exec(rt, sql).affected_rows, 1);
+                }
+                clear_current_connection_id();
+                done.send(()).unwrap();
+            });
+            exec(rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows
+        });
+        rt.index_store_ref().set_mutation_test_hook(None);
+        (
+            affected,
+            probes.load(Ordering::Relaxed),
+            visits.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn b787_waiting_document_update_uses_index_for_duplicate_ids() {
+        let rt = document_counters();
+        let (affected, probes, visits) =
+            update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
+        assert_eq!(affected, 2);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 50)]
+        );
+        eprintln!("waiting document UPDATE probes={probes} scan_visits={visits}");
+        assert_eq!(
+            (probes, visits),
+            (1, 0),
+            "waiting document UPDATE scanned the collection"
+        );
+    }
+
+    #[test]
+    fn b787_document_predicate_uses_committed_membership_under_the_lock() {
+        let rt = document_counters();
+        let (affected, probes, visits) = update_waiting_for_peer(
+            &rt,
+            &[
+                "UPDATE counters SET id = 800 WHERE slot = 1",
+                "UPDATE counters SET id = 700 WHERE slot = 3",
+            ],
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 800, 10), (2, 700, 21), (3, 700, 31), (4, 900, 40)]
+        );
+        assert_eq!((probes, visits), (1, 0));
+    }
+
+    #[test]
+    fn b787_explicit_document_update_keeps_its_snapshot_and_rolls_back() {
+        let rt = document_counters();
+        exec(&rt, "BEGIN");
+        let (affected, probes, visits) =
+            update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
+        assert_eq!(affected, 2);
+        assert_eq!(probes, 0);
+        assert!(visits >= 4);
+        exec(&rt, "ROLLBACK");
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 10), (2, 700, 20), (3, 800, 30), (4, 900, 50)]
+        );
+    }
+
+    #[test]
+    fn b787_active_document_writer_still_forces_a_scan() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let rt = document_counters();
+        set_current_connection_id(787_002);
+        exec(&rt, "BEGIN");
+        assert_eq!(
+            exec(&rt, "UPDATE counters SET n = n + 10 WHERE id = 900").affected_rows,
+            1
+        );
+        clear_current_connection_id();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let scans = visits.clone();
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "counters" {
+                    assert_ne!(phase, MutationTestPhase::DmlIndexLookupStarted);
+                    if phase == MutationTestPhase::DmlTargetScanCandidate {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })));
+        let affected = exec(&rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows;
+        rt.index_store_ref().set_mutation_test_hook(None);
+        set_current_connection_id(787_002);
+        exec(&rt, "ROLLBACK");
+        clear_current_connection_id();
+        assert_eq!(affected, 2);
+        assert!(visits.load(Ordering::Relaxed) >= 4);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 40)]
+        );
+    }
+
     #[test]
     fn b87_document_update_where_numeric_and_text_id_standalone_indexed_and_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
