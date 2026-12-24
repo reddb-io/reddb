@@ -675,6 +675,8 @@ impl RedDB {
                     .ok()
                     .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
                     .unwrap_or(true);
+                let allow_incomplete = std::env::var("RED_RESTORE_INCOMPLETE")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true"));
                 let mut restored_via_pitr = false;
                 if auto_restore_requested {
                     let target_time_ms = std::env::var("RED_RESTORE_TO_TIMESTAMP")
@@ -688,9 +690,33 @@ impl RedDB {
                         Arc::clone(backend),
                         snapshot_prefix,
                         wal_prefix,
-                    );
-                    match recovery.restore_to(target_time_ms, &local_path) {
+                    )
+                    .with_head_key(options.default_backup_head_key())
+                    .allow_incomplete(allow_incomplete);
+                    // Only a store without a usable backup may fall back to the single
+                    // file. After any other error that would be older data without a word.
+                    let restored = match recovery.plan_restore(target_time_ms) {
+                        Ok(plan) => {
+                            let report =
+                                recovery
+                                    .execute_restore(&plan, &local_path)
+                                    .map_err(|err| {
+                                        // The next start must not use a part of a backup.
+                                        let _ = std::fs::remove_file(&local_path);
+                                        format!("restore from the remote store failed: {err}")
+                                    })?;
+                            Ok(report)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match restored {
                         Ok(report) => {
+                            if let Some(warning) = &report.warning {
+                                tracing::warn!(
+                                    target: "reddb::serverless::auto_restore",
+                                    "{warning}"
+                                );
+                            }
                             tracing::info!(
                                 target: "reddb::serverless::auto_restore",
                                 snapshot_used = report.snapshot_used,
@@ -723,6 +749,18 @@ impl RedDB {
                         // Download from remote to local cache
                         match backend.download(&key, &local_path) {
                             Ok(true) => { /* downloaded successfully */ }
+                            // The description of the newest backup names this file.
+                            Ok(false)
+                                if !allow_incomplete
+                                    && options.remote_key.as_ref() != Some(&key) =>
+                            {
+                                return Err(format!(
+                                    "the newest backup, `{key}`, is missing. Look for it first. \
+                                     To start with an empty database instead, set \
+                                     RED_RESTORE_INCOMPLETE=true"
+                                )
+                                .into());
+                            }
                             Ok(false) => { /* doesn't exist remotely, will create fresh */ }
                             Err(e) => {
                                 return Err(format!("remote backend download failed: {e}").into());
