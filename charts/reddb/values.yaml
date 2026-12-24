@@ -553,8 +553,7 @@ router:
 # -----------------------------------------------------------------------------
 probes:
   # "httpGet" (recommended, low-overhead, surfaces /health/ready cluster state)
-  # or "exec" (legacy `/usr/local/bin/red health` exec probe; readiness
-  # uses `red health ready`, which older images treat like `red health`).
+  # or "exec" (legacy `/usr/local/bin/red health` exec probe).
   type: httpGet
   startup:
     enabled: true
