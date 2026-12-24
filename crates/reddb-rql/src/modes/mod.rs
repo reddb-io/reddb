@@ -33,8 +33,25 @@ use crate::ast::QueryExpr;
 
 /// Parse a query string in any supported mode
 pub fn parse_multi(input: &str) -> Result<QueryExpr, MultiParseError> {
-    let mode = detect_mode(input);
+    parse_mode(input, detect_mode(input))
+}
 
+/// Use the usual language selection while retaining unbound vector operands.
+/// As in parse_multi, the runtime handles CTE expansion separately.
+pub fn parse_multi_for_binding(
+    input: &str,
+) -> Result<(QueryExpr, crate::parser::VectorBindings), MultiParseError> {
+    match detect_mode(input) {
+        QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => {
+            crate::parser::parse_for_binding(input)
+                .map(|(statement, slots)| (statement.query, slots))
+                .map_err(|e| MultiParseError::Parse(e.to_string()))
+        }
+        other => parse_mode(input, other).map(|q| (q, Default::default())),
+    }
+}
+
+fn parse_mode(input: &str, mode: QueryMode) -> Result<QueryExpr, MultiParseError> {
     match mode {
         QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => {
             // Use existing RQL parser for SQL, Cypher, and Path modes.

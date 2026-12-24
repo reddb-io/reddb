@@ -46,11 +46,11 @@ impl<'a> Parser<'a> {
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
 
-        let query_vector = self.parse_vector_source()?;
+        let query_vector = self.parse_vector_operand()?;
 
         // Parse vector filter
         let filter = if self.consume(&Token::Where)? {
-            Some(self.parse_metadata_filter()?)
+            Some(self.parse_vector_where()?)
         } else {
             None
         };
@@ -67,6 +67,7 @@ impl<'a> Parser<'a> {
         } else {
             Default::default()
         };
+        self.finish_vector_parameters()?;
         let vector = VectorQuery {
             mode,
             alias: None,
