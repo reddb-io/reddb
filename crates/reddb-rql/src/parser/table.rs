@@ -321,7 +321,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_recursive_select_term(&mut self) -> Result<QueryExpr, ParseError> {
         self.enter_depth()?;
-        let result = self.parse_select_query_inner().and_then(|mut query| {
+        let result = self.parse_select_query_inner(false).and_then(|mut query| {
             self.bind_select_order(&mut query)?;
             Ok(query)
         });
@@ -331,7 +331,7 @@ impl<'a> Parser<'a> {
 
     fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
         let above = self.chained_joins;
-        let mut first = self.parse_select_query_inner()?;
+        let mut first = self.parse_select_query_inner(true)?;
         if self.select_set_operator().is_none() {
             self.bind_select_order(&mut first)?;
             return Ok(first);
@@ -418,7 +418,7 @@ impl<'a> Parser<'a> {
                 self.parse_select_output_clauses(&mut output)?;
                 right
             } else {
-                let mut right = self.parse_select_query_inner()?;
+                let mut right = self.parse_select_query_inner(false)?;
                 self.take_set_output_clauses(&mut right, &mut output)?;
                 right
             };
@@ -704,7 +704,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_select_query_inner(&mut self) -> Result<QueryExpr, ParseError> {
+    fn parse_select_query_inner(&mut self, first: bool) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Select)?;
 
         // `SELECT DISTINCT <projection>` — the projection-level quantifier
@@ -974,7 +974,8 @@ impl<'a> Parser<'a> {
         if !has_from {
             // One level for the statement and one for its `SELECT`. The parts
             // of a `UNION` have to agree, so none of them counts.
-            let outermost = self.depth.depth <= 2 && self.select_set_operator().is_none();
+            let alone = first && self.select_set_operator().is_none();
+            let outermost = alone && self.depth.depth <= 2;
             lower_session_names(&mut query, self.lexer.source(), outermost);
             lower_json_array_text_projection(&mut query);
         }
@@ -1963,6 +1964,7 @@ mod tests {
         for sql in [
             "SELECT * FROM (SELECT user) AS s",
             "SELECT user UNION ALL SELECT user",
+            "SELECT user EXCEPT SELECT user INTERSECT SELECT user",
         ] {
             let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
             assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
