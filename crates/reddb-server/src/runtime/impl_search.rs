@@ -2623,7 +2623,7 @@ impl RedDBRuntime {
             ))
         };
         if let Some(routed) =
-            self.execute_ask_route(raw_query, question, &scope, &slice, &planner_chat)?
+            self.execute_ask_route(raw_query, question, &scope, &slice, spend, &planner_chat)?
         {
             return Ok(PlannerPrepass::Handled(Box::new(routed)));
         }

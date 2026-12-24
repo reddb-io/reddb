@@ -6,6 +6,7 @@ use super::ai::ask_planner::{AskIntent, AskPlan, NarrowedSlice};
 use super::ai::ask_router::{self, CollectionCard, Path, Route};
 use super::ai::decision::{self, Choice, Decisions};
 use super::ai::transport::{AiHttpRequest, AiRetryConfig, AiTransport, AiTransportConfig};
+use super::ask_budget::Spend;
 use super::statement_frame::EffectiveScope;
 use super::*;
 use crate::ai::{AiChatMessage, AiChatResponse, AiToolDefinition};
@@ -33,6 +34,7 @@ impl RedDBRuntime {
         question: &str,
         scope: &EffectiveScope,
         slice: &NarrowedSlice,
+        spend: &Spend,
         chat: &Chat<'_>,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
         let engine = self.config_string("ai.ask.router", "off");
@@ -44,7 +46,7 @@ impl RedDBRuntime {
             .ask_collection_cards(scope, slice)
             .and_then(|mut cards| {
                 let decisions = if engine == "systemone" {
-                    self.ask_systemone(question, scope, &ask_router::questions(&cards))?
+                    self.ask_systemone(question, scope, spend, &ask_router::questions(&cards))?
                 } else {
                     let choices = self.ask_choices_within_prompt(&mut cards);
                     let menu = AiChatMessage::System(decision::chat_prompt(&choices));
@@ -209,6 +211,7 @@ impl RedDBRuntime {
         &self,
         question: &str,
         scope: &EffectiveScope,
+        spend: &Spend,
         choices: &[Choice],
     ) -> RedDBResult<Decisions> {
         let provider =
@@ -218,6 +221,8 @@ impl RedDBRuntime {
         let model = self.config_string("ai.ask.router_model", "typesafe/jev-1.16");
         let payload = decision::systemone_payload(&model, question, choices);
         let prompt_tokens = super::impl_search::estimate_prompt_tokens(&payload);
+        // A decision model writes no text, so only its input counts.
+        let reservation = spend.reserve(provider.token(), &model, prompt_tokens, 0)?;
         let mut http = AiHttpRequest::post_json(
             provider.token(),
             format!("{}/systemone", connection.api_base.trim_end_matches('/')),
@@ -241,6 +246,7 @@ impl RedDBRuntime {
         let response = super::ai::block_on_ai(async move { transport.request(http).await })?
             .map_err(|error| RedDBError::Query(error.to_string()))?;
         self.record_ask_decision_cost(scope, prompt_tokens)?;
+        reservation.settle(None, None)?;
         decision::parse_systemone(&response.body, choices)
     }
 
@@ -321,6 +327,16 @@ mod tests {
         visible: Option<&[&str]>,
         replies: &[&str],
     ) -> (Option<UnifiedRecord>, Vec<String>) {
+        let spend = Spend::new(rt, None).expect("no budget");
+        ask_with(rt, visible, replies, &spend)
+    }
+
+    fn ask_with(
+        rt: &RedDBRuntime,
+        visible: Option<&[&str]>,
+        replies: &[&str],
+        spend: &Spend,
+    ) -> (Option<UnifiedRecord>, Vec<String>) {
         let mut scope = rt.ai_scope();
         scope.visible_collections =
             visible.map(|names| names.iter().map(|name| name.to_string()).collect());
@@ -341,7 +357,14 @@ mod tests {
             })
         };
         let result = rt
-            .execute_ask_route("ASK 'q'", "q", &scope, &NarrowedSlice::default(), &chat)
+            .execute_ask_route(
+                "ASK 'q'",
+                "q",
+                &scope,
+                &NarrowedSlice::default(),
+                spend,
+                &chat,
+            )
             .expect("route");
         let record = result.map(|result| result.result.records[0].clone());
         (record, sent.into_inner())
@@ -563,14 +586,34 @@ mod tests {
         ] {
             rt.execute_query(&sql).expect("setting");
         }
-        let (record, sent) = ask(&rt, None, &[]);
+        let spend = Spend::new(&rt, Some(1_000_000)).expect("budget");
+        let (record, sent) = ask_with(&rt, None, &[], &spend);
         assert!(sent.is_empty(), "no chat model is needed");
+        assert!(spend.used_usd() > 0.0, "the decision counts in the budget");
         let record = record.expect("routed");
         assert!(text(&record, "answer").contains("deste banco"));
         assert!(text(&record, "route").contains(r#""engine":"systemone""#));
         let request = server.join().expect("server");
         assert!(request.starts_with("POST /v1/systemone"), "{request}");
         assert!(request.contains("typesafe/jev-1.16"), "{request}");
+    }
+
+    #[test]
+    fn a_decision_that_does_not_fit_the_budget_is_not_sent() {
+        let rt = runtime("systemone");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("address");
+        for sql in [
+            "SET CONFIG ai.ask.router_provider = 'ollama'".to_string(),
+            format!("SET CONFIG ai.providers.ollama.base_url = 'http://{address}/v1'"),
+        ] {
+            rt.execute_query(&sql).expect("setting");
+        }
+        let spend = Spend::new(&rt, Some(1)).expect("budget");
+        let (record, sent) = ask_with(&rt, None, &[], &spend);
+        assert!(record.is_none() && sent.is_empty());
+        assert!(listener.accept().is_err(), "no request was sent");
     }
 
     #[test]
