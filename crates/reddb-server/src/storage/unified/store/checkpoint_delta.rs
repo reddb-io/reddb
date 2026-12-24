@@ -837,6 +837,7 @@ impl VolumeDeltaCoordinator {
     ///
     /// Safe to call while holding `vault_publication_lock`: `Streaming` never
     /// acquires `vault_publication_lock` before transitioning to `Ready`/`Failed`.
+    /// It does take the pager's ownership lock: never call this holding that.
     pub(super) fn take_ready_prewrite_waiting(
         &self,
     ) -> Result<Option<(u64, Vec<u32>)>, StoreError> {
@@ -4178,6 +4179,66 @@ mod tests {
             rt.graceful_shutdown(false).expect("shutdown");
         }
         b114b2_assert_scrub_clean(&path);
+    }
+
+    /// A new table and a checkpoint that was preparing large rows waited for
+    /// each other, and every statement after them, until the server was killed.
+    #[test]
+    fn a_catalog_change_gets_past_a_checkpoint_that_prepares_large_rows() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = b114b2_open_runtime(&dir.path().join("prepare.rdb"));
+        rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("create table");
+        b114b2_insert_blobs(&rt, 1..41);
+        rt.checkpoint().expect("first checkpoint");
+        b114b2_insert_blobs(&rt, 41..641);
+        let store = rt.db().store();
+        let (writing, about_to_write) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        // Not scoped: threads that wait for each other would never be joined.
+        let (preparing, prepared) = (Arc::clone(&store), done.clone());
+        let preparation = std::thread::spawn(move || {
+            let waiting = Arc::clone(&preparing);
+            super::super::checkpoint_cold_append::BEFORE_OVERFLOW_PAGES.set(Some(Box::new(
+                move || {
+                    writing.send(()).unwrap();
+                    let epoch = waiting.ownership_active_epoch.load(Ordering::Acquire);
+                    while !waiting.volume_deltas.is_prewrite_cancel_requested(epoch) {
+                        std::thread::yield_now();
+                    }
+                },
+            )));
+            preparing
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("preparation");
+            prepared.send(()).unwrap();
+        });
+        about_to_write
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the checkpoint prepares its large rows");
+        let change = std::thread::spawn(move || {
+            store.flush_paged_registry().expect("catalog change");
+            done.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the checkpoint and the catalog change wait for each other");
+        }
+        preparation.join().unwrap();
+        change.join().unwrap();
+        assert_eq!(
+            rt.db()
+                .store()
+                .ownership_active_epoch
+                .load(Ordering::Acquire),
+            0
+        );
+        rt.checkpoint().expect("next checkpoint");
+        rt.graceful_shutdown(false).expect("shutdown");
+        drop(rt);
+        b114b2_assert_scrub_clean(&dir.path().join("prepare.rdb"));
     }
 
     #[test]
