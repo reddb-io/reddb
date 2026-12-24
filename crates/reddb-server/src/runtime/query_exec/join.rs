@@ -170,7 +170,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
     let _own = join_own_columns::enter(runtime, query);
-    if join_own_columns::current().is_empty() {
+    if !join_own_columns::any_denied() {
         if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
             return Ok(fast);
         }
@@ -229,7 +229,9 @@ pub(crate) fn execute_runtime_canonical_join_query(
         }
     }
     let plan = CanonicalPlanner::new(db).build_to_run(&QueryExpr::Join(bound.clone()));
-    execute_runtime_canonical_join_node(runtime, &plan.root, &bound)
+    let mut records = execute_runtime_canonical_join_node(runtime, &plan.root, &bound)?;
+    join_own_columns::drop_hidden(&mut records);
+    Ok(records)
 }
 
 pub(crate) fn execute_runtime_canonical_join_node(
@@ -350,10 +352,8 @@ fn stream_runtime_canonical_join_node(
             execute_runtime_canonical_join_base(runtime, node, query, output)
         }
         "join" => {
-            let mut records = Vec::new();
-            execute_runtime_canonical_join_base(runtime, node, query, &mut records)?;
-            join_own_columns::fill_absent(query, &mut records);
-            push_all(output, records)
+            let mut output = join_own_columns::FillAbsent::new(query, output);
+            execute_runtime_canonical_join_base(runtime, node, query, &mut output)
         }
         _ => push_all(
             output,
@@ -1321,6 +1321,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ),
     };
     let (mut left_records, mut right_records) = inputs;
+    join_own_columns::fill_declared(&query.left, &mut left_records);
+    join_own_columns::fill_declared(&query.right, &mut right_records);
 
     let projections = effective_join_projections(query);
     if !query.group_by.is_empty()
@@ -1713,7 +1715,13 @@ pub(crate) fn project_runtime_join_record_with_db(
     record.vector_results = source.vector_results.clone();
 
     if select_all {
+        let any_hidden = source
+            .iter_fields()
+            .any(|(key, _)| key.starts_with(join_own_columns::HIDDEN));
         for key in visible_value_keys(source) {
+            if any_hidden && source.contains_column(&format!("{}{key}", join_own_columns::HIDDEN)) {
+                continue;
+            }
             if let Some(value) = source.get(key.as_str()) {
                 let cloned = value.clone();
                 record.set_arc(std::sync::Arc::from(key), cloned);
@@ -1938,7 +1946,15 @@ fn try_execute_direct_table_radix_join(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            (None, Some(r)) => Some((true, r)),
+            // The first table has it too, but no value in these rows.
+            (None, Some(r))
+                if !left_contract
+                    .declared_columns
+                    .iter()
+                    .any(|c| c.name == *column) =>
+            {
+                Some((true, r))
+            }
             _ => None,
         }
     };
@@ -2467,7 +2483,15 @@ fn try_execute_direct_table_join_aggregate(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            (None, Some(r)) => Some((true, r)),
+            // The first table has it too, but no value in these rows.
+            (None, Some(r))
+                if !left_contract
+                    .declared_columns
+                    .iter()
+                    .any(|c| c.name == *column) =>
+            {
+                Some((true, r))
+            }
             _ => None,
         }
     };

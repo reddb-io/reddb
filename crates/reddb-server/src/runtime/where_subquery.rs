@@ -249,7 +249,7 @@ fn only_true(part: Expr) -> Expr {
 }
 
 /// Names every stored row answers to without declaring them.
-fn is_row_field(name: &str) -> bool {
+pub(super) fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
         || matches!(
             name,
@@ -503,7 +503,7 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
 }
 
 /// Whether a column `name` can come from the FROM of `query`.
-fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+pub(super) fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     let is_name = |column: &String| column.eq_ignore_ascii_case(name);
     match query {
         QueryExpr::Table(table) => match &table.source {
