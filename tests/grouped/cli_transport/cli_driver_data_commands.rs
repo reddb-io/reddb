@@ -84,6 +84,50 @@ fn query_output_matches_driver_row_format_goldens() {
     }
 }
 
+/// B-654: `red delete` answered `ok` and deleted nothing.
+#[test]
+fn delete_removes_the_item_or_fails() {
+    let path = support::temp_db_file("cli-delete");
+    let file = path.display().to_string();
+    let red = |command: &str, args: &[&str]| {
+        let output = Command::new(red_binary())
+            .args([command, "--path", &file])
+            .args(args)
+            .output()
+            .expect("spawn red");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let errors = text(&output.stderr);
+        (output.status.success(), text(&output.stdout), errors)
+    };
+    for sql in [
+        "CREATE TABLE people (id INTEGER, name TEXT)",
+        "INSERT INTO people (id, name) VALUES (1, 'Ada'), (2, 'Linus')",
+    ] {
+        let (ok, _, errors) = red("query", &[sql]);
+        assert!(ok, "{sql}: {errors}");
+    }
+    let count = || {
+        let (ok, text, errors) = red(
+            "query",
+            &["SELECT rid, name FROM people", "--format", "json"],
+        );
+        assert!(ok, "{errors}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("rows");
+        rows
+    };
+    let rows = count();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let rid = rows[0]["rid"].to_string();
+    let (ok, text, errors) = red("delete", &["people", &rid]);
+    assert!(ok && text.contains("1 row affected"), "{text}{errors}");
+    assert_eq!(count(), rows[1..]);
+    for id in [rid.as_str(), "0 OR rid > 0"] {
+        let (ok, text, _) = red("delete", &["people", id]);
+        assert!(!ok, "{id}: {text}");
+    }
+    assert_eq!(count(), rows[1..]);
+}
+
 #[test]
 fn explicit_bind_routes_query_through_the_driver_http_adapter() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");

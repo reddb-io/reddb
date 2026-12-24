@@ -25,12 +25,14 @@ QUEUE READ notifications CONSUMER app_server_1 COUNT 10
 QUEUE READ notifications CONSUMER mobile_push  COUNT 10
 ```
 
-Read from a WORK queue — messages are distributed across workers:
+Read from a WORK queue — messages are distributed across workers. Create the group once. In
+`QUEUE ACK`, use the `message_id` that `QUEUE READ` returned:
 
 ```sql
+QUEUE GROUP CREATE tasks workers
 QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5
 QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 5
-QUEUE ACK  tasks GROUP workers 'msg-id-123'
+QUEUE ACK  tasks GROUP workers '1039'
 ```
 
 ## Batch delivery and ACK
@@ -54,9 +56,9 @@ success waits for durability; other modes retain their configured guarantees.
 WORK retires messages and their metadata; FANOUT retires only that group's state.
 Inside an explicit transaction, the existing queue transaction behavior applies:
 rollback restores message availability for redelivery, not the old reservation.
-**For now, run `QUEUE ACK` outside a transaction:** after a crash, messages that a transaction
-acknowledged can be delivered again. See the
-[known issue](../reference/limitations.md#known-issues).
+**For now, run `QUEUE ACK` outside a transaction:** after a `ROLLBACK`, messages can be lost,
+and after a crash, messages that a transaction acknowledged can be delivered again. See the
+[known issues](../reference/limitations.md#known-issues).
 Single-message ACK syntax remains supported.
 
 ## Joining queued messages with business data
@@ -620,9 +622,15 @@ LIMIT 50
 Queue projection columns are `id`, `payload`, `priority`, `attempts`, `last_error`, `enqueued_at`, `available_at`, `key`, `dlq`, and `tenant`.
 
 > [!WARNING]
-> Don't use `QUEUE MOVE` on a primary with replicas: the moved messages are missing on the
-> replicas, and are lost if one takes over. See the
-> [known issue](../reference/limitations.md#known-issues).
+> For now, read the messages, push them to the other queue and then acknowledge them, instead
+> of using `QUEUE MOVE`:
+>
+> - On a primary with replicas, the moved messages are missing on the replicas, and are lost
+>   if one takes over.
+> - On other servers, `QUEUE MOVE` is refused for messages that were stored before the last
+>   checkpoint or restart.
+>
+> See the [known issues](../reference/limitations.md#known-issues).
 
 Use `QUEUE MOVE` to replay a bounded batch from one queue to another:
 
@@ -633,6 +641,9 @@ LIMIT 100
 ```
 
 `QUEUE MOVE` snapshots eligible source messages, applies the optional predicate, then removes from the source and appends to the destination as one replay operation. If the destination cannot accept the selected batch, the source remains unchanged. A `WHERE` clause requires an explicit `LIMIT`; without `WHERE`, the default limit is one message. Each committed move emits a `queue/move` audit event with source, destination, selected count, and committed count.
+
+A user with an access policy needs `queue:dlq:move` on the source queue and `queue:enqueue` on the target queue.
+The dead letter queue in `CREATE QUEUE` and `ALTER QUEUE` needs `queue:enqueue` too, and `create` if it doesn't exist yet.
 
 ## Tenancy and row policies
 

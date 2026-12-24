@@ -48,11 +48,11 @@ That's it. RedDB serves RedWire on port `5050`, gRPC on `55055` and
 HTTP/Web/health on `5000`, and starts an in-container ephemeral database. The
 `127.0.0.1:` prefix makes the ports reachable only from your machine.
 
-Open the admin health endpoint:
+Check that the server is up:
 
 ```bash
-curl http://127.0.0.1:5000/admin/health
-# {"ok":true,"version":"x.y.z"}
+curl http://127.0.0.1:5000/health/live
+# {"phase":"ready","status":"alive"}
 ```
 
 Run a query:
@@ -88,112 +88,60 @@ before changing the image or path.
 
 ## 2. Production-secure (vault + Docker secrets)
 
-The production pattern has four moving parts:
+The file `examples/docker-compose.vault.yml` starts one server with a login. Run all steps in
+the folder `examples`. **Never commit the folder `secrets`.**
 
-1. **Bootstrap once** in a one-off container. Write the certificate directly
-   to an owner-only file.
-2. **Store the certificate** in your secret manager.
-3. **Materialize the cert** as a Docker secret on a tmpfs mount.
-4. **Run the real container** with `REDDB_CERTIFICATE_FILE` pointing at
-   that mount.
-
-### Step 1 — Bootstrap
+### Step 1 — Create the database and the administrator
 
 ```bash
-mkdir -p ./reddb-data ./secrets
-
-# Run bootstrap in a one-off container; redirect the certificate straight to
-# its secret file rather than copying it through a terminal or log collector.
+cd examples
 umask 077
-docker run --rm \
-  -v "$(pwd)/reddb-data:/data" \
+mkdir -p secrets
+docker volume create reddb-data
+
+# The administrator's password
+openssl rand -base64 24 > secrets/admin_password.txt
+
+docker run --rm -i -v reddb-data:/data \
   ghcr.io/reddb-io/reddb:latest \
-  bootstrap \
-    --path /data/red/database.rdb \
-    --vault \
-    --username admin \
-    --password "$(openssl rand -base64 24)" \
-    --print-certificate \
-  > ./secrets/reddb_certificate.txt
-
-chmod 0400 ./secrets/reddb_certificate.txt
+  bootstrap --path /data/red/database.rdb --vault \
+  --username admin --password-stdin --print-certificate \
+  < secrets/admin_password.txt > secrets/reddb_certificate.txt
 ```
 
-The cert is 64 hex chars. The bootstrap also creates `admin`; keep the chosen
-password in your secret manager.
+The administrator is `admin`, with the password in `secrets/admin_password.txt`. The
+certificate has 64 characters and opens only this database.
 
-Bootstrap must run against the same mounted data volume that the server will
-use. A certificate minted from a scratch DB will not unseal a different DB.
+**Copy both files to your secret manager now.** Nobody can open the database without the
+certificate. See [Cloud-native secret managers](../security/vault.md#10-cloud-native-secret-managers).
 
-### Step 2 — Store the certificate
+### Step 2 — Let the container read the certificate
 
-This example uses a local file for the demo. **In real production, push
-the cert into your cloud secret manager** (AWS Secrets Manager, GCP
-Secret Manager, HashiCorp Vault, etc.) and skip the local file. See
-[`docs/security/vault.md` §10](../security/vault.md#10-cloud-native-secret-managers).
+The container runs as user `65532`. With Docker Compose, it reads the file with the owner and
+the rights that the file has on your computer:
 
 ```bash
-# Local-file pattern (dev/staging only)
-ls -l ./secrets/reddb_certificate.txt
-# -r-------- 1 you you 65 ...
+docker run --rm -v "$PWD/secrets:/secrets" alpine sh -c \
+  'cd /secrets && chown 65532:65532 reddb_certificate.txt && chmod 0400 reddb_certificate.txt'
 ```
 
-### Step 3 + 4 — Run with `docker-compose.vault.yml`
+Without this step, the server stops with `no vault credential`.
 
-```yaml
-# examples/docker-compose.vault.yml
-services:
-  reddb:
-    image: ghcr.io/reddb-io/reddb:latest
-    ports:
-      - "5050:5050"
-      - "55055:55055"
-      - "5000:5000"
-    volumes:
-      - reddb-data:/data
-    environment:
-      REDDB_TOPOLOGY: standalone
-      REDDB_NODE_ROLE: standalone
-      REDDB_STORAGE_PRESET: embedded
-      REDDB_STORAGE_PROFILE: embedded
-      REDDB_STORAGE_PACKAGING: single-file
-      REDDB_REPLICA_COUNT: "0"
-      REDDB_VAULT: "true"
-      REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-    secrets:
-      - reddb_certificate
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-secrets:
-  reddb_certificate:
-    file: ./secrets/reddb_certificate.txt
-
-volumes:
-  reddb-data:
-```
+### Step 3 — Start the server
 
 ```bash
-docker compose -f examples/docker-compose.vault.yml up -d
-docker compose -f examples/docker-compose.vault.yml logs -f
+docker compose -f docker-compose.vault.yml up -d
+docker compose -f docker-compose.vault.yml logs -f
 ```
 
-The compose file mounts `./secrets/reddb_certificate.txt` at
-`/run/secrets/reddb_certificate` on a Docker-managed tmpfs (RAM-backed,
-mode `0400`). The cert never lands on disk inside the container, never
-appears in `docker inspect`, and never gets baked into the image.
-
-Verify the vault is unsealed:
+Then log in:
 
 ```bash
-curl -s http://127.0.0.1:5000/admin/status \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.vault'
-# {"state":"unsealed","backend":"page-2-3","cipher":"aes-256-gcm"}
+jq -R '{username: "admin", password: .}' secrets/admin_password.txt |
+  curl -s http://127.0.0.1:5000/auth/login -H 'content-type: application/json' -d @-
 ```
+
+If the answer has a `token`, the server is ready.
 
 ---
 
@@ -217,9 +165,10 @@ production rather than `:latest`.
       - "55055:55055"     # gRPC API / replica control plane
 ```
 
-Three standard container transports. PG wire (`--pg-bind`) and a separate
+Three standard container transports. PG wire (`--pg-bind`) and an additional
 admin port (via `RED_ADMIN_BIND`) are off by default; turn them on if you need
-them.
+them. `/admin/*` and `/metrics` also stay reachable on port 5000, so block them
+in your proxy.
 
 ```yaml
     volumes:
@@ -227,11 +176,13 @@ them.
 ```
 
 Named volume — the `.rdb` file lives at `/data/red/database.rdb`. Loss of this
-volume = total data loss unless you have a [backup](../operations/backup.md).
+volume = total data loss unless you have a [backup](../operations/backup.md). It must be the
+volume of step 1: the certificate opens only that database.
 
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -251,12 +202,12 @@ Names the secret bindings. Each named secret in this list is mounted at
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
 The official image already sets `REDDB_VAULT=true`; this explicit value keeps
-the Compose contract visible. Supplying the mounted vault credential is
-required both on first boot and when reopening the persisted volume.
+the Compose contract visible. The server needs the certificate at every start.
 
 ```yaml
     healthcheck:
@@ -266,7 +217,9 @@ required both on first boot and when reopening the persisted volume.
       retries: 3
 ```
 
-`red health` exits non-zero when the HTTP health endpoint is unhealthy.
+`red health` exits non-zero when the port doesn't accept a connection. It sends no
+request, so it doesn't notice a server that no longer answers. To check that too, ask
+`/health/live` from outside the container.
 Compose marks the container `unhealthy` after three consecutive failures.
 Adjust `interval` based on your platform's pull-image latency.
 
@@ -276,17 +229,18 @@ secrets:
     file: ./secrets/reddb_certificate.txt
 ```
 
-Local-file backend. For production with Docker Swarm, use
-`external: true` and create the secret with `docker secret create`. For
-non-Swarm production, use Kubernetes Secrets (see
-[vault.md §9](../security/vault.md#9-kubernetes)).
+The file of step 1. Plain Docker Compose can only use files: it refuses an `external` secret.
+With Docker Swarm, use `external: true` and create the secret with `docker secret create`. For
+Kubernetes, see [vault.md §9](../security/vault.md#9-kubernetes).
 
 ```yaml
 volumes:
   reddb-data:
+    external: true
 ```
 
-A named volume. To back it up, stop the server and copy the whole volume. See
+The volume of step 1. `external: true` keeps its name as it is, and `docker compose down -v`
+doesn't delete it. To back it up, stop the server and copy the whole volume. See
 [Back up and restore](../operations/backup.md#with-docker).
 
 ---
@@ -295,21 +249,13 @@ A named volume. To back it up, stop the server and copy the whole volume. See
 
 ### Restart in place
 
-The vault re-seals when the process exits and unseals on the next
-start. You don't lose any auth state across restarts; the cert + page
-salt + Argon2id derivation are fully deterministic.
+Users, rights and data stay. The server needs only the certificate:
 
 ```bash
-docker compose -f examples/docker-compose.vault.yml restart reddb
+docker compose -f docker-compose.vault.yml restart reddb
 ```
 
-The container logs report:
-
-```text
-vault: opening with REDDB_CERTIFICATE
-vault: unsealed (page=2, salt=..., kdf=argon2id m=16384 t=3 p=1)
-http: listening on 0.0.0.0:5000
-```
+Then log in again.
 
 ### Upgrade to a new RedDB version
 
@@ -317,7 +263,7 @@ http: listening on 0.0.0.0:5000
 
    ```bash
    echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_USER" --password-stdin
-   docker compose -f examples/docker-compose.vault.yml pull
+   docker compose -f docker-compose.vault.yml pull
    ```
 
 2. Make a backup. Stop the server and copy the whole volume:
@@ -335,51 +281,43 @@ http: listening on 0.0.0.0:5000
 3. Recreate the container:
 
    ```bash
-   docker compose -f examples/docker-compose.vault.yml up -d
+   docker compose -f docker-compose.vault.yml up -d
    ```
 
 4. Verify health:
 
    ```bash
-   docker compose -f examples/docker-compose.vault.yml exec reddb \
-     red doctor --bind 127.0.0.1:5000
+   docker compose -f docker-compose.vault.yml exec reddb \
+     red health --http --bind 127.0.0.1:5000
    ```
 
-The data file format is forward- and backward-compatible across patch
-and minor releases. Major release bumps (e.g. v1 → v2) include a
-migration note in the release notes.
+   Then log in and compare the number of rows of a few tables.
 
-### Rotate the admin token without a restart
-
-```bash
-# Mint a new token
-NEW_TOKEN=$(curl -X POST http://127.0.0.1:5000/auth/api-keys \
-  -H "Authorization: Bearer $OLD_TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"username":"admin","name":"rotated","role":"admin"}' \
-  | jq -r .key)
-
-# Update the secret file (the tmpfs mount picks up the change)
-echo "$NEW_TOKEN" > ./secrets/reddb_admin_token.txt
-
-# Reload secrets in the running process
-docker compose -f examples/docker-compose.vault.yml kill -s SIGHUP reddb
-```
+Keep the copy from step 2: an older version may not open a data folder that a newer one has
+used.
 
 ---
 
-## 5. Multi-replica with shared cert
+## 5. A primary and a replica with a login
 
-Replicas need the same cert as the primary — they're opening the same
-vault, just on a different volume populated by snapshot restore.
+The replica needs two things: the certificate of the primary, and its own user on the primary.
+Its volume stays empty: it gets the data from the primary.
+
+**1. Create the primary's database.** Do steps 1 and 2 of [section 2](#2-production-secure-vault--docker-secrets)
+with the volume `primary-data` instead of `reddb-data`. Then create the replica's volume:
+
+```bash
+docker volume create replica-data
+```
+
+**2. Save this file** as `docker-compose.replica-vault.yml` in the same folder:
 
 ```yaml
-# docker-compose.replica-vault.yml
 services:
   primary:
     image: ghcr.io/reddb-io/reddb:latest
     ports: [ "5050:5050", "55055:55055", "5000:5000" ]
-    volumes: [ primary-data:/data ]
+    volumes: [ "primary-data:/data" ]
     environment:
       REDDB_TOPOLOGY: primary-replica
       REDDB_NODE_ROLE: primary
@@ -388,13 +326,14 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
 
   replica:
     image: ghcr.io/reddb-io/reddb:latest
     ports: [ "5051:5050", "55056:55055", "5001:5000" ]
-    volumes: [ replica-data:/data ]
+    volumes: [ "replica-data:/data" ]
     environment:
       REDDB_TOPOLOGY: primary-replica
       REDDB_NODE_ROLE: replica
@@ -403,24 +342,73 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
+      REDDB_REPLICATION_USERNAME: replica1
+      REDDB_REPLICATION_API_KEY_FILE: /run/secrets/replica1_key
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-    secrets: [ reddb_certificate ]
-    depends_on:
-      primary: { condition: service_healthy }
+    secrets: [ reddb_certificate, replica1_key ]
 
 secrets:
   reddb_certificate:
     file: ./secrets/reddb_certificate.txt
+  replica1_key:
+    file: ./secrets/replica1_key.txt
 
 volumes:
   primary-data:
+    external: true
   replica-data:
+    external: true
 ```
 
-Both services mount the same secret. The replica boots with no data,
-auto-restores from the primary's snapshot stream, and unseals the vault
-with the shared cert.
+**3. Start the primary, wait a few seconds, and log in:**
+
+```bash
+docker compose -f docker-compose.replica-vault.yml up -d primary
+
+TOKEN=$(jq -R '{username: "admin", password: .}' secrets/admin_password.txt |
+  curl -s http://127.0.0.1:5000/auth/login -H 'content-type: application/json' -d @- |
+  jq -r .token)
+```
+
+**4. Create the replica's user, with only the two rights for replication, and its key:**
+
+```bash
+openssl rand -base64 24 > secrets/replica1_password.txt
+jq -R '{username: "replica1", password: ., role: "read"}' secrets/replica1_password.txt |
+  curl -sX POST http://127.0.0.1:5000/auth/users \
+    -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d @-
+
+curl -sX PUT http://127.0.0.1:5000/admin/policies/replication \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"id": "replication", "version": 1, "statements": [{"effect": "allow",
+       "actions": ["cluster:replication:stream", "cluster:replication:ack"],
+       "resources": ["cluster:replication"]}]}'
+
+curl -sX PUT http://127.0.0.1:5000/admin/users/replica1/policies/replication \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -sX POST http://127.0.0.1:5000/auth/api-keys \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"username": "replica1", "name": "replication", "role": "read"}' \
+  | jq -r .key > secrets/replica1_key.txt
+
+docker run --rm -v "$PWD/secrets:/secrets" alpine sh -c \
+  'cd /secrets && chown 65532:65532 replica1_key.txt && chmod 0400 replica1_key.txt'
+```
+
+**5. Start the replica:**
+
+```bash
+docker compose -f docker-compose.replica-vault.yml up -d replica
+```
+
+The users of the primary also work on the replica, at port 5001. Without the user and the key,
+the replica stops with `authentication required`. Give every further replica its own user. See
+[Authenticated replication](../deployment/replication.md#authenticated-replication), and
+[Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica)
+if the primary already has data.
 
 ---
 
@@ -487,9 +475,10 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
   CMD red health --http --bind 127.0.0.1:5000 || exit 1
 ```
 
-`red health` probes the HTTP health endpoint. Use `red doctor` when you want
+`red health` checks whether the port accepts a connection. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds and exits `0|1|2`. See
+operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 
 ### Signal handling
@@ -498,9 +487,11 @@ operator-tunable thresholds and exits `0|1|2`. See
 |:-----------|:-----------------------------------------------------------------|
 | `SIGTERM`  | Graceful drain: stop accepting new connections, flush WAL, optionally take a final backup if `RED_BACKUP_ON_SHUTDOWN=true`, exit. Container orchestrators send this on stop. |
 | `SIGINT`   | Same as `SIGTERM`.                                               |
-| `SIGHUP`   | Reload every `*_FILE` companion env var in place. Used for token rotation. |
-| `SIGUSR1`  | Trigger a checkpoint immediately. Useful for forcing a stable state before a snapshot. |
+| `SIGHUP`   | The server keeps running and writes an audit event. New certificates and storage credentials need a restart. |
 | `SIGKILL`  | Process dies immediately. WAL replay on next start recovers any in-flight commits. |
+
+Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
+the process. For a checkpoint, call `POST /checkpoint` while no updates are running.
 
 The default termination grace period in the example compose file is
 30 seconds. For workloads with large WAL queues, bump it via

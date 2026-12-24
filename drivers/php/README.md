@@ -7,8 +7,12 @@ surface from a single entry point. Targets PHP 8.2 and up.
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-composer require reddb-io/reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+composer config repositories.reddb path ../reddb/drivers/php
+composer require "reddb-io/reddb:@dev"
 ```
 
 Optional: install the PECL `zstd` extension to handshake with

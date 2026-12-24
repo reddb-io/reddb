@@ -130,8 +130,10 @@ pub use backup_manifest::{
     decode_unified_manifest_json, decode_wal_segment_manifest_json,
     encode_archived_logical_wal_records, encode_backup_head_json, encode_snapshot_manifest_json,
     encode_unified_manifest_json, encode_wal_segment_manifest_json, is_archived_snapshot_key,
-    is_archived_wal_segment_key, is_backup_manifest_sidecar_key, parse_archived_snapshot_key,
-    parse_archived_wal_segment_key, remote_database_key, sha256_bytes_hex, sha256_file_hex,
+    is_archived_wal_segment_key, is_backup_manifest_sidecar_key,
+    is_scheduled_snapshot_manifest_json, parse_archived_snapshot_key,
+    parse_archived_wal_segment_key, remote_database_key, remote_key_folder,
+    scheduled_snapshot_manifest_artifact, sha256_bytes_hex, sha256_file_hex,
     snapshot_manifest_artifact, snapshot_manifest_key, unified_manifest_artifact,
     unified_manifest_key, wal_segment_manifest_artifact, wal_segment_manifest_key,
     ArchivedLogicalWalRecord, BackupHead, BackupJsonArtifact, SnapshotManifest, UnifiedManifest,
@@ -318,8 +320,9 @@ pub use native_store::{
     encode_native_paged_retired_trees, encode_native_recovery_summary_page,
     encode_native_registry_summary_page, encode_native_store_header,
     encode_native_vector_artifact_store_page, is_supported_store_version,
-    native_blob_chunk_capacity, native_store_magic_matches, native_store_page_checksum,
-    native_store_payload, native_store_payload_decoded, verify_native_store_crc32_footer,
+    native_blob_chunk_capacity, native_collection_roots_page_entries, native_store_magic_matches,
+    native_store_page_checksum, native_store_payload, native_store_payload_decoded,
+    native_vector_artifact_entry_bytes, verify_native_store_crc32_footer,
     write_native_store_bytes_atomically, NativeCatalogCollectionSummary, NativeCatalogSummary,
     NativeDumpCollectionHeader, NativeDumpCrossRef, NativeEntityRecordFrame, NativeExportSummary,
     NativeManifestEntrySummary, NativeManifestSummary, NativeMetadataOverflowContinuationHeader,
@@ -332,7 +335,8 @@ pub use native_store::{
     METADATA_OVERFLOW_MAGIC, NATIVE_BLOB_MAGIC, NATIVE_BLOB_PAGE_HEADER_BYTES,
     NATIVE_CATALOG_MAGIC, NATIVE_COLLECTION_ROOTS_MAGIC, NATIVE_MANIFEST_MAGIC,
     NATIVE_MANIFEST_SAMPLE_LIMIT, NATIVE_METADATA_STATE_MAGIC, NATIVE_RECOVERY_MAGIC,
-    NATIVE_REGISTRY_MAGIC, NATIVE_VECTOR_ARTIFACT_MAGIC, STORE_MAGIC, STORE_VERSION_CURRENT,
+    NATIVE_REGISTRY_MAGIC, NATIVE_STORE_PAGE_CAPACITY, NATIVE_VECTOR_ARTIFACT_MAGIC,
+    NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY, STORE_MAGIC, STORE_VERSION_CURRENT,
     STORE_VERSION_V1, STORE_VERSION_V10, STORE_VERSION_V11, STORE_VERSION_V12, STORE_VERSION_V13,
     STORE_VERSION_V14, STORE_VERSION_V2, STORE_VERSION_V3, STORE_VERSION_V4, STORE_VERSION_V5,
     STORE_VERSION_V6, STORE_VERSION_V7, STORE_VERSION_V8, STORE_VERSION_V9,
@@ -450,6 +454,24 @@ pub use scrub::{
 };
 #[cfg(feature = "full")]
 pub use serverless::{
+    choose_serverless_start, decode_serverless_snapshot_head_json,
+    decode_serverless_writer_lease_json, encode_serverless_snapshot_head_json,
+    encode_serverless_writer_lease_json, install_serverless_copy, serverless_incoming_path,
+    serverless_local_crash_point, serverless_local_stamp, serverless_local_state_path,
+    serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,
+    serverless_writer_lease_temp_path, ServerlessBootIndex, ServerlessBootIndexEntry,
+    ServerlessBootPlan, ServerlessCacheEntry, ServerlessCacheEvictionPlan, ServerlessCachePolicy,
+    ServerlessContentHash, ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan,
+    ServerlessGenerationPointer, ServerlessHydratedRange, ServerlessHydrationPlan,
+    ServerlessHydrationRequest, ServerlessLocalCache, ServerlessLocalState, ServerlessManifest,
+    ServerlessManifestEntry, ServerlessPackKind, ServerlessReplacement, ServerlessSecondaryIndex,
+    ServerlessSecondaryIndexEntry, ServerlessSetAside, ServerlessSnapshotHead, ServerlessStart,
+    ServerlessWriterLease, ServerlessWriterLeaseTempFile, SERVERLESS_LOCAL_CRASH_ENV,
+    SERVERLESS_LOCAL_CRASH_POINTS, SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION,
+    SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
+};
+#[cfg(feature = "full")]
+pub use serverless::{
     decode_serverless_generation_manifest_json, decode_serverless_wal_segment,
     encode_serverless_generation_manifest_json, encode_serverless_wal_segment,
     parse_serverless_sha256_hex, parse_serverless_wal_segment_key,
@@ -460,20 +482,6 @@ pub use serverless::{
     ServerlessGenerationFile, ServerlessGenerationFileRole, ServerlessGenerationManifest,
     ServerlessGenerationRef, ServerlessWalEpoch, ServerlessWalSegment, ServerlessWalSegmentHeader,
     SERVERLESS_GENERATION_HEAD_FORMAT_VERSION,
-};
-#[cfg(feature = "full")]
-pub use serverless::{
-    decode_serverless_snapshot_head_json, decode_serverless_writer_lease_json,
-    encode_serverless_snapshot_head_json, encode_serverless_writer_lease_json,
-    serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,
-    serverless_writer_lease_temp_path, ServerlessBootIndex, ServerlessBootIndexEntry,
-    ServerlessBootPlan, ServerlessCacheEntry, ServerlessCacheEvictionPlan, ServerlessCachePolicy,
-    ServerlessContentHash, ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan,
-    ServerlessGenerationPointer, ServerlessHydratedRange, ServerlessHydrationPlan,
-    ServerlessHydrationRequest, ServerlessLocalCache, ServerlessManifest, ServerlessManifestEntry,
-    ServerlessPackKind, ServerlessSecondaryIndex, ServerlessSecondaryIndexEntry,
-    ServerlessSnapshotHead, ServerlessWriterLease, ServerlessWriterLeaseTempFile,
-    SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION, SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
 };
 pub use shm::{
     initialize_shm_file, read_shm_header_from_file, write_shm_header_to_file, ShmHeader,

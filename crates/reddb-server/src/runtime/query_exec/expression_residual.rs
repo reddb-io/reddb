@@ -94,9 +94,12 @@ pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
                 && else_.as_deref().is_none_or(pure_scalar_expr)
         }
         Expr::FunctionCall { name, args, .. } => {
-            PURE_SCALAR_FUNCTIONS
-                .iter()
-                .any(|pure| name.eq_ignore_ascii_case(pure))
+            (name == crate::runtime::rule_columns::FUNCTION
+                || name == crate::runtime::rule_columns::ADMITS
+                || name == crate::runtime::rule_columns::BOTH
+                || PURE_SCALAR_FUNCTIONS
+                    .iter()
+                    .any(|pure| name.eq_ignore_ascii_case(pure)))
                 && args.iter().all(pure_scalar_expr)
         }
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => false,
@@ -176,11 +179,13 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
 
 /// Candidate rows for `lookup`, from the lookups the sorted-index and hash
 /// paths use: a superset of the rows `lookup` admits, or `None` when no index
-/// answers it. Admission failures are authoritative.
+/// answers it. Admission failures are authoritative. `every_row`: the
+/// statement does not stop at a `LIMIT`.
 pub(super) fn candidates(
     lookup: &Filter,
     table: &str,
     store: &IndexStore,
+    every_row: bool,
 ) -> RedDBResult<Option<HashCandidates>> {
     let mut ids = store.paged_btree_lookup_for_query(table, lookup, &[])?.0;
     if ids.is_none() {
@@ -199,6 +204,9 @@ pub(super) fn candidates(
                 ids = (!found.is_empty()).then_some(found);
             }
         }
+    }
+    if ids.is_none() && every_row {
+        ids = store.paged_btree_wide_lookup(table, lookup)?;
     }
     if index_trace_enabled() {
         eprintln!(

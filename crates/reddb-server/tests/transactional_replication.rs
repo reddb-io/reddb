@@ -62,6 +62,71 @@ fn rollback_never_publishes_logical_changes() {
 }
 
 #[test]
+fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+    for runtime in [&primary, &replica] {
+        runtime
+            .execute_query("CREATE VECTOR places DIM 2 METRIC cosine")
+            .expect("schema");
+    }
+    let nearest = |runtime: &RedDBRuntime, point: &str| {
+        let sql = format!("VECTOR SEARCH places SIMILAR TO {point} MODE APPROXIMATE LIMIT 1");
+        let found = runtime.execute_query(&sql).expect("search").result.records;
+        found
+            .first()
+            .and_then(|row| row.get("content"))
+            .map(|name| match name {
+                reddb_types::Value::Text(name) => name.to_string(),
+                other => panic!("{other:?}"),
+            })
+    };
+    let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
+    let mut applied = 0;
+    let mut catch_up = || {
+        let records = logical_records(&primary);
+        for record in &records[applied..] {
+            applier
+                .apply(
+                    replica.db().as_ref(),
+                    record,
+                    reddb_server::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply");
+        }
+        applied = records.len();
+    };
+    let insert = |rows: &str| {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO places VECTOR (embedding, content) VALUES {rows}"
+            ))
+            .expect("insert");
+    };
+    insert("([1, 0], 'east')");
+    catch_up();
+    assert_eq!(nearest(&replica, "[1, 0]").as_deref(), Some("east"));
+
+    insert("([0, 1], 'north')");
+    insert("([-1, 0], 'west'), ([0, -1], 'south')");
+    catch_up();
+    for (point, name) in [
+        ("[1, 0]", "east"),
+        ("[0, 1]", "north"),
+        ("[-1, 0]", "west"),
+        ("[0, -1]", "south"),
+    ] {
+        assert_eq!(nearest(&primary, point).as_deref(), Some(name), "primary");
+        assert_eq!(nearest(&replica, point).as_deref(), Some(name), "replica");
+    }
+}
+
+#[test]
 fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("primary.rdb");
@@ -266,10 +331,17 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
         .execute_query("COMMIT")
         .expect_err("publication fails");
     clear_current_connection_id();
-    assert!(commit_error.to_string().contains("locally durable"));
-    assert!(primary
+    let insert_error = primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
-        .is_err());
+        .expect_err("publication still fails");
+    // B-571: the client learns that both writes are stored. The cause, which
+    // can name files, stays in the server's log.
+    for (error, lsn) in [(commit_error, schema + 1), (insert_error, schema + 2)] {
+        assert_eq!(
+            reddb_server::api::client_facing_message(&error),
+            format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
+        );
+    }
     assert_eq!(
         primary
             .execute_query("SELECT * FROM durable_rows")
@@ -317,6 +389,75 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen");
     assert_eq!(logical_records(&reopened).len(), 3);
+}
+
+#[test]
+fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
+    use reddb_server::replication::cdc::ChangeOperation;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("primary.rdb");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    let run = |sql: &str| {
+        primary
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 2";
+    run("CREATE QUEUE jobs WORK MAX_ATTEMPTS 1");
+    run("QUEUE GROUP CREATE jobs workers");
+    run("QUEUE PUSH jobs BATCH ('one', 'two', 'three')");
+    let before = primary.primary_logical_head_lsn();
+    let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
+    primary
+        .primary_replication()
+        .expect("primary replication")
+        .logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
+    let saved = directory.path().join("saved.spool");
+    std::fs::rename(&spool, &saved).expect("retain original spool");
+    std::fs::create_dir(&spool).expect("make spool append fail");
+
+    // The delivery counts as an attempt, so the consumer must get the messages.
+    let delivered = run(read).result.records;
+    assert_eq!(delivered.len(), 2);
+    let mut acknowledged = Vec::new();
+    for record in &delivered {
+        let id = record
+            .get("message_id")
+            .and_then(|value| value.as_text())
+            .expect("message id");
+        run(&format!("QUEUE ACK jobs GROUP workers '{id}'"));
+        acknowledged.push(id.parse::<u64>().expect("numeric message id"));
+    }
+    let push_error = primary
+        .execute_query("QUEUE PUSH jobs BATCH ('four', 'five', 'six')")
+        .expect_err("publication fails");
+    assert!(matches!(
+        push_error,
+        reddb_server::RedDBError::CommitUncertain { .. }
+    ));
+
+    std::fs::remove_dir(&spool).expect("remove injected failure");
+    std::fs::rename(&saved, &spool).expect("restore original spool");
+    run("QUEUE PUSH jobs 'seven'");
+    let records: Vec<_> = logical_records(&primary)
+        .into_iter()
+        .filter(|record| record.lsn > before && record.collection == "jobs")
+        .collect();
+    let ids = |operation| {
+        records
+            .iter()
+            .filter(|record| record.operation == operation)
+            .map(|record| record.entity_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(ChangeOperation::Delete), acknowledged);
+    assert_eq!(ids(ChangeOperation::Insert).len(), 4);
 }
 
 #[test]

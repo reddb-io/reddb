@@ -17,7 +17,7 @@ use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
     pub(super) changes: Vec<(EntityId, u64)>,
-    pub(super) pre_images: HashMap<u64, crate::json::Value>,
+    pub(super) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
     // Event snapshots and rollback images share admission until both owners end.
     _reservations: Vec<std::rc::Rc<super::memory_admission::OwnedMemoryReservation>>,
@@ -307,7 +307,7 @@ impl RedDBRuntime {
                     ) as u64;
                 reservations.admit_growth(bytes, "delete")?;
                 if capture_pre_images {
-                    pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
+                    pre_images.insert(entity.id.raw(), entity.clone());
                 }
                 if published {
                     let fields = entity_row_fields_snapshot(&entity);
@@ -325,7 +325,7 @@ impl RedDBRuntime {
                         crate::storage::unified::memory_size::entity_bytes(&entity) as u64,
                         "delete event",
                     )?;
-                    pre_images.insert(entity.id.raw(), super::mutation::entity_row_json(&entity));
+                    pre_images.insert(entity.id.raw(), entity.clone());
                 }
                 let fields = entity_row_fields_snapshot(&entity);
                 if published {

@@ -81,6 +81,49 @@ fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
         || path.ends_with("/query")
 }
 
+/// Route families and routes that answer without waiting for the replicas that the
+/// commit policy asks for. Every other route that is not a GET waits, so a new one
+/// that writes needs no mark.
+const ANSWERS_WITHOUT_REPLICAS: &[&str] = &[
+    // They change no data that replicas receive.
+    "cache.",
+    "geo.",
+    "ai.ask",
+    "ai.credentials",
+    "ai.models.",
+    "collections.verify_chain",
+    "collections.clear_integrity_flag",
+    "collections.trees.validate",
+    "collections.similar",
+    "kv.dynamic.kv", // only `watch`; writes go to `/kvs/`
+    "collections.ivf.search",
+    "vectors.cluster",
+    "indexes.action",
+    "serverless.",
+    "physical.",
+    // They wait in their own code.
+    "collections.rest",
+    "prometheus.",
+    "query.",
+    "streams.",
+    // They do not write to a collection, or are commands for the whole server.
+    "collections.drop",
+    "config.",
+    "graph.",
+    "auth.",
+    "admin.",
+    "mcp.",
+    "ops.replication.",
+    "ops.backup.",
+];
+
+fn follows_commit_policy(spec: &route_catalog::RouteSpec, method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS")
+        && !ANSWERS_WITHOUT_REPLICAS
+            .iter()
+            .any(|name| spec.id == *name || (name.ends_with('.') && spec.id.starts_with(name)))
+}
+
 fn streaming_query_body_sql(body: &[u8]) -> Option<String> {
     let parsed: crate::serde_json::Value = crate::serde_json::from_slice(body).ok()?;
     parsed
@@ -647,7 +690,24 @@ impl RedDBServer {
         &self,
         request: &route_catalog::RouteRequest<'_>,
     ) -> Option<HttpResponse> {
-        (request.matched.spec.handler?)(self, request)
+        let handler = request.matched.spec.handler?;
+        if !follows_commit_policy(request.matched.spec, request.method) {
+            return handler(self, request);
+        }
+        self.runtime
+            .write_under_commit_policy(
+                || handler(self, request),
+                |response| {
+                    response
+                        .as_ref()
+                        .is_some_and(|response| response.status < 400)
+                },
+            )
+            .unwrap_or_else(|error| {
+                let (status, message) = map_runtime_error(&error);
+                let code = crate::server::handlers_query::ndjson_error_code(&error);
+                Some(json_error_code(status, code, message))
+            })
     }
 
     /// Routing 3/3 (#1643) — `/config/{key.path}` GET/PUT/DELETE. Re-runs the
@@ -898,7 +958,9 @@ impl RedDBServer {
         let mut platform_admin_required = false;
         let mut bearer_required = false;
         let mut beyond_a_tenant = false;
+        let mut graph_work = None;
         if let Some(matched) = Self::discovered_route(method, path) {
+            graph_work = route_catalog::changes_graph_work(matched.spec).then_some(matched.spec);
             if matches!(
                 matched.spec.auth,
                 route_catalog::RouteAuth::Public | route_catalog::RouteAuth::OptionalUser
@@ -907,12 +969,13 @@ impl RedDBServer {
                     self, headers,
                 ));
             }
+            beyond_a_tenant =
+                method != "GET" && route_catalog::reaches_beyond_a_tenant(matched.spec.id);
             // Repair, retention, backups and the like work on the files of the
             // server, with the rows of every tenant.
-            beyond_a_tenant = method != "GET"
-                && (matched.spec.id.starts_with("physical.")
-                    || matched.spec.id == "ops.backup.trigger");
             if beyond_a_tenant
+                && (matched.spec.id.starts_with("physical.")
+                    || matched.spec.id == "ops.backup.trigger")
                 || matches!(
                     matched.spec.auth,
                     route_catalog::RouteAuth::OpsCapability(_)
@@ -1059,6 +1122,13 @@ impl RedDBServer {
                             403,
                             "this reaches beyond one tenant; only a user without a tenant can do it",
                         ))
+                    } else if let Some(command) =
+                        graph_work.filter(|command| !self.may_run_command(&caller, command))
+                    {
+                        Err(json_error(
+                            403,
+                            format!("command {} denied by policy", command.id),
+                        ))
                     } else {
                         Ok(Some(caller))
                     }
@@ -1078,6 +1148,40 @@ impl RedDBServer {
                 }
             }
         }
+    }
+
+    /// The same question that gRPC asks before a command that writes.
+    fn may_run_command(
+        &self,
+        caller: &crate::server::handlers_auth::AuthCaller,
+        command: &route_catalog::CommandSpec,
+    ) -> bool {
+        let Some(auth_store) = self.auth_store.as_deref() else {
+            return true;
+        };
+        let tenant = caller.id.tenant.clone();
+        let mut resource = crate::auth::policies::ResourceRef::new(
+            "command",
+            format!("{}:{}", command.audience.as_str(), command.id),
+        );
+        if let Some(tenant) = &tenant {
+            resource = resource.with_tenant(tenant.clone());
+        }
+        let context = crate::auth::policies::EvalContext {
+            principal_tenant: tenant.clone(),
+            current_tenant: tenant,
+            now_ms: crate::auth::now_ms(),
+            principal_is_admin_role: caller.role.can_admin(),
+            principal_is_platform_scoped: caller.id.tenant.is_none(),
+            ..Default::default()
+        };
+        auth_store.check_policy_authz_with_role(
+            &caller.id,
+            "write",
+            &resource,
+            &context,
+            caller.role,
+        )
     }
 }
 
@@ -1929,6 +2033,159 @@ mod tests {
     }
 
     #[test]
+    fn graph_work_needs_its_right_and_never_changes_the_health() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+            directory.path().join("graph-work.rdb"),
+        ))
+        .expect("runtime");
+        runtime.execute_query("CREATE GRAPH g").expect("graph");
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let key = |name: &str, action: &str, resource: &str| {
+            auth.create_user(name, "pw", Role::Write).expect("user");
+            auth.put_policy(
+                Policy::from_json_str(&format!(
+                    r#"{{"id":"{name}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["{resource}"]}}]}}"#
+                ))
+                .expect("policy"),
+            )
+            .expect("save policy");
+            auth.attach_policy(PrincipalRef::User(UserId::platform(name)), name)
+                .expect("attach");
+            auth.create_api_key(name, "key", Role::Write)
+                .expect("key")
+                .key
+        };
+        let narrow = key("narrow", "select", "table:seen");
+        let jobs = key("jobs", "write", "command:client:graph.*");
+        let server = RedDBServer::new(runtime.clone()).with_auth(std::sync::Arc::clone(&auth));
+        let job = r#"{"kind":"graph.components"}"#;
+        let work = [
+            (
+                "/graph/projections",
+                r#"{"name":"p","source":"g","edge_labels":["knows"]}"#,
+            ),
+            ("/graph/projections/p/materialize", ""),
+            ("/graph/projections/p/materializing", ""),
+            ("/graph/projections/p/stale", ""),
+            ("/graph/projections/p/fail", ""),
+            ("/graph/jobs", job),
+            ("/graph/jobs/queue", job),
+            ("/graph/jobs/start", job),
+            ("/graph/jobs/complete", job),
+            ("/graph/jobs/stale", job),
+            ("/v1/graph/jobs/fail", job),
+            ("/graph/jobs/fail", job),
+        ];
+        for (path, body) in work {
+            let denied = b108_http(&server, Some(&narrow), "POST", path, body);
+            assert_eq!(denied.0, 403, "{path}: {denied:?}");
+        }
+        for (path, body) in work {
+            let done = b108_http(&server, Some(&jobs), "POST", path, body);
+            assert_eq!(done.0, 200, "{path}: {done:?}");
+            for probe in ["/health", "/ready", "/ready/query"] {
+                let answer = b108_http(&server, None, "GET", probe, "");
+                assert_eq!(answer.0, 200, "{path}, {probe}: {answer:?}");
+            }
+        }
+        let report = server.native_use_cases().health();
+        assert!(report.is_healthy());
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.component == "catalog_analytics_job_readiness"));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.component == "catalog_graph_projection_readiness"));
+    }
+
+    #[test]
+    fn a_marked_index_never_changes_the_health_or_the_rows() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = crate::api::RedDBOptions::persistent(directory.path().join("indexes.rdb"));
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        run("CREATE TABLE hollow (id INT)");
+        for name in ["marked", "twin"] {
+            run(&format!("CREATE TABLE {name} (id INT, grp INT)"));
+            for id in 0..40 {
+                run(&format!(
+                    "INSERT INTO {name} (id, grp) VALUES ({id}, {})",
+                    id % 5
+                ));
+            }
+        }
+        run("CREATE INDEX by_group ON marked (grp)");
+        let server = RedDBServer::new(runtime.clone());
+        let post = |path: &str| {
+            let answer = b108_http(&server, None, "POST", path, "{}");
+            assert_eq!(answer.0, 200, "{path}: {answer:?}");
+        };
+        let healthy = |step: &str, warned: bool| {
+            for probe in ["/health", "/ready", "/ready/query"] {
+                let answer = b108_http(&server, None, "GET", probe, "");
+                let report = server.native_use_cases().health();
+                assert_eq!(answer.0, 200, "{step}, {probe}: {answer:?}, {report:?}");
+            }
+            let report = server.native_use_cases().health();
+            let mut warnings = report.warnings.iter();
+            let found = warnings.any(|warning| warning.component == "catalog_indexes");
+            assert!(
+                report.issues.is_empty() && found == warned,
+                "{step}: {report:?}, indexes: {:?}",
+                runtime.catalog().index_statuses
+            );
+        };
+        post("/checkpoint");
+        healthy("a checkpoint", false);
+        post("/indexes/rebuild");
+        healthy("a rebuild with an empty table", true);
+
+        let names: Vec<String> = runtime
+            .catalog()
+            .index_statuses
+            .into_iter()
+            .filter(|index| index.collection.as_deref() == Some("marked"))
+            .map(|index| index.name)
+            .collect();
+        assert!(!names.is_empty());
+        for (step, mark) in ["fail", "stale"].into_iter().enumerate() {
+            for name in &names {
+                post(&format!("/indexes/{name}/{mark}"));
+            }
+            healthy(mark, true);
+            for name in ["marked", "twin"] {
+                let id = 100 + step;
+                run(&format!("INSERT INTO {name} (id, grp) VALUES ({id}, 3)"));
+                run(&format!(
+                    "UPDATE {name} SET grp = 3 WHERE id = {}",
+                    10 * (step + 1)
+                ));
+                run(&format!("DELETE FROM {name} WHERE id = {}", 3 + 5 * step));
+            }
+            let read = |name: &str| {
+                let result = run(&format!("SELECT id FROM {name} WHERE grp = 3 ORDER BY id"));
+                let rows = result.result.records.iter();
+                rows.map(|row| row.get("id").cloned()).collect::<Vec<_>>()
+            };
+            assert_eq!(read("marked"), read("twin"), "{mark}");
+            assert_eq!(read("marked").len(), 9 + step, "{mark}");
+        }
+    }
+
+    #[test]
     fn b112_iam_rls_masking_and_auth_disabled_search_controls() {
         use crate::auth::policies::Policy;
         use crate::auth::store::PrincipalRef;
@@ -2407,7 +2664,12 @@ mod tests {
         for key in &sensitive[..7] {
             let path = format!("/config/{key}");
             let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
-            assert_eq!(response.0, 200, "PUT {path} as admin: {response:?}");
+            // Only an option of the server can require a login.
+            let status = match *key {
+                "auth.require_auth" => 400,
+                _ => 200,
+            };
+            assert_eq!(response.0, status, "PUT {path} as admin: {response:?}");
         }
         let import = r#"{"config":{"backup":{"destination":"s3://ok"}}}"#;
         assert_eq!(call("POST", "/config", import, &boss).0, 200);
@@ -4345,6 +4607,121 @@ mod tests {
     }
 
     #[test]
+    fn an_admin_token_file_keeps_its_routes_closed() {
+        const CASE: &str = "REDDB_TEST_ADMIN_TOKEN_CASE";
+        const FILE: &str = "RED_ADMIN_TOKEN_FILE";
+        let status = |server: &RedDBServer, method: &str, path: &str, token: Option<&str>| {
+            let mut request = request_with(method, path, br#"{"enabled":false}"#.to_vec());
+            request
+                .headers
+                .insert("content-type".to_string(), "application/json".to_string());
+            if let Some(token) = token {
+                request
+                    .headers
+                    .insert("authorization".to_string(), format!("Bearer {token}"));
+            }
+            server.route(request).status
+        };
+        if let Ok(case) = std::env::var(CASE) {
+            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let server = RedDBServer::new(runtime);
+            let open = |token: Option<&str>| {
+                let answers = [
+                    status(&server, "POST", "/admin/readonly", token),
+                    status(&server, "GET", "/metrics", token),
+                ];
+                assert_eq!(answers[0] == 401, answers[1] == 401, "{case}: {answers:?}");
+                answers[0] != 401
+            };
+            if case == "unset" || case.starts_with("no value") {
+                assert!(open(None));
+                let setting = match case.as_str() {
+                    "unset" => None,
+                    "no value" => Some("RED_ADMIN_TOKEN"),
+                    _ => Some(FILE),
+                };
+                assert_eq!(crate::utils::empty_admin_token_setting(), setting);
+                return;
+            }
+            assert_eq!(crate::utils::empty_admin_token_setting(), None, "{case}");
+            if !case.starts_with("never") {
+                assert!(!open(None), "{case}");
+                assert!(open(Some("first")), "{case}");
+                let path = std::env::var(FILE).expect("path");
+                match case.as_str() {
+                    "deleted" => std::fs::remove_file(&path).expect("delete"),
+                    "emptied" => std::fs::write(&path, "\n").expect("empty"),
+                    _ => std::fs::write(&path, "second\n").expect("change"),
+                }
+            }
+            for token in [None, Some(""), Some("wrong")] {
+                assert!(!open(token), "{case}: {token:?}");
+            }
+            assert_eq!(
+                open(Some("first")),
+                matches!(case.as_str(), "deleted" | "emptied"),
+                "{case}"
+            );
+            assert_eq!(open(Some("second")), case == "changed", "{case}");
+            return;
+        }
+
+        // Each case in its own process: the environment belongs to all tests.
+        let directory = tempfile::tempdir().expect("directory");
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test = format!("{module}::an_admin_token_file_keeps_its_routes_closed");
+        for case in [
+            "deleted",
+            "emptied",
+            "changed",
+            "never",
+            "never a text",
+            "never a path",
+            "no value",
+            "no value for the path",
+            "unset",
+        ] {
+            let path = directory.path().join(case);
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args(["--exact", &test])
+                .env(CASE, case)
+                .env_remove("RED_ADMIN_TOKEN")
+                .env_remove(FILE);
+            let not_text = crate::utils::env_secret::tests::not_text();
+            match case {
+                "unset" => {}
+                "no value" => {
+                    command.env("RED_ADMIN_TOKEN", " ");
+                }
+                "no value for the path" => {
+                    command.env(FILE, "");
+                }
+                "never a text" => {
+                    command.env("RED_ADMIN_TOKEN", not_text);
+                }
+                "never a path" => {
+                    command.env(FILE, not_text);
+                }
+                _ => {
+                    command.env(FILE, &path);
+                }
+            }
+            if ["deleted", "emptied", "changed"].contains(&case) {
+                std::fs::write(&path, "first\n").expect("token");
+            }
+            let output = command.output().expect("run the case");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{case}: {text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn metrics_route_dispatches_from_catalog() {
         // Exercise the route without the operator token set by other tests.
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -4719,6 +5096,287 @@ mod tests {
     fn fresh_server() -> RedDBServer {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         RedDBServer::new(runtime)
+    }
+
+    /// A new route that writes makes this test fail until it has a request here or
+    /// a place in `ANSWERS_WITHOUT_REPLICAS`.
+    #[test]
+    fn every_writing_route_waits_for_the_commit_policy() {
+        // No replica is connected, so every write that waits ends with 504.
+        if crate::ran_with_test_env(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
+        ]) {
+            return;
+        }
+        // They call an AI provider before they write.
+        const NOT_RUN: &[&str] = &["ai.embeddings", "ai.prompt"];
+        let dir = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        for statement in [
+            "CREATE TABLE t (id INTEGER, name TEXT, total INTEGER)",
+            "INSERT INTO t (id, name, total) VALUES (1, 'a', 0)",
+            "INSERT INTO t (id, name, total) VALUES (2, 'b', 0)",
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"a":0})"#,
+            "CREATE GRAPH people",
+            "INSERT INTO people NODE (label, name) VALUES ('person', 'a')",
+            "INSERT INTO people NODE (label, name) VALUES ('person', 'b')",
+            "CREATE VECTOR vecs DIM 2 METRIC cosine",
+            "CREATE KV pairs",
+            "CREATE CONFIG settings",
+            "CREATE GRAPH forest",
+            "CREATE TREE org IN forest ROOT LABEL company MAX_CHILDREN 4",
+            "CREATE TREE old IN forest ROOT LABEL company MAX_CHILDREN 4",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        let ids = |collection: &str| -> Vec<u64> {
+            let page = runtime.scan_collection(collection, None, 10).expect("scan");
+            page.items.iter().map(|entity| entity.id.raw()).collect()
+        };
+        let (rows, people) = (ids("t"), ids("people"));
+        let (document, root) = (ids("docs")[0], ids("forest")[0]);
+        let (row, other) = (rows[0], rows[1]);
+        let edge = format!(
+            r#"{{"label":"knows","from":{},"to":{}}}"#,
+            people[0], people[1]
+        );
+        let amount = format!(r#"{{"id":{row},"value":1}}"#);
+        let child = format!(r#"{{"parent_id":{root},"node":{{"label":"team"}}}}"#);
+        let fields = r#"{"fields":{"id":3,"name":"c","total":0}}"#.to_string();
+        let text = str::to_string;
+
+        let server = RedDBServer::new(runtime.clone());
+        let send = |method: &str, path: &str, body: String| {
+            let response = server.route(request_with(method, path, body.into_bytes()));
+            let body = String::from_utf8_lossy(&response.body).into_owned();
+            (response.status, body)
+        };
+        let mut waiting: std::collections::BTreeSet<&str> = routes::discovered_route_catalog()
+            .routes()
+            .filter(|spec| spec.handler.is_some())
+            .filter(|spec| follows_commit_policy(spec, spec.method.as_str()))
+            .map(|spec| spec.id)
+            .filter(|id| !NOT_RUN.contains(id))
+            .collect();
+        for (id, method, path, body) in [
+            (
+                "collections.create",
+                "POST",
+                text("/collections"),
+                text(r#"{"name":"new"}"#),
+            ),
+            (
+                "collections.rows.create",
+                "POST",
+                text("/collections/t/rows"),
+                fields.clone(),
+            ),
+            (
+                "collections.bulk.rows",
+                "POST",
+                text("/collections/t/bulk/rows"),
+                format!(r#"{{"items":[{fields}]}}"#),
+            ),
+            (
+                "collections.batch.insert",
+                "POST",
+                text("/collections/t/batch"),
+                format!("[{fields}]"),
+            ),
+            (
+                "collections.entities.patch",
+                "PATCH",
+                format!("/collections/t/entities/{row}"),
+                text(r#"{"fields":{"name":"x"}}"#),
+            ),
+            (
+                "collections.entities.put",
+                "PUT",
+                format!("/collections/docs/entities/{document}"),
+                text(r#"{"body":{"a":3}}"#),
+            ),
+            (
+                "collections.entities.delete",
+                "DELETE",
+                format!("/collections/t/entities/{other}"),
+                text(""),
+            ),
+            (
+                "collections.documents.create",
+                "POST",
+                text("/collections/docs/documents"),
+                text(r#"{"body":{"a":1}}"#),
+            ),
+            (
+                "collections.bulk.documents",
+                "POST",
+                text("/collections/docs/bulk/documents"),
+                text(r#"{"items":[{"body":{"a":2}}]}"#),
+            ),
+            (
+                "collections.nodes.create",
+                "POST",
+                text("/collections/people/nodes"),
+                text(r#"{"label":"person"}"#),
+            ),
+            (
+                "collections.bulk.nodes",
+                "POST",
+                text("/collections/people/bulk/nodes"),
+                text(r#"{"items":[{"label":"person"}]}"#),
+            ),
+            (
+                "collections.edges.create",
+                "POST",
+                text("/collections/people/edges"),
+                edge.clone(),
+            ),
+            (
+                "collections.bulk.edges",
+                "POST",
+                text("/collections/people/bulk/edges"),
+                format!(r#"{{"items":[{edge}]}}"#),
+            ),
+            (
+                "collections.vectors.create",
+                "POST",
+                text("/collections/vecs/vectors"),
+                text(r#"{"dense":[1.0,0.0]}"#),
+            ),
+            (
+                "collections.bulk.vectors",
+                "POST",
+                text("/collections/vecs/bulk/vectors"),
+                text(r#"{"items":[{"dense":[0.0,1.0]}]}"#),
+            ),
+            (
+                "collections.trees.create",
+                "POST",
+                text("/collections/forest/trees"),
+                text(r#"{"name":"new","root":{"label":"r"},"default_max_children":2}"#),
+            ),
+            (
+                "collections.trees.nodes.insert",
+                "POST",
+                text("/collections/forest/trees/org/nodes"),
+                child.clone(),
+            ),
+            (
+                "collections.trees.rebalance",
+                "POST",
+                text("/collections/forest/trees/org/rebalance"),
+                text(""),
+            ),
+            (
+                "collections.trees.drop",
+                "DELETE",
+                text("/collections/forest/trees/old"),
+                text(""),
+            ),
+            (
+                "ops.ec.add",
+                "POST",
+                text("/ec/t/total/add"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.sub",
+                "POST",
+                text("/ec/t/total/sub"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.set",
+                "POST",
+                text("/ec/t/total/set"),
+                amount.clone(),
+            ),
+            (
+                "ops.ec.consolidate",
+                "POST",
+                text("/ec/t/total/consolidate"),
+                text(""),
+            ),
+            (
+                "keyed.v1.kv",
+                "PUT",
+                text("/v1/kv/pairs/a"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "keyed.v1.config",
+                "PUT",
+                text("/v1/config/settings/a"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "kv.dynamic.kvs",
+                "PUT",
+                text("/collections/pairs/kvs/b"),
+                text(r#"{"value":1}"#),
+            ),
+            (
+                "logs.dynamic",
+                "POST",
+                text("/logs/events/append"),
+                text(r#"{"note":"n"}"#),
+            ),
+        ] {
+            assert!(waiting.remove(id), "{id} is no route that waits");
+            let (status, body) = send(method, &path, body);
+            assert_eq!(status, 504, "{id}: {body}");
+            assert!(
+                body.contains("commit_uncertain") && body.contains("is stored on this server"),
+                "{id}: {body}"
+            );
+        }
+        // Two more need the node that was made above, and the vault needs a key.
+        // They go through the same place as the others.
+        for id in [
+            "collections.trees.move",
+            "collections.trees.nodes.delete",
+            "keyed.v1.vault",
+        ] {
+            assert!(waiting.remove(id), "{id} is no route that waits");
+        }
+        assert!(
+            waiting.is_empty(),
+            "write a request for these routes: {waiting:?}"
+        );
+
+        // Everything above is stored.
+        let page = runtime.scan_collection("t", None, 100).expect("scan");
+        assert_eq!(page.items.len(), 4);
+        // A write that failed answers with its own error, and a read does not wait.
+        let (status, body) = send("POST", "/collections/t/rows", text("[]"));
+        assert!((400..500).contains(&status), "{status} {body}");
+        let (status, body) = send("GET", "/collections/t/scan", String::new());
+        assert_eq!(status, 200, "{body}");
+        for name in ANSWERS_WITHOUT_REPLICAS {
+            assert!(
+                routes::discovered_route_catalog()
+                    .routes()
+                    .any(|spec| spec.id == *name || spec.id.starts_with(name)),
+                "no route has the name {name}"
+            );
+        }
+
+        // The rows of an input stream and the statements of an output stream too.
+        let input = concat!(
+            "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n",
+            "{\"row\":{\"id\":9,\"name\":\"i\"}}\n"
+        );
+        let answer = dispatch_input_stream(&server, input);
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("commit_uncertain"), "{answer}");
     }
 
     #[test]
@@ -5722,6 +6380,25 @@ mod tests {
         );
         assert!(text.contains("\"limit\":1"), "limit missing: {text}");
         assert!(text.contains("\"current\":1"), "current missing: {text}");
+    }
+
+    #[test]
+    fn only_the_token_names_the_caller() {
+        let named = |extra: &[(&str, &str)]| {
+            super::super::routing::principal_for(
+                &extra
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            )
+        };
+        let token = ("authorization", "Bearer a-token");
+        assert_eq!(
+            named(&[token, ("x-reddb-replica-id", "1")]),
+            named(&[token])
+        );
+        assert_ne!(named(&[("authorization", "Bearer other")]), named(&[token]));
+        assert_eq!(named(&[("x-reddb-replica-id", "1")]), "anon");
     }
 
     #[test]
@@ -7348,29 +8025,16 @@ pub(crate) fn wants_ndjson_response(headers: &BTreeMap<String, String>) -> bool 
 /// PLAN.md Phase 4.4 — derive a stable principal label from a
 /// request's headers. Bearer tokens are hashed (sha256 prefix) so
 /// the metrics label never leaks the raw token. Unauthenticated
-/// requests share the `anon` bucket; replica RPCs that pass a
-/// `x-reddb-replica-id` header get their own `replica:<id>` bucket.
+/// requests share the `anon` bucket. No other header counts, because the caller
+/// can choose it.
 pub(crate) fn principal_for(headers: &BTreeMap<String, String>) -> String {
-    // `x-reddb-replica-id` is attacker-controlled and used to be consulted
-    // first, so rotating it per request defeated both the QPS bucket and the
-    // per-principal in-flight cap while growing the bucket map without
-    // bound. It now only labels a bucket for a caller that already presented
-    // a bearer, and the bearer still decides the identity — a replica gets
-    // its own bucket, an anonymous client cannot mint one.
-    let replica = headers
-        .get("x-reddb-replica-id")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty());
     if let Some(auth) = headers.get("authorization") {
         if let Some(token) = auth.strip_prefix("Bearer ") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
                 let digest = crate::crypto::sha256(trimmed.as_bytes());
                 let bearer = crate::utils::to_hex_prefix(&digest, 8);
-                return match replica {
-                    Some(replica) => format!("replica:{bearer}:{replica}"),
-                    None => format!("bearer:{bearer}"),
-                };
+                return format!("bearer:{bearer}");
             }
         }
     }
@@ -7485,9 +8149,6 @@ pub(crate) fn principal_inflight_refusal_response(
     response
 }
 
-/// PLAN.md Phase 6.1 — read the operator admin token. Honors
-/// `RED_ADMIN_TOKEN` and the `RED_ADMIN_TOKEN_FILE` companion via
-/// the shared `crate::utils::env_with_file_fallback` helper.
 /// The collection a request addresses on the generic collection surfaces:
 /// the route's `:collection` parameter, or the segment after
 /// `collections/`, `kv/` or `rest/v1/` (wildcard routes).
@@ -7547,6 +8208,8 @@ fn red_config_collection_guard(method: &str, path: &str, reader: bool) -> Option
     ))
 }
 
+/// The operator's token: `RED_ADMIN_TOKEN`, or the contents of
+/// `RED_ADMIN_TOKEN_FILE`. `None` only when neither is set.
 pub(crate) fn read_admin_token() -> Option<String> {
-    crate::utils::env_with_file_fallback("RED_ADMIN_TOKEN")
+    crate::utils::guarding_secret("RED_ADMIN_TOKEN")
 }

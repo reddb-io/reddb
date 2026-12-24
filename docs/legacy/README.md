@@ -89,9 +89,9 @@ that data lives.
 |:------|:---------|:--------------|
 | Tables & Rows | Structured records, typed columns | `SELECT * FROM users WHERE active = true` |
 | Documents | Schema-free payloads, nested fields | `SELECT * FROM logs WHERE payload.level = 'error'` |
-| Key-Value | Config, sessions, feature flags | `GET config/max_retries` |
-| Graphs | Relationships, traversals, analytics | `GRAPH SHORTEST_PATH FROM 'A' TO 'Z' IN network` |
-| Vectors | Embeddings, semantic search, RAG | `SEARCH SIMILAR [0.12, 0.91, 0.44] IN embeddings K 5` |
+| Key-Value | Config, sessions, feature flags | `KV GET config.max_retries` |
+| Graphs | Relationships, traversals, analytics | `GRAPH SHORTEST_PATH FROM 'A' TO 'Z'` |
+| Vectors | Embeddings, semantic search, RAG | `SEARCH SIMILAR [0.12, 0.91, 0.44] COLLECTION embeddings LIMIT 5` |
 | Time-Series | Metrics, telemetry, bucketed aggregations | `SELECT avg(value) FROM cpu_metrics GROUP BY time_bucket(5m)` |
 | Queues | Jobs, retries, consumer groups, DLQ | `QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5` |
 
@@ -177,11 +177,11 @@ FILTER DELETE sessions 'sess_abc'
 
 ## Advanced indexes
 
-Hash, Bitmap, H3, and Bloom filter -- the optimizer picks the right one:
+Choose the index for your query. See [Make Queries Fast](./query/make-queries-fast.md):
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH       -- O(1) exact match
-CREATE INDEX idx_status ON orders (status) USING BITMAP   -- instant COUNT/GROUP BY
+CREATE INDEX idx_created ON orders (created_at)           -- ranges
 CREATE INDEX idx_loc ON sites (location) USING H3         -- geo queries
 
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location
@@ -191,7 +191,7 @@ SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
 ## JSON inline (no quotes needed)
 
 ```sql
-INSERT INTO logs (data) VALUES ({level: 'info', msg: 'deploy complete', meta: {env: 'prod'}})
+INSERT INTO logs ("data") VALUES ({level: 'info', msg: 'deploy complete', meta: {env: 'prod'}})
 QUEUE PUSH tasks {job: 'email', to: 'alice@co.com', template: 'welcome'}
 ```
 
@@ -248,7 +248,7 @@ curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | ba
 Pin a version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v0.1.2
+curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v1.62.25
 ```
 
 ### npx

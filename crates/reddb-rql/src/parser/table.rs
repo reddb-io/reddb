@@ -1766,7 +1766,7 @@ fn render_group_by_expr(expr: &Expr) -> Option<String> {
 fn render_group_by_function_arg(arg: &Projection) -> Option<String> {
     match arg {
         Projection::Column(col) => Some(
-            col.strip_prefix("LIT:")
+            crate::projection_literal::literal_text(col)
                 .map(str::to_string)
                 .unwrap_or_else(|| col.clone()),
         ),

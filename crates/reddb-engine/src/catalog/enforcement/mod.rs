@@ -1,5 +1,8 @@
 //! Canonical contract admission. Hosts retain locking, MVCC and durable publication.
-use super::schema::{has_contract_expressions, resolved_contract_columns, ResolvedColumnRule};
+use super::schema::{
+    declared_vector_dimension, has_contract_expressions, resolved_contract_columns,
+    ResolvedColumnRule,
+};
 use super::CollectionContract;
 use crate::storage::metadata::MetadataValue;
 use reddb_types::coerce::coerce as coerce_schema_value;
@@ -54,6 +57,7 @@ pub struct RowUpdateColumnRule {
     pub data_type_name: String,
     pub not_null: bool,
     pub enum_variants: Vec<String>,
+    pub vector_dimension: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +150,25 @@ impl<'a> CollectionContractEnforcer<'a> {
             "vector dimension mismatch for collection '{}': expected {expected_dimension}, got {actual_dimension}",
             self.contract.name
         )))
+    }
+
+    /// Refuse a vector that an `UPDATE` assigns to a `VECTOR(n)` column of
+    /// another length. [`Self::normalize_update_at`] can't do it: it doesn't
+    /// know which columns the statement assigns.
+    pub fn ensure_assigned_vector(&self, column: &str, value: &Value) -> ContractResult<()> {
+        if !matches!(
+            value,
+            Value::Vector(_) | Value::Array(_) | Value::Text(_) | Value::Json(_)
+        ) {
+            return Ok(());
+        }
+        match resolved_contract_columns(self.contract)?
+            .iter()
+            .find(|rule| rule.name == column && rule.vector_dimension.is_some())
+        {
+            Some(rule) => normalize_new_value(&self.contract.name, rule, value.clone()).map(drop),
+            None => Ok(()),
+        }
     }
 
     pub fn normalize_update_at(
@@ -347,6 +370,15 @@ impl<'a> InsertNormalizer<'a> {
         }))
     }
 
+    /// Accept a vector of another length than its `VECTOR(n)`. This is for a
+    /// restore, which brings rows back as they were.
+    pub fn keep_vector_lengths(mut self) -> Self {
+        for column in &mut self.resolved_columns {
+            column.vector_dimension = None;
+        }
+        self
+    }
+
     /// Fast columnar in-place normalization for uniform batches (e.g. PGWire
     /// `COPY ... FROM STDIN`). Returns `Ok(true)` when the schema matches
     /// declared columns 1:1 with no managed timestamps, generated columns, or
@@ -375,7 +407,7 @@ impl<'a> InsertNormalizer<'a> {
             }
             for (slot, column) in row.iter_mut().zip(&self.resolved_columns) {
                 let raw = std::mem::replace(slot, Value::Null);
-                *slot = normalize_contract_value(self.collection, column, raw)?;
+                *slot = normalize_new_value(self.collection, column, raw)?;
             }
         }
         Ok(true)
@@ -409,7 +441,7 @@ impl<'a> InsertNormalizer<'a> {
         {
             for ((_, slot), column) in fields.iter_mut().zip(&self.resolved_columns) {
                 let raw = std::mem::replace(slot, Value::Null);
-                *slot = normalize_contract_value(self.collection, column, raw)?;
+                *slot = normalize_new_value(self.collection, column, raw)?;
             }
             expressions::apply_contract_expressions(
                 self.contract,
@@ -458,7 +490,7 @@ impl<'a> InsertNormalizer<'a> {
                 Some(value) => {
                     normalized.push((
                         column.name.clone(),
-                        normalize_contract_value(self.collection, column, value)?,
+                        normalize_new_value(self.collection, column, value)?,
                     ));
                 }
                 None => {
@@ -610,10 +642,13 @@ pub fn normalize_row_fields_for_contract_with_default_time(
                         _ => {}
                     }
                 }
-                normalized.push((
-                    column.name.clone(),
-                    normalize_contract_value(collection, column, value)?,
-                ));
+                let value = match mode {
+                    NormalizeMode::Insert => normalize_new_value(collection, column, value)?,
+                    // The whole row comes in here, also the columns that the
+                    // statement leaves alone.
+                    NormalizeMode::Update => normalize_contract_value(collection, column, value)?,
+                };
+                normalized.push((column.name.clone(), value));
             }
             None => {
                 // Runtime-managed timestamp columns: auto-fill with now
@@ -858,6 +893,7 @@ pub fn build_row_update_contract_plan_for_contract(
                         data_type_name: rule.data_type_name,
                         not_null: rule.not_null,
                         enum_variants: rule.enum_variants,
+                        vector_dimension: rule.vector_dimension,
                     },
                 )
             })
@@ -910,8 +946,9 @@ pub fn normalize_row_update_assignment_with_plan(
             not_null: rule.not_null,
             default: None,
             enum_variants: rule.enum_variants.clone(),
+            vector_dimension: rule.vector_dimension,
         };
-        normalize_contract_value(collection, &rule, value)
+        normalize_new_value(collection, &rule, value)
     } else if plan.strict_schema {
         Err(ContractError::Query(format!(
             "collection '{}' is strict and does not allow undeclared fields: {}",
@@ -938,8 +975,9 @@ pub fn normalize_row_update_value_for_rule(
         not_null: rule.not_null,
         default: None,
         enum_variants: rule.enum_variants.clone(),
+        vector_dimension: rule.vector_dimension,
     };
-    normalize_contract_value(collection, &rule, value)
+    normalize_new_value(collection, &rule, value)
 }
 
 pub fn resolved_uniqueness_rules(contract: &CollectionContract) -> Vec<UniquenessRule> {
@@ -1021,8 +1059,40 @@ pub fn normalize_declared_value(
         not_null: false,
         default: None,
         enum_variants: sql_type.enum_variants().unwrap_or_default(),
+        vector_dimension: declared_vector_dimension(sql_type),
     };
-    normalize_contract_value(context, &rule, value)
+    normalize_new_value(context, &rule, value)
+}
+
+/// [`normalize_contract_value`] for a value that a statement writes. Rows from
+/// older versions can have a vector of another length than `VECTOR(n)`; they
+/// stay readable, and their other columns can still be updated.
+fn normalize_new_value(
+    collection: &str,
+    column: &ResolvedColumnRule,
+    value: Value,
+) -> ContractResult<Value> {
+    let value = normalize_contract_value(collection, column, value)?;
+    check_vector_length(collection, column, &value)?;
+    Ok(value)
+}
+
+fn check_vector_length(
+    collection: &str,
+    column: &ResolvedColumnRule,
+    value: &Value,
+) -> ContractResult<()> {
+    match (column.vector_dimension, value) {
+        (Some(expected), Value::Vector(vector)) if vector.len() != expected => {
+            Err(ContractError::Query(format!(
+                "column '{}' in collection '{}' is VECTOR({expected}), but the vector has {} values",
+                column.name,
+                collection,
+                vector.len()
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn normalize_contract_value(
@@ -1061,10 +1131,23 @@ fn normalize_contract_value(
                     ))
                 });
         }
+        (DataType::Vector, Value::Array(_)) => {
+            return coerce_contract_literal(
+                collection,
+                &column.name,
+                column,
+                &value.display_string(),
+            );
+        }
+        (DataType::Json, Value::Array(items)) => {
+            if let Some(json) = reddb_types::coerce::list_to_sql_json(items) {
+                return Ok(json);
+            }
+        }
         _ => {}
     }
 
-    let Some(raw) = value_to_coercion_input(&value) else {
+    let Some(raw) = value_to_coercion_input(&value, target) else {
         return Err(ContractError::Query(format!(
             "column '{}' in collection '{}' requires type '{}' but value cannot be coerced",
             column.name, collection, column.data_type_name
@@ -1150,7 +1233,9 @@ fn column_default_value(
         })?;
         return Ok(Some(Value::Json(default.as_bytes().to_vec())));
     }
-    coerce_contract_literal(collection, &column.name, column, default).map(Some)
+    let value = coerce_contract_literal(collection, &column.name, column, default)?;
+    check_vector_length(collection, column, &value)?;
+    Ok(Some(value))
 }
 
 fn coerce_contract_literal(
@@ -1197,7 +1282,7 @@ fn coerce_contract_literal(
                     "invalid CRON for column '{column_name}' in collection '{collection}': {error}"
                 )))
         }
-        DataType::Vector | DataType::Array => Err(ContractError::Query(format!(
+        DataType::Array => Err(ContractError::Query(format!(
             "column '{}' in collection '{}' requires '{}' and only typed values are accepted for this type",
             column_name, collection, column.data_type_name
         ))),
@@ -1271,8 +1356,11 @@ pub(crate) fn value_matches_declared_type(value: &Value, target: DataType) -> bo
     )
 }
 
-fn value_to_coercion_input(value: &Value) -> Option<String> {
+fn value_to_coercion_input(value: &Value, target: DataType) -> Option<String> {
     match value {
+        Value::Timestamp(_) | Value::TimestampMs(_) if target == DataType::Text => {
+            reddb_types::coerce::sql_timestamp_text(value)
+        }
         Value::Null => None,
         Value::Integer(value) => Some(value.to_string()),
         Value::UnsignedInteger(value) => Some(value.to_string()),
@@ -1297,9 +1385,16 @@ fn value_to_coercion_input(value: &Value) -> Option<String> {
             (value / 1_000) % 1_000,
             value % 1_000
         )),
-        Value::Date(value) => Some(value.to_string()),
-        Value::Time(value) => Some(value.to_string()),
-        Value::Decimal(value) => Some(value.to_string()),
+        Value::Date(_) | Value::Time(_) => Some(value.display_string()),
+        Value::Decimal(_) => {
+            // The payload is scaled. Keep the declared scale in text, but
+            // let an integral decimal pass through an integer parser.
+            let mut text = value.display_string();
+            if target != DataType::Text && text.ends_with(".0000") {
+                text.truncate(text.len() - ".0000".len());
+            }
+            Some(text)
+        }
         Value::DecimalText(value) => Some(value.clone()),
         Value::TimestampMs(value) => Some(value.to_string()),
         Value::Ipv4(value) => Some(format!(

@@ -149,6 +149,7 @@ impl RedDBRuntime {
             self.authorize_red_config_write(key)?;
             if let Some(value) = value {
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+                self.check_backup_setting(key, value)?;
             }
         }
         Ok(writes
@@ -158,8 +159,11 @@ impl RedDBRuntime {
 
     /// After an HTTP config write: audit each key with the actor (the SQL
     /// path audits each statement itself), and apply login-protection
-    /// changes.
-    pub(crate) fn finish_red_config_writes(&self, writes: &[(String, Option<Value>)]) {
+    /// and backup changes. Returns what the caller should know about them.
+    pub(crate) fn finish_red_config_writes(
+        &self,
+        writes: &[(String, Option<Value>)],
+    ) -> Option<String> {
         let mut login_settings = false;
         for (key, value) in writes {
             self.audit_red_config_write(key, value.as_ref());
@@ -168,6 +172,7 @@ impl RedDBRuntime {
         if login_settings {
             self.reload_login_settings();
         }
+        self.backup_settings_written(writes.iter().map(|(key, _)| key.as_str()))
     }
 
     /// Re-resolve the login-protection settings from the environment and
@@ -361,6 +366,21 @@ mod tests {
             .expect("burst row");
         assert!(matches!(row.get("value"), Some(Value::Text(v)) if v.as_ref() == "2"));
         assert!(matches!(row.get("source"), Some(Value::Text(v)) if v.as_ref() == "config"));
+    }
+
+    #[test]
+    fn a_setting_that_would_not_require_a_login_is_refused() {
+        let (runtime, _auth) = runtime_with_auth();
+        for key in ["auth.enabled", "auth.require_auth"] {
+            let set = |value: &str| runtime.execute_query(&format!("SET CONFIG {key} = {value}"));
+            for value in ["true", "'on'", "1"] {
+                let error = set(value).expect_err(key).to_string();
+                assert!(error.contains("--require-auth"), "{key} = {value}: {error}");
+                let write = (key.to_string(), Some(Value::text(value)));
+                assert!(runtime.check_red_config_writes(&[write]).is_err(), "{key}");
+            }
+            set("false").expect(key);
+        }
     }
 
     #[test]

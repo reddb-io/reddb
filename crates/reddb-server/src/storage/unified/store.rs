@@ -431,6 +431,9 @@ pub struct UnifiedStore {
     /// Ephemeral guards for COUNT projections being built by this process.
     /// Queries use them only to avoid waiting on that build's publication.
     count_builds: RwLock<HashMap<String, std::sync::Weak<()>>>,
+    /// Collections known to have one open version per row at most: see
+    /// `try_superseded_open_versions`.
+    single_versions: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Bounded visibility postings recovered while a legacy catalog already
     /// requires a complete identity scan. The next checkpoint consumes them.
     count_projection_seeds: parking_lot::Mutex<HashMap<String, count_index::CountProjectionSeed>>,
@@ -512,6 +515,10 @@ pub struct UnifiedStore {
     /// Reentrant because embedded checkpoint calls the snapshot encoder while
     /// holding the barrier, and storage maintenance may nest those calls.
     pub(crate) vault_publication_lock: publication_fence::PublicationFence,
+    /// The open connections with a branch position of their own. A stored
+    /// position counts only while its connection is in here: numbers are given
+    /// out again, and the row can outlive its connection.
+    pub(crate) open_positions: parking_lot::Mutex<std::collections::HashSet<u64>>,
     /// Latched `true` once persistent L2 result-cache epoch tracking has been
     /// activated (`epoch != 0`), keeping epoch-marker WAL writes globally
     /// ordered under the exclusive barrier.
@@ -562,6 +569,8 @@ mod commit;
 mod commit_bench;
 mod config_keys;
 mod impl_entities;
+#[cfg(test)]
+pub(crate) use impl_entities::ROW_VERSION_WALKS;
 mod impl_file;
 mod impl_native_a;
 mod impl_native_b;

@@ -928,6 +928,7 @@ fn ask_query(question: String, thread: String) -> reddb_rql::ast::AskQuery {
         cache: reddb_rql::ast::AskCacheClause::Default,
         plan_only: false,
         steps: None,
+        budget_microusd: None,
     }
 }
 

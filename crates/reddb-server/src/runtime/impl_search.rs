@@ -3,6 +3,13 @@ use crate::application::SearchContextInput;
 use crate::storage::unified::context_index::{entity_tokens_for_search, tokenize_query};
 use reddb_rql::ast::Expr;
 
+#[path = "ask_budget.rs"]
+mod ask_budget;
+#[path = "ask_review.rs"]
+mod ask_review;
+
+use ask_budget::Spend;
+
 const ASK_AUDIT_COLLECTION: &str = "red.ask.audit";
 const ASK_SYNTHESIS_SYSTEM_PROMPT: &str = include_str!("ai/prompts/ask_synthesis.txt");
 
@@ -1310,42 +1317,32 @@ impl RedDBRuntime {
             return false;
         };
         if matches!(entity.kind, EntityKind::Vector { .. }) {
-            // Vector metadata lives beside the entity, not inside VectorData.
-            // Hydrate that namespace before evaluating policy expressions;
-            // the generic entity record contains only dimension and content.
-            let Some(mut record) = super::record_search::runtime_any_record_from_entity_ref(entity)
-            else {
-                return false;
-            };
-            let loaded_metadata;
-            let metadata_ref = match preloaded_metadata {
-                Some(Some(metadata)) => metadata,
-                Some(None) => {
-                    loaded_metadata = crate::storage::Metadata::default();
-                    &loaded_metadata
-                }
+            let loaded;
+            let metadata = match preloaded_metadata {
+                Some(metadata) => metadata,
                 None => {
-                    loaded_metadata = self
-                        .inner
-                        .db
-                        .snapshot()
-                        .store()
-                        .try_get_metadata(collection, entity.id, usize::MAX)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    &loaded_metadata
+                    // Metadata that can't be read is not the same as none.
+                    match self.inner.db.snapshot().store().try_get_metadata(
+                        collection,
+                        entity.id,
+                        usize::MAX,
+                    ) {
+                        Ok(metadata) => loaded = metadata,
+                        Err(_) => return false,
+                    }
+                    loaded.as_ref()
                 }
             };
-            let metadata = crate::application::entity::metadata_to_json(metadata_ref);
-            record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
-            return super::join_filter::evaluate_runtime_filter_with_db(
+            let none = crate::storage::Metadata::default();
+            return super::query_exec::evaluate_vector_filter(
                 Some(&self.inner.db.snapshot()),
-                &record,
+                entity,
+                metadata.unwrap_or(&none),
                 filter,
-                Some(collection),
-                Some(collection),
-            );
+                collection,
+                collection,
+            )
+            .unwrap_or(false);
         }
         super::query_exec::evaluate_entity_filter_with_db(
             Some(&self.inner.db.snapshot()),
@@ -1854,9 +1851,34 @@ impl RedDBRuntime {
         ask: &reddb_rql::ast::AskQuery,
         question: &str,
         credential: Option<&str>,
+        stream_emit: Option<
+            &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
+        >,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let spend = Spend::new(self, ask.budget_microusd)?;
+        let mut response =
+            self.execute_metered_ask(raw_query, ask, question, credential, stream_emit, &spend)?;
+        if let Some(limit) = ask.budget_microusd {
+            if let Some(row) = response.result.records.first_mut() {
+                row.set("budget_usd", Value::Float(limit as f64 / 1_000_000.0));
+                row.set("budget_used_usd", Value::Float(spend.used_usd()));
+                response.result.columns.push("budget_usd".into());
+                response.result.columns.push("budget_used_usd".into());
+            }
+        }
+        Ok(response)
+    }
+
+    fn execute_metered_ask(
+        &self,
+        raw_query: &str,
+        ask: &reddb_rql::ast::AskQuery,
+        question: &str,
+        credential: Option<&str>,
         mut stream_emit: Option<
             &mut dyn FnMut(crate::runtime::ai::sse_frame_encoder::Frame) -> RedDBResult<()>,
         >,
+        spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::ai::parse_provider;
 
@@ -1866,7 +1888,9 @@ impl RedDBRuntime {
         // the `ai.ask.planner` gate is off â€” because it is an
         // explicit request to inspect the plan. Zero execution, zero synthesis.
         if ask.plan_only {
-            match self.execute_ask_planner_prepass(raw_query, ask, question, credential, true)? {
+            match self
+                .execute_ask_planner_prepass(raw_query, ask, question, credential, true, spend)?
+            {
                 PlannerPrepass::Handled(result) => return Ok(*result),
                 PlannerPrepass::FallThrough { .. } => {
                     unreachable!("plan_only prepass builds the plan before routing")
@@ -1882,7 +1906,9 @@ impl RedDBRuntime {
         // downstream audit row records the routing decision (#1749).
         let mut routed_intent: Option<&'static str> = None;
         if !ask.explain && self.ask_planner_enabled() {
-            match self.execute_ask_planner_prepass(raw_query, ask, question, credential, false)? {
+            match self
+                .execute_ask_planner_prepass(raw_query, ask, question, credential, false, spend)?
+            {
                 PlannerPrepass::Handled(result) => {
                     if let Some(emit) = stream_emit.as_deref_mut() {
                         let sources = result
@@ -1934,15 +1960,15 @@ impl RedDBRuntime {
         let row_cap = ask
             .limit
             .unwrap_or(crate::runtime::ask_pipeline::DEFAULT_ROW_CAP);
-        let ask_context =
-            crate::runtime::ask_pipeline::AskPipeline::execute_with_limit_and_min_score(
-                self,
-                &scope,
-                question,
-                row_cap,
-                ask.min_score,
-                ask.depth,
-            )?;
+        let ask_context = crate::runtime::ask_pipeline::AskPipeline::retrieve(
+            self,
+            &scope,
+            question,
+            row_cap,
+            ask.min_score,
+            ask.depth,
+            ask.budget_microusd.is_none(),
+        )?;
 
         let full_prompt = render_prompt(&ask_context, question);
         // Issue #394: sources_flat ordering mirrors the prompt render
@@ -1954,8 +1980,6 @@ impl RedDBRuntime {
         let sources_count = source_urns.len();
         let sources_fingerprint = sources_fingerprint_for_context(&ask_context, &source_urns);
 
-        let settings = self.ask_cost_guard_settings();
-        let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         if ask.explain {
             return self.execute_explain_ask(
                 raw_query,
@@ -1963,10 +1987,12 @@ impl RedDBRuntime {
                 &ask_context,
                 &full_prompt,
                 &source_urns,
-                &settings,
+                spend,
             );
         }
 
+        let settings = self.ask_cost_guard_settings();
+        let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         let now = ask_cost_guard_now();
         let prompt_tokens = estimate_prompt_tokens(&full_prompt);
         let planned_cost_usd = estimate_ask_cost_usd(prompt_tokens, settings.max_completion_tokens);
@@ -1994,7 +2020,7 @@ impl RedDBRuntime {
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
         let provider_refs: Vec<&str> = provider_names.iter().map(String::as_str).collect();
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(self);
+        let transport = spend.transport(self);
         let cache_settings = self.ask_answer_cache_settings();
         let cache_mode = ask_cache_mode(&ask.cache)?;
         let source_dependencies = ask_source_dependencies(&ask_context);
@@ -2085,9 +2111,20 @@ impl RedDBRuntime {
                 let provider_started = std::time::Instant::now();
                 let mut streamed_answer = String::new();
                 let prompt_tokens_for_stream = estimate_prompt_tokens(&prompt_for_call);
+                let reservation = spend.reserve(
+                    provider.token(),
+                    &model,
+                    prompt_tokens_for_stream,
+                    settings.max_completion_tokens,
+                )?;
                 let mut on_stream_token = |token: &str| -> RedDBResult<()> {
                     streamed_answer.push_str(token);
                     let completion_tokens_so_far = estimate_prompt_tokens(&streamed_answer);
+                    if ask.budget_microusd.is_some()
+                        && completion_tokens_so_far > reservation.max_output
+                    {
+                        return Err(spend.exhausted());
+                    }
                     let elapsed_ms = duration_millis_u32(provider_started.elapsed());
                     let cost_usd_so_far =
                         estimate_ask_cost_usd(prompt_tokens_for_stream, completion_tokens_so_far);
@@ -2126,7 +2163,7 @@ impl RedDBRuntime {
                     model.clone(),
                     prompt_for_call.clone(),
                     api_base.clone(),
-                    settings.max_completion_tokens as usize,
+                    reservation.max_output as usize,
                     determinism.temperature,
                     determinism.seed,
                     ask.stream,
@@ -2149,6 +2186,10 @@ impl RedDBRuntime {
                     elapsed_ms,
                 };
                 self.check_and_record_ask_daily_cost(&tenant_key, &usage, &settings)?;
+                reservation.settle(
+                    prompt_response.prompt_tokens,
+                    prompt_response.completion_tokens,
+                )?;
 
                 let answer = prompt_response.output_text;
                 let citation_result =
@@ -2426,6 +2467,7 @@ impl RedDBRuntime {
         question: &str,
         credential: Option<&str>,
         plan_only: bool,
+        spend: &Spend,
     ) -> RedDBResult<PlannerPrepass> {
         use crate::ai::parse_provider;
         use crate::runtime::ai::ask_planner;
@@ -2441,13 +2483,17 @@ impl RedDBRuntime {
         let planner_provider = parse_provider(&planner_provider_name)?;
         crate::runtime::ai::provider_gate::enforce(self, &planner_provider)?;
 
-        // Plan budget: a per-query `STEPS N` request clamped to the config
-        // cap; total executed plan steps can never exceed it (ADR 0068 Â§4).
+        // STEPS and EFFORT both request a budget. An explicit request wins
+        // over the default effort, but the server cap always applies.
         let max_plan_steps = self.config_u64(
             "ai.ask.max_plan_steps",
             ask_planner::DEFAULT_MAX_PLAN_STEPS as u64,
         ) as usize;
-        let mut budget = ask_planner::PlanBudget::new(ask.steps, max_plan_steps);
+        let requested = ask.steps.or_else(|| {
+            let level = self.config_string("ai.ask.effort", "");
+            reddb_rql::ast::AskQuery::effort_steps(level.trim())
+        });
+        let mut budget = ask_planner::PlanBudget::new(requested, max_plan_steps);
 
         // Stage 1-4 funnel behind a closure seam. The self-critique folds in
         // here: when the first pass grounds nothing, exactly one
@@ -2468,8 +2514,14 @@ impl RedDBRuntime {
             } else {
                 (base_row_cap, ask.min_score)
             };
-            let ctx = crate::runtime::ask_pipeline::AskPipeline::execute_with_limit_and_min_score(
-                self, &scope, question, row_cap, min_score, ask.depth,
+            let ctx = crate::runtime::ask_pipeline::AskPipeline::retrieve(
+                self,
+                &scope,
+                question,
+                row_cap,
+                min_score,
+                ask.depth,
+                ask.budget_microusd.is_none(),
             )?;
             Ok(narrowed_slice_from_context(&ctx))
         };
@@ -2499,7 +2551,7 @@ impl RedDBRuntime {
         let planner_model = crate::ai::resolve_ask_planner_model_from_runtime(self, &synth_model);
 
         let settings = self.ask_cost_guard_settings();
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(self);
+        let transport = spend.transport(self);
         let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         let planner_chat = |messages: &[crate::ai::AiChatMessage],
                             tools: &[crate::ai::AiToolDefinition]|
@@ -2528,6 +2580,12 @@ impl RedDBRuntime {
                 let connection =
                     crate::ai::resolve_connection_from_runtime(&provider, credential, self)?;
                 let started = std::time::Instant::now();
+                let reservation = spend.reserve(
+                    provider.token(),
+                    &planner_model,
+                    prompt_tokens,
+                    settings.max_completion_tokens,
+                )?;
                 let response = match call_ask_chat(
                     &provider,
                     transport.clone(),
@@ -2536,7 +2594,7 @@ impl RedDBRuntime {
                     connection.api_base,
                     messages.to_vec(),
                     tools.to_vec(),
-                    settings.max_completion_tokens as usize,
+                    reservation.max_output as usize,
                 ) {
                     Ok(response) => response,
                     Err(error) => {
@@ -2560,6 +2618,7 @@ impl RedDBRuntime {
                 usage.estimated_cost_usd =
                     estimate_ask_cost_usd(usage.prompt_tokens, usage.completion_tokens);
                 self.check_and_record_ask_daily_cost(&tenant_key, &usage, &settings)?;
+                reservation.settle(response.prompt_tokens, response.completion_tokens)?;
                 return Ok(response);
             }
             Err(ask_failover_exhausted_to_error(
@@ -2675,11 +2734,13 @@ impl RedDBRuntime {
                     &params,
                     &purpose,
                     &observations,
-                    budget.executed_steps(),
+                    &mut budget,
+                    &slice,
                     &provider_names,
                     &synth_model,
                     &settings,
                     transport,
+                    spend,
                 )?;
                 Ok(PlannerPrepass::Handled(Box::new(executed)))
             }
@@ -2701,16 +2762,18 @@ impl RedDBRuntime {
         candidate_params: &[crate::json::Value],
         final_purpose: &str,
         observations: &[crate::runtime::ai::ask_planner::PlannerObservation],
-        executed_steps: &[crate::runtime::ai::ask_planner::PlanStep],
+        budget: &mut crate::runtime::ai::ask_planner::PlanBudget,
+        slice: &crate::runtime::ai::ask_planner::NarrowedSlice,
         provider_names: &[String],
         synth_model: &str,
         settings: &crate::runtime::ai::cost_guard::Settings,
         transport: crate::runtime::ai::transport::AiTransport,
+        spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
         let executed = self.execute_planner_candidate(scope, candidate_rql, candidate_params)?;
-        let (sources_flat_json, source_urns, source_payloads) =
+        let (mut sources_flat_json, mut source_urns, source_payloads) =
             planner_sources_from_result(&executed.result);
-        let sources_flat_bytes =
+        let mut sources_flat_bytes =
             crate::json::to_vec(&sources_flat_json).unwrap_or_else(|_| b"[]".to_vec());
         let sources_count = source_urns.len();
 
@@ -2759,6 +2822,7 @@ impl RedDBRuntime {
                 settings,
                 &transport,
                 &tenant_key,
+                spend,
             ) {
                 Ok(result) => {
                     synthesized = Some(result);
@@ -2774,7 +2838,7 @@ impl RedDBRuntime {
                 }
             }
         }
-        let synthesized = synthesized.ok_or_else(|| {
+        let mut synthesized = synthesized.ok_or_else(|| {
             ask_failover_exhausted_to_error(
                 crate::runtime::ai::provider_failover::FailoverExhausted {
                     attempts: failed_attempts,
@@ -2782,6 +2846,28 @@ impl RedDBRuntime {
             )
         })?;
 
+        let review = ask_review::Review {
+            runtime: self,
+            spend,
+            scope,
+            question,
+            slice,
+            credential,
+            model: synth_model,
+            settings,
+            tenant: &tenant_key,
+        }
+        .run(
+            &mut synthesized,
+            budget,
+            &mut sources_flat_json,
+            &mut source_urns,
+        )?;
+        if source_urns.len() != sources_count {
+            sources_flat_bytes = crate::json::to_vec(&sources_flat_json)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        let sources_count = source_urns.len();
         let citations_json =
             citations_to_json(&synthesized.citation_result.citations, &source_urns);
         let validation_json = validation_to_json_with_mode_warning(
@@ -2794,13 +2880,21 @@ impl RedDBRuntime {
             crate::json::to_vec(&citations_json).unwrap_or_else(|_| b"[]".to_vec());
         let validation_bytes =
             crate::json::to_vec(&validation_json).unwrap_or_else(|_| b"{}".to_vec());
-        let reasoning_json = planner_reasoning_json(
+        let mut reasoning_json = planner_reasoning_json(
             plan,
             observations,
             candidate_rql,
             candidate_params,
             final_purpose,
         );
+        reasoning_json["max_plan_steps"] = crate::json!(budget.max_steps());
+        reasoning_json["executed_steps"] = crate::json!(budget.executed_count());
+        if let Some(review) = review {
+            if review["additional_sources"].as_u64().unwrap_or(0) > 0 {
+                reasoning_json["evidence_policy"] = crate::json!("final_query_and_review");
+            }
+            reasoning_json["review"] = review;
+        }
         let exploratory_queries_json = planner_exploratory_queries_json(observations);
         let reasoning_bytes =
             crate::json::to_vec(&reasoning_json).unwrap_or_else(|_| b"{}".to_vec());
@@ -2812,7 +2906,11 @@ impl RedDBRuntime {
 
         let citation_markers = citation_markers(&synthesized.citation_result.citations);
         let intent_label = plan.intent.as_str();
-        let step_labels: Vec<&str> = executed_steps.iter().map(|step| step.as_str()).collect();
+        let step_labels: Vec<&str> = budget
+            .executed_steps()
+            .iter()
+            .map(|step| step.as_str())
+            .collect();
         let plan_summary = format!("{}; steps=[{}]", plan.summary(), step_labels.join(","));
         self.record_ask_audit(AskAuditInput {
             scope,
@@ -2983,6 +3081,7 @@ impl RedDBRuntime {
         settings: &crate::runtime::ai::cost_guard::Settings,
         transport: &crate::runtime::ai::transport::AiTransport,
         tenant_key: &str,
+        spend: &Spend,
     ) -> RedDBResult<PlannerSynthesis> {
         use crate::ai::parse_provider;
 
@@ -3018,6 +3117,12 @@ impl RedDBRuntime {
         let mut retry_count = 0_u32;
         let mut prompt_for_call = base_prompt.to_string();
         loop {
+            let reservation = spend.reserve(
+                provider.token(),
+                model,
+                estimate_prompt_tokens(&prompt_for_call),
+                settings.max_completion_tokens,
+            )?;
             let response = call_ask_llm(
                 &provider,
                 transport.clone(),
@@ -3025,7 +3130,7 @@ impl RedDBRuntime {
                 model.to_string(),
                 prompt_for_call.clone(),
                 api_base.clone(),
-                settings.max_completion_tokens as usize,
+                reservation.max_output as usize,
                 determinism.temperature,
                 determinism.seed,
                 false,
@@ -3046,6 +3151,7 @@ impl RedDBRuntime {
                 ..Default::default()
             };
             self.check_and_record_ask_daily_cost(tenant_key, &usage, settings)?;
+            reservation.settle(response.prompt_tokens, response.completion_tokens)?;
 
             let answer = response.output_text;
             let citation_result =
@@ -3569,6 +3675,7 @@ impl RedDBRuntime {
         &self,
         ask: &reddb_rql::ast::AskQuery,
         slice: &crate::runtime::ai::ask_planner::NarrowedSlice,
+        spend: &Spend,
     ) -> RedDBResult<crate::runtime::ai::ask_planner::PlannedRoute> {
         use crate::ai::parse_provider;
         use crate::runtime::ai::ask_planner;
@@ -3586,13 +3693,19 @@ impl RedDBRuntime {
         let synth_model = ask.model.clone().unwrap_or(default_model);
         let planner_model = crate::ai::resolve_ask_planner_model_from_runtime(self, &synth_model);
         let settings = self.ask_cost_guard_settings();
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(self);
+        let transport = spend.transport(self);
         let crate::ai::AiConnection {
             api_key: planner_api_key,
             api_base: planner_api_base,
         } = crate::ai::resolve_connection_from_runtime(&planner_provider, None, self)?;
 
         let planner_closure = |prompt: &str| -> RedDBResult<String> {
+            let reservation = spend.reserve(
+                planner_provider.token(),
+                &planner_model,
+                estimate_prompt_tokens(prompt),
+                settings.max_completion_tokens,
+            )?;
             let response = call_ask_llm(
                 &planner_provider,
                 transport.clone(),
@@ -3600,12 +3713,13 @@ impl RedDBRuntime {
                 planner_model.clone(),
                 prompt.to_string(),
                 planner_api_base.clone(),
-                settings.max_completion_tokens as usize,
+                reservation.max_output as usize,
                 Some(0.0),
                 None,
                 false,
                 None,
             )?;
+            reservation.settle(response.prompt_tokens, response.completion_tokens)?;
             Ok(response.output_text)
         };
         ask_planner::plan_and_route(&ask.question, slice, &planner_closure)
@@ -3618,8 +3732,9 @@ impl RedDBRuntime {
         ask_context: &crate::runtime::ask_pipeline::AskContext,
         full_prompt: &str,
         source_urns: &[String],
-        settings: &crate::runtime::ai::cost_guard::Settings,
+        spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let settings = self.ask_cost_guard_settings();
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -3702,7 +3817,7 @@ impl RedDBRuntime {
             if slice.is_empty() {
                 ("unknown".to_string(), None)
             } else {
-                let route = self.plan_route_over_slice(ask, &slice)?;
+                let route = self.plan_route_over_slice(ask, &slice, spend)?;
                 let candidate = match &route.routing {
                     crate::runtime::ai::ask_planner::PlanRouting::Execute { candidate, .. } => {
                         Some(candidate.rql.clone())
@@ -4377,20 +4492,26 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-        let expired = manager.query_all(|entity| {
-            entity
+        // Entries are in the order of time, so the first one that stays ends the
+        // search: every `ASK` comes through here.
+        let mut expired = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let ts = entity
                 .data
                 .as_row()
                 .and_then(|row| row.get_field("ts"))
-                .and_then(storage_value_i128)
-                .is_some_and(|ts| ts < cutoff)
-        });
-        for entity in expired {
+                .and_then(storage_value_i128);
+            if ts.is_some_and(|ts| ts < cutoff) {
+                expired.push(entity.id);
+            }
+            ts.is_none_or(|ts| ts < cutoff)
+        })?;
+        for id in expired {
             self.inner
                 .db
                 .snapshot()
                 .store()
-                .delete(ASK_AUDIT_COLLECTION, entity.id)
+                .delete(ASK_AUDIT_COLLECTION, id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         Ok(())
@@ -7146,7 +7267,9 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_audit_retention_purge_deletes_rows_older_than_setting() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let directory = tempfile::tempdir().expect("temporary database");
+        let options = crate::RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("runtime");
         rt.execute_query("SET CONFIG ask.audit.retention_days = 1")
             .expect("set retention");
         rt.ensure_ask_audit_collection().expect("audit collection");
@@ -7190,6 +7313,11 @@ mod citation_wedge_tests {
             rt.insert_ask_audit_row(row).expect("insert audit row");
         }
 
+        // After a restart the entries are only on disk.
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let rt = crate::runtime::RedDBRuntime::with_options(options).expect("runtime");
+
         rt.purge_ask_audit_retention(172_800_000_000_000)
             .expect("purge audit retention");
 
@@ -7198,7 +7326,13 @@ mod citation_wedge_tests {
             .store()
             .get_collection(ASK_AUDIT_COLLECTION)
             .expect("audit collection");
-        let rows = manager.query_all(|entity| entity.data.as_row().is_some());
+        let mut rows = Vec::new();
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                rows.push(entity.clone());
+                true
+            })
+            .expect("read the audit rows");
         assert_eq!(rows.len(), 1);
         let row = rows[0].data.as_row().expect("audit row");
         assert!(matches!(

@@ -13,8 +13,8 @@ differently on each. The same cluster typically exposes three of them
 in parallel, often on different ports, often behind different L4 / L7
 load balancers, often with different cert lifecycles. This page is
 the single source of truth on how to harden each, what env-vars and
-flags exist, and which features (mTLS, OAuth/JWT, SCRAM, HMAC,
-replay protection) are wired on each transport.
+flags exist, and which features (client certificates, bearer tokens, SCRAM)
+are wired on each transport.
 
 > [!IMPORTANT]
 > Plaintext transports are for `localhost` and trusted lab networks
@@ -27,8 +27,8 @@ Quick navigation:
 - [Posture matrix](#posture-matrix) — the one-glance comparison
 - [CLI surface](#cli-surface) — flags and env vars per transport
 - [Cert lifecycle](#cert-lifecycle) — issuance, rotation, file modes
-- [mTLS deployment](#mtls-deployment) — when and how
-- [OAuth / JWT integration](#oauth--jwt-integration) — issuer, JWKS, fallback
+- [Require client certificates](#require-client-certificates) — when and how
+- [OAuth in your own Rust program](#oauth-in-your-own-rust-program) — not available in `red server`
 - [Driver compatibility](#driver-compatibility) — TLS / JWT / mTLS support per language
 - [Reverse proxy patterns](#reverse-proxy-patterns) — terminate at LB vs engine
 - [Threat-model coverage](#threat-model-coverage) — what TLS does and doesn't defend
@@ -38,12 +38,12 @@ Quick navigation:
 
 ## Posture matrix
 
-| Transport | TLS termination | mTLS (client cert) | OAuth-JWT auth | Bearer auth | SCRAM | HMAC-signed | Replay-resistant by default |
-|-----------|-----------------|--------------------|----------------|-------------|-------|-------------|-----------------------------|
-| RedWire (`red://`, `reds://`)         | tokio-rustls + ALPN `redwire/1`              | no — server TLS only today           | programmatic auth path | yes | yes | no  | yes — SCRAM nonce |
-| HTTP (`http://`, `https://`)          | rustls in the HTTP server                    | yes — optional `--http-tls-client-ca`| programmatic auth path | yes | no  | yes — `X-RedDB-Signature` | yes — HMAC ts skew ±5 min |
-| gRPC                                  | tonic `ServerTlsConfig`                      | yes — `REDDB_GRPC_TLS_CLIENT_CA`     | programmatic auth path | yes | no  | no  | no — application-level only |
-| Embedded (`red:///path`)              | n/a (no network)                              | n/a                                  | n/a                 | n/a | n/a | n/a | n/a |
+| Transport | TLS termination | Can require a client certificate | Bearer auth | SCRAM |
+|-----------|-----------------|--------------------|-------------|-------|
+| RedWire (`red://`, `reds://`)         | tokio-rustls + ALPN `redwire/1`              | no                                   | yes | yes |
+| HTTP (`http://`, `https://`)          | rustls in the HTTP server                    | yes — optional `--http-tls-client-ca`| yes | no  |
+| gRPC                                  | tonic `ServerTlsConfig`                      | yes — `REDDB_GRPC_TLS_CLIENT_CA`     | yes | no  |
+| Embedded (`red:///path`)              | n/a (no network)                              | n/a                                  | n/a | n/a |
 
 **Reading the matrix**
 
@@ -51,13 +51,9 @@ Quick navigation:
   TLS handshake completes. RedDB always supports terminating in-process;
   you may choose to terminate at a proxy and run RedDB with plaintext
   inside the trust zone.
-- "Replay-resistant by default" — does the protocol have a
-  built-in mechanism to reject replays without application code.
-  RedWire's SCRAM nonce and HTTP's `X-RedDB-Timestamp` + nonce achieve
-  this. gRPC defers to bearer tokens; replay protection there relies
-  on token short-lifetime and TLS itself.
-- mTLS is optional everywhere it's listed. The flag enables it; without
-  the flag, the listener accepts plain server-auth-only TLS.
+- Client certificates are optional. With a client CA, the listener only accepts
+  connections with a certificate from that CA. **Each request still needs a bearer
+  token.** Without a client CA, the listener doesn't ask for a certificate.
 
 ---
 
@@ -101,8 +97,8 @@ RedWire TLS is configured by CLI flags today:
 > Auto-generation kicks in when `--wire-tls-bind` is set but
 > `--wire-tls-cert` and `--wire-tls-key` are both omitted. The
 > generated cert is written next to the data path and reused on restart.
-> RedWire mTLS is not wired today; use HTTP or gRPC when the engine must
-> verify client certificates at the transport layer.
+> The RedWire listener doesn't ask for a client certificate. Use HTTPS or gRPC when
+> the server must verify one.
 
 ### HTTP
 
@@ -129,9 +125,9 @@ Flags and env companions:
 | Setting | Purpose |
 |---|---|
 | `--http-tls-bind` / `REDDB_HTTP_TLS_BIND` | HTTPS listener address |
-| `--http-tls-cert` / `REDDB_HTTP_TLS_CERT` / `REDDB_HTTP_TLS_CERT_FILE` | Path to cert PEM |
-| `--http-tls-key` / `REDDB_HTTP_TLS_KEY` / `REDDB_HTTP_TLS_KEY_FILE` | Path to key PEM |
-| `--http-tls-client-ca` / `REDDB_HTTP_TLS_CLIENT_CA` / `REDDB_HTTP_TLS_CLIENT_CA_FILE` | Trusted client-CA bundle — enables mTLS |
+| `--http-tls-cert` / `REDDB_HTTP_TLS_CERT` | Path to cert PEM |
+| `--http-tls-key` / `REDDB_HTTP_TLS_KEY` | Path to key PEM |
+| `--http-tls-client-ca` / `REDDB_HTTP_TLS_CLIENT_CA` | Trusted client-CA bundle — enables mTLS |
 | `RED_HTTP_TLS_DEV` | `1` to allow an auto-generated self-signed cert when cert/key are omitted |
 
 #### Optional post-quantum key exchange
@@ -182,16 +178,16 @@ Env settings:
 | Variable | Purpose |
 |---|---|
 | `REDDB_GRPC_TLS_BIND` | TLS gRPC listener address |
-| `REDDB_GRPC_TLS_CERT` / `REDDB_GRPC_TLS_CERT_FILE` | Path to cert PEM |
-| `REDDB_GRPC_TLS_KEY` / `REDDB_GRPC_TLS_KEY_FILE` | Path to key PEM |
-| `REDDB_GRPC_TLS_CLIENT_CA` / `REDDB_GRPC_TLS_CLIENT_CA_FILE` | Trusted client-CA bundle — enables mTLS |
+| `REDDB_GRPC_TLS_CERT` | Path to cert PEM |
+| `REDDB_GRPC_TLS_KEY` | Path to key PEM |
+| `REDDB_GRPC_TLS_CLIENT_CA` | Trusted client-CA bundle — enables mTLS |
 | `RED_GRPC_TLS_DEV` | `1` to allow an auto-generated self-signed cert when cert/key are omitted |
 
 ### Run all three TLS transports together
 
 ```bash
 red server \
-  --vault \
+  --vault --require-auth \
   --path /var/lib/reddb/data.rdb \
   --http-tls-bind 0.0.0.0:55555 --http-tls-cert /etc/reddb/http.crt --http-tls-key /etc/reddb/http.key \
   --wire-tls-bind 0.0.0.0:5443  --wire-tls-cert /etc/reddb/wire.crt --wire-tls-key /etc/reddb/wire.key
@@ -273,11 +269,8 @@ systemctl restart reddb
 
 or, in Kubernetes, roll the deployment and let readiness checks drain old pods.
 
-`SIGHUP` re-reads `*_FILE` companions for per-request secrets and records a
-reload audit event, but TLS listener cert material is loaded when the listener
-starts. Treat TLS certificate rotation as a restart/rolling-restart operation
-in this release. This keeps the public contract honest: secret values can be
-re-read lazily; active rustls listener configs are not hot-swapped yet.
+The server loads certificates and keys only when it starts. `SIGHUP` doesn't load
+them again, so every new certificate needs a restart or a rolling restart.
 
 ### Validity windows
 
@@ -293,21 +286,21 @@ or `unknown issuer`); clients reconnect cleanly after rotation.
 
 ---
 
-## mTLS deployment
+## Require client certificates
 
-mTLS adds **client authentication** to the TLS handshake — both peers
-present a certificate, both verify the other's chain.
+With a client CA, both sides present a certificate and verify the other one (mTLS). A
+client without a certificate from your CA can't open a connection.
 
-### When to use mTLS
+**The certificate isn't a login.** The server doesn't compare its name with your users, so
+each request still needs an [API key or a session token](tokens.md).
 
-- **Zero-trust networks** — every service-to-service hop authenticates,
-  no implicit network trust.
+### When to use it
+
+- **Networks that you don't trust** — only your own services can connect.
 - **Service mesh** (Istio, Linkerd, Consul Connect) — mesh issues
   short-lived per-pod certs; RedDB is just another peer.
-- **Compliance** (PCI, HIPAA, SOC2 mTLS controls) — strong proof of
-  client identity at the transport layer.
-- **Cross-VPC / cross-account** traffic — replaces VPC peering trust
-  with cryptographic identity.
+- **Traffic between networks or accounts** — the server refuses clients that your CA
+  didn't approve.
 
 ### Provisioning client certs
 
@@ -317,20 +310,6 @@ present a certificate, both verify the other's chain.
 | **Istio**         | Sidecar receives a cert from `istiod` every ~24h        |
 | **Manual CA**     | One CA → one cert per service; rotate on a calendar     |
 | **Vault PKI**     | Vault is the CA; clients fetch certs via `vault read pki/issue/...` |
-
-### Identity mapping at the server
-
-When mTLS is configured, RedDB extracts an identity from the verified
-client cert. Two modes (configured via `AuthConfig.cert`):
-
-- **`CommonName`** — the subject's CN is looked up against the user
-  registry. CN must equal a RedDB username.
-- **`SanRfc822Name`** — the cert's `subjectAltName rfc822Name`
-  extension (typically the cert's email-form identity) is the username.
-
-Optional OID-to-role mapping lets a custom X.509 extension carry the
-caller's RedDB role directly, avoiding a user-registry lookup. See
-[overview.md](overview.md#mtls-client-certificates) for details.
 
 ### Verifying server certs from the client side
 
@@ -373,137 +352,64 @@ sequenceDiagram
   CA->>Client: issue client.crt + client.key (short-lived)
   CA->>Engine: issue server.crt + server.key
   Note over Client,Engine: TLS handshake with mTLS
-  Client->>Engine: ClientHello (ALPN: redwire/1 or h2 or http/1.1)
+  Client->>Engine: ClientHello (ALPN: h2 or http/1.1)
   Engine->>Client: ServerHello + server.crt (verified against system roots OR --ca)
   Engine->>Client: CertificateRequest (mTLS)
   Client->>Engine: client.crt
   Engine->>Engine: verify chain against --*-tls-client-ca
-  Engine->>Engine: extract CN / SAN → RedDB user
   Engine-->>Client: handshake complete
-  Client->>Engine: framed app traffic (RedWire / gRPC / HTTPS)
+  Client->>Engine: request with a bearer token (gRPC / HTTPS)
 ```
 
 ---
 
-## OAuth / JWT integration
+## OAuth in your own Rust program
 
-When `AuthConfig.oauth` is set, every TLS-capable transport accepts
-`Authorization: Bearer <jwt>` and validates the token against an
-external identity provider. This sits **alongside** the AuthStore
-(API keys + session tokens), not instead of it — both can be enabled
-on the same listener.
+`red server` has no option, variable or configuration entry for OAuth. Use
+[API keys or users with passwords](tokens.md).
 
-### Issuer and audience
+A Rust program that embeds the server can accept tokens of an identity provider:
 
-A JWT is accepted only when:
+1. Create an `OAuthValidator` with `OAuthValidator::with_verifier`. You supply the
+   configuration and the function that verifies the signature.
+2. Load the public keys of your provider, and pass them with `set_jwks`. The server
+   doesn't download them from `jwks_url`, so repeat this when the provider changes its
+   keys.
+3. Give the validator to the runtime with `set_oauth_validator`, and to a gRPC server with
+   `with_oauth_validator`.
 
-- `iss` exactly equals `OAuthConfig.issuer`
-- `aud` (string or array) **contains** `OAuthConfig.audience`
-- `exp` is in the future (clock-injection in `validate(...)`)
-- `nbf` is in the past
-- The signature verifies against a JWK from the JWKS cache, matched on `kid` and `alg`
+A token is accepted only when:
 
-Source of truth: [`src/auth/oauth.rs`](../../src/auth/oauth.rs).
+- `iss` is the same as `OAuthConfig.issuer`
+- `aud` contains `OAuthConfig.audience`
+- `exp` is in the future and `nbf` is in the past
+- your function accepts the signature for the key with the same `kid` and `alg`
 
-### Configuration
-
-OAuth is configured through `AuthConfig.oauth`. The env names below are the
-recommended deployment convention for wrappers and launchers that map env into
-`AuthConfig`; when in doubt, the source of truth is
-[`src/auth/oauth.rs`](../../src/auth/oauth.rs).
-
-| Variable                            | Maps to                       | Notes                       |
-|-------------------------------------|-------------------------------|-----------------------------|
-| `RED_OAUTH_ISSUER`                  | `OAuthConfig.issuer`          | Required when OAuth enabled |
-| `RED_OAUTH_AUDIENCE`                | `OAuthConfig.audience`        | Required when OAuth enabled |
-| `RED_OAUTH_JWKS_URL`                | `OAuthConfig.jwks_url`        | Endpoint for key discovery  |
-| `RED_OAUTH_IDENTITY_MODE`           | `OAuthConfig.identity_mode`   | `sub` / `claim:<name>`      |
-| `RED_OAUTH_ROLE_CLAIM`              | `OAuthConfig.role_claim`      | Optional                    |
-| `RED_OAUTH_TENANT_CLAIM`            | `OAuthConfig.tenant_claim`    | Optional tenant claim       |
-| `RED_OAUTH_DEFAULT_ROLE`            | `OAuthConfig.default_role`    | Defaults to `read`          |
-| `RED_OAUTH_MAP_TO_EXISTING_USERS`   | `OAuthConfig.map_to_existing_users` | `true` → look up the username in the AuthStore first |
-
-### JWKS discovery
-
-If your IdP exposes `/.well-known/openid-configuration`, the
-`jwks_uri` field there is the canonical JWKS URL:
-
-```bash
-curl -s https://id.example.com/.well-known/openid-configuration | jq -r .jwks_uri
-# https://id.example.com/.well-known/jwks.json
-```
-
-The validator caches the JWKS in memory keyed on `kid`. A background JWKS
-refresh loop is not wired in v1.0; when the IdP rotates keys, restart the
-engine after updating the configured JWKS source.
-
-### Token shape detection
-
-A bearer header is treated as a JWT when the token has **three
-base64url segments separated by `.`**. Anything else is treated as an
-AuthStore API key or session token.
-
-### Fallback chain
-
-```
-Authorization: Bearer <token>
-        │
-        ├── token has 3 dot-separated segments?
-        │       │
-        │       ├── yes → OAuth validator
-        │       │           ├── valid JWT → AuthSource::Oauth
-        │       │           └── invalid    → fall through
-        │       │
-        │       └── no  → fall through
-        │
-        ├── AuthStore session-token lookup?
-        │       ├── hit  → AuthSource::Session
-        │       └── miss → fall through
-        │
-        ├── AuthStore API-key lookup?
-        │       ├── hit  → AuthSource::ApiKey
-        │       └── miss → reject (401)
-```
-
-### Status codes
-
-| Transport | Reject status                                                       |
-|-----------|---------------------------------------------------------------------|
-| HTTP      | `401 Unauthorized` + `WWW-Authenticate: Bearer error="invalid_token"` |
-| gRPC      | `Unauthenticated` (`code = 16`) with detail `"invalid_token"`       |
-| RedWire   | `AuthError` frame with code `INVALID_TOKEN`                         |
-
-### Audit log
-
-`AuthSource::Oauth` vs `AuthSource::ApiKey` shows up in
-[`.audit.log`](../security/tokens.md#audit-trail) so operators can
-distinguish federated identities from local credentials at a glance.
-
-```
-2026-04-26T14:31:02Z  AuthOk  source=Oauth   user=alice@example.com  iss=https://id.example.com  transport=http   addr=10.0.1.42:54311
-2026-04-26T14:31:08Z  AuthOk  source=ApiKey  user=svc-ingest         transport=redwire-tls       addr=10.0.1.43:62144
-2026-04-26T14:31:10Z  AuthFail source=Oauth  reason=expired          transport=grpc              addr=10.0.1.44:42088
-```
+The fields are described in
+[`oauth.rs`](../../../crates/reddb-server/src/auth/oauth.rs).
 
 ---
 
 ## Driver compatibility
 
-| Driver                     | TLS         | mTLS | OAuth-JWT | HMAC-signed | Notes                                                                          |
-|----------------------------|-------------|------|-----------|-------------|--------------------------------------------------------------------------------|
-| `crates/reddb-client`      | yes         | yes  | yes       | yes         | tokio-rustls; full ALPN support                                                |
-| `drivers/js` (Node, Bun)   | yes         | yes  | yes       | yes         | Native `node:tls`; ALPN fully supported                                        |
-| `drivers/bun`              | yes         | yes  | yes       | yes         | Same engine as `drivers/js`                                                    |
-| `drivers/python-asyncio`   | yes         | yes  | yes       | yes         | `asyncio + ssl`                                                                |
-| `drivers/python` (PyO3)    | yes         | yes  | yes       | yes         | TLS via embedded engine bridge                                                 |
-| `drivers/go`               | yes         | yes  | yes       | yes         | `crypto/tls`                                                                   |
-| `drivers/java`             | yes         | yes  | yes       | yes         | JSSE + Bouncy Castle                                                           |
-| `drivers/kotlin`           | yes (partial) | yes | yes       | yes         | ktor 2.3.12: ALPN works on JDK 11+, falls back to no-ALPN on 8                 |
-| `drivers/cpp`              | yes         | yes  | yes       | yes         | OpenSSL 1.1.1+ / 3.0+                                                          |
-| `drivers/dotnet`           | yes         | yes  | yes       | yes         | `SslStream`                                                                    |
-| `drivers/php`              | yes         | yes  | yes       | yes         | `stream_socket_client` + `streamcontext`                                        |
-| `drivers/zig`              | yes (partial) | no  | partial   | yes         | Zig 0.14.1 client TLS works without ALPN; custom CA and mTLS remain planned     |
-| `drivers/dart`             | yes         | yes  | yes       | yes         | `dart:io` `SecureSocket`                                                       |
+These are the abilities of the drivers. What the server accepts is in the
+[posture matrix](#posture-matrix).
+
+| Driver                     | TLS         | mTLS | OAuth-JWT | Notes                                                                          |
+|----------------------------|-------------|------|-----------|--------------------------------------------------------------------------------|
+| `crates/reddb-client`      | yes         | yes  | yes       | tokio-rustls; full ALPN support                                                |
+| `drivers/js` (Node, Bun)   | yes         | yes  | yes       | Native `node:tls`; ALPN fully supported                                        |
+| `drivers/bun`              | yes         | yes  | yes       | Same engine as `drivers/js`                                                    |
+| `drivers/python-asyncio`   | yes         | yes  | yes       | `asyncio + ssl`                                                                |
+| `drivers/python` (PyO3)    | yes         | yes  | yes       | TLS via embedded engine bridge                                                 |
+| `drivers/go`               | yes         | yes  | yes       | `crypto/tls`                                                                   |
+| `drivers/java`             | yes         | yes  | yes       | JSSE + Bouncy Castle                                                           |
+| `drivers/kotlin`           | yes (partial) | yes | yes       | ktor 2.3.12: ALPN works on JDK 11+, falls back to no-ALPN on 8                 |
+| `drivers/cpp`              | yes         | yes  | yes       | OpenSSL 1.1.1+ / 3.0+                                                          |
+| `drivers/dotnet`           | yes         | yes  | yes       | `SslStream`                                                                    |
+| `drivers/php`              | yes         | yes  | yes       | `stream_socket_client` + `streamcontext`                                        |
+| `drivers/zig`              | yes (partial) | no  | partial   | Zig 0.14.1 client TLS works without ALPN; custom CA and mTLS remain planned     |
+| `drivers/dart`             | yes         | yes  | yes       | `dart:io` `SecureSocket`                                                       |
 
 > [!NOTE]
 > Where ALPN support is partial, the driver still works against the
@@ -632,8 +538,7 @@ spec:
 | 0-RTT replay                        | 0-RTT not enabled (rustls server config opts out)          |
 | Renegotiation attacks               | TLS 1.3 has no renegotiation; TLS 1.2 uses RFC 5746 secure renegotiation |
 | Stolen API key                      | TLS confidentiality + short-lived session tokens + audit   |
-| Replayed HTTP request               | `X-RedDB-Timestamp` ±5 min skew + single-use nonce         |
-| Replayed JWT                        | `exp` validation + (recommended) IdP token revocation list |
+| Replayed HTTP request               | TLS confidentiality |
 | Compromised CA in chain             | Pinned `*-tls-client-ca` for mTLS; SHA-256 pinning roadmap |
 
 > [!NOTE]
@@ -641,7 +546,7 @@ spec:
 > against compromised credentials or compromised hosts. Pair TLS
 > with **at-rest encryption** ([encryption.md](encryption.md)),
 > **vault sealing** ([vault.md](vault.md)), and **audit logging**
-> ([tokens.md](tokens.md#audit-trail)) for defense in depth.
+> ([logging.md](../operations/logging.md#21-audit-log-operator-grade-events)) for defense in depth.
 
 ---
 
@@ -694,9 +599,9 @@ for now. HTTP/3 is on the [v1.1 roadmap](../release/v1.0-gate.md).
 The PG wire listener supports SSL request negotiation per the PG
 protocol — clients send the `SSLRequest` packet, server responds `S` to
 upgrade. Configure with the same `--wire-tls-cert` / `--wire-tls-key`
-flags or via the `RED_PG_TLS_*_FILE` companions. SCRAM-SHA-256 inside
+flags. SCRAM-SHA-256 inside
 TLS gives both confidentiality and replay-resistant auth on a single
-port. See [postgres-wire.md](../api/postgres-wire.md#tls-ssl).
+port. See [postgres-wire.md](../api/postgres-wire.md).
 
 ### How do I generate a dev cert manually?
 
@@ -721,11 +626,11 @@ the fingerprint to stderr — copy that into your driver's `tls.pin`.
    set the engine's `*-tls-bind` to a closed address).
 2. Issue a new cert + key from your CA.
 3. Replace `*.crt` and `*.key` on disk.
-4. `kill -HUP` the engine (or restart).
+4. Restart the server. Until then, it keeps using the old key.
 5. Audit-log and rotate any bearer tokens that traversed the
    compromised window — a leaked key implies a leaked session.
 
-See the [vault incident playbook](vault.md#incident-recovery) for the
+See the [vault incident playbook](vault.md#13-recovery-from-a-lost-or-leaked-certificate) for the
 full recovery flow.
 
 ---
@@ -735,10 +640,10 @@ full recovery flow.
 - [Policies](policies.md) — policies cover authorization; TLS covers transport.
 - [Vault (Certificate Seal)](vault.md) — auth state encryption at rest
 - [Encryption at Rest](encryption.md) — pager-level + infrastructure encryption
-- [Auth & Security Overview](overview.md) — RBAC, mTLS identity mapping, OAuth identity mode
-- [API Keys & Tokens](tokens.md) — bearer / SCRAM / OAuth / HMAC token reference
+- [Auth & Security Overview](overview.md) — RBAC, roles and login methods
+- [API Keys & Tokens](tokens.md) — bearer tokens, SCRAM and client certificates
 - [Connection Strings](../clients/connection-strings.md) — `https://`, `grpcs://`, `reds://` URL syntax
 - [Secret Inventory](../operations/secrets.md) — every secret in the stack, rotation matrix
 - [Operator Runbook](../operations/runbook.md) — day-2 operations
-- [PostgreSQL Wire](../api/postgres-wire.md#tls-ssl) — `SSLRequest` upgrade and SCRAM
+- [PostgreSQL Wire](../api/postgres-wire.md) — `SSLRequest` upgrade and SCRAM
 - [v1.0 Gate](../release/v1.0-gate.md) — what's wired, what's roadmap

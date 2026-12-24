@@ -80,6 +80,141 @@ mod tests {
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
 
+    /// While a transaction is open anywhere, a command that waits for its key
+    /// has a view from before the writer in front of it stored the value.
+    #[test]
+    fn a_command_that_waited_for_its_key_reads_what_was_stored_meanwhile() {
+        let commands: [(&str, &str, fn(i64) -> Option<i64>); 8] = [
+            ("up", "KV INCR counts.up", |n| Some(n + 1)),
+            ("down", "KV DECR counts.down", |n| Some(n - 1)),
+            ("up_ttl", "KV INCR counts.up_ttl EXPIRE 1 hr", |n| {
+                Some(n + 1)
+            }),
+            ("put_ttl", "KV PUT counts.put_ttl = 5 EXPIRE 1 hr", |_| {
+                Some(5)
+            }),
+            ("put_tags", "KV PUT counts.put_tags = 5 TAGS [api]", |_| {
+                Some(5)
+            }),
+            ("put_new", "KV PUT counts.put_new = 5 IF NOT EXISTS", Some),
+            ("swap", "KV CAS counts.swap EXPECT 10 SET 5", |n| {
+                Some(if n == 10 { 5 } else { n })
+            }),
+            ("gone", "KV DELETE counts.gone", |_| None),
+        ];
+        for replication in [None, Some(crate::replication::ReplicationConfig::primary())] {
+            let options = match replication {
+                Some(primary) => crate::RedDBOptions::in_memory().with_replication(primary),
+                None => crate::RedDBOptions::in_memory(),
+            };
+            let runtime = RedDBRuntime::with_options(options).expect("open");
+            runtime.execute_query("CREATE KV counts").expect("catalog");
+            let ops = KvAtomicOps::new(&runtime);
+            // The key is new in the first round and known in the second.
+            for round in 1..=2 {
+                for (key, command, expected) in commands {
+                    if round == 2 {
+                        ops.set(
+                            CollectionModel::KV,
+                            "counts",
+                            key,
+                            Value::Integer(1),
+                            None,
+                            false,
+                        )
+                        .expect("known key");
+                    }
+                    execution_context::set_current_connection_id(6861);
+                    runtime.execute_query("BEGIN").expect("idle transaction");
+                    execution_context::set_current_connection_id(6862);
+                    let lock = runtime.inner.rmw_locks.lock_for("counts", key);
+                    let gate = lock.lock();
+                    let idle = std::sync::Arc::strong_count(&lock);
+                    let waiter = {
+                        let rt = runtime.clone();
+                        std::thread::spawn(move || {
+                            execution_context::set_current_connection_id(6863);
+                            rt.execute_query(command).map(|_| ())
+                        })
+                    };
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while std::sync::Arc::strong_count(&lock) == idle {
+                        assert!(Instant::now() < until, "{command} never reached its key");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let stored = ops
+                        .incr_locked(CollectionModel::KV, "counts", key, 10, None)
+                        .expect("the writer in front");
+                    drop(gate);
+                    waiter.join().expect("thread").expect(command);
+                    execution_context::set_current_connection_id(6861);
+                    runtime.execute_query("COMMIT").expect("end");
+                    let expected = expected(stored);
+                    assert_eq!(
+                        ops.get(CollectionModel::KV, "counts", key).expect("read"),
+                        expected.map(Value::Integer),
+                        "{command}, round {round}"
+                    );
+                    let rows = runtime
+                        .execute_query(&format!("SELECT key FROM counts WHERE key = '{key}'"))
+                        .expect("rows")
+                        .result
+                        .records
+                        .len();
+                    assert_eq!(
+                        rows,
+                        usize::from(expected.is_some()),
+                        "rows of {command}, round {round}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_of_increments_continues_from_the_value_stored_before_it() {
+        let dir = tempfile::tempdir().expect("database directory");
+        let options = crate::RedDBOptions::persistent(dir.path().join("group.rdb"))
+            .with_bounded_disk_residency(false);
+        let runtime = RedDBRuntime::with_options(options).expect("open");
+        runtime.execute_query("CREATE KV rate").expect("catalog");
+        execution_context::set_current_connection_id(6864);
+        runtime.execute_query("BEGIN").expect("idle transaction");
+        let lock = runtime.inner.rmw_locks.lock_for("rate", "token");
+        let gate = lock.lock();
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let rt = runtime.clone();
+                std::thread::spawn(move || {
+                    execution_context::set_current_connection_id(6870 + writer);
+                    rt.execute_query("KV INCR rate.token").map(|_| ())
+                })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(10);
+        while lock
+            .counter_waiters
+            .get()
+            .and_then(|waiters| waiters.0.lock().as_ref().map(|group| group.requests.len()))
+            != Some(writers.len())
+        {
+            assert!(Instant::now() < until, "the writers did not form a group");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ops = KvAtomicOps::new(&runtime);
+        execution_context::set_current_connection_id(6865);
+        ops.incr_locked(CollectionModel::KV, "rate", "token", 10, None)
+            .expect("the writer in front");
+        drop(gate);
+        for writer in writers {
+            writer.join().expect("thread").expect("increment");
+        }
+        assert_eq!(
+            ops.get(CollectionModel::KV, "rate", "token").expect("read"),
+            Some(Value::Integer(18))
+        );
+    }
+
     #[test]
     fn overflow_leaves_the_valid_prefix_on_the_scalar_path() {
         let dir = tempfile::tempdir().expect("database directory");
@@ -412,8 +547,8 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
         }
         projected
     };
-    if let (Some(lsn), Err(detail)) = (lsn, projected) {
-        return Err(RedDBError::CommitUncertain { lsn, detail });
+    if let (Some(lsn), Err(cause)) = (lsn, projected) {
+        return Err(RedDBRuntime::stored_but_not_replicated_at(lsn, cause));
     }
     result
 }

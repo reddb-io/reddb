@@ -27,7 +27,7 @@ Required env minimum:
 
 | Variable | Purpose |
 |----------|---------|
-| `RED_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000` |
+| `REDDB_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000` |
 | `RED_BACKEND` | `fs`, `nfs`, `http` or `none`; `s3` only in your own build with `backend-s3` |
 | `RED_BACKEND` keys | `RED_S3_*` / `RED_FS_PATH` / `RED_HTTP_BACKEND_URL` per backend |
 | `RED_AUTO_RESTORE` | `true` to fetch the newest [online backup](backup.md#online-backup) into an empty volume |
@@ -43,7 +43,8 @@ env:
     value: /run/secrets/admin-token
 ```
 
-The `_FILE` companion wins over the inline value when both are set.
+Set either the variable or its `_FILE` companion. For the admin token, the certificate and
+the first administrator's login, the server doesn't start with both.
 
 ### Server capacity on small nodes
 
@@ -107,7 +108,15 @@ curl -s http://<host>:<port>/admin/status -H "Authorization: Bearer $RED_ADMIN_T
 curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN" | head
 ```
 
-`red doctor` exits 0 healthy / 1 warn / 2 critical and is safe to run from CI gates and on-call playbooks.
+`red doctor` exits with 0 (healthy), 1 (warning) or 2 (critical). **Without a successful online
+backup it exits with 1 at best,** also when you make your backups as stopped copies. A script
+should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
+replica is read-only.
+
+**If the server requires a login and uses policies,** leave `RED_ADMIN_TOKEN` unset. Use the login
+token or an API key of an administrator without a tenant in these three commands. For
+`red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
+[answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.
 
 ---
 
@@ -120,7 +129,7 @@ which setups support an online backup.
 ### Trigger an online backup
 
 This only works for a database in a single file, without a vault, and with a
-remote store. The official builds have no S3.
+remote store. The official builds have no S3. Make it while no updates are running.
 
 ```bash
 curl -X POST http://<host>:<port>/admin/backup \
@@ -142,7 +151,7 @@ database file that this server has open.
 
 ## 3. Failover and Promotion
 
-RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release after the safety contract has been chaos-tested at scale.
+You promote a replica by hand.
 
 > [!WARNING]
 > **Rows that only the old primary had are not on the promoted server.** Copy the
@@ -154,10 +163,22 @@ RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release af
 
 ### Promote a replica
 
-**Not tested: servers with a login or a vault, Kubernetes, a lease on S3, and choosing
-between several replicas (step 2).** We tested the other steps with v1.62.23, on servers
-without a login and with the lease on a local folder (`RED_BACKEND=fs`). We tested the
+**Not tested: Kubernetes, a lease on S3, and choosing between several replicas (step 2).** We
+tested the other steps with the lease on a local folder (`RED_BACKEND=fs`): with v1.62.23 on
+servers without a login, and with v1.62.24 on servers with a login and a vault. We tested the
 comparison in step 1 only twice: with an open connection and with a cut one.
+
+**Which token to use:**
+
+| Your servers | `GET /replication/status` | `POST /admin/failover/promote` |
+|---|---|---|
+| No login | none | `RED_ADMIN_TOKEN`, if it is set |
+| A login, `RED_ADMIN_TOKEN` not set | the login token of an administrator | the login token of an administrator |
+| A login, `RED_ADMIN_TOKEN` set | the login token of an administrator | `RED_ADMIN_TOKEN` |
+
+You get the login token from `POST /auth/login`. The administrators of the primary also work on
+the replica. With a login, start every server with `--vault --require-auth` and
+`REDDB_CERTIFICATE`, also in steps 6 and 7.
 
 1. **Stop all writes, and wait until the replicas have caught up.** Then compare two
    numbers from `GET /replication/status`: `last_applied_lsn` on the replica and
@@ -234,6 +255,9 @@ comparison in step 1 only twice: with an open connection and with a cut one.
    red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
    ```
 
+   - With a login, also set `REDDB_REPLICATION_USERNAME` and `REDDB_REPLICATION_API_KEY`. The
+     users and keys of the old primary are on the new one too. See
+     [Authenticated replication](../deployment/replication.md#authenticated-replication).
    - With its old folder, a server can miss rows and still report `healthy`. See the
      [known issue](../reference/limitations.md#known-issues).
    - Without the new term, it gets no new rows. Its status is `connecting`, but
@@ -274,21 +298,24 @@ The lease holds no data. The promoted database is still the same `.rdb` file.
 
 ## 4. Secret Rotation
 
-All sensitive env vars accept a `_FILE` companion. The runtime reads
-each file at boot **and** re-reads on `SIGHUP`, so secret rotation
-does not require a pod roll.
+| Secret | How the new value takes effect |
+|--------|--------------------------------|
+| Admin token in `RED_ADMIN_TOKEN_FILE` | At once |
+| Admin token in `RED_ADMIN_TOKEN` | After a restart |
+| S3 and HTTP backend credentials | After a restart |
+| TLS certificates and keys | After a restart |
+| `REDDB_CERTIFICATE` | It can't be replaced. See [Rotation procedure](../security/vault.md#rotation-procedure). |
 
-1. Update the secret in your KMS / Kubernetes Secret / Docker secret. The path bound to `*_FILE` should now point at the new value.
-2. Send `SIGHUP` to the RedDB process (`kubectl exec ... -- kill -HUP 1`, `systemctl kill --signal=SIGHUP reddb`, `docker kill --signal=SIGHUP <container>`). RedDB reloads the file in place; the previous value is invalidated immediately.
-3. If you prefer a roll, set `RED_BACKUP_ON_SHUTDOWN=true` so the graceful-shutdown path takes a final backup before exit.
+`SIGHUP` doesn't replace the restart: the server keeps the values that it loaded at the start.
 
 ### Admin token rotation
 
 ```bash
 # Generate a new token
 NEW=$(openssl rand -hex 32)
-echo -n "$NEW" > /run/secrets/admin-token
-# Restart with the new file. Old token immediately invalid.
+printf '%s' "$NEW" > /run/secrets/admin-token.new
+mv /run/secrets/admin-token.new /run/secrets/admin-token
+# No restart with RED_ADMIN_TOKEN_FILE. The old token is invalid at once.
 ```
 
 ---
@@ -345,7 +372,8 @@ Standard Prometheus scrape; metrics exposition format `text/plain; version=0.0.4
 
 ### Patch versions (engine 0.x.y → 0.x.z)
 
-Drop-in. Stop the old pod / restart the systemd unit. WAL format and manifest format are stable across patches.
+[Make a backup](backup.md#make-a-backup), replace the program, and start the server again. Keep
+the backup: an older version may not open a folder that a newer one has used.
 
 ### Minor versions
 
@@ -353,7 +381,7 @@ Read the release notes for any spec major bumps. The unified `MANIFEST.json` car
 
 ### Coordinated upgrade with replicas
 
-1. Upgrade replicas first, one at a time. Wait for `replica.apply_health == ok` after each.
+1. Upgrade replicas first, one at a time. Wait for `replica.apply_health == healthy` after each.
 2. Promote a known-good replica with all the steps in
    [Section 3](#3-failover-and-promotion). It accepts writes at once.
 3. Upgrade the old primary before you start it again in step 7 of that section. Like
@@ -390,7 +418,5 @@ Run quarterly:
 3. Stop the server and [copy its data folder](backup.md#make-a-backup).
 4. Restore the copy on another machine or volume, with the same certificate.
 5. Start a server on it.
-6. Check that `red doctor` exits 0, the counts are the same, and sample rows have the expected values.
+6. Check that `red doctor` doesn't exit with 2, the counts are the same, and sample rows have the expected values.
 7. Document the drill outcome (duration, any warns, any data loss).
-
-The chaos test suite (`tests/chaos_*` and `tests/drill_*`) covers the unhappy paths automatically; the manual drill covers the operator workflow + integration with your environment.

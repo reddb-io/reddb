@@ -55,7 +55,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | Syntax | Example | Status |
 | --- | --- | --- |
 | `SELECT <projection> FROM <collection>` | `SELECT id, name FROM users` | supported |
-| `FROM <collection> SELECT <projection>` | `FROM users SELECT id, name` | supported |
+| `FROM <collection> [WHERE <expr>] RETURN <projection>` | `FROM users WHERE id = 1 RETURN id, name` | supported |
 | `WHERE <expr>` | `SELECT * FROM users WHERE age >= $1` | supported |
 | `GROUP BY <expr> [HAVING <expr>]` | `SELECT status, COUNT(*) FROM jobs GROUP BY status HAVING COUNT(*) > 1` | supported |
 | `ORDER BY <expr> [ASC\|DESC] [NULLS FIRST\|LAST]` | `SELECT * FROM users ORDER BY created_at DESC LIMIT 10` | supported |
@@ -113,7 +113,7 @@ a subquery in `ON` or `WHERE`.
 | `ALTER TABLE` | `ALTER TABLE users ADD COLUMN email TEXT` | supported |
 | `DROP TABLE [IF EXISTS]` | `DROP TABLE IF EXISTS users` | supported |
 | `CREATE [UNIQUE] INDEX ... USING BTREE/HASH` | `CREATE UNIQUE INDEX users_email ON users (email) USING HASH` | supported |
-| `DROP INDEX` | `DROP INDEX users_email` | supported |
+| `DROP INDEX` | `DROP INDEX users_email ON users` | supported |
 | `DESCRIBE` / `DESC` | `DESCRIBE users` | supported |
 | `SHOW CREATE TABLE` | `SHOW CREATE TABLE users` | supported |
 | `SHOW INDEXES` / `SHOW INDICES` | `SHOW INDEXES ON users` | supported |
@@ -133,7 +133,7 @@ a subquery in `ON` or `WHERE`.
 | `CREATE SCHEMA` / `DROP SCHEMA` | `CREATE SCHEMA tenant_a` | supported |
 | `CREATE SEQUENCE` / `DROP SEQUENCE` | `CREATE SEQUENCE order_ids START WITH 100` | supported |
 | `CREATE SERVER` / `CREATE FOREIGN TABLE` | `CREATE SERVER pg FOREIGN DATA WRAPPER postgres OPTIONS (host 'db')` | partial |
-| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | supported |
+| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | [don't use it for now](limitations.md#known-issues) |
 | `VACUUM [FULL] [table]` | `VACUUM FULL users` | supported |
 | `ANALYZE [table]` | `ANALYZE users` | supported |
 
@@ -185,28 +185,28 @@ a subquery in `ON` or `WHERE`.
 | `INSERT INTO <graph> NODE (...) VALUES (...)` | `INSERT INTO social NODE (label, node_type) VALUES ('alice', 'User') RETURNING rid` | supported |
 | `INSERT INTO <graph> EDGE (...) VALUES (...)` | `INSERT INTO social EDGE (label, from_rid, to_rid) VALUES ('knows', $1, $2)` | supported |
 | `MATCH ... RETURN ...` | `MATCH (a)-[:FOLLOWS]->(b) RETURN b` | partial |
-| `GRAPH NEIGHBORHOOD` | `GRAPH NEIGHBORHOOD social FROM 'a' DEPTH 2` | supported |
-| `GRAPH SHORTEST_PATH` | `GRAPH SHORTEST_PATH social FROM 'a' TO 'b'` | supported |
-| `GRAPH TRAVERSE` | `GRAPH TRAVERSE social FROM 'a' DEPTH 3` | supported |
-| `GRAPH CENTRALITY` | `GRAPH CENTRALITY social ALGORITHM pagerank` | supported |
-| `GRAPH COMMUNITY` | `GRAPH COMMUNITY social ALGORITHM louvain` | supported |
-| `GRAPH COMPONENTS` | `GRAPH COMPONENTS social` | supported |
-| `GRAPH CYCLES` | `GRAPH CYCLES social` | supported |
-| `GRAPH TOPOLOGICAL_SORT` | `GRAPH TOPOLOGICAL_SORT deps` | supported |
-| `GRAPH PROPERTIES` | `GRAPH PROPERTIES social` | supported |
+| `GRAPH NEIGHBORHOOD` | `GRAPH NEIGHBORHOOD 'a' DEPTH 2` | supported |
+| `GRAPH SHORTEST_PATH` | `GRAPH SHORTEST_PATH FROM 'a' TO 'b'` | supported |
+| `GRAPH TRAVERSE` | `GRAPH TRAVERSE FROM 'a' DEPTH 3` | supported |
+| `GRAPH CENTRALITY` | `GRAPH CENTRALITY ALGORITHM pagerank` | supported |
+| `GRAPH COMMUNITY` | `GRAPH COMMUNITY ALGORITHM louvain` | supported |
+| `GRAPH COMPONENTS` | `GRAPH COMPONENTS` | supported |
+| `GRAPH CYCLES` | `GRAPH CYCLES` | supported |
+| `GRAPH TOPOLOGICAL_SORT` | `GRAPH TOPOLOGICAL_SORT` | supported |
+| `GRAPH PROPERTIES` | `GRAPH PROPERTIES` | supported |
 
 ## KV, Config, and Vault
 
 | Syntax | Example | Status |
 | --- | --- | --- |
 | `CREATE KV` / `DROP KV` | `CREATE KV settings` | supported |
-| `KV GET/PUT/DELETE` | `KV PUT settings:theme 'dark'` | supported |
-| Key `collection:key` rule | `settings:theme` addresses key `theme` in collection `settings` | supported |
-| `WATCH <kv>` | `WATCH settings:theme` | supported |
-| `SET CONFIG` / `SHOW CONFIG` | `SET CONFIG durability.mode = 'sync'` | supported |
+| `KV GET/PUT/DELETE` | `KV PUT settings.theme = 'dark'` | supported |
+| Key `collection.key` rule | `settings.theme` addresses key `theme` in collection `settings` | supported |
+| `KV WATCH` | `KV WATCH settings.theme` returns the address to watch over HTTP | supported |
+| `SET CONFIG` / `SHOW CONFIG` | `SET CONFIG logging.dir = '/var/log/reddb'` | supported |
 | `LIST CONFIG` / `WATCH CONFIG` / `INVALIDATE CONFIG` | `LIST CONFIG durability` | supported |
 | `CREATE VAULT` / `SET SECRET` / `SHOW SECRET` / `DELETE SECRET` | `SET SECRET openai.api_key = 'sk-...'` | supported |
-| `UNSEAL VAULT` / `WATCH VAULT` / `LIST VAULT` | `UNSEAL VAULT red.vault` | partial |
+| `UNSEAL VAULT` / `WATCH VAULT` / `LIST VAULT` | `UNSEAL VAULT secrets.api_token` | partial |
 | Blob `CACHE` API | HTTP `/cache/*`, SDK `db.cache.*` | supported over HTTP; unsupported on RedWire, gRPC and embedded stdio; see [Remote Blob Cache](/api/cache.md) |
 
 ## QUEUE
@@ -216,22 +216,22 @@ a subquery in `ON` or `WHERE`.
 | `CREATE QUEUE` / `DROP QUEUE` | `CREATE QUEUE jobs PRIORITY` | supported |
 | `ALTER QUEUE SET MODE` | `ALTER QUEUE jobs SET MODE fanout` | supported |
 | `QUEUE PUSH` / `LPUSH` / `RPUSH` | `QUEUE PUSH jobs '{"task":"ship"}' PRIORITY 10` | supported |
-| `QUEUE POP` / `LPOP` / `RPOP` | `QUEUE POP jobs 5` | supported |
+| `QUEUE POP` / `LPOP` / `RPOP` | `QUEUE POP jobs COUNT 5` | supported |
 | `QUEUE PEEK` | `QUEUE PEEK jobs 10` | supported |
-| `QUEUE ACK` / `QUEUE NACK` | `QUEUE ACK jobs 'msg-id'` | supported |
+| `QUEUE ACK` / `QUEUE NACK` | `QUEUE ACK jobs GROUP workers 'msg-id'` | supported |
 | `QUEUE PURGE` | `QUEUE PURGE jobs` | supported |
 | `QUEUE GROUP CREATE/READ` | `QUEUE GROUP CREATE jobs workers` | supported |
-| Queue events integration | `CREATE TABLE users (...) WITH EVENTS TO jobs` | supported |
+| Queue events integration | `CREATE TABLE users (id INT) WITH EVENTS TO jobs` | supported |
 
 ## TIMESERIES
 
 | Syntax | Example | Status |
 | --- | --- | --- |
 | `CREATE TIMESERIES` / `DROP TIMESERIES` | `CREATE TIMESERIES metrics` | supported |
-| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' [TTL '7d']` | supported; [`TTL` doesn't delete rows](../data-models/partition-ttl.md) |
+| `CREATE HYPERTABLE` / `DROP HYPERTABLE` | `CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'` | supported; [`TTL` doesn't delete rows](../data-models/partition-ttl.md) |
 | Retention | `CREATE TIMESERIES metrics RETENTION 30d` | supported |
-| Downsample / continuous aggregate surface | `CREATE TIMESERIES metrics DOWNSAMPLE 1m` | partial |
-| Insert points via SQL table path | `INSERT INTO metrics (ts, value) VALUES (NOW(), 42)` | supported |
+| Downsample / continuous aggregate surface | `CREATE TIMESERIES metrics DOWNSAMPLE 1h:5m:avg` | partial |
+| Insert points via SQL table path | `INSERT INTO metrics (metric, value) VALUES ('cpu', 42)` | supported |
 | Chunk helpers | `SELECT HYPERTABLE_SHOW_CHUNKS('metrics')` | partial |
 
 ## Probabilistic Structures (`red.sketches` & Tier B SQL)
@@ -243,7 +243,7 @@ Standalone synopses (`HLL`, `SKETCH`, `FILTER`) live in `red.sketches` (backed b
 | `CREATE HLL` / `DROP HLL` | `CREATE HLL visitors` | supported |
 | `HLL ADD` / `HLL COUNT` | `HLL ADD visitors 'user-1'` | supported |
 | `CREATE SKETCH` / `DROP SKETCH` | `CREATE SKETCH latencies` | supported |
-| `SKETCH ADD` / query commands | `SKETCH ADD latencies 12.4` | supported |
+| `SKETCH ADD` / query commands | `SKETCH ADD latencies '12.4'` | supported |
 | `CREATE FILTER` / `DROP FILTER` | `CREATE FILTER seen` | supported |
 | `FILTER ADD/CHECK` | `FILTER CHECK seen 'id-1'` | supported |
 | `SELECT * FROM red.sketches` | `SELECT name, kind, estimate, memory_bytes FROM red.sketches` | supported |

@@ -2,6 +2,11 @@
 
 RedDB includes a native vector engine for similarity search, supporting HNSW, IVF, product quantization, and hybrid retrieval. Vectors live alongside rows and graph entities in the same database.
 
+> [!WARNING]
+> Stay well below 100 vector collections. With more, a server started with `--role primary`
+> can stop saving, and **after the next stop it doesn't start again**. Keep several groups in
+> one collection instead, and read the [known issue](../reference/limitations.md#known-issues).
+
 ## SQL First
 
 If you want to work with vectors from the query language, RedDB exposes search commands directly in SQL-style syntax:
@@ -95,6 +100,79 @@ let vector_id = db.vector("docs")
 ```
 
 <!-- tabs:end -->
+
+### Insert vectors in batches
+
+**Send about 100 vectors in one `INSERT`, each vector as a parameter, over a `red://` address.**
+The numbers then go to the server in binary, so nobody has to write and read them as text.
+
+<!-- tabs:start -->
+
+#### **JavaScript**
+
+```js
+import { connect } from '@reddb-io/client'
+
+const db = await connect('red://localhost:5050')
+await db.query('CREATE VECTOR articles DIM 3 METRIC cosine')
+
+// Up to about 100 per INSERT. Use the vectors of your embedding model.
+const batch = [
+  { vector: [0.12, 0.91, 0.44], text: 'Account recovery' },
+  { vector: [0.85, 0.1, 0.2], text: 'Billing' },
+]
+
+const rows = batch.map((_, i) => `($${2 * i + 1}, $${2 * i + 2})`).join(', ')
+const params = batch.flatMap(({ vector, text }) => [vector, text])
+await db.query(`INSERT INTO articles VECTOR (dense, content) VALUES ${rows}`, params)
+
+await db.close()
+```
+
+#### **Python**
+
+```python
+import asyncio
+from reddb_asyncio import connect
+
+# Up to about 100 per INSERT. Use the vectors of your embedding model.
+batch = [
+    ([0.12, 0.91, 0.44], "Account recovery"),
+    ([0.85, 0.1, 0.2], "Billing"),
+]
+
+async def main():
+    async with await connect("red://localhost:5050") as db:
+        await db.query("CREATE VECTOR articles DIM 3 METRIC cosine")
+        rows = ", ".join(f"(${2 * i + 1}, ${2 * i + 2})" for i in range(len(batch)))
+        params = [value for pair in batch for value in pair]
+        await db.query(f"INSERT INTO articles VECTOR (dense, content) VALUES {rows}", params)
+
+asyncio.run(main())
+```
+
+<!-- tabs:end -->
+
+The Python example uses [`reddb-asyncio`](../clients/drivers/python-asyncio.md).
+
+These types go to the server in binary:
+
+| Client | Type of the parameter |
+|:-------|:----------------------|
+| JavaScript, Bun | array of numbers, `Float32Array` |
+| Python | `list` of numbers; for a NumPy array, use `.tolist()` |
+| Go | `[]float32`, `[]float64` |
+| Rust | `Vec<f32>`, `&[f32]` |
+| Java, .NET | `float[]` |
+| Kotlin | `FloatArray`, `List<Float>` |
+| PHP | list of numbers |
+
+The same statement works over HTTP too. There, the client sends the numbers as text.
+
+**Don't write long vectors into the statement itself.** Every number counts towards
+[the size of a statement](../reference/limitations.md#size-of-a-statement): with 128 numbers in each
+vector, 31 vectors fit in one `INSERT`, and with 1,536 numbers only 2. As parameters, 500 vectors
+of 1,536 numbers worked.
 
 ## Vector Fields
 
@@ -195,7 +273,7 @@ SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 
 ## Hybrid Search
 
-Combine structured filters with vector similarity:
+Combine a text search with vector similarity:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/hybrid/search \
@@ -204,10 +282,7 @@ curl -X POST http://127.0.0.1:5000/hybrid/search \
     "collections": ["docs"],
     "vector": [0.15, 0.89, 0.40, 0.30, 0.70, 0.85, 0.25, 0.50],
     "query": "neural networks",
-    "k": 10,
-    "filters": {
-      "topic": "ml-basics"
-    }
+    "k": 10
   }'
 ```
 
@@ -235,11 +310,13 @@ This is useful for debugging ingestion pipelines, checking metadata, or auditing
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/docs/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
-    {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
-    {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
+      {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
+      {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
+    ]
+  }'
 ```
 
 ## AUTO EMBED

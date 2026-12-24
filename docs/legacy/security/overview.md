@@ -3,8 +3,8 @@
 RedDB includes a built-in authentication and authorization system. The
 canonical authorization mechanism is **JSON policies** (IAM-style; see
 [Policies](policies.md) and the [Permissioning Handbook](permissions.md)).
-API keys, session tokens, mTLS, OAuth/OIDC,
-SCRAM, and HMAC handle authentication; an encrypted vault protects secrets
+API keys, session tokens and SCRAM
+handle authentication; an encrypted vault protects secrets
 at rest. The legacy three-role RBAC model (`read` / `write` / `admin`)
 remains as a fast-path fallback for clusters that have never created a
 policy — the moment any policy is defined, evaluation switches to
@@ -44,13 +44,16 @@ with `--vault` and `REDDB_VAULT_PASSPHRASE` before you create them.
 
 Production-style first boot can use all three explicitly, or use
 `--bootstrap-preset production` / `REDDB_BOOTSTRAP_PRESET=production`
-which enables them unless `--no-auth` is set.
+which enables them unless `--no-auth` is set. Start an existing database with the same login options every time:
+`--vault --require-auth`.
 
 The first-boot presets are `simple` (default, creates nothing), `production`
 (one policy-governed admin with an allow-all policy), `cloud` (a head admin
 plus a customer admin), and `regulated` (no admin; installs audit/evidence
 guardrails and enables query-audit infrastructure). `production` and `cloud`
-auto-enable auth and the vault. Every preset is policy-first — see
+auto-enable auth and the vault. `regulated` doesn't turn on the login: add
+`--vault --require-auth` and [create the first administrator](../deployment/first-boot.md#bootstrap-presets).
+Every preset is policy-first — see
 [First Boot Contract](../deployment/first-boot.md#bootstrap-presets) for the
 per-preset behavior and credential flags.
 
@@ -91,11 +94,23 @@ Some work reaches beyond one tenant. It needs a user with the `admin` role and
 - the routes that work on the files of the server: checkpoints, snapshots,
   exports, retention, repair, index rebuilds and backups. A user without a
   tenant needs only the `write` role for these;
+- changing graph projections and analytics jobs, `/tick`,
+  `/serverless/reclaim` and `/serverless/warmup`, over gRPC too. They work on
+  the whole server;
 - downloading or deleting AI models on the server;
 - `VACUUM`, `ANALYZE`, `SCRUB`, `EVENTS BACKFILL`, `CREATE SCHEMA` and
   `DROP SCHEMA`;
-- the [settings](../getting-started/configuration.md) that only an admin may
-  write, such as `backup.*` and `ai.*`.
+- the [settings of the server](../getting-started/configuration.md), such as
+  `backup.*`, `ai.*` and `storage.*`;
+- adding users to a group or removing them. Groups belong to the whole server.
+
+A shared table with row policies or tenancy also holds the rows of other
+tenants. To change or drop it, or to add a column or an index, a user of a
+tenant needs an access policy without `tenant_match` that belongs to no tenant.
+The same holds for a table that another tenant created. For a table that was
+created within the tenant, every access policy counts. RedDB records this for
+`CREATE`, but not for `CREATE QUEUE` or a collection that a first write creates.
+There, an administrator without a tenant sets the row policies.
 
 ## Bootstrap
 
@@ -141,10 +156,10 @@ policies for any production deployment.
 |:-------|:-------|:------------|
 | API Key | `Authorization: Bearer <key>` | Optional expiration (`expires_in_secs`) |
 | Session Token | `Authorization: Bearer <token>` | Valid until `expires_at` or earlier invalidation |
-| Client Certificate (mTLS) | TLS handshake | Per-connection |
-| OAuth / OIDC JWT | `Authorization: Bearer <jwt>` | Token lifetime |
 | SCRAM-SHA-256 | RedWire handshake / PG SASL | Per-connection |
-| HMAC-signed request | `X-RedDB-Key-Id` + `-Timestamp` + `-Nonce` + `-Signature` | Per-request, ±5 min window, single-use nonce |
+
+An embedding Rust program can also accept [OAuth / OIDC tokens](#oauth--oidc). A
+[client certificate](#client-certificates) protects the connection, but isn't a login.
 
 ## Transport posture
 
@@ -154,39 +169,28 @@ surface each transport exposes; the canonical reference (with flags,
 env vars, and reverse-proxy patterns) is
 [Transport TLS](transport-tls.md).
 
-| Transport | TLS termination | mTLS | OAuth-JWT | Bearer | SCRAM | HMAC-signed | Replay-resistant |
-|-----------|-----------------|------|-----------|--------|-------|-------------|------------------|
-| RedWire (`red://`, `reds://`)  | tokio-rustls + ALPN `redwire/1`  | no | programmatic auth path | yes | yes | no  | yes (SCRAM nonce) |
-| HTTP (`http://`, `https://`)   | rustls in the HTTP server        | yes | programmatic auth path | yes | no  | yes | yes (HMAC ts skew) |
-| gRPC                           | tonic `ServerTlsConfig`          | yes | programmatic auth path | yes | no | no | application-level |
-| PG wire                        | per-protocol `SSLRequest` upgrade| yes | no  | no  | yes | no  | n/a |
-| Embedded (`red:///path`)       | n/a (no socket)                  | n/a | n/a | n/a | n/a | n/a | n/a |
+| Transport | TLS termination | Can require a client certificate | Bearer | SCRAM |
+|-----------|-----------------|------|--------|-------|
+| RedWire (`red://`, `reds://`)  | tokio-rustls + ALPN `redwire/1`  | no | yes | yes |
+| HTTP (`http://`, `https://`)   | rustls in the HTTP server        | yes | yes | no  |
+| gRPC                           | tonic `ServerTlsConfig`          | yes | yes | no |
+| PG wire                        | per-protocol `SSLRequest` upgrade| no | no  | yes |
+| Embedded (`red:///path`)       | n/a (no socket)                  | n/a | n/a | n/a |
 
 See [Transport TLS](transport-tls.md) for the full matrix, HTTP/RedWire CLI
-flags, gRPC TLS env settings, `*_FILE` secret companions, mTLS deployment,
-OAuth configuration, and reverse-proxy patterns.
+flags, gRPC TLS env settings, client certificates, and reverse-proxy patterns.
 
-### mTLS client certificates
+### Client certificates
 
-Enable the cert authenticator via `AuthConfig.cert`. Two modes map
-the certificate to a RedDB identity:
-
-- **`CommonName`** — the subject's CN is looked up against the user
-  registry
-- **`SanRfc822Name`** — the certificate's `subjectAltName rfc822Name`
-  extension is used as the username
-
-Optional OID-to-role mapping lets custom X.509 extensions carry the
-caller's RedDB role directly, avoiding a user-registry lookup.
+HTTPS and gRPC can require a certificate from your own CA. It decides who can connect,
+not who the user is: each request still needs a token. See
+[Client certificate (mTLS)](tokens.md#client-certificate-mtls).
 
 ### OAuth / OIDC
 
-Enable the OAuth validator via `AuthConfig.oauth`. The validator
-accepts a pluggable `JwtVerifier` closure so you pick the signing
-algorithm and key source (JWKS, shared secret, HSM). Validates the
-standard `iss`, `aud`, `exp`, and `nbf` claims and maps a claim
-(default `preferred_username`) onto a RedDB identity. The same
-validator path is used by HTTP, gRPC, and the RedWire handshake.
+`red server` has no setting for tokens of an identity provider. A Rust program that embeds
+the server can validate them. See
+[OAuth in your own Rust program](transport-tls.md#oauth-in-your-own-rust-program).
 
 ### SCRAM-SHA-256
 
@@ -197,15 +201,6 @@ does not enable SCRAM on the listener by itself.
 
 See [password rotation](../operations/secrets.md#change-a-password) and
 [SCRAM connections](tokens.md#scram-sha-256).
-
-### HMAC-signed requests
-
-Tamper-evident, replay-protected request signing for cross-org
-webhooks and high-trust automation. Canonical string is
-`{method}\n{path}\n{timestamp}\n{nonce}\n{sha256(body)}`, signed
-with the shared secret minted at API-key creation. Nonces are
-remembered server-side for the validity window (±5 min default).
-Details: [`tokens.md`](tokens.md#hmac-signed-requests).
 
 ### Row-level security & tenancy
 
@@ -221,10 +216,9 @@ Per-row authorization on top of authentication:
 - **RBAC**: Role-based access control (admin, write, read)
 - **API Keys**: Persistent tokens for service accounts
 - **Session Tokens**: Time-limited tokens from login
-- **mTLS**: Client certificate authentication (CN / SAN / OID roles)
-- **OAuth / OIDC**: JWT bearer-token validation with pluggable verifier
+- **Client certificates**: HTTPS and gRPC can require one for each connection, in addition to the login
+- **OAuth / OIDC**: JWT validation, for Rust programs that embed the server
 - **SCRAM-SHA-256**: RFC 5802 challenge/response in RedWire + PG wire
-- **HMAC-signed requests**: timestamped + nonce-protected request signatures
 - **Row-Level Security**: Per-row predicates via CREATE POLICY
 - **Multi-Tenancy**: Declarative `TENANT BY` + session tenant handle
 - **Encrypted Vault / Secret values**: Auth secrets and `Secret` values use the vault/secret encryption pipeline when configured
@@ -232,5 +226,5 @@ Per-row authorization on top of authentication:
 - **Password Hashing**: Secure password storage
 - **`Secret` column type**: Transparent AES-256-GCM field-level encryption, keyed by the vault
 - **`Password` column type**: argon2id hashing with `VERIFY_PASSWORD()` comparator
-- **`_FILE` secrets convention**: every sensitive env var (`RED_ADMIN_TOKEN`, `RED_S3_SECRET_KEY`, `RED_BACKEND_HTTP_AUTH`, …) honours an `*_FILE` companion that wins over the inline value. Pairs with Kubernetes Secrets, Docker secrets, and systemd `LoadCredential`.
-- **Live secret rotation via SIGHUP**: sending `SIGHUP` records a reload event and re-reads per-request `*_FILE` secrets on their next use. TLS listener certs are loaded at listener start; rotate those with a restart or rolling restart.
+- **`_FILE` secrets convention**: every sensitive env var (`RED_ADMIN_TOKEN`, `RED_S3_SECRET_KEY`, `RED_HTTP_BACKEND_AUTH_HEADER`, …) honours an `*_FILE` companion. Set only one of the two. Pairs with Kubernetes Secrets, Docker secrets, and systemd `LoadCredential`.
+- **New admin token without a restart**: with `RED_ADMIN_TOKEN_FILE`, a new token works as soon as the file has it. Storage credentials and TLS certificates are loaded at the start and need a restart or rolling restart.

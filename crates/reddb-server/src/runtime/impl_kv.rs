@@ -296,6 +296,10 @@ impl<'a> KvAtomicOps<'a> {
         };
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
+        let _latest = (!vault_model)
+            .then(|| self.read_latest())
+            .transpose()?
+            .flatten();
         let vault_store = self.runtime.inner.db.snapshot().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -547,6 +551,11 @@ impl<'a> KvAtomicOps<'a> {
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
+        let _latest = lock
+            .is_some()
+            .then(|| self.read_latest())
+            .transpose()?
+            .flatten();
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -868,6 +877,7 @@ impl<'a> KvAtomicOps<'a> {
         by: i64,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
+        let _latest = self.read_latest()?;
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -1009,6 +1019,7 @@ impl<'a> KvAtomicOps<'a> {
         if deltas.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        let _latest = self.read_latest()?;
         let db = self.runtime.db();
         let store = db.store();
         let topology = self
@@ -1170,6 +1181,7 @@ impl<'a> KvAtomicOps<'a> {
         )?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
+        let _latest = self.read_latest()?;
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -1491,9 +1503,11 @@ impl<'a> KvAtomicOps<'a> {
         // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        store
-            .create_collection(collection)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let _creating = super::ddl::polymorphic_resolver::CREATING_KV.lock();
+        let db = self.runtime.inner.db.snapshot();
+        if !super::ddl::polymorphic_resolver::create_if_missing(&db, collection, model)? {
+            return self.ensure_declared_model(model, collection);
+        }
         self.runtime
             .inner
             .db
@@ -1514,6 +1528,29 @@ impl<'a> KvAtomicOps<'a> {
         Ok(resolver
             .record(key)?
             .and_then(|record| record.value.map(|value| (value, record.id))))
+    }
+
+    /// The caller holds the lock of its key. A command outside of a transaction
+    /// took its view before it waited for that lock. Until the guard is dropped
+    /// it reads what the writer before it stored.
+    fn read_latest(&self) -> RedDBResult<Option<super::execution_context::CurrentSnapshotGuard>> {
+        // Without a statement view, each read takes a new one.
+        let Some(mut view) = super::impl_core::capture_current_snapshot() else {
+            return Ok(None);
+        };
+        if self.runtime.current_xid().is_some()
+            || view.serializable_reader.is_some()
+            || !view.own_xids.is_empty()
+        {
+            return Ok(None);
+        }
+        view.snapshot = view.manager.fresh_read_snapshot();
+        if view.branch.is_some() {
+            view.branch = self.runtime.vcs_branch_read_view(&view.snapshot, None)?;
+        }
+        Ok(Some(
+            super::execution_context::CurrentSnapshotGuard::install(view),
+        ))
     }
 
     /// Whether `collection` retains MVCC history (opted into versioning).
@@ -2700,25 +2737,42 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            "vault",
-            Self::vault_target_resource(collection, key),
-        );
-        if let Some(owner_tenant) = owner_tenant {
-            resource = resource.with_tenant(owner_tenant.to_string());
-        } else if tenant.is_some() {
-            resource.name = format!("tenant/platform/{}", resource.name);
-        }
+        let resource_of = |key: &str| {
+            let mut resource = crate::auth::policies::ResourceRef::new(
+                "vault",
+                Self::vault_target_resource(collection, key),
+            );
+            if let Some(owner_tenant) = owner_tenant {
+                resource = resource.with_tenant(owner_tenant.to_string());
+            } else if tenant.is_some() {
+                resource.name = format!("tenant/platform/{}", resource.name);
+            }
+            resource
+        };
+        let resource = resource_of(key);
+        // A denial holds for every name of the entry, a permission for one.
+        let others = super::rule_columns::other_key_names(key);
         let ctx = crate::auth::policies::EvalContext {
             principal_tenant: tenant.clone(),
-            current_tenant: tenant,
+            current_tenant: tenant.clone(),
             peer_ip: None,
             mfa_present: false,
             now_ms: crate::utils::now_unix_millis() as u128,
             principal_is_admin_role: role == crate::auth::Role::Admin,
             principal_is_platform_scoped: principal_id.tenant.is_none(),
         };
-        let allowed = if owner_tenant != ctx.principal_tenant.as_deref() {
+        let denied = !others.is_empty() && {
+            use crate::auth::policies::{evaluate, Decision, Policy};
+            let policies = auth_store.effective_policies(&principal_id);
+            let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+            others.iter().any(|other| {
+                let decision = evaluate(&policies, action, &resource_of(other), &ctx);
+                matches!(decision, Decision::Deny { .. })
+            })
+        };
+        let allowed = if denied {
+            false
+        } else if owner_tenant != ctx.principal_tenant.as_deref() {
             // Legacy admin role is authority inside its own tenant, never an
             // implicit platform or cross-tenant secret grant.
             auth_store.check_policy_authz(&principal_id, action, &resource, &ctx)

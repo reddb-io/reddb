@@ -127,6 +127,9 @@ pub(super) fn try_evaluate_projection_function(
     arguments: &[reddb_rql::ast::Projection],
     source: &UnifiedRecord,
 ) -> crate::RedDBResult<Option<Value>> {
+    if is_embed(name) {
+        return super::join_filter::try_evaluate_embed(arguments, source);
+    }
     let projection = reddb_rql::ast::Projection::Function(
         name.split(':').next().unwrap_or(name).to_string(),
         arguments.to_vec(),
@@ -148,6 +151,13 @@ pub(super) fn try_evaluate_projection_function(
     super::join_filter::try_evaluate_scalar_function_with_db(db, name, arguments, source)
 }
 
+/// Whether a select-list function, which may carry its label, is `EMBED`.
+pub(super) fn is_embed(name: &str) -> bool {
+    name.split(':')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("EMBED"))
+}
+
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
@@ -155,7 +165,7 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
+                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
                 ) || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
@@ -274,6 +284,12 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 Err(_) => Err(EvalError::InvalidRegularExpression),
             }
             .map_err(|error| crate::RedDBError::Query(error.to_string()));
+        }
+        if name == "EMBED" {
+            let text = args.first().ok_or_else(|| {
+                crate::RedDBError::Query("EMBED needs a text as its first argument".into())
+            })?;
+            return embed_text(text, args.get(1)).map(Some);
         }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
@@ -490,12 +506,20 @@ pub(super) fn try_dispatch_checked_function(
     args: &[Value],
 ) -> crate::RedDBResult<Option<Value>> {
     check_function_access(db, name, args)?;
-    Ok(match name {
+    let value = match name {
         "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
         "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
         name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
         name => dispatch_hypertable_retention(db, name, args),
-    })
+    };
+    if let Some(Value::Text(object)) = args.first() {
+        match name {
+            "CA_REGISTER" | "CA_DROP" => db.save_aggregate(object)?,
+            "MODEL_REGISTER" | "MODEL_DROP" => db.save_model(object)?,
+            _ => {}
+        }
+    }
+    Ok(value)
 }
 
 pub(super) fn kv_function_value(db: &RedDB, collection: &str, key: &str) -> Option<Value> {
@@ -764,85 +788,66 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 .insert(scope, prompt, response, embedding, None);
             Some(Value::Boolean(true))
         }
-        "EMBED" => {
-            let text = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                other => other.display_string(),
-            };
-            let provider_hint = args.get(1).and_then(|v| match v {
-                Value::Text(s) => Some(s.to_string()),
-                _ => None,
-            });
-            embed_text(db, &text, provider_hint.as_deref())
-        }
+        // Only `ORDER BY` and the conditions of a `JOIN` get here. They can't
+        // return an error yet, so a failure counts as `NULL` there.
+        "EMBED" => embed_text(args.first()?, args.get(1)).ok(),
         _ => None,
     }
 }
 
-pub(super) fn embed_text_public(
-    db: &RedDB,
-    text: &str,
-    provider_hint: Option<&str>,
-) -> Option<Value> {
-    embed_text(db, text, provider_hint)
-}
-
-fn embed_text(db: &RedDB, text: &str, provider_hint: Option<&str>) -> Option<Value> {
-    // Resolve provider from explicit hint, then fall back to the
-    // runtime-wide default captured in `red.config`. Ollama and other
-    // OpenAI-compatible endpoints share the same embeddings wire shape;
-    // only the api_base and model differ.
-    let kv_getter = |k: &str| -> Result<Option<String>, crate::RedDBError> {
-        Ok(
-            lookup_latest_kv_value(db, "red.config", k).and_then(|v| match v {
-                Value::Text(s) => Some(s.to_string()),
-                _ => None,
-            }),
-        )
+/// `EMBED(text [, provider])`. It uses the same provider, key and permission
+/// lookup as `ASK` and `AUTO EMBED`, and reports every failure: a stored `NULL`
+/// would look like a row without text. Empty text has no embedding.
+pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDBResult<Value> {
+    let text = match text {
+        Value::Null => return Ok(Value::Null),
+        Value::Text(text) => text.to_string(),
+        other => other.display_string(),
     };
-    // Embeddings follow the embeddings task pointer (ADR-0068 §5), not the
-    // inference/ASK provider, when no explicit hint is supplied.
-    let provider = match provider_hint {
-        Some(name) => crate::ai::parse_provider(name).ok()?,
-        None => crate::ai::resolve_embeddings_provider(&kv_getter).ok()?,
-    };
-    if !provider.is_openai_compatible() {
-        // Anthropic / providers without embedding parity fall out —
-        // caller will see Null. A later sprint widens this.
-        return None;
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
     }
-
+    let provider = match provider {
+        None | Some(Value::Null) => "",
+        Some(Value::Text(name)) => name.as_ref(),
+        Some(_) => {
+            return Err(crate::RedDBError::Query(
+                "EMBED: the provider must be a text".into(),
+            ))
+        }
+    };
+    let runtime = super::execution_context::statement_runtime()
+        .ok_or_else(|| crate::RedDBError::Query("EMBED requires an active statement".into()))?;
+    let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
+    super::ai::provider_gate::enforce(&runtime, &provider)?;
+    if !provider.is_openai_compatible() {
+        return Err(crate::RedDBError::Query(format!(
+            "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
+            provider.token()
+        )));
+    }
     let crate::ai::AiConnection { api_key, api_base } =
-        crate::ai::resolve_connection(&provider, None, &|kv_key| {
-            Ok(
-                lookup_latest_kv_value(db, "red.config", kv_key).and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                }),
-            )
-        })
-        .ok()?;
-
-    let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-
-    let transport = crate::runtime::ai::transport::AiTransport::new(
-        crate::runtime::ai::transport::AiTransportConfig::default(),
-    );
+        crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
     let request = crate::ai::OpenAiEmbeddingRequest {
         api_key,
-        model,
-        inputs: vec![text.to_string()],
+        model: crate::ai::resolve_embeddings_model_from_runtime(&runtime, &provider, None),
+        inputs: vec![text],
         dimensions: None,
         api_base,
     };
-    match crate::runtime::ai::block_on_ai(async move {
+    let transport = crate::runtime::ai::transport::AiTransport::new(
+        crate::runtime::ai::transport::AiTransportConfig::default(),
+    );
+    let response = crate::runtime::ai::block_on_ai(async move {
         crate::ai::openai_embeddings_async(&transport, request).await
     })
-    .and_then(|result| result)
-    {
-        Ok(resp) => resp.embeddings.into_iter().next().map(Value::Vector),
-        Err(_) => None,
-    }
+    .and_then(|result| result)?;
+    response
+        .embeddings
+        .into_iter()
+        .next()
+        .map(Value::Vector)
+        .ok_or_else(|| crate::RedDBError::Query("EMBED: the provider sent no embedding".into()))
 }
 
 pub(super) fn dispatch_model_function_public(
@@ -1249,69 +1254,82 @@ fn ca_entity_numeric_field(
     }
 }
 
-fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
+/// The aggregate that the arguments of `CA_REGISTER` describe: `None` when one
+/// is missing or unknown, `Some(None)` when one has the wrong type.
+pub(super) fn aggregate_from_args(
+    args: &[Value],
+) -> Option<Option<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec>> {
     use crate::storage::timeseries::continuous_aggregate::{
         ContinuousAggregateColumn, ContinuousAggregateSpec,
     };
     use crate::storage::timeseries::AggregationType;
 
+    // CA_REGISTER(name, source, bucket_duration, alias, agg, field
+    //             [, refresh_lag, max_interval])
+    let ca_name = match args.first()? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let source = match args.get(1)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let bucket = match args.get(2)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let alias = match args.get(3)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let agg = match args.get(4)? {
+        Value::Text(s) => AggregationType::from_str(s)?,
+        _ => return Some(None),
+    };
+    let field = match args.get(5)? {
+        Value::Text(s) => s.to_string(),
+        _ => return Some(None),
+    };
+    let lag = args
+        .get(6)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "0s".to_string());
+    let max_interval = args
+        .get(7)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "365d".to_string());
+
+    ContinuousAggregateSpec::from_durations(
+        ca_name,
+        source,
+        &bucket,
+        vec![ContinuousAggregateColumn {
+            alias,
+            source_column: field,
+            agg,
+        }],
+        &lag,
+        &max_interval,
+    )
+    .map(Some)
+}
+
+fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
+    use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec;
+
     let engine = db.continuous_aggregates();
 
     match name {
         "CA_REGISTER" => {
-            // CA_REGISTER(name, source, bucket_duration, alias, agg, field
-            //             [, refresh_lag, max_interval])
-            let ca_name = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
+            let Some(spec) = aggregate_from_args(args)? else {
+                return Some(Value::Null);
             };
-            let source = match args.get(1)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let bucket = match args.get(2)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let alias = match args.get(3)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let agg = match args.get(4)? {
-                Value::Text(s) => AggregationType::from_str(s)?,
-                _ => return Some(Value::Null),
-            };
-            let field = match args.get(5)? {
-                Value::Text(s) => s.to_string(),
-                _ => return Some(Value::Null),
-            };
-            let lag = args
-                .get(6)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "0s".to_string());
-            let max_interval = args
-                .get(7)
-                .and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "365d".to_string());
-
-            let spec = ContinuousAggregateSpec::from_durations(
-                ca_name,
-                source,
-                &bucket,
-                vec![ContinuousAggregateColumn {
-                    alias,
-                    source_column: field,
-                    agg,
-                }],
-                &lag,
-                &max_interval,
-            )?;
             engine.register(spec);
             if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
                 rt.invalidate_result_cache();
@@ -1754,21 +1772,28 @@ fn vcs_commit_index(db: &RedDB) -> HashMap<String, VcsCommitNode> {
     else {
         return HashMap::new();
     };
-    manager
-        .query_all(|_| true)
-        .into_iter()
-        .filter_map(|entity| {
-            let row = entity.data.as_row()?;
-            let hash = row_text_field(row, "id")?;
-            Some((
+    let mut commits = HashMap::new();
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+        let Some(row) = entity.data.as_row() else {
+            return true;
+        };
+        if let Some(hash) = row_text_field(row, "id") {
+            commits.insert(
                 hash,
                 VcsCommitNode {
                     parents: row_string_list_field(row, "parents"),
                     height: row_u64_field(row, "height").unwrap_or(0),
                 },
-            ))
-        })
-        .collect()
+            );
+        }
+        true
+    });
+    if let Err(error) = read {
+        // Without every commit, a wrong ancestor would look like the right one.
+        tracing::warn!(%error, "the commits cannot be read");
+        return HashMap::new();
+    }
+    commits
 }
 
 fn collect_vcs_ancestors(
@@ -2780,5 +2805,164 @@ mod tests {
             ),
             Value::Float(40.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod kv_function_tests {
+    use crate::runtime::execution_context::{
+        clear_current_connection_id, set_current_connection_id,
+    };
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+    use std::sync::Arc;
+
+    fn select(rt: &RedDBRuntime, sql: &str) -> Value {
+        let result = rt
+            .execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(result.result.records.len(), 1, "{sql}");
+        result.result.records[0].get("v").expect("v").clone()
+    }
+
+    const NEW: &str = "SELECT KV('items', 'fresh') AS v";
+    const OLD: &str = "SELECT KV('items', 'prior') AS v";
+    const DEFAULT: &str = "SELECT KV('items', 'fresh', 'missing') AS v";
+
+    #[test]
+    fn kv_function_denied_collection_returns_null_after_an_authorized_read() {
+        use crate::auth::enforcement_mode::PolicyEnforcementMode;
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query("CREATE KV items").unwrap();
+        rt.execute_query("KV PUT items.fresh = 'visible'").unwrap();
+        assert_eq!(select(&rt, NEW), Value::text("visible"));
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("reader", "pw", Role::Write).unwrap();
+        let policy = r#"{"id":"scoped","version":1,"statements":[
+            {"effect":"allow","actions":["*"],"resources":["*"]},
+            {"effect":"deny","actions":["*"],"resources":["collection:items"]}
+        ]}"#;
+        auth.put_policy(Policy::from_json_str(policy).unwrap())
+            .unwrap();
+        auth.attach_policy(PrincipalRef::User(UserId::platform("reader")), "scoped")
+            .unwrap();
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        rt.set_auth_store(auth);
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some(("reader".to_owned(), Role::Write)),
+            auth_principal: Some(UserId::platform("reader")),
+            tenant: None,
+            peer: Default::default(),
+        };
+        with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
+    }
+
+    #[test]
+    fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query("CREATE KV items").unwrap();
+        rt.execute_query("KV PUT items.prior = 'committed'")
+            .unwrap();
+        set_current_connection_id(901);
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query("KV PUT items.fresh = 'new'").unwrap();
+        rt.execute_query("KV PUT items.prior = 'updated'").unwrap();
+        assert_eq!(select(&rt, NEW), Value::text("new"));
+        assert_eq!(select(&rt, OLD), Value::text("updated"));
+        assert_eq!(select(&rt, DEFAULT), Value::text("new"));
+
+        // Join the reader before ending the transaction. No timing assumptions.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    set_current_connection_id(902);
+                    assert_eq!(select(&rt, NEW), Value::Null);
+                    assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
+                    assert_eq!(select(&rt, OLD), Value::text("committed"));
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+        });
+        rt.execute_query("ROLLBACK").unwrap();
+        clear_current_connection_id();
+        assert_eq!(select(&rt, NEW), Value::Null);
+        assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
+        assert_eq!(select(&rt, OLD), Value::text("committed"));
+    }
+
+    #[test]
+    fn kv_function_expired_rows_are_hidden_resident_reopened_and_under_an_overlay() {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::storage::engine::BTree;
+        use crate::storage::unified::{Metadata, MetadataValue};
+        use reddb_engine::storage::collection_read::PagedCollection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("keys.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        let open = || {
+            let mut rt = RedDBRuntime::with_options(options.clone()).unwrap();
+            rt.stop_background_tasks_for_test();
+            rt
+        };
+        let check = |rt: &RedDBRuntime| {
+            assert_eq!(select(rt, NEW), Value::Null);
+            assert_eq!(select(rt, DEFAULT), Value::text("missing"));
+            assert_eq!(select(rt, OLD), Value::text("live"));
+        };
+        {
+            let rt = open();
+            rt.execute_query("CREATE KV items").unwrap();
+            rt.execute_query("KV PUT items.prior = 'live'").unwrap();
+            rt.execute_query("KV PUT items.fresh = 'expired'").unwrap();
+            // Warm both SQL shapes before setting a past deadline without a
+            // query-level invalidation, just as time passing would do.
+            assert_eq!(select(&rt, NEW), Value::text("expired"));
+            assert_eq!(select(&rt, DEFAULT), Value::text("expired"));
+            let (_, id) = rt.get_kv("items", "fresh").unwrap().unwrap();
+            let mut metadata = Metadata::new();
+            metadata.set("_expires_at", MetadataValue::Timestamp(1));
+            rt.db().store().set_metadata("items", id, metadata).unwrap();
+            check(&rt);
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        check(&rt);
+        let store = rt.db().store();
+        let manager = store.get_collection("items").unwrap();
+        let root = store.collection_root_page("items").unwrap();
+        let base = PagedCollection::new(Arc::new(BTree::with_root(
+            Arc::clone(store.pager().unwrap()),
+            root,
+        )));
+        manager.install_backing(
+            Arc::new(base),
+            root,
+            store.format_version(),
+            128 * 1024,
+            manager.count() as u64,
+        );
+        rt.invalidate_result_cache();
+        check(&rt);
+        rt.execute_query("KV PUT items.fresh = 'replacement'")
+            .unwrap();
+        assert_eq!(
+            rt.get_kv("items", "fresh").unwrap().unwrap().0,
+            Value::text("replacement")
+        );
+        assert_eq!(select(&rt, DEFAULT), Value::text("replacement"));
+        assert_eq!(select(&rt, OLD), Value::text("live"));
     }
 }

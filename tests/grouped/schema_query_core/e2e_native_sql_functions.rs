@@ -191,7 +191,7 @@ fn aggregate_functions_fold_real_rows_and_ignore_nulls() {
     let row = &result.result.records[0];
     assert_eq!(row.get("row_count"), Some(&Value::Integer(4)));
     assert_eq!(row.get("present"), Some(&Value::Integer(3)));
-    assert_eq!(row.get("total"), Some(&Value::Integer(6)));
+    assert_eq!(row.get("total"), Some(&Value::Float(6.0)));
     assert_eq!(row.get("mean"), Some(&Value::Float(2.0)));
     assert_eq!(row.get("least"), Some(&Value::Float(1.0)));
     assert_eq!(row.get("greatest"), Some(&Value::text("c")));

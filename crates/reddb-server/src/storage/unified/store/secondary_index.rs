@@ -420,6 +420,24 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// A replay that does not fit in memory saves in the middle, before any
+    /// index is registered, and leaves the tables it saved without published
+    /// indexes. Until the next checkpoint every key of an INSERT would be
+    /// looked up by reading its whole table, and that INSERT can be what the
+    /// checkpoint waits for. So build them before the first statement.
+    pub(crate) fn publish_secondary_indices_missed_by_replay(&self) {
+        if self.replay_checkpoint_flushes() == 0 {
+            return;
+        }
+        let collections: Vec<String> = self.secondary_index_specs.read().keys().cloned().collect();
+        for collection in collections {
+            if let Err(error) = self.publish_collection_secondary_indices(&collection) {
+                // The next checkpoint builds them; reads scan until then.
+                tracing::warn!(%collection, %error, "indexes were not built after the replay");
+            }
+        }
+    }
+
     /// Build and publish any missing non-deferred secondary index trees
     /// (including user-declared optional HASH/BTREE indexes) over a single
     /// collection's existing immutable checkpoint base (`B-41`).
@@ -564,6 +582,12 @@ impl UnifiedStore {
                 }),
         };
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
+    }
+
+    /// Postings of a collection without rows on disk: none.
+    pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
+        let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
+        Some(SecondaryIndexRead::new(tree))
     }
 
     /// [`Self::secondary_index`] without the publication lock, for a reader that

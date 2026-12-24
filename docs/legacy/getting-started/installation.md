@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | ba
 Install a specific version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v0.1.2
+curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash -s -- --version v1.62.25
 ```
 
 Install the prerelease channel:
@@ -266,23 +266,19 @@ Build the image locally:
 docker build -t reddb .
 ```
 
-Run HTTP:
+Run it without a login, reachable only from your computer:
 
 ```bash
-docker run --rm -it \
-  -p 5000:5000 \
-  -v $(pwd)/data:/data \
-  reddb red server --http --path /data/reddb.rdb --bind 0.0.0.0:5000
+docker run --rm \
+  -e REDDB_NO_AUTH=true \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
+  reddb
 ```
 
-Run gRPC:
-
-```bash
-docker run --rm -it \
-  -p 55055:55055 \
-  -v $(pwd)/data:/data \
-  reddb red server --grpc --path /data/reddb.rdb --bind 0.0.0.0:55055
-```
+This serves RedWire on `5050`, gRPC on `55055` and HTTP on `5000`. To keep the data and use a
+login, see [Docker](docker.md).
 
 ## Linux service install
 
@@ -291,7 +287,7 @@ sudo ./scripts/install-systemd-service.sh \
   --binary /usr/local/bin/red \
   --grpc \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:55055
+  --bind 127.0.0.1:55055
 ```
 
 ## Next step

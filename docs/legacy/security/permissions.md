@@ -139,7 +139,7 @@ Evaluation is easier to reason about if you keep the layers distinct.
 
 | Layer | Purpose | Example |
 |---|---|---|
-| Authentication | Prove who the caller is | API key, session token, OAuth JWT, SCRAM, mTLS |
+| Authentication | Prove who the caller is | API key, session token, SCRAM |
 | Principal | The user/service account identity | `alice`, `svc_ingest`, `tenant/acme/alice` |
 | Group | Shared policy attachment target | `analysts`, `tenant_admins`, `ingest_workers` |
 | Legacy role | Coarse compatibility fallback | `read`, `write`, `admin` |
@@ -209,7 +209,7 @@ Recommended group design:
 | `analysts` | Read analytical tables and vectors, no writes |
 | `ingest_workers` | Insert-only data ingestion |
 | `queue_workers` | Queue processing service accounts |
-| `tenant_admins` | Tenant-scoped broad access with `tenant_match` |
+| `<tenant>_admins`, one for each tenant | Rows of their own tenant, and tables with the tenant's prefix |
 | `policy_admins` | Can manage policy documents, not necessarily data |
 
 ### PUBLIC
@@ -441,13 +441,14 @@ read by name, such as `SELECT deep.city FROM docs`.
 
 ### Key-value
 
-KV is a user-facing model over the collection layer.
+To limit a whole key/value collection, write the rule for `table:<collection>`. To allow
+access, name `table:<collection>` and `collection:<collection>` in the same rule. To limit
+single keys, use a row policy on the column `key`.
 
-| Resource | Meaning | Example |
-|---|---|---|
-| `kv:<collection>/*` | Every key in a KV collection | `kv:config/*` |
-| `kv:<collection>/<key>` | One key | `kv:config/max_retries` |
-| `kv-prefix:<collection>/<prefix>*` | Key prefix family | `kv:sessions/user:42:*` |
+| Rule | Example |
+|---|---|
+| A whole collection | `table:config` together with `collection:config` |
+| Single keys | `CREATE POLICY app1_keys ON config USING (key LIKE 'app1/%')`, then `ALTER TABLE config ENABLE ROW LEVEL SECURITY` |
 
 Action mapping:
 
@@ -458,9 +459,8 @@ Action mapping:
 | overwrite existing key | `update` |
 | delete key | `delete` |
 
-For current runtime enforcement through SQL, a KV collection is still checked
-as `table:<collection>` on SQL `INSERT`/`SELECT`/`UPDATE`/`DELETE`. Use the
-KV resource names in simulator tests and future-facing policy docs.
+See the [recipe for one prefix](../guides/permissions-cookbook.md#5-key-value-writer-for-one-prefix)
+for a complete example.
 
 ### Graphs
 
@@ -621,6 +621,8 @@ Policy management actions are wired today:
 }
 ```
 
+Policies and groups are managed by an administrator of the server.
+
 User lifecycle actions are also wired today. Protect platform-owned accounts
 with explicit Deny statements instead of relying on ownership flags:
 
@@ -744,21 +746,8 @@ This account cannot read the data it writes unless you add `select`.
 
 ### 4. Tenant-matched admin
 
-```json
-{
-  "version": 1,
-  "id": "tenant-admin",
-  "statements": [
-    {
-      "sid": "tenant-only",
-      "effect": "allow",
-      "actions": ["*"],
-      "resources": ["*"],
-      "condition": { "tenant_match": true }
-    }
-  ]
-}
-```
+Use [Recipe 2 of the policy page](policies.md#recipe-2--tenant-admin-no-cross-tenant). It names the allowed actions, the shared
+tables and the tenant's own tables, with one policy and one group for each tenant.
 
 Pair with declarative tenancy:
 
@@ -785,17 +774,14 @@ Canonical policy shape:
       "sid": "read-config-kv",
       "effect": "allow",
       "actions": ["select"],
-      "resources": ["kv:config/*", "table:config"]
+      "resources": ["table:config", "collection:config"]
     }
   ]
 }
 ```
 
-Why both resources:
-
-- `kv:config/*` is the model-specific resource name for simulator, audit,
-  and future direct KV hooks.
-- `table:config` covers SQL reads that see KV as records in a collection.
+Name both resources: `table:config` covers SQL, and `collection:config` covers
+`/collections/config/kvs/<key>`.
 
 ### 6. KV writer for one prefix
 
@@ -805,19 +791,26 @@ Why both resources:
   "id": "session-cache-writer",
   "statements": [
     {
-      "sid": "write-session-prefix",
+      "sid": "write-sessions",
       "effect": "allow",
       "actions": ["insert", "update", "delete"],
-      "resources": ["kv:sessions/session:*", "table:sessions"]
+      "resources": ["table:sessions", "collection:sessions"]
     },
     {
       "sid": "no-global-config",
       "effect": "deny",
       "actions": ["*"],
-      "resources": ["kv:config/*", "table:config"]
+      "resources": ["table:config"]
     }
   ]
 }
+```
+
+This rule covers the whole collection. To limit the user to one prefix, add a row policy:
+
+```sql
+CREATE POLICY session_keys ON sessions USING (key LIKE 'session:%');
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ```
 
 ### 7. Document collection with owner RLS
@@ -1058,6 +1051,7 @@ Worker:
 
 This is not the same as data admin. A policy admin can manage policy
 documents and attachments. Give data access separately.
+Policies and groups are managed by an administrator of the server.
 
 ### 15. Break-glass access
 
@@ -1142,10 +1136,10 @@ Use the simulator for every policy before attaching it:
 ```sql
 SIMULATE alice ACTION select ON table:orders;
 SIMULATE alice ACTION insert ON table:orders;
-SIMULATE alice ACTION select ON kv:config/max_retries;
-SIMULATE alice ACTION select ON node:social/user;
-SIMULATE alice ACTION select ON vector:docs/123;
-SIMULATE alice ACTION update ON message:jobs/abc;
+SIMULATE alice ACTION select ON 'table:config';
+SIMULATE alice ACTION select ON 'node:social/user';
+SIMULATE alice ACTION select ON 'vector:docs/123';
+SIMULATE alice ACTION update ON 'message:jobs/abc';
 ```
 
 HTTP:

@@ -142,5 +142,5 @@ registry.register_wrapper("mywrapper", Arc::new(MyWrapper { ... }));
 
 ## See also
 
-- [CSV Import / COPY](../query/maintenance.md#csv-import--copy)
+- [CSV import](../query/maintenance.md#csv-import--copy)
 - [CREATE TABLE](../query/create-table.md)

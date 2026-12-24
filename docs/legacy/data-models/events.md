@@ -126,8 +126,7 @@ Consumers should order by `lsn` within a collection and deduplicate by
 ## Operations
 
 > [!WARNING]
-> **Some changes send no event yet:** an inserted document, an inserted graph node, and
-> `KV DELETE`. The change itself is stored. See the
+> **Some changes send no event yet:** an inserted graph node and `KV DELETE`. The change itself is stored. See the
 > [known issue](../reference/limitations.md#known-issues).
 
 | Operation | Event behavior |
@@ -179,6 +178,15 @@ CREATE TABLE orders (id INT, status TEXT, amount INT)
   WITH EVENTS TO paid_orders WHERE status = 'paid';
 ```
 
+The condition follows the rules of `WHERE` in a query. For a `DELETE`, it tests the
+row as it was before. It can't have a subquery or a parameter.
+
+If a condition can't be tested, the subscription sends nothing. `red.subscriptions` then shows the reason
+in `filter_error`, and the server log has it too. Drop the subscription and create it
+again.
+
+An event of an inserted document shows its fields next to `body`, as `SELECT *` does.
+
 A collection can have multiple named subscriptions:
 
 ```sql
@@ -213,8 +221,17 @@ and its event together at the store WAL boundary. See
 [ADR 0015](../../../.red/adr/0015-events-dual-write-window.md) for the historical
 dual-write window that this same-batch path closed.
 
-If the target queue is full or the outbox exceeds configured pressure limits,
-RedDB routes the payload to `<queue>_outbox_dlq`, emits an operator event, and
+A target queue without a `MAX_SIZE` and without a reader grows without a limit
+and can fill the disk. That includes the queue RedDB creates for you. Read the
+events, or create the queue with a `MAX_SIZE` before you subscribe.
+
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages
+that other connections are still writing, so with several writers the queue can
+hold more: usually one message more for each other writer, but a whole batch, or
+all messages of an open transaction, if that is what the other writer adds.
+
+If the target queue has a `MAX_SIZE` and is full, RedDB routes the payload to
+`<queue>_outbox_dlq`, emits an operator event, and
 updates Prometheus counters:
 
 ```text

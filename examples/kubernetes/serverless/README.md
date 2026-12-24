@@ -3,13 +3,13 @@
 > [!WARNING]
 > **All data is lost when Kubernetes replaces the pod.** The manifest keeps `/data` in an
 > `emptyDir`, and as it is, RedDB makes no copy elsewhere. Use it only to try RedDB out.
-> To keep data, use [`../reddb.yaml`](../reddb.yaml), which has a volume.
+> To keep data, use [`../standalone/`](../standalone/README.md), which has a volume.
 
 Single-writer `Deployment` tuned for ephemeral / scale-to-zero / remote-backed
 environments:
 
 - **Bounded memory (`REDDB_MEMORY_BUDGET=256MiB`):** Explicit memory budget matching container limits (`256Mi` request / `512Mi` limit).
-- **Fast drain & shutdown:** `RED_DRAIN_TIMEOUT_SECS=10`, `RED_SHUTDOWN_TIMEOUT_SECS=15`, `terminationGracePeriodSeconds: 20`.
+- **Fast shutdown:** `terminationGracePeriodSeconds: 20`.
 - **Strict network separation:** Client Service (`sessionAffinity: None`) exposes HTTP and RedWire ONLY (never internal gRPC `55055`).
 
 ## Deploy with `kubectl`
@@ -40,6 +40,9 @@ in `reddb-serverless-config`.
 ## Deploy with Helm
 
 This uses the `reddb-auth` Secret created above and an S3 credentials Secret named `reddb-s3`.
+
+**The official images don't include S3** and don't start with `backend=s3`. Build your own
+image with the Cargo feature `backend-s3`, and set `image.repository` and `image.tag`.
 
 ```bash
 helm install reddb ./charts/reddb \

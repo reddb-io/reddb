@@ -38,6 +38,11 @@ mod having;
 use having::JoinHaving;
 #[path = "join_paged_documents.rs"]
 mod paged_documents;
+#[path = "join_sorted_rows.rs"]
+mod sorted_rows;
+#[path = "join_through_index.rs"]
+mod through_index;
+use sorted_rows::SortedRows;
 
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
@@ -176,6 +181,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let mut bound = query.clone();
+    through_index::copy_inner_key_condition(runtime, db, &mut bound);
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
         // key. Adding those projected columns leaves group membership intact.
@@ -237,39 +243,9 @@ pub(crate) fn execute_runtime_canonical_join_node(
         runtime_join_table_context(query);
 
     match node.operator.as_str() {
-        "filter" => {
-            let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
-            if let Some(filter) = bind_join_filter(db, query)?.as_ref() {
-                // The row test reads a subquery as "no value", and NOT would
-                // then accept every row.
-                if super::super::where_subquery::contains_subquery(&filter_to_expr(filter)) {
-                    return Err(RedDBError::Query(
-                        "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
-                    ));
-                }
-                let mut result = Ok(());
-                records.retain(|record| {
-                    if result.is_err() {
-                        return false;
-                    }
-                    match try_evaluate_runtime_join_filter_with_db(
-                        Some(db),
-                        record,
-                        filter,
-                        left_table_name,
-                        left_table_alias,
-                        right_table_name,
-                        right_table_alias,
-                    ) {
-                        Ok(accepts) => accepts,
-                        Err(error) => {
-                            result = Err(error);
-                            false
-                        }
-                    }
-                });
-                result?;
-            }
+        "filter" | "join" => {
+            let mut records = Vec::new();
+            stream_runtime_canonical_join_node(runtime, node, query, &mut records)?;
             Ok(records)
         }
         "join_aggregate" => {
@@ -280,21 +256,14 @@ pub(crate) fn execute_runtime_canonical_join_node(
             aggregate_join_records(db, query, &projections, &arguments, &output, &records)
         }
         "sort" | "document_sort" | "entity_sort" => {
-            let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
             if !query.order_by.is_empty() {
-                records.sort_by(|left, right| {
-                    compare_runtime_join_order_with_db(
-                        Some(db),
-                        left,
-                        right,
-                        &query.order_by,
-                        left_table_name,
-                        left_table_alias,
-                        right_table_name,
-                        right_table_alias,
-                    )
-                });
-            } else if node.operator == "entity_sort" {
+                let mut rows = SortedRows::new(db, query);
+                let child = canonical_join_child(node)?;
+                stream_runtime_canonical_join_node(runtime, child, query, &mut rows)?;
+                return Ok(rows.finish());
+            }
+            let mut records = execute_runtime_canonical_join_child(runtime, node, query)?;
+            if node.operator == "entity_sort" {
                 records.sort_by(compare_runtime_ranked_records);
             }
             Ok(records)
@@ -340,22 +309,94 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 })
                 .collect()
         }
-        "join" => {
-            let mut records = execute_runtime_canonical_join_base(
-                runtime,
-                node,
-                query,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            )?;
-            join_own_columns::fill_absent(query, &mut records);
-            Ok(records)
-        }
         other => Err(RedDBError::Query(format!(
             "unsupported canonical join operator {other}"
         ))),
+    }
+}
+
+/// Sends the rows of a node to `output`. A condition and a join pass on each
+/// row at once, so that the output decides what stays in memory.
+fn stream_runtime_canonical_join_node(
+    runtime: &RedDBRuntime,
+    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    query: &JoinQuery,
+    output: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
+    match node.operator.as_str() {
+        "filter" => {
+            let child = canonical_join_child(node)?;
+            let db_guard = runtime.inner.db.snapshot();
+            let db = db_guard.as_ref();
+            let Some(filter) = bind_join_filter(db, query)? else {
+                return stream_runtime_canonical_join_node(runtime, child, query, output);
+            };
+            // The row test reads a subquery as "no value", and NOT would
+            // then accept every row.
+            if super::super::where_subquery::contains_subquery(&filter_to_expr(&filter)) {
+                return Err(RedDBError::Query(
+                    "a subquery in the condition of a JOIN did not run; run it first, or use it in FROM (SELECT ... WHERE ...)".into(),
+                ));
+            }
+            let mut accepted = AcceptedRows {
+                db,
+                filter: &filter,
+                tables: runtime_join_table_context(query),
+                output,
+            };
+            stream_runtime_canonical_join_node(runtime, child, query, &mut accepted)
+        }
+        "join" if join_own_columns::current().is_empty() => {
+            execute_runtime_canonical_join_base(runtime, node, query, output)
+        }
+        "join" => {
+            let mut records = Vec::new();
+            execute_runtime_canonical_join_base(runtime, node, query, &mut records)?;
+            join_own_columns::fill_absent(query, &mut records);
+            push_all(output, records)
+        }
+        _ => push_all(
+            output,
+            execute_runtime_canonical_join_node(runtime, node, query)?,
+        ),
+    }
+}
+
+fn push_all(output: &mut dyn JoinOutput, records: Vec<UnifiedRecord>) -> RedDBResult<()> {
+    output.reserve(records.len());
+    records
+        .into_iter()
+        .try_for_each(|record| output.push(record))
+}
+
+/// Passes on the rows that the condition of the statement accepts.
+struct AcceptedRows<'a> {
+    db: &'a RedDB,
+    filter: &'a Filter,
+    tables: (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    ),
+    output: &'a mut dyn JoinOutput,
+}
+
+impl JoinOutput for AcceptedRows<'_> {
+    fn push(&mut self, record: UnifiedRecord) -> RedDBResult<()> {
+        let (left_name, left_alias, right_name, right_alias) = self.tables;
+        if try_evaluate_runtime_join_filter_with_db(
+            Some(self.db),
+            &record,
+            self.filter,
+            left_name,
+            left_alias,
+            right_name,
+            right_alias,
+        )? {
+            self.output.push(record)?;
+        }
+        Ok(())
     }
 }
 
@@ -1191,11 +1232,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
     runtime: &RedDBRuntime,
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     query: &JoinQuery,
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> RedDBResult<Vec<UnifiedRecord>> {
+    output: &mut dyn JoinOutput,
+) -> RedDBResult<()> {
+    let (left_table_name, left_table_alias, right_table_name, right_table_alias) =
+        runtime_join_table_context(query);
     if node.children.len() != 2 {
         return Err(RedDBError::Query(
             "canonical join operator must contain exactly two child plans".to_string(),
@@ -1203,7 +1243,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
     }
 
     if query.lateral {
-        return super::lateral::execute_lateral_join(runtime, &node.children[0], query);
+        let records = super::lateral::execute_lateral_join(runtime, &node.children[0], query)?;
+        return push_all(output, records);
     }
 
     let join_type = canonical_join_type(node)?;
@@ -1234,7 +1275,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
 
     let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
         .then(std::time::Instant::now);
-    let pruned_inputs = if crate::runtime::masking::any_active_masking() {
+    let masked = crate::runtime::masking::any_active_masking();
+    let pruned_inputs = if masked {
         None
     } else {
         match join_strategy {
@@ -1248,9 +1290,21 @@ pub(crate) fn execute_runtime_canonical_join_base(
             _ => None,
         }
     };
-    let (inputs, _document_memory) = match pruned_inputs {
-        Some(inputs) => inputs,
-        None => (
+    let indexed_inputs = if masked || pruned_inputs.is_some() {
+        None
+    } else {
+        through_index::try_inputs(
+            runtime,
+            node,
+            query,
+            &join_type,
+            [&left_join_field, &right_join_field],
+        )?
+    };
+    let (inputs, _document_memory) = match (pruned_inputs, indexed_inputs) {
+        (Some(inputs), _) => inputs,
+        (None, Some(inputs)) => (inputs, None),
+        (None, None) => (
             (
                 execute_runtime_canonical_expr_node(
                     runtime,
@@ -1368,7 +1422,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
             left = left_records.len(), right = right_records.len(),
             input_us = start.elapsed().as_micros(), "join inputs ready");
     }
-    let mut joined = match join_strategy {
+    match join_strategy {
         CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
             left_query,
             &left_records,
@@ -1380,6 +1434,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
             right_table_alias,
             &right_join_field,
             join_type,
+            output,
         ),
         CanonicalJoinStrategy::HashJoin => execute_runtime_hash_join(
             left_query,
@@ -1392,6 +1447,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
             right_table_alias,
             &right_join_field,
             join_type,
+            output,
         ),
         CanonicalJoinStrategy::NestedLoop => execute_runtime_full_scan_join(
             left_query,
@@ -1404,6 +1460,7 @@ pub(crate) fn execute_runtime_canonical_join_base(
             right_table_alias,
             &right_join_field,
             join_type,
+            output,
         ),
         CanonicalJoinStrategy::GraphLookupJoin => execute_runtime_graph_lookup_join(
             left_query,
@@ -1416,10 +1473,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
             right_table_alias,
             &right_join_field,
             join_type,
+            output,
         ),
     }?;
-    joined.extend(unmatched);
-    Ok(joined)
+    push_all(output, unmatched)
 }
 
 pub(crate) fn execute_runtime_canonical_join_child(
@@ -1427,13 +1484,18 @@ pub(crate) fn execute_runtime_canonical_join_child(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let child = node.children.first().ok_or_else(|| {
+    execute_runtime_canonical_join_node(runtime, canonical_join_child(node)?, query)
+}
+
+fn canonical_join_child(
+    node: &crate::storage::query::planner::CanonicalLogicalNode,
+) -> RedDBResult<&crate::storage::query::planner::CanonicalLogicalNode> {
+    node.children.first().ok_or_else(|| {
         RedDBError::Query(format!(
             "canonical join operator {} is missing its child plan",
             node.operator
         ))
-    })?;
-    execute_runtime_canonical_join_node(runtime, child, query)
+    })
 }
 
 pub(crate) fn runtime_join_table_context(
@@ -1685,7 +1747,7 @@ pub(crate) fn project_runtime_join_record_with_db(
             Projection::Column(column) | Projection::Alias(column, _)
                 if column.starts_with("LIT:") =>
             {
-                reddb_engine::query::runtime::projection_value::decode_projection_literal(column)
+                reddb_rql::projection_literal::decode_projection_literal(column)
             }
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
@@ -1709,6 +1771,9 @@ pub(crate) fn project_runtime_join_record_with_db(
                     right_table_name,
                     right_table_alias,
                 )))
+            }
+            Projection::Function(name, args) if super::super::expr_eval::is_embed(name) => {
+                super::super::join_filter::try_evaluate_embed(args, source)?
             }
             Projection::Function(name, args) => {
                 super::super::join_filter::try_evaluate_scalar_function_with_db(
@@ -2115,6 +2180,9 @@ fn try_execute_direct_table_radix_join(
     let out_sources_ref = out_sources.as_slice();
     let out_schema_ref = &out_schema;
     let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+    let row_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    let emitted = std::sync::atomic::AtomicUsize::new(0);
+    let emitted_ref = &emitted;
     let cancel_ref = &cancel;
     let cancelled_ref = &cancelled_flag;
 
@@ -2136,6 +2204,19 @@ fn try_execute_direct_table_radix_join(
                 let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
                 let est: usize = l_chunk.iter().map(Vec::len).sum();
                 let mut out = Vec::with_capacity(est);
+                // Every 256 rows: stop when all workers together are over the row
+                // limit, or when the query is cancelled or out of time.
+                let must_stop = |rows: usize| {
+                    if !rows.is_multiple_of(256) {
+                        return false;
+                    }
+                    if cancel_ref.is_active() && cancel_ref.check().is_err() {
+                        cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                        || emitted_ref.fetch_add(256, std::sync::atomic::Ordering::Relaxed) + 256
+                            > row_limit
+                };
 
                 for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
                     if cancel_ref.is_active()
@@ -2199,6 +2280,9 @@ fn try_execute_direct_table_radix_join(
                                     std::sync::Arc::clone(out_schema_ref),
                                     row_vals,
                                 ));
+                                if must_stop(out.len()) {
+                                    return out;
+                                }
                                 cur = next[pos];
                             }
                         } else if is_left_outer {
@@ -2231,7 +2315,7 @@ fn try_execute_direct_table_radix_join(
         cancel.check()?;
     }
 
-    crate::runtime::materialization_limit::guard(db, "join", total_emitted)?;
+    crate::runtime::materialization_limit::check("join", total_emitted, row_limit)?;
     let mut records = Vec::with_capacity(total_emitted);
     for mut batch in worker_batches {
         records.append(&mut batch);
@@ -3390,7 +3474,7 @@ fn try_evaluate_runtime_join_filter_with_db(
             "WHERE requires a boolean expression".into(),
         )),
     };
-    reddb_engine::query::runtime::filter::evaluate_filter_truth(filter, &|filter| {
+    reddb_engine::query::runtime::filter::evaluate_conditions(filter, &|filter| {
         // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
         // row there.
         if let Filter::CompareExpr {
@@ -3434,7 +3518,6 @@ fn try_evaluate_runtime_join_filter_with_db(
         )
         .map(Some)
     })
-    .map(|truth| truth == Some(true))
 }
 
 fn evaluate_runtime_join_filter_leaf(
@@ -3628,89 +3711,4 @@ fn evaluate_runtime_join_filter_leaf(
         .and_then(runtime_value_text)
         .is_some_and(|value| value.contains(substring)),
     })
-}
-
-pub(crate) fn compare_runtime_join_order(
-    left: &UnifiedRecord,
-    right: &UnifiedRecord,
-    clauses: &[OrderByClause],
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> Ordering {
-    compare_runtime_join_order_with_db(
-        None,
-        left,
-        right,
-        clauses,
-        left_table_name,
-        left_table_alias,
-        right_table_name,
-        right_table_alias,
-    )
-}
-
-pub(crate) fn compare_runtime_join_order_with_db(
-    db: Option<&RedDB>,
-    left: &UnifiedRecord,
-    right: &UnifiedRecord,
-    clauses: &[OrderByClause],
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> Ordering {
-    for clause in clauses {
-        let (left_value, right_value) = if let Some(ref expr) = clause.expr {
-            (
-                super::super::expr_eval::evaluate_runtime_expr_with_db(
-                    db,
-                    expr,
-                    left,
-                    left_table_name,
-                    left_table_alias,
-                ),
-                super::super::expr_eval::evaluate_runtime_expr_with_db(
-                    db,
-                    expr,
-                    right,
-                    left_table_name,
-                    left_table_alias,
-                ),
-            )
-        } else {
-            (
-                resolve_runtime_join_field(
-                    left,
-                    &clause.field,
-                    left_table_name,
-                    left_table_alias,
-                    right_table_name,
-                    right_table_alias,
-                ),
-                resolve_runtime_join_field(
-                    right,
-                    &clause.field,
-                    left_table_name,
-                    left_table_alias,
-                    right_table_name,
-                    right_table_alias,
-                ),
-            )
-        };
-        let ordering =
-            reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
-                &crate::runtime::execution_context::secret_query_input,
-                left_value.as_ref(),
-                right_value.as_ref(),
-                clause.ascending,
-                clause.nulls_first,
-            );
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-
-    runtime_record_identity_key(left).cmp(&runtime_record_identity_key(right))
 }

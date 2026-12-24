@@ -182,9 +182,7 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
         .map(|entry| entry.0.as_slice())
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    assert!(tree
-        .delete_sorted_postings(&doomed)
-        .expect("remove postings"));
+    assert!(tree.change_sorted(&doomed, &[]).expect("remove postings"));
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
     assert!(writes < 1000, "{writes} page writes for 4000 postings");
     assert_eq!(ordered_keys(&tree), (4000..8000).collect::<Vec<_>>());
@@ -196,13 +194,13 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
     let repeated = entries[4000].0.as_slice();
     let next = entries[4001].0.as_slice();
     assert!(!tree
-        .delete_sorted_postings(&[repeated, repeated, next])
+        .change_sorted(&[repeated, repeated, next], &[])
         .expect("missing posting"));
     let rest: Vec<&[u8]> = entries[4001..]
         .iter()
         .map(|entry| entry.0.as_slice())
         .collect();
-    assert!(tree.delete_sorted_postings(&rest).expect("drain tree"));
+    assert!(tree.change_sorted(&rest, &[]).expect("drain tree"));
     assert!(tree.is_empty());
 }
 
@@ -349,7 +347,7 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
             }
         }
         let fresh: Vec<_> = fresh.into_iter().collect();
-        tree.insert_sorted(&fresh).expect("sorted insert");
+        tree.change_sorted(&[], &fresh).expect("sorted insert");
         model.extend(fresh);
 
         // Existing keys keep their length; new ones join the batch.
@@ -399,7 +397,7 @@ fn a_sorted_batch_reaches_each_leaf_once() {
         .map(|key| (key.to_be_bytes().to_vec(), row.clone()))
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    tree.insert_sorted(&odd).expect("sorted insert");
+    tree.change_sorted(&[], &odd).expect("sorted insert");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
     // Every leaf fills and splits once on the way to twice the rows.
     assert!(
@@ -423,6 +421,210 @@ fn a_sorted_batch_reaches_each_leaf_once() {
         .map(|(key, _)| u64::from_be_bytes(key.try_into().expect("key")))
         .collect();
     assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
+}
+
+/// A checkpoint of scattered updates changes one key in each of many leaves.
+/// Those leaves are rarely in memory, so every page beyond the way to the
+/// leaf counts: a new key used to read the leaf twice and its neighbour, and
+/// a removed one the leaf three times.
+#[test]
+fn a_change_to_a_leaf_reads_only_the_way_to_it() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    // From the last key to the first every split leaves two leaves half full.
+    for key in (0..20_000_u64).rev() {
+        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
+    }
+    assert_eq!(tree_depth(&pages, &tree), 2);
+    let scattered: Vec<u64> = (0..20).map(|n| n * 2_000 + 1_001).collect();
+
+    let added: Vec<_> = scattered
+        .iter()
+        .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    pages.reads.store(1_000, AtomicOrdering::Relaxed);
+    tree.change_sorted(&[], &added).expect("add");
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
+    // Root and leaf, and the root again for the separator above the leaf.
+    assert!(
+        reads <= 3 * added.len(),
+        "{reads} page reads to add 20 keys"
+    );
+
+    let removed: Vec<&[u8]> = added.iter().map(|(key, _)| key.as_slice()).collect();
+    pages.reads.store(1_000, AtomicOrdering::Relaxed);
+    pages.writes.store(0, AtomicOrdering::Relaxed);
+    assert!(tree.change_sorted(&removed, &[]).expect("remove"));
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
+    assert!(
+        reads <= 2 * removed.len(),
+        "{reads} page reads to remove 20 keys"
+    );
+    assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), removed.len());
+
+    let left: Vec<u64> = (0..20_000).map(|key| key * 2).collect();
+    assert_eq!(ordered_keys(&tree), left);
+}
+
+/// Values that grow stay in their leaf while it has room, and the leaf is
+/// written once. Each one used to be a delete and an insert: two descents
+/// and two writes of the same leaf.
+#[test]
+fn grown_values_write_their_leaf_once() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    for key in (0..4_000_u64).rev() {
+        tree.insert(&key.to_be_bytes(), &[7; 100]).expect("seed");
+    }
+    let leaves = pages.pages.lock().expect("pages").len();
+    let grown: Vec<_> = (0..4_000_u64)
+        .step_by(10)
+        .map(|key| (key.to_be_bytes().to_vec(), vec![8_u8; 110]))
+        .collect();
+    pages.writes.store(0, AtomicOrdering::Relaxed);
+    tree.upsert_batch_sorted(&grown).expect("grow");
+    let writes = pages.writes.load(AtomicOrdering::Relaxed);
+    assert!(writes <= leaves, "{writes} writes for {leaves} pages");
+    assert_eq!(pages.pages.lock().expect("pages").len(), leaves);
+    for key in 0..4_000_u64 {
+        let expected = if key % 10 == 0 {
+            vec![8; 110]
+        } else {
+            vec![7; 100]
+        };
+        assert_eq!(tree.get(&key.to_be_bytes()).expect("get"), Some(expected));
+    }
+}
+
+/// An updated row's index entry leaves its leaf and comes back next to where
+/// it was. That used to be two ways to the leaf and two writes of it.
+#[test]
+fn an_entry_that_moves_within_its_leaf_costs_one_write() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    for key in (0..20_000_u64).rev() {
+        tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
+    }
+    let old: Vec<_> = (0..20_u64)
+        .map(|n| (n * 2_000 + 1_000).to_be_bytes())
+        .collect();
+    let removed: Vec<&[u8]> = old.iter().map(|key| key.as_slice()).collect();
+    let added: Vec<_> = (0..20_u64)
+        .map(|n| ((n * 2_000 + 1_001).to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    pages.reads.store(1_000, AtomicOrdering::Relaxed);
+    pages.writes.store(0, AtomicOrdering::Relaxed);
+    assert!(tree.change_sorted(&removed, &added).expect("move"));
+    assert_eq!(pages.writes.load(AtomicOrdering::Relaxed), 20);
+    let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
+    assert!(reads <= 3 * 20, "{reads} page reads to move 20 entries");
+    let expected: Vec<u64> = (0..20_000)
+        .map(|key| key * 2)
+        .map(|key| if key % 2_000 == 1_000 { key + 1 } else { key })
+        .collect();
+    assert_eq!(ordered_keys(&tree), expected);
+}
+
+/// Mixed changes in one pass leave what single-key calls leave, also in leaves
+/// that empty, borrow, merge or split on the way, and with values outside
+/// their leaf. Every page is still reachable or free.
+#[test]
+fn sorted_changes_leave_what_single_key_operations_leave() {
+    for seed in 1..=6_u64 {
+        let pages = Arc::new(PublishingPages::default());
+        let tree = BTree::new(Arc::clone(&pages));
+        let mut rng = Rng(seed * 0x9e37_79b9);
+        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        for round in 0..60 {
+            // Grow, stay level, shrink to nothing, and start again.
+            let (fewer, more) = [(5, 60), (30, 30), (80, 5)][round / 5 % 3];
+            let removed: Vec<Vec<u8>> = model
+                .keys()
+                .filter(|_| rng.below(100) < fewer)
+                .cloned()
+                .collect();
+            let mut added = std::collections::BTreeMap::new();
+            for _ in 0..more * 20 {
+                let ordinal = rng.below(100_000);
+                let key = mixed_key(&mut rng, ordinal, 3);
+                if !model.contains_key(&key) {
+                    let length = match rng.below(100) {
+                        0 => 20_000,
+                        1..=9 => 900,
+                        _ => rng.below(60) as usize,
+                    };
+                    added.insert(key, noise(length));
+                }
+            }
+            let gone: Vec<&[u8]> = removed.iter().map(Vec::as_slice).collect();
+            let new: Vec<_> = added.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert!(tree
+                .change_sorted(&gone, &new)
+                .unwrap_or_else(|error| panic!("seed {seed} round {round}: {error}")));
+            for key in &removed {
+                model.remove(key);
+            }
+            model.extend(added);
+            let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            assert!(entries(&tree) == expected, "seed {seed} round {round}");
+            for key in model.keys().step_by(37) {
+                assert!(
+                    tree.get(key).expect("get").is_some(),
+                    "seed {seed} round {round}"
+                );
+            }
+            assert_interior_pages_fit(&pages);
+        }
+        // Nothing left in the tree means no page left, chains included.
+        let all: Vec<Vec<u8>> = model.keys().cloned().collect();
+        let gone: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+        assert!(tree.change_sorted(&gone, &[]).expect("drain"));
+        assert!(tree.is_empty());
+        assert_eq!(pages.pages.lock().expect("pages").len(), 0, "seed {seed}");
+        assert!(!tree.change_sorted(&[b"gone"], &[]).expect("missing"));
+    }
+}
+
+/// Changing an indexed value removes one entry and adds another. The removed
+/// ones left dead bytes that only a split collected, so an index grew with
+/// the number of changes and not with its entries.
+#[test]
+fn replaced_entries_do_not_make_a_tree_grow() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut keys = BTreeSet::new();
+    // In random order: ascending keys fill every leaf to the brim, and a full
+    // leaf splits at its first extra entry, dead bytes or not.
+    while keys.len() < 20_000 {
+        let key = rng.next();
+        tree.insert(&key.to_be_bytes(), &[]).expect("seed");
+        keys.insert(key);
+    }
+    let before = pages.pages.lock().expect("pages").len();
+    for _ in 0..100 {
+        let old: Vec<u64> = keys
+            .iter()
+            .copied()
+            .filter(|_| rng.below(100) == 0)
+            .collect();
+        let bytes: Vec<_> = old.iter().map(|key| key.to_be_bytes()).collect();
+        let removed: Vec<&[u8]> = bytes.iter().map(|key| key.as_slice()).collect();
+        let added: BTreeSet<u64> = old.iter().map(|_| rng.next()).collect();
+        let items: Vec<_> = added
+            .iter()
+            .map(|key| (key.to_be_bytes().to_vec(), Vec::new()))
+            .collect();
+        assert!(tree.change_sorted(&removed, &items).expect("change"));
+        keys.retain(|key| old.binary_search(key).is_err());
+        keys.extend(added);
+    }
+    assert_eq!(
+        ordered_keys(&tree),
+        keys.iter().copied().collect::<Vec<_>>()
+    );
+    let after = pages.pages.lock().expect("pages").len();
+    assert!(after <= before + before / 10, "{before} -> {after} pages");
 }
 
 // Deletes and splits over keys of very different lengths must never ask an
@@ -519,7 +721,7 @@ fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
                 .map(Vec::as_slice)
                 .collect();
             assert!(
-                tree.delete_sorted_postings(&chosen)
+                tree.change_sorted(&chosen, &[])
                     .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
                 "seed {seed}: every chosen key exists"
             );
@@ -847,8 +1049,11 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
     delete_and_verify(&pages, &tree, remaining.clone(), &root_separator(target));
     remaining.retain(|key| *key != root_separator(target));
     let probe = sized_key(target - 1, 200, 20);
-    tree.insert_sorted(&[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))])
-        .expect("sorted insert beside the emptied range");
+    tree.change_sorted(
+        &[],
+        &[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))],
+    )
+    .expect("sorted insert beside the emptied range");
     remaining.push(probe);
     remaining.sort();
     assert_tree_shape(&pages, &tree);
@@ -917,8 +1122,11 @@ fn empty_leaf_from_an_older_build_does_not_end_scans_or_fail_sorted_inserts() {
     }
     assert_eq!(skipped, all.len(), "peek and skip cross the empty leaf");
     let probe = sized_key(target - 1, 200, 20);
-    tree.insert_sorted(&[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))])
-        .expect("sorted insert before the empty leaf");
+    tree.change_sorted(
+        &[],
+        &[(probe.clone(), reddb_file::encode_btree_inline_raw(&[]))],
+    )
+    .expect("sorted insert before the empty leaf");
     all.push(probe);
     all.sort();
     assert_eq!(contents(&tree), all);
@@ -1098,7 +1306,7 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
                 .collect();
             let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
             assert!(tree
-                .delete_sorted_postings(&refs)
+                .change_sorted(&refs, &[])
                 .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
             for k in chosen {
                 model.remove(&k);
@@ -1550,9 +1758,9 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 1 => tree
                     .upsert(&key, &[])
                     .unwrap_or_else(|e| panic!("seed {seed} op {op} upsert: {e}")),
-                _ => tree
-                    .insert_sorted(&[(key.clone(), Vec::new())])
-                    .unwrap_or_else(|e| panic!("seed {seed} op {op} insert_sorted: {e}")),
+                _ => assert!(tree
+                    .change_sorted(&[], &[(key.clone(), Vec::new())])
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} change_sorted: {e}"))),
             }
             model.insert(key, Vec::new());
         } else if r < del {
@@ -1590,7 +1798,7 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 .collect();
             let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
             assert!(tree
-                .delete_sorted_postings(&refs)
+                .change_sorted(&refs, &[])
                 .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
             for k in chosen {
                 model.remove(&k);

@@ -572,6 +572,7 @@ impl McpServer {
             },
             plan_only: false,
             steps: None,
+            budget_microusd: None,
         };
         let result = self
             .runtime
@@ -884,8 +885,12 @@ impl McpServer {
 
         let tags = parse_string_array_arg(args, "tags")?;
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        let (_, id) = ops
-            .set_with_tags_and_metadata(collection, key, sv, None, &tags, false, metadata)
+        let (_, id) = self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| {
+                ops.set_with_tags_and_metadata(collection, key, sv, None, &tags, false, metadata)
+            })
             .map_err(|e| format!("{}", e))?;
 
         let mut obj = Map::new();
@@ -909,8 +914,10 @@ impl McpServer {
             return Err("missing required field 'tags'".to_string());
         }
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        let count = ops
-            .invalidate_tags(collection, &tags)
+        let count = self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.invalidate_tags(collection, &tags))
             .map_err(|e| format!("{}", e))?;
 
         let mut obj = Map::new();
@@ -988,7 +995,9 @@ impl McpServer {
 
     fn tool_keyed_query(&self, sql: String) -> Result<String, String> {
         let uc = &self.runtime;
-        let result = uc.execute_query(&(sql)).map_err(|e| format!("{}", e))?;
+        let result = uc
+            .execute_client_query(&sql)
+            .map_err(|e| format!("{}", e))?;
         let json = runtime_query_json(&result, &None, &None);
         json_to_string(&json).map_err(|e| format!("serialization error: {}", e))
     }
@@ -1349,7 +1358,9 @@ impl McpServer {
         }
 
         let uc = &self.runtime;
-        let result = uc.execute_query(&(sql)).map_err(|e| format!("{}", e))?;
+        let result = uc
+            .execute_client_query(&sql)
+            .map_err(|e| format!("{}", e))?;
 
         let mut resp = Map::new();
         resp.insert("ok".into(), JsonValue::Bool(true));
@@ -2275,6 +2286,10 @@ impl McpServer {
         obj.insert(
             "conflicts".into(),
             JsonValue::Number(outcome.conflicts.len() as f64),
+        );
+        obj.insert(
+            "waiting".into(),
+            JsonValue::Bool(outcome.merge_state_id.is_some()),
         );
         json_to_string(&JsonValue::Object(obj)).map_err(|e| format!("serialization error: {e}"))
     }

@@ -174,6 +174,11 @@ top-level fields when RedDB can inspect flattened document fields; fields missin
 from at least one observed document are reported as nullable. Schemaless table
 contracts with no stored schema return no rows.
 
+**The fields of documents come from a sample.** In a large collection, RedDB
+reads the first 10,000 documents, about 10,000 of the newest, and all documents
+in memory. A field that only other documents have can be missing, and `nullable`
+can be `false` although one of them lacks the field.
+
 ## `red.show_indexes`
 
 `red.show_indexes` exposes the operator-facing index summary used by `SHOW
@@ -570,6 +575,7 @@ Current columns:
 | `outbox_lag_ms` | Current outbox delivery lag in milliseconds. This is `0` for the current synchronous outbox enqueue slice. |
 | `dlq_count`     | Messages currently present in `<target_queue>_outbox_dlq`. |
 | `created_at`    | Subscription catalog creation timestamp. Current metadata stores this at the source collection contract granularity. |
+| `filter_error`  | Why `where_filter` can't be tested, or `NULL`. The subscription sends no events while it has an error. |
 
 `EVENTS BACKFILL STATUS <collection>` is reserved for the backfill runtime
 slice and is not exposed by this relation yet.

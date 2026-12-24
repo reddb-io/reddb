@@ -69,6 +69,16 @@ impl RedDBServer {
             "writer_lease".to_string(),
             JsonValue::String(self.runtime.write_gate().lease_state().label().to_string()),
         );
+        if let Some(path) = db
+            .options()
+            .metadata
+            .get(crate::api::UNUSED_LOCAL_DATA_METADATA_KEY)
+        {
+            object.insert(
+                "newer_rows_not_shown".to_string(),
+                JsonValue::String(path.clone()),
+            );
+        }
 
         // PLAN.md Phase 6.3 — surface encryption-at-rest configuration
         // so dashboards / `red doctor` can flag a misconfigured key
@@ -454,6 +464,7 @@ impl RedDBServer {
             storage: StorageSnapshot {
                 db_size_bytes,
                 volume_bytes,
+                disk_used_bytes: self.runtime.disk_used_bytes(),
                 remote_backend,
                 encryption_state: enc_state.to_string(),
                 encryption_error: enc_error,

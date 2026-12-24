@@ -57,6 +57,14 @@ impl RedDBRuntime {
         report = report.with_diagnostic("readiness_for_query", readiness_for_query.to_string());
         report = report.with_diagnostic("readiness_for_write", readiness_for_write.to_string());
         report = report.with_diagnostic("readiness_for_repair", readiness_for_repair.to_string());
+        let db = self.db();
+        if let Some(path) = db
+            .options()
+            .metadata
+            .get(crate::api::UNUSED_LOCAL_DATA_METADATA_KEY)
+        {
+            report = report.with_diagnostic("writer_lease.newer_rows_not_shown", path.clone());
+        }
         report.with_diagnostic(
             "runtime.max_connections",
             self.inner.pool_config.max_connections.to_string(),
@@ -102,6 +110,7 @@ impl Drop for RuntimeConnection {
                 false
             }
         };
+        runtime.end_branch_position(self.id);
         let mut pool = self
             .inner
             .pool

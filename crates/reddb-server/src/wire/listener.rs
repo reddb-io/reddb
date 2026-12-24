@@ -167,6 +167,7 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
     }
 
     let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.check_direct_write()?;
         runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
             collection: decoded.collection,
             rows,
@@ -371,6 +372,8 @@ pub(crate) struct BulkStreamSession {
     pending: Vec<Vec<reddb_types::Value>>,
     pending_bytes: usize,
     total_flushed: u64,
+    /// The last flush. COMMIT waits for the replicas once, for all flushes.
+    last_lsn: u64,
     flush_row_threshold: usize,
     flush_byte_threshold: usize,
 }
@@ -423,14 +426,25 @@ fn flush_pending_rows(
     if session.pending.is_empty() {
         return Ok(());
     }
+    runtime
+        .check_direct_write()
+        .map_err(|error| error.to_string())?;
+    // Refuse a policy that this server cannot meet before anything is stored.
+    runtime
+        .validated_request_commit_policy(None)
+        .map_err(|error| error.to_string())?;
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
-    match runtime.create_rows_batch_prevalidated_columnar(
-        session.collection.clone(),
-        std::sync::Arc::clone(&session.schema),
-        rows,
-    ) {
+    let (result, lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch_prevalidated_columnar(
+            session.collection.clone(),
+            std::sync::Arc::clone(&session.schema),
+            rows,
+        )
+    });
+    match result {
         Ok(_) => {
+            session.last_lsn = lsn;
             session.total_flushed = session.total_flushed.saturating_add(count);
             session.pending_bytes = 0;
             Ok(())
@@ -460,6 +474,7 @@ pub(crate) fn handle_stream_start(
         pending: Vec::new(),
         pending_bytes: 0,
         total_flushed: 0,
+        last_lsn: 0,
         flush_row_threshold,
         flush_byte_threshold,
     });
@@ -538,6 +553,11 @@ pub(crate) fn handle_stream_commit(
     if !state.pending.is_empty() {
         if let Err(msg) = flush_pending_rows(runtime, &mut state) {
             return make_error(format!("stream commit: {msg}").as_bytes());
+        }
+    }
+    if state.last_lsn != 0 && runtime.current_xid().is_none() {
+        if let Err(response) = enforce_wire_commit_policy_after_write(runtime, state.last_lsn) {
+            return response;
         }
     }
     let payload = encode_bulk_ok_count_payload(state.total_flushed);
@@ -633,15 +653,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Some(prepared) => prepared,
         None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
-    // DDL ran between PREPARE and EXECUTE — the cached shape may bind columns
-    // that no longer exist. Force a re-PREPARE rather than executing a stale
-    // plan. Checked ahead of arity so a stale client learns to replan first.
-    match stmts.registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            return Ok(make_error(b"prepared_needs_replan").into());
-        }
-        Some(_) => {}
-        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
+    // The registry evicts its oldest entry when it is full.
+    if stmts.registry.ddl_epoch(prepared_id).is_none() {
+        return Ok(make_error(b"unknown prepared stmt_id").into());
     }
     if request.params.len() != parameter_count {
         return Ok(make_error(b"prepared param count mismatch").into());
@@ -667,7 +681,8 @@ pub(crate) fn handle_execute_prepared_or_moved(
     // emit the wire frame without ever materialising `UnifiedRecord`.
     // The scan declines every caller and table that needs a check.
     // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
-    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
+    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() && !bound.names_a_scope()
+    {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
             if let Some(resp) = super::query_direct::try_direct_scan(runtime, tq) {
                 return Ok(resp);
@@ -1104,6 +1119,98 @@ mod tests {
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
     }
 
+    /// The rows of a binary answer, and the values as in `SELECT`.
+    fn decoded_rows(answer: &[u8]) -> Vec<Vec<reddb_wire::legacy::WireValue>> {
+        assert_eq!(answer.get(4), Some(&MSG_RESULT));
+        let body = &answer[5..];
+        let columns = usize::from(u16::from_le_bytes([body[0], body[1]]));
+        let mut at = 2;
+        for _ in 0..columns {
+            at += 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
+        }
+        let rows = u32::from_le_bytes(body[at..at + 4].try_into().expect("row count"));
+        at += 4;
+        let mut value = || reddb_wire::legacy::try_decode_value(body, &mut at).expect("value");
+        let rows = (0..rows)
+            .map(|_| (0..columns).map(|_| value()).collect())
+            .collect();
+        assert_eq!(at, body.len());
+        rows
+    }
+
+    /// B-658: these came back as NULL, except the types with a tag of their own.
+    #[test]
+    fn binary_answers_have_the_values_of_every_column_type() {
+        use reddb_wire::legacy::WireValue;
+        let text = |text: &str| WireValue::Text(text.to_string());
+        let runtime = create_runtime();
+        for (number, (kind, literal, expected)) in [
+            ("INTEGER", "7", WireValue::I64(7)),
+            (
+                "BIGINT",
+                "9007199254740993",
+                WireValue::I64(9_007_199_254_740_993),
+            ),
+            ("FLOAT", "1.5", WireValue::F64(1.5)),
+            ("DECIMAL", "'3.25'", text("3.2500")),
+            ("BOOLEAN", "true", WireValue::Bool(true)),
+            ("TEXT", "'x'", text("x")),
+            ("DATE", "'1970-01-31'", WireValue::I64(30)),
+            (
+                "UUID",
+                "'6f9619ff-8b86-d011-b42d-00cf4fc964ff'",
+                text("6f9619ff8b86d011b42d00cf4fc964ff"),
+            ),
+            ("EMAIL", "'a@b.co'", text("a@b.co")),
+            ("BLOB", "'ab'", text("6162")),
+            ("JSON", r#"{"k": [1, "a"]}"#, text(r#"{"k":[1,"a"]}"#)),
+            ("VECTOR(3)", "[1, -0.5, 2]", text("[1,-0.5,2]")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for sql in [
+                format!("CREATE TABLE t{number} (id INTEGER, v {kind})"),
+                format!("INSERT INTO t{number} (id, v) VALUES (1, {literal})"),
+                format!("INSERT INTO t{number} (id, v) VALUES (2, NULL)"),
+            ] {
+                runtime
+                    .execute_query(&sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+            let one = format!("SELECT v FROM t{number} WHERE id = 1");
+            assert_eq!(
+                decoded_rows(&handle_query(&runtime, one.as_bytes())),
+                [[expected.clone()]],
+                "{kind}"
+            );
+            assert_eq!(
+                decoded_rows(&handle_query_binary(&runtime, one.as_bytes())),
+                [[expected.clone()]],
+                "{kind}, direct"
+            );
+            let all = format!("SELECT v FROM t{number} WHERE id > 0");
+            for answer in [
+                handle_query(&runtime, all.as_bytes()),
+                handle_query_binary(&runtime, all.as_bytes()),
+            ] {
+                let rows = decoded_rows(&answer);
+                assert_eq!(rows.len(), 2, "{kind}");
+                assert!(rows.contains(&vec![expected.clone()]), "{kind}: {rows:?}");
+                assert!(rows.contains(&vec![WireValue::Null]), "{kind}: {rows:?}");
+            }
+
+            let mut statements = PreparedStatements::default();
+            handle_prepare(&runtime, &prepare_payload(1, &one), &mut statements);
+            let bound = execute_payload(1, &[Value::Integer(1)]);
+            assert_eq!(
+                decoded_rows(&handle_execute_prepared(&runtime, &bound, &statements)),
+                [[expected]],
+                "{kind}, prepared"
+            );
+        }
+    }
+
     #[test]
     fn execute_prepared_insert_enforces_ack_n_commit_policy_fail_closed() {
         if crate::ran_with_test_env(&[
@@ -1133,8 +1240,7 @@ mod tests {
         let response = handle_execute_prepared(&runtime, &execute_payload(77, &binds), &stmts);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prepared write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -1143,12 +1249,32 @@ mod tests {
     }
 
     #[test]
-    fn execute_prepared_after_ddl_returns_needs_replan() {
-        // PREPARE captures runtime.ddl_epoch(); any subsequent
-        // invalidate_plan_cache (CREATE INDEX, DROP TABLE, ALTER TABLE…)
-        // bumps the epoch and EXECUTE must refuse with the
-        // `prepared_needs_replan` sentinel so the client can re-PREPARE
-        // against the new schema instead of running a stale plan.
+    fn execute_prepared_runs_in_the_tenant_that_it_names() {
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+            "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G')",
+            "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, tenant) in [(1, "acme"), (2, "globex"), (3, "none")] {
+            let sql = format!("WITHIN TENANT '{tenant}' SELECT id, val FROM ten WHERE id >= 1");
+            let prepared = handle_prepare(&runtime, &prepare_payload(id, &sql), &mut stmts);
+            assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+            // The tenant is no value that a client gives.
+            assert_eq!(stmts.wire_ids[&id].1, 1, "{sql}");
+            let params = [Value::Integer(1)];
+            let answer = handle_execute_prepared(&runtime, &execute_payload(id, &params), &stmts);
+            assert_eq!(answer, handle_query(&runtime, sql.as_bytes()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn execute_prepared_runs_after_a_definition_changed() {
+        // The answer carries its own columns, so the server can plan the
+        // statement again without the client.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1166,17 +1292,36 @@ mod tests {
         );
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
 
-        // CREATE INDEX bumps the epoch.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        assert!(!String::from_utf8_lossy(&ok[5..]).contains("extra"));
 
-        let stale = handle_execute_prepared(
+        runtime
+            .execute_query("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'")
+            .unwrap();
+        let wider = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
             &stmts,
         );
-        assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
+        assert_eq!(wider.get(4), Some(&MSG_RESULT));
+        assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
+
+        // CREATE INDEX changes a definition too.
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let again = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
+        assert_eq!(again.get(4), Some(&MSG_RESULT));
+
+        // The count of the values stays the one of PREPARE.
+        let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
+        assert_eq!(
+            decode_error_message(&short),
+            "prepared param count mismatch"
+        );
     }
 
     /// Runs `statement` as `user` over both frames that know the direct scan:
@@ -1520,8 +1665,7 @@ mod tests {
         );
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "listener write should report the resolved commit policy, got {message}"
         );
 
@@ -1779,6 +1923,7 @@ mod tests {
             pending: Vec::new(),
             pending_bytes: 0,
             total_flushed: 0,
+            last_lsn: 0,
             flush_row_threshold: flush_rows,
             flush_byte_threshold: flush_bytes,
         })
@@ -2102,8 +2247,7 @@ mod tests {
         let response = handle_bulk_insert_binary(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "binary bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -2139,8 +2283,7 @@ mod tests {
         let response = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prevalidated bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);

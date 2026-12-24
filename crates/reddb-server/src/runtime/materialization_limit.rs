@@ -21,9 +21,6 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::RedDB;
 use reddb_types::Value;
 
-/// Collection that backs `red.config` over the runtime KV store.
-const RED_CONFIG_COLLECTION: &str = "red.config";
-
 /// The single config key this guard consults.
 const CONFIG_KEY: &str = "stream.executor.max_materialized_rows";
 
@@ -35,12 +32,10 @@ pub(crate) const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 1_000_000;
 
 /// Read `stream.executor.max_materialized_rows` from `red.config`.
 ///
-/// `red.config` is append-only — `SET CONFIG` inserts a fresh row each
-/// time rather than updating in place — so a naive first-match read
-/// returns a stale value after a hot-reload. We resolve the newest
-/// value by highest entity id, the same rule the runtime's own
-/// `latest_config_snapshot` uses; that is what makes a hot-reload take
-/// effect for new queries.
+/// Goes through the store's setting lookup, which finds the newest row of the
+/// key and notices a `SET CONFIG`; that is what makes a hot-reload take effect
+/// for new queries. Reading the whole collection here costs every sort,
+/// aggregation and join as much as there are settings.
 ///
 /// Missing or unparseable values fall back to
 /// [`DEFAULT_MAX_MATERIALIZED_ROWS`] — bad config never terminates a
@@ -49,39 +44,17 @@ pub(crate) const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 1_000_000;
 /// "explicitly unbounded" (mirrors the `RED_MAX_*` resource-limit
 /// convention) and disables the guard by returning [`usize::MAX`].
 pub(crate) fn max_materialized_rows(db: &RedDB) -> RedDBResult<usize> {
-    // (entity_id, parsed_value) of the newest matching config row.
-    let mut newest: Option<(u64, u64)> = None;
-    if let Some(manager) = db.store().get_collection(RED_CONFIG_COLLECTION) {
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return true;
-            };
-            if !key.eq_ignore_ascii_case(CONFIG_KEY) {
-                return true;
-            }
-            let parsed: Option<u64> = match row.get_field("value") {
-                Some(Value::Integer(v)) if *v >= 0 => Some(*v as u64),
-                Some(Value::UnsignedInteger(v)) => Some(*v),
-                Some(Value::Float(v)) if *v >= 0.0 => Some(*v as u64),
-                Some(Value::Text(text)) => text.trim().parse().ok(),
-                _ => None,
-            };
-            if let Some(v) = parsed {
-                let id = entity.id.raw();
-                if newest.is_none_or(|(best_id, _)| id >= best_id) {
-                    newest = Some((id, v));
-                }
-            }
-            true
-        })?;
-    }
-    Ok(match newest {
+    let configured: Option<u64> = match db.store().try_get_config(CONFIG_KEY)? {
+        Some(Value::Integer(v)) if v >= 0 => Some(v as u64),
+        Some(Value::UnsignedInteger(v)) => Some(v),
+        Some(Value::Float(v)) if v >= 0.0 => Some(v as u64),
+        Some(Value::Text(text)) => text.trim().parse().ok(),
+        _ => None,
+    };
+    Ok(match configured {
         None => DEFAULT_MAX_MATERIALIZED_ROWS,
-        Some((_, 0)) => usize::MAX, // explicit unbounded
-        Some((_, v)) => v as usize,
+        Some(0) => usize::MAX, // explicit unbounded
+        Some(v) => v as usize,
     })
 }
 
@@ -111,6 +84,8 @@ pub(crate) fn guard(db: &RedDB, executor: &'static str, current: usize) -> RedDB
 mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
+
+    const RED_CONFIG_COLLECTION: &str = "red.config";
 
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory())
@@ -161,6 +136,30 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_or_unusable_value_applies_to_the_next_read() {
+        let rt = mk_runtime();
+        for (value, expected) in [
+            ("7", 7),
+            ("8", 8),
+            ("'9'", 9),
+            ("'many'", DEFAULT_MAX_MATERIALIZED_ROWS),
+            ("10", 10),
+        ] {
+            rt.execute_query(&format!(
+                "SET CONFIG stream.executor.max_materialized_rows = {value}"
+            ))
+            .expect("set config ok");
+            for _ in 0..2 {
+                assert_eq!(
+                    max_materialized_rows(&rt.db()).expect("limit"),
+                    expected,
+                    "{value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn zero_means_unbounded() {
         let rt = mk_runtime();
         rt.execute_query("SET CONFIG stream.executor.max_materialized_rows = 0")
@@ -168,6 +167,77 @@ mod tests {
         assert_eq!(
             max_materialized_rows(&rt.db()).expect("unbounded config"),
             usize::MAX
+        );
+    }
+
+    #[test]
+    fn a_join_stops_at_the_limit() {
+        let rt = mk_runtime();
+        let run = |sql: &str| rt.execute_query(sql).map(|_| ());
+        run("CREATE TABLE many (id INT, grp INT)").expect("table");
+        let rows: Vec<_> = (0..300).map(|id| format!("({id}, 1)")).collect();
+        run(&format!(
+            "INSERT INTO many (id, grp) VALUES {}",
+            rows.join(", ")
+        ))
+        .expect("rows");
+        run("SET CONFIG stream.executor.max_materialized_rows = 5000").expect("limit");
+
+        let join = "SELECT a.id, b.id FROM many a JOIN many b ON a.grp = b.grp";
+        match run(join) {
+            Err(RedDBError::MaterializationLimitExceeded { current, .. }) => {
+                assert!(current < 10_000, "{current} rows before it stopped")
+            }
+            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
+        }
+        run("SET CONFIG stream.executor.max_materialized_rows = 90000").expect("limit");
+        let answer = rt.execute_query(join).expect("as many rows as allowed");
+        assert_eq!(answer.result.records.len(), 90_000);
+    }
+
+    #[test]
+    fn the_join_limit_counts_result_rows_only() {
+        let rt = mk_runtime();
+        let rows = |sql: &str| {
+            let answer = rt
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            answer.result.records.clone()
+        };
+        rows("CREATE TABLE many (id INT, grp INT)");
+        rows("CREATE TABLE few (id INT)");
+        rows("INSERT INTO few (id) VALUES (7)");
+        let values: Vec<_> = (0..100).map(|id| format!("({id}, 1)")).collect();
+        rows(&format!(
+            "INSERT INTO many (id, grp) VALUES {}",
+            values.join(", ")
+        ));
+        let join = "FROM many a JOIN many b ON a.grp = b.grp";
+        let limit = |rows: usize| {
+            rt.execute_query(&format!(
+                "SET CONFIG stream.executor.max_materialized_rows = {rows}"
+            ))
+            .expect("limit");
+        };
+
+        limit(10_000);
+        assert_eq!(rows(&format!("SELECT a.id, b.id {join}")).len(), 10_000);
+        limit(9_999);
+        assert!(rt
+            .execute_query(&format!("SELECT a.id, b.id {join}"))
+            .is_err());
+
+        limit(500);
+        let count = rows(&format!("SELECT COUNT(*) AS n {join}"));
+        assert_eq!(count.len(), 1);
+        assert!(format!("{count:?}").contains("10000"), "{count:?}");
+        assert_eq!(rows(&format!("SELECT a.id, b.id {join} LIMIT 5")).len(), 5);
+        assert_eq!(
+            rows(&format!(
+                "SELECT a.id, b.id {join} JOIN few f ON f.id = a.id"
+            ))
+            .len(),
+            100
         );
     }
 

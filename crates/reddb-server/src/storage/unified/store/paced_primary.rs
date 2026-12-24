@@ -500,8 +500,8 @@ impl PreparedCollection {
     ///
     /// Returns `Ok(None)` (fail closed to full synchronous rebuild) only if
     /// segment consolidation/overflow invalidated mutation tracking, the
-    /// backing changed concurrently, hidden graph IDs are present, or more than
-    /// `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
+    /// backing changed concurrently, a row references a hidden graph record,
+    /// or more than `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
     pub(super) fn catch_up_in_checkpoint(
         &self,
         store: &UnifiedStore,
@@ -509,7 +509,7 @@ impl PreparedCollection {
         excluded: &HashSet<u64>,
         pending_vault_versions: &HashSet<EntityId>,
         untracked_visibility_revision: u64,
-        hidden_graph_ids: &HashSet<EntityId>,
+        references_hidden: bool,
         version: &mut CheckpointVersion,
     ) -> Result<Option<PreparedCatchUp>, StoreError> {
         let cut_started = std::time::Instant::now();
@@ -518,7 +518,7 @@ impl PreparedCollection {
             let mut t = store.paced_primary_telemetry.lock();
             t.final_cut_lock_hold_us_max = t.final_cut_lock_hold_us_max.max(hold_us);
         };
-        if !hidden_graph_ids.is_empty()
+        if references_hidden
             || self.version != store.format_version()
             || !self.manager.ptr_eq(&Arc::downgrade(manager))
             || self.snapshot_backing_revision != manager.backing_revision()
@@ -876,7 +876,7 @@ impl PreparedCollection {
 
         let key_index = if can_reuse_key_index {
             if !postings.is_empty() {
-                let _ = postings.apply(false)?;
+                let _ = postings.apply()?;
             }
             self.key_index
                 .as_ref()
@@ -940,7 +940,10 @@ impl PreparedCollection {
                 let hidden_graph_ids = store
                     .resident
                     .snapshot_excluded_graph_ids(&pending, &excluded);
-                if !hidden_graph_ids.is_empty()
+                if store
+                    .resident
+                    .collections_referencing_excluded(&hidden_graph_ids, &pending, &excluded)
+                    .contains(&self.collection)
                     || self.version != store.format_version()
                     || !self.manager.ptr_eq(&Arc::downgrade(manager))
                     || self.snapshot_backing_revision != manager.backing_revision()
@@ -1437,9 +1440,11 @@ impl UnifiedStore {
             let hidden_graph_ids = self
                 .resident
                 .snapshot_excluded_graph_ids(&pending, &excluded);
-            if !hidden_graph_ids.is_empty() {
-                return Ok(None);
-            }
+            let references_hidden = self.resident.collections_referencing_excluded(
+                &hidden_graph_ids,
+                &pending,
+                &excluded,
+            );
             let versions = self.checkpoint_versions.read();
             let all_specs = self.secondary_index_specs.read();
             let mut names = self.list_collections();
@@ -1452,6 +1457,7 @@ impl UnifiedStore {
                 };
                 if manager.count() <= CHECKPOINT_BATCH_ROWS
                     || manager.checkpoint_revisions().is_empty()
+                    || references_hidden.contains(&name)
                 {
                     continue;
                 }
@@ -2009,7 +2015,7 @@ impl UnifiedStore {
         }
         if let Some(postings) = postings {
             if !postings.is_empty() {
-                let _ = postings.apply(false)?;
+                let _ = postings.apply()?;
                 for index_tree in touched_posting_trees {
                     self.retire_btree(index_tree);
                 }
@@ -2033,11 +2039,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn open_disk_runtime(path: &std::path::Path) -> RedDBRuntime {
+        open_disk_runtime_with(path, DurabilityMode::Strict)
+    }
+
+    fn open_disk_runtime_with(path: &std::path::Path, mode: DurabilityMode) -> RedDBRuntime {
         let mut rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path.to_owned())
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(256 * 1024 * 1024)
-                .with_durability_mode(DurabilityMode::Strict)
+                .with_durability_mode(mode)
                 .with_auto_checkpoint(0),
         )
         .expect("open disk runtime");
@@ -2081,6 +2091,537 @@ mod tests {
             .expect("spawn test thread")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// A one-row update is logged, and commits its xid a moment later. A
+    /// checkpoint in between cuts the log, and must save the update (B-739).
+    #[test]
+    fn a_checkpoint_saves_an_update_that_is_logged_and_not_yet_committed() {
+        let mut failed = Vec::new();
+        for mode in [
+            DurabilityMode::WalDurableGrouped,
+            DurabilityMode::Async,
+            DurabilityMode::Strict,
+        ] {
+            for (single_file, automatic) in [(false, false), (false, true), (true, false)] {
+                for fast in [true, false] {
+                    if !fast
+                        && (mode == DurabilityMode::Strict
+                            || (single_file && mode == DurabilityMode::Async))
+                    {
+                        continue; // It commits before it gives back the lock.
+                    }
+                    let case = || {
+                        checkpoint_between_log_and_commit(mode, single_file, automatic, fast);
+                    };
+                    if std::panic::catch_unwind(case).is_err() {
+                        failed.push(format!(
+                            "{mode:?}, single file: {single_file}, automatic: {automatic}, fast: {fast}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    fn checkpoint_between_log_and_commit(
+        mode: DurabilityMode,
+        single_file: bool,
+        automatic: bool,
+        fast: bool,
+    ) {
+        run_with_server_stack(move || {
+            use crate::runtime::mvcc::set_current_connection_id;
+            use crate::runtime::MutationTestPhase;
+            use reddb_types::Value;
+            use std::sync::{mpsc, Arc, Mutex};
+            let open = |path: &std::path::Path| {
+                let mut rt = RedDBRuntime::with_options(
+                    RedDBOptions::persistent(path.to_owned())
+                        .with_bounded_disk_residency(!single_file)
+                        .with_memory_budget(256 * 1024 * 1024)
+                        .with_durability_mode(mode)
+                        .with_auto_checkpoint(0),
+                )
+                .expect("open disk runtime");
+                rt.stop_background_tasks_for_test();
+                rt
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rt = open(&dir.path().join("logged.rdb"));
+            assert_eq!(rt.db().store().is_paged(), !single_file);
+            set_current_connection_id(1);
+            let numbers = |runtime: &RedDBRuntime, condition: &str| -> Vec<i64> {
+                let sql = format!("SELECT n FROM logged {condition}");
+                let result = runtime.execute_query(&sql).expect(&sql).result;
+                let number =
+                    |row: &crate::storage::query::unified::UnifiedRecord| match row.get("n") {
+                        Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+                        other => panic!("{sql}: {other:?}"),
+                    };
+                result.records.iter().map(number).collect()
+            };
+            for sql in [
+                "CREATE TABLE logged (id BIGINT PRIMARY KEY, grp BIGINT, val TEXT, n BIGINT)",
+                "CREATE INDEX logged_grp ON logged (grp) USING BTREE",
+                "CREATE INDEX logged_val ON logged (val) USING HASH",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            let rows: Vec<String> = (0..100)
+                .map(|id| format!("({id}, {id}, 'v-{id}', 0)"))
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO logged (id, grp, val, n) VALUES {}",
+                rows.join(",")
+            ))
+            .expect("rows");
+            rt.checkpoint().expect("publish the table");
+            rt.checkpoint().expect("publish its indexes");
+
+            // Both ways a one-row update can take.
+            let (id, engine, condition) = if fast {
+                (7, "runtime-dml-fast", "id = 7")
+            } else {
+                (8, "runtime-dml", "val = 'v-8'")
+            };
+            let row = format!("WHERE id = {id}");
+            let old_reader = |statement: &str| {
+                set_current_connection_id(2);
+                let result = rt.execute_query(statement).map(|_| ());
+                result.expect(statement);
+                let seen = numbers(&rt, &row);
+                set_current_connection_id(1);
+                seen
+            };
+            let begin_reader = || {
+                assert_eq!(old_reader("BEGIN ISOLATION LEVEL REPEATABLE READ"), [0]);
+            };
+            let wait = Duration::from_secs(20);
+            let (logged, is_logged) = mpsc::channel();
+            let (go_on, may_go_on) = mpsc::channel::<()>();
+            let may_go_on = Mutex::new(may_go_on);
+            let pause = move || {
+                logged.send(()).expect("test waits");
+                let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+            };
+            let copy = tempfile::tempdir().expect("copy directory");
+            let update =
+                || rt.execute_query(&format!("UPDATE logged SET n = n + 1 WHERE {condition}"));
+            std::thread::scope(|scope| {
+                // An open transaction and a hook turn the fast way off.
+                let writer = if engine == "runtime-dml-fast" {
+                    let update = &update;
+                    scope.spawn(move || {
+                        crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(pause)));
+                        update()
+                    })
+                } else {
+                    begin_reader();
+                    rt.index_store_ref()
+                        .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+                            if phase == MutationTestPhase::LoggedBeforeCommit {
+                                pause();
+                            }
+                        })));
+                    scope.spawn(&update)
+                };
+                if is_logged.recv_timeout(wait).is_err() {
+                    panic!("the test did not reach the update it is for: {engine}");
+                }
+                if engine == "runtime-dml-fast" {
+                    begin_reader();
+                }
+                if automatic {
+                    // As the server does it by itself after many changes.
+                    rt.checkpoint_for_volume_delta(|| {})
+                } else {
+                    rt.checkpoint()
+                }
+                .expect("checkpoint in between");
+                // The files as a kill at this moment would leave them.
+                for file in std::fs::read_dir(dir.path()).expect("list files") {
+                    let file = file.expect("file");
+                    if file.file_type().expect("file type").is_file() {
+                        std::fs::copy(file.path(), copy.path().join(file.file_name()))
+                            .expect("copy");
+                    }
+                }
+                // Not confirmed yet, so nobody sees it.
+                assert_eq!(numbers(&rt, &row), [0]);
+                assert_eq!(numbers(&rt, "").len(), 100);
+                assert_eq!(old_reader("SELECT 1"), [0]);
+                go_on.send(()).expect("writer waits");
+                let result = writer.join().expect("writer").expect("update");
+                assert_eq!((result.engine, result.affected_rows), (engine, 1));
+            });
+            rt.index_store_ref().set_mutation_test_hook(None);
+
+            let reopened = open(&copy.path().join("logged.rdb"));
+            let check = |runtime: &RedDBRuntime, when: &str| {
+                assert_eq!(numbers(runtime, "").len(), 100, "{when}: rows");
+                for column in ["id = ", "grp = ", "val = 'v-"] {
+                    let quote = if column.ends_with("'v-") { "'" } else { "" };
+                    assert_eq!(
+                        numbers(runtime, &format!("WHERE {column}{id}{quote}")),
+                        [1],
+                        "{when}: {mode:?}, {engine}, {single_file}, {automatic}, {column}{id}"
+                    );
+                }
+                if !single_file {
+                    let findings = runtime.verify_persisted_indexes("logged").expect("compare");
+                    assert!(findings.is_empty(), "{when}: {findings:?}");
+                }
+            };
+            check(&reopened, "after a kill");
+            check(&rt, "in the running server");
+            rt.checkpoint().expect("next checkpoint");
+            check(&rt, "after the next checkpoint");
+            assert_eq!(
+                old_reader("SELECT 1"),
+                [0],
+                "a transaction that began before"
+            );
+            assert_eq!(old_reader("COMMIT"), [1]);
+        });
+    }
+
+    /// Work can be prepared, and used, before, while and after an update is
+    /// logged and not yet committed. The checkpoint must save it (B-730, B-739).
+    #[test]
+    fn prepared_work_and_an_update_that_is_logged_and_not_yet_committed() {
+        for id in [100, 2_500] {
+            for (prepare, publish) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+                prepared_around_a_logged_update(id, prepare, publish);
+            }
+        }
+    }
+
+    /// Row 100 is in the data file, row 2,500 only in the log. The steps are
+    /// 0 before the update, 1 while it is logged, 2 after its commit.
+    fn prepared_around_a_logged_update(id: usize, prepare: usize, publish: usize) {
+        run_with_server_stack(move || {
+            use crate::runtime::MutationTestPhase;
+            use std::sync::{mpsc, Arc, Mutex};
+            let case = format!("row {id}, prepared at {prepare}, published at {publish}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            // In `Strict` mode this update commits before it gives back the lock.
+            let mode = DurabilityMode::WalDurableGrouped;
+            let rt = open_disk_runtime_with(&dir.path().join("logged.rdb"), mode);
+            for sql in [
+                "CREATE TABLE logged (id INTEGER, grp INTEGER, val TEXT)",
+                "CREATE UNIQUE INDEX logged_val ON logged (val)",
+                "CREATE INDEX logged_grp ON logged (grp) USING BTREE",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            insert_rows(&rt, "logged", 0..2_048);
+            rt.checkpoint().expect("publish the table");
+            rt.checkpoint().expect("publish its indexes");
+            insert_rows(&rt, "logged", 2_048..3_072);
+
+            let wait = Duration::from_secs(60);
+            let (logged, is_logged) = mpsc::channel();
+            let (go_on, may_go_on) = mpsc::channel::<()>();
+            let may_go_on = Mutex::new(may_go_on);
+            rt.index_store_ref()
+                .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+                    if phase == MutationTestPhase::LoggedBeforeCommit {
+                        logged.send(()).expect("test waits");
+                        let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                    }
+                })));
+            let store = rt.db().store();
+            let copy = tempfile::tempdir().expect("copy directory");
+            let mut prepared = None;
+            let mut step = |now: usize| {
+                if now == prepare {
+                    prepared = store
+                        .prepare_paced_primary(16 * 1024 * 1024)
+                        .expect("prepare");
+                    let prepared = prepared.as_ref().expect("prepared work");
+                    assert!(prepared.sparse_delta("logged").is_some(), "{case}");
+                }
+                if now == publish {
+                    let consumed = store.volume_delta_telemetry().off_lock_consumed;
+                    store
+                        .persist_checkpoint(
+                            false,
+                            prepared.as_ref(),
+                            super::super::checkpoint_delta::ReaderDeferral::Never,
+                            None,
+                            &HashMap::new(),
+                        )
+                        .expect("publication");
+                    assert_eq!(
+                        store.volume_delta_telemetry().off_lock_consumed,
+                        consumed + 1,
+                        "{case}: the prepared work was thrown away"
+                    );
+                    for file in std::fs::read_dir(dir.path()).expect("list files") {
+                        let file = file.expect("file");
+                        if file.file_type().expect("file type").is_file() {
+                            std::fs::copy(file.path(), copy.path().join(file.file_name()))
+                                .expect("copy");
+                        }
+                    }
+                }
+            };
+            step(0);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    rt.execute_query(&format!("UPDATE logged SET grp = 99 WHERE val = 'v-{id}'"))
+                });
+                is_logged.recv_timeout(wait).expect("the update is logged");
+                step(1);
+                go_on.send(()).expect("writer waits");
+                let result = writer.join().expect("writer").expect("update");
+                assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 1));
+            });
+            rt.index_store_ref().set_mutation_test_hook(None);
+            step(2);
+
+            let reopened = open_disk_runtime_with(&copy.path().join("logged.rdb"), mode);
+            for (runtime, when) in [(&reopened, "after a kill"), (&rt, "running")] {
+                let rows = |condition: &str| {
+                    let sql = format!("SELECT id FROM logged {condition}");
+                    runtime
+                        .execute_query(&sql)
+                        .expect(&sql)
+                        .result
+                        .records
+                        .len()
+                };
+                assert_eq!(rows(""), 3_072, "{case}, {when}");
+                assert_eq!(rows("WHERE grp = 99"), 1, "{case}, {when}");
+                let both = format!("WHERE val = 'v-{id}' AND grp = 99");
+                assert_eq!(rows(&both), 1, "{case}, {when}");
+                let findings = runtime.verify_persisted_indexes("logged").expect("compare");
+                assert!(findings.is_empty(), "{case}, {when}: {findings:?}");
+            }
+        });
+    }
+
+    /// Under load, other transactions are open when a checkpoint stops the
+    /// writers than when it prepared its work. The work must be used, without
+    /// the rows of a transaction that is open or was rolled back (B-730).
+    #[test]
+    fn prepared_work_is_used_although_other_transactions_are_open() {
+        run_with_server_stack(|| {
+            use crate::runtime::mvcc::set_current_connection_id;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                rt.execute_query(sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            };
+            run(1, "CREATE TABLE kept (id INTEGER, grp INTEGER, val TEXT)");
+            run(1, "CREATE UNIQUE INDEX kept_val ON kept (val)");
+            run(1, "CREATE INDEX kept_grp ON kept (grp) USING BTREE");
+            insert_rows(&rt, "kept", 0..2_048);
+            rt.checkpoint().expect("publish the table");
+            rt.checkpoint().expect("publish its indexes");
+            insert_rows(&rt, "kept", 2_048..3_072);
+            for (connection, id, val) in [(2, 5_000, "commits"), (3, 5_001, "rolls back")] {
+                run(connection, "BEGIN");
+                run(
+                    connection,
+                    &format!("INSERT INTO kept (id, grp, val) VALUES ({id}, 1, '{val}')"),
+                );
+            }
+            run(4, "BEGIN");
+            run(
+                4,
+                "INSERT INTO kept (id, grp, val) VALUES (5002, 1, 'stays open')",
+            );
+
+            let store = rt.db().store();
+            let prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare")
+                .expect("prepared work");
+            assert!(prepared.sparse_delta("kept").is_some(), "no delta");
+
+            run(2, "COMMIT");
+            run(3, "ROLLBACK");
+            run(5, "BEGIN");
+            run(
+                5,
+                "INSERT INTO kept (id, grp, val) VALUES (5003, 1, 'began later')",
+            );
+            // A prepared row that an open transaction changes again.
+            run(6, "BEGIN");
+            run(6, "UPDATE kept SET grp = 77 WHERE id = 2500");
+            let before = store.volume_delta_telemetry();
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared),
+                    super::super::checkpoint_delta::ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("publication");
+            let after = store.volume_delta_telemetry();
+            assert_eq!(
+                (after.off_lock_consumed, after.off_lock_aborted),
+                (before.off_lock_consumed + 1, before.off_lock_aborted),
+                "the prepared work was thrown away"
+            );
+
+            // What this checkpoint left on disk, not what closing would add.
+            let copy = tempfile::tempdir().expect("copy directory");
+            for file in std::fs::read_dir(dir.path()).expect("list files") {
+                let file = file.expect("file");
+                if file.file_type().expect("file type").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+                }
+            }
+            let reopened = open_disk_runtime(&copy.path().join("kept.rdb"));
+            let rows = |runtime: &RedDBRuntime, condition: &str| {
+                set_current_connection_id(1);
+                runtime
+                    .execute_query(&format!("SELECT id FROM kept {condition}"))
+                    .expect(condition)
+                    .result
+                    .records
+                    .len()
+            };
+            for runtime in [&rt, &reopened] {
+                assert_eq!(rows(runtime, ""), 3_073);
+                assert_eq!(rows(runtime, "WHERE val = 'commits'"), 1);
+                assert_eq!(rows(runtime, "WHERE id > 5000"), 0);
+                assert_eq!(rows(runtime, "WHERE grp = 1"), 3_072 / 16 + 1);
+                assert_eq!(rows(runtime, "WHERE id = 2500 AND grp <> 77"), 1);
+            }
+            let findings = reopened.verify_persisted_indexes("kept").expect("compare");
+            assert!(findings.is_empty(), "{findings:?}");
+            for (val, free) in [("commits", false), ("v-2500", false), ("rolls back", true)] {
+                let insert = reopened.execute_query(&format!(
+                    "INSERT INTO kept (id, grp, val) VALUES (6000, 1, '{val}')"
+                ));
+                assert_eq!(insert.is_ok(), free, "{val}");
+            }
+
+            run(4, "ROLLBACK");
+            run(5, "COMMIT");
+            run(6, "COMMIT");
+            rt.checkpoint().expect("next checkpoint");
+            assert_eq!(rows(&rt, ""), 3_074);
+            assert_eq!(rows(&rt, "WHERE id = 2500 AND grp = 77"), 1);
+            assert_eq!(rows(&rt, "WHERE val = 'began later'"), 1);
+            let findings = rt.verify_persisted_indexes("kept").expect("compare");
+            assert!(findings.is_empty(), "{findings:?}");
+        });
+    }
+
+    /// The check ahead of a checkpoint may find a row published as it is and
+    /// leave its table to a delta (B-538). A row that changes after the check
+    /// must still be written.
+    #[test]
+    fn a_row_that_changes_after_the_check_is_published_with_its_change() {
+        run_with_server_stack(|| {
+            use crate::runtime::mvcc::set_current_connection_id;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("late.rdb");
+            let rt = open_disk_runtime(&path);
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                rt.execute_query(sql).expect(sql);
+            };
+            run(1, "CREATE TABLE late (id INTEGER, grp INTEGER, val TEXT)");
+            insert_rows(&rt, "late", 0..2_048);
+            rt.checkpoint().expect("publish the table");
+            insert_rows(&rt, "late", 2_048..3_072);
+
+            // Rows 0 and 1: loaded from disk by a removal that a walk of the
+            // table keeps out. Row 2: replaced by an open transaction.
+            let store = rt.db().store();
+            let manager = store.get_collection("late").expect("collection");
+            let mut ids = Vec::new();
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    ids.push(entity.id);
+                    true
+                })
+                .expect("row ids");
+            ids.sort_unstable();
+            let loaded = [ids[0], ids[1]];
+            manager
+                .try_for_each_entity(usize::MAX, |_| {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for id in loaded {
+                                let removed = manager
+                                    .delete_batch_between_walks(&[id], Duration::from_millis(5))
+                                    .expect("removal");
+                                assert!(removed.is_empty(), "nothing was walking");
+                            }
+                        });
+                    });
+                    false
+                })
+                .expect("walk");
+            for id in loaded {
+                assert!(manager.get_with(id, |_| ()).is_some(), "not loaded");
+            }
+            run(2, "BEGIN");
+            run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
+
+            let prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare")
+                .expect("a prepared delta");
+            assert!(prepared.get("late").is_none(), "the table was copied");
+
+            run(1, "UPDATE late SET val = 'updated late' WHERE id = 0");
+            run(1, "DELETE FROM late WHERE id = 1");
+            run(2, "COMMIT");
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared),
+                    super::super::checkpoint_delta::ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("publication");
+
+            // What this checkpoint left on disk, not what closing would add.
+            let copy = tempfile::tempdir().expect("copy directory");
+            for file in std::fs::read_dir(dir.path()).expect("list files") {
+                let file = file.expect("file");
+                if file.file_type().expect("file type").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+                }
+            }
+            let reopened = open_disk_runtime(&copy.path().join("late.rdb"));
+            for runtime in [&rt, &reopened] {
+                set_current_connection_id(1);
+                let read = |sql: &str| {
+                    runtime
+                        .execute_query(sql)
+                        .expect(sql)
+                        .result
+                        .records
+                        .iter()
+                        .map(|row| row.get("v").expect("value").display_string())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(read("SELECT COUNT(*) AS v FROM late"), ["3071"]);
+                assert_eq!(
+                    read("SELECT val AS v FROM late WHERE id = 0"),
+                    ["'updated late'"]
+                );
+                assert!(read("SELECT val AS v FROM late WHERE id = 1").is_empty());
+                assert_eq!(
+                    read("SELECT val AS v FROM late WHERE id = 2"),
+                    ["'committed late'"]
+                );
+            }
+        });
     }
 
     #[test]

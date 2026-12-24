@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -15,7 +15,10 @@ use crate::{
     GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBServer, ServerOptions, StorageMode,
 };
 
+mod health_check;
 mod server_bootstrap;
+mod starting_port;
+pub use health_check::{check_health, HealthCheck};
 pub use server_bootstrap::{bootstrap_server, run_server, transport_set, BootedNode};
 
 pub const DEFAULT_ROUTER_BIND_ADDR: &str = "127.0.0.1:5050";
@@ -212,6 +215,9 @@ pub struct SystemdServiceConfig {
     pub router_bind_addr: Option<String>,
     pub grpc_bind_addr: Option<String>,
     pub http_bind_addr: Option<String>,
+    /// The file with the vault certificate. With it, the service has a vault and
+    /// requires a login. The unit names the file, never its content.
+    pub login_certificate_file: Option<PathBuf>,
 }
 
 impl SystemdServiceConfig {
@@ -224,6 +230,31 @@ impl SystemdServiceConfig {
 
     pub fn unit_path(&self) -> PathBuf {
         PathBuf::from(format!("/etc/systemd/system/{}.service", self.service_name))
+    }
+
+    /// The commands that create the database with its first administrator, and
+    /// then start the service. `None` without a login, or when the certificate
+    /// file has content.
+    pub fn first_start_steps(&self) -> Option<String> {
+        let certificate = self.login_certificate_file.as_ref()?;
+        if std::fs::metadata(certificate).is_ok_and(|file| file.len() > 0) {
+            return None;
+        }
+        let quoted = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+        };
+        Some(format!(
+            // A failed bootstrap must not replace the file.
+            "certificate=$(sudo -u {user} {red} bootstrap --path {data} --vault --username <name> --password-stdin --print-certificate) &&\n  \
+             printf '%s\\n' \"$certificate\" | sudo install -D -m 0400 -o {user} -g {group} /dev/stdin {certificate}\n\
+             sudo systemctl start {service}.service",
+            user = self.run_user,
+            group = self.run_group,
+            red = quoted(&self.binary_path),
+            data = quoted(&self.data_path),
+            certificate = quoted(certificate),
+            service = self.service_name,
+        ))
     }
 }
 
@@ -285,6 +316,8 @@ use crate::api::{NO_AUTH_META, REMOTE_BACKEND_PROBLEM_META};
 const NO_AUTH_WARNING: &str =
     "⚠ auth disabled (--no-auth) — anonymous access, do NOT use in production";
 
+const LOGIN_NO_LONGER_REQUIRED_WARNING: &str =
+    "This database was set up with a login, but login isn't required now. Start with `--vault --require-auth` to require it.";
 const OPTIONAL_LOGIN_WARNING: &str =
     "login is on but not required, so anyone who can reach this server can use every table without logging in, and only row policies and tenancy limit them; start it with --require-auth (or REDDB_REQUIRE_AUTH=true) if the data is private";
 
@@ -404,7 +437,14 @@ impl ServerCommandConfig {
 
         let no_auth = self.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
         let preset = self.bootstrap.resolved_preset_for_options()?;
-        let preset_requires_auth = matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD);
+        if !no_auth {
+            // Also the one that another setting overrides.
+            for name in [BOOTSTRAP_PRESET_ENV, PRESET_ENV] {
+                env_nonempty(name).map_or(Ok(()), |preset| check_preset(&preset))?;
+            }
+            check_preset(&preset)?;
+        }
+        let preset_requires_auth = preset_requires_login(&preset);
 
         if self.auth || env_truthy("REDDB_AUTH") || preset_requires_auth {
             options.auth.enabled = true;
@@ -740,6 +780,13 @@ impl BootstrapConfig {
 
     fn value_or_env(value: &Option<String>, env: &str) -> Option<String> {
         Self::explicit_value(value).or_else(|| env_nonempty(env))
+    }
+
+    /// Without the environment, so for a manifest: does the manifest name one?
+    fn names_admin(&self) -> bool {
+        self.admin_username.is_some()
+            || self.cloud_head_admin.is_some()
+            || self.customer_admin.is_some()
     }
 
     fn production_username(&self) -> Option<String> {
@@ -1295,6 +1342,14 @@ fn s3_config_from_env() -> Option<crate::storage::backend::S3Config> {
 pub fn render_systemd_unit(config: &SystemdServiceConfig) -> String {
     let data_dir = config.data_dir();
     let exec_start = render_systemd_exec_start(config);
+    let environment = config
+        .login_certificate_file
+        .as_ref()
+        .map(|path| {
+            let path = systemd_quoted(&path.display().to_string());
+            format!("Environment=\"REDDB_CERTIFICATE_FILE={path}\"\n")
+        })
+        .unwrap_or_default();
     format!(
         "[Unit]\n\
 Description=RedDB unified database service\n\
@@ -1306,6 +1361,7 @@ Type=simple\n\
 User={user}\n\
 Group={group}\n\
 WorkingDirectory={workdir}\n\
+{environment}\
 ExecStart={exec_start}\n\
 Restart=always\n\
 RestartSec=2\n\
@@ -1331,6 +1387,15 @@ WantedBy=multi-user.target\n",
     )
 }
 
+/// `value` for a place between double quotes in a unit, where `%`, `"` and `\\`
+/// have a meaning.
+fn systemd_quoted(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
 /// Install a systemd unit + start the service.
 ///
 /// Linux-only. The helper shells out to `systemctl`, `useradd`,
@@ -1339,8 +1404,13 @@ WantedBy=multi-user.target\n",
 /// callers (the CLI) surface a clear message instead of a confusing
 /// syscall failure. A proper Windows-service equivalent (sc.exe /
 /// NSSM) is a Phase 3.6 follow-up.
+///
+/// Returns whether the service was started. With a login and no certificate file
+/// it isn't: the server opens its vault with that file, see
+/// [`SystemdServiceConfig::first_start_steps`]. A service that runs already is
+/// restarted, so that it uses the new unit. Without that file it stays as it is.
 #[cfg(target_os = "linux")]
-pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), String> {
+pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<bool, String> {
     ensure_root()?;
     ensure_command_available("systemctl")?;
     ensure_command_available("getent")?;
@@ -1348,6 +1418,17 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), Stri
     ensure_command_available("useradd")?;
     ensure_command_available("install")?;
     ensure_executable(&config.binary_path)?;
+
+    let unit = format!("{}.service", config.service_name);
+    let waits_for_certificate = config.first_start_steps().is_some();
+    if waits_for_certificate && !service_is_stopped(&service_state(&unit)?) {
+        return Err(format!(
+            "{unit} is running, and the certificate file is missing or empty. Nothing was changed. \
+             Save the certificate of this server's vault in that file, then run the command again. \
+             A database without a vault can't get one this way: create a new database with a login \
+             and move the data."
+        ));
+    }
 
     if !command_success("getent", ["group", config.run_group.as_str()])? {
         run_command("groupadd", ["--system", config.run_group.as_str()])?;
@@ -1389,16 +1470,53 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), Stri
         .map_err(|err| format!("failed to write systemd unit: {err}"))?;
 
     run_command("systemctl", ["daemon-reload"])?;
-    run_command(
-        "systemctl",
-        [
-            "enable",
-            "--now",
-            format!("{}.service", config.service_name).as_str(),
-        ],
-    )?;
+    run_command("systemctl", ["enable", unit.as_str()])?;
+    if waits_for_certificate {
+        return Ok(false);
+    }
+    // Also starts a stopped service. `enable --now` leaves a running one alone.
+    run_command("systemctl", ["restart", unit.as_str()])?;
+    let started = service_state(&unit)?;
+    std::thread::sleep(SERVICE_START_CHECK);
+    if service_stays_up(&started, &service_state(&unit)?) {
+        return Ok(true);
+    }
+    Err(format!(
+        "{unit} is installed with the new options, but the server stopped within {} seconds. \
+         The reason: journalctl -u {unit} -n 50",
+        SERVICE_START_CHECK.as_secs()
+    ))
+}
 
-    Ok(())
+/// How long a started service must keep running before it counts as started.
+/// systemd starts one that stopped again after 2 seconds.
+pub const SERVICE_START_CHECK: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn service_state(unit: &str) -> Result<String, String> {
+    let output = Command::new("systemctl")
+        .args(["show", "--property=ActiveState,MainPID", unit])
+        .output()
+        .map_err(|err| format!("failed to run systemctl: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("systemctl show failed: {}", detail.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// One that systemd is about to start again isn't stopped.
+#[cfg(any(target_os = "linux", test))]
+fn service_is_stopped(state: &str) -> bool {
+    state
+        .lines()
+        .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
+}
+
+/// The same process still runs.
+#[cfg(any(target_os = "linux", test))]
+fn service_stays_up(started: &str, later: &str) -> bool {
+    started == later && later.lines().any(|line| line == "ActiveState=active")
 }
 
 /// Non-Linux fallback — systemd is Linux-specific. Keep the signature
@@ -1406,7 +1524,7 @@ pub fn install_systemd_service(config: &SystemdServiceConfig) -> Result<(), Stri
 /// error at runtime. Windows/macOS service-manager integration is a
 /// Phase 3.6 follow-up (sc.exe + NSSM on Windows, launchd on macOS).
 #[cfg(not(target_os = "linux"))]
-pub fn install_systemd_service(_config: &SystemdServiceConfig) -> Result<(), String> {
+pub fn install_systemd_service(_config: &SystemdServiceConfig) -> Result<bool, String> {
     Err("systemd install is Linux-only — use sc.exe (Windows) or \
          launchd (macOS) to install the service manually using the \
          unit printed by `red service print-unit`"
@@ -1512,19 +1630,21 @@ fn render_systemd_exec_start(config: &SystemdServiceConfig) -> String {
         parts.push("--http-bind".to_string());
         parts.push(bind_addr.clone());
     }
+    if config.login_certificate_file.is_some() {
+        parts.push("--vault".to_string());
+        parts.push("--require-auth".to_string());
+    }
 
     parts.join(" ")
 }
 
-pub fn probe_listener(target: &str, timeout: Duration) -> bool {
-    let addresses: Vec<SocketAddr> = match target.to_socket_addrs() {
-        Ok(addresses) => addresses.collect(),
-        Err(_) => return false,
-    };
-
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, timeout).is_ok())
+/// Serve the connections that came in while the server was starting.
+async fn serve_kept_connections(server: RedDBServer, kept: Vec<TcpStream>) {
+    for stream in kept {
+        if let Ok(stream) = tokio::net::TcpStream::from_std(stream) {
+            tokio::spawn(server.clone().serve_edge_one(stream));
+        }
+    }
 }
 
 /// Bind a TCP listener for a transport at startup and record the
@@ -1961,6 +2081,10 @@ fn build_runtime_with_bootstrap(
     ),
     String,
 > {
+    crate::utils::check_secret_files(false)?;
+    crate::utils::check_protecting_switches()?;
+    // From here on this value stays valid when its file can't be read.
+    crate::utils::guarding_secret("RED_ADMIN_TOKEN");
     let mut db_options = db_options;
     db_options.metadata.insert(
         crate::api::SERVER_METADATA_KEY.to_string(),
@@ -2016,7 +2140,14 @@ fn build_runtime_with_bootstrap(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        crate::runtime::disk_space_monitor::DiskSpaceMonitor::new(watch_dir, 90).spawn();
+        use crate::runtime::disk_space_monitor::{
+            DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
+        };
+        let config = runtime.clone();
+        DiskSpaceMonitor::new(watch_dir, move || {
+            config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+        })
+        .spawn();
     }
 
     // #214 — inotify config hot-reload watcher. Watches the config file
@@ -2044,6 +2175,10 @@ fn build_runtime_with_bootstrap(
     if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
         tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
     }
+    if let Some(warning) = db_options.misplaced_backups() {
+        tracing::warn!(target: "reddb::backup", "{warning}");
+    }
+    runtime.log_backup_schedule();
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",
@@ -2146,8 +2281,27 @@ fn build_runtime_with_bootstrap(
                     consume_secret_inputs: true,
                 }
             );
+            if auth_store.needs_bootstrap() {
+                crate::utils::check_secret_files(true)?;
+            }
             apply_preset_from_config(&runtime, &auth_store, bootstrap)?;
             maybe_apply_policy_break_glass(&auth_store);
+        }
+    }
+    if !(auth_store.is_enabled() && auth_store.config().require_auth) {
+        let path = crate::runtime::config_overlay::config_file_path();
+        let store = runtime.db().store();
+        if disposition != crate::cluster::BootstrapDisposition::SkipDevBypass
+            && was_set_up_with_login(&store)
+        {
+            tracing::warn!("{LOGIN_NO_LONGER_REQUIRED_WARNING}");
+        }
+        if let Some((setting, place)) =
+            crate::runtime::config_overlay::setting_that_asks_for_login(&store, &path)
+        {
+            tracing::warn!(
+                "`{setting}` in {place} can't require a login, so none is required; start the server with `--require-auth` (with a vault: `--vault --require-auth`)"
+            );
         }
     }
     // With login off the server may never have accounts, so only a change warns.
@@ -2158,6 +2312,10 @@ fn build_runtime_with_bootstrap(
         }
         if !auth_store.config().require_auth {
             tracing::warn!("{OPTIONAL_LOGIN_WARNING}");
+        }
+    } else if runtime.oauth_validator().is_none() {
+        if let Some(setting) = crate::utils::empty_admin_token_setting() {
+            tracing::warn!("{setting} is set, but empty, so the admin routes need no token");
         }
     }
 
@@ -2251,6 +2409,27 @@ pub(crate) const REGULATED_AUDIT_CONFIG_NAMESPACE: &str = "red.config.audit";
 pub(crate) const REGULATED_EVIDENCE_CONFIG_NAMESPACE: &str = "red.config.evidence";
 pub(crate) const REGULATED_QUERY_AUDIT_CONFIG_NAMESPACE: &str = "red.config.query_audit";
 
+fn preset_requires_login(preset: &str) -> bool {
+    matches!(preset, PRESET_PRODUCTION | PRESET_CLOUD)
+}
+
+/// Whether the first start used a preset that requires a login.
+fn was_set_up_with_login(store: &crate::storage::UnifiedStore) -> bool {
+    store
+        .get_config(BOOTSTRAP_PRESET_KEY)
+        .is_some_and(|preset| preset.as_text().is_some_and(preset_requires_login))
+}
+
+/// The preset also decides on every later start whether login is required.
+fn check_preset(preset: &str) -> Result<(), String> {
+    match preset {
+        PRESET_SIMPLE | PRESET_PRODUCTION | PRESET_REGULATED | PRESET_CLOUD => Ok(()),
+        other => Err(format!(
+            "bootstrap preset {other:?} is not recognised (expected `simple`, `production`, `regulated`, or `cloud`)"
+        )),
+    }
+}
+
 /// Apply the bootstrap preset selected by `REDDB_BOOTSTRAP_PRESET` (or
 /// legacy `REDDB_PRESET`; default `simple`). Idempotent — if
 /// `system.bootstrap.completed` is already set, this is a one-line
@@ -2288,15 +2467,29 @@ fn apply_preset_from_config(
         return Ok(());
     }
 
-    let preset = bootstrap.resolved_preset();
-
     if let Some(path) = bootstrap.selected_manifest() {
-        if let Some(manifest_bootstrap) =
+        if let Some(mut manifest_bootstrap) =
             crate::cli::bootstrap_manifest::bootstrap_config_from_manifest_file(&path)?
         {
-            apply_preset_from_config(runtime, auth_store, &manifest_bootstrap)?;
-            return Ok(());
+            // The manifest has no place for the certificate file, so the option
+            // counts here too.
+            manifest_bootstrap.cert_out = bootstrap.cert_out.clone();
+            // `production` and `cloud` turn the login on themselves.
+            if manifest_bootstrap.names_admin() {
+                // `simple` writes no administrator into a vault without a
+                // certificate file, `regulated` needs its own setup.
+                let way_out = match manifest_bootstrap.resolved_preset().as_str() {
+                    PRESET_SIMPLE => Some("Use the preset `production`, or start it with --vault --require-auth and --bootstrap-cert-out <file>"),
+                    PRESET_REGULATED => Some("Use the preset `production`"),
+                    _ => None,
+                };
+                if let Some(way_out) = way_out {
+                    require_login_for_manifest_admin(auth_store, way_out)?;
+                }
+            }
+            return apply_named_preset(runtime, auth_store, &manifest_bootstrap);
         }
+        require_login_for_manifest_admin(auth_store, "Start it with --vault --require-auth")?;
         let first_admin_id = crate::cli::bootstrap_manifest::apply_manifest_file(
             runtime,
             auth_store,
@@ -2307,6 +2500,27 @@ fn apply_preset_from_config(
         tracing::info!("bootstrap manifest applied");
         return Ok(());
     }
+
+    apply_named_preset(runtime, auth_store, bootstrap)
+}
+
+/// A manifest that names an administrator asks for a login. Without one,
+/// everybody would have all rights.
+fn require_login_for_manifest_admin(auth_store: &AuthStore, way_out: &str) -> Result<(), String> {
+    if auth_store.config().require_auth || !auth_store.needs_bootstrap() {
+        return Ok(());
+    }
+    Err(format!("the bootstrap manifest names an administrator, but this server doesn't require a login. {way_out}"))
+}
+
+/// Apply the preset of `bootstrap`, without looking for a manifest: the values of
+/// a manifest arrive here too, and `REDDB_BOOTSTRAP_MANIFEST` still names it.
+fn apply_named_preset(
+    runtime: &RedDBRuntime,
+    auth_store: &Arc<AuthStore>,
+    bootstrap: &BootstrapConfig,
+) -> Result<(), String> {
+    let preset = bootstrap.resolved_preset();
 
     // The encrypted auth state is independently durable. If it already says
     // bootstrap completed, never reopen preset bootstrap merely because the
@@ -2361,11 +2575,7 @@ fn apply_preset_from_config(
             apply_regulated_preset(runtime, auth_store)?;
             None
         }
-        other => {
-            return Err(format!(
-                "bootstrap preset {other:?} is not recognised (expected `simple`, `production`, `regulated`, or `cloud`)"
-            ));
-        }
+        _ => return check_preset(&preset),
     };
 
     // Every preset mutation must be durable before the adjacent completion
@@ -2901,7 +3111,7 @@ fn persist_bootstrap_state(
 /// config whenever the CLI-derived default diverged from
 /// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
 /// non-TTY `format`) and that silently overrode `--no-log-file`.
-fn merge_telemetry_with_config(
+pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
 ) -> crate::telemetry::TelemetryConfig {
@@ -3307,11 +3517,95 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
             http_bind_addr: None,
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);
         assert!(unit.contains("ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --grpc-bind 0.0.0.0:55055"));
         assert!(unit.contains("ReadWritePaths=/var/lib/reddb"));
+        for word in ["Environment", "--vault", "--require-auth"] {
+            assert!(!unit.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_unit_with_a_login_names_the_certificate_file() {
+        let config = SystemdServiceConfig {
+            service_name: "reddb".to_string(),
+            binary_path: PathBuf::from("/usr/local/bin/red"),
+            run_user: "reddb".to_string(),
+            run_group: "reddb".to_string(),
+            data_path: reddb_file::default_service_database_path(),
+            router_bind_addr: None,
+            grpc_bind_addr: None,
+            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: Some(PathBuf::from(r#"/etc/reddb/100% "my" cert"#)),
+        };
+
+        let unit = render_systemd_unit(&config);
+        let lines: Vec<_> = unit.lines().collect();
+        assert!(
+            lines.contains(&r#"Environment="REDDB_CERTIFICATE_FILE=/etc/reddb/100%% \"my\" cert""#)
+        );
+        assert!(lines.contains(
+            &"ExecStart=/usr/local/bin/red server --path /var/lib/reddb/data.rdb --http-bind 127.0.0.1:5000 --vault --require-auth"
+        ));
+    }
+
+    #[test]
+    fn a_service_with_a_login_names_the_first_steps_until_the_certificate_exists() {
+        let folder = tempfile::tempdir().expect("folder");
+        let certificate = folder.path().join("my certificate");
+        let mut config = SystemdServiceConfig {
+            service_name: "reddb-api".to_string(),
+            binary_path: PathBuf::from("/usr/local/bin/red"),
+            run_user: "reddb".to_string(),
+            run_group: "staff".to_string(),
+            data_path: PathBuf::from("/srv/reddb/data.rdb"),
+            router_bind_addr: None,
+            grpc_bind_addr: None,
+            http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: Some(certificate.clone()),
+        };
+        let steps = config.first_start_steps().expect("no certificate yet");
+        for part in [
+            "sudo -u reddb '/usr/local/bin/red' bootstrap --path '/srv/reddb/data.rdb' --vault",
+            "--print-certificate) &&\n  printf '%s\\n' \"$certificate\" | sudo install",
+            "-m 0400 -o reddb -g staff /dev/stdin",
+            &format!("'{}'", certificate.display()),
+            "sudo systemctl start reddb-api.service",
+        ] {
+            assert!(steps.contains(part), "{part}: {steps}");
+        }
+
+        std::fs::write(&certificate, "").expect("empty file");
+        assert_eq!(config.first_start_steps(), Some(steps));
+        std::fs::write(&certificate, "certificate").expect("certificate");
+        assert_eq!(config.first_start_steps(), None);
+        config.login_certificate_file = None;
+        assert_eq!(config.first_start_steps(), None);
+    }
+
+    #[test]
+    fn a_started_service_must_keep_its_process() {
+        let active = "MainPID=41\nActiveState=active\n";
+        assert!(service_stays_up(active, active));
+        for later in [
+            "MainPID=42\nActiveState=active\n",
+            "MainPID=0\nActiveState=activating\n",
+            "MainPID=0\nActiveState=failed\n",
+        ] {
+            assert!(!service_stays_up(active, later), "{later}");
+            assert!(!service_stays_up(later, active), "{later}");
+        }
+        let waiting = "MainPID=0\nActiveState=activating\n";
+        assert!(!service_stays_up(waiting, waiting));
+        assert!(!service_is_stopped(waiting) && !service_is_stopped(active));
+        for state in ["inactive", "failed"] {
+            assert!(service_is_stopped(&format!(
+                "MainPID=0\nActiveState={state}\n"
+            )));
+        }
     }
 
     #[test]
@@ -3325,6 +3619,7 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: None,
             http_bind_addr: Some("127.0.0.1:5000".to_string()),
+            login_certificate_file: None,
         };
 
         assert_eq!(config.data_dir(), PathBuf::from("/srv/reddb/live"));
@@ -3345,6 +3640,7 @@ mod tests {
             router_bind_addr: None,
             grpc_bind_addr: Some("0.0.0.0:55055".to_string()),
             http_bind_addr: Some("0.0.0.0:5000".to_string()),
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);
@@ -3363,6 +3659,7 @@ mod tests {
             router_bind_addr: Some(DEFAULT_ROUTER_BIND_ADDR.to_string()),
             grpc_bind_addr: None,
             http_bind_addr: None,
+            login_certificate_file: None,
         };
 
         let unit = render_systemd_unit(&config);
@@ -4180,6 +4477,16 @@ mod tests {
             reddb_types::Value::Text(s) => assert_eq!(s.as_ref(), PRESET_SIMPLE),
             other => panic!("expected Text(simple), got {other:?}"),
         }
+        assert!(!was_set_up_with_login(&store));
+        for (preset, login) in [
+            (PRESET_PRODUCTION, true),
+            (PRESET_CLOUD, true),
+            (PRESET_REGULATED, false),
+        ] {
+            let other = crate::storage::UnifiedStore::new();
+            other.set_config_tree(BOOTSTRAP_PRESET_KEY, &crate::json!(preset));
+            assert_eq!(was_set_up_with_login(&other), login, "{preset}");
+        }
         assert!(
             store.get_config(BOOTSTRAP_FIRST_ADMIN_KEY).is_none(),
             "simple preset must not record a first admin"
@@ -4960,7 +5267,12 @@ mod tests {
             std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest_path);
         }
 
-        let (runtime, auth_store) = fresh_runtime_and_store();
+        let (runtime, _) = fresh_runtime_and_store();
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
         apply_preset(&runtime, &auth_store).expect("manifest applies cleanly");
 
         let users = auth_store.list_users();
@@ -5049,6 +5361,171 @@ mod tests {
         clear_preset_env();
     }
 
+    /// Loading a preset from the environment honors `--bootstrap-cert-out`
+    /// just like the command-line option.
+    #[test]
+    fn a_manifest_with_a_preset_works_as_option_and_as_variable() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().expect("directory");
+        let password = directory.path().join("password");
+        std::fs::write(&password, "hunter2\n").expect("password");
+        let manifest = directory.path().join("manifest.json");
+        let content = ::serde_json::json!({"bootstrap": {
+            "preset": "production",
+            "admin": {"username": "ops", "password_file": password},
+        }});
+        std::fs::write(&manifest, content.to_string()).expect("manifest");
+
+        for (name, as_variable) in [("option", false), ("variable", true)] {
+            clear_preset_env();
+            let cert_out = directory.path().join(name);
+            let mut bootstrap = BootstrapConfig {
+                cert_out: Some(cert_out.clone()),
+                ..BootstrapConfig::default()
+            };
+            if as_variable {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe {
+                    std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest);
+                }
+            } else {
+                bootstrap.manifest = Some(manifest.clone());
+            }
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join(format!("{name}.rdb")))
+                    .with_storage_profile(
+                        crate::storage::StorageDeployPreset::Serverless.selection(),
+                    )
+                    .expect("profile"),
+            )
+            .expect("runtime");
+            let pager = runtime.db().store().pager().cloned().expect("pager");
+            let auth_store = Arc::new(
+                AuthStore::with_vault(crate::auth::AuthConfig::default(), pager).expect("vault"),
+            );
+            apply_preset_from_config(&runtime, &auth_store, &bootstrap).expect(name);
+            assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
+            assert!(cert_out.exists(), "{name}");
+        }
+        clear_preset_env();
+    }
+
+    #[test]
+    fn a_manifest_with_an_administrator_needs_a_login() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().expect("directory");
+        let password = directory.path().join("password");
+        std::fs::write(&password, "hunter2\n").expect("password");
+        let path = directory.path().join("manifest.json");
+        let admin = ::serde_json::json!({"username": "ops", "password_file": password});
+        let users = ::serde_json::json!({
+            "users": [{"username": "ops", "password": "hunter2", "role": "admin"}],
+        });
+        let intent = |fields: ::serde_json::Value| ::serde_json::json!({ "bootstrap": fields });
+        let by_intent = intent(::serde_json::json!({"admin": admin}));
+        let required = || crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        };
+        // As option and as variable.
+        let start = |runtime: &RedDBRuntime, auth_store: &Arc<AuthStore>, as_variable: bool| {
+            clear_preset_env();
+            let mut bootstrap = BootstrapConfig {
+                cert_out: Some(directory.path().join("certificate")),
+                ..BootstrapConfig::default()
+            };
+            if as_variable {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe {
+                    std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &path);
+                }
+            } else {
+                bootstrap.manifest = Some(path.clone());
+            }
+            let result = apply_preset_from_config(runtime, auth_store, &bootstrap);
+            clear_preset_env();
+            result
+        };
+        let completed = |runtime: &RedDBRuntime| {
+            let store = runtime.db().store();
+            store.get_config(BOOTSTRAP_COMPLETED_KEY).is_some()
+        };
+
+        // Without a login.
+        for (manifest, refused) in [
+            (by_intent.clone(), true),
+            (
+                intent(::serde_json::json!({"preset": "simple", "admin": admin})),
+                true,
+            ),
+            (
+                intent(::serde_json::json!({"preset": "regulated", "admin": admin})),
+                true,
+            ),
+            (users.clone(), true),
+            // This preset turns the login on.
+            (
+                intent(::serde_json::json!({"preset": "production", "admin": admin})),
+                false,
+            ),
+            // No administrator: as before.
+            (intent(::serde_json::json!({"preset": "simple"})), false),
+            (intent(::serde_json::json!({"preset": "regulated"})), false),
+        ] {
+            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            for as_variable in [false, true] {
+                let (runtime, auth_store) = fresh_runtime_and_store();
+                let result = start(&runtime, &auth_store, as_variable);
+                assert_eq!(result.is_err(), refused, "{manifest}: {result:?}");
+                assert_eq!(completed(&runtime), !refused, "{manifest}");
+                if let Err(error) = result {
+                    assert!(error.contains("doesn't require a login"), "{error}");
+                    assert!(auth_store.list_users().is_empty(), "{manifest}");
+                }
+            }
+        }
+
+        // With `--require-auth`, without and with a vault.
+        for manifest in [&by_intent, &users] {
+            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            for as_variable in [false, true] {
+                let (runtime, _) = fresh_runtime_and_store();
+                let auth_store = Arc::new(AuthStore::new(required()));
+                start(&runtime, &auth_store, as_variable).expect("without a vault");
+                assert!(auth_store.authenticate("ops", "hunter2").is_ok());
+            }
+        }
+        std::fs::write(&path, by_intent.to_string()).expect("manifest");
+        for (name, as_variable) in [("option", false), ("variable", true)] {
+            let _ = std::fs::remove_file(directory.path().join("certificate"));
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join(format!("{name}.rdb")))
+                    .with_storage_profile(
+                        crate::storage::StorageDeployPreset::Serverless.selection(),
+                    )
+                    .expect("profile"),
+            )
+            .expect("runtime");
+            let pager = runtime.db().store().pager().cloned().expect("pager");
+            let auth_store = Arc::new(AuthStore::with_vault(required(), pager).expect("vault"));
+            start(&runtime, &auth_store, as_variable).expect(name);
+            assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
+        }
+
+        // A database that is set up already starts as before, with this
+        // manifest too.
+        let (runtime, auth_store) = fresh_runtime_and_store();
+        clear_preset_env();
+        apply_preset(&runtime, &auth_store).expect("first start");
+        for manifest in [&by_intent, &users] {
+            std::fs::write(&path, manifest.to_string()).expect("manifest");
+            let (_, auth_store) = fresh_runtime_and_store();
+            start(&runtime, &auth_store, true).expect("second start");
+            assert!(auth_store.list_users().is_empty());
+        }
+    }
+
     #[test]
     fn production_preset_refuses_to_start_without_password() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -5131,6 +5608,32 @@ mod tests {
         let err = apply_preset(&runtime, &auth_store).expect_err("must reject unknown preset");
         assert!(err.contains("weird"), "error must echo the value: {err}");
         assert!(auth_store.needs_bootstrap());
+
+        // A later start doesn't apply the preset, but takes the login from it.
+        let error = no_auth_test_config(false).to_db_options().err();
+        assert_eq!(error, Some(err));
+        assert!(no_auth_test_config(true).to_db_options().is_ok());
+
+        // One wrong name is enough, also when the other one decides.
+        for (first, second, starts) in [
+            (PRESET_PRODUCTION, "weird", false),
+            ("weird", PRESET_PRODUCTION, false),
+            (PRESET_PRODUCTION, PRESET_SIMPLE, true),
+            (PRESET_CLOUD, "", true),
+            ("", PRESET_REGULATED, true),
+            ("", "", true),
+        ] {
+            // SAFETY: env serialised by `no_auth_env_lock`.
+            unsafe {
+                std::env::set_var(BOOTSTRAP_PRESET_ENV, first);
+                std::env::set_var(PRESET_ENV, second);
+            }
+            let options = no_auth_test_config(false).to_db_options();
+            assert_eq!(options.is_ok(), starts, "{first:?} {second:?}");
+            let login = options.is_ok_and(|options| options.auth.require_auth);
+            let wanted = starts && preset_requires_login(first);
+            assert_eq!(login, wanted, "{first:?} {second:?}");
+        }
 
         clear_preset_env();
     }

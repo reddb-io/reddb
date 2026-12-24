@@ -3,47 +3,41 @@
 # =============================================================================
 # This is the canonical "do it right" example. RedDB persists auth state in
 # encrypted reserved pages of the main `.rdb` file; the encryption key is
-# derived from REDDB_CERTIFICATE (64-char hex). The certificate can be passed
-# directly as REDDB_CERTIFICATE, but the production path is to mount it at
-# runtime via Docker secrets and consume it via REDDB_CERTIFICATE_FILE.
+# derived from the certificate (64-char hex). The certificate is mounted as a
+# Docker secret and read through REDDB_CERTIFICATE_FILE.
 #
 # -----------------------------------------------------------------------------
-# Bootstrap flow (one-time, per cluster):
+# First start (once per database). Run everything in this folder:
 # -----------------------------------------------------------------------------
 #   1. Bootstrap the same Docker volume the server will use:
+#         umask 077
+#         mkdir -p secrets
 #         docker volume create reddb-data
-#         printf '%s' "$ADMIN_PASSWORD" | docker run --rm -i \
-#             -v reddb-data:/data \
-#             reddb-benchmark/reddb:latest \
-#             bootstrap \
-#             --path /data/red/database.rdb \
-#             --vault \
-#             --username admin \
-#             --password-stdin \
-#             --print-certificate \
-#             --json > bootstrap.json
-#         jq -r .certificate bootstrap.json > cert.txt
-#         chmod 0400 cert.txt
-#         # BACK THIS UP OFFLINE — there is no recovery if you lose it.
+#         openssl rand -base64 24 > secrets/admin_password.txt
+#         docker run --rm -i -v reddb-data:/data \
+#             ghcr.io/reddb-io/reddb:latest \
+#             bootstrap --path /data/red/database.rdb --vault \
+#             --username admin --password-stdin --print-certificate \
+#             < secrets/admin_password.txt > secrets/reddb_certificate.txt
 #
-#   2. Register the cert as a Docker secret (swarm mode):
-#         docker swarm init               # if not already in swarm mode
-#         docker secret create reddb_certificate ./cert.txt
-#         shred -u cert.txt
+#      The administrator is `admin`, with the password in
+#      secrets/admin_password.txt. Move both files to your secret manager.
+#      BACK UP THE CERTIFICATE OFFLINE: there is no recovery if you lose it.
+#
+#   2. Let the user of the container (65532) read the certificate:
+#         docker run --rm -v "$PWD/secrets:/secrets" alpine sh -c \
+#             'cd /secrets && chown 65532:65532 reddb_certificate.txt && chmod 0400 reddb_certificate.txt'
 #
 #   3. Bring the stack up:
-#         docker compose -f examples/docker-compose.vault.yml up -d
+#         docker compose -f docker-compose.vault.yml up -d
 #
-# For non-swarm dev usage, comment out the `external: true` line and use the
-# `file:` alternative shown below — this writes the cert to a bind mount that
-# only the reddb user can read.
+# With Docker Swarm, use an external secret instead of the file, see below.
 # -----------------------------------------------------------------------------
 
 services:
   reddb:
     image: ghcr.io/reddb-io/reddb:latest
     container_name: reddb-vault
-    user: "10001:10001"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -66,32 +60,11 @@ services:
       REDDB_TOPOLOGY: standalone
       REDDB_NODE_ROLE: standalone
       REDDB_VAULT: "true"
-      # The binary honours these *_FILE vars during boot.
-      # The cert never gets baked into the image — only the path is configured.
+      REDDB_REQUIRE_AUTH: "true"
+      # Only the path is configured here, never the certificate itself.
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
-      # Optional first-start bootstrap. If you uncomment these, also set
-      # REDDB_PRESET=production and capture the newly-issued certificate
-      # from the container logs before any restart. Prefer the one-off
-      # bootstrap flow above for production.
-      # REDDB_PRESET: production
-      # REDDB_USERNAME_FILE: /run/secrets/reddb_username
-      # REDDB_PASSWORD_FILE: /run/secrets/reddb_password
     secrets:
-      - source: reddb_certificate
-        target: reddb_certificate    # ends up at /run/secrets/reddb_certificate
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
-      # - source: reddb_username
-      #   target: reddb_username
-      #   uid: "10001"
-      #   gid: "10001"
-      #   mode: 0400
-      # - source: reddb_password
-      #   target: reddb_password
-      #   uid: "10001"
-      #   gid: "10001"
-      #   mode: 0400
+      - reddb_certificate
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -110,24 +83,18 @@ services:
           cpus: "0.5"
 
 # -----------------------------------------------------------------------------
-# Top-level secrets stanza.
+# The certificate, from the file of step 1. Never commit the `secrets` folder.
 #
-# Default: external secret managed by `docker secret create`. This is the
-# right choice for production — the secret never touches the compose file or
-# any committed artefact.
-#
-# Dev/local-only alternative (uncomment + comment the `external: true` line):
-#     reddb_certificate:
-#       file: ./.secrets/reddb_certificate
-# Make sure `.secrets/` is in .gitignore.
+# With Docker Swarm, create the secret once and use `external: true` instead of
+# `file:`. Plain Docker Compose can't read external secrets.
+#     docker secret create reddb_certificate secrets/reddb_certificate.txt
 # -----------------------------------------------------------------------------
 secrets:
   reddb_certificate:
-    external: true
-  # reddb_username:
-  #   external: true
-  # reddb_password:
-  #   external: true
+    file: ./secrets/reddb_certificate.txt
 
+# The volume of step 1. `external` keeps its name as it is and stops
+# `docker compose down -v` from deleting it.
 volumes:
   reddb-data:
+    external: true

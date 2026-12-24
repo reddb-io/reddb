@@ -52,6 +52,28 @@ pub(crate) fn ensure_insert_entity_rls(
     }
 }
 
+/// [`ensure_insert_entity_rls`] for a vector and its metadata.
+fn ensure_insert_vector_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    vector: &crate::storage::UnifiedEntity,
+    metadata: &[(String, crate::storage::unified::MetadataValue)],
+) -> RedDBResult<()> {
+    let metadata = crate::storage::Metadata::with_fields(metadata.iter().cloned().collect());
+    if crate::runtime::rls_injection::vector_passes_rls(
+        runtime,
+        collection,
+        reddb_rql::ast::PolicyAction::Insert,
+        vector,
+        &metadata,
+    )? {
+        return Ok(());
+    }
+    Err(crate::RedDBError::Query(format!(
+        "insert into collection '{collection}' denied by row-level security"
+    )))
+}
+
 /// [`ensure_insert_entity_rls`] for a node, before it is stored.
 pub(crate) fn ensure_insert_node_rls(
     runtime: &RedDBRuntime,
@@ -1559,6 +1581,9 @@ impl RedDBRuntime {
                         },
                     ) {
                         Ok(Some((mut pending, actions))) => {
+                            if let Some(update) = &item.autocommit_update {
+                                self.snapshot_manager().note_logged(update.xid);
+                            }
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
@@ -1591,6 +1616,11 @@ impl RedDBRuntime {
                                 }
                                 return Err(crate::RedDBError::Internal(error.to_string()));
                             }
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                collection,
+                                crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                            );
                             if let Some(update) = &item.autocommit_update {
                                 crate::runtime::mvcc_lifecycle::publish_autocommit_update(
                                     self, item, update,
@@ -1727,6 +1757,8 @@ impl RedDBRuntime {
             store
                 .context_index()
                 .index_entity(&applied.collection, &applied.entity);
+            self.db()
+                .refresh_turbo_vector(&applied.collection, &applied.entity);
         }
         // Secondary-index maintenance for SQL UPDATE / JSON-Patch flows.
         // Skip when pre_mutation_fields is empty (entity wasn't a row, or
@@ -1877,11 +1909,15 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
-        if !crate::runtime::rls_injection::entity_passes_rls_action(
+        if !crate::runtime::rls_injection::changed_entity_passes_rls(
             self,
             &applied.collection,
-            reddb_rql::ast::PolicyAction::Update,
             &applied.entity,
+            applied
+                .replaced_entity
+                .as_ref()
+                .map_or(applied.id, |entity| entity.id),
+            applied.metadata.as_ref(),
         )? {
             return Err(crate::RedDBError::NotFound("entity not found".to_string()));
         }
@@ -2072,30 +2108,37 @@ impl RedDBRuntime {
 
     pub(crate) fn create_edge_unchecked(
         &self,
-        input: CreateEdgeInput,
+        mut input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        if self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection)
-        {
-            self.with_versioned_graph_insert(|| self.create_edge_unchecked_inner(input))
-        } else {
-            self.create_edge_unchecked_inner(input)
-        }
+        self.check_edge_insert(&mut input)?;
+        self.save_edge(input)
     }
 
-    fn create_edge_unchecked_inner(
-        &self,
-        mut input: CreateEdgeInput,
-    ) -> RedDBResult<CreateEntityOutput> {
+    /// Whether the caller may insert this edge. Fills in the caller's tenant.
+    pub(crate) fn check_edge_insert(&self, input: &mut CreateEdgeInput) -> RedDBResult<()> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         crate::runtime::mutation::enforce_tenant_fields(
             self,
             &input.collection,
             &mut input.properties,
         )?;
-        ensure_insert_edge_rls(self, &input)?;
+        ensure_insert_edge_rls(self, input)
+    }
+
+    /// Store an edge as it is. The caller has checked it.
+    pub(crate) fn save_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
+        if self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection)
+        {
+            self.with_versioned_graph_insert(|| self.save_edge_inner(input))
+        } else {
+            self.save_edge_inner(input)
+        }
+    }
+
+    fn save_edge_inner(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
@@ -2308,6 +2351,10 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 }
 
 impl RuntimeEntityPort for RedDBRuntime {
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        RedDBRuntime::check_direct_write(self)
+    }
+
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(
@@ -2601,7 +2648,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 },
                 crate::storage::EntityData::Vector(Box::new(vector_data)),
             );
-            ensure_insert_entity_rls(self, &input.collection, &candidate)?;
+            ensure_insert_vector_rls(self, &input.collection, &candidate, &input.metadata)?;
             let db = self.db();
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
             contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
@@ -2637,11 +2684,10 @@ impl RuntimeEntityPort for RedDBRuntime {
                 _ => None,
             };
             refresh_context_index(&db, &input.collection, id)?;
-            // Issue #693 — vector.turbo write path. Order matters and
-            // matches the write sequence the next slice (#673) will
-            // attach kill-points to: WAL append → in-memory index update
-            // → TurboExtent append. The legacy `vector` path is the
-            // `None` branch and is untouched.
+            // The entity is in the WAL already, with its dense vector, and the
+            // index is rebuilt from the entities after a restart. So the index
+            // needs no WAL record of its own: it cost one more disk wait for
+            // each vector, also inside a transaction.
             let turbo = db.turbo_state(&input.collection);
             let dense_for_turbo = dense_for_turbo
                 .and_then(|dense| self.defer_turbo_insert(turbo.as_ref()?, id, dense));
@@ -2652,20 +2698,9 @@ impl RuntimeEntityPort for RedDBRuntime {
                 state.ensure_populated(&db.store(), &input.collection)?;
                 // Issue #694 — named crash boundaries for #673.
                 use crate::runtime::turbo_crash_inject::{fire, injected_io_error, InjectionPoint};
-                fire(InjectionPoint::BeforeWalFsync);
-                let wal_result = injected_io_error(InjectionPoint::BeforeWalFsync).map_or_else(
-                    || {
-                        db.store()
-                            .append_vector_insert_record(&input.collection, id.raw(), &dense)
-                    },
-                    Err,
-                );
                 fire(InjectionPoint::BeforeIndexCommit);
                 let mut index = state.index.write();
-                index.insert(id, dense.clone());
-                if let Err(error) = wal_result {
-                    return Err(error.into());
-                }
+                index.insert_slice(id, &dense);
                 // Mirror the encoded codes into the per-collection
                 // TurboExtent when one is available. The bytes are the
                 // 4-bit-packed code groups (`n_byte_groups`) plus the
@@ -2708,7 +2743,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
-        self.create_document_inner(input, false)
+        self.create_document_inner(input, false, false)
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
@@ -2821,6 +2856,7 @@ impl RedDBRuntime {
         &self,
         input: CreateDocumentInput,
         parsed_body: bool,
+        suppress_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
@@ -2828,7 +2864,7 @@ impl RedDBRuntime {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let store = self.db().store();
-        loop {
+        let (output, lsn) = loop {
             // The publication lock comes before the constraint lock, as in SQL
             // INSERT. In the opposite order the two can wait for each other, and
             // every write of the store then waits for them. A checkpoint holds its
@@ -2856,7 +2892,7 @@ impl RedDBRuntime {
                 drop(_indexed_mutation);
                 continue;
             }
-            return (|| -> RedDBResult<CreateEntityOutput> {
+            break (|| -> RedDBResult<(CreateEntityOutput, u64)> {
                 let db = self.db();
                 let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
                 contract.ensure_model(crate::catalog::CollectionModel::Document)?;
@@ -2945,18 +2981,24 @@ impl RedDBRuntime {
                     .index_entity_insert(&input.collection, id, &fields)
                     .map_err(crate::RedDBError::Internal)?;
                 refresh_context_index(&db, &input.collection, id)?;
-                self.cdc_emit(
+                let lsn = self.cdc_emit(
                     crate::replication::cdc::ChangeOperation::Insert,
                     &input.collection,
                     id.raw(),
                     "document",
                 )?;
-                Ok(CreateEntityOutput {
+                let output = CreateEntityOutput {
                     id,
                     entity: db.store().get(&input.collection, id),
-                })
-            })();
+                };
+                Ok((output, lsn))
+            })()?;
+        };
+        // An event is a write to its queue, so only after the locks of this one.
+        if !suppress_events {
+            self.emit_insert_events_for_collection(&input.collection, &[output.id], &[lsn])?;
         }
+        Ok(output)
     }
 
     /// Only the review worker can resolve a pending row. Public mutations

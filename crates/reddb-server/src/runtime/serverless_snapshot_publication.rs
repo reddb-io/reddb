@@ -6,8 +6,8 @@
 //! expired, but it cannot make that payload current after a successor claims
 //! the head under a newer lease generation.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::replication::lease::WriterLease;
 use crate::storage::backend::{
@@ -83,11 +83,16 @@ enum PublicationState {
     Fenced,
 }
 
+/// Claim ids kept while none of them is known to have succeeded.
+const MAX_NOTED_CLAIMS: usize = 64;
+
 pub struct SnapshotPublicationStore {
     backend: Arc<dyn AtomicRemoteBackend>,
     database_key: String,
     head_key: String,
     state: Mutex<PublicationState>,
+    /// Data file whose folder remembers the claims made here.
+    local_files: OnceLock<PathBuf>,
 }
 
 impl SnapshotPublicationStore {
@@ -99,7 +104,95 @@ impl SnapshotPublicationStore {
             database_key,
             head_key,
             state: Mutex::new(PublicationState::Unobserved),
+            local_files: OnceLock::new(),
         }
+    }
+
+    /// Remember every claim next to `data_path`, so that the next start can
+    /// tell whether another server has claimed the store since.
+    pub(crate) fn remember_claims_beside(&self, data_path: PathBuf) {
+        let _ = self.local_files.set(data_path);
+    }
+
+    /// Note a new claim id before the head carries it. If the process ends in
+    /// between, both the old and the new owner id are known.
+    fn start_claim(
+        &self,
+        next: &mut reddb_file::ServerlessSnapshotHead,
+    ) -> Result<(), SnapshotPublicationError> {
+        let claim = crate::crypto::uuid::Uuid::new_v4().to_string();
+        let previous = next.claim_id.replace(claim.clone());
+        self.update_local_state(|local| {
+            // Earlier attempts stay: the store can have accepted one whose
+            // answer never arrived.
+            if local.claims.len() >= MAX_NOTED_CLAIMS {
+                let oldest = local
+                    .claims
+                    .iter()
+                    .position(|known| Some(known) != previous.as_ref());
+                if let Some(oldest) = oldest {
+                    local.claims.remove(oldest);
+                }
+            }
+            local.claims.push(claim);
+        })?;
+        reddb_file::serverless_local_crash_point("claim_noted");
+        Ok(())
+    }
+
+    /// From here on the local files can have changes of their own.
+    fn finish_claim(
+        &self,
+        head: &reddb_file::ServerlessSnapshotHead,
+    ) -> Result<(), SnapshotPublicationError> {
+        reddb_file::serverless_local_crash_point("claimed");
+        self.update_local_state(|local| {
+            local.claims = head.claim_id.iter().cloned().collect();
+            local.copy_of = None;
+            local.stamp = None;
+        })
+    }
+
+    /// The writer has stopped and its last snapshot holds every change.
+    pub(crate) fn note_clean_stop(&self) -> Result<(), SnapshotPublicationError> {
+        let state = self
+            .state
+            .lock()
+            .expect("poisoned snapshot publication state");
+        let PublicationState::Claimed(current) = &*state else {
+            return Ok(());
+        };
+        let head = current.head.clone();
+        let stamp = self
+            .local_files
+            .get()
+            .and_then(|path| reddb_file::serverless_local_stamp(path));
+        self.update_local_state(|local| {
+            local.copy_of = Some(head);
+            local.stamp = stamp;
+        })
+    }
+
+    fn update_local_state(
+        &self,
+        change: impl FnOnce(&mut reddb_file::ServerlessLocalState),
+    ) -> Result<(), SnapshotPublicationError> {
+        let Some(path) = self.local_files.get() else {
+            return Ok(());
+        };
+        let failed = |err: reddb_file::RdbFileError| {
+            SnapshotPublicationError::InvalidState(format!(
+                "update {}: {err}",
+                reddb_file::serverless_local_state_path(path).display()
+            ))
+        };
+        let mut local = reddb_file::ServerlessLocalState::load(path)
+            .map_err(failed)?
+            .filter(|local| local.database_key == self.database_key)
+            .unwrap_or_default();
+        local.database_key.clone_from(&self.database_key);
+        change(&mut local);
+        local.store(path).map_err(failed)
     }
 
     /// Observe the exact head version used to hydrate this boot. The later
@@ -162,7 +255,7 @@ impl SnapshotPublicationStore {
             }
         };
 
-        let (next, condition) = match observed {
+        let (mut next, condition) = match observed {
             Some(current) => {
                 if current.head.database_key != self.database_key {
                     return Err(SnapshotPublicationError::InvalidState(format!(
@@ -204,14 +297,17 @@ impl SnapshotPublicationStore {
                         publication_sequence,
                         snapshot_key,
                         generation: None,
+                        claim_id: None,
                     },
                     ConditionalPut::IfAbsent,
                 )
             }
         };
 
+        self.start_claim(&mut next)?;
         match self.publish_head(&next, condition) {
             Ok(version) => {
+                self.finish_claim(&next)?;
                 *state = PublicationState::Claimed(VersionedHead {
                     head: next,
                     version,
@@ -379,7 +475,7 @@ impl SnapshotPublicationStore {
                 ));
             }
         };
-        let (next, condition) = match observed {
+        let (mut next, condition) = match observed {
             Some(current) => {
                 if current.head.database_key != self.database_key {
                     return Err(SnapshotPublicationError::InvalidState(format!(
@@ -431,14 +527,17 @@ impl SnapshotPublicationStore {
                         publication_sequence: 1,
                         snapshot_key: pointer.data_key.clone(),
                         generation: Some(pointer.as_ref_for_new_stream(1)),
+                        claim_id: None,
                     },
                     ConditionalPut::IfAbsent,
                 )
             }
         };
         let epoch = next.publication_sequence;
+        self.start_claim(&mut next)?;
         match self.publish_head(&next, condition) {
             Ok(version) => {
+                self.finish_claim(&next)?;
                 *state = PublicationState::Claimed(VersionedHead {
                     head: next,
                     version,

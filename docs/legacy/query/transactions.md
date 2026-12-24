@@ -54,6 +54,16 @@ If the application crashes or the connection drops before `COMMIT`,
 in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
 
+**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
+transaction is open, even an idle or read-only one, queries on other connections can't
+use indexes and read the whole table. The results stay right.
+[See the measured times](./make-queries-fast.md#keep-transactions-short).
+
+**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
+transaction only where several changes belong together. Check whether your framework or ORM opens
+a transaction for every request.
+
 ## Commit-time observable effects
 
 Observable effects fire only at `COMMIT`. Subscription event delivery,
@@ -202,6 +212,11 @@ logical identity instead of physically removing the row immediately:
 4. `VACUUM` later reclaims the tombstone and historical version only
    after no active transaction, snapshot, VCS pin, or retention horizon
    can still need them.
+
+> [!WARNING]
+> **For now, run queue commands outside a transaction.** On a server that isn't a primary,
+> `ROLLBACK` doesn't bring back messages that were stored before the last checkpoint or
+> restart: they are lost. See the [known issue](../reference/limitations.md#known-issues).
 
 Queue `ACK` (via `QUEUE POP`) inside a transaction keeps its existing
 tombstone-based transaction behavior: the message is not made

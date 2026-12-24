@@ -1539,6 +1539,10 @@ struct RuntimeInner {
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
     pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    /// Per-connection changes to queue deliveries, each with its transaction
+    /// or savepoint. ROLLBACK undoes them, the newest first.
+    pending_queue_changes:
+        parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
@@ -1585,6 +1589,7 @@ struct RuntimeInner {
     /// (`LogicalChangeApplier`) reaches into the store directly and
     /// bypasses the gate by construction.
     write_gate: Arc<crate::runtime::write_gate::WriteGate>,
+    commit_settings: crate::replication::commit_policy::CommitSettings,
     /// Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle
     /// Contract). Drives `/health/live`, `/health/ready`,
     /// `/health/startup`, and `POST /admin/shutdown` so any
@@ -1848,7 +1853,7 @@ impl RedDBRuntime {
     }
 
     /// Shared execution watchdog: HTTP and RedWire tickets land on the same
-    /// aggregate so one transport's wedged worker degrades readiness for all.
+    /// aggregate so one transport's wedged workers count for all.
     pub(crate) fn execution_watchdog(
         &self,
     ) -> &crate::runtime::execution_watchdog::ExecutionWatchdog {
@@ -2121,6 +2126,7 @@ pub mod authorized_search;
 pub(crate) mod authz;
 pub(crate) use authz::denied_columns::DENIED_COLUMN;
 mod background_tasks;
+mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 pub(crate) mod chunk_list;
@@ -2134,6 +2140,7 @@ pub mod continuous_materialized_view;
 mod control_event_index;
 pub mod control_events;
 pub(crate) mod control_events_retention;
+mod copy_from;
 mod correlated_scalar;
 pub(crate) mod ddl;
 mod delete_publication;
@@ -2142,6 +2149,8 @@ pub mod disk_space_monitor;
 mod dml_target_scan;
 mod dump;
 pub(crate) mod engine_config_keys;
+pub use dump::{RestoredOwners, RowExpiry};
+mod event_filter;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
@@ -2164,6 +2173,8 @@ mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
 mod row_reservation;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod statement_tables;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
@@ -2213,6 +2224,8 @@ pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
+#[cfg(test)]
+mod full_read_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
@@ -2243,6 +2256,7 @@ mod insert_admission_tests;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
 mod paged_count;
@@ -2251,9 +2265,13 @@ mod sealed_timeseries;
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
+pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
+#[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+#[cfg(test)]
+mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
@@ -2270,6 +2288,7 @@ mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
+pub(crate) mod lease_files;
 pub mod lease_lifecycle;
 pub mod lease_loop;
 pub mod lease_timer_wheel;
@@ -2321,6 +2340,7 @@ mod queue_policies;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
+mod queue_transactions;
 pub(crate) mod queue_wait_registry;
 pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
@@ -2328,7 +2348,7 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
-pub(crate) use red_schema::render_filter_for_catalog;
+pub(crate) use red_schema::{render_filter_for_catalog, set_collection_tenant};
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
@@ -2338,6 +2358,7 @@ mod retention_sweep_recovery;
 pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
+mod rule_columns;
 pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;
@@ -2349,6 +2370,7 @@ pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
+mod table_definition;
 mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
@@ -2370,6 +2392,35 @@ use self::join_filter::*;
 use self::query_exec::*;
 use self::record_search::*;
 pub use self::statement_frame::EffectiveScope;
+
+/// Page hit counters include all threads and all databases in the process.
+/// Run the named test alone so its workers still share the same counters.
+#[cfg(test)]
+fn ran_page_counter_test_in_child() -> bool {
+    const CHILD: &str = "REDDB_PAGE_COUNTER_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("test name");
+    if let Some(requested) = std::env::var_os(CHILD) {
+        assert_eq!(requested, name);
+        return false;
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", name, "--nocapture", "--color=never"])
+        .env(CHILD, name)
+        .output()
+        .expect("run page counter test");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    // An unmatched libtest filter also exits successfully.
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{name} exited with {}\n{stdout}{stderr}",
+        child.status
+    );
+    eprint!("{stderr}");
+    true
+}
 
 /// Re-exports for transports + tests that need per-connection
 /// isolation, tenant / auth thread-locals, and MVCC snapshot

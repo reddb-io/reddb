@@ -174,21 +174,19 @@ pub(in crate::runtime::join_filter) fn evaluate_ml_scalar(
         "ML_PREDICT_PROBA" => ml_classify(db, args, source, /*probas=*/ true),
         "SEMANTIC_CACHE_GET" => semantic_cache_get(db, args, source),
         "SEMANTIC_CACHE_PUT" => semantic_cache_put(db, args, source),
-        "EMBED" => {
-            let text = match resolve_scalar_arg(args, 0, source)? {
-                Value::Text(s) => s.to_string(),
-                other => other.display_string(),
-            };
-            let provider_hint = args.get(1).and_then(|_| {
-                resolve_scalar_arg(args, 1, source).and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                })
-            });
-            super::expr_eval::embed_text_public(db, &text, provider_hint.as_deref())
-        }
+        "EMBED" => try_evaluate_embed(args, source).ok().flatten(),
         _ => None,
     }
+}
+
+/// `EMBED` in a select list, with the error of the provider.
+pub(in crate::runtime) fn try_evaluate_embed(
+    args: &[Projection],
+    source: &UnifiedRecord,
+) -> crate::RedDBResult<Option<Value>> {
+    let text = resolve_scalar_arg(args, 0, source).unwrap_or(Value::Null);
+    let provider = resolve_scalar_arg(args, 1, source);
+    super::expr_eval::embed_text(&text, provider.as_ref()).map(Some)
 }
 
 pub(in crate::runtime::join_filter) fn resolve_feature_vector(
@@ -365,7 +363,9 @@ pub(in crate::runtime::join_filter) fn projection_path_text(
 ) -> Option<String> {
     match projection {
         Projection::Field(field, _) => Some(field_ref_name(field)),
-        Projection::Column(column) => column.strip_prefix("LIT:").map(|text| text.to_string()),
+        Projection::Column(column) => {
+            reddb_rql::projection_literal::literal_text(column).map(str::to_string)
+        }
         Projection::Alias(column, _) => Some(column.clone()),
         _ => None,
     }

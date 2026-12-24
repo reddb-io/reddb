@@ -1,6 +1,7 @@
 //! A row the checkpoint leaves out, because its transaction is open or rolled
-//! back, does not turn a delta into a copy of the collection (B-169). A
-//! committed row without a WAL proof still does.
+//! back, does not turn a delta into a copy of the collection (B-169). Neither
+//! does a row that is published as it is (B-538). A committed row without a WAL
+//! proof still does.
 
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
@@ -88,15 +89,15 @@ fn insert_rows(runtime: &RedDBRuntime, connection: u64, ids: std::ops::Range<u64
     );
 }
 
-fn insert_vectors(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
+fn insert_samples(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
     let rows: Vec<String> = ids
-        .map(|id| format!("([{}.0, 1.0], 'n_{id}')", id + 1))
+        .map(|id| format!("('idle', {id}, {})", 1_000 + id))
         .collect();
     run(
         runtime,
         1,
         &format!(
-            "INSERT INTO c VECTOR (embedding, content) VALUES {}",
+            "INSERT INTO c (metric, value, timestamp) VALUES {}",
             rows.join(",")
         ),
     );
@@ -208,22 +209,106 @@ fn a_rolled_back_row_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// Vectors keep no WAL proof today, which makes them the committed rows that
-/// must still be refused. If they gain one, this needs another such row.
+/// The old version of a row that an open transaction replaces is still
+/// published as it was (B-538).
+#[test]
+fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("replaced.rdb");
+    let runtime = published_table(&path);
+    let all = "SELECT content FROM c";
+    let committed = notes(&runtime, 1, all);
+    run(&runtime, 2, "BEGIN");
+    run(
+        &runtime,
+        2,
+        "UPDATE c SET content = 'replaced' WHERE id = 5",
+    );
+    let writer = notes(&runtime, 2, all);
+    assert!(writer.iter().any(|note| note == "replaced"));
+
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    assert_eq!(notes(&runtime, 1, all), committed);
+    assert_eq!(notes(&runtime, 2, all), writer);
+
+    // Both versions must reach the next delta once the change is committed.
+    run(&runtime, 2, "COMMIT");
+    assert_eq!(notes(&runtime, 1, all), writer);
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    close_and_scrub(runtime, &path);
+    assert_eq!(notes(&open(&path), 1, all), writer);
+}
+
+/// Maintenance loads a row from disk to remove it, and leaves it alone when a
+/// statement is reading the collection. Nothing about the row changed (B-538).
+#[test]
+fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("walked.rdb");
+    let runtime = published_table(&path);
+    let all = "SELECT content FROM c";
+    let committed = notes(&runtime, 1, all);
+    let manager = runtime
+        .db()
+        .store()
+        .get_collection("c")
+        .expect("collection");
+    let mut ids = Vec::new();
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            ids.push(entity.id);
+            true
+        })
+        .expect("row ids");
+    let on_disk = ids.into_iter().min().expect("a published row");
+    assert!(manager.get_with(on_disk, |_| ()).is_none(), "not on disk");
+
+    let mut asked = false;
+    manager
+        .try_for_each_entity(usize::MAX, |_| {
+            // Part-way through the walk, on another thread as maintenance is.
+            if !std::mem::replace(&mut asked, true) {
+                let wait = std::time::Duration::from_millis(5);
+                let removed = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| manager.delete_batch_between_walks(&[on_disk], wait))
+                        .join()
+                        .expect("maintenance")
+                });
+                assert!(removed.expect("removal").is_empty(), "nothing was walking");
+            }
+            true
+        })
+        .expect("walk");
+    assert!(asked);
+    assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
+    // The rows on disk are read through this reference, so it keeps the file open.
+    drop(manager);
+
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    assert_eq!(notes(&runtime, 1, all), committed);
+    close_and_scrub(runtime, &path);
+    assert_eq!(notes(&open(&path), 1, all), committed);
+}
+
+/// Time-series points keep no delta proof. The full copy packs them into
+/// blocks. They exercise the fallback even when vectors have a WAL proof.
 #[test]
 fn committed_rows_without_a_proof_still_copy_the_collection() {
     let _turn = captured();
     let dir = tempfile::tempdir().expect("fixture directory");
     let path = dir.path().join("unproven.rdb");
     let runtime = open(&path);
-    run(&runtime, 1, "CREATE VECTOR c DIM 2 METRIC cosine");
+    run(&runtime, 1, "CREATE TIMESERIES c");
     for batch in 0..PUBLISHED / 256 {
-        insert_vectors(&runtime, batch * 256..batch * 256 + 256);
+        insert_samples(&runtime, batch * 256..batch * 256 + 256);
     }
     whole_copies(&runtime);
     for batch in 0..CHANGED / 256 {
         let first = PUBLISHED + batch * 256;
-        insert_vectors(&runtime, first..first + 256);
+        insert_samples(&runtime, first..first + 256);
     }
     let copies = whole_copies(&runtime);
     assert!(

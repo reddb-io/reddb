@@ -410,7 +410,7 @@ fn http_mutation_ack_n_commit_policy_fails_closed_without_replica_ack() {
         "ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify commit policy timeout, got {body}"
     );
     assert!(
@@ -444,7 +444,7 @@ fn http_request_commit_policy_can_strengthen_and_wait_for_ack() {
         "request ack_n without replica ack must fail closed, body={body}"
     );
     assert!(
-        body.contains("commit policy timed out") && body.contains("local commit is durable"),
+        body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
         "error body should identify request commit wait, got {body}"
     );
 }
@@ -484,6 +484,13 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
     runtime
         .record_failover_timeline_promotion("replica-a", runtime.primary_logical_head_lsn())
         .expect("record promotion timeline");
+    // A primary keeps its timeline while it runs. A promoted node starts as
+    // primary after the new timeline is stored.
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("promoted primary boots");
 
     let promoted_plan = runtime
         .primary_replica_file_plan()

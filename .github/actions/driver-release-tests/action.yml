@@ -68,6 +68,15 @@ runs:
             exit 1
             ;;
         esac
+    - name: Embedded JavaScript SDK smoke tests
+      if: inputs.lane == 'all' || inputs.lane == 'wire'
+      shell: bash
+      env:
+        REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+      run: |
+        # Without a binary the test file skips itself and still passes.
+        test -x "$REDDB_BINARY_PATH"
+        node drivers/js/test/smoke.test.mjs
     - uses: ./.github/actions/test-native-drivers
       if: inputs.lane == 'all' || inputs.lane == 'native'
       with:
@@ -89,8 +98,8 @@ runs:
         CARGO_BUILD_JOBS: 4
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       run: |
-        cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
-        npm test --prefix drivers/js-client
+        cargo test --locked -p reddb-io-client --features redwire,http,grpc --test conformance redwire
+        RED_SMOKE=1 npm test --prefix drivers/js-client
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       if: inputs.lane == 'all' || inputs.lane == 'wire'
       with:

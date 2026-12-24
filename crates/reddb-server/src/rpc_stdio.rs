@@ -546,6 +546,7 @@ impl Drop for EmbeddedRpcSession {
     fn drop(&mut self) {
         // Same as stdio EOF: an open transaction is dropped unapplied.
         let _ = self.session.take_tx();
+        self.runtime.end_branch_position(self.conn_id);
     }
 }
 
@@ -1469,15 +1470,44 @@ pub(crate) fn value_to_sql_literal(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Integer(n) => n.to_string(),
         Value::Number(n) => {
-            if n.fract() == 0.0 {
+            if n.fract() != 0.0 {
+                n.to_string()
+            } else if n.abs() < i64::MAX as f64 {
                 format!("{}", *n as i64)
             } else {
-                n.to_string()
+                // Too large for an integer literal.
+                format!("{n:e}")
             }
         }
         Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        other => format!("'{}'", other.to_string_compact().replace('\'', "''")),
+        other => exact_number(other)
+            .unwrap_or_else(|| format!("'{}'", other.to_string_compact().replace('\'', "''"))),
     }
+}
+
+/// The number literal for a value that JSON keeps as text, if SQL can hold it exactly.
+fn exact_number(value: &Value) -> Option<String> {
+    match value {
+        // A long number, such as `100000000000000000000` for `1e20` in JavaScript.
+        Value::Decimal(text) => {
+            let number = text.parse::<f64>().ok().filter(|n| n.is_finite())?;
+            let literal = format!("{number:e}");
+            (significant_digits(&literal) == significant_digits(text)).then_some(literal)
+        }
+        // The clients send an integer that a JSON number can't hold as `{"$int": "..."}`.
+        Value::Object(object) if object.len() == 1 => {
+            let number: i64 = object.get("$int")?.as_str()?.parse().ok()?;
+            // SQL reads the sign separately and refuses the digits of the lowest integer.
+            (number != i64::MIN).then(|| number.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn significant_digits(number: &str) -> String {
+    let mantissa = number.split(['e', 'E']).next().unwrap_or_default();
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    digits.trim_matches('0').to_string()
 }
 
 /// The stdio JSON-RPC result envelope. Presentation owns the tagged
@@ -1750,6 +1780,35 @@ mod tests {
 
     fn make_runtime() -> RedDBRuntime {
         RedDBRuntime::in_memory().expect("in-memory runtime")
+    }
+
+    #[test]
+    fn insert_literals_keep_large_numbers() {
+        for (value, literal) in [
+            (json!({ "$int": "9007199254740993" }), "9007199254740993"),
+            (json!({ "$int": "-9007199254740993" }), "-9007199254740993"),
+            (
+                json!({ "$int": "-9223372036854775808" }),
+                r#"'{"$int":"-9223372036854775808"}'"#,
+            ),
+            (Value::Number(1e20), "1e20"),
+            (Value::Decimal("100000000000000000000".into()), "1e20"),
+            (Value::Decimal("-1.5e+30".into()), "-1.5e30"),
+            (
+                Value::Decimal("0.30000000000000004".into()),
+                "3.0000000000000004e-1",
+            ),
+            // A float would lose digits.
+            (
+                Value::Decimal("3.14159265358979323846".into()),
+                "'3.14159265358979323846'",
+            ),
+            (Value::Number(-3.0), "-3"),
+            (json!({ "$int": "x" }), r#"'{"$int":"x"}'"#),
+            (json!({ "a": "it's" }), r#"'{"a":"it''s"}'"#),
+        ] {
+            assert_eq!(value_to_sql_literal(&value), literal);
+        }
     }
 
     fn create_graph_collection(rt: &RedDBRuntime, name: &str) {

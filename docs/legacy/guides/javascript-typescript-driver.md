@@ -14,7 +14,7 @@ and each has a distinct binary-acquisition contract (see
   on global `PATH`.
 - **App code that needs the full SDK including embedded mode** →
   [`@reddb-io/sdk`](#reddb-iosdk). Embedded engine (`memory://`,
-  `file:///...`), gRPC, and HTTP transports in one package.
+  `file:///...`). It refuses remote URIs.
 - **Serverless / edge / CI / remote-only client** →
   [`@reddb-io/client`](#reddb-ioclient). Thin client that only speaks to
   a remote RedDB; embedded URIs are rejected.
@@ -24,8 +24,8 @@ and each has a distinct binary-acquisition contract (see
 | Package              | What it ships                                                          | Install size budget | Transports supported                          | Embedded mode | Env override        |
 | -------------------- | ---------------------------------------------------------------------- | ------------------- | --------------------------------------------- | ------------- | ------------------- |
 | `@reddb-io/cli`      | CLI launcher; the `red` binary comes from a per-platform `optionalDependency` (no install script) | ≤ 12 MB compressed  | n/a (CLI subcommands wrap the server binary)  | n/a           | `REDDB_BIN`         |
-| `@reddb-io/sdk`      | Full JS SDK; the `red` binary comes from a per-platform `optionalDependency` (no install script) | ≤ 12 MB compressed  | embedded (stdio JSON-RPC), gRPC, HTTP         | yes           | `REDDB_BIN`         |
-| `@reddb-io/client`   | Thin remote-only JS driver; pure JavaScript, no binary and no install script | ≤ 5 MB compressed   | gRPC, HTTP (remote endpoints only)            | no — rejects `memory://` and `file:///...` | n/a                 |
+| `@reddb-io/sdk`      | Full JS SDK; the `red` binary comes from a per-platform `optionalDependency` (no install script) | ≤ 12 MB compressed  | embedded (stdio JSON-RPC)                     | yes           | `REDDB_BIN`         |
+| `@reddb-io/client`   | Thin remote-only JS driver; pure JavaScript, no binary and no install script | ≤ 5 MB compressed   | RedWire, gRPC, HTTP (remote endpoints only)   | no — rejects `memory://` and `file:///...` | n/a                 |
 
 > **Performance check before you commit.** RedDB's measured wins (and
 > the gaps where it still loses) are catalogued in
@@ -112,9 +112,9 @@ Supported URI shapes today:
 
 - `memory://`
 - `file:///absolute/path`
-- `grpc://host:port`
 
-The driver forwards `grpc://...` to the binary via `red rpc --stdio --connect ...`.
+For a remote server, use [`@reddb-io/client`](#reddb-ioclient) and follow
+[Use a RedDB Server from JavaScript](./javascript-server.md).
 
 ## 3. Query and mutate data
 
@@ -158,15 +158,15 @@ import { connect } from '@reddb-io/sdk'
 
 const db = await connect('memory://')
 
-// Scalar params: int / text / null
+// Scalar params: int / text
 const result = await db.query(
-  'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3',
-  [42, 'acme', null],
+  'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL',
+  [42, 'acme'],
 )
 
 // Vector param (HNSW / IVF similarity search)
 const hits = await db.query(
-  'SEARCH SIMILAR $1 IN embeddings K 5',
+  'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
   [Float32Array.from([0.1, 0.2, 0.3])],
 )
 ```

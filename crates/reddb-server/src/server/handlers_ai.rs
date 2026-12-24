@@ -261,9 +261,10 @@ impl RedDBServer {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
-            self.runtime.finish_red_config_writes(&writes);
+            let warning = self.runtime.finish_red_config_writes(&writes);
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
+            insert_warning(&mut obj, warning);
             obj.insert("key".to_string(), JsonValue::String(key));
             obj.insert("set".to_string(), JsonValue::Number(count as f64));
             return json_response(200, JsonValue::Object(obj));
@@ -276,9 +277,10 @@ impl RedDBServer {
             .change_setting(&key, &config_scalar_json(&value))
         {
             Ok(_) => {
-                self.runtime.finish_red_config_writes(&writes);
+                let warning = self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
+                insert_warning(&mut obj, warning);
                 obj.insert("key".to_string(), JsonValue::String(key));
                 obj.insert("value".to_string(), value);
                 json_response(200, JsonValue::Object(obj))
@@ -365,9 +367,10 @@ impl RedDBServer {
             }
         }
 
-        self.runtime.finish_red_config_writes(&writes);
+        let warning = self.runtime.finish_red_config_writes(&writes);
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
+        insert_warning(&mut object, warning);
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
         object.insert(
             "keys".to_string(),
@@ -502,6 +505,7 @@ impl RedDBServer {
                 cache: reddb_rql::ast::AskCacheClause::Default,
                 plan_only: false,
                 steps: None,
+                budget_microusd: None,
             };
             let result = match self.runtime.execute_ask_with_options(
                 "ASK via HTTP",
@@ -662,6 +666,10 @@ impl RedDBServer {
                 Err(err) => return json_error(400, err.to_string()),
             }
         };
+        if let Err(error) = crate::runtime::ai::provider_gate::enforce(&self.runtime, &provider) {
+            let (status, message) = crate::server::transport::map_runtime_error(&error);
+            return json_error(status, message);
+        }
         if matches!(provider, AiProvider::Groq | AiProvider::DeepSeek) {
             if let Err(err) = crate::ai::ensure_provider_supports_embeddings(&provider) {
                 return json_error(400, err.to_string());
@@ -1092,6 +1100,10 @@ impl RedDBServer {
             Ok(provider) => provider,
             Err(err) => return json_error(400, err.to_string()),
         };
+        if let Err(error) = crate::runtime::ai::provider_gate::enforce(&self.runtime, &provider) {
+            let (status, message) = crate::server::transport::map_runtime_error(&error);
+            return json_error(status, message);
+        }
         if matches!(provider, AiProvider::Local) {
             let err = crate::ai::local_prompt_unavailable_error();
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
@@ -1910,32 +1922,29 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return Vec::new();
         };
-        let entities = manager.query_all(|_| true);
         let mut out = Vec::new();
-        for entity in entities {
+        let read = manager.try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
-                continue;
+                return true;
             };
-            let Some(named) = row.named.as_ref() else {
-                continue;
-            };
-            let key = match named.get("key") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
+            let (Some(Value::Text(key)), Some(Value::Text(value))) =
+                (row.get_field("key"), row.get_field("value"))
+            else {
+                return true;
             };
             let Some(model_name) = key.strip_prefix(AI_MODEL_KEY_PREFIX) else {
-                continue;
+                return true;
             };
             if model_name.is_empty() || model_name.contains('.') {
-                continue;
+                return true;
             }
-            let value = match named.get("value") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
-            };
-            if let Ok(parsed) = crate::json::parse_json(&value) {
+            if let Ok(parsed) = crate::json::parse_json(value) {
                 out.push((model_name.to_string(), JsonValue::from(parsed)));
             }
+            true
+        });
+        if let Err(error) = read {
+            tracing::warn!(%error, "not all registered AI models can be read");
         }
         out
     }
@@ -2520,6 +2529,12 @@ fn config_scalar_json(value: &JsonValue) -> JsonValue {
     }
 }
 
+fn insert_warning(answer: &mut Map<String, JsonValue>, warning: Option<String>) {
+    if let Some(warning) = warning {
+        answer.insert("warning".to_string(), JsonValue::String(warning));
+    }
+}
+
 /// The `red.config` value an HTTP config write stores for a JSON scalar.
 fn config_json_to_value(value: &JsonValue) -> Value {
     match value {
@@ -2747,6 +2762,89 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The embeddings and the prompt call ask a provider directly, without a
+    /// statement.
+    #[test]
+    fn the_http_calls_ask_only_the_providers_a_user_may_use() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{Role, UserId};
+        use crate::server::transport::HttpRequest;
+
+        const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        const NO_VENICE: &str = r#"{"effect":"deny","actions":["ai:provider:venice"],"resources":["ai-provider:venice"]}"#;
+        const NO_OPENAI: &str = r#"{"effect":"deny","actions":["ai:provider:openai"],"resources":["ai-provider:openai"]}"#;
+        let (runtime, count) = crate::ai::tests::runtime_with_counting_embeddings();
+        runtime
+            .execute_query("CREATE TABLE notes (id INT, body TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO notes (id, body) VALUES (1, 'one')")
+            .expect("row");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        let mut users = Vec::new();
+        for (tenant, name, denied) in [
+            (None, "banned", NO_VENICE),
+            (None, "other", NO_OPENAI),
+            (Some("acme"), "banned", NO_VENICE),
+            (Some("acme"), "other", NO_OPENAI),
+        ] {
+            auth.create_user_in_tenant(tenant, name, "pw", Role::Write)
+                .expect("user");
+            let id = format!("{}_{name}", tenant.unwrap_or("none"));
+            let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{ALL},{denied}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("save policy");
+            auth.attach_policy(PrincipalRef::User(UserId::from_parts(tenant, name)), &id)
+                .expect("attach policy");
+            let key = auth
+                .create_api_key_in_tenant(tenant, name, "key", Role::Write)
+                .expect("key")
+                .key;
+            users.push((id, key, name == "banned"));
+        }
+        let server = RedDBServer::new(runtime).with_auth(auth);
+        let requests = || count.load(std::sync::atomic::Ordering::SeqCst);
+        for (path, inputs) in [
+            (
+                "/ai/embeddings",
+                vec![
+                    r#""input":"hello""#,
+                    r#""source_query":"SELECT body FROM notes","source_mode":"result""#,
+                ],
+            ),
+            ("/ai/prompt", vec![r#""prompt":"hello""#]),
+        ] {
+            for input in inputs {
+                for (user, key, banned) in &users {
+                    let body = format!(r#"{{"provider":"venice","model":"m",{input}}}"#);
+                    let before = requests();
+                    let response = server.route(HttpRequest {
+                        method: "POST".into(),
+                        path: path.into(),
+                        query: Default::default(),
+                        headers: [("authorization".to_string(), format!("Bearer {key}"))].into(),
+                        body: body.into_bytes(),
+                    });
+                    let text = String::from_utf8_lossy(&response.body).to_string();
+                    let case = format!("{path} {input} {user}: {} {text}", response.status);
+                    if *banned {
+                        assert_eq!(response.status, 400, "{case}");
+                        assert!(text.contains("not allowed to use AI provider"), "{case}");
+                        assert_eq!(requests(), before, "nothing was sent: {case}");
+                    } else {
+                        assert_eq!(response.status, 200, "{case}");
+                        assert_eq!(requests(), before + 1, "{case}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

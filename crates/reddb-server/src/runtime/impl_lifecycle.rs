@@ -715,6 +715,7 @@ impl RedDBRuntime {
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
                 pending_queue_dedup: parking_lot::RwLock::new(HashMap::new()),
+                pending_queue_changes: parking_lot::RwLock::new(HashMap::new()),
                 pending_kv_watch_events: parking_lot::RwLock::new(HashMap::new()),
                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
@@ -742,6 +743,7 @@ impl RedDBRuntime {
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
                 write_gate,
+                commit_settings: crate::replication::commit_policy::CommitSettings::from_env(),
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
@@ -1025,6 +1027,7 @@ impl RedDBRuntime {
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
         runtime.hydrate_table_masking_from_contracts();
+        runtime.forget_dropped_hypertables();
         assert!(runtime
             .inner
             .db
@@ -1073,9 +1076,14 @@ impl RedDBRuntime {
         // tables declared via `TENANT BY (col)` survive restart. Each
         // entry re-registers the auto-policy and flips RLS on again.
         runtime.rehydrate_tenant_tables()?;
+        runtime.warn_about_foreign_key_tenancy();
         // Auto-index declared table PRIMARY KEY columns so O(1) point
         // lookups, unique admission, and ON CONFLICT work out of the box.
         runtime.rehydrate_primary_key_indexes();
+        runtime
+            .db()
+            .store()
+            .publish_secondary_indices_missed_by_replay();
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap
@@ -1262,8 +1270,6 @@ impl RedDBRuntime {
                         &crate::json!({
                             "enabled": false,
                             "interval_secs": 3600,
-                            "retention_count": 24,
-                            "upload": false,
                             "backend": "local"
                         }),
                     );
@@ -1540,8 +1546,9 @@ impl RedDBRuntime {
                                     );
                                 }
                             }
+                            rt.try_reclaim_history_burst();
                             if !rt.hardware_governor().should_shed_background() {
-                                rt.try_reclaim_history_burst();
+                                rt.checkpoint_for_waiting_reclaim();
                             }
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
@@ -1574,6 +1581,7 @@ impl RedDBRuntime {
                                 }
                             }
                             allocator_pressure.tick(&rt);
+                            rt.find_wanted_value_types(&stopped);
                         }
                     },
                 );
@@ -1621,45 +1629,8 @@ impl RedDBRuntime {
                 );
         }
 
-        // Start backup scheduler if enabled via red.config
-        {
-            let store = runtime.inner.db.snapshot().store();
-            let mut backup_enabled = false;
-            let mut backup_interval = 3600u64;
-
-            if let Some(manager) = store.get_collection("red.config") {
-                manager.for_each_entity(|entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        let key = row.get_field("key").and_then(|v| match v {
-                            reddb_types::Value::Text(s) => Some(s.as_ref()),
-                            _ => None,
-                        });
-                        let val = row.get_field("value");
-                        if key == Some("backup.enabled") {
-                            backup_enabled = match val {
-                                Some(reddb_types::Value::Boolean(true)) => true,
-                                Some(reddb_types::Value::Text(s)) => &**s == "true",
-                                _ => false,
-                            };
-                        } else if key == Some("backup.interval_secs") {
-                            if let Some(reddb_types::Value::Integer(n)) = val {
-                                backup_interval = *n as u64;
-                            }
-                        }
-                    }
-                    true
-                });
-            }
-
-            if backup_enabled && runtime.db().options().background_work {
-                runtime.inner.backup_scheduler.set_interval(backup_interval);
-                let rt = runtime.clone();
-                runtime
-                    .inner
-                    .backup_scheduler
-                    .start(move || rt.trigger_backup().map_err(|e| format!("{}", e)));
-            }
-        }
+        runtime.warn_about_event_filters();
+        runtime.apply_backup_schedule();
 
         // Load EC registry from red.config and start worker
         {

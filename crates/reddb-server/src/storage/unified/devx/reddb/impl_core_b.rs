@@ -88,13 +88,16 @@ impl RedDB {
                 .len()
                 .to_string(),
         );
+        const CATALOG_DIVERGES: &str = "declared and operational catalog state are diverging";
         if !catalog_consistency.missing_operational_indexes.is_empty()
             || !catalog_consistency
                 .undeclared_operational_indexes
                 .is_empty()
-            || !catalog_consistency
-                .missing_operational_graph_projections
-                .is_empty()
+        {
+            report.issue("catalog_consistency", CATALOG_DIVERGES);
+        } else if !catalog_consistency
+            .missing_operational_graph_projections
+            .is_empty()
             || !catalog_consistency
                 .undeclared_operational_graph_projections
                 .is_empty()
@@ -105,10 +108,7 @@ impl RedDB {
                 .undeclared_operational_analytics_jobs
                 .is_empty()
         {
-            report.issue(
-                "catalog_consistency",
-                "declared and operational catalog state are diverging",
-            );
+            report.warning("catalog_consistency", CATALOG_DIVERGES);
         }
         let stale_graph_projections = catalog_snapshot
             .graph_projection_statuses
@@ -332,47 +332,58 @@ impl RedDB {
             "catalog.analytics_job_attention_items",
             analytics_job_attention.len().to_string(),
         );
+        // Reads and writes use the rows and their own index entries, not this
+        // state. A rebuild marks the index of an empty collection as stale.
         if stale_indexes > 0 || failed_indexes > 0 || indexes_requiring_rebuild > 0 {
-            report.issue(
+            report.warning(
                 "catalog_indexes",
                 "one or more indexes are stale, failed, or require rebuild before they are safely queryable",
             );
         }
+        // Graph projections and analytics jobs are derived from the data. They
+        // can be old or have failed while every query and write works.
         if graph_projections_requiring_rematerialization > 0 {
-            report.issue(
+            report.warning(
                 "catalog_graph_projection_readiness",
                 "one or more graph projections require rematerialization before they are safely queryable",
             );
         }
         if stale_graph_projections > 0 {
-            report.issue(
+            report.warning(
                 "catalog_graph_projections",
                 "one or more graph projections are stale and require rematerialization",
             );
         }
         if graph_projections_rerun_required > 0 {
-            report.issue(
+            report.warning(
                 "catalog_projection_dependencies",
                 "one or more graph projections require dependent analytics jobs to be rerun",
             );
         }
         if stale_analytics_jobs > 0 || analytics_job_dependency_drift > 0 {
-            report.issue(
+            report.warning(
                 "catalog_analytics_jobs",
                 "one or more analytics jobs are stale or have projection dependency drift",
             );
         }
         if analytics_jobs_requiring_rerun > 0 {
-            report.issue(
+            report.warning(
                 "catalog_analytics_job_readiness",
                 "one or more analytics jobs require rerun before they should be treated as current",
             );
         }
         if collections_requiring_attention > 0 {
-            report.issue(
-                "catalog_collection_readiness",
-                "one or more collections require operational attention due to drift, rebuild, rematerialization, or analytics rerun state",
-            );
+            const NEED_ATTENTION: &str = "one or more collections require operational attention due to drift, rebuild, rematerialization, or analytics rerun state";
+            if catalog_snapshot
+                .collections
+                .iter()
+                .flat_map(|collection| &collection.attention_reasons)
+                .any(|reason| reason == "index_drift")
+            {
+                report.issue("catalog_collection_readiness", NEED_ATTENTION);
+            } else {
+                report.warning("catalog_collection_readiness", NEED_ATTENTION);
+            }
         }
         report = report.with_diagnostic(
             "retention.snapshots",
@@ -537,7 +548,14 @@ impl RedDB {
                     );
                 }
                 if let Some(metadata) = metadata_for_native.as_ref() {
-                    if native_state.collection_roots != metadata.superblock.collection_roots {
+                    // The page holds the first roots that fit.
+                    let roots = &metadata.superblock.collection_roots;
+                    let listed = reddb_file::native_collection_roots_page_entries(roots);
+                    if !native_state
+                        .collection_roots
+                        .iter()
+                        .eq(roots.iter().take(listed))
+                    {
                         report.issue(
                             "native_collection_roots",
                             "native collection roots diverge from physical metadata",

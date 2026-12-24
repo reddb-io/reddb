@@ -296,7 +296,7 @@ execution and result materialization and ends before response encoding.
 | `CreateSnapshot` | `Empty` | Create a new snapshot |
 | `CreateExport` | `ExportRequest` | Create a named export |
 | `ApplyRetention` | `Empty` | Apply retention policy |
-| `Checkpoint` | `Empty` | Force checkpoint |
+| `Checkpoint` | `Empty` | Force checkpoint. Call it while no updates are running |
 
 ### Replication
 

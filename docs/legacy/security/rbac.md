@@ -110,7 +110,7 @@ Recommended groups:
 | `analysts` | Analytical reads, usually paired with PII denies or safe views. |
 | `ingest_workers` | Insert-only ingestion service accounts. |
 | `queue_workers` | Queue read/ack service accounts. |
-| `tenant_admins` | Tenant-scoped broad data access with `tenant_match`. |
+| `<tenant>_admins`, one for each tenant | Rows of their own tenant, and tables with the tenant's prefix. |
 | `policy_admins` | Policy document management without application data access. |
 
 Prefer group attachments for durable access and direct user attachments for

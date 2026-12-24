@@ -31,7 +31,7 @@ red server [flags]
 | `--vault` / `REDDB_VAULT=true` | | Enable encrypted auth/secret vault | `false` |
 | `--no-auth` / `REDDB_NO_AUTH=true` | | Hard-disable auth and vault for local/dev boots | `false` |
 | `--bootstrap-preset` / `REDDB_BOOTSTRAP_PRESET` | | First-boot preset: `simple`, `production`, `regulated`, `cloud` | `simple` |
-| `--bootstrap-manifest` / `REDDB_BOOTSTRAP_MANIFEST` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. | |
+| `--bootstrap-manifest` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. Set the certificate file with `REDDB_BOOTSTRAP_CERT_OUT`. | |
 
 Recommended patterns:
 
@@ -57,8 +57,8 @@ red server \
 
 ```bash
 # First boot from a mounted manifest, with no secrets on argv
-red server \
-  --path /data/reddb.rdb \
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault --require-auth \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -82,7 +82,7 @@ hand.
 |------|---------|---------|
 | `--log-dir <path>` | parent dir of `--path` + `/logs` | Directory for rotating daily log files |
 | `--log-level <level>` | `info` | trace / debug / info / warn / error (or RUST_LOG expression) |
-| `--log-format <fmt>` | `pretty` on TTY, `json` otherwise | `pretty` (coloured) or `json` (NDJSON) |
+| `--log-format <fmt>` | `pretty` | `pretty` (coloured) or `json` (NDJSON) |
 | `--log-keep-days <N>` | `14` | How many rotated files to keep — janitor purges older |
 | `--no-log-file` | off | Disables file output, stderr-only |
 
@@ -172,7 +172,7 @@ support directory next to the data file (`<data>.red/`):
 
 | Path | Contents |
 |---|---|
-| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives. On a primary or a replica, it is `.audit.log` in the folder of the data file |
 | `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
 
 Both directories are created with mode `0700`. At startup the server locks the
@@ -256,7 +256,7 @@ red replica \
 Check replication status:
 
 ```bash
-red status --bind primary-host:55055
+curl http://primary-host:5000/replication/status
 ```
 
 ## Global CLI Flags
@@ -290,7 +290,7 @@ curl -X POST http://127.0.0.1:5000/config \
   -d '{"ai":{"inference":{"provider":"ollama"},"embeddings":{"provider":"ollama"},"providers":{"ollama":{"models":{"inference":"llama3","embeddings":"nomic-embed-text"}}}}}'
 ```
 
-See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a complete example with all defaults.
+See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a longer example.
 
 ### SQL Commands
 
@@ -298,15 +298,15 @@ You can read and write configuration directly from the query engine:
 
 ```sql
 -- Set a config value
-SET CONFIG ai.inference.provider = 'groq'
-SET CONFIG storage.hnsw.ef_search = 100
+SET CONFIG ai.inference.provider = 'groq';
+SET CONFIG control_events.retention = '30d';
 
 -- Show all config
 SHOW CONFIG
 
 -- Show config subtree
 SHOW CONFIG ai
-SHOW CONFIG storage.hnsw
+SHOW CONFIG ai.providers
 ```
 
 ### Individual Key API
@@ -335,9 +335,15 @@ permissions, key by key: under IAM the `config:write` capability, otherwise
 a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
 `secret`, `iam`, `acl`, `policy`, `replication`, `routing`, `grpc`, `redwire`,
 `logging` and `durability` namespaces (the namespace key and everything under
-it, in any case) and for `storage.time_series.max_series_per_collection`. These
-apply to every tenant, so a user of a tenant can never write them, not even as
-its admin. To choose the durability of one table, use its own option,
+it, in any case) and for `storage.time_series.max_series_per_collection`.
+
+The settings of the server apply to every tenant, so a user of a tenant can
+never write them, not even as its admin. That includes the names above and
+everything under `ask`, `cache`, `cdc`, `concurrency`, `control_events`,
+`disk_space`, `ec`, `functions`, `http`, `indexes`, `kv`, `probabilistic`,
+`query`, `queue`, `rest`, `runtime`, `schema`, `search`, `server`, `slow_query`,
+`storage`, `stream`, `system`, `timeline`, `timeseries` and `vcs`. Keep the settings of an application under a name of its
+own, such as `myapp.limit`. To choose the durability of one table, use its own option,
 `WITH (durability = '...')`. Keys must be dot-separated segments
 without spaces or `/`. HTTP writes are recorded in the control-event ledger
 with the actor, one `config.write` event per key.
@@ -393,9 +399,9 @@ For any setting, RedDB checks in order:
 
 **When the server starts, a setting stored in the database wins over the config file**
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
-that are not stored yet. Use `SET CONFIG` to change a stored one. There is one exception: if
-you change a `logging.*` setting in the file while the server runs, the new value replaces the
-stored one.
+that are not stored yet, and a new database stores its own default for most settings at its
+first start. **So don't use the file for backups, the log or the durability.**
+[See what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -419,8 +425,10 @@ silently re-routes to a different provider.
 | `ai.ask.model` | inference model | ASK model (wins over the provider models block) |
 | `ai.ask.planner` | `true` | Enable planner-first routing and read-only candidate execution for ordinary ASK queries; `ASK ... PLAN` remains explicit |
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
-| `ai.ask.effort` | — | Planner effort hint (e.g. `low`/`medium`/`high`) |
-| `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK metadata-tool calls and the terminal read-only query |
+| `ai.ask.effort` | — | Default ASK plan budget in steps. `low` = 1, `medium` = 2, `high` = 3, `xhigh` = 5, `xxhigh` = 7. A query can override it with either `EFFORT` or `STEPS`. Unset or unrecognized levels use the configured ceiling. |
+| `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK planning, the terminal query and any additional evidence reads |
+| `ai.ask.pricing` | unset | [USD per million input and output tokens](#ask-budget-prices) for ASK queries with `BUDGET` |
+| `ai.ask.evidence_review` | `off` | Optional review of factual answers. `chat` uses the synthesis model. `systemone` also scores possible omissions and contradictions with Jev when the selected provider is OpenRouter. See [evidence review](#ask-evidence-review). |
 | `ai.collection_descriptions.auto_enrich` | `false` | Generate missing collection and attribute descriptions after collection DDL; Cloud may enable this for its AI plan |
 | `ai.default.provider` | `openai` | Global fallback provider when no task pointer is set |
 | `ai.default.model` | provider default | Global fallback inference model |
@@ -431,9 +439,6 @@ silently re-routes to a different provider.
 | `ai.providers.{provider}.models.embeddings` | provider default | Embeddings model for that provider |
 | `ai.providers.{provider}.tokens.{alias}.secret_ref` | — | Optional reference to `red.secret.ai.providers.{provider}.tokens.{alias}` |
 | `ai.max_embedding_inputs` | `256` | Max inputs per embedding batch |
-| `ai.max_prompt_batch` | `256` | Max prompts per batch |
-| `ai.timeout.connect_secs` | `10` | API connection timeout |
-| `ai.timeout.read_secs` | `90` | API read timeout |
 
 `auto_enrich` uses the configured inference provider and runs after successful
 collection DDL. It needs an inference credential; it never requires an embeddings
@@ -443,54 +448,63 @@ priority over generated suggestions.
 For a container environment override, set
 `REDDB_AI_COLLECTION_DESCRIPTIONS_AUTO_ENRICH=true`.
 
+### ASK budget prices
+
+For a query with `BUDGET`, set a JSON object keyed by the provider token,
+a slash and the exact model identifier. These example rates are illustrative.
+
+```sql
+SET CONFIG ai.ask.pricing = '{"openai/example-model":{"input":0.5,"output":2}}';
+```
+
+Both rates are positive USD per million tokens, rounded up to the nearest
+millionth of a dollar per million tokens. The maximum rate is 1,000,000.
+With a price table, include each planner, synthesis, fallback and review model.
+A missing or invalid price blocks the relevant call. With the setting unset,
+the estimate uses the existing ASK rate of $1 per million tokens. This table
+does not change the separate tenant daily cost calculation.
+
+### ASK evidence review
+
+For a factual ASK, the default `off` keeps the final query as the only evidence.
+To check the draft with the same synthesis provider and model, run
+`SET CONFIG ai.ask.evidence_review = 'chat'`. Each additional read must quote a
+literal part of the question and pass the read-only parser and the caller's
+access checks. The first round allows four queries and the second allows two.
+Each attempted read consumes a remaining plan step. With a three-step budget
+and one step already spent, at most two more reads can run.
+
+With `systemone`, the synthesis provider must already be OpenRouter. This mode
+sends the draft, question and final rows to `typesafe/jev-1.16` on that same
+connection. A measured comparison gets a separate editing pass if relevance
+and omission both score at least 0.65, or if a contradiction scores at least
+0.65. Other providers keep the original answer in this mode.
+
+Each pass accepts up to eight edits with row references. The server generates
+the citations. An invalid edit has no effect. Empty or failed reads supply no
+evidence. Review calls consume the tenant's ASK allowance. A row reference
+identifies the evidence used by the model and cannot guarantee that the model
+interpreted it correctly.
+
+When an edit cites an extra row, `reasoning.evidence_policy` becomes
+`final_query_and_review`. The added `sources_flat` entries include the SQL,
+question excerpt, one-based row position, SQL limit and truncation flags under `review`.
+The original query and its source numbers stay intact. Exploratory planner
+observations remain excluded. Set the mode back to `off` to disable the pass.
+
 > **Clean break (ADR 0068 §5):** the per-credential base-URL shape
 > `ai.{provider}.{alias}.base_url` was removed. Use
 > `ai.providers.{provider}.base_url` instead.
 
-### Server (`server.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `server.max_scan_limit` | `1000` | Max rows in a single scan |
-| `server.max_body_size` | `1048576` | Max HTTP body size (1 MB) |
-| `server.read_timeout_ms` | `5000` | HTTP read timeout |
-| `server.write_timeout_ms` | `5000` | HTTP write timeout |
-
-### Storage (`storage.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `storage.page_size` | `4096` | Page size in bytes |
-| `storage.page_cache_capacity` | `100000` | Page cache capacity |
-| `storage.auto_checkpoint_pages` | `1000` | Checkpoint after N dirty pages |
-| `storage.snapshot_retention` | `16` | Snapshots to keep |
-| `storage.segment.max_entities` | `100000` | Entities per segment before sealing |
-| `storage.segment.compression_level` | `6` | Compression level (0-9) |
-| `storage.hnsw.m` | `16` | HNSW max connections per node |
-| `storage.hnsw.ef_search` | `50` | HNSW query-time candidate list |
-| `storage.ivf.n_lists` | `100` | IVF Voronoi cells |
-| `storage.ivf.n_probes` | `10` | IVF cells to probe |
-| `storage.bm25.k1` | `1.2` | BM25 TF saturation |
-| `storage.bm25.b` | `0.75` | BM25 length normalization |
-
-### Search & RAG (`search.*`)
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `search.rag.max_total_chunks` | `25` | Context chunks for LLM |
-| `search.rag.similarity_threshold` | `0.8` | Vector similarity threshold |
-| `search.rag.graph_depth` | `2` | Graph traversal depth |
-| `search.fusion.vector_weight` | `0.5` | Vector weight in hybrid search |
-| `search.fusion.graph_weight` | `0.3` | Graph weight in hybrid search |
-| `search.fusion.dedup_threshold` | `0.85` | Deduplication similarity |
-
 ### Auth (`auth.*`)
 
+To require a login, [create the first user](../deployment/first-boot.md) and start the server with
+`--vault --require-auth`. Start an existing database with the same
+login options every time: `--vault --require-auth`.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
-| `auth.enabled` | `false` | Enable authentication |
 | `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
-| `auth.require_auth` | `false` | Require auth for all operations |
 | `auth.login.*` | see below | Login rate limit, source bans and account delay |
 
 Every `auth.*` key is admin-only. The login-protection keys and
@@ -572,31 +586,27 @@ They only work for a database in a single file without a vault. Set `backup.enab
 | `wal.archive.enabled` | `false` | Not used |
 | `wal.archive.retention_hours` | `168` | Not used yet |
 | `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
-| `cdc.enabled` | `true` | Enable change data capture |
-| `cdc.buffer_size` | `100000` | CDC event buffer capacity |
 
-### Query Engine (`query.*`)
+### Settings without an effect
 
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `query.connection_pool.max_connections` | `64` | Max connections |
-| `query.connection_pool.max_idle` | `16` | Max idle connections |
-| `query.max_recursion_depth` | `1000` | Max CTE recursion depth |
+The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them
+(checked in the code of v1.62.26). `SET CONFIG` answers with success and changes nothing.
+
+| Settings | What to use instead |
+|:----|:------------|
+| `server.max_scan_limit`, `server.max_body_size`, `server.read_timeout_ms`, `server.write_timeout_ms` | For long requests, `--http-handler-timeout-ms` of `red server` |
+| `storage.hnsw.*`, `storage.ivf.*` | `MODE EXACT` or `MODE APPROXIMATE` in [`VECTOR SEARCH`](../guides/vector-search.md) |
+| `storage.page_size`, `storage.page_cache_capacity`, `storage.auto_checkpoint_pages`, `storage.snapshot_retention`, `storage.segment.*`, `storage.bm25.*` | — |
+| `search.rag.*`, `search.fusion.*` | `LIMIT` and `DEPTH` in `ASK` and `SEARCH CONTEXT` |
+| `query.connection_pool.*`, `query.max_recursion_depth` | — |
+| `ai.max_prompt_batch`, `ai.timeout.*` | — |
+| `cdc.enabled`, `cdc.buffer_size` | — |
 
 ## Performance Tuning
 
-The keys most relevant to query performance are spread across the storage and query sections above. Here they are in one place for quick reference:
-
-| Key | Default | Description |
-|:----|:--------|:------------|
-| `storage.hnsw.ef_search` | `50` | HNSW query-time precision (higher = more accurate, slower) |
-| `storage.hnsw.m` | `16` | HNSW max connections (higher = better recall, more memory) |
-| `storage.segment.max_entities` | `100000` | Entities per segment before sealing |
-| `query.connection_pool.max_connections` | `64` | Max concurrent query connections |
-
 ### Automatic Optimizations
 
-The following caches and runtime behaviors are enabled by default and require no configuration. They adapt automatically to workload and hardware.
+These caches and runtime behaviors are on by default and need no configuration.
 
 | Feature | Default | Description |
 |:--------|:--------|:------------|

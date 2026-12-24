@@ -123,6 +123,32 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
   -f channel=stable -f build_only=true -f publish_cargo=false
 ```
 
+### Reuse qualified native binaries on a stable tag
+
+For a release from the **exact commit** built above, wait for the entire
+first attempt to pass. Review the native packages and copy the
+`RedDB-Build` line from the **Record native release artifacts** job summary.
+Add it as a separate paragraph when creating the annotated tag, before
+pushing it through the normal release process.
+
+```sh
+git tag -a "v$VERSION" "$QUALIFIED_COMMIT" -m "Release v$VERSION" \
+  -m "RedDB-Build: $RUN_ID $FINGERPRINT"
+```
+
+The tag pins the repository, commit, version, platform selection and each
+native archive ID and SHA-256. The tag workflow restores the native servers,
+clients, FFI packages, static binaries and Node addons. Smoke tests, SDK
+integration, driver checks, crate verification, Browser, site, firmware,
+container checks and publication gates still run. A mismatch or expired
+archive stops promotion. Never move a published tag.
+
+For a different commit (including a squash merge), a rerun, or a release
+without an approved build, omit the trailer for the full source build.
+Lightweight tags and ordinary Changesets tags keep that behavior.
+
+### Build-only checks
+
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
 checksums, driver tests, the Browser package, the site with its playground

@@ -167,7 +167,7 @@ impl RedDBServer {
             .remote_key
             .clone()
             .unwrap_or_else(|| "main".to_string());
-        let store = crate::replication::LeaseStore::new(backend);
+        let store = std::sync::Arc::new(crate::replication::LeaseStore::from_env(backend));
         let current_term = self.runtime.current_replication_term();
         let Some(promotion_term) = current_term.checked_add(1) else {
             return json_error(409, "promotion refused — replication term exhausted");
@@ -233,6 +233,22 @@ impl RedDBServer {
                             return json_error(500, emit_err.to_string());
                         }
                         return json_error(500, reason);
+                    }
+                };
+                let lease = match crate::runtime::lease_loop::keep_promoted_lease(
+                    &self.runtime,
+                    std::sync::Arc::clone(&store),
+                    &lease,
+                    ttl_ms,
+                ) {
+                    Ok(kept) => kept.unwrap_or(lease),
+                    Err(err) => {
+                        return json_error(
+                            500,
+                            format!(
+                                "this server is the primary now, but it refuses writes, because it can't keep the writer lease: {err}"
+                            ),
+                        );
                     }
                 };
                 let timeline_id = outcome.timeline;
@@ -439,6 +455,52 @@ mod tests {
             .execute_query("CREATE TABLE post_promote_live (id INT)")
             .expect("promoted runtime accepts writes immediately without restart");
 
+        cleanup(&data_path, &database_key);
+    }
+
+    #[test]
+    fn a_promoted_server_keeps_its_lease_in_the_configured_place() {
+        let root = tempfile::tempdir().expect("lease folder");
+        let prefix = format!("{}/kept/", root.path().display());
+        if crate::ran_with_test_env(&[
+            ("RED_LEASE_REQUIRED", "true"),
+            ("RED_LEASE_PREFIX", &prefix),
+        ]) {
+            return;
+        }
+        let prefix = std::env::var("RED_LEASE_PREFIX").expect("lease prefix");
+        let data_path = temp_data_path("kept_lease");
+        let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
+        let runtime = replica_runtime_for_promote(&data_path, &database_key);
+        let mut options = runtime.db().options().clone();
+        assert!(
+            crate::runtime::lease_loop::prepare_lease_loop_if_required(&mut options)
+                .expect("a replica can start with RED_LEASE_REQUIRED")
+                .is_none(),
+            "a replica leaves the lease to its primary"
+        );
+
+        let response =
+            RedDBServer::new(runtime.clone()).handle_admin_failover_promote(promote_request());
+        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        assert_eq!(response.status, 200, "{body}");
+
+        let lifecycle = runtime
+            .lease_lifecycle()
+            .expect("the promoted server renews its lease");
+        assert!(lifecycle.is_held());
+        lifecycle.refresh().expect("renew the lease");
+        let bytes = std::fs::read(reddb_file::serverless_writer_lease_key(
+            &prefix,
+            &database_key,
+        ))
+        .expect("the lease is below RED_LEASE_PREFIX");
+        let lease =
+            reddb_file::decode_serverless_writer_lease_json(&bytes).expect("decode the lease");
+        assert_eq!((lease.holder_id.as_str(), lease.term), ("replica-a", 2));
+        runtime
+            .execute_query("CREATE TABLE kept_lease (id INT)")
+            .expect("the promoted server accepts writes");
         cleanup(&data_path, &database_key);
     }
 

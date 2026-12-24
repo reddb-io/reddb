@@ -288,7 +288,7 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                10,
+                7,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
                  pending, gauge counts, also on disk since #3628, and the old \
                  entries that a replica replaces) — queue message bodies are \
@@ -298,10 +298,12 @@ mod tests {
             (
                 "runtime/queue_storage_index.rs",
                 include_str!("../../runtime/queue_storage_index.rs"),
-                1,
+                4,
                 "maintenance: legacy dedup expiry cleanup observes physical rows \
                  until its first index checkpoint; producer-key lookups retain \
-                 captured snapshot visibility",
+                 captured snapshot visibility. The delivery lookups also need \
+                 the deliveries that an open transaction has ended: \
+                 `Deliveries` decides which of them count",
             ),
             (
                 "runtime/primary_queue_store.rs",
@@ -319,8 +321,11 @@ mod tests {
             (
                 "runtime/search_graph.rs",
                 include_str!("../../runtime/search_graph.rs"),
-                0,
-                "search graph preparation uses snapshot visitors and gated hydration",
+                1,
+                "documented exception: the read of a whole graph also visits the rows on \
+                 disk. read_row keeps a row only if it is visible in the captured \
+                 snapshot; a replaced version only maps its old physical ID to a node \
+                 that is visible itself",
             ),
             (
                 "runtime/impl_search.rs",

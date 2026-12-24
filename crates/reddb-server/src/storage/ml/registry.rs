@@ -7,10 +7,8 @@
 //! pointer is the only mutable piece — rollback is a single pointer
 //! swap.
 //!
-//! Persistence: the registry is a pure in-memory structure in this
-//! sprint. A future sprint wires it to `red.config` KV so state
-//! survives restart. Keeping the storage backend behind this façade
-//! means the runtime API won't change when we plug persistence in.
+//! Persistence: the server stores the active version of each model and
+//! brings it back with [`ModelRegistry::restore`] at the start.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -254,6 +252,18 @@ impl ModelRegistry {
         self.persist_version(&version);
         self.persist_model(&name, active_snapshot);
         Ok(next_version)
+    }
+
+    /// Bring back a stored version under its own number, as the active one.
+    pub(crate) fn restore(&self, version: ModelVersion) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let state = ModelState {
+                active_version: Some(version.version),
+                versions: vec![version],
+            };
+            let name = state.versions[0].model.clone();
+            guard.insert(name, state);
+        }
     }
 
     /// Point the `active_version` at `version`. Errors if the version

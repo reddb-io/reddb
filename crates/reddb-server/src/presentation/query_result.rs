@@ -623,8 +623,10 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
 
 /// Fields that only some ASK outcomes carry, such as a how-to suggestion or a
 /// refused change. They join the shared envelope when the record has them.
-const ASK_OUTCOME_FIELDS: [&str; 7] = [
+const ASK_OUTCOME_FIELDS: [&str; 9] = [
     "advisory",
+    "budget_usd",
+    "budget_used_usd",
     "candidate",
     "candidate_type",
     "executed",
@@ -1228,6 +1230,18 @@ mod tests {
     }
 
     #[test]
+    fn ask_budget_is_present_only_on_metered_answers() {
+        let mut result = ask_fixture();
+        assert!(http_ask_record(&result).get("budget_usd").is_none());
+        let row = &mut result.result.records[0];
+        row.set("budget_usd", Value::Float(0.01));
+        row.set("budget_used_usd", Value::Float(0.002));
+        let answer = http_ask_record(&result);
+        assert_eq!(answer["budget_usd"].as_f64(), Some(0.01));
+        assert_eq!(answer["budget_used_usd"].as_f64(), Some(0.002));
+    }
+
+    #[test]
     fn ask_how_to_suggestion_reaches_every_json_transport() {
         let how_to = ask_result(
             &["answer", "intent", "suggestion", "advisory", "executed"],
@@ -1279,6 +1293,41 @@ mod tests {
 
         assert_eq!(presentation.matches(assembly).count(), 1);
         assert!(!postgres.contains(assembly));
+    }
+
+    /// B-655: a row that is read by its ID has the same JSON as in a scan. The
+    /// body of a document was in it in its stored, binary form, and values of
+    /// types such as `BIGINT` were `null`.
+    #[test]
+    fn grpc_answers_a_read_by_row_id_like_a_scan() {
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        for sql in [
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"name": "a", "deep": {"n": [1, 2.5]}})"#,
+            "CREATE TABLE t (id INT, big BIGINT, day DATE, code UUID, note TEXT)",
+            "INSERT INTO t (id, big, day, code, note) VALUES (1, 9007199254740993, '1970-01-31', '6f9619ff-8b86-d011-b42d-00cf4fc964ff', 'a')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let records = |sql: &str| {
+            let result = runtime.execute_query(sql).expect(sql);
+            let reply = proto_reply(result, &None, &None);
+            assert_eq!(reply.record_count, 1, "{sql}");
+            let json: crate::json::Value = crate::json::from_str(&reply.result_json)
+                .unwrap_or_else(|error| panic!("{sql}: {error}: {}", reply.result_json));
+            json.get("records").cloned().expect("records")
+        };
+        for table in ["docs", "t"] {
+            let rid = runtime.scan_collection(table, None, 1).expect("scan").items[0]
+                .logical_id()
+                .raw();
+            let scanned = records(&format!("SELECT * FROM {table}"));
+            for condition in ["rid", "entity_id", "_entity_id"] {
+                let sql = format!("SELECT * FROM {table} WHERE {condition} = {rid}");
+                assert_eq!(records(&sql), scanned, "{sql}");
+            }
+        }
     }
 
     /// The pre-serialized scan fast path hands its string straight to the

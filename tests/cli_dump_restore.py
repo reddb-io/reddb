@@ -2,12 +2,17 @@
 
 Run: REDDB_BINARY_PATH=/path/to/red python3 tests/cli_dump_restore.py
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 
 
 class DumpRestore(unittest.TestCase):
@@ -17,16 +22,16 @@ class DumpRestore(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.binary = os.environ["REDDB_BINARY_PATH"]
 
-    def cli(self, *args, success=True):
+    def cli(self, *args, success=True, env=None):
         result = subprocess.run([self.binary, *map(str, args)], capture_output=True,
-                                text=True, encoding="utf-8", timeout=60)
+                                text=True, encoding="utf-8", timeout=60, env=env)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
     def dump(self, database, name):
         output = self.root / name
-        self.cli("dump", "--path", database, "-o", output)
+        self.cli("dump", "--path", database, "-o", output, env=self.environment(database))
         return output, [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
 
     def test_values_survive_dump_restore_and_reopen(self):
@@ -94,7 +99,8 @@ class DumpRestore(unittest.TestCase):
         dump = self.root / "selected.jsonl"
         self.cli("dump", "--path", source, "--collection", "original", "-o", dump)
         records = [json.loads(line) for line in dump.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual({r.get("collection") for r in records}, {"original", "red.config"})
+        self.assertEqual(records[0]["kind"], "reddb.definitions.v1")
+        self.assertEqual({r["collection"] for r in records[1:]}, {"original", "red.config"})
         target = self.root / "config-target.rdb"
         self.cli("restore", "--path", target, "--collection", "renamed", "-i", dump)
         _, restored = self.dump(target, "config-restored.jsonl")
@@ -108,10 +114,107 @@ class DumpRestore(unittest.TestCase):
         self.assertEqual([r["fields"] for r in restored if r.get("collection") == "renamed"],
                          [{"id": 1}])
 
-    def test_restore_accepts_legacy_config_identity_and_republishes_canonical(self):
+    @staticmethod
+    def environment(database):
+        """With the certificate that `server` stored for this database, if any."""
+        certificate = database.with_suffix(".certificate")
+        if not certificate.exists():
+            return None
+        return {**os.environ, "REDDB_CERTIFICATE_FILE": str(certificate)}
+
+    @contextmanager
+    def server(self, database, admin):
+        """A server that is asked to make `admin` its first administrator."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        log = self.root / f"{database.stem}-{admin}.log"
+        with log.open("wb") as output:
+            process = subprocess.Popen(
+                [self.binary, "server", "--path", str(database),
+                 "--http-bind", f"127.0.0.1:{port}", "--require-auth", "--vault",
+                 "--bootstrap-preset", "production", "--bootstrap-admin", admin,
+                 "--bootstrap-admin-password", f"password-of-{admin}",
+                 "--bootstrap-cert-out", str(database.with_suffix(".certificate"))],
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                env=self.environment(database))
+        try:
+            for _ in range(240):
+                if self.login(port, admin) != 0:
+                    break
+                if process.poll() is not None:
+                    self.fail(log.read_text(encoding="utf-8", errors="replace"))
+                time.sleep(0.25)
+            yield port
+        finally:
+            process.terminate()
+            process.wait(60)
+
+    @staticmethod
+    def login(port, user):
+        body = json.dumps({"username": user, "password": f"password-of-{user}"})
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/auth/login", body.encode(),
+            {"content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as answer:
+                return answer.status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except OSError:
+            return 0
+
+    def test_restore_leaves_the_first_administrator_to_the_target(self):
+        dump = self.root / "with-users.jsonl"
+        dump.write_text("\n".join(json.dumps({"collection": "red.config", "fields": fields})
+                                  for fields in [
+            {"key": "system.bootstrap.completed", "value": True},
+            {"key": "system.bootstrap.preset", "value": "simple"},
+            {"key": "system.bootstrap.first_admin_id", "value": "source"},
+            {"key": "app.color", "value": "blue"},
+        ]) + "\n", encoding="utf-8")
+
+        def bootstrap(database):
+            _, records = self.dump(database, "bootstrap.jsonl")
+            settings = [r["fields"] for r in records if r.get("collection") == "red.config"]
+            self.assertIn("blue", [s["value"] for s in settings if s["key"] == "app.color"])
+            return sorted((s["key"], s["value"]) for s in settings
+                          if s["key"].startswith("system.bootstrap."))
+
+        fresh = self.root / "fresh.rdb"
+        self.cli("restore", "--path", fresh, "-i", dump)
+        self.assertEqual(bootstrap(fresh), [])
+        with self.server(fresh, "first") as port:
+            self.assertEqual(self.login(port, "first"), 200)
+
+        used = self.root / "used.rdb"
+        with self.server(used, "owner") as port:
+            self.assertEqual(self.login(port, "owner"), 200)
+        self.cli("restore", "--path", used, "-i", dump)
+        self.assertEqual(bootstrap(used), [
+            ("system.bootstrap.completed", True),
+            ("system.bootstrap.first_admin_id", "owner"),
+            ("system.bootstrap.preset", "production")])
+        with self.server(used, "second") as port:
+            self.assertEqual(self.login(port, "second"), 401)
+            self.assertEqual(self.login(port, "owner"), 200)
+
+    def test_restore_rejects_retired_config_collection(self):
+        retired = self.root / "retired-config.jsonl"
+        retired.write_text(json.dumps({
+            "collection": "red_config",
+            "fields": {"key": "legacy.enabled", "value": True},
+        }) + "\n", encoding="utf-8")
+        result = self.cli("restore", "--path", self.root / "retired-config.rdb",
+                          "-i", retired, success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("red_config", result.stderr)
+        self.assertIn("retired", result.stderr)
+
+    def test_restore_normalizes_legacy_keys_in_canonical_config(self):
         legacy = self.root / "legacy-config.jsonl"
         legacy.write_text("\n".join(json.dumps(record) for record in [{
-            "collection": "red_config",
+            "collection": "red.config",
             "fields": {"key": "red.config.legacy.enabled", "value": True},
         }, {
             "collection": "red.config",

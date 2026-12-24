@@ -231,10 +231,49 @@ pub fn snapshot_store_with_declarations(
     declarations: Option<&CatalogDeclarations>,
     contracts: Option<&[CollectionContract]>,
 ) -> CatalogModelSnapshot {
-    let queue_policies = store
+    snapshot_store_with_queue_policies(
+        name,
+        store,
+        index_catalog,
+        declarations,
+        contracts,
+        resident_queue_policies(store),
+    )
+}
+
+/// The settings of the queues that are in memory.
+pub(crate) fn resident_queue_policies(
+    store: &UnifiedStore,
+) -> HashMap<String, QueuePolicySnapshot> {
+    store
         .get_collection("red.queue.meta")
         .map(|manager| queue_policies_from_entities(&manager.query_all(|_| true)))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Every queue's settings, also those that a restart left only on disk. Reads all
+/// deliveries that are not finished, so it is not for each statement.
+pub(crate) fn stored_queue_policies(
+    store: &UnifiedStore,
+) -> Result<HashMap<String, QueuePolicySnapshot>, crate::storage::StoreError> {
+    let mut policies = HashMap::new();
+    if let Some(manager) = store.get_collection("red.queue.meta") {
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            policies.extend(queue_policy_from_entity(entity));
+            true
+        })?;
+    }
+    Ok(policies)
+}
+
+pub(crate) fn snapshot_store_with_queue_policies(
+    name: &str,
+    store: &UnifiedStore,
+    index_catalog: Option<&IndexCatalog>,
+    declarations: Option<&CatalogDeclarations>,
+    contracts: Option<&[CollectionContract]>,
+    queue_policies: HashMap<String, QueuePolicySnapshot>,
+) -> CatalogModelSnapshot {
     let result = snapshot_store_observations(
         name,
         store,
@@ -747,6 +786,8 @@ pub(crate) fn take_observed_entities_for_test() -> usize {
     OBSERVED_ENTITIES.with(|count| count.replace(0))
 }
 
+/// The number of entities comes from the manager's counter, which includes those
+/// that are only on disk. They are not read here: this runs for many statements.
 fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize, usize) {
     let mut observations = CollectionObservations::default();
     manager.for_each_entity(|entity| {
@@ -755,7 +796,16 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
         observations.observe(entity);
         true
     });
-    observations.finish()
+    if observations.entities == 0 && manager.count() > 0 {
+        // The kind of one entity tells the model. If it can't be read, the
+        // collection counts as a table, as an empty one does.
+        let _ = manager.try_for_each_entity(usize::MAX, |entity| {
+            observations.observe(entity);
+            false
+        });
+    }
+    let (model, _, cross_refs) = observations.finish();
+    (model, manager.count(), cross_refs)
 }
 
 fn infer_schema_mode(model: CollectionModel) -> SchemaMode {

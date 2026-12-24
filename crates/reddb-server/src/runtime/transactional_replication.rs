@@ -360,11 +360,8 @@ impl RedDBRuntime {
         let target_lsn =
             self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     /// Keep both sides of a dead-letter move and all group metadata in one
@@ -458,6 +455,98 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Sends the rows that one operation on a versioned queue stored and removed
+    /// as one replica transaction, so that no replica holds half of it.
+    pub(super) fn send_queue_changes(&self, changes: super::vcs_queue::Changes) -> RedDBResult<()> {
+        use crate::application::entity::metadata_to_json;
+        use crate::replication::cdc::server_json_to_wire_json;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let store = self.db().store();
+        let replicated = self.primary_replication().is_some();
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        // Stored rows go first. An operation too large for one transaction can
+        // then repeat a message after a takeover, but it can't lose one.
+        let (stored, removed): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .partition(|(operation, _, _)| *operation == ChangeOperation::Insert);
+        let mut records = Vec::new();
+        for (operation, collection, id) in stored.into_iter().chain(removed) {
+            let kind = if collection == super::queue_storage_index::META_COLLECTION {
+                "queue_meta"
+            } else {
+                "queue_message"
+            };
+            if !replicated && kind == "queue_meta" {
+                continue;
+            }
+            let (entity, metadata) = if operation == ChangeOperation::Insert {
+                let Some(entity) = store.get(&collection, id) else {
+                    continue;
+                };
+                (Some(entity), store.get_metadata(&collection, id))
+            } else {
+                (None, None)
+            };
+            let lsn = self.inner.cdc.emit(operation, &collection, id.raw(), kind);
+            self.invalidate_result_cache_for_table(&collection);
+            if !replicated {
+                continue;
+            }
+            let mut record = ChangeRecord {
+                term,
+                lsn,
+                timestamp,
+                operation,
+                collection,
+                entity_id: id.raw(),
+                entity_kind: kind.into(),
+                entity_bytes: entity
+                    .map(|entity| UnifiedStore::serialize_entity(&entity, store.format_version())),
+                metadata: metadata
+                    .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata))),
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            };
+            self.capture_publication(&mut record);
+            records.push(record);
+        }
+        if self.current_xid().is_some() {
+            return self.stage_or_publish_logical_records(records);
+        }
+        // The encoded transaction is at most twice as large as its records.
+        let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
+        let limit = limit.min(MAX_PENDING_BYTES);
+        let mut parts: Vec<Vec<ChangeRecord>> = Vec::new();
+        let mut bytes = 0usize;
+        for record in records {
+            let size = record.encode().len();
+            match parts.last_mut() {
+                Some(part) if part.len() < MAX_PENDING_RECORDS && bytes + size <= limit => {
+                    bytes += size;
+                    part.push(record);
+                }
+                _ => {
+                    bytes = size;
+                    parts.push(vec![record]);
+                }
+            }
+        }
+        let records = parts
+            .into_iter()
+            .map(|mut part| match part.len() {
+                1 => part.remove(0),
+                _ => ChangeRecord::for_transaction(0, timestamp, part).with_term(term),
+            })
+            .collect();
+        self.stage_or_publish_logical_records(records)
+    }
+
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         let defer = COMMIT_RECEIPTS.with(|frames| {
             frames.borrow().last().is_some_and(|(owner, _, defer)| {
@@ -527,11 +616,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     pub(super) fn stage_published_delete(
@@ -758,11 +844,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(deleted_ids)
     }
@@ -852,11 +935,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(())
     }
@@ -1686,16 +1766,39 @@ impl RedDBRuntime {
         }
     }
 
+    /// The error for a write that is stored here, but could not be written to
+    /// the replication log. The cause can name files, so only the server's log
+    /// gets it. A later write or a restart completes the replication log.
+    pub(super) fn stored_but_not_replicated(&self, cause: impl std::fmt::Display) -> RedDBError {
+        let lsn = COMMIT_RECEIPTS
+            .with(|frames| frames.borrow().last().and_then(|(_, lsn, _)| *lsn))
+            .unwrap_or_else(|| self.inner.logical_allocated_lsn.load(Ordering::Acquire));
+        Self::stored_but_not_replicated_at(lsn, cause)
+    }
+
+    pub(super) fn stored_but_not_replicated_at(
+        lsn: u64,
+        cause: impl std::fmt::Display,
+    ) -> RedDBError {
+        tracing::error!(
+            target: "reddb::replication",
+            lsn,
+            error = %cause,
+            "a stored write could not be written to the replication log"
+        );
+        RedDBError::CommitUncertain {
+            lsn,
+            detail: "the replication log could not be written; see the server log".into(),
+        }
+    }
+
     pub(crate) fn publish_staged_primary_outbox_already_durable(
         &self,
         target_lsn: u64,
     ) -> RedDBResult<()> {
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     /// Abort a staged Primary outbox before fsync (e.g., if secondary-index
@@ -2432,6 +2535,7 @@ impl RedDBRuntime {
             return self.recover_transactional_replication();
         }
         let _publication = self.inner.logical_publication.lock();
+        let published_head = primary.current_logical_lsn();
         let ready: Vec<(EntityId, u64, Vec<DurableLogicalRecord>)> = {
             let mut tracker = self.inner.outbox_tracker.lock();
             if !tracker.seeded {
@@ -2466,7 +2570,11 @@ impl RedDBRuntime {
                     .ready_to_publish
                     .remove(&first_lsn)
                     .expect("checked");
-                drained.push(entry);
+                // A scan that met a later unfinished write has published this
+                // entry and left it here. The segment refuses a second copy.
+                if entry.1 > published_head {
+                    drained.push(entry);
+                }
             }
             drained
         };
@@ -2505,6 +2613,9 @@ impl RedDBRuntime {
         let storage = store.vault_publication_lock.lock();
         let publication = self.inner.logical_publication.lock();
         let boot_reconcile = primary.needs_boot_projection_reconcile();
+        if boot_reconcile {
+            primary.begin_projection_repair();
+        }
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
             if boot_reconcile {
                 primary.mark_boot_projection_reconciled();
@@ -2666,6 +2777,11 @@ impl RedDBRuntime {
             primary
                 .sync_durable_projections()
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            if primary.needs_boot_projection_reconcile() {
+                // Some of these records are missing in the files.
+                self.inner.outbox_tracker.lock().invalidate();
+                return Ok(());
+            }
             let _retire_storage = store.vault_publication_lock.lock();
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             for prev in to_retire {
@@ -2987,6 +3103,97 @@ mod receipt_tests {
             assert_eq!(published.last(), Some(&(base + 2)));
             assert_eq!(published.first() == Some(&(base + 1)), !earlier_fails);
         }
+    }
+
+    /// B-554: a scan publishes a finished write and keeps it in the tracker
+    /// when a later write is unfinished. Its own writer must not send it again.
+    #[test]
+    fn a_write_that_a_scan_published_is_not_published_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("twice.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        rt.execute_query("INSERT INTO items (id) VALUES (1)")
+            .unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert!(rt.inner.outbox_tracker.lock().seeded);
+        let base = primary.current_logical_lsn();
+        let written = primary.projection_stats().3;
+
+        let store = rt.db().store();
+        let stage = || {
+            rt.enqueue_autocommit_primary_outbox_with_actions(
+                "items",
+                store.next_entity_id(),
+                "table",
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let StagedPrimaryOutbox::PendingFsync {
+            mut wal_pending,
+            wal_actions,
+            outbox,
+        } = stage()
+        else {
+            panic!("the first write is already finished");
+        };
+        let later = stage();
+        store
+            .complete_grouped_actions_with_resident(&mut wal_pending, &wal_actions, true)
+            .unwrap();
+        // The first writer has announced its write, but not published it yet.
+        {
+            let mut tracker = rt.inner.outbox_tracker.lock();
+            tracker.inflight_wal_coords.remove(&outbox.last_lsn);
+            tracker.ready_to_publish.insert(
+                outbox.first_lsn,
+                (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+            );
+        }
+        rt.inner.pending_outbox_lsns.lock().remove(&outbox.last_lsn);
+
+        rt.recover_transactional_replication().unwrap();
+        assert_eq!(primary.current_logical_lsn(), base + 1);
+        assert_eq!(rt.inner.outbox_tracker.lock().ready_to_publish.len(), 1);
+        rt.publish_ready_outboxes_fast().unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert_eq!(primary.projection_stats().3 - written, 1, "sent twice");
+
+        rt.complete_staged_primary_outbox_with_rollback(later, || {})
+            .unwrap();
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
+        assert_eq!(primary.projection_stats().3 - written, 2);
+    }
+
+    /// B-554: the next write also writes what a failed batch left out.
+    #[test]
+    fn records_that_the_background_left_out_are_written_with_the_next_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("left_out.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        primary.sync_durable_projections().unwrap();
+        let base = primary.current_logical_lsn();
+
+        primary.break_projection_for_test(false);
+        for id in 1..=2 {
+            rt.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
+                .unwrap();
+        }
+        assert_eq!(primary.current_logical_lsn(), base + 2);
+        assert!(b406_published(&rt, base).is_empty());
+        assert_eq!(primary.durable_projection_lsn(), base);
+
+        primary.break_projection_for_test(true);
+        rt.execute_query("INSERT INTO items (id) VALUES (3)")
+            .unwrap();
+        assert!(!primary.needs_boot_projection_reconcile());
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2, base + 3]);
+        assert_eq!(primary.durable_projection_lsn(), base + 3);
     }
 
     /// B-406: a write that fails after it got its number leaves that number

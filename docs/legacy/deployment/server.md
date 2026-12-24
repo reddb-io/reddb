@@ -50,10 +50,10 @@ degraded and why.
 ## Production Checklist
 
 - [ ] Use `--path` for persistent storage
-- [ ] Enable `--vault` for authentication
+- [ ] Require a login: [create the first user](first-boot.md), then start with `--vault --require-auth`
 - [ ] Set appropriate `--bind` address
-- [ ] Configure health checks at `/health`
-- [ ] Set up monitoring at `/stats`
+- [ ] Configure [health checks](#health-monitoring): `/health/live` to decide about a restart, `/health/ready` to decide about traffic
+- [ ] Set up monitoring at `/metrics` (Prometheus) or `/stats` (JSON)
 - [ ] Enable snapshots for backup
 - [ ] Configure systemd or Docker for restart policy
 - [ ] Tune the data filesystem (see [Filesystem Tuning](#filesystem-tuning))
@@ -108,22 +108,25 @@ Install as a system service:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## Health Monitoring
 
 ```bash
-# Liveness
-curl http://localhost:5000/health
+# Does the process answer? Use this to decide about a restart
+curl http://localhost:5000/health/live
 
-# Readiness
-curl http://localhost:5000/ready
+# Can it take requests?
+curl http://localhost:5000/health/ready
 
 # Statistics
 curl http://localhost:5000/stats
 ```
+
+If the server requires a login, `/stats` and `/metrics` need a token. The health
+addresses don't. See [Health & Observability](../reference/health.md).
 
 ## Maintenance Scheduling
 
@@ -131,7 +134,7 @@ Use an OS-level scheduler to call maintenance on a fixed interval:
 
 ```bash
 # every 5 minutes
-*/5 * * * * /usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+*/5 * * * * /usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```
 
 For production services, prefer a dedicated service/timer so you can observe failures:
@@ -143,7 +146,7 @@ Description=RedDB periodic maintenance tick
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```
 
 ```ini
@@ -152,11 +155,16 @@ ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance
 Description=Run RedDB maintenance every 5 minutes
 
 [Timer]
+OnBootSec=5m
 OnUnitActiveSec=5m
-Persistent=true
 
 [Install]
 WantedBy=timers.target
 ```
+
+Without `--operations`, `red tick` also makes a checkpoint. Do that only while no updates are running.
+
+Start it with `systemctl enable --now reddb-tick.timer`. With `--require-auth`, `/tick` needs
+a login: use `curl` with a token instead of `red tick`.
 
 For Kubernetes, run the same command as a `CronJob` that targets the service DNS name.

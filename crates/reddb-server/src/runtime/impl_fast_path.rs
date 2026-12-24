@@ -612,23 +612,6 @@ fn take_preparsed_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatc
     })
 }
 
-trait FastBatchInsertSink {
-    type Output;
-    fn set_table(&mut self, table: &str);
-    fn push_column(&mut self, col: &str);
-    fn reserve_rows(&mut self, est_rows: usize);
-    fn begin_row(&mut self, col_count: usize);
-    fn push_str_slice(&mut self, s: &str);
-    fn push_owned_string(&mut self, s: String);
-    fn push_i64(&mut self, n: i64);
-    fn push_f64(&mut self, f: f64);
-    fn push_null(&mut self);
-    fn push_bool(&mut self, b: bool);
-    fn end_row(&mut self);
-    fn collect_values(&self) -> bool;
-    fn finish(self) -> Self::Output;
-}
-
 struct CollectBatchInsertSink {
     table: String,
     columns: Vec<String>,
@@ -645,11 +628,6 @@ impl CollectBatchInsertSink {
             current_row: Vec::new(),
         }
     }
-}
-
-impl FastBatchInsertSink for CollectBatchInsertSink {
-    type Output = FastLiteralBatchInsert;
-
     #[inline]
     fn set_table(&mut self, table: &str) {
         self.table = table.to_string();
@@ -696,11 +674,7 @@ impl FastBatchInsertSink for CollectBatchInsertSink {
         self.rows.push(row);
     }
     #[inline]
-    fn collect_values(&self) -> bool {
-        true
-    }
-    #[inline]
-    fn finish(self) -> Self::Output {
+    fn finish(self) -> FastLiteralBatchInsert {
         FastLiteralBatchInsert {
             table: self.table,
             columns: self.columns,
@@ -709,51 +683,14 @@ impl FastBatchInsertSink for CollectBatchInsertSink {
     }
 }
 
-struct ValidateBatchInsertSink;
-
-impl FastBatchInsertSink for ValidateBatchInsertSink {
-    type Output = ();
-
-    #[inline]
-    fn set_table(&mut self, _table: &str) {}
-    #[inline]
-    fn push_column(&mut self, _col: &str) {}
-    #[inline]
-    fn reserve_rows(&mut self, _est_rows: usize) {}
-    #[inline]
-    fn begin_row(&mut self, _col_count: usize) {}
-    #[inline]
-    fn push_str_slice(&mut self, _s: &str) {}
-    #[inline]
-    fn push_owned_string(&mut self, _s: String) {}
-    #[inline]
-    fn push_i64(&mut self, _n: i64) {}
-    #[inline]
-    fn push_f64(&mut self, _f: f64) {}
-    #[inline]
-    fn push_null(&mut self) {}
-    #[inline]
-    fn push_bool(&mut self, _b: bool) {}
-    #[inline]
-    fn end_row(&mut self) {}
-    #[inline]
-    fn collect_values(&self) -> bool {
-        false
-    }
-    #[inline]
-    fn finish(self) {}
-}
-
-/// Shared single-pass zero-AST scanner for pure literal relational SQL inserts:
+/// Single-pass zero-AST scanner for pure literal relational SQL inserts:
 /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES (<lit>, ...), (<lit>, ...)[;]`.
 ///
 /// Returns `None` on any non-literal token, expression, parameter, comment,
 /// backslash escape, trailing clause (`ON CONFLICT`, `RETURNING`, `WITH`,
 /// `SUPPRESS`), or malformed input so the full RQL parser handles it.
-fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
-    sql: &str,
-    mut sink: S,
-) -> Option<S::Output> {
+pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
+    let mut sink = CollectBatchInsertSink::new();
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -854,7 +791,6 @@ fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
                     pos += 1;
                     let mut seg_start = pos;
                     let mut escaped: Option<String> = None;
-                    let collect = sink.collect_values();
                     loop {
                         let hit = find_quote_or_backslash_swar(bytes, pos)?;
                         if bytes[hit] == b'\\' {
@@ -862,26 +798,22 @@ fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
                             return None;
                         }
                         if hit + 1 < len && bytes[hit + 1] == b'\'' {
-                            if collect {
-                                let buf = escaped.get_or_insert_with(|| {
-                                    String::with_capacity((hit - seg_start).saturating_add(16))
-                                });
-                                buf.push_str(&sql[seg_start..hit]);
-                                buf.push('\'');
-                            }
+                            let buf = escaped.get_or_insert_with(|| {
+                                String::with_capacity((hit - seg_start).saturating_add(16))
+                            });
+                            buf.push_str(&sql[seg_start..hit]);
+                            buf.push('\'');
                             pos = hit + 2;
                             seg_start = pos;
                             continue;
                         }
                         pos = hit + 1;
-                        if collect {
-                            match escaped {
-                                Some(mut buf) => {
-                                    buf.push_str(&sql[seg_start..hit]);
-                                    sink.push_owned_string(buf);
-                                }
-                                None => sink.push_str_slice(&sql[seg_start..hit]),
+                        match escaped {
+                            Some(mut buf) => {
+                                buf.push_str(&sql[seg_start..hit]);
+                                sink.push_owned_string(buf);
                             }
+                            None => sink.push_str_slice(&sql[seg_start..hit]),
                         }
                         break;
                     }
@@ -1000,21 +932,6 @@ fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
         return None;
     }
     Some(sink.finish())
-}
-
-pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
-    scan_fast_literal_batch_insert(sql, CollectBatchInsertSink::new())
-}
-
-/// Zero-allocation syntax recognizer matching [`parse_fast_literal_batch_insert`]
-/// identically, used to classify strict batch `INSERT` statements without
-/// invoking `parse_multi` or allocating row buffers.
-pub(super) fn is_strict_fast_literal_batch_insert(sql: &str) -> bool {
-    let trimmed = sql.trim();
-    if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
-        return false;
-    }
-    scan_fast_literal_batch_insert(trimmed, ValidateBatchInsertSink).is_some()
 }
 
 fn coerce_range_param<'a>(
@@ -1731,6 +1648,14 @@ fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
         return None; // complex query, fall through
     }
     Some((head, table.split_whitespace().next()?, entity_id))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called when a fast update of this thread is logged and not yet
+    /// committed. A hook of the index store turns the fast way off.
+    pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl RedDBRuntime {
@@ -4206,22 +4131,10 @@ impl RedDBRuntime {
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
-        // Materialize a record so downstream consumers that walk
-        // `result.records` (embedded runtime API, decrypt pass, CLI)
-        // see the row. Previously only `pre_serialized_json` was
-        // filled, which caused those consumers to see zero rows and
-        // skewed benchmarks.
         let records: Vec<crate::storage::query::unified::UnifiedRecord> = entity
-            .as_ref()
-            .and_then(|e| runtime_table_record_from_entity(e.clone()))
+            .and_then(runtime_table_record_from_entity)
             .into_iter()
             .collect();
-
-        let json = match entity {
-            Some(ref e) => execute_runtime_serialize_single_entity(e),
-            None => r#"{"columns":[],"record_count":0,"selection":{"scope":"any"},"records":[]}"#
-                .to_string(),
-        };
 
         Some(Ok(RuntimeQueryResult {
             query: query.to_string(),
@@ -4235,7 +4148,7 @@ impl RedDBRuntime {
                     rows_scanned: count,
                     ..Default::default()
                 },
-                pre_serialized_json: Some(json),
+                pre_serialized_json: None,
             },
             affected_rows: 0,
             statement_type: "select",
@@ -5081,11 +4994,16 @@ impl RedDBRuntime {
                 None,
                 cold_old_hint,
             ) {
-                Ok(Some((mut pending, actions))) => {
+                Ok(logged) => {
+                    snap_mgr.note_logged(xid);
                     drop(publication);
-                    store.complete_grouped_actions(&mut pending, &actions)
+                    match logged {
+                        Some((mut pending, actions)) => {
+                            store.complete_grouped_actions(&mut pending, &actions)
+                        }
+                        None => Ok(()),
+                    }
                 }
-                Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }
         };
@@ -5099,6 +5017,11 @@ impl RedDBRuntime {
                 topology_lock.read_recursive(),
             );
             return Some(Err(RedDBError::Internal(error.to_string())));
+        }
+
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_LOGGED.take() {
+            pause();
         }
 
         // Hold `begin_indexed_mutation` ONLY across the ~0.5us publish-new ->
@@ -10285,10 +10208,6 @@ mod tests {
                     let sql = format!(
                         "INSERT INTO items (id, body, score, ok, opt) VALUES (42, '{raw_lit}', 3.5, TRUE, NULL), (-7, '{raw_lit}', -1.25e2, FALSE, NULL)"
                     );
-                    assert!(
-                        is_strict_fast_literal_batch_insert(&sql),
-                        "expected strict accept for: {raw_lit}"
-                    );
                     let parsed = parse_fast_literal_batch_insert(&sql)
                         .unwrap_or_else(|| panic!("expected parse for: {raw_lit}"));
                     assert_eq!(parsed.table, "items");
@@ -10316,7 +10235,6 @@ mod tests {
             body.insert_str(offset, "''🚀東京''");
             let expected = body.replace("''", "'");
             let sql = format!("INSERT INTO big (id, payload) VALUES (1, '{body}')");
-            assert!(is_strict_fast_literal_batch_insert(&sql));
             let parsed = parse_fast_literal_batch_insert(&sql).expect("8 KiB parse");
             assert_eq!(parsed.rows[0][1], Value::text(expected));
             parse_cases += 1;
@@ -10329,10 +10247,9 @@ mod tests {
                 let mid = if prefix_quote { "''" } else { "" };
                 let sql = format!("INSERT INTO esc (id, body) VALUES (1, '{lead}{mid}\\n_tail')");
                 assert!(
-                    !is_strict_fast_literal_batch_insert(&sql),
+                    parse_fast_literal_batch_insert(&sql).is_none(),
                     "backslash must decline at pad={pad} prefix_quote={prefix_quote}"
                 );
-                assert!(parse_fast_literal_batch_insert(&sql).is_none());
                 parse_cases += 1;
             }
         }
@@ -10351,10 +10268,9 @@ mod tests {
             "INSERT INTO t (id, s) VALUES (999999999999999999999999, 'ok')",
         ] {
             assert!(
-                !is_strict_fast_literal_batch_insert(bad),
+                parse_fast_literal_batch_insert(bad).is_none(),
                 "must decline: {bad}"
             );
-            assert!(parse_fast_literal_batch_insert(bad).is_none());
             parse_cases += 1;
         }
         assert!(parse_cases >= 640);
