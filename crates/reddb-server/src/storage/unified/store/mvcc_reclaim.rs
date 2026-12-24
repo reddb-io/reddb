@@ -28,9 +28,81 @@ pub(crate) struct MvccReclaimCursor {
     /// The collection has used its share of the next checkpoint's delta.
     waits_for_checkpoint: bool,
     invalidated: bool,
+    /// What the collection looked like before the pass read any position.
+    started_at: CollectionState,
+    /// The pass met a version to remove, or one whose creator had not ended.
+    unsettled: bool,
+    /// The oldest end among the versions the pass had to keep for a reader.
+    oldest_kept_end: Option<u64>,
+    #[cfg(test)]
+    pub(crate) positions: usize,
+}
+
+/// Moves with every change of a resident row and with every new disk base.
+#[derive(PartialEq, Eq)]
+struct CollectionState {
+    segments: Vec<(u64, u64)>,
+    backing: u64,
+}
+
+impl CollectionState {
+    fn of(manager: &SegmentManager) -> Self {
+        Self {
+            segments: manager.checkpoint_revisions(),
+            backing: manager.backing_revision(),
+        }
+    }
+}
+
+/// A complete pass that found no version to remove (B-800).
+pub(crate) struct CleanPass {
+    manager: std::sync::Weak<SegmentManager>,
+    state: CollectionState,
+    oldest_kept_end: Option<u64>,
+}
+
+impl CleanPass {
+    /// Whether another pass would find nothing either: the collection is the
+    /// same, and every version kept for a reader is still kept for one.
+    pub(crate) fn still_holds(
+        &self,
+        manager: &Arc<SegmentManager>,
+        cutoff: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        std::ptr::eq(self.manager.as_ptr(), Arc::as_ptr(manager))
+            && self.state == CollectionState::of(manager)
+            && self
+                .oldest_kept_end
+                .is_none_or(|end| cutoff().is_some_and(|cutoff| end >= cutoff))
+    }
 }
 
 impl MvccReclaimCursor {
+    /// What the next pass may rely on, if this one ended with nothing to do.
+    pub(crate) fn clean_pass(self) -> Option<CleanPass> {
+        (self.visited_every_position() && !self.unsettled).then(|| CleanPass {
+            manager: Arc::downgrade(&self.manager),
+            state: self.started_at,
+            oldest_kept_end: self.oldest_kept_end,
+        })
+    }
+
+    /// Whether this version can go now. If not, notes when that can change
+    /// without a change of the collection.
+    fn inspect(&mut self, snapshots: &SnapshotManager, cutoff: u64, xmin: u64, xmax: u64) -> bool {
+        // Asked first: a creator that rolls back in between is then seen as
+        // open or as aborted, never as neither.
+        let creator_open = xmin != 0 && snapshots.is_active(xmin);
+        if reclaimable(snapshots, cutoff, xmin, xmax) {
+            return true;
+        }
+        self.unsettled |= creator_open;
+        if xmax != 0 && xmax >= cutoff {
+            self.oldest_kept_end = Some(self.oldest_kept_end.map_or(xmax, |end| end.min(xmax)));
+        }
+        false
+    }
+
     pub(crate) fn finished(&self) -> bool {
         self.invalidated
             || self.ordered_done
@@ -162,6 +234,7 @@ mod slice_test_hooks {
 impl UnifiedStore {
     pub(crate) fn mvcc_reclaim_cursor(&self, collection: String) -> Option<MvccReclaimCursor> {
         let manager = self.get_collection(&collection)?;
+        let started_at = CollectionState::of(&manager);
         let scan = manager.physical_scan_cursor();
         Some(MvccReclaimCursor {
             collection,
@@ -173,6 +246,11 @@ impl UnifiedStore {
             ordered_done: false,
             waits_for_checkpoint: false,
             invalidated: false,
+            started_at,
+            unsettled: false,
+            oldest_kept_end: None,
+            #[cfg(test)]
+            positions: 0,
         })
     }
 
@@ -505,7 +583,7 @@ impl UnifiedStore {
                     if matches!(
                         entity.kind,
                         EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                    ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                    ) && cursor.inspect(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
                         reclaim.push(entity.id);
                     }
@@ -616,7 +694,7 @@ impl UnifiedStore {
                             let xmax = u64::from_be_bytes(
                                 projection[8..16].try_into().expect("eight-byte xmax"),
                             );
-                            (id, reclaimable(snapshots, slice_cutoff, xmin, xmax))
+                            (id, cursor.inspect(snapshots, slice_cutoff, xmin, xmax))
                         }
                     };
                     if candidate {
@@ -629,8 +707,12 @@ impl UnifiedStore {
                             if matches!(
                                 entity.kind,
                                 EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                            ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
-                            {
+                            ) && cursor.inspect(
+                                snapshots,
+                                slice_cutoff,
+                                entity.xmin,
+                                entity.xmax,
+                            ) {
                                 reclaim.push(id);
                             }
                         }
@@ -646,7 +728,13 @@ impl UnifiedStore {
                 }
             } // Release primary and visibility generation pins before publication.
 
+            #[cfg(test)]
+            {
+                cursor.positions += slice_scanned;
+            }
             if !reclaim.is_empty() {
+                // A removal may have to wait for a reader of the disk base.
+                cursor.unsettled = true;
                 reclaim.sort_unstable();
                 reclaim.dedup();
                 let before = self.mutations_since_checkpoint(&cursor.collection);
@@ -799,6 +887,7 @@ mod tests {
             }
             assert!(cursor.finished());
             assert_eq!(reclaimed, 3);
+            assert!(cursor.clean_pass().is_none(), "it removed versions");
             assert!(manager
                 .try_get(EntityId::new(1), usize::MAX)
                 .unwrap()
@@ -820,12 +909,118 @@ mod tests {
                     .unwrap()
                     .is_some());
             }
-            drop(cursor);
+            let pass = |cutoff: u64| {
+                let mut cursor = store.mvcc_reclaim_cursor("rows".into()).unwrap();
+                let mut reclaimed = 0;
+                while !cursor.finished() {
+                    reclaimed += store
+                        .reclaim_mvcc_tick(&mut cursor, &snapshots, cutoff, 1_000, 100)
+                        .unwrap();
+                }
+                (reclaimed, cursor.clean_pass())
+            };
+            let (reclaimed, clean) = pass(10);
+            assert_eq!(reclaimed, 0);
+            assert!(clean.is_none(), "the creator of row 3 can still roll back");
             store.persist().unwrap();
             drop(manager);
             drop(store);
             let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
             assert_eq!(reopened.get_collection("rows").unwrap().count(), 2);
+        }
+    }
+
+    /// A pass that found nothing counts until something can be found (B-800).
+    #[test]
+    fn a_clean_pass_holds_until_a_version_can_go() {
+        for (saved, projected) in [(false, false), (true, false), (true, true)] {
+            let what = format!("saved: {saved}, projected: {projected}");
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = UnifiedStoreConfig::default().with_page_cache_slots(8);
+            config.resident_memory_bytes_max = Some(4 * 1024 * 1024);
+            let store =
+                UnifiedStore::open_with_config(directory.path().join("clean.rdb"), config).unwrap();
+            store.create_collection("rows").unwrap();
+            if projected {
+                store.register_count_index("rows").unwrap();
+            }
+            let snapshots = SnapshotManager::new();
+            let insert = |id: u64, xmin: u64, xmax: u64| {
+                let mut entity = UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "rows",
+                    id,
+                    vec![Value::Integer(id as i64)],
+                );
+                entity.xmin = xmin;
+                entity.xmax = xmax;
+                store.insert("rows", entity).unwrap();
+            };
+            let creator = snapshots.begin();
+            insert(1, 0, 0);
+            insert(2, 0, 50);
+            insert(3, creator, 0);
+            if saved {
+                store.persist().unwrap();
+            }
+            let manager = store.get_collection("rows").unwrap();
+            assert_eq!(manager.has_backing(), saved, "{what}");
+            let pass = |cutoff: u64| {
+                let mut cursor = store.mvcc_reclaim_cursor("rows".into()).unwrap();
+                let mut reclaimed = 0;
+                while !cursor.finished() {
+                    reclaimed += store
+                        .reclaim_mvcc_tick(&mut cursor, &snapshots, cutoff, 1_000, 100)
+                        .unwrap();
+                }
+                (reclaimed, cursor.clean_pass())
+            };
+
+            let (reclaimed, clean) = pass(40);
+            assert_eq!(reclaimed, 0, "{what}");
+            assert!(clean.is_none(), "{what}: row 3 may still be rolled back");
+            snapshots.rollback(creator);
+            assert_eq!(pass(40).0, 1, "{what}: row 3 was rolled back");
+
+            let (reclaimed, clean) = pass(40);
+            assert_eq!(reclaimed, 0, "{what}");
+            let clean = clean.expect("nothing to remove");
+            assert!(clean.still_holds(&manager, || Some(50)), "{what}");
+            assert!(
+                !clean.still_holds(&manager, || Some(51)),
+                "{what}: nobody needs the old version of row 2 any more"
+            );
+            assert!(!clean.still_holds(&manager, || None), "{what}");
+            assert_eq!(pass(51).0, 1, "{what}");
+
+            let clean = pass(51).1.expect("nothing to remove");
+            // Nothing was kept for a reader, so the cutoff no longer counts.
+            assert!(clean.still_holds(&manager, || None), "{what}");
+            insert(4, 0, 0);
+            assert!(
+                !clean.still_holds(&manager, || Some(51)),
+                "{what}: a new row"
+            );
+
+            let clean = pass(51).1.expect("nothing to remove");
+            let mut ended = manager
+                .try_get(EntityId::new(1), usize::MAX)
+                .unwrap()
+                .unwrap();
+            ended.xmax = 51;
+            manager.update(ended).unwrap();
+            assert!(
+                !clean.still_holds(&manager, || Some(51)),
+                "{what}: an old row"
+            );
+
+            // A table of the same name is another table.
+            let clean = pass(51).1.expect("nothing to remove");
+            drop(manager);
+            store.drop_collection("rows").unwrap();
+            store.create_collection("rows").unwrap();
+            let manager = store.get_collection("rows").unwrap();
+            assert!(!clean.still_holds(&manager, || Some(51)), "{what}");
         }
     }
 
