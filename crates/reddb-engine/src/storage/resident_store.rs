@@ -259,9 +259,11 @@ impl ResidentStore {
     pub fn complete_graph_labels(&self, collection: &str, stored: HashMap<String, Vec<EntityId>>) {
         let mut idx = self.graph_label_index.write();
         let labels = idx.entry(collection.to_string()).or_default();
-        for (label, mut stored) in stored {
+        // Into the map from the file, usually the larger one: a second copy of
+        // a million labels takes 160 MB.
+        for (label, mut written) in std::mem::replace(&mut labels.ids, stored) {
             let ids = labels.ids.entry(label).or_default();
-            ids.append(&mut stored);
+            ids.append(&mut written);
             ids.sort_unstable();
             ids.dedup();
         }
