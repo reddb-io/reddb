@@ -150,7 +150,9 @@ impl<'a> Parser<'a> {
             None
         };
         let mut row = 0;
+        let words = self.tokens_consumed;
         while source.is_none() {
+            self.tokens_consumed = words;
             self.require(&Token::LParen)?;
             if row == all_value_exprs.len() {
                 let width = all_value_exprs.last().map_or(0, Vec::len);

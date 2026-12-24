@@ -1845,7 +1845,9 @@ impl<'a> Parser<'a> {
                 let span = Span::new(start, self.position());
                 return Ok((in_select_expr(left, query, negated, span), true));
             } else if !self.check(&Token::RParen) {
+                let words = self.tokens_consumed;
                 loop {
+                    self.tokens_consumed = words;
                     values.push(self.parse_expr_prec(0)?);
                     if !self.consume(&Token::Comma)? {
                         break;

@@ -116,7 +116,9 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let query = if self.consume(&Token::Values)? {
             let mut rows = Vec::new();
+            let words = self.tokens_consumed;
             loop {
+                self.tokens_consumed = words;
                 self.expect(Token::LParen)?;
                 let row = self.parse_dml_expr_list()?;
                 self.expect(Token::RParen)?;

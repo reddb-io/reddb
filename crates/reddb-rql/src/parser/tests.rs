@@ -7045,6 +7045,57 @@ fn dos_limit_token_budget_is_structured() {
     ));
 }
 
+/// Rows and list items count one at a time, wherever they stand. What follows
+/// them, and everything else, still counts from the start of the statement.
+#[test]
+fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
+    use super::limits::ParserLimits;
+    let limits = ParserLimits {
+        max_tokens: 24,
+        ..ParserLimits::default()
+    };
+    let parse = |sql: &str| {
+        super::Parser::with_limits(sql, limits)
+            .expect("ctor ok")
+            .parse()
+            .map_err(|error| error.kind)
+    };
+    let many = |item: &str| vec![item; 100].join(", ");
+    for sql in [
+        format!("INSERT INTO t (a, b) VALUES {}", many("(1, $1)")),
+        format!(
+            "INSERT INTO v VECTOR (dense) VALUES {}",
+            many("([1, 2, 3])")
+        ),
+        format!("SELECT a FROM t WHERE a IN ({})", many("1")),
+        format!("SELECT a FROM t WHERE a NOT IN ({})", many("1 + $1")),
+        format!("SELECT a IN ({}) FROM t", many("1")),
+        format!("DELETE FROM t WHERE a IN ({})", many("'x'")),
+        format!("WITH v AS (VALUES {}) SELECT * FROM v", many("(1, 2)")),
+    ] {
+        assert!(parse(&sql).is_ok(), "{sql}: {:?}", parse(&sql).err());
+    }
+    let long = many("1");
+    let sum = vec!["1"; 100].join(" + ");
+    for sql in [
+        format!("INSERT INTO t (a) VALUES (1), ({long})"),
+        format!("INSERT INTO v VECTOR (dense) VALUES ([1]), ([{long}])"),
+        format!("SELECT a FROM t WHERE a IN (1, {sum})"),
+        format!("SELECT a FROM t WHERE a IN (1, coalesce({long}))"),
+        format!("SELECT a FROM t WHERE a IN (1, 2) AND b = f({long})"),
+        format!("SELECT {long} FROM t"),
+    ] {
+        assert_eq!(
+            parse(&sql).err(),
+            Some(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_tokens",
+                value: 24,
+            }),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn dos_limit_flat_operator_chain_hits_default_token_budget() {
     let input = format!(

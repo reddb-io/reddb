@@ -154,7 +154,9 @@ pub struct Parser<'a> {
     /// Counter for `?` positional placeholders, numbered 1-based
     /// in source. Unused when mode is `Dollar` or `None`.
     pub(crate) question_count: usize,
-    /// Number of tokens consumed, including borrowed INSERT literals.
+    /// Number of tokens consumed, including borrowed INSERT literals. The rows
+    /// of `VALUES` and the items of an `IN` list count one at a time: they add
+    /// no nesting, and the length of the text already bounds their number.
     pub(crate) tokens_consumed: usize,
     /// Maximum token budget for this parse.
     pub(crate) max_tokens: usize,
