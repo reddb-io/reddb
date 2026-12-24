@@ -4969,7 +4969,7 @@ mod checkpoint_hidden_refs;
 
 #[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
-mod checkpoint_overlap;
+pub(super) mod checkpoint_overlap;
 
 #[cfg(test)]
 mod checkpoint_work_tests {

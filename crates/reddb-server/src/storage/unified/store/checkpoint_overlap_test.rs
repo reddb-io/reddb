@@ -549,8 +549,11 @@ fn writers_go_on_while_the_next_checkpoint_waits() {
     writers_go_on(true);
 }
 
-fn writers_go_on(next_waits: bool) {
-    const ROWS: usize = 40_000;
+const ROWS: usize = 40_000;
+/// The value of a row, or none for one that is not there.
+type Expected = (usize, Option<usize>);
+
+fn saved_table() -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("late.rdb");
     let db = open_with_budget(&path, 256 * 1024 * 1024);
@@ -569,54 +572,70 @@ fn writers_go_on(next_waits: bool) {
             .unwrap();
     }
     db.checkpoint().unwrap();
-    let update = |id: usize, n: usize| {
-        let sql = format!("UPDATE late SET n = {n} WHERE id = {id}");
-        assert_eq!(db.execute_query(&sql).unwrap().affected_rows, 1);
-    };
-    let check = |db: &RedDBRuntime, when: &str, expected: &[(usize, Option<usize>)]| {
-        let ids = |sql: &str| -> Vec<i64> {
-            let found = db.execute_query(sql).unwrap().result.records;
-            found
-                .iter()
-                .map(|row| match row.get("id").unwrap() {
-                    reddb_types::Value::Integer(id) => *id,
-                    other => panic!("{when}: {other:?}"),
-                })
-                .collect()
-        };
-        for &(id, n) in expected {
-            let wanted: Vec<i64> = n.map(|_| id as i64).into_iter().collect();
-            assert_eq!(
-                ids(&format!("SELECT id FROM late WHERE id = {id}")),
-                wanted,
-                "{when}: {id} by key"
-            );
-            if let Some(n) = n {
-                assert_eq!(
-                    ids(&format!("SELECT id FROM late WHERE n = {n}")),
-                    wanted,
-                    "{when}: {id} by value"
-                );
-            }
-        }
-    };
-    let kill = |name: &str, expected: &[(usize, Option<usize>)]| {
-        let copy = directory.path().join(name);
-        std::fs::create_dir(&copy).unwrap();
-        for file in std::fs::read_dir(directory.path()).unwrap() {
-            let file = file.unwrap();
-            if file.file_type().unwrap().is_file() {
-                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
-            }
-        }
-        let killed = open_with_budget(&copy.join("late.rdb"), 256 * 1024 * 1024);
-        check(&killed, name, expected);
-        let findings = killed.verify_persisted_indexes("late").unwrap();
-        assert!(findings.is_empty(), "{name}: {findings:?}");
-    };
+    (directory, db)
+}
 
+fn update(db: &RedDBRuntime, id: usize, n: usize) {
+    let sql = format!("UPDATE late SET n = {n} WHERE id = {id}");
+    assert_eq!(db.execute_query(&sql).unwrap().affected_rows, 1);
+}
+
+fn check(db: &RedDBRuntime, when: &str, expected: &[Expected]) {
+    let ids = |sql: &str| -> Vec<i64> {
+        let found = db.execute_query(sql).unwrap().result.records;
+        found
+            .iter()
+            .map(|row| match row.get("id").unwrap() {
+                reddb_types::Value::Integer(id) => *id,
+                other => panic!("{when}: {other:?}"),
+            })
+            .collect()
+    };
+    for &(id, n) in expected {
+        let wanted: Vec<i64> = n.map(|_| id as i64).into_iter().collect();
+        assert_eq!(
+            ids(&format!("SELECT id FROM late WHERE id = {id}")),
+            wanted,
+            "{when}: {id} by key"
+        );
+        if let Some(n) = n {
+            assert_eq!(
+                ids(&format!("SELECT id FROM late WHERE n = {n}")),
+                wanted,
+                "{when}: {id} by value"
+            );
+        }
+    }
+}
+
+/// What a kill at this moment leaves behind.
+fn copy_files(directory: &Path, name: &str) {
+    let copy = directory.join(name);
+    std::fs::create_dir(&copy).unwrap();
+    for file in std::fs::read_dir(directory).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+    }
+}
+
+fn check_copy(directory: &Path, name: &str, expected: &[Expected]) {
+    let killed = open_with_budget(&directory.join(name).join("late.rdb"), 256 * 1024 * 1024);
+    check(&killed, name, expected);
+    let findings = killed.verify_persisted_indexes("late").unwrap();
+    assert!(findings.is_empty(), "{name}: {findings:?}");
+}
+
+fn kill(directory: &tempfile::TempDir, name: &str, expected: &[Expected]) {
+    copy_files(directory.path(), name);
+    check_copy(directory.path(), name, expected);
+}
+
+fn writers_go_on(next_waits: bool) {
+    let (directory, db) = saved_table();
     for id in 0..100 {
-        update(id, 1_000 + id);
+        update(&db, id, 1_000 + id);
     }
     let (ready, paused) = mpsc::channel();
     let (go_on, resume) = mpsc::channel();
@@ -641,15 +660,15 @@ fn writers_go_on(next_waits: bool) {
         paused
             .recv_timeout(Duration::from_secs(60))
             .expect("the checkpoint writes its pages");
-        let (update, db) = (&update, &db);
+        let db = &db;
         if next_waits {
             scope.spawn(move || db.checkpoint_for_volume_delta(|| {}).expect("next"));
             thread::sleep(Duration::from_millis(500));
         }
         let (written, answered) = mpsc::channel();
         scope.spawn(move || {
-            update(0, 5_000);
-            update(200, 5_200);
+            update(db, 0, 5_000);
+            update(db, 200, 5_200);
             db.execute_query(&format!("INSERT INTO late (id, n) VALUES ({ROWS}, 5300)"))
                 .unwrap();
             db.execute_query("DELETE FROM late WHERE id = 2").unwrap();
@@ -660,18 +679,100 @@ fn writers_go_on(next_waits: bool) {
             .recv_timeout(Duration::from_secs(20))
             .expect("writers wait until the pages are on disk");
         check(db, "while the pages are written", keyed);
-        kill("killed-before", keyed);
+        kill(&directory, "killed-before", keyed);
         go_on.send(()).unwrap();
         saving.join().unwrap().expect("checkpoint");
     });
     check(&db, "after the cut", keyed);
-    kill("killed-after", keyed);
+    kill(&directory, "killed-after", keyed);
     let _ = super::take_republished_collections();
     db.checkpoint_for_volume_delta(|| {})
         .expect("next checkpoint");
     assert_eq!(super::take_republished_collections(), Vec::<String>::new());
     check(&db, "after the next checkpoint", keyed);
-    kill("killed-later", keyed);
+    kill(&directory, "killed-later", keyed);
     let findings = db.verify_persisted_indexes("late").unwrap();
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+thread_local! {
+    static PAGE_IMAGE: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(in crate::storage::unified::store) fn after_page_image() {
+    if let Some(mut seen) = PAGE_IMAGE.take() {
+        seen();
+        PAGE_IMAGE.set(Some(seen));
+    }
+}
+
+/// A checkpoint logs the old contents of every page it changes, and writers
+/// waited until that was on disk. The published pages do not change between
+/// two checkpoints, so it logs them first. A kill in the middle leaves the
+/// database as it was, and rows that change meanwhile are saved too.
+#[test]
+fn a_checkpoint_logs_the_pages_it_will_change_before_it_stops_writers() {
+    use std::{cell::Cell, rc::Rc};
+    const CHANGED: usize = 400;
+    let (directory, mut db) = saved_table();
+    db.stop_background_tasks_for_test();
+    let spread = |i: usize| i * (ROWS / CHANGED);
+    for i in 0..CHANGED {
+        update(&db, spread(i), 1_000 + i);
+    }
+    let saved: Vec<Expected> = (0..CHANGED)
+        .step_by(37)
+        .map(|i| (spread(i), Some(1_000 + i)))
+        .collect();
+    let (go_on, start) = mpsc::channel();
+    let (ahead, stopped) = thread::scope(|scope| {
+        let writer = &db;
+        scope.spawn(move || {
+            start
+                .recv_timeout(Duration::from_secs(60))
+                .expect("pages are logged");
+            for i in 0..20 {
+                update(writer, spread(i) + 1, 7_000 + i);
+            }
+        });
+        let store = db.db().store();
+        let path = directory.path().to_owned();
+        let images = Rc::new(Cell::new((0, 0)));
+        let seen = Rc::clone(&images);
+        PAGE_IMAGE.set(Some(Box::new(move || {
+            let (mut ahead, mut stopped) = seen.get();
+            if store
+                .vault_publication_lock
+                .is_exclusively_owned_by_current_thread()
+            {
+                stopped += 1;
+            } else {
+                ahead += 1;
+            }
+            seen.set((ahead, stopped));
+            // More than one batch: the first is on disk by now.
+            if ahead + stopped == 140 {
+                copy_files(&path, "killed-ahead");
+                go_on.send(()).unwrap();
+            }
+        })));
+        db.checkpoint_for_volume_delta(|| {}).expect("checkpoint");
+        PAGE_IMAGE.set(None);
+        images.get()
+    });
+    assert!(
+        ahead > 10 * stopped,
+        "{ahead} pages logged ahead, {stopped} with the writers stopped"
+    );
+    check_copy(directory.path(), "killed-ahead", &saved);
+    let written: Vec<Expected> = (0..20)
+        .map(|i| (spread(i) + 1, Some(7_000 + i)))
+        .chain(saved)
+        .collect();
+    check(&db, "after the checkpoint", &written);
+    kill(&directory, "killed-after", &written);
+    db.checkpoint_for_volume_delta(|| {})
+        .expect("next checkpoint");
+    check(&db, "after the next checkpoint", &written);
+    kill(&directory, "killed-later", &written);
 }

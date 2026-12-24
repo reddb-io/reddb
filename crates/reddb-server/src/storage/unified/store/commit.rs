@@ -963,6 +963,8 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
         // Waiting here cost one sync per page a checkpoint touched.
         self.coordinator.append_deferred_ownership_bytes(bytes)?;
         images.captured.insert(page_id);
+        #[cfg(test)]
+        super::impl_pages::checkpoint_overlap::after_page_image();
         Ok(())
     }
 
