@@ -3555,7 +3555,16 @@ impl RedDBRuntime {
                 scan_limit,
                 query.target,
             );
-            if needs_rmw_lock && !autocommit_table_update {
+            // A rollback can remove an uncommitted physical version during
+            // the scan or after selection, before we read its logical ID.
+            // Select committed row versions under the table lock instead.
+            // Keep the transaction's own writes and the pinned view of a branch.
+            let refresh_rows = autocommit_table_update
+                || (needs_rmw_lock
+                    && query.target == UpdateTarget::Rows
+                    && crate::runtime::impl_core::capture_current_snapshot()
+                        .is_none_or(|ctx| ctx.branch.is_none()));
+            if needs_rmw_lock && !refresh_rows {
                 target_scan = target_scan.with_live_table_rows();
             }
             let _topology_guard = topology_lock.read();
@@ -3564,7 +3573,7 @@ impl RedDBRuntime {
             // but never select an uncommitted physical tip. Historical
             // versions can be absent from current indexes while a writer is
             // active, so retain the snapshot-aware index fallback then.
-            let _fresh_snapshot = if autocommit_table_update {
+            let _fresh_snapshot = if refresh_rows {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
@@ -3581,8 +3590,11 @@ impl RedDBRuntime {
                 // A writer of this table still in flight would be hidden from
                 // the fresh snapshot and force a scan for the targets. It takes
                 // milliseconds; the scan takes far longer.
-                ctx.manager
-                    .await_real_writers_of(&query.table, std::time::Duration::from_millis(100));
+                // An explicit transaction can itself be one of those writers.
+                if autocommit_table_update {
+                    ctx.manager
+                        .await_real_writers_of(&query.table, std::time::Duration::from_millis(100));
+                }
                 ctx.snapshot = ctx.manager.fresh_read_snapshot();
                 ctx.branch = self.vcs_branch_read_view(&ctx.snapshot, None)?;
                 if !ctx.requires_index_fallback
@@ -3599,6 +3611,11 @@ impl RedDBRuntime {
             };
             target_scan.find_target_ids()?
         };
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            &query.table,
+            super::index_store::MutationTestPhase::DmlTargetsSelected,
+        );
         #[cfg(not(target_family = "wasm"))]
         let ids_to_update = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
             &store,
