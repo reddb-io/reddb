@@ -1214,7 +1214,7 @@ impl PrimaryQueueStore {
         let queue_owned = queue.to_string();
         let group_owned = group.to_string();
         let ids_owned = message_ids.to_vec();
-        let published = store.prepare_and_publish_rows(move |store, previous| {
+        let published = store.prepare_rows_with_discard(move |store, previous, discard| {
             let mut rows = crate::storage::unified::store::RowPublication::default();
             let plan = adapter.plan_and_emit_fanout_ack_rows(
                 store,
@@ -1235,6 +1235,14 @@ impl PrimaryQueueStore {
             }
             adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
             let meta_cdc = adapter.capture_meta_cdc(&rows);
+            // Discard speculative offsets and ACKs before the next preparation.
+            // Live delivery handles belong to the volatile registry.
+            *discard = Some(Box::new(move || {
+                adapter
+                    .runtime
+                    .queue_hot_index()
+                    .reload_pending(&queue_owned)
+            }));
             Ok((rows, Ok(meta_cdc)))
         });
         match published {
@@ -1243,12 +1251,7 @@ impl PrimaryQueueStore {
                 self.emit_meta_cdc(&meta_cdc)
             }
             Ok(Err(error)) => Err(error),
-            Err(error) => {
-                // Preparation changed only cached ACKs and offsets. Reload them
-                // from storage without revoking any outstanding volatile leases.
-                self.runtime.queue_hot_index().reload_pending(queue);
-                Err(QueueStoreError::UnknownQueue(error.to_string()))
-            }
+            Err(error) => Err(QueueStoreError::UnknownQueue(error.to_string())),
         }
     }
 
