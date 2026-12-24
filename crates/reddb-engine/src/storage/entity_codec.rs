@@ -1307,6 +1307,9 @@ pub struct GroupAggProjectionSpec<'a> {
     pub agg_col_names: [&'a str; MAX_PROJECTED_AGG_SLOTS],
     pub agg_col_indices: [Option<usize>; MAX_PROJECTED_AGG_SLOTS],
     pub agg_slot_count: usize,
+    /// Bit per slot that a condition compares. Such a slot may only hold an
+    /// integer or NULL; any other value needs the full row.
+    pub compared_slots: u8,
 }
 
 /// Zero-allocation projected row decoded straight from a pinned B-tree leaf
@@ -1416,6 +1419,16 @@ fn borrowed_group_value_to_agg_f64(
     }
 }
 
+#[cfg(feature = "full")]
+#[inline]
+fn comparable_as_integer(value: reddb_file::native_value::BorrowedGroupValue<'_>) -> bool {
+    use reddb_file::native_value::BorrowedGroupValue;
+    matches!(
+        value,
+        BorrowedGroupValue::Null | BorrowedGroupValue::Int(_) | BorrowedGroupValue::BigInt(_)
+    )
+}
+
 /// Project only the group column, up to `MAX_PROJECTED_AGG_SLOTS` numeric
 /// aggregate columns, moderation state, and MVCC header fields directly out of
 /// an encoded entity byte slice with zero heap allocations (`B-35c`).
@@ -1476,6 +1489,7 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     let mut agg_vals = [None; MAX_PROJECTED_AGG_SLOTS];
     let mut moderation_hidden = false;
     let agg_count = spec.agg_slot_count;
+    let compared = spec.compared_slots;
 
     macro_rules! project_column {
         ($is_group:expr, $agg_mask:expr, $is_mod:expr) => {{
@@ -1502,7 +1516,9 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                 let gv = reader
                     .read_borrowed_group_value()
                     .map_err(super::metadata_codec::decode_error)?;
-                if gv == BorrowedGroupValue::Unsupported {
+                if gv == BorrowedGroupValue::Unsupported
+                    || ($agg_mask & compared != 0 && !comparable_as_integer(gv))
+                {
                     return Ok(ProjectedRowOutcome::NeedFullDecode);
                 }
                 let f = borrowed_group_value_to_agg_f64(gv);
@@ -1520,6 +1536,19 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                     return Ok(ProjectedRowOutcome::NeedFullDecode);
                 }
                 group_val = Some(gv);
+            } else if $agg_mask & compared != 0 {
+                let value = reader
+                    .read_borrowed_group_value()
+                    .map_err(super::metadata_codec::decode_error)?;
+                if !comparable_as_integer(value) {
+                    return Ok(ProjectedRowOutcome::NeedFullDecode);
+                }
+                let f = borrowed_group_value_to_agg_f64(value);
+                for slot in 0..agg_count {
+                    if ($agg_mask & (1u8 << slot)) != 0 {
+                        agg_vals[slot] = f;
+                    }
+                }
             } else if $agg_mask != 0 {
                 let f = reader
                     .read_aggregate_f64()

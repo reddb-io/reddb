@@ -3836,8 +3836,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         || !query.distinct_on.is_empty()
         || !query.grouping_sets.is_empty()
         || query.sessionize.is_some()
-        || query.filter.is_some()
-        || query.where_expr.is_some()
         || query.having.is_some()
         || query.having_expr.is_some()
         || query.expand.is_some()
@@ -3873,6 +3871,15 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let schema_cols = manager.column_schema();
+    let Some(conditions) = fast_integer_conditions(
+        db,
+        query,
+        table_name,
+        table_alias,
+        schema_cols.as_deref().map(|cols| cols.as_slice()),
+    ) else {
+        return Ok(None);
+    };
 
     let mut outputs = Vec::with_capacity(projections.len());
     let mut saw_group_projection = false;
@@ -4034,12 +4041,41 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
             }
         }
+        // A condition on a summed column shares its slot, so the query also
+        // shares the cached projection of the same query without a condition.
+        let mut projected_slots = numeric_slots;
+        let mut compared_slots = 0u8;
+        let mut ranges = Vec::with_capacity(conditions.len());
+        for condition in &conditions {
+            let name = condition.accessor.name.as_str();
+            let slot = match agg_col_names[..projected_slots]
+                .iter()
+                .position(|column| *column == name)
+            {
+                Some(slot) => slot,
+                None if projected_slots < agg_col_names.len() => {
+                    let slot = projected_slots;
+                    agg_col_names[slot] = name;
+                    agg_col_indices[slot] = condition.accessor.schema_idx.map(usize::from);
+                    projected_slots += 1;
+                    slot
+                }
+                None => return Ok(None),
+            };
+            compared_slots |= 1u8 << slot;
+            ranges.push(crate::storage::elastic_projection::ProjectedRange {
+                slot,
+                low: condition.low,
+                high: condition.high,
+            });
+        }
         let spec = reddb_engine::storage::entity_codec::GroupAggProjectionSpec {
             group_col_name: group_accessor.name.as_str(),
             group_col_idx: group_accessor.schema_idx.map(usize::from),
             agg_col_names,
             agg_col_indices,
-            agg_slot_count: numeric_slots,
+            agg_slot_count: projected_slots,
+            compared_slots,
         };
         let budget_active = crate::runtime::function_budget::active();
         if budget_active {
@@ -4052,7 +4088,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // SSI, policy, TTL, masking, moderation, branch, and completeness proof
         // passes, and the cost gate + runtime prefix posting budget confirm
         // covering streaming beats elastic/hash.
-        if numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS {
+        if ranges.is_empty()
+            && numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS
+        {
             if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
                 if let Some(res) = try_execute_covering_btree_ordered_agg(
                     db,
@@ -4084,7 +4122,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // tight linear serial scan) without touching `backing.source`, B-tree
         // leaves, or `RER2` decoding. Any miss, first observation, or pressure
         // freeze falls straight through to the exact projected reader below.
-        if numeric_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
+        if projected_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
             if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
                 if !rt.is_rls_enabled(table_name) {
                     let proj_cache = std::sync::Arc::clone(&rt.inner.memory_accounting)
@@ -4093,8 +4131,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         collection: table_name,
                         group_col_name: group_accessor.name.as_str(),
                         group_col_idx: group_accessor.schema_idx.map(usize::from),
-                        agg_col_names: &agg_col_names[..numeric_slots],
-                        agg_col_indices: &agg_col_indices[..numeric_slots],
+                        agg_col_names: &agg_col_names[..projected_slots],
+                        agg_col_indices: &agg_col_indices[..projected_slots],
                         schema_fingerprint: crate::storage::elastic_projection::schema_fingerprint(
                             schema_cols.as_deref().map(|cols| cols.as_slice()),
                         ),
@@ -4113,6 +4151,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         &manager,
                         snapshot.as_ref(),
                         &req,
+                        numeric_slots,
+                        &ranges,
                         morsel_plan.workers,
                         !budget_active,
                         max_groups,
@@ -4125,6 +4165,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 cancel.check()?;
                             }
                             elastic_scanned = elastic_scanned.wrapping_add(1);
+                            match crate::storage::elastic_projection::row_in_ranges(
+                                &row.raw, &ranges,
+                            ) {
+                                Some(true) => {}
+                                Some(false) => return Ok(true),
+                                None => {
+                                    elastic_bail = true;
+                                    return Ok(false);
+                                }
+                            }
                             if !elastic_table.update_borrowed_group(
                                 row.group_value,
                                 &row.agg_f64,
@@ -4317,6 +4367,12 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 scanned = scanned.wrapping_add(1);
                 match item {
                     reddb_engine::storage::manager::ProjectedGroupScanItem::Projected(row) => {
+                        if !ranges
+                            .iter()
+                            .all(|range| range.admits_projected(row.agg_values[range.slot]))
+                        {
+                            return true;
+                        }
                         match table.update_borrowed_group(
                             row.group_value,
                             &row.agg_values,
@@ -4334,6 +4390,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         }
                     }
                     reddb_engine::storage::manager::ProjectedGroupScanItem::Entity(entity) => {
+                        for condition in &conditions {
+                            match condition.admits(entity) {
+                                Some(true) => {}
+                                Some(false) => return true,
+                                None => {
+                                    bail = true;
+                                    return false;
+                                }
+                            }
+                        }
                         let Some(group_val) = group_accessor.get_value(entity) else {
                             bail = true;
                             return false;
@@ -4416,6 +4482,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                 }
             }
+            all_direct &= conditions
+                .iter()
+                .all(|condition| condition.accessor.schema_idx.is_some());
             if all_direct {
                 let mut table = FastSingleGroupTable::new(
                     manager.count().min(max_groups).min(1024),
@@ -4449,6 +4518,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     {
                         bail = true;
                         return false;
+                    }
+                    for condition in &conditions {
+                        match condition.admits(entity) {
+                            Some(true) => {}
+                            Some(false) => return true,
+                            None => {
+                                bail = true;
+                                return false;
+                            }
+                        }
                     }
                     let mut agg_refs =
                         [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
@@ -4494,6 +4573,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 }
             }
         }
+    }
+
+    // The parallel paths below read every row and know no conditions.
+    if !conditions.is_empty() {
+        return Ok(None);
     }
 
     // When a tight `stream.executor.max_materialized_rows` ceiling is smaller
@@ -6242,6 +6326,95 @@ fn projection_matches_group_col(projection: &Projection, group_col: &str) -> boo
         Projection::Field(FieldRef::TableColumn { column, .. }, _) => column == group_col,
         _ => false,
     }
+}
+
+/// `low <= column <= high` on a column that is declared as an integer.
+struct FastIntegerCondition {
+    accessor: FastEntityAccessor,
+    low: i64,
+    high: i64,
+}
+
+impl FastIntegerCondition {
+    /// `None` when the stored value is no integer: only the full reader
+    /// compares those.
+    #[inline]
+    fn admits(&self, entity: &crate::storage::UnifiedEntity) -> Option<bool> {
+        let value = self.accessor.get_value(entity);
+        crate::storage::elastic_projection::ProjectedRange {
+            slot: 0,
+            low: self.low,
+            high: self.high,
+        }
+        .admits_value(value.as_deref())
+    }
+}
+
+/// The conditions of `query` as integer ranges, one per column. No conditions
+/// give an empty list; any condition of another form gives `None`.
+fn fast_integer_conditions(
+    db: &RedDB,
+    query: &TableQuery,
+    table_name: &str,
+    table_alias: &str,
+    schema_cols: Option<&[String]>,
+) -> Option<Vec<FastIntegerCondition>> {
+    use super::filter_compiled::EntityFieldKind;
+
+    if query.filter.is_none() && query.where_expr.is_none() {
+        return Some(Vec::new());
+    }
+    if db
+        .runtime
+        .get()
+        .and_then(|weak| weak.upgrade())
+        .is_some_and(|rt| rt.is_rls_enabled(table_name))
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    let contract = db.collection_contract(table_name)?;
+    let mut conditions: Vec<FastIntegerCondition> = Vec::new();
+    let mut pending = vec![&filter];
+    while let Some(part) = pending.pop() {
+        if let Filter::And(left, right) = part {
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
+        let (field, low, high) = table_scan::bounds(part)?;
+        let accessor = build_fast_entity_accessor(field, table_name, table_alias, schema_cols)?;
+        if !matches!(
+            accessor.fallback,
+            EntityFieldKind::RowField(_) | EntityFieldKind::RowFieldFast { .. }
+        ) {
+            return None;
+        }
+        let declared = contract
+            .declared_columns
+            .iter()
+            .find(|column| column.name == accessor.name)?;
+        if !matches!(
+            declared.data_type.trim().to_ascii_lowercase().as_str(),
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int64" | "int32"
+        ) {
+            return None;
+        }
+        if let Some(known) = conditions
+            .iter_mut()
+            .find(|known| known.accessor.name == accessor.name)
+        {
+            known.low = known.low.max(low);
+            known.high = known.high.min(high);
+        } else {
+            conditions.push(FastIntegerCondition {
+                accessor,
+                low,
+                high,
+            });
+        }
+    }
+    Some(conditions)
 }
 
 fn build_fast_numeric_agg_output(
@@ -8011,6 +8184,223 @@ mod parallel_group_by_tests {
                 "expected MaterializationLimitExceeded, got {err:?}"
             );
         }
+    }
+
+    /// The same question through the fast reader and, with `HAVING`, through
+    /// the full reader.
+    fn assert_filtered_group_by(rt: &RedDBRuntime, stage: &str, condition: &str, fast: u64) {
+        let select = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                      FROM sales WHERE";
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let got = rt
+            .execute_query(&format!("{select} {condition} GROUP BY grp ORDER BY grp"))
+            .unwrap_or_else(|e| panic!("{stage}: `{condition}`: {e}"));
+        assert_eq!(
+            super::fast_single_col_numeric_agg_hits() - hits_before,
+            fast,
+            "{stage}: `{condition}` took another path"
+        );
+        let want = rt
+            .execute_query(&format!(
+                "{select} {condition} GROUP BY grp HAVING COUNT(*) > 0 ORDER BY grp"
+            ))
+            .unwrap();
+        let rows = |result: &crate::runtime::RuntimeQueryResult| {
+            result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    ["grp", "cnt", "total", "mean"].map(|column| record.get(column).cloned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&got), rows(&want), "{stage}: `{condition}`");
+    }
+
+    const FILTERED_GROUP_BY_CONDITIONS: [&str; 9] = [
+        "amount >= 30",
+        "amount > 30 AND amount < 90",
+        "amount BETWEEN 30 AND 90",
+        "amount = 30",
+        "amount >= 90 AND amount < 30",
+        "other <= 5",
+        "amount >= 30 AND other < 7",
+        "grp >= 3",
+        "grp >= 3 AND other >= 2",
+    ];
+
+    fn seed_filtered_group_by(rt: &RedDBRuntime, rows: i64) {
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query(
+            "CREATE TABLE sales (id INT PRIMARY KEY, grp INT, amount INT, other INT, name TEXT)",
+        )
+        .unwrap();
+        for start in (0..rows).step_by(1000) {
+            let values: Vec<String> = (start..(start + 1000).min(rows))
+                .map(|id| {
+                    let or_null = |null: bool, value: i64| {
+                        if null {
+                            "NULL".to_string()
+                        } else {
+                            value.to_string()
+                        }
+                    };
+                    format!(
+                        "({id}, {}, {}, {}, 'n{}')",
+                        or_null(id % 251 == 0, id % 13),
+                        or_null(id % 97 == 0, (id * 7) % 130 - 20),
+                        or_null(id % 89 == 0, id % 11),
+                        id % 5
+                    )
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO sales (id, grp, amount, other, name) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_in_memory_matches_the_full_reader() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        seed_filtered_group_by(&rt, 3_000);
+        for condition in FILTERED_GROUP_BY_CONDITIONS {
+            assert_filtered_group_by(&rt, "in memory", condition, 1);
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_on_saved_rows_matches_the_full_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("filtered-group-by.rdb");
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            seed_filtered_group_by(&rt, 17_000);
+            rt.checkpoint().unwrap();
+        }
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
+
+        // The first pass reads the saved rows, the second builds the cached
+        // projection and the third reads it.
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("saved, pass {pass}"), condition, 1);
+            }
+        }
+        let built = stats();
+        assert!(built.hits > 0, "no query used the cache: {built:?}");
+
+        // Changed, new and deleted rows on top of the saved ones.
+        rt.execute_query("UPDATE sales SET amount = amount + 40 WHERE id < 300")
+            .unwrap();
+        rt.execute_query("UPDATE sales SET amount = NULL WHERE id BETWEEN 400 AND 420")
+            .unwrap();
+        rt.execute_query("DELETE FROM sales WHERE id BETWEEN 500 AND 700")
+            .unwrap();
+        rt.execute_query(
+            "INSERT INTO sales (id, grp, amount, other, name) VALUES \
+             (90001, 3, 30, 1, 'x'), (90002, 99, 31, 6, 'x'), (90003, NULL, NULL, NULL, 'x')",
+        )
+        .unwrap();
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("changed, pass {pass}"), condition, 1);
+            }
+        }
+
+        rt.checkpoint().unwrap();
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("saved again, pass {pass}"), condition, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_shares_the_cache_of_the_plain_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shared-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 5_000);
+        rt.checkpoint().unwrap();
+        let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
+        let plain = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales GROUP BY grp";
+        for _ in 0..3 {
+            rt.execute_query(plain).unwrap();
+        }
+        let before = stats();
+        assert_eq!(before.cached_entries, 1, "{before:?}");
+        rt.execute_query(
+            "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+             WHERE amount >= 30 GROUP BY grp",
+        )
+        .unwrap();
+        let after = stats();
+        assert_eq!(after.cached_entries, 1, "{after:?}");
+        assert_eq!(after.hits, before.hits + 1, "{after:?}");
+    }
+
+    #[test]
+    fn other_conditions_keep_the_full_reader() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        seed_filtered_group_by(&rt, 2_000);
+        for condition in [
+            "name = 'n1'",
+            "amount <> 30",
+            "amount >= 30 OR other = 1",
+            "amount IS NULL",
+            "amount >= other",
+            "amount >= 9007199254740993",
+            "amount >= 30 AND name = 'n1'",
+        ] {
+            assert_filtered_group_by(&rt, "full reader", condition, 0);
+        }
+    }
+
+    #[test]
+    fn connections_build_a_projection_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-build.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 17_000);
+        rt.checkpoint().unwrap();
+        let sql = "SELECT grp, COUNT(*) AS cnt FROM sales WHERE amount >= 30 GROUP BY grp";
+        let count = |rt: &RedDBRuntime| -> i64 {
+            rt.execute_query(sql)
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("cnt") {
+                    Some(reddb_types::Value::Integer(n)) => *n,
+                    other => panic!("count: {other:?}"),
+                })
+                .sum()
+        };
+        let want = (0..17_000i64)
+            .filter(|id| id % 97 != 0 && (id * 7) % 130 - 20 >= 30)
+            .count() as i64;
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..10 {
+                        assert_eq!(count(&rt), want);
+                    }
+                });
+            }
+        });
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert_eq!(stats.cached_entries, 1, "{stats:?}");
+        assert_eq!(stats.builds, 1, "{stats:?}");
     }
 
     #[test]
