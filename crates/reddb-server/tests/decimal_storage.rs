@@ -20,9 +20,10 @@ fn values(db: &RedDBRuntime, table: &str, column: &str) -> Vec<Value> {
 
 #[test]
 fn decimal_columns_keep_their_value_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("database directory");
     let path = dir.path().join("decimal.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let open =
+        || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open database");
     let db = open();
     run(&db, "CREATE TABLE src (id INT, d DECIMAL, v FLOAT)");
     run(
@@ -54,14 +55,14 @@ fn decimal_columns_keep_their_value_after_reopen() {
 
 #[test]
 fn typed_parameters_and_float_literals_agree() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     run(&db, "CREATE TABLE dst (id INT, v FLOAT)");
     run(&db, "INSERT INTO dst (id, v) VALUES (1, 1.5), (2, 0)");
     db.execute_query_with_params(
         "UPDATE dst SET v = $1 WHERE id = 2",
         &[Value::Decimal(15_000)],
     )
-    .unwrap();
+    .expect("update with a DECIMAL parameter");
     for (id, input) in [
         (3, Value::Decimal(15_000)),
         (4, Value::Float(1.5)),
@@ -71,14 +72,14 @@ fn typed_parameters_and_float_literals_agree() {
             "INSERT INTO dst (id, v) VALUES ($1, $2)",
             &[Value::Integer(id), input],
         )
-        .unwrap();
+        .expect("insert with a bound value");
     }
     assert_eq!(values(&db, "dst", "v"), vec![Value::Float(1.5); 5]);
 }
 
 #[test]
 fn only_whole_decimals_fit_an_integer_column() {
-    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     run(&db, "CREATE TABLE src (id INT, d DECIMAL)");
     run(&db, "CREATE TABLE dst (id INT, v INT)");
     run(&db, "INSERT INTO src (id, d) VALUES (1, '1.5')");
