@@ -1147,7 +1147,7 @@ fn normalize_contract_value(
         _ => {}
     }
 
-    let Some(raw) = value_to_coercion_input(&value) else {
+    let Some(raw) = value_to_coercion_input(&value, target) else {
         return Err(ContractError::Query(format!(
             "column '{}' in collection '{}' requires type '{}' but value cannot be coerced",
             column.name, collection, column.data_type_name
@@ -1356,7 +1356,7 @@ pub(crate) fn value_matches_declared_type(value: &Value, target: DataType) -> bo
     )
 }
 
-fn value_to_coercion_input(value: &Value) -> Option<String> {
+fn value_to_coercion_input(value: &Value, target: DataType) -> Option<String> {
     match value {
         Value::Null => None,
         Value::Integer(value) => Some(value.to_string()),
@@ -1384,7 +1384,15 @@ fn value_to_coercion_input(value: &Value) -> Option<String> {
         )),
         Value::Date(value) => Some(value.to_string()),
         Value::Time(value) => Some(value.to_string()),
-        Value::Decimal(value) => Some(value.to_string()),
+        Value::Decimal(_) => {
+            // The payload is scaled. Keep the declared scale in text, but
+            // let an integral decimal pass through an integer parser.
+            let mut text = value.display_string();
+            if target != DataType::Text && text.ends_with(".0000") {
+                text.truncate(text.len() - ".0000".len());
+            }
+            Some(text)
+        }
         Value::DecimalText(value) => Some(value.clone()),
         Value::TimestampMs(value) => Some(value.to_string()),
         Value::Ipv4(value) => Some(format!(
