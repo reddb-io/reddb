@@ -180,6 +180,15 @@ fn hidden_names(query: &QueryExpr) -> Vec<String> {
 /// Whether `query` names a table of the outer query, or a subquery in its
 /// expressions names one of its own tables. Neither can run on its own.
 pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
+    names_scope(query, outer_scopes, true)
+}
+
+/// Whether `query`, or a SELECT inside it, names a table of the outer query.
+pub(super) fn names_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
+    names_scope(query, outer_scopes, false)
+}
+
+fn names_scope(query: &QueryExpr, outer_scopes: &[String], or_own_rows: bool) -> bool {
     let named = |scopes: &[String], name: &str| scopes.iter().any(|s| s.eq_ignore_ascii_case(name));
     let hidden = hidden_names(query);
     let mut visible: Vec<String> = outer_scopes
@@ -194,15 +203,17 @@ pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[St
             if !table.is_empty() && named(&visible, table))
     }) || selects_in_from(query)
         .into_iter()
-        .any(|select| query_references_outer_scope(select, &visible))
+        .any(|select| names_scope(select, &visible, or_own_rows))
     {
         return true;
     }
-    visible.extend(relation_scopes_for_query(query));
+    if or_own_rows {
+        visible.extend(relation_scopes_for_query(query));
+    }
     reads
         .subqueries
         .iter()
-        .any(|select| query_references_outer_scope(select, &visible))
+        .any(|select| names_scope(select, &visible, or_own_rows))
 }
 
 pub(super) fn first_column_values(
