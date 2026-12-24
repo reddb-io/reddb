@@ -1648,10 +1648,44 @@ impl UnifiedStore {
         if self.resident.paged_registry_dirty.load(Ordering::Acquire) {
             return self.flush_paged_registry();
         }
+        // A writer that runs while a checkpoint writes its pages has none of
+        // its own: they are all that checkpoint's, and no other page can be
+        // changed until it ends. The record of the write is in the WAL.
+        if self.commit.is_some() && self.late_pages.load(Ordering::Acquire) {
+            return self.ensure_pager_writeback_available();
+        }
 
         pager
             .flush()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// Wait, with the writers going on, until a checkpoint that released them
+    /// has written its pages.
+    pub(crate) fn wait_for_late_pages(&self) {
+        if let Some(pager) = &self.pager {
+            while self.late_pages.load(Ordering::Acquire) {
+                drop(pager.lock_ownership_mutations());
+            }
+        }
+    }
+
+    /// The publication fence for work that needs the pager's ownership lock as
+    /// well. Waiting for a checkpoint's pages under the fence would hold every
+    /// writer until they are on disk.
+    pub(crate) fn lock_publication_for_pages(
+        &self,
+    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+        if self.vault_publication_lock.is_owned_by_current_thread() {
+            return self.vault_publication_lock.lock();
+        }
+        loop {
+            self.wait_for_late_pages();
+            let publication = self.vault_publication_lock.lock();
+            if !self.late_pages.load(Ordering::Acquire) {
+                return publication;
+            }
+        }
     }
 
     pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
@@ -1665,7 +1699,7 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(());
         }
-        let _vault_guard = self.vault_publication_lock.lock();
+        let _vault_guard = self.lock_publication_for_pages();
         let Some(pager) = &self.pager else {
             return Ok(());
         };
@@ -1930,6 +1964,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            late_pages: std::sync::atomic::AtomicBool::new(false),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
@@ -2208,6 +2243,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            late_pages: std::sync::atomic::AtomicBool::new(false),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
@@ -3764,7 +3800,7 @@ impl UnifiedStore {
         };
         let prepared = prepared.or(auto_prepared.as_ref());
         let timing = CheckpointPhase::start("publication_lock", "");
-        let vault_guard = self.vault_publication_lock.lock();
+        let vault_guard = self.lock_publication_for_pages();
         self.volume_deltas.begin_checkpoint_phase_accum();
         drop(timing);
         // Writers wait from here to the end. Each lap is one phase of that
@@ -4799,6 +4835,15 @@ impl UnifiedStore {
         drop(btree_indices);
         drop(collections);
         drop(pending_vault_versions);
+        struct LatePages<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for LatePages<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        // Ends before the ownership lock does, whatever ends it.
+        let late_pages = LatePages(&self.late_pages);
+        late_pages.0.store(true, Ordering::Release);
         drop(vault_guard);
         release();
         let writing = std::time::Instant::now();
@@ -4809,6 +4854,7 @@ impl UnifiedStore {
             .finish_page_ownership_epoch(self, epoch)
             .map_err(StoreError::Io)?;
         ownership.active = false;
+        drop(late_pages);
         drop(ownership_guard);
         let written_ms = writing.elapsed().as_millis() as u64;
         // Writers wait once more, for the cut alone. Another checkpoint that
