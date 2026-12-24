@@ -311,7 +311,12 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     // The table scan applies its own pagination. Feed DISTINCT the entire
     // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    let unpaginated = if query.distinct
+    // A window function sees every row too.
+    let needs_all_rows = query.distinct
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }));
+    let unpaginated = if needs_all_rows
         && query.limit != Some(0)
         && (query.limit.is_some() || query.offset.is_some())
     {
@@ -359,6 +364,8 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+    }
+    if needs_all_rows {
         if let Some(offset) = query.offset {
             let offset = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
