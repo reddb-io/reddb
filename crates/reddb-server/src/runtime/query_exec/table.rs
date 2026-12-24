@@ -1629,7 +1629,7 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let own = crate::runtime::single_table_fields::own_fields(db, query);
+    let own = crate::runtime::single_table_fields::own_fields(db, query)?;
     let query = own.as_ref();
     let queryable = canonical_table_indexes(db, query, index_store);
     let (Some(store), Some(mut snapshot)) = (
@@ -1728,7 +1728,7 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let own = crate::runtime::single_table_fields::own_fields(db, query);
+    let own = crate::runtime::single_table_fields::own_fields(db, query)?;
     let query = own.as_ref();
     let index_store = canonical_table_indexes(db, query, index_store);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
