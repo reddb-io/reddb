@@ -480,7 +480,8 @@ fn rows_near_a_point_do_not_read_the_whole_table() {
         .map(|n| (n, random.near((48.8566, 2.3522), 0.5)))
         .collect();
     let pad: String = (0..60).map(|_| format!("{:x}", random.next())).collect();
-    let (_directory, runtime) = places(&points, 7, true, &pad);
+    // Small cells, so that the index names few rows that are too far away.
+    let (_directory, runtime) = places(&points, 9, true, &pad);
     let pages = |sql: &str| {
         let (rows, metrics) =
             reddb_engine::storage::scan_metrics::capture(|| numbers(&runtime, sql));
@@ -490,5 +491,55 @@ fn rows_near_a_point_do_not_read_the_whole_table() {
     let (rows, reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 1.0"));
     let (all, all_reads) = pages(&format!("SELECT n FROM places WHERE {near} <= 100.0"));
     assert!(rows > 0 && all == points.len(), "{rows} of {all} rows");
-    assert!(reads * 3 < all_reads, "{reads} of {all_reads} page reads");
+    assert!(
+        reads * 3 < all_reads,
+        "{reads} of {all_reads} page reads for {rows} of {all} rows"
+    );
+}
+
+#[test]
+fn diag_page_reads() {
+    for resolution in [7, 9] {
+        let mut random = Random(3);
+        let points: Points = (0..8_000)
+            .map(|n| (n, random.near((48.8566, 2.3522), 0.5)))
+            .collect();
+        let pad: String = (0..60).map(|_| format!("{:x}", random.next())).collect();
+        let (_directory, runtime) = places(&points, resolution, true, &pad);
+        let near = "GEO_DISTANCE(loc, 48.8566, 2.3522)";
+        let cells = crate::geo::h3::radius_cover_cells(48.8566, 2.3522, 1.0, resolution);
+        eprintln!(
+            "DIAG res {resolution} cells {:?} registered {} built {}",
+            cells.as_ref().map(Vec::len),
+            runtime.inner.index_store.list_indices("places").len(),
+            runtime.inner.index_store.sorted.has_index("places", "loc"),
+        );
+        for sql in [
+            format!("SELECT n FROM places WHERE {near} <= 1.0"),
+            format!("SELECT n FROM places WHERE {near} <= 1.0"),
+            format!("SELECT n FROM places WHERE {near} <= 100.0"),
+            format!("SELECT n FROM places WHERE {near} <= 1.0"),
+            "SELECT n FROM places WHERE n = 17".to_string(),
+        ] {
+            let filter = match reddb_rql::parser::parse(&sql).expect("parse").query {
+                reddb_rql::ast::QueryExpr::Table(table) => {
+                    reddb_rql::sql_lowering::effective_table_filter(&table)
+                }
+                _ => None,
+            };
+            let ids = filter.and_then(|filter| {
+                runtime.existing_h3_filter_candidate_ids("places", "places", &filter)
+            });
+            let (rows, m) =
+                reddb_engine::storage::scan_metrics::capture(|| numbers(&runtime, &sql).len());
+            eprintln!(
+                "DIAG {sql}: ids {:?} rows {rows} logical {} hits {} file {} count {:?}",
+                ids.map(|ids| ids.len()),
+                m.logical_page_reads,
+                m.page_cache_hits,
+                m.file_page_reads,
+                m.count_scan.map(|c| (c.resident, c.decoded, c.matched)),
+            );
+        }
+    }
 }
