@@ -420,6 +420,14 @@ fn eval_binary(
         return result;
     }
 
+    // SQL || uses plain text for scalar operands. Keep this conversion local
+    // to concatenation, after NULL propagation and before TEXT || TEXT lookup.
+    let (l, r) = if op == BinOp::Concat {
+        (concat_operand(l), concat_operand(r))
+    } else {
+        (l, r)
+    };
+
     let lhs_dt = l.data_type();
     let rhs_dt = r.data_type();
     let (entry, coercions) =
@@ -439,6 +447,17 @@ fn eval_binary(
     };
 
     dispatch_binop(op, entry, l, r)
+}
+
+fn concat_operand(value: Value) -> Value {
+    use reddb_types::TypeCategory;
+    match value.data_type().category() {
+        TypeCategory::Numeric
+        | TypeCategory::Boolean
+        | TypeCategory::DateTime
+        | TypeCategory::TimeSpan => Value::text(value.plain_text()),
+        _ => value,
+    }
 }
 
 fn dispatch_binop(
@@ -2168,6 +2187,38 @@ mod tests {
             evaluate(&expr, &empty_row()).unwrap(),
             Value::Text(Arc::from("42"))
         );
+    }
+
+    #[test]
+    fn concat_formats_scalars_without_changing_other_operators() {
+        for (value, text) in [
+            (Value::BigInt(9_007_199_254_740_993), "9007199254740993"),
+            (Value::UnsignedInteger(u64::MAX), "18446744073709551615"),
+            (Value::Float(2.5), "2.5"),
+            (Value::Decimal(-12_300), "-1.2300"),
+            (Value::Boolean(false), "false"),
+            (Value::Date(0), "1970-01-01"),
+        ] {
+            let expr = binop(
+                BinOp::Concat,
+                lit(value.clone()),
+                binop(BinOp::Concat, lit(Value::text("/")), lit(value)),
+            );
+            assert_eq!(
+                evaluate(&expr, &empty_row()).unwrap(),
+                Value::text(format!("{text}/{text}"))
+            );
+        }
+        for (op, value) in [
+            (BinOp::Add, Value::Integer(7)),
+            (BinOp::Concat, Value::Blob(vec![1])),
+        ] {
+            let expr = binop(op, lit(Value::text("x")), lit(value));
+            assert!(matches!(
+                evaluate(&expr, &empty_row()),
+                Err(EvalError::OperatorMismatch { .. })
+            ));
+        }
     }
 
     #[test]
