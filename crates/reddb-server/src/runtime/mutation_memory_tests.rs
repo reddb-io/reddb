@@ -700,7 +700,7 @@ fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
 }
 
 #[test]
-fn mutation_memory_late_constraint_error_finishes_published_indexes() {
+fn mutation_memory_late_constraint_error_changes_nothing() {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024))
             .expect("runtime");
@@ -720,7 +720,7 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
             .expect("seed");
     }
     // The first chunk has distinct new keys; the last target collides with
-    // its first published key. Preparing everything must preserve this check.
+    // its first key. The statement finds that before it stores a row.
     let error = runtime
         .execute_query(
             "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
@@ -731,15 +731,15 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
         "{error}"
     );
     let rows = runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 10000")
-        .expect("published index remains readable")
+        .execute_query("SELECT id FROM growth WHERE record_key = 0")
+        .expect("the row keeps its key")
         .result
         .records;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(0)));
     assert!(runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 0")
-        .expect("old version hidden")
+        .execute_query("SELECT id FROM growth WHERE record_key >= 10000")
+        .expect("no new key")
         .result
         .records
         .is_empty());

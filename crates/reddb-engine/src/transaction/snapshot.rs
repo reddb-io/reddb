@@ -707,21 +707,35 @@ impl SnapshotManager {
     /// Mark a transaction as committed. Its writes become visible to
     /// future snapshots; earlier snapshots keep their own view.
     pub fn commit(&self, xid: Xid) {
+        self.commit_all([xid]);
+    }
+
+    /// [`commit`](Self::commit) for writers that belong together, such as a
+    /// transaction with its savepoints or the rows of one statement: a snapshot
+    /// sees the writes of all of them or of none.
+    pub fn commit_all(&self, xids: impl IntoIterator<Item = Xid>) {
         let mut state = self.state.write();
-        self.logged.lock().remove(&xid);
-        state.contested_predecessors.remove(&xid);
-        let was_active = state.active.remove(&xid);
-        state.cache_coherent_updates.remove(&xid);
-        state.snapshot_horizons.remove(&xid);
-        // Also clear from aborted set in case of prior rollback_to call
-        // that touched this xid (defensive; normally a no-op).
-        let was_aborted = state.aborted.remove(&xid);
-        if was_active || was_aborted {
+        let mut was_active = false;
+        let mut changed = false;
+        let mut logged = self.logged.lock();
+        for xid in xids {
+            logged.remove(&xid);
+            state.contested_predecessors.remove(&xid);
+            let ended = state.active.remove(&xid);
+            was_active |= ended;
+            state.cache_coherent_updates.remove(&xid);
+            state.snapshot_horizons.remove(&xid);
+            // Also clear from aborted set in case of prior rollback_to call
+            // that touched this xid (defensive; normally a no-op).
+            changed |= state.aborted.remove(&xid) || ended;
+            if let Some(ssi) = state.serializable.get_mut(&xid) {
+                ssi.committed = true;
+            }
+        }
+        drop(logged);
+        if changed {
             self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
-        }
-        if let Some(ssi) = state.serializable.get_mut(&xid) {
-            ssi.committed = true;
         }
         Self::prune_serializable_state(&mut state);
         drop(state);
@@ -959,6 +973,22 @@ impl SnapshotManager {
     /// not notice the mark.
     pub fn note_logged(&self, xid: Xid) {
         self.logged.lock().insert(xid);
+    }
+
+    /// [`note_logged`](Self::note_logged) for writers whose changes a
+    /// checkpoint can have passed over already, because it came between the
+    /// changes and their record. The next one looks at them again.
+    pub fn note_logged_later(&self, xids: impl IntoIterator<Item = Xid>) {
+        let _state = self.state.write();
+        self.logged.lock().extend(xids);
+        self.visibility_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether [`note_logged`](Self::note_logged) was called for `xid` and it
+    /// did not end yet. Ask this before [`is_active`](Self::is_active), or a
+    /// commit between the two questions looks like neither.
+    pub fn is_logged(&self, xid: Xid) -> bool {
+        self.logged.lock().contains(&xid)
     }
 
     /// Unfinished writers must be rolled back in a crash-recoverable checkpoint,

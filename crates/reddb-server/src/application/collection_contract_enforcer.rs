@@ -239,6 +239,70 @@ mod write_adapter {
             Ok(())
         }
 
+        /// [`Self::enforce_updated_row_uniqueness`] for all rows of a statement,
+        /// before it stores the first of them.
+        pub(crate) fn enforce_updated_rows_uniqueness(
+            &self,
+            rows: &[crate::application::entity::AppliedEntityMutation],
+        ) -> RedDBResult<()> {
+            fn values<'r>(
+                fields: &'r [(String, Value)],
+                columns: &[String],
+            ) -> Vec<Option<&'r Value>> {
+                columns
+                    .iter()
+                    .map(|column| {
+                        fields
+                            .iter()
+                            .find(|(name, _)| name == column)
+                            .map(|(_, value)| value)
+                    })
+                    .collect()
+            }
+            // The unique indexes compare the rows of a statement with each other.
+            // A rule without an index comes from an old version.
+            let mut rules: Vec<_> = self
+                .db
+                .collection_contract_arc(self.collection)
+                .filter(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::TABLE
+                })
+                .map(|contract| resolved_uniqueness_rules(&contract))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|rule| {
+                    !self
+                        .runtime
+                        .has_unique_target(self.collection, &rule.columns)
+                })
+                .map(|rule| (rule, std::collections::HashSet::new()))
+                .collect();
+            for item in rows {
+                let fields = crate::application::ports::entity_row_fields_snapshot(&item.entity);
+                let previous_id = item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
+                let previous = (!item.pre_mutation_fields.is_empty())
+                    .then_some(item.pre_mutation_fields.as_slice());
+                self.enforce_updated_row_uniqueness(&fields, previous, Some(previous_id))?;
+                for (rule, seen) in &mut rules {
+                    let new = values(&fields, &rule.columns);
+                    if previous.is_some_and(|previous| values(previous, &rule.columns) == new) {
+                        continue;
+                    }
+                    let key: Option<Vec<String>> = new
+                        .into_iter()
+                        .map(|value| match value {
+                            Some(Value::Null) | None => None,
+                            Some(value) => Some(value_signature(value)),
+                        })
+                        .collect();
+                    if key.is_some_and(|key| !seen.insert(key)) {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
+                    }
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
             self.runtime.has_unique_target(self.collection, target)
                 || self

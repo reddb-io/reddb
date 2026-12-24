@@ -136,13 +136,11 @@ impl TransactionState {
             }
         };
 
-        for (_, xid) in &context.savepoints {
-            self.snapshot_manager.commit(*xid);
-        }
-        for xid in &context.released_sub_xids {
-            self.snapshot_manager.commit(*xid);
-        }
-        self.snapshot_manager.commit(context.xid);
+        self.snapshot_manager.commit_all(
+            (context.savepoints.iter().map(|(_, xid)| *xid))
+                .chain(context.released_sub_xids.iter().copied())
+                .chain([context.xid]),
+        );
         Ok(Some(context))
     }
 
