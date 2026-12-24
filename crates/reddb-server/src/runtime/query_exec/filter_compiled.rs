@@ -875,6 +875,8 @@ impl CompiledEntityFilter {
                     push!(result);
                 }
                 CompiledEntityOp::Like { kind, pattern } => {
+                    #[cfg(test)]
+                    super::table::web_visits::visit(2);
                     // runtime_value_text_cow: borrow for Text/Email/Url, owned for others
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()

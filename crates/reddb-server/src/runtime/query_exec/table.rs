@@ -1025,6 +1025,12 @@ fn indexed_table_records_from_rows(
     let mut failure = None;
     let accepted_count = std::cell::Cell::new(0usize);
     let mut consume_visible = |position, entity: &UnifiedEntity| -> RedDBResult<bool> {
+        #[cfg(test)]
+        match table {
+            "orders" => web_visits::visit(0),
+            "customers" => web_visits::visit(1),
+            _ => {}
+        }
         crate::runtime::function_budget::charge(1)?;
         if !db.entity_visible_at_read(table, entity) {
             return Ok(true);
@@ -2072,6 +2078,10 @@ fn snapshot_index_is_stale(
 // BETWEEN admits the upper endpoint too. Only use it to find candidates,
 // keeping the original LIKE predicate for the row check before LIMIT.
 fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Filter> {
+    #[cfg(test)]
+    if web_visits::CONTROL.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let Filter::Like { field, pattern } = filter else {
         return None;
     };
@@ -7937,5 +7947,18 @@ mod tests {
                 .expect("disable cache");
             verify_alias_queries(&rt, "reopen_btree");
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod web_visits {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    pub(crate) static CONTROL: AtomicBool = AtomicBool::new(false);
+    pub(crate) static COUNTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+    pub(crate) fn visit(i: usize) {
+        COUNTS[i].fetch_add(1, Relaxed);
+    }
+    pub(crate) fn record(i: usize, n: usize) {
+        COUNTS[i].fetch_add(n, Relaxed);
     }
 }
