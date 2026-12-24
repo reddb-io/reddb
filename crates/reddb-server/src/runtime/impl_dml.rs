@@ -4184,6 +4184,73 @@ impl RedDBRuntime {
         })
     }
 
+    /// Whether `expr` has no value because one of its operands is `NULL`. It
+    /// also has none after an overflow, a division by zero or with a wrong
+    /// type, and a name that is no column is an error.
+    fn has_null_operand(
+        &self,
+        table: &str,
+        expr: &Expr,
+        evaluate: &dyn Fn(&Expr) -> RedDBResult<Option<Value>>,
+    ) -> RedDBResult<bool> {
+        let operands: Vec<&Expr> = match expr {
+            Expr::Column { field, .. } => {
+                let FieldRef::TableColumn {
+                    table: from,
+                    column,
+                } = field
+                else {
+                    return Ok(false);
+                };
+                let is_table = from.is_empty() || from.eq_ignore_ascii_case(table);
+                let name = if is_table { column } else { from };
+                let db = self.inner.db.snapshot();
+                let Some(contract) = db.collection_contract_arc(table) else {
+                    return Ok(true);
+                };
+                let known = contract.declared_columns.iter().any(|c| c.name == *name)
+                    || super::join_filter::may_have_undeclared_field(&db, &contract, name);
+                return match known {
+                    true => Ok(true),
+                    false => Err(RedDBError::Query(format!("unknown column '{name}'"))),
+                };
+            }
+            Expr::UnaryOp { operand, .. } => vec![operand],
+            Expr::Cast { inner, .. } => vec![inner],
+            Expr::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
+            Expr::Between {
+                target, low, high, ..
+            } => vec![target, low, high],
+            Expr::InList { target, .. } => vec![target],
+            Expr::FunctionCall { name, args, .. }
+                if !reddb_types::function_catalog::lookup(name).is_empty() =>
+            {
+                args.iter().collect()
+            }
+            Expr::Case {
+                branches, else_, ..
+            } => {
+                let mut chosen = else_.as_deref();
+                for (condition, value) in branches {
+                    if evaluate(condition)? == Some(Value::Boolean(true)) {
+                        chosen = Some(value);
+                        break;
+                    }
+                }
+                chosen.into_iter().collect()
+            }
+            _ => return Ok(false),
+        };
+        let mut found = false;
+        for operand in operands {
+            found |= match evaluate(operand)? {
+                Some(value) => value.is_null(),
+                None => self.has_null_operand(table, operand, evaluate)?,
+            };
+        }
+        Ok(found)
+    }
+
     fn materialize_update_assignments_for_entity(
         &self,
         query: &UpdateQuery,
@@ -4215,19 +4282,27 @@ impl RedDBRuntime {
                     query.table
                 )));
             };
-            let rhs = super::expr_eval::try_evaluate_runtime_expr_with_db(
-                Some(self.inner.db.snapshot().as_ref()),
-                &assignment.expr,
-                record,
-                Some(query.table.as_str()),
-                Some(query.table.as_str()),
-            )?
-            .ok_or_else(|| {
-                RedDBError::Query(format!(
-                    "failed to evaluate UPDATE expression for column '{}'",
-                    assignment.column
-                ))
-            })?;
+            let evaluate = |expr: &Expr| {
+                super::expr_eval::try_evaluate_runtime_expr_with_db(
+                    Some(self.inner.db.snapshot().as_ref()),
+                    expr,
+                    record,
+                    Some(query.table.as_str()),
+                    Some(query.table.as_str()),
+                )
+            };
+            let rhs = match evaluate(&assignment.expr)? {
+                Some(value) => value,
+                None if self.has_null_operand(&query.table, &assignment.expr, &evaluate)? => {
+                    Value::Null
+                }
+                None => {
+                    return Err(RedDBError::Query(format!(
+                        "failed to evaluate UPDATE expression for column '{}'",
+                        assignment.column
+                    )))
+                }
+            };
             let value = if let Some(op) = assignment.compound_op {
                 evaluate_compound_update_assignment(&assignment.column, record, op, rhs)?
             } else {

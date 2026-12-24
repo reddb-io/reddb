@@ -344,6 +344,7 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
     }
     Ok(match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(op, a, b),
+        BinOp::Concat if a.is_null() || b.is_null() => Some(Value::Null),
         BinOp::Concat => Some(Value::text(format!("{}{}", a.plain_text(), b.plain_text()))),
         _ => None,
     })
@@ -450,6 +451,7 @@ fn value_as_number(v: &Value) -> Option<(f64, bool)> {
 fn runtime_cast(src: &Value, target: reddb_types::DataType) -> Value {
     use reddb_types::types::DataType as DT;
     match (src, target) {
+        (Value::Null, _) => Value::Null,
         (Value::Json(_), DT::Json) => src.clone(),
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
