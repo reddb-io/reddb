@@ -6129,6 +6129,118 @@ mod redwire_wait_async_tests {
         }
     }
 
+    /// A group continues after the last position that it has finished, also when
+    /// those messages are gone.
+    #[test]
+    fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut wrong = Vec::new();
+        for (at, (create, remove, restart)) in [
+            ("CREATE QUEUE q FANOUT", "", false),
+            ("CREATE QUEUE q FANOUT", "", true),
+            ("CREATE QUEUE q FANOUT", "QUEUE POP q COUNT 3", false),
+            ("CREATE QUEUE q FANOUT", "QUEUE POP q COUNT 3", true),
+            ("CREATE QUEUE q FANOUT", "QUEUE PURGE q", true),
+            ("CREATE QUEUE q FANOUT WITH TTL 1 s", "", false),
+            ("CREATE QUEUE q FANOUT WITH TTL 1 s", "", true),
+            ("CREATE QUEUE q FANOUT", "again", false),
+            ("CREATE QUEUE q FANOUT", "again", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case = format!("{create}, then '{remove}', restart: {restart}");
+            let path = directory.path().join(format!("{at}.rdb"));
+            let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            let mut rt = open();
+            let run = |rt: &RedDBRuntime, sql: &str| {
+                rt.execute_query(sql)
+                    .map_err(|error| format!("{sql}: {error}"))
+            };
+            let mut trial = || -> Result<usize, String> {
+                run(&rt, create)?;
+                run(&rt, "QUEUE GROUP CREATE q g")?;
+                for text in ["one", "two", "three"] {
+                    run(&rt, &format!("QUEUE PUSH q '{text}'"))?;
+                }
+                let read = run(&rt, "QUEUE READ q GROUP g CONSUMER c COUNT 10")?;
+                if read.result.records.len() != 3 {
+                    return Err(format!("read {}", read.result.records.len()));
+                }
+                for record in &read.result.records {
+                    let Some(Value::Text(id)) = record.get("delivery_id") else {
+                        return Err(format!("{record:?}"));
+                    };
+                    run(&rt, &format!("QUEUE ACK q WITH delivery_id = '{id}'"))?;
+                }
+                if create.contains("TTL") {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    rt.checkpoint().map_err(|error| error.to_string())?;
+                    eprintln!("{case}: left {:?}", rt.db().store().get_collection("q").map(|q| q.count()));
+                } else if remove == "again" {
+                    run(&rt, "DROP QUEUE q")?;
+                    run(&rt, create)?;
+                    run(&rt, "QUEUE GROUP CREATE q g")?;
+                } else if !remove.is_empty() {
+                    run(&rt, remove)?;
+                }
+                if restart {
+                    drop(std::mem::replace(&mut rt, RedDBRuntime::in_memory().unwrap()));
+                    rt = open();
+                } else {
+                    // What another command does at any time.
+                    rt.queue_hot_index().invalidate_messages("q");
+                }
+                run(&rt, "QUEUE PUSH q 'new'")?;
+                let read = run(&rt, "QUEUE READ q GROUP g CONSUMER c COUNT 10")?;
+                Ok(read.result.records.len())
+            };
+            match trial() {
+                Ok(1) => {}
+                other => wrong.push(format!("{case}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_group_gets_a_message_that_a_transaction_pushed() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let mut wrong = Vec::new();
+        for acknowledge in [false, true] {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                let result = rt.execute_query(sql);
+                clear_current_connection_id();
+                result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+            };
+            run(1, "CREATE QUEUE q FANOUT");
+            run(1, "QUEUE GROUP CREATE q g");
+            run(1, "BEGIN");
+            run(1, "QUEUE PUSH q 'in the transaction'");
+            for text in ["one", "two", "three"] {
+                run(2, &format!("QUEUE PUSH q '{text}'"));
+            }
+            let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+            assert_eq!(read.result.records.len(), 3);
+            if acknowledge {
+                for record in &read.result.records {
+                    let Some(Value::Text(id)) = record.get("delivery_id") else {
+                        panic!("delivery: {record:?}")
+                    };
+                    run(2, &format!("QUEUE ACK q WITH delivery_id = '{id}'"));
+                }
+            }
+            run(1, "COMMIT");
+            let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+            if read.result.records.len() != 1 {
+                wrong.push(format!("acknowledged: {acknowledge}, got {:?}", read.result.records));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn pending_counts_by_group_tracks_live_read_and_ack_lifecycle() {
         let rt = runtime_with_queue("metrics_live_q");
