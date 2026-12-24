@@ -43,6 +43,22 @@ INSERT INTO users (name, email, age) VALUES
   ($4, $5, $6)
 ```
 
+**With parameters, send about 100 rows in one `INSERT`.** A statement with too many rows is refused
+with `parser token limit exceeded`, and stores nothing. Split it into several. The limit depends on
+the number of columns:
+
+| Columns | Rows that fit, with parameters |
+|--:|--:|
+| 2 | 1,023 |
+| 5 | 481 |
+| 10 | 253 |
+| 20 | 131 |
+| 50 | 53 |
+
+The same limit applies to an `INSERT` with `RETURNING` or `ON CONFLICT`, and between `BEGIN` and
+`COMMIT`. For more rows at once, use [bulk insert](#bulk-insert). For vectors, see
+[Insert vectors in batches](../data-models/vectors.md#insert-vectors-in-batches).
+
 ### Get or Create a Row
 
 Use a primary key or unique constraint to return either the inserted row or the
@@ -182,7 +198,8 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
 
 ### Large imports
 
-- **Keep each `INSERT` at 10,000 rows or fewer.** Do the same for each bulk request.
+- **Keep each bulk request at 10,000 rows or fewer.** An `INSERT` can also have 10,000 rows if
+  its values are written in the statement. With parameters, [far fewer fit](#multiple-rows).
 - **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
   the server may stop saving in the background: memory, log and files grow, and the start after
   a crash takes long. Do this while no other client updates data.

@@ -154,7 +154,8 @@ a transaction for every request.
 
 We used the default durability, so each answer came after the write to disk.
 
-For a large import, [use at most 10,000 rows per `INSERT`](./insert.md#large-imports).
+With parameters, [send about 100 rows per `INSERT`](./insert.md#multiple-rows): a longer statement
+can be refused. For a large import, [use at most 10,000 rows per request](./insert.md#large-imports).
 
 **A `UNIQUE` column other than the primary key needs a `HASH` index.** Otherwise, inserts into a
 large table [get slow](../reference/limitations.md#known-issues):
