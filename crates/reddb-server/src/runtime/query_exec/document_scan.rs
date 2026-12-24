@@ -1865,8 +1865,21 @@ fn execute_borrowed_document_select_core(
     // Full-entity fallback for rows with extra envelope fields, plain JSON bodies, etc.
     // Returns `Ok(Some(rec))` on match, `Ok(None)` on filter miss, `Err(None)` to bail,
     // or `Err(Some(err))` on runtime error.
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let eval_entity_fallback =
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
+            let prepared = stored.read(entity);
+            let entity = prepared.as_ref();
+            if matches!(prepared, std::borrow::Cow::Owned(_)) {
+                // Its body was JSON text. Now it reads like any other document.
+                match borrow_resident_document_envelope(entity) {
+                    ResidentDocBorrow::Document(doc) => {
+                        return eval_borrowed_select(&doc).map_err(|()| None);
+                    }
+                    ResidentDocBorrow::ModerationHidden => return Ok(None),
+                    ResidentDocBorrow::NeedFullDecode => {}
+                }
+            }
             let Some(record) = runtime_table_record_from_entity_ref(entity) else {
                 return Ok(None);
             };
@@ -2833,9 +2846,20 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         Ok(true)
     };
 
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
                                    entity: &UnifiedEntity|
      -> Result<bool, Option<RedDBError>> {
+        let prepared = stored.read(entity);
+        let entity = prepared.as_ref();
+        if matches!(prepared, std::borrow::Cow::Owned(_)) {
+            // Its body was JSON text. Now it reads like any other document.
+            match borrow_resident_document_envelope(entity) {
+                ResidentDocBorrow::Document(doc) => return process_borrowed_doc(acc, &doc),
+                ResidentDocBorrow::ModerationHidden => return Ok(true),
+                ResidentDocBorrow::NeedFullDecode => {}
+            }
+        }
         let Some(record) = runtime_table_record_from_entity_ref(entity) else {
             return Ok(true);
         };
@@ -3418,6 +3442,42 @@ mod tests {
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
         (dir, runtime)
+    }
+
+    #[test]
+    fn b159_plain_document_projection_respects_contract_and_body_precedence() {
+        let (_dir, rt) = make_resident_runtime();
+        rt.execute_query("CREATE DOCUMENT declared_docs").unwrap();
+        let db = rt.db();
+        db.store().create_collection("untyped_rows").unwrap();
+        for table in ["declared_docs", "untyped_rows"] {
+            let body = br#"{"score":42,"profile":{"name":"alice"}}"#.to_vec();
+            insert_raw_document_entity(
+                &rt,
+                table,
+                87,
+                StdHashMap::from([
+                    ("body".to_string(), Value::Json(body.clone())),
+                    ("score".to_string(), Value::Integer(1)),
+                ]),
+            );
+            let manager = db.store().get_collection(table).unwrap();
+            let entity = manager.get(EntityId::new(87)).unwrap();
+            let prepared = crate::runtime::record_search::StoredRows::of(&db, table).read(&entity);
+            let record = runtime_table_record_from_entity_ref(&prepared).unwrap();
+            if table == "declared_docs" {
+                assert_eq!(record.get("score"), Some(&Value::Integer(42)));
+                assert!(matches!(record.get("profile"), Some(Value::Json(_))));
+            } else {
+                assert!(matches!(prepared, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(record.get("score"), Some(&Value::Integer(1)));
+                assert!(record.get("profile").is_none());
+            }
+            assert_eq!(
+                entity.data.as_row().unwrap().get_field("body"),
+                Some(&Value::Json(body))
+            );
+        }
     }
 
     fn insert_raw_document_entity(
