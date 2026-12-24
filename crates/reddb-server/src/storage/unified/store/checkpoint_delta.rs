@@ -3277,45 +3277,19 @@ impl UnifiedStore {
         let root_before = tree.root_page_id();
         let protected = self.ownership_active_epoch.load(Ordering::Acquire) != 0;
         let tree = Arc::clone(tree);
-        let mut apply_inline_skipped_bytes = 0_usize;
-        let apply = |items: &[(Vec<u8>, Vec<u8>)], items_bytes: usize| -> Result<(), StoreError> {
-            // `try_upsert_inline_without_splits` clones every key/value and
-            // runs a full root-to-leaf descent per row before failing if ANY
-            // leaf would split. A multi-page pure-insert batch (`>= PAGE_SIZE`)
-            // cannot fit without splitting, so jump straight to
-            // `bulk_insert_sorted` instead of wasting thousands of descents.
-            let try_inline =
-                protected && (!inserts_only || items_bytes < crate::storage::engine::PAGE_SIZE);
-            if try_inline
-                && tree
-                    .try_upsert_inline_without_splits(items)
-                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
-            {
-                #[cfg(test)]
-                if std::env::var_os("REDDB_TEST_EXIT_AFTER_INLINE_SPARSE_WRITE").is_some() {
-                    self.pager
-                        .as_ref()
-                        .expect("paged checkpoint")
-                        .sync()
-                        .map_err(|error| {
-                            StoreError::Io(std::io::Error::other(error.to_string()))
-                        })?;
-                    std::process::exit(190);
-                }
+        let apply = |items: &[(Vec<u8>, Vec<u8>)]| -> Result<(), StoreError> {
+            // The ownership epoch records each old page before its first
+            // overwrite. Recovery restores those images before reading
+            // roots, then releases new pages and replays committed rows.
+            // The sorted probe proved these distinct keys absent. Bulk
+            // insertion encodes overflow chains once and shares a leaf
+            // descent instead of retrying each spill as a single upsert.
+            if protected && inserts_only && items.len() > 1 {
+                tree.bulk_insert_sorted(items)
             } else {
-                // The ownership epoch records each old page before its first
-                // overwrite. Recovery restores those images before reading
-                // roots, then releases new pages and replays committed rows.
-                // The sorted probe proved these distinct keys absent. Bulk
-                // insertion encodes overflow chains once and shares a leaf
-                // descent instead of retrying each spill as a single upsert.
-                if protected && inserts_only && items.len() > 1 {
-                    tree.bulk_insert_sorted(items)
-                } else {
-                    tree.upsert_batch_sorted(items)
-                }
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+                tree.upsert_batch_sorted(items)
             }
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             #[cfg(debug_assertions)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH").is_some() {
                 self.pager
@@ -3328,13 +3302,12 @@ impl UnifiedStore {
             Ok(())
         };
         #[cfg(test)]
-        let apply = |items: &[(Vec<u8>, Vec<u8>)], items_bytes: usize| {
+        let apply = |items: &[(Vec<u8>, Vec<u8>)]| {
             BATCH_PAGE_READS.with(|reads| {
                 let Some(before) = reads.get() else {
-                    return apply(items, items_bytes);
+                    return apply(items);
                 };
-                let (result, work) =
-                    reddb_engine::storage::scan_metrics::capture(|| apply(items, items_bytes));
+                let (result, work) = reddb_engine::storage::scan_metrics::capture(|| apply(items));
                 reads.set(Some(before + work.logical_page_reads));
                 result
             })
@@ -3411,8 +3384,7 @@ impl UnifiedStore {
             } = source
             {
                 if !batch.is_empty() {
-                    apply_inline_skipped_bytes += batch_bytes;
-                    apply(&batch, batch_bytes)?;
+                    apply(&batch)?;
                     batch.clear();
                     batch_bytes = 0;
                 }
@@ -3465,8 +3437,7 @@ impl UnifiedStore {
                 && (batch_bytes.saturating_add(bytes) > batch_bytes_cap
                     || batch.len() >= batch_rows_cap)
             {
-                apply_inline_skipped_bytes += batch_bytes;
-                apply(&batch, batch_bytes)?;
+                apply(&batch)?;
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -3481,10 +3452,8 @@ impl UnifiedStore {
             )?;
         }
         if !batch.is_empty() {
-            apply_inline_skipped_bytes += batch_bytes;
-            apply(&batch, batch_bytes)?;
+            apply(&batch)?;
         }
-        let _ = apply_inline_skipped_bytes;
         drop(wal_reader);
         drop(retained);
         #[cfg(debug_assertions)]
