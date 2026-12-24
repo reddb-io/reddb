@@ -741,6 +741,35 @@ fn disjoint_all_equal_cannot_bypass_the_posting_limit() {
     assert_disjoint(&trace, &[]);
 }
 
+/// Nothing matches, so every part of the index would be read in vain. The read
+/// from the end stops after one row in 32, 64 rows or 1,034 rows, and the usual
+/// plan answers.
+#[test]
+fn a_reverse_page_without_a_match_stops_at_its_limit() {
+    let parts: [(i64, &[usize]); 4] = [
+        (512, &[18]),
+        (4_096, &[18, 74]),
+        (20_000, &[18, 74, 522]),
+        (36_000, &[18, 74, 522, 1_034]),
+    ];
+    for (rows, spent) in parts {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture(&dir, rows, |id| id);
+        let cursor = format!("at < {} AND kind = 5", rows - 100);
+        for condition in ["kind = 5", &cursor] {
+            let sql = format!("SELECT id, at FROM t WHERE {condition} ORDER BY at DESC LIMIT 10");
+            start(Trace::default());
+            let (page, used) = same(&db, &sql, &format!("{rows} rows"));
+            let trace = finish();
+            assert!(page.is_empty() && !used, "{rows} rows: {sql}");
+            assert_disjoint(&trace, spent);
+            assert_eq!(trace.hits, vec![0; spent.len()], "{rows} rows: {sql}");
+            let read: usize = trace.batches.iter().map(Vec::len).sum();
+            assert_eq!(Some(&read), spent.last(), "{rows} rows: {sql}");
+        }
+    }
+}
+
 #[test]
 fn disjoint_full_overlay_tie_and_cumulative_fallback() {
     let dir = tempfile::tempdir().unwrap();
