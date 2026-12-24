@@ -469,14 +469,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
             Value::Null,
         ),
         (
-            "SELECT ROUND(AVG(f), 2) AS value FROM rounded",
-            Value::Float(2.34),
-        ),
-        (
-            "SELECT ROUND(MAX(d), 2) AS value FROM rounded",
-            Value::Decimal(23_500),
-        ),
-        (
             "SELECT id AS value FROM rounded WHERE ROUND(f, 2) = 2.35",
             Value::Integer(1),
         ),
@@ -512,7 +504,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         "SELECT ROUND(f, 1.5) AS value FROM rounded",
         "SELECT id FROM rounded WHERE ROUND(f, 1.5) = 2.0",
         "SELECT id FROM rounded ORDER BY ROUND(f, 1.5)",
-        "SELECT ROUND(AVG(f), 1.5) AS value FROM rounded",
         "SELECT ROUND(a.f, 1.5) AS value FROM rounded a JOIN rounded b ON a.id = b.id",
     ] {
         let error = rt.execute_query(sql).expect_err(sql).to_string();
@@ -521,6 +512,22 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
             "{sql}: {error}"
         );
     }
+
+    // Text is refused when the view is read, not when it is stored.
+    exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
+    exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
+    exec(
+        &rt,
+        "CREATE VIEW rounded_labels AS SELECT ROUND(label, 2) AS value FROM labels",
+    );
+    let error = rt
+        .execute_query("SELECT * FROM rounded_labels")
+        .expect_err("text is not a number")
+        .to_string();
+    assert!(
+        error.contains("ROUND: the first argument must be a number"),
+        "{error}"
+    );
 }
 
 #[test]

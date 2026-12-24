@@ -1,7 +1,7 @@
 //! Native contract type resolution and stored-expression validation.
 use super::{CollectionContract, DeclaredColumnContract};
 use reddb_rql::analyzer::resolve_declared_data_type;
-use reddb_rql::expr_typing::type_expr;
+use reddb_rql::expr_typing::{type_expr, TypeError};
 use reddb_types::{DataType, SqlTypeName, TypeModifier};
 use std::collections::BTreeSet;
 
@@ -177,7 +177,20 @@ fn data_type_name(data_type: DataType) -> &'static str {
     }
 }
 
+/// Check the expressions of a new or changed table.
 pub fn validate_contract_expressions(contract: &CollectionContract) -> SchemaResult<()> {
+    validate_expressions(contract, true)
+}
+
+/// Check the expressions of a stored table. The version that stored it accepted
+/// their types, and the type of a function may differ between versions. That
+/// must not keep the database from opening: an unusable expression fails when it
+/// is evaluated.
+pub(super) fn validate_stored_expressions(contract: &CollectionContract) -> SchemaResult<()> {
+    validate_expressions(contract, false)
+}
+
+fn validate_expressions(contract: &CollectionContract, check_types: bool) -> SchemaResult<()> {
     let columns = resolved_contract_columns(contract)?;
     let scope = |table: &str, name: &str| {
         if !table.is_empty() {
@@ -210,9 +223,14 @@ pub fn validate_contract_expressions(contract: &CollectionContract) -> SchemaRes
             let Some(expression) = expression else {
                 continue;
             };
-            let typed = type_expr(expression.expression(), &scope)
-                .map_err(|error| expression_error(&column.name, error))?;
-            if check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable) {
+            let typed = match type_expr(expression.expression(), &scope) {
+                Ok(typed) => typed,
+                Err(error) if check_types || matches!(error, TypeError::UnknownColumn { .. }) => {
+                    return Err(expression_error(&column.name, error));
+                }
+                Err(_) => continue,
+            };
+            if check_types && check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable) {
                 return Err(expression_error(&column.name, "CHECK must produce BOOLEAN"));
             }
         }

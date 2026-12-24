@@ -1,7 +1,7 @@
 //! `ROUND(value, places)`, and `ROUND`, `FLOOR` and `CEIL` of a `DECIMAL`.
 //!
 //! The typed evaluator and both older dispatchers call this module, so a
-//! projection, `WHERE`, `ORDER BY` and an aggregate give the same result.
+//! projection, `WHERE`, `ORDER BY` and a join give the same result.
 //! Halves round away from zero. `DECIMAL` and whole numbers stay exact. A
 //! `FLOAT` rounds the decimal number it is shown as: `ROUND(1.005, 2)` is
 //! 1.01, although the stored binary number is slightly less than 1.005.
