@@ -107,28 +107,28 @@ impl<'a> SortedRows<'a> {
         }
     }
 
-    fn keys(&self, record: &UnifiedRecord) -> Vec<Option<Value>> {
+    fn keys(&self, record: &UnifiedRecord) -> RedDBResult<Vec<Option<Value>>> {
         let (left_name, left_alias, right_name, right_alias) =
             runtime_join_table_context(self.query);
         self.query
             .order_by
             .iter()
             .map(|clause| match &clause.expr {
-                Some(expr) => crate::runtime::expr_eval::evaluate_runtime_expr_with_db(
+                Some(expr) => crate::runtime::expr_eval::try_evaluate_runtime_expr_with_db(
                     Some(self.db),
                     expr,
                     record,
                     left_name,
                     left_alias,
                 ),
-                None => resolve_runtime_join_field(
+                None => Ok(resolve_runtime_join_field(
                     record,
                     &clause.field,
                     left_name,
                     left_alias,
                     right_name,
                     right_alias,
-                ),
+                )),
             })
             .collect()
     }
@@ -183,7 +183,7 @@ impl JoinOutput for SortedRows<'_> {
             return Ok(());
         }
         let row = SortedRow {
-            keys: self.keys(&record),
+            keys: self.keys(&record)?,
             identity: OnceCell::new(),
             position: self.next_position,
             record,
