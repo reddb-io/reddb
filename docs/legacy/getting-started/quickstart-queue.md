@@ -62,7 +62,7 @@ wait, invokes the handler, ACKs success, and NACKs failure. JavaScript example:
 
 ```javascript
 const worker = db.queue('tasks').consumer({
-  consumer: 'worker-1',
+  consumer: 'worker_1',
   group: 'workers',
   waitMs: 30_000,
   retryDelay: '5s',
@@ -70,6 +70,10 @@ const worker = db.queue('tasks').consumer({
   leaseHeartbeatMs: 10_000,
   async handleMessage(message, { signal }) {
     await processJob(message.payload, { signal })
+  },
+  // Without this function, the first failed job stops the worker.
+  onError(error, message) {
+    console.error('job failed', message?.payload, error.message)
   },
 })
 
@@ -86,6 +90,9 @@ is sequential by default and only reads the next delivery after ACK/NACK. Run
 one worker on a dedicated connection in each pod; two pods already give two
 independent consumers. Handlers must be idempotent because delivery is at
 least once.
+
+A complete example with retries is in
+[Use a RedDB Server from JavaScript](/guides/javascript-server.md#process-jobs).
 
 ## Where to go next
 
