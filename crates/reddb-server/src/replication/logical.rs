@@ -2626,6 +2626,165 @@ mod tests {
         assert_eq!(applier.last_applied_lsn(), 2);
     }
 
+    // Different physical versions of one logical row. The SQL value identifies
+    // the version, so even a singleton result can be checked for staleness.
+    fn user_version(db: &RedDB, id: u64, operation: ChangeOperation) -> ChangeRecord {
+        let mut entity = table_row_entity(id);
+        entity.set_logical_id(EntityId::new(1));
+        change_record_from_entity(
+            id,
+            100 + id,
+            operation,
+            "users",
+            "row",
+            &entity,
+            db.store().format_version(),
+            None,
+        )
+    }
+
+    fn assert_user_version(runtime: &crate::RedDBRuntime, expected: u64) {
+        let rows = runtime
+            .execute_query("SELECT id FROM users")
+            .expect("read users")
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::UnsignedInteger(expected)));
+    }
+
+    #[test]
+    fn replica_row_update_rolls_back_on_wal_failure_and_survives_retry_and_restart() {
+        let dir = tempfile::tempdir().expect("directory");
+        let open = |dir: &std::path::Path| {
+            crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(dir.join("replica.rdb"))
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_auto_checkpoint(0),
+            )
+            .expect("open")
+        };
+        let replica = open(dir.path());
+        replica
+            .execute_query("CREATE TABLE users (id INT)")
+            .expect("table");
+        let db = replica.db();
+        let applier = LogicalChangeApplier::new(0);
+        let seed = user_version(&db, 1, ChangeOperation::Insert);
+        applier.apply(&db, &seed, ApplyMode::Replica).expect("seed");
+        replica.checkpoint().expect("seed checkpoint");
+        let update = user_version(&db, 2, ChangeOperation::Update);
+        db.store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        let error = applier
+            .apply(&db, &update, ApplyMode::Replica)
+            .expect_err("WAL failure");
+        assert!(
+            error
+                .to_string()
+                .contains("injected deferred WAL append failure"),
+            "{error}"
+        );
+        assert_eq!(applier.last_applied_lsn(), 1);
+        assert_user_version(&replica, 1);
+        let failed = tempfile::tempdir().expect("copy after failure");
+        copy_files(dir.path(), failed.path());
+        assert_user_version(&open(failed.path()), 1);
+
+        applier
+            .apply(&db, &update, ApplyMode::Replica)
+            .expect("retry");
+        assert_eq!(applier.last_applied_lsn(), 2);
+        assert_user_version(&replica, 2);
+        let logged = tempfile::tempdir().expect("copy before checkpoint");
+        copy_files(dir.path(), logged.path());
+        assert_user_version(&open(logged.path()), 2);
+        replica.checkpoint().expect("checkpoint retry");
+        drop(db);
+        drop(replica);
+        assert_user_version(&open(dir.path()), 2);
+    }
+
+    #[test]
+    fn replica_row_update_keeps_snapshot_and_transaction_boundaries_in_a_batch() {
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+        replica
+            .execute_query("CREATE TABLE users (id INT)")
+            .expect("table");
+        let db = replica.db();
+        let applier = LogicalChangeApplier::new(0);
+        let seed = user_version(&db, 1, ChangeOperation::Insert);
+        applier.apply(&db, &seed, ApplyMode::Replica).expect("seed");
+        let update = |id| user_version(&db, id, ChangeOperation::Update);
+        let batch = [
+            update(2),
+            user_version(&db, 3, ChangeOperation::Insert),
+            ChangeRecord::for_transaction(4, 1, vec![update(4), update(5)]),
+        ];
+        let manager = replica.snapshot_manager();
+        let versions = || {
+            (1..=5)
+                .map(|id| {
+                    let row = db.store().get("users", EntityId::new(id)).expect("version");
+                    (row.xmin, row.xmax)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut rejected = false;
+        let mut reject = |_: DeferredStoreWalActions| {
+            rejected = true;
+            Err(RedDBError::Internal("injected progress error".into()))
+        };
+        assert!(applier
+            .apply_replica_batch_with_progress(&db, &batch, None, Some(&mut reject))
+            .is_err());
+        assert!(rejected);
+        assert_eq!(applier.last_applied_lsn(), 1);
+        for &(xmin, _) in &versions()[1..] {
+            assert!(manager.is_aborted(xmin));
+        }
+        assert_user_version(&replica, 1);
+
+        let mut during = None;
+        let mut publish = |actions: DeferredStoreWalActions| {
+            during = Some(manager.fresh_read_snapshot());
+            db.store()
+                .append_deferred_store_wal_actions(actions)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let applied = applier
+            .apply_replica_batch_with_progress(&db, &batch, None, Some(&mut publish))
+            .expect("retry");
+        assert_eq!(applied, batch.len());
+        assert_eq!(applier.last_applied_lsn(), 4);
+        let rows = versions();
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[0].1, pair[1].0,
+                "predecessor and successor share a writer"
+            );
+        }
+        assert_ne!(rows[1].0, rows[2].0);
+        assert_ne!(rows[2].0, rows[3].0);
+        assert_eq!(
+            rows[3].0, rows[4].0,
+            "one writer for the explicit transaction"
+        );
+        let during = during.expect("snapshot at publication");
+        let after = manager.fresh_read_snapshot();
+        for (i, &(xmin, xmax)) in rows.iter().enumerate() {
+            assert_eq!(
+                during.sees(xmin, xmax),
+                i == 0,
+                "version {i} at publication"
+            );
+            assert_eq!(after.sees(xmin, xmax), i == 4, "version {i} after commit");
+        }
+        assert_user_version(&replica, 5);
+    }
+
     /// B-749: every update read the whole table for the version before it.
     #[test]
     fn updates_do_not_read_the_whole_table_for_each_row() {
