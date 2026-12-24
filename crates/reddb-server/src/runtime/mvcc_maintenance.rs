@@ -21,6 +21,8 @@ pub(super) struct MvccMaintenance {
     /// Collections whose last pass found nothing. Without this the passes went
     /// on in a circle, and read every row again and again (B-800).
     clean: HashMap<String, CleanPass>,
+    /// How long the last tick held the publication fence.
+    held: Duration,
     #[cfg(test)]
     positions_read: std::collections::BTreeMap<String, usize>,
 }
@@ -79,20 +81,28 @@ impl RedDBRuntime {
         };
         // A tick shorter than this found next to nothing to read or remove.
         let pause_after = limits.time / 2;
+        let burst_wall = if busy {
+            BUSY_BURST_WALL
+        } else {
+            MAX_BURST_WALL
+        };
         let tick = || {
             let started = Instant::now();
             // Not held during the pause: statements under memory pressure
             // share the cursor.
             let mut state = self.inner.mvcc_maintenance.try_lock()?;
             let reclaimed = self.reclaim_history_tick_count(&mut state, limits)?;
+            let held = state.held;
             let did = if reclaimed >= limits.rows / 2 {
                 Did::AllItCould
-            } else if started.elapsed() >= pause_after || (busy && reclaimed > 0) {
+            } else if held >= pause_after || (busy && reclaimed > 0) {
                 Did::Work
+            } else if held.is_zero() && started.elapsed() >= pause_after {
+                Did::GaveUp
             } else {
                 Did::Nothing
             };
-            Some((reclaimed, did))
+            Some((reclaimed, did, held))
         };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
@@ -102,16 +112,17 @@ impl RedDBRuntime {
             let done = if busy {
                 self.inner.busy_slot.run(|| {
                     let done = tick();
-                    (done, done.map_or(Did::Nothing, |(_, did)| did))
+                    let (_, did, held) = done.unwrap_or((0, Did::Nothing, Duration::ZERO));
+                    (done, did, held)
                 })
             } else {
                 tick()
             };
-            let Some((reclaimed, did)) = done else {
+            let Some((reclaimed, did, _)) = done else {
                 break;
             };
-            let worked = did != Did::Nothing;
-            let behind = busy && did == Did::AllItCould && started.elapsed() < BUSY_BURST_WALL;
+            let worked = matches!(did, Did::Work | Did::AllItCould);
+            let behind = busy && did == Did::AllItCould;
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
             if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
@@ -124,7 +135,7 @@ impl RedDBRuntime {
                     break;
                 }
             }
-            if (!busy && started.elapsed() >= MAX_BURST_WALL)
+            if started.elapsed() >= burst_wall
                 || self.hardware_governor().should_shed_background() != busy
             {
                 break;
@@ -271,6 +282,7 @@ impl RedDBRuntime {
         state: &mut MvccMaintenance,
         limits: ReclaimSlices,
     ) -> Option<usize> {
+        state.held = Duration::ZERO;
         if !self.may_reclaim_history() {
             state.current = None;
             return None;
@@ -348,6 +360,7 @@ impl RedDBRuntime {
             reclaim_budget,
             limits,
         );
+        state.held = std::mem::take(&mut cursor.held);
         #[cfg(test)]
         {
             let positions = std::mem::take(&mut cursor.positions);

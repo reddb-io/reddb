@@ -11,6 +11,8 @@ pub(super) enum Did {
     Work,
     /// It did as much as a slice can, and more is waiting.
     AllItCould,
+    /// It gave up its wait for a lock that a statement or a checkpoint held.
+    GaveUp,
 }
 
 /// The removal of dead versions and of expired rows both hold statements back
@@ -38,8 +40,11 @@ impl BusySlot {
     const HURRIED_PAUSE_PER_WORK: u32 = 4;
     const HURRY_MAX: u32 = 5;
 
-    /// Wait for the turn and do one slice.
-    pub(super) fn run<T>(&self, slice: impl FnOnce() -> (T, Did)) -> T {
+    /// Wait for the turn and do one slice. It says how long it held statements
+    /// back: the pause is for them, and its own wait for a lock costs them
+    /// nothing. With that wait in the pause, the busier the statements were,
+    /// the less was removed.
+    pub(super) fn run<T>(&self, slice: impl FnOnce() -> (T, Did, Duration)) -> T {
         let mut state = self.state.lock();
         if let Some(wait) = state
             .next
@@ -47,15 +52,15 @@ impl BusySlot {
         {
             std::thread::sleep(wait);
         }
-        let started = Instant::now();
-        let (result, did) = slice();
+        let (result, did, held) = slice();
         // One worker that is behind outweighs one that is not.
         state.hurry = match did {
             Did::AllItCould => (state.hurry + 2).min(Self::HURRY_MAX),
             Did::Work | Did::Nothing => state.hurry.saturating_sub(1),
+            Did::GaveUp => state.hurry,
         };
-        if did != Did::Nothing {
-            state.next = Some(Instant::now() + Self::pause(started.elapsed(), state.hurry));
+        if matches!(did, Did::Work | Did::AllItCould) {
+            state.next = Some(Instant::now() + Self::pause(held, state.hurry));
         }
         result
     }
@@ -82,8 +87,9 @@ mod tests {
                         slot.run(|| {
                             let started = Instant::now();
                             std::thread::sleep(work);
-                            slices.lock().push((started, started.elapsed()));
-                            ((), Did::Work)
+                            let took = started.elapsed();
+                            slices.lock().push((started, took));
+                            ((), Did::Work, took)
                         });
                     }
                 });
@@ -105,19 +111,32 @@ mod tests {
     fn a_slice_without_work_needs_no_pause() {
         let slot = BusySlot::default();
         for turn in 0..1000 {
-            assert_eq!(slot.run(|| (turn, Did::Nothing)), turn);
+            assert_eq!(slot.run(|| (turn, Did::Nothing, Duration::ZERO)), turn);
         }
         assert!(slot.state.lock().next.is_none());
+    }
+
+    #[test]
+    fn a_wait_for_a_lock_makes_no_pause_longer() {
+        let slot = BusySlot::default();
+        let wait = Duration::from_millis(20);
+        slot.run(|| (std::thread::sleep(wait), Did::GaveUp, Duration::ZERO));
+        assert!(slot.state.lock().next.is_none());
+        slot.run(|| (std::thread::sleep(wait), Did::Work, Duration::ZERO));
+        let next = slot.state.lock().next.expect("a pause");
+        assert!(next <= Instant::now() + BusySlot::PAUSE);
     }
 
     #[test]
     fn the_pause_gets_shorter_while_more_work_waits() {
         let slot = BusySlot::default();
         let hurry = |did| {
-            slot.run(|| ((), did));
+            slot.run(|| ((), did, Duration::ZERO));
             slot.state.lock().hurry
         };
         assert_eq!([Did::AllItCould; 4].map(hurry), [2, 4, 5, 5]);
+        // A lock that was not free says nothing about the work that waits.
+        assert_eq!([Did::GaveUp; 3].map(hurry), [5; 3]);
         // The other worker has nothing left to do.
         assert_eq!([Did::Work, Did::AllItCould].map(hurry), [4, 5]);
         assert_eq!([Did::Work; 6].map(hurry), [4, 3, 2, 1, 0, 0]);

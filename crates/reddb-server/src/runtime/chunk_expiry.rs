@@ -412,9 +412,11 @@ impl RedDBRuntime {
             let table = &due[next];
             let state = expiry.tables.entry(table.spec.name.clone()).or_default();
             let more = self.inner.busy_slot.run(|| {
+                let started = Instant::now();
                 let more =
                     self.expire_chunks_for(&db, table, now_ms, state, BUSY_BATCH, BUSY_SLICE);
-                (more, if more { Did::AllItCould } else { Did::Work })
+                let did = if more { Did::AllItCould } else { Did::Work };
+                (more, did, started.elapsed())
             });
             if more {
                 expiry.next = next + 1;

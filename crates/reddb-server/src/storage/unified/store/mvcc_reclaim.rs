@@ -34,6 +34,8 @@ pub(crate) struct MvccReclaimCursor {
     unsettled: bool,
     /// The oldest end among the versions the pass had to keep for a reader.
     oldest_kept_end: Option<u64>,
+    /// How long the pass held the publication fence, without the wait for it.
+    pub(crate) held: std::time::Duration,
     #[cfg(test)]
     pub(crate) positions: usize,
 }
@@ -249,6 +251,7 @@ impl UnifiedStore {
             started_at,
             unsettled: false,
             oldest_kept_end: None,
+            held: std::time::Duration::ZERO,
             #[cfg(test)]
             positions: 0,
         })
@@ -753,6 +756,7 @@ impl UnifiedStore {
             // `vault_publication_lock`, hand ownership directly to it instead
             // of allowing the next slice's `try_lock` to barge ahead.
             publication.unlock_fair();
+            cursor.held += slice_started.elapsed();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
         }
@@ -1099,6 +1103,53 @@ mod tests {
             stop.store(true, Ordering::Release);
             assert_eq!(worked, 20, "a tick must take its turn instead of skipping");
         });
+    }
+
+    #[test]
+    fn the_wait_for_the_fence_is_no_time_that_held_it() {
+        let runtime = fixture();
+        for sql in [
+            "INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)",
+            "UPDATE reclaim_rows SET n = 1",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let store = runtime.db().store();
+        let mut cursor = store
+            .mvcc_reclaim_cursor("reclaim_rows".to_string())
+            .expect("open cursor");
+        let mut tick = || {
+            let started = std::time::Instant::now();
+            let reclaimed = store
+                .reclaim_mvcc_tick_with(
+                    &mut cursor,
+                    &runtime.snapshot_manager(),
+                    |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
+                    64,
+                    64,
+                    super::ReclaimSlices::BUSY,
+                )
+                .expect("tick");
+            (reclaimed, cursor.held, started.elapsed())
+        };
+        let locked = std::sync::Barrier::new(2);
+        let wait = std::time::Duration::from_millis(30);
+        std::thread::scope(|scope| {
+            // Longer than a tick waits: it gives up.
+            scope.spawn(|| {
+                let _fence = store.vault_publication_lock.lock();
+                locked.wait();
+                locked.wait();
+            });
+            locked.wait();
+            let (reclaimed, held, took) = tick();
+            locked.wait();
+            assert_eq!((reclaimed, held), (0, std::time::Duration::ZERO));
+            assert!(took >= wait, "{took:?}");
+        });
+        let (reclaimed, held, took) = tick();
+        assert_eq!(reclaimed, 3);
+        assert!(!held.is_zero() && held <= took, "{held:?} of {took:?}");
     }
 
     #[test]
