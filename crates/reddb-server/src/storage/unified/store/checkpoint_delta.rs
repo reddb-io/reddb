@@ -2041,43 +2041,55 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                let mutations = self.checkpoint_mutations(&name, &manager);
-                // The fuller the list, the longer each statement waits, so
-                // that the checkpoint is done before anybody has to stop.
-                if mutations > OFF_LOCK_DELTA_TRIGGER_ROWS as u64 {
-                    const LONGEST: f64 = 0.1;
-                    let rows = self
-                        .checkpoint_row_bound(&name, &manager)
-                        .unwrap_or(DELTA_HANDOFF_HEADROOM_LIMIT);
-                    let room = DELTA_HANDOFF_HEADROOM_LIMIT - OFF_LOCK_DELTA_TRIGGER_ROWS;
-                    let full =
-                        rows.saturating_sub(OFF_LOCK_DELTA_TRIGGER_ROWS) as f64 / room as f64;
-                    if full > 0.0 && full < 1.0 {
-                        self.volume_deltas.wait_while_in_flight(
-                            &name,
-                            std::time::Duration::from_secs_f64(LONGEST * full * full),
-                        );
-                    }
-                }
-                if self.checkpoint_mutations(&name, &manager) >= DELTA_HANDOFF_HEADROOM_LIMIT as u64
-                    && (self
-                        .checkpoint_durable_rows
-                        .read()
-                        .references
-                        .memory_bytes()
-                        >= (self.row_references_limit() / 4) * 3
-                        || self
-                            .checkpoint_row_bound(&name, &manager)
-                            .is_none_or(|rows| rows >= DELTA_HANDOFF_HEADROOM_LIMIT))
-                {
-                    self.volume_deltas.wait_while_in_flight(&name, max_wait);
-                }
+                self.pace_writer(&name, &manager, max_wait);
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
             let drained = self.volume_deltas.try_drain_first_pub_staging();
             if drained > 0 {
                 self.first_publications.lock().telemetry.watermark_drains += drained;
+            }
+        }
+    }
+
+    /// Hold one statement back while a checkpoint takes the changed rows of its
+    /// table: longer the fuller their list is, so that the checkpoint is done
+    /// before anybody has to stop. With a full list, until there is room.
+    fn pace_writer(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        max_wait: std::time::Duration,
+    ) {
+        const LONGEST: std::time::Duration = std::time::Duration::from_millis(100);
+        const ROOM: usize = DELTA_HANDOFF_HEADROOM_LIMIT - OFF_LOCK_DELTA_TRIGGER_ROWS;
+        let started = std::time::Instant::now();
+        while self.volume_deltas.is_in_flight(name) {
+            let mutations = self.checkpoint_mutations(name, manager);
+            if mutations <= OFF_LOCK_DELTA_TRIGGER_ROWS as u64 {
+                return;
+            }
+            // Unknown, also when another thread holds the lock right now,
+            // counts as full. The next look tells.
+            let rows = self
+                .checkpoint_row_bound(name, manager)
+                .unwrap_or(DELTA_HANDOFF_HEADROOM_LIMIT)
+                .saturating_sub(OFF_LOCK_DELTA_TRIGGER_ROWS);
+            let references = || {
+                let rows = self.checkpoint_durable_rows.read();
+                rows.references.memory_bytes() >= (self.row_references_limit() / 4) * 3
+            };
+            let full =
+                rows >= ROOM || (mutations >= DELTA_HANDOFF_HEADROOM_LIMIT as u64 && references());
+            let share = if full { 1.0 } else { rows as f64 / ROOM as f64 };
+            if share == 0.0 {
+                return;
+            }
+            let left = max_wait.saturating_sub(started.elapsed());
+            self.volume_deltas
+                .wait_while_in_flight(name, LONGEST.mul_f64(share * share).min(left));
+            if !full || left <= LONGEST {
+                return;
             }
         }
     }
