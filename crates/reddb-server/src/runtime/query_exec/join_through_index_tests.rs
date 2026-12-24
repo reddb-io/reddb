@@ -86,6 +86,11 @@ fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>
 /// orders have no customer, and customers from 300 on have none.
 fn shop() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    fill(&runtime);
+    runtime
+}
+
+fn fill(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, region TEXT, note TEXT, big BIGINT)",
         "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, big BIGINT, code TEXT, total INT, note TEXT)",
@@ -94,10 +99,10 @@ fn shop() -> RedDBRuntime {
         "CREATE INDEX orders_big ON orders (big) USING BTREE",
         "CREATE INDEX orders_code ON orders (code) USING HASH",
     ] {
-        run(&runtime, sql);
+        run(runtime, sql);
     }
     insert(
-        &runtime,
+        runtime,
         "customers (id, name, region, note, big)",
         (0..2_500).map(|id| {
             let big = match id % 9 {
@@ -114,11 +119,11 @@ fn shop() -> RedDBRuntime {
     );
     // A row without a value for `note`.
     run(
-        &runtime,
+        runtime,
         "INSERT INTO customers (id, name, region) VALUES (9000, 'n42', 'r3')",
     );
     insert(
-        &runtime,
+        runtime,
         "orders (id, customer, big, code, total, note)",
         (0..6_000).map(|id| {
             let mixed = (id * 7_919) % 6_000;
@@ -137,11 +142,10 @@ fn shop() -> RedDBRuntime {
         }),
     );
     insert(
-        &runtime,
+        runtime,
         "picks (num, label)",
         (100..120).map(|num| format!("({num}, 'p{num}')")),
     );
-    runtime
 }
 
 const ONE: &str =
@@ -174,8 +178,8 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE customer = 42", true),
         ("WHERE customer IN (42, 43) AND region = 'r3'", true),
         ("WHERE name = 'n42' AND total > 100", true),
-        // Both have it.
-        ("WHERE id = 42", false),
+        // Both have it. A joined row shows the key of its first table.
+        ("WHERE id = 42", true),
         ("WHERE note = 'x3'", false),
         ("WHERE big = 42", false),
         // No table has it.
@@ -238,6 +242,82 @@ fn every_kind_of_join_keeps_its_rows() {
     ] {
         check(&runtime, sql, None);
     }
+}
+
+/// A row can have a column that its table does not name. A joined row shows it
+/// when the row of the other table has no value.
+#[test]
+fn a_bare_condition_finds_columns_that_no_table_names() {
+    let runtime = shop();
+    let sql = "SELECT total, name FROM orders JOIN customers ON orders.customer = customers.id                WHERE region = 'r3'";
+    let before = check(&runtime, sql, Some(true));
+    assert!(before > 0);
+    // Customer 60 is in region r5, and its new order in region r3.
+    run(
+        &runtime,
+        "INSERT INTO orders (id, customer, total, region) VALUES (9001, 60, 1, 'r3')",
+    );
+    assert_eq!(check(&runtime, sql, Some(false)), before + 1);
+    // The row keeps its column.
+    run(&runtime, "ALTER TABLE orders SET STRICT = true");
+    assert_eq!(check(&runtime, sql, Some(false)), before + 1);
+}
+
+/// After a restart a table does not know which other columns its rows have.
+#[test]
+fn a_saved_table_uses_a_bare_condition_only_when_it_is_sure() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("shop.rdb"))
+        .with_storage_profile(
+            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+        )
+        .expect("profile");
+    let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+    fill(&seed);
+    for sql in [
+        "CREATE TABLE bills (bill INT PRIMARY KEY, buyer INT, total INT) STRICT",
+        "CREATE TABLE buyers (buyer_id INT PRIMARY KEY, area TEXT) STRICT",
+        "CREATE INDEX bills_buyer ON bills (buyer) USING BTREE",
+        "INSERT INTO orders (id, customer, total, region) VALUES (9001, 60, 1, 'r3')",
+    ] {
+        run(&seed, sql);
+    }
+    insert(
+        &seed,
+        "bills (bill, buyer, total)",
+        (0..3_000).map(|id| format!("({id}, {}, {id})", id % 1_000)),
+    );
+    insert(
+        &seed,
+        "buyers (buyer_id, area)",
+        (0..1_200).map(|id| format!("({id}, 'a{}')", id % 400)),
+    );
+    seed.flush().expect("checkpoint");
+    drop(seed);
+    let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        RedDBRuntime::with_options(options)
+    })
+    .expect("opened again");
+    let shop = "SELECT total, name FROM orders JOIN customers ON orders.customer = customers.id";
+    let sql = format!("{shop} WHERE region = 'r3' AND orders.customer = 60");
+    assert_eq!(check(&runtime, &sql, Some(false)), 1);
+    check(
+        &runtime,
+        &format!("{shop} WHERE customer = 42"),
+        Some(false),
+    );
+    // The key of the first table.
+    assert_eq!(
+        check(&runtime, &format!("{shop} WHERE id = 9001"), Some(true)),
+        1
+    );
+    // `STRICT` tables have no other columns.
+    let strict = "SELECT total, area FROM bills JOIN buyers ON buyer = buyer_id";
+    assert!(check(&runtime, &format!("{strict} WHERE area = 'a7'"), Some(true)) > 0);
+    assert_eq!(
+        check(&runtime, &format!("{strict} WHERE buyer = 42"), Some(true)),
+        3
+    );
 }
 
 /// A document can have any field, so a bare `region` can be its own.
