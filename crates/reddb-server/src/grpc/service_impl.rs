@@ -917,7 +917,21 @@ impl RedDb for GrpcRuntime {
         Box<dyn tokio_stream::Stream<Item = Result<GrpcWalStreamChunk, Status>> + Send + 'static>,
     >;
 
-    async fn health(&self, _request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
+    async fn health(&self, request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
+        if request
+            .metadata()
+            .get(HEALTH_PROBE)
+            .is_some_and(|value| value == "live")
+        {
+            // Match GET /health/live. Building the full catalogue and runtime
+            // diagnostics can outlast the probe deadline just after recovery.
+            return Ok(Response::new(HealthReply {
+                healthy: true,
+                state: "alive".into(),
+                checked_at_unix_ms: crate::health::HealthReport::healthy().checked_at_unix_ms
+                    as u64,
+            }));
+        }
         let report = self.native_use_cases().health();
         Ok(Response::new(HealthReply {
             healthy: report.is_healthy(),
