@@ -513,6 +513,7 @@ fn replaced_entries_do_not_make_a_tree_grow() {
     for key in &keys {
         tree.insert(&key.to_be_bytes(), &[]).expect("seed");
     }
+    let before = pages.pages.lock().expect("pages").len();
     for _ in 0..100 {
         let old: Vec<u64> = keys
             .iter()
@@ -535,13 +536,8 @@ fn replaced_entries_do_not_make_a_tree_grow() {
         ordered_keys(&tree),
         keys.iter().copied().collect::<Vec<_>>()
     );
-    // 15 bytes for each entry with its slot. Random keys fill about 70%.
-    let pages = pages.pages.lock().expect("pages").len();
-    let full = keys.len() * 15 / PAGE_SIZE + 1;
-    assert!(
-        pages <= 2 * full,
-        "{pages} pages for entries that fill {full}"
-    );
+    let after = pages.pages.lock().expect("pages").len();
+    assert!(after <= before + before / 10, "{before} -> {after} pages");
 }
 
 // Deletes and splits over keys of very different lengths must never ask an
