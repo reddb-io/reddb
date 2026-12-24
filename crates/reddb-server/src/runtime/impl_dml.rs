@@ -30,7 +30,8 @@ use reddb_rql::ast::{
     UpdateTarget,
 };
 use reddb_rql::sql_lowering::{
-    effective_delete_filter, effective_insert_rows, effective_update_filter, fold_expr_to_value,
+    effective_delete_filter, effective_insert_rows, effective_update_filter, failed_constant_cast,
+    fold_expr_to_value,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -4060,6 +4061,10 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(format!(
                     "compound assignment is only supported for row fields: {column}"
                 )));
+            }
+            // The calculation for each row would store NULL.
+            if let Some(reason) = failed_constant_cast(expr) {
+                return Err(RedDBError::Query(format!("SET {column}: {reason}")));
             }
             if compound_op.is_none() {
                 if let Ok(value) = fold_expr_to_value(expr.clone()) {
