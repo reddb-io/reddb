@@ -351,7 +351,12 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// random-key SHA-256 secondary-index leaf rewrites and DWB flushes across 3x
 /// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
 /// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
-pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288 * 4;
+pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
+/// The same for writers that have to stop: 2,048 rows later.
+const SMALL_DELTA_FULL_ROWS: usize = DELTA_CHECKPOINT_ROWS + 2_048;
+/// A server with more memory than this gathers more changed rows for one
+/// checkpoint and logs the pages they change ahead of it.
+const LARGE_DELTA_MEMORY: u64 = 512 * 1024 * 1024;
 /// Earlier off-lock sparse delta trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): starting off-lock WAL proof verification and
 /// posting projection at `50%` of `CHECKPOINT_MUTATIONS_MAX` (`8,192` rows)
@@ -1528,12 +1533,11 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX)
             .saturating_sub(spent);
         let share = |pending: usize| {
-            let delta = (crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
-                - STATEMENT_ROWS_RESERVED)
-                .saturating_sub(pending);
+            let delta =
+                (self.delta_full_rows() + 2_048 - STATEMENT_ROWS_RESERVED).saturating_sub(pending);
             MAINTENANCE_ROWS_PER_CHECKPOINT
                 .saturating_sub(spent)
-                .max(following.min(DELTA_CHECKPOINT_ROWS.saturating_sub(pending)))
+                .max(following.min(self.delta_start_rows().saturating_sub(pending)))
                 .min(delta)
                 .max(MAINTENANCE_ROWS_FLOOR.saturating_sub(spent))
         };
@@ -1659,8 +1663,8 @@ impl UnifiedStore {
                 .checkpoint_mutations(&name, &manager)
                 .saturating_add(maintained as u64);
             let resident_limit = self.config.resident_memory_bytes_max;
-            let server_off_lock_headroom =
-                resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
+            let server_off_lock_headroom = self.takes_large_deltas();
+            let full_rows = self.delta_full_rows();
             let count = manager.count() as u64;
             let dirty_bytes_handoff_due = server_off_lock_headroom
                 && mutations >= OFF_LOCK_DELTA_BYTES_MIN_ROWS as u64
@@ -1673,7 +1677,7 @@ impl UnifiedStore {
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
-                && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64
+                && mutations < full_rows as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom {
@@ -1730,11 +1734,11 @@ impl UnifiedStore {
             // decision point. An unknown bound still takes the exact path.
             let in_flight = self.volume_deltas.is_in_flight(&name);
             let threshold = if in_flight && !references_critical {
-                DELTA_HANDOFF_HEADROOM_LIMIT
+                full_rows
             } else {
                 due
             };
-            if (in_flight && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64)
+            if (in_flight && mutations < full_rows as u64)
                 || self
                     .checkpoint_row_bound(&name, &manager)
                     .is_some_and(|rows| rows < threshold)
@@ -1756,8 +1760,7 @@ impl UnifiedStore {
             if !manager.backing_is_free() {
                 return None;
             }
-            let headroom_critical =
-                references_critical || pending_rows >= DELTA_HANDOFF_HEADROOM_LIMIT;
+            let headroom_critical = references_critical || pending_rows >= full_rows;
             if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
                 self.volume_deltas.note_coalesced();
                 return None;
@@ -2062,26 +2065,32 @@ impl UnifiedStore {
         max_wait: std::time::Duration,
     ) {
         const LONGEST: std::time::Duration = std::time::Duration::from_millis(100);
-        const ROOM: usize = DELTA_HANDOFF_HEADROOM_LIMIT - OFF_LOCK_DELTA_TRIGGER_ROWS;
+        // A small server starts its checkpoint too late to slow writers down.
+        let full_rows = self.delta_full_rows();
+        let start_rows = if self.takes_large_deltas() {
+            OFF_LOCK_DELTA_TRIGGER_ROWS
+        } else {
+            full_rows - 1
+        };
+        let room = full_rows - start_rows;
         let started = std::time::Instant::now();
         while self.volume_deltas.is_in_flight(name) {
             let mutations = self.checkpoint_mutations(name, manager);
-            if mutations <= OFF_LOCK_DELTA_TRIGGER_ROWS as u64 {
+            if mutations <= start_rows as u64 {
                 return;
             }
             // Unknown, also when another thread holds the lock right now,
             // counts as full. The next look tells.
             let rows = self
                 .checkpoint_row_bound(name, manager)
-                .unwrap_or(DELTA_HANDOFF_HEADROOM_LIMIT)
-                .saturating_sub(OFF_LOCK_DELTA_TRIGGER_ROWS);
+                .unwrap_or(full_rows)
+                .saturating_sub(start_rows);
             let references = || {
                 let rows = self.checkpoint_durable_rows.read();
                 rows.references.memory_bytes() >= (self.row_references_limit() / 4) * 3
             };
-            let full =
-                rows >= ROOM || (mutations >= DELTA_HANDOFF_HEADROOM_LIMIT as u64 && references());
-            let share = if full { 1.0 } else { rows as f64 / ROOM as f64 };
+            let full = rows >= room || (mutations >= full_rows as u64 && references());
+            let share = if full { 1.0 } else { rows as f64 / room as f64 };
             if share == 0.0 {
                 return;
             }
@@ -2627,6 +2636,30 @@ impl UnifiedStore {
     }
 
     /// Bytes of WAL images and references kept for the next delta.
+    pub(super) fn takes_large_deltas(&self) -> bool {
+        self.config
+            .resident_memory_bytes_max
+            .is_some_and(|limit| limit > LARGE_DELTA_MEMORY)
+    }
+
+    /// Changed rows of a collection at which its checkpoint starts.
+    fn delta_start_rows(&self) -> usize {
+        if self.takes_large_deltas() {
+            OFF_LOCK_DELTA_TRIGGER_ROWS
+        } else {
+            DELTA_CHECKPOINT_ROWS
+        }
+    }
+
+    /// Changed rows of a collection at which writers have to stop.
+    fn delta_full_rows(&self) -> usize {
+        if self.takes_large_deltas() {
+            DELTA_HANDOFF_HEADROOM_LIMIT
+        } else {
+            SMALL_DELTA_FULL_ROWS
+        }
+    }
+
     fn checkpoint_rows_budget(&self) -> usize {
         // A store that does not size its page cache runs the pager's default
         // one. Budgeting this as if it had none kept a few hundred rows, and
@@ -2641,7 +2674,12 @@ impl UnifiedStore {
 
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+        let floor = if self.takes_large_deltas() {
+            ROW_REFERENCES_FLOOR_BYTES
+        } else {
+            (SMALL_DELTA_FULL_ROWS + 2_048) * 256
+        };
+        (self.checkpoint_rows_budget() / 2).max(floor)
     }
 
     /// The WAL records of rows recovery replayed, kept like those of rows
