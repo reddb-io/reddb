@@ -770,14 +770,16 @@ def _(s):
 @check("Filters of /hybrid/search")
 def _(s):
     s.make("CREATE DOCUMENT hs", 'INSERT INTO hs DOCUMENT VALUES ({"id": 1, "team": "red", "note": "zebra"})', 'INSERT INTO hs DOCUMENT VALUES ({"id": 2, "team": "blue", "note": "zebra"})',
-           "CREATE TABLE ht2 (id INTEGER, team TEXT)", "INSERT INTO ht2 (id, team) VALUES (1, 'red'), (2, 'blue')")
-    found = []
+           "CREATE TABLE ht2 (id INTEGER, team TEXT, note TEXT)", "INSERT INTO ht2 (id, team, note) VALUES (1, 'red', 'zebra'), (2, 'blue', 'zebra')")
+    found = {}
     for name in ("hs", "ht2"):
-        ask = lambda filters: s.send("POST", "/hybrid/search", {"collections": [name], "k": 10} | filters)[1]
-        ask({"query": "zebra"})
-        text = ask({"filters": [{"field": "team", "op": "eq", "value": "red"}]})
-        found.append("red" in text and "blue" not in text)
-    return (REPAIRED if all(found) else STILL), f"documents {found[0]}, table {found[1]}"
+        def count(more):
+            status, text = s.send("POST", "/hybrid/search", {"collections": [name], "k": 10, "query": "zebra"} | more)
+            return len(json.loads(text).get("matches", [])) if status == 200 else f"error {status}"
+        found[name] = [count({})] + [count({"filters": [{"field": "team", "op": "eq", "value": team}]}) for team in ("red", "green")]
+    # Two rows contain the word. One of them is in the team red, none in the team green.
+    right = {name: counts == [2, 1, 0] for name, counts in found.items()}
+    return (REPAIRED if all(right.values()) else STILL), f"answers without a filter, with red, with green: documents {found['hs']}, table {found['ht2']}; right: 2, 1, 0"
 
 
 @check("Views after a restart")
@@ -1159,7 +1161,7 @@ def _(_s):
     _s.notes = s.notes
     s.make("CREATE TABLE le (id INTEGER)", "CREATE TABLE le2 (id INTEGER)")
     token = user(s, "writer_four", "write")
-    policy(s, "explain", ["query.explain", "query.execute"], ["*"], "writer_four")
+    policy(s, "explain", ["select"], ["command:client:*"], "writer_four")
     s.make("GRANT SELECT ON TABLE le2 TO writer_four")
     control = grpc_try(s, "ExplainQuery", "SELECT id FROM le2", token)
     codes = [grpc_try(s, "ExplainQuery", "SELECT id FROM le", token), grpc_try(s, "Query", "EXPLAIN SELECT id FROM le", token)]
