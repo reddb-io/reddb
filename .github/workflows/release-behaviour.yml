@@ -1,6 +1,7 @@
 name: Release behaviour
 
-# Checks a published program. Nothing is built.
+# Checks a published program, also a release candidate. Nothing is built.
+# Compare the summary with the one of the version before it.
 on:
   workflow_dispatch:
     inputs:
@@ -10,8 +11,6 @@ on:
       only:
         description: Run only the checks with this text in their title
         default: ''
-  push:
-    branches: [validate/release-checks]
 
 permissions:
   contents: read
@@ -29,7 +28,7 @@ jobs:
       - name: Get the published program
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || 'v1.62.26' }}
+          TAG: ${{ inputs.tag }}
         run: |
           gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
           cd program
