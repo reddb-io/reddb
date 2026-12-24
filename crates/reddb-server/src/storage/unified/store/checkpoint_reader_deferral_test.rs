@@ -870,8 +870,9 @@ fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
     assert_eq!(state(&open(&path)), expected(1));
 }
 
-/// The size of the reported stop (B-810): 500,000 rows with an index, and a
-/// reader that never ends. Run an optimized build with `--ignored`.
+/// The size and the settings of the reported stop (B-810): 500,000 rows with
+/// an index in a single file with bounded disk residency, a vault and a login,
+/// and a reader that never ends. Run an optimized build with `--ignored`.
 #[test]
 #[ignore = "loads 500,000 rows"]
 fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
@@ -883,15 +884,30 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
     let directory = tempfile::tempdir().expect("temporary store");
     let path = directory.path().join("large.rdb");
     let open = || {
-        let mut runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(&path)
-                .with_memory_budget(3 * 1024 * 1024 * 1024)
-                .with_bounded_disk_residency(true),
-        )
-        .expect("open runtime");
+        let mut options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::storage::StorageProfileSelection::embedded_single_file())
+            .expect("a single file")
+            .with_memory_budget(3 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        options.auth.enabled = true;
+        options.auth.vault_enabled = true;
+        options.auth.require_auth = true;
+        let mut runtime = RedDBRuntime::with_options(options.clone()).expect("open runtime");
         runtime.stop_background_tasks_for_test();
+        let pager = runtime.db().store().pager().cloned().expect("pager");
+        let auth =
+            crate::auth::AuthStore::with_vault_passphrase(options.auth, pager, "B-810").unwrap();
+        if auth.needs_bootstrap() {
+            auth.bootstrap("ops", "hunter2").expect("administrator");
+        }
+        assert!(auth.is_vault_backed());
+        runtime.set_auth_store(Arc::new(auth));
         runtime
     };
+    crate::runtime::execution_context::set_current_auth_identity(
+        "ops".into(),
+        crate::auth::Role::Admin,
+    );
     let runtime = open();
     for sql in [
         "CREATE TABLE ratings (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)",
