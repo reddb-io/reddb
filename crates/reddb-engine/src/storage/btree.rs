@@ -1763,9 +1763,30 @@ fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
     leaf_free_bytes(page) >= needed
 }
 
-/// Insert `(key, value)` into the slotted leaf in O(log M) search +
-/// O(M) slot-array memmove. Cell data is appended at the tail of the
-/// free area (backward from `free_end`); the slot pointer is inserted
+/// Insert into the leaf unless its entries leave no room. Removed and grown
+/// entries leave dead bytes between the others: collect those before the leaf
+/// has to split, or a leaf that only replaces entries splits again and again.
+fn place_in_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<bool> {
+    if !can_insert_leaf(page, key, value) {
+        let capacity = PAGE_SIZE - LEAF_SLOT_ARRAY_OFFSET;
+        // Without the vocabulary, so never more than the entries need.
+        let needed = 6 + key.len() + reference_dictionary::packed_insert_bytes(page, value)?;
+        if leaf_used_bytes(page)? + needed > capacity {
+            return Ok(false);
+        }
+        let mut entries = read_leaf_entries(page)?;
+        let position = entries.partition_point(|(existing, _)| existing.as_slice() < key);
+        entries.insert(position, (key.to_vec(), value.to_vec()));
+        if leaf_entries_size(&entries) > capacity {
+            return Ok(false);
+        }
+        write_leaf_entries(page, &entries)?;
+        return Ok(true);
+    }
+    insert_into_leaf(page, key, value)?;
+    Ok(true)
+}
+
 /// Overwrite the value portion of cell at `index` in-place. Valid when
 /// `new_value.len() <= existing_value.len()` — the caller
 /// (typically `BTree::upsert`) checks this before calling.
@@ -1815,6 +1836,9 @@ pub(crate) fn overwrite_leaf_value(
     Ok(())
 }
 
+/// Insert `(key, value)` into the slotted leaf in O(log M) search +
+/// O(M) slot-array memmove. Cell data is appended at the tail of the
+/// free area (backward from `free_end`); the slot pointer is inserted
 /// at the sorted position.
 fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()> {
     // 1. Binary search the slot array to find the insertion index.
