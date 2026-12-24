@@ -842,7 +842,7 @@ impl PrimaryQueueStore {
         delivery_id: &str,
         deadline: Instant,
         previous: &[crate::storage::unified::store::RowPublication],
-    ) -> Result<crate::storage::unified::store::RowPublication> {
+    ) -> Result<(crate::storage::unified::store::RowPublication, String)> {
         let (pending_id, pending) = self
             .find_pending_by_delivery(delivery_id)
             .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
@@ -854,12 +854,13 @@ impl PrimaryQueueStore {
         let mut rows = crate::storage::unified::store::RowPublication::default();
         rows.deletes.push(target);
         let refreshed_eid = self.store().next_entity_id();
+        let queue = pending.queue.clone();
         rows.inserts.push((
             QUEUE_META_COLLECTION.to_string(),
             queue_meta_entity_with_id(refreshed_eid, pending_fields(pending, deadline)),
             None,
         ));
-        Ok(rows)
+        Ok((rows, queue))
     }
 
     fn hot_index_eligible(&self, queue: &str) -> bool {
@@ -3452,9 +3453,9 @@ impl QueueStore for PrimaryQueueStore {
                     let prepared =
                         adapter.prepare_deadline_refresh(&delivery_id, deadline, previous);
                     match prepared {
-                        Ok(rows) => {
+                        Ok((rows, queue)) => {
                             let meta_cdc = adapter.capture_meta_cdc(&rows);
-                            Ok((rows, Ok(meta_cdc)))
+                            Ok((rows, Ok((queue, meta_cdc))))
                         }
                         Err(error) => Ok((
                             crate::storage::unified::store::RowPublication::default(),
@@ -3463,8 +3464,10 @@ impl QueueStore for PrimaryQueueStore {
                     }
                 })
                 .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
-            self.runtime.queue_hot_index().invalidate_all();
-            let meta_cdc = res?;
+            let (queue, meta_cdc) = res?;
+            // Only this stored delivery changed. Leases that are only in memory,
+            // of this and of other queues, still belong to their consumers.
+            self.runtime.queue_hot_index().reload_pending(&queue);
             return self.emit_meta_cdc(&meta_cdc);
         }
 
@@ -5928,6 +5931,52 @@ mod tests {
         got.sort();
         let expected: Vec<String> = (25..50).map(|i| format!("vmsg-{i:02}")).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn extending_a_stored_lease_keeps_the_leases_in_memory() {
+        let rt = boot();
+        for sql in [
+            "CREATE QUEUE stored",
+            "CREATE QUEUE work LEASE_DURABILITY VOLATILE",
+            "CREATE QUEUE events FANOUT LEASE_DURABILITY VOLATILE",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let read = |queue: &str| {
+            rt.execute_query(&format!(
+                "QUEUE READ {queue} GROUP workers CONSUMER c COUNT 1"
+            ))
+            .expect("read")
+            .result
+            .records
+            .first()
+            .map(|row| match row.get("delivery_id") {
+                Some(Value::Text(id)) => id.to_string(),
+                other => panic!("expected delivery_id: {other:?}"),
+            })
+        };
+        let mut deliveries = Vec::new();
+        for queue in ["stored", "work", "events"] {
+            rt.execute_query(&format!("QUEUE GROUP CREATE {queue} workers"))
+                .expect("group");
+            push(&rt, queue, "job");
+            deliveries.push(read(queue).expect("the only message"));
+        }
+
+        rt.execute_query(&format!(
+            "QUEUE EXTEND stored WITH delivery_id = '{}'",
+            deliveries[0]
+        ))
+        .expect("extend");
+
+        for (queue, delivery) in ["stored", "work", "events"].into_iter().zip(&deliveries) {
+            assert_eq!(read(queue), None, "{queue}: the message is still taken");
+            rt.execute_query(&format!(
+                "QUEUE ACK {queue} WITH delivery_id = '{delivery}'"
+            ))
+            .unwrap_or_else(|error| panic!("{queue}: the lease is still valid: {error}"));
+        }
     }
 
     #[test]
