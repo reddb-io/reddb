@@ -6771,6 +6771,255 @@ mod tests {
         }
     }
 
+    // No write or extra watermark advance between an observation and its cold check.
+    fn check_fanout_growth(reverse: bool, together: bool) {
+        const Q: &str = "ev_growth";
+        const ROUNDS: usize = 8;
+        let mut excess = Vec::new();
+        for groups in [1usize, 8] {
+            for reopen_each in [false, true] {
+                let dir = tempfile::tempdir().expect("directory");
+                let options = RedDBOptions::persistent(dir.path().join("growth.rdb"));
+                let mut rt = RedDBRuntime::with_options(options.clone()).expect("create");
+                rt.execute_query("CREATE QUEUE ev_growth FANOUT LEASE_DURABILITY VOLATILE")
+                    .unwrap();
+                rt.execute_query("QUEUE GROUP CREATE ev_growth g_audit")
+                    .unwrap();
+                let names: Vec<_> = (0..groups).map(|i| format!("g{i}")).collect();
+                for group in &names {
+                    rt.execute_query(&format!("QUEUE GROUP CREATE ev_growth {group}"))
+                        .unwrap();
+                }
+                let messages = |rt: &RedDBRuntime| {
+                    PrimaryQueueStore::new(rt.clone())
+                        .list_queue_messages(Q)
+                        .into_iter()
+                        .map(|m| (m.position, m.id.raw()))
+                        .collect::<Vec<_>>()
+                };
+                let read = |rt: &RedDBRuntime,
+                            group: &str,
+                            from: usize,
+                            expected: &[(u64, u64)]| {
+                    let sql = format!(
+                        "QUEUE READ ev_growth GROUP {group} CONSUMER c1 COUNT {}",
+                        expected.len()
+                    );
+                    let result = rt.execute_query(&sql).expect("read retained messages");
+                    assert_eq!(result.result.records.len(), expected.len(), "{sql}");
+                    for (j, row) in result.result.records.iter().enumerate() {
+                        assert_eq!(
+                            row.get("payload"),
+                            Some(&Value::text(format!("m{}", from + j)))
+                        );
+                        assert_eq!(
+                            row.get("message_id"),
+                            Some(&Value::text(expected[j].1.to_string()))
+                        );
+                        assert!(
+                            matches!(row.get("delivery_id"), Some(Value::Text(s)) if s.starts_with("vf_"))
+                        );
+                    }
+                };
+                let mut previous = Vec::new();
+                let mut publications = 0usize;
+                let mut previous_meta = std::collections::HashSet::<u64>::new();
+                for round in 1..=ROUNDS {
+                    let start = previous.len();
+                    let before = rt.queue_hot_index().test_fanout_cache_ids(Q);
+                    rt.execute_query(&format!(
+                        "QUEUE PUSH ev_growth BATCH ('m{start}', 'm{}')",
+                        start + 1
+                    ))
+                    .expect("push pair");
+                    let after = rt.queue_hot_index().test_fanout_cache_ids(Q);
+                    let push_cache = match (&before, &after) {
+                        (None, None) => "absent",
+                        (None, Some(_)) => "seeded",
+                        (Some(_), None) => "invalidated",
+                        (Some(a), Some(b)) if a == b => "equal",
+                        _ => "changed",
+                    };
+                    let expected = messages(&rt);
+                    assert_eq!(expected.len(), start + 2);
+                    assert_eq!(&expected[..start], previous.as_slice());
+                    let pair = &expected[start..];
+                    assert!(pair[0] < pair[1]);
+                    for group in &names {
+                        read(&rt, group, start, pair);
+                        let ack = |id: u64| {
+                            let ps = PrimaryQueueStore::new(rt.clone());
+                            move || ps.ack_volatile_fanout_batch(Q, group, &[id]).expect("ack")
+                        };
+                        let i = usize::from(reverse);
+                        let actual = rt.db().store().test_ordered_row_pair(
+                            together,
+                            ack(pair[i].1),
+                            ack(pair[1 - i].1),
+                        );
+                        println!("FANOUT_WIDTH reverse={reverse} together={together} groups={groups} reopen_each={reopen_each} round={round} group={group} sizes={actual:?}");
+                        assert_eq!(actual, if together { vec![2] } else { vec![1, 1] });
+                        publications += actual.len();
+                    }
+                    let observe = |rt: &RedDBRuntime, stage: &str| {
+                        let ps = PrimaryQueueStore::new(rt.clone());
+                        assert_eq!(messages(rt), expected);
+                        let len = rt
+                            .execute_query("QUEUE LEN ev_growth")
+                            .expect("queue length");
+                        assert_eq!(
+                            len.result.records[0].get("len"),
+                            Some(&Value::UnsignedInteger(expected.len() as u64))
+                        );
+                        let mut indexes = 0;
+                        let mut meta = Vec::new();
+                        for kind in [KIND_ACKED_LC, KIND_GROUP_OFFSET_LC, KIND_PENDING_LC] {
+                            let project = |rows: Vec<(EntityId, RowData)>| {
+                                let mut result = rows
+                                    .into_iter()
+                                    .map(|(eid, row)| {
+                                        (
+                                            eid.raw(),
+                                            row_text(&row, "group").expect("group"),
+                                            row_u64(&row, "message_id"),
+                                            row_u64(&row, "committed_position"),
+                                            row_u64(&row, "committed_message_id"),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                result.sort_unstable();
+                                result
+                            };
+                            let scan = project(
+                                crate::runtime::vcs_queue::metadata_rows(
+                                    ps.store().as_ref(),
+                                    |row| {
+                                        row_text(row, "kind").as_deref() == Some(kind)
+                                            && row_text(row, "queue").as_deref() == Some(Q)
+                                    },
+                                )
+                                .expect("full metadata scan"),
+                            );
+                            if let Some(indexed) =
+                                crate::runtime::queue_storage_index::subject_rows(
+                                    rt, kind, Q, None, None,
+                                )
+                                .expect("metadata index")
+                            {
+                                assert_eq!(project(indexed), scan, "{kind} {stage}");
+                                indexes += 1;
+                            }
+                            assert_eq!(project(ps.subject_rows(kind, Q, None, None)), scan);
+                            assert!(scan.iter().all(|row| names.contains(&row.1)));
+                            meta.push(scan);
+                        }
+                        assert!(meta[2].is_empty(), "durable pending rows");
+                        let carried_acks = meta[0]
+                            .iter()
+                            .filter(|row| previous_meta.contains(&row.0))
+                            .count();
+                        let carried_offsets = meta[1]
+                            .iter()
+                            .filter(|row| previous_meta.contains(&row.0))
+                            .count();
+                        let mut redundant_acks = Vec::new();
+                        let mut extra_offsets = Vec::new();
+                        for group in &names {
+                            let watermark =
+                                ps.group_offset_watermark(Q, group).expect("group offset");
+                            assert_eq!(watermark, pair[1]);
+                            let offsets = meta[1]
+                                .iter()
+                                .filter(|row| &row.1 == group)
+                                .map(|row| (row.3.unwrap(), row.4.unwrap()))
+                                .collect::<Vec<_>>();
+                            assert_eq!(offsets.iter().max(), Some(&watermark));
+                            assert!(offsets.iter().all(|v| expected.contains(v)));
+                            extra_offsets.push(offsets.len() - 1);
+                            let mut absorbed = 0;
+                            for row in meta[0].iter().filter(|row| &row.1 == group) {
+                                let mid = row.2.expect("ack message id");
+                                let key =
+                                    expected.iter().find(|v| v.1 == mid).expect("known message");
+                                assert!(*key <= watermark, "uncovered ACK");
+                                absorbed += 1;
+                            }
+                            redundant_acks.push(absorbed);
+                            let pending = format!("QUEUE PENDING ev_growth GROUP {group}");
+                            assert!(rt
+                                .execute_query(&pending)
+                                .unwrap()
+                                .result
+                                .records
+                                .is_empty());
+                            let again = format!(
+                                "QUEUE READ ev_growth GROUP {group} CONSUMER probe COUNT 2"
+                            );
+                            assert!(rt.execute_query(&again).unwrap().result.records.is_empty());
+                        }
+                        let cache = rt.queue_hot_index().test_fanout_cache_ids(Q).map(
+                            |(acked, offsets, extra)| {
+                                let stale = extra
+                                    .iter()
+                                    .filter(|&&id| !meta[0].iter().any(|row| row.0 == id))
+                                    .count();
+                                (acked, offsets, extra.len(), stale)
+                            },
+                        );
+                        println!("FANOUT_GROWTH reverse={reverse} together={together} groups={groups} reopen_each={reopen_each} round={round} stage={stage} publications={publications} indexes={indexes} push_cache={push_cache} carried_acks={carried_acks} carried_offsets={carried_offsets} redundant_acks={redundant_acks:?} extra_offsets={extra_offsets:?} cache={cache:?}");
+                        (meta, redundant_acks, extra_offsets)
+                    };
+                    let live = observe(&rt, "live");
+                    if reopen_each || round == ROUNDS {
+                        rt.flush().expect("flush");
+                        drop(rt);
+                        rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                        assert_eq!(observe(&rt, "reopened"), live, "metadata changed at reopen");
+                    }
+                    if !live.0[0].is_empty() || live.0[1].len() != groups {
+                        excess.push((
+                            groups,
+                            reopen_each,
+                            round,
+                            live.0[0].len(),
+                            live.0[1].len() - groups,
+                        ));
+                    }
+                    previous_meta = live.0[0]
+                        .iter()
+                        .chain(&live.0[1])
+                        .map(|row| row.0)
+                        .collect();
+                    previous = expected;
+                }
+                read(&rt, "g_audit", 0, &previous);
+                println!("FANOUT_AUDIT_GROWTH reverse={reverse} together={together} groups={groups} reopen_each={reopen_each} verified={}",previous.len());
+            }
+        }
+        // Gather every sample before requiring a single offset and no absorbed ACKs.
+        assert!(
+            excess.is_empty(),
+            "groups/reopen/round/acks/extra_offsets: {excess:?}"
+        );
+    }
+
+    #[test]
+    fn fanout_growth_forward_grouped() {
+        check_fanout_growth(false, true);
+    }
+    #[test]
+    fn fanout_growth_reverse_grouped() {
+        check_fanout_growth(true, true);
+    }
+    #[test]
+    fn fanout_growth_forward_separate() {
+        check_fanout_growth(false, false);
+    }
+    #[test]
+    fn fanout_growth_reverse_separate() {
+        check_fanout_growth(true, false);
+    }
+
     #[test]
     fn fanout_volatile_multi_group_concurrent_drain_zero_loss_zero_dups() {
         use std::collections::HashSet;
