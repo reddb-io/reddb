@@ -850,7 +850,22 @@ impl RedDBRuntime {
                 )
             })
             .flatten();
-        let mut outer_constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        // One writer below checks and stores all rows of a plain INSERT. It locks
+        // what it needs, and waits for the disk without a lock where it can. A
+        // statement that also reads rows keeps the table from here on.
+        let keeps_table = !matches!(query.entity_type, InsertEntityType::Row)
+            || query.on_conflict.is_some()
+            || query.returning.is_some()
+            || query.auto_embed.is_some()
+            || _branch_publication.is_some()
+            || crate::runtime::blockchain_kind::try_is_chain_for_db(
+                &self.inner.db.snapshot(),
+                &query.table,
+            )?;
+        let mut outer_constraint_guard = constraint_lock
+            .as_ref()
+            .filter(|_| keeps_table)
+            .map(|lock| lock.lock());
         // CollectionContract gate (#49): single entry point for the
         // operator's collection-level write rules. Today this is a
         // no-op for INSERT (APPEND ONLY permits insert); routing
