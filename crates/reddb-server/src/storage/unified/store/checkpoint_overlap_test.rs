@@ -540,6 +540,16 @@ fn sparse_catalog_recovery(
 /// known after the cut has moved them.
 #[test]
 fn writers_go_on_while_a_checkpoint_writes_its_pages() {
+    writers_go_on(false);
+}
+
+/// The next checkpoint waits for those pages without holding the writers.
+#[test]
+fn writers_go_on_while_the_next_checkpoint_waits() {
+    writers_go_on(true);
+}
+
+fn writers_go_on(next_waits: bool) {
     const ROWS: usize = 40_000;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("late.rdb");
@@ -631,8 +641,12 @@ fn writers_go_on_while_a_checkpoint_writes_its_pages() {
         paused
             .recv_timeout(Duration::from_secs(60))
             .expect("the checkpoint writes its pages");
-        let (written, answered) = mpsc::channel();
         let (update, db) = (&update, &db);
+        if next_waits {
+            scope.spawn(move || db.checkpoint_for_volume_delta(|| {}).expect("next"));
+            thread::sleep(Duration::from_millis(500));
+        }
+        let (written, answered) = mpsc::channel();
         scope.spawn(move || {
             update(0, 5_000);
             update(200, 5_200);

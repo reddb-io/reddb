@@ -1889,7 +1889,7 @@ impl UnifiedStore {
         // `vault_publication_lock` so foreground writers aren't stalled behind
         // an unrelated group-commit fsync.
         commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_pages();
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;
@@ -1981,7 +1981,7 @@ impl UnifiedStore {
             .unwrap_or_default();
         let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_pages();
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;
