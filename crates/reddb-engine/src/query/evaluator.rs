@@ -653,13 +653,18 @@ fn arith_mod(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
     match entry.return_type {
         DataType::Integer => match (l, r) {
             (Value::Integer(_), Value::Integer(0)) => Err(EvalError::DivisionByZero),
-            // The smallest number % -1 is 0.
-            (Value::Integer(a), Value::Integer(b)) => Ok(Value::Integer(a.wrapping_rem(b))),
+            (Value::Integer(a), Value::Integer(b)) => a
+                .checked_rem(b)
+                .map(Value::Integer)
+                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
             _ => unreachable_after_coercion("Mod", DataType::Integer),
         },
         DataType::BigInt => match (l, r) {
             (Value::BigInt(_), Value::BigInt(0)) => Err(EvalError::DivisionByZero),
-            (Value::BigInt(a), Value::BigInt(b)) => Ok(Value::BigInt(a.wrapping_rem(b))),
+            (Value::BigInt(a), Value::BigInt(b)) => a
+                .checked_rem(b)
+                .map(Value::BigInt)
+                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
             _ => unreachable_after_coercion("Mod", DataType::BigInt),
         },
         other => Err(EvalError::OperatorMismatch {
