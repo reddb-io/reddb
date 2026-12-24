@@ -812,7 +812,18 @@ mod tests {
         // ordinary reclaim.
         update();
         assert_eq!(manager.count(), ROWS + 2 * UPDATED);
-        save();
+        // Also when something else holds the publication fence for longer than
+        // the removal waits for it at a time.
+        let locked = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _fence = store.vault_publication_lock.lock();
+                locked.wait();
+                std::thread::sleep(Duration::from_millis(120));
+            });
+            locked.wait();
+            save();
+        });
         assert_eq!(manager.count(), ROWS + UPDATED);
 
         drop((manager, store));
