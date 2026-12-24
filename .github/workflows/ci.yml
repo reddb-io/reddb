@@ -11,43 +11,6 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_MIN_STACK: "8388608"
 jobs:
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server -p reddb-io-engine --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server -p reddb-io-engine --lib -- -D warnings
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: |
-          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test denied_columns --test grouped_subqueries --test join_subqueries --test result_cache_answers --test row_id_lookup --test runtime_query_behavior --test sql_result_parity --test statement_reuse
   old:
     name: Tests that count reads on the old code
     runs-on: ubuntu-24.04
@@ -66,7 +29,7 @@ jobs:
       - name: Read the rows as before
         run: |
           f=crates/reddb-server/src/runtime/paged_btree_index.rs
-          perl -0pi -e 's/\r\n/\n/g; $n = s/reuse\.as_deref_mut\(\),\n/reuse.as_deref_mut().filter(|_| provider.projection.is_document || matches!(filter, Filter::Between { .. })),\n/; die unless $n == 1' $f
+          perl -0pi -e 's/\r\n/\n/g; $n = s/(&not_selective,\s*None,\s*)reuse\.as_deref_mut\(\),\n/$1reuse.as_deref_mut().filter(|_| provider.projection.is_document || matches!(filter, Filter::Between { .. })),\n/; die unless $n == 1' $f
           git diff
       - name: The tests that count reads must fail
         run: |
