@@ -1915,6 +1915,7 @@ impl RedDBRuntime {
                     store
                         .publish_rows(crate::storage::unified::store::RowPublication {
                             versioned_update: None,
+                            replaces_keys: false,
                             replacements: Vec::new(),
                             inserts: vec![(queue.clone(), entity, None)],
                             deletes: Vec::new(),
@@ -2154,6 +2155,7 @@ impl RedDBRuntime {
                     store
                         .publish_rows(crate::storage::unified::store::RowPublication {
                             versioned_update: None,
+                            replaces_keys: false,
                             replacements: Vec::new(),
                             inserts,
                             deletes: Vec::new(),

@@ -414,6 +414,7 @@ impl<'a> KvAtomicOps<'a> {
             self.runtime.inner.kv_stats.incr_puts();
             return Ok((false, id));
         }
+        self.check_rows_current(collection, key, &rows)?;
 
         let before = existing
             .as_ref()
@@ -646,6 +647,7 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         let rows = self.rows_to_remove(model, collection, key, action)?;
+        self.check_rows_current(collection, key, &rows)?;
         let Some(newest) = rows.first() else {
             return Ok(false);
         };
@@ -668,6 +670,30 @@ impl<'a> KvAtomicOps<'a> {
             self.runtime.inner.kv_stats.incr_deletes();
         }
         Ok(true)
+    }
+
+    /// A transaction can still read a row that another write has replaced or
+    /// deleted since. Ending that row again would show it to new readers until
+    /// the `COMMIT`: refuse, as an `UPDATE` of such a table row does.
+    fn check_rows_current(
+        &self,
+        collection: &str,
+        key: &str,
+        rows: &[crate::storage::UnifiedEntity],
+    ) -> RedDBResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let epoch = self.runtime.vcs_writer_epoch(collection)?;
+        for row in rows {
+            let ended_by = epoch.map_or(row.xmax, |epoch| row.branch_xmax(epoch));
+            if self.runtime.xid_is_committed(ended_by) {
+                return Err(RedDBError::Query(format!(
+                    "serialization conflict: key {collection}.{key} was modified by concurrent transaction {ended_by}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Remove the rows of one key. Versioned KV — and ANY explicit transaction

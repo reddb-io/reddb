@@ -840,15 +840,9 @@ impl RedDBRuntime {
             || self.current_xid().is_some()
             || UnifiedStore::deferred_store_wal_capture_active()
         {
-            let mut deleted = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if store
-                    .delete(collection, id)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
-                {
-                    deleted.push(id);
-                }
-            }
+            let deleted = store
+                .delete_key_rows(collection, ids)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if self.primary_replication().is_some() && self.current_xid().is_none() {
                 // The statement logs its rows and records at its end.
                 self.cdc_emit_batch_no_cache_invalidate(
@@ -863,51 +857,24 @@ impl RedDBRuntime {
 
         let deleted_ids = {
             let _storage = store.vault_publication_lock.lock();
-            let mut targets = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if let Some((entity, metadata)) = store
-                    .try_get_with_metadata(collection, id, usize::MAX)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
-                {
-                    targets.push((id, entity, metadata));
-                }
-            }
-            if targets.is_empty() {
+            let before = store
+                .stored_key_rows(collection, ids)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if before.is_empty() {
                 return Ok(Vec::new());
             }
-
-            let mut deleted_preimages = Vec::with_capacity(targets.len());
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            for (id, entity, metadata) in targets {
-                match store.delete(collection, id) {
-                    Ok(true) => deleted_preimages.push((id, entity, metadata)),
-                    Ok(false) => {}
-                    Err(err) => {
-                        drop(capture);
-                        for (_, prev_entity, prev_meta) in &deleted_preimages {
-                            let _ = store.apply_replayed_action(
-                                &StoreWalAction::upsert_entity(
-                                    collection,
-                                    prev_entity,
-                                    prev_meta.as_ref(),
-                                    store.format_version(),
-                                ),
-                                true,
-                            );
-                        }
-                        return Err(RedDBError::Internal(err.to_string()));
-                    }
-                }
-            }
+            let staged = store.stage_key_deletion(collection, &before);
             let actions = capture.finish();
-            if deleted_preimages.is_empty() {
-                return Ok(Vec::new());
+            if let Err(err) = staged {
+                let _ = store.restore_key_rows(collection, &before);
+                return Err(RedDBError::Internal(err.to_string()));
             }
 
             let term = self.current_replication_term();
             let timestamp = crate::utils::now_unix_millis();
-            let mut records = Vec::with_capacity(deleted_preimages.len());
-            for (id, _, _) in &deleted_preimages {
+            let mut records = Vec::with_capacity(before.len());
+            for id in before.iter().map(|(row, _)| row.id) {
                 let cdc_lsn =
                     self.inner
                         .cdc
@@ -946,24 +913,11 @@ impl RedDBRuntime {
             };
 
             if let Err(err) = self.persist_logical_outbox(outbox_records, 0, actions) {
-                for (_, prev_entity, prev_meta) in &deleted_preimages {
-                    let _ = store.apply_replayed_action(
-                        &StoreWalAction::upsert_entity(
-                            collection,
-                            prev_entity,
-                            prev_meta.as_ref(),
-                            store.format_version(),
-                        ),
-                        true,
-                    );
-                }
+                let _ = store.restore_key_rows(collection, &before);
                 return Err(err);
             }
 
-            deleted_preimages
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect::<Vec<_>>()
+            before.iter().map(|(row, _)| row.id).collect::<Vec<_>>()
         };
 
         self.invalidate_result_cache_for_table(collection);

@@ -75,7 +75,7 @@ pub(crate) struct PendingSingleRowCommit {
     /// CDC emission on Standalone/Cluster and preimage + index snapshot for
     /// lossless rollback if group-commit completion fails.
     pub(crate) keyed_previous: Option<EntityId>,
-    pub(crate) keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction>,
+    pub(crate) keyed_rollback_before: Option<crate::storage::unified::store::KeyedPreimage>,
     pub(crate) keyed_previous_fields: Option<(EntityId, Vec<(String, Value)>)>,
 }
 
@@ -1082,8 +1082,7 @@ impl<'rt> MutationEngine<'rt> {
             && (self.runtime.can_fuse_autocommit_primary_insert()
                 || self.store.wal_lane_count() > 0
                 || self.store.config().embedded_wal_path.is_some());
-        let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
-            None;
+        let mut keyed_rollback_before: Option<crate::storage::unified::store::KeyedPreimage> = None;
         let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
                 let _pub_guard = self.store.vault_publication_lock.lock();

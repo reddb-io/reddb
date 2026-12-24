@@ -1,6 +1,7 @@
 //! Publish an unversioned keyed replacement and its metadata in one WAL batch.
 
 use super::commit::{StoreWalAction, StoreWalCaptureGuard};
+use super::replaced_rows::KeyReplacement;
 use super::*;
 
 /// Result of staging an unversioned keyed row write (insert or replacement +
@@ -11,21 +12,17 @@ pub(crate) struct StagedKeyedRow {
     pub(crate) wal_actions: Vec<StoreWalAction>,
     pub(crate) entity_bytes: Vec<u8>,
     pub(crate) metadata_json: Option<reddb_wire::replication::ChangeRecordJsonValue>,
-    pub(crate) rollback_before: Option<StoreWalAction>,
+    pub(crate) rollback_before: Option<KeyedPreimage>,
 }
 
+/// The row that a keyed write replaced, as it was before, with its metadata.
+pub(crate) type KeyedPreimage = (UnifiedEntity, Option<Metadata>);
+
 impl UnifiedStore {
-    /// Execute a boot-time configuration seeding closure (`set_config_tree`,
-    /// `heal_critical_keys`, `apply_config_file`) inside a single captured WAL
-    /// commit instead of issuing one synchronous WAL fsync per leaf key.
-    pub(crate) fn with_batched_config_seed<T>(
+    /// The commit session of a single-file store, if it still accepts writes.
+    pub(super) fn keyed_write_session(
         &self,
-        f: impl FnOnce() -> T,
-    ) -> Result<T, StoreError> {
-        if self.is_read_only() || Self::deferred_store_wal_capture_active() {
-            return Ok(f());
-        }
-        let _publication = self.vault_publication_lock.lock();
+    ) -> Result<Option<&crate::storage::embedded::EmbeddedCommitSession>, StoreError> {
         let session = self
             .config
             .embedded_wal_path
@@ -40,7 +37,61 @@ impl UnifiedStore {
                 .check()
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
-        let capture = StoreWalCaptureGuard::begin(session);
+        Ok(session)
+    }
+
+    /// Stores `entity` and ends the row that it replaces, all in memory.
+    fn stage_keyed_row(
+        &self,
+        collection: &str,
+        mut entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+        before: Option<&KeyedPreimage>,
+    ) -> Result<(), StoreError> {
+        let id = entity.id;
+        let mut replacement = before.map(|_| KeyReplacement::begin(self, true));
+        if let Some(replacement) = &mut replacement {
+            replacement.stamp(collection, &mut entity);
+        }
+        let staged = (|| {
+            self.insert_auto(collection, entity)?;
+            if let Some(metadata) = metadata {
+                self.set_metadata(collection, id, metadata)?;
+            }
+            if let (Some(replacement), Some((previous, _))) = (&mut replacement, before) {
+                replacement.supersede(collection, previous.clone())?;
+                replacement.take_effect()?;
+            }
+            Ok(())
+        })();
+        staged
+    }
+
+    fn keyed_preimage(
+        &self,
+        collection: &str,
+        previous: Option<EntityId>,
+    ) -> Result<Option<KeyedPreimage>, StoreError> {
+        previous
+            .map(|previous| {
+                self.try_get_with_metadata(collection, previous, usize::MAX)?
+                    .ok_or(StoreError::EntityNotFound(previous))
+            })
+            .transpose()
+    }
+
+    /// Execute a boot-time configuration seeding closure (`set_config_tree`,
+    /// `heal_critical_keys`, `apply_config_file`) inside a single captured WAL
+    /// commit instead of issuing one synchronous WAL fsync per leaf key.
+    pub(crate) fn with_batched_config_seed<T>(
+        &self,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, StoreError> {
+        if self.is_read_only() || Self::deferred_store_wal_capture_active() {
+            return Ok(f());
+        }
+        let _publication = self.vault_publication_lock.lock();
+        let capture = StoreWalCaptureGuard::begin(self.keyed_write_session()?);
         let (out, needs_registry_flush) = self.with_deferred_paged_registry_flush(f);
         let actions = capture.finish();
         if !actions.actions.is_empty() {
@@ -142,58 +193,23 @@ impl UnifiedStore {
             entity.id = self.next_entity_id();
             let id = entity.id;
             self.publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
                 inserts: vec![(collection.to_string(), entity, metadata)],
                 deletes: previous
                     .into_iter()
                     .map(|id| (collection.to_string(), id))
                     .collect(),
+                replaces_keys: true,
+                ..Default::default()
             })?;
             return Ok(id);
         }
         let mut publication = Some(self.vault_publication_lock.lock());
-        let session =
-            if let Some(path) = self.config.embedded_wal_path.as_deref() {
-                Some(self.embedded_commit_session.get_or_init(|| {
-                    crate::storage::EmbeddedRdbArtifact::group_commit_session(path)
-                }))
-            } else {
-                self.embedded_commit_session.get()
-            };
-        if let Some(session) = session {
-            session
-                .check()
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        }
-        let before = if let Some(previous) = previous {
-            let entity = self
-                .try_get(collection, previous, usize::MAX)?
-                .ok_or(StoreError::EntityNotFound(previous))?;
-            let metadata = self.try_get_metadata(collection, previous, usize::MAX)?;
-            Some(StoreWalAction::upsert_entity(
-                collection,
-                &entity,
-                metadata.as_ref(),
-                self.format_version(),
-            ))
-        } else {
-            None
-        };
+        let session = self.keyed_write_session()?;
+        let before = self.keyed_preimage(collection, previous)?;
         entity.id = self.next_entity_id();
         let id = entity.id;
         let capture = StoreWalCaptureGuard::begin(session);
-        let staged = (|| {
-            self.insert_auto(collection, entity)?;
-            if let Some(metadata) = metadata {
-                self.set_metadata(collection, id, metadata)?;
-            }
-            if let Some(previous) = previous {
-                self.delete(collection, previous)?;
-                self.resident.context_index.remove_entity(previous);
-            }
-            Ok(())
-        })();
+        let staged = self.stage_keyed_row(collection, entity, metadata, before.as_ref());
         let actions = capture.finish();
         // Keep a failed ticket alive through rollback: checkpoint's FIFO fence
         // must still observe the failure while staged rows are being restored.
@@ -237,33 +253,8 @@ impl UnifiedStore {
             "keyed writes cannot nest WAL captures"
         );
         debug_assert!(self.vault_publication_lock.is_owned_by_current_thread());
-        let session =
-            if let Some(path) = self.config.embedded_wal_path.as_deref() {
-                Some(self.embedded_commit_session.get_or_init(|| {
-                    crate::storage::EmbeddedRdbArtifact::group_commit_session(path)
-                }))
-            } else {
-                self.embedded_commit_session.get()
-            };
-        if let Some(session) = session {
-            session
-                .check()
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        }
-        let rollback_before = if let Some(previous) = previous {
-            let prior = self
-                .try_get(collection, previous, usize::MAX)?
-                .ok_or(StoreError::EntityNotFound(previous))?;
-            let prior_meta = self.try_get_metadata(collection, previous, usize::MAX)?;
-            Some(StoreWalAction::upsert_entity(
-                collection,
-                &prior,
-                prior_meta.as_ref(),
-                self.format_version(),
-            ))
-        } else {
-            None
-        };
+        let session = self.keyed_write_session()?;
+        let rollback_before = self.keyed_preimage(collection, previous)?;
         let metadata_json = metadata.as_ref().map(|meta| {
             crate::replication::cdc::server_json_to_wire_json(
                 crate::application::entity::metadata_to_json(meta),
@@ -272,17 +263,7 @@ impl UnifiedStore {
         entity.id = self.next_entity_id();
         let id = entity.id;
         let capture = StoreWalCaptureGuard::begin(session);
-        let staged = (|| {
-            self.insert_auto(collection, entity)?;
-            if let Some(metadata) = metadata {
-                self.set_metadata(collection, id, metadata)?;
-            }
-            if let Some(previous) = previous {
-                self.delete(collection, previous)?;
-                self.resident.context_index.remove_entity(previous);
-            }
-            Ok(())
-        })();
+        let staged = self.stage_keyed_row(collection, entity, metadata, rollback_before.as_ref());
         let actions = capture.finish();
         if let Err(error) = staged {
             let _ = self.rollback_staged_keyed_row(collection, id, rollback_before.as_ref());
@@ -309,7 +290,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         id: EntityId,
-        rollback_before: Option<&StoreWalAction>,
+        rollback_before: Option<&KeyedPreimage>,
     ) -> Result<(), StoreError> {
         debug_assert!(self.vault_publication_lock.is_owned_by_current_thread());
         self.apply_replayed_action(
@@ -320,12 +301,7 @@ impl UnifiedStore {
             true,
         )?;
         if let Some(before) = rollback_before {
-            // A deleted flat slot retains its tombstone. Restore into a
-            // fresh growing segment so it cannot hide the restored row.
-            if let Some(manager) = self.get_collection(collection) {
-                manager.force_seal()?;
-            }
-            self.apply_replayed_action(before, true)?;
+            self.restore_key_rows(collection, std::slice::from_ref(before))?;
         }
         Ok(())
     }

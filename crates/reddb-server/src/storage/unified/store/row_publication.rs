@@ -4,6 +4,7 @@
 //! No staged mutation outlives the publication lock, including on failure.
 
 use super::commit::{StoreWalAction, StoreWalCaptureGuard};
+use super::replaced_rows::KeyReplacement;
 use super::*;
 use std::collections::VecDeque;
 
@@ -13,6 +14,9 @@ pub(crate) struct RowPublication {
     /// Existing physical versions whose MVCC stamps change in this publication.
     pub replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
     pub deletes: Vec<(String, EntityId)>,
+    /// `deletes` are the earlier rows of the keys that `inserts` store. A
+    /// snapshot that does not see the new row keeps reading the earlier one.
+    pub replaces_keys: bool,
     pub versioned_update: Option<VersionedRowPublication>,
 }
 
@@ -60,20 +64,87 @@ struct CachePaddedAtomicU64(std::sync::atomic::AtomicU64);
 pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
-    counter_generations: [CachePaddedAtomicU64; 32],
+    /// Odd while a write replaces the row of a key in this stripe.
+    key_generations: [CachePaddedAtomicU64; KEY_STRIPES],
+}
+
+const KEY_STRIPES: usize = 32;
+/// How often a lookup of a key reads without the publication lock.
+const KEYED_READS_WITHOUT_LOCK: usize = 4;
+
+fn key_stripe(collection: &str, key: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (UnifiedStore::canonical_collection(collection), key).hash(&mut hash);
+    hash.finish() as usize % KEY_STRIPES
+}
+
+impl RowPublicationQueue {
+    fn generation(&self, stripe: usize) -> &std::sync::atomic::AtomicU64 {
+        &self.key_generations[stripe].0
+    }
+}
+
+/// Keys whose rows change now. The holder has the publication lock, and there
+/// is one of these at a time.
+pub(super) struct AnnouncedKeys<'a> {
+    store: &'a UnifiedStore,
+    /// One bit per stripe.
+    stripes: u32,
+}
+
+impl<'a> AnnouncedKeys<'a> {
+    pub(super) fn none(store: &'a UnifiedStore) -> Self {
+        debug_assert!(store.vault_publication_lock.is_owned_by_current_thread());
+        Self { store, stripes: 0 }
+    }
+
+    pub(super) fn add(&mut self, collection: &str, key: &str) {
+        let stripe = key_stripe(collection, key);
+        if self.stripes & (1 << stripe) == 0 {
+            self.stripes |= 1 << stripe;
+            self.store
+                .row_publications
+                .generation(stripe)
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn add_row(&mut self, collection: &str, row: &UnifiedEntity) {
+        if let Some(Value::Text(key)) = row.data.as_row().and_then(|row| row.get_field("key")) {
+            self.add(collection, key);
+        }
+    }
+}
+
+impl Drop for AnnouncedKeys<'_> {
+    fn drop(&mut self) {
+        for stripe in (0..KEY_STRIPES).filter(|stripe| self.stripes & (1 << stripe) != 0) {
+            self.store
+                .row_publications
+                .generation(stripe)
+                .fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 impl UnifiedStore {
-    fn counter_generation(&self, collection: &str, key: &str) -> &std::sync::atomic::AtomicU64 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (Self::canonical_collection(collection), key).hash(&mut hash);
-        let stripes = &self.row_publications.counter_generations;
-        &stripes[hash.finish() as usize % stripes.len()].0
+    /// Announces a change of `rows` to lookups that take no lock. It lasts as
+    /// long as the result.
+    pub(super) fn announce_keys<'a>(
+        &'a self,
+        rows: impl IntoIterator<Item = (&'a str, &'a UnifiedEntity)>,
+    ) -> AnnouncedKeys<'a> {
+        let mut announced = AnnouncedKeys::none(self);
+        for (collection, row) in rows {
+            announced.add_row(collection, row);
+        }
+        announced
     }
 
-    /// A resident point lookup normally needs no publication lock. Retry if
-    /// it overlapped the staged part of a counter chain, including rollback.
+    /// A resident point lookup normally needs no publication lock. Read again
+    /// if a write replaced the row of the key meanwhile: the lookup may have
+    /// found neither the earlier row nor the new one.
     pub(crate) fn read_keyed<T>(
         &self,
         collection: &str,
@@ -82,12 +153,16 @@ impl UnifiedStore {
         mut read: impl FnMut() -> T,
     ) -> T {
         if !backed {
-            if self.config.embedded_wal_path.is_none() && self.commit.is_none() {
-                return read();
-            }
-            let generation = self.counter_generation(collection, key);
-            let before = generation.load(Ordering::Acquire);
-            if before.is_multiple_of(2) {
+            let generation = self
+                .row_publications
+                .generation(key_stripe(collection, key));
+            // The lock may be held for a disk write, a replacement is short.
+            for _ in 0..KEYED_READS_WITHOUT_LOCK {
+                let before = generation.load(Ordering::Acquire);
+                if !before.is_multiple_of(2) {
+                    std::hint::spin_loop();
+                    continue;
+                }
                 let result = read();
                 std::sync::atomic::fence(Ordering::Acquire);
                 if before == generation.load(Ordering::Acquire) {
@@ -433,6 +508,7 @@ impl UnifiedStore {
                     .into_iter()
                     .map(|id| (collection.to_owned(), id))
                     .collect(),
+                replaces_keys: true,
                 ..Default::default()
             };
             bytes = bytes.saturating_add(self.row_publication_bytes(&publication)?);
@@ -442,15 +518,9 @@ impl UnifiedStore {
             rows.push(publication);
         }
         let _publication = self.vault_publication_lock.lock();
-        let generation = self.counter_generation(collection, key);
-        struct EndChain<'a>(&'a std::sync::atomic::AtomicU64);
-        impl Drop for EndChain<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Release);
-            }
-        }
-        generation.fetch_add(1, Ordering::AcqRel);
-        let _chain = EndChain(generation);
+        // To the end of the disk write: a lookup sees the whole chain or none.
+        let mut announced = AnnouncedKeys::none(self);
+        announced.add(collection, key);
         self.publish_row_group_with_transients(rows, &ids, None, None)?;
         Ok(true)
     }
@@ -510,6 +580,9 @@ impl UnifiedStore {
         // not turn a partial view into a successful delete or replacement.
         let mut before = Vec::new();
         let mut inserted = Vec::new();
+        let replaces_keys = rows
+            .iter()
+            .any(|rows| rows.replaces_keys && !rows.deletes.is_empty());
         let mut deleted_ids = std::collections::HashSet::new();
         for request in &rows {
             for (collection, id, update) in request
@@ -574,6 +647,9 @@ impl UnifiedStore {
             }
         }
         let capture = StoreWalCaptureGuard::begin(session);
+        // The caller of a chain has announced its key.
+        let mut replacement =
+            replaces_keys.then(|| KeyReplacement::begin(self, transients.is_empty()));
         let mut durable_updates = Vec::new();
         let staged = (|| {
             for request in rows {
@@ -607,9 +683,15 @@ impl UnifiedStore {
                         panic!("parent must kill the repair process");
                     }
                 }
+                let mut replacement = replacement
+                    .as_mut()
+                    .filter(|_| request.replaces_keys && !request.deletes.is_empty());
                 for (collection, mut entity, metadata) in request.inserts {
                     if entity.id.raw() == 0 {
                         entity.id = self.next_entity_id();
+                    }
+                    if let Some(replacement) = &mut replacement {
+                        replacement.stamp(&collection, &mut entity);
                     }
                     let id = entity.id;
                     inserted.push((collection.clone(), id));
@@ -619,11 +701,23 @@ impl UnifiedStore {
                     }
                 }
                 for (collection, id) in request.deletes {
+                    let stored = match &replacement {
+                        Some(_) if !transients.contains(&id) => {
+                            before.iter().find(|(_, row, ..)| *row == id)
+                        }
+                        _ => None,
+                    };
+                    if let (Some(replacement), Some((_, _, row, _))) = (&mut replacement, stored) {
+                        replacement.supersede(&collection, row.clone())?;
+                        continue;
+                    }
                     self.delete(&collection, id)?;
                     self.resident.context_index.remove_entity(id);
                 }
             }
-            Ok(())
+            replacement
+                .as_mut()
+                .map_or(Ok(()), KeyReplacement::take_effect)
         })();
         let durable_control = control_wal.is_some();
         let mut actions = control_wal.unwrap_or_default();
@@ -682,6 +776,10 @@ impl UnifiedStore {
             }
         });
         if let Err(error) = committed {
+            drop(replacement);
+            let _announced = (replaces_keys && transients.is_empty()).then(|| {
+                self.announce_keys(before.iter().map(|(name, _, row, _)| (name.as_str(), row)))
+            });
             for (collection, id) in inserted {
                 self.apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
@@ -748,6 +846,7 @@ mod tests {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
                         versioned_update: None,
+                        replaces_keys: false,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(2), None)],
                         deletes: vec![("keys".into(), original)],
@@ -771,6 +870,7 @@ mod tests {
                     assert_eq!(previous.len(), 1, "rejected request has no plan");
                     Ok(RowPublication {
                         versioned_update: None,
+                        replaces_keys: false,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(3), None)],
                         deletes: Vec::new(),
@@ -821,6 +921,7 @@ mod tests {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
                         versioned_update: None,
+                        replaces_keys: false,
                         replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(7), None)],
                         deletes: Vec::new(),
@@ -858,6 +959,7 @@ mod tests {
                     prepare: Box::new(move |_, _| {
                         Ok(RowPublication {
                             versioned_update: None,
+                            replaces_keys: false,
                             replacements: Vec::new(),
                             inserts: vec![("keys".into(), row(key), None)],
                             deletes: Vec::new(),
@@ -1013,6 +1115,7 @@ mod tests {
         assert!(store
             .publish_rows(RowPublication {
                 versioned_update: None,
+                replaces_keys: false,
                 replacements: Vec::new(),
                 inserts: vec![("keys".into(), row(3), None)],
                 deletes: vec![("keys".into(), first), ("keys".into(), second)],

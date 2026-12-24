@@ -267,6 +267,9 @@ pub(super) fn create_returning_id(
 }
 
 #[cfg(test)]
+mod older_readers;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::ports::RuntimeEntityPort;
@@ -317,7 +320,7 @@ mod tests {
     use crate::runtime::impl_kv::KvAtomicOps;
     use std::sync::Arc;
 
-    fn servers() -> Vec<(&'static str, RedDBRuntime)> {
+    pub(super) fn servers() -> Vec<(&'static str, RedDBRuntime)> {
         let primary = crate::replication::ReplicationConfig::primary();
         [
             ("alone", crate::RedDBOptions::in_memory()),
@@ -335,7 +338,7 @@ mod tests {
         .collect()
     }
 
-    fn run_as(connection: u64, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<()> {
+    pub(super) fn run_as(connection: u64, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<()> {
         set_current_connection_id(connection);
         runtime.execute_query(sql).map(|_| ())
     }

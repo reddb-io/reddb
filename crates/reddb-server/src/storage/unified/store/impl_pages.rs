@@ -1843,6 +1843,7 @@ impl UnifiedStore {
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
+            replaced_rows: Default::default(),
             replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         }
@@ -2121,6 +2122,7 @@ impl UnifiedStore {
             vault_publication_lock: super::publication_fence::PublicationFence::new(),
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
+            replaced_rows: Default::default(),
             replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         };

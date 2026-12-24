@@ -1131,6 +1131,7 @@ impl PrimaryQueueStore {
         store
             .publish_rows(crate::storage::unified::store::RowPublication {
                 versioned_update: None,
+                replaces_keys: false,
                 replacements: Vec::new(),
                 inserts: Vec::new(),
                 deletes,
@@ -1169,6 +1170,7 @@ impl PrimaryQueueStore {
         store
             .publish_rows(crate::storage::unified::store::RowPublication {
                 versioned_update: None,
+                replaces_keys: false,
                 replacements: Vec::new(),
                 inserts: Vec::new(),
                 deletes: vec![(queue.to_string(), EntityId::new(lease.message_id))],

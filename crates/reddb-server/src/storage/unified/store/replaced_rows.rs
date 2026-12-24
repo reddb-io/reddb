@@ -14,6 +14,9 @@
 //! Everything here runs under the publication lock. No checkpoint and no other
 //! writer comes between the number, the rows and their log records.
 
+use super::commit::{StoreWalAction, StoreWalCaptureGuard};
+use super::keyed_write::KeyedPreimage;
+use super::row_publication::AnnouncedKeys;
 use super::*;
 use crate::storage::transaction::snapshot::{SnapshotManager, Xid};
 use std::collections::VecDeque;
@@ -26,6 +29,7 @@ const EXAMINED_PER_WRITE: usize = 2;
 const EXAMINED_PER_TURN: usize = 256;
 const TURNS_MAX: usize = 16;
 
+#[derive(Clone)]
 struct ReplacedRow {
     collection: Arc<str>,
     id: EntityId,
@@ -33,8 +37,8 @@ struct ReplacedRow {
     replaced: Xid,
 }
 
-/// The rows that were kept, oldest first. A restart forgets them: the rows on
-/// disk are invisible then, and the ordinary clean-up removes them.
+/// The rows that were kept, oldest first. A restart forgets them. Nobody reads
+/// the rows on disk after it, and they go as other old versions do.
 #[derive(Default)]
 pub(super) struct ReplacedRows(parking_lot::Mutex<VecDeque<ReplacedRow>>);
 
@@ -45,15 +49,14 @@ pub(super) struct KeyReplacement<'a> {
     snapshots: Option<&'a Arc<SnapshotManager>>,
     /// The number of this write in each collection, not yet committed.
     writers: Vec<(String, Xid)>,
-    rows: Vec<(String, UnifiedEntity)>,
-    /// Whether lookups of these keys that take no lock have to be told, and
-    /// the stripes of [`UnifiedStore::read_keyed`] that are told now.
-    announces: bool,
-    announced: u32,
+    /// The earlier rows, and whether they carry the number of this write.
+    rows: Vec<(String, UnifiedEntity, bool)>,
+    /// For lookups of these keys that take no lock.
+    announced: Option<AnnouncedKeys<'a>>,
 }
 
 impl<'a> KeyReplacement<'a> {
-    /// `announces` is false when the caller does it for the whole write.
+    /// `announces` is false when the caller has announced the keys.
     pub(super) fn begin(store: &'a UnifiedStore, announces: bool) -> Self {
         debug_assert!(store.vault_publication_lock.is_owned_by_current_thread());
         Self {
@@ -61,13 +64,11 @@ impl<'a> KeyReplacement<'a> {
             snapshots: store.snapshot_manager.get(),
             writers: Vec::new(),
             rows: Vec::new(),
-            announces,
-            announced: 0,
+            announced: announces.then(|| AnnouncedKeys::none(store)),
         }
     }
 
-    /// The `xmin` of the rows that this write stores in `collection`.
-    pub(super) fn number(&mut self, collection: &str) -> Option<Xid> {
+    fn number(&mut self, collection: &str) -> Option<Xid> {
         let snapshots = self.snapshots?;
         if let Some((_, xid)) = self.writers.iter().find(|(name, _)| name == collection) {
             return Some(*xid);
@@ -77,6 +78,13 @@ impl<'a> KeyReplacement<'a> {
         Some(xid)
     }
 
+    /// Gives a row that this write is about to store its number.
+    pub(super) fn stamp(&mut self, collection: &str, row: &mut UnifiedEntity) {
+        if let Some(xid) = self.number(collection) {
+            row.set_xmin(xid);
+        }
+    }
+
     /// `row` ends with this write. For every reader it stays as it is until
     /// [`take_effect`](Self::take_effect).
     pub(super) fn supersede(
@@ -84,10 +92,17 @@ impl<'a> KeyReplacement<'a> {
         collection: &str,
         mut row: UnifiedEntity,
     ) -> Result<(), StoreError> {
-        if self.announces {
-            self.announce(collection, &row);
+        if let Some(announced) = &mut self.announced {
+            announced.add_row(collection, &row);
         }
-        if let Some(xid) = self.number(collection) {
+        // An open transaction can have ended the row too. It has its own row
+        // of the key and must not see this one again: the row goes at once.
+        let live = row.xmax == 0
+            || self
+                .snapshots
+                .is_some_and(|snapshots| snapshots.is_aborted(row.xmax));
+        let number = if live { self.number(collection) } else { None };
+        if let Some(xid) = number {
             row.set_xmax(xid);
             let manager = self
                 .store
@@ -101,7 +116,8 @@ impl<'a> KeyReplacement<'a> {
                 manager.update(row.clone())?;
             }
         }
-        self.rows.push((collection.to_string(), row));
+        self.rows
+            .push((collection.to_string(), row, number.is_some()));
         Ok(())
     }
 
@@ -113,13 +129,13 @@ impl<'a> KeyReplacement<'a> {
                 snapshots.commit(xid);
             }
         }
-        for (collection, row) in std::mem::take(&mut self.rows) {
+        for (collection, row, stamped) in std::mem::take(&mut self.rows) {
             let id = row.id;
             // The number has committed: a snapshot that is not registered yet
             // will see it.
             if self
                 .snapshots
-                .is_some_and(|snapshots| snapshots.reads_replaced(row.xmin, row.xmax))
+                .is_some_and(|snapshots| stamped && snapshots.reads_replaced(row.xmin, row.xmax))
             {
                 self.store.keep_replaced_row(&collection, row)?;
             } else {
@@ -132,44 +148,21 @@ impl<'a> KeyReplacement<'a> {
         if let Err(error) = self.store.remove_unread_rows(EXAMINED_PER_WRITE) {
             tracing::warn!(%error, "earlier rows of a key stay for the clean-up");
         }
-        self.end_announcement();
+        // Not until the end of the disk write: lookups would wait for it.
+        self.announced = None;
         Ok(())
-    }
-
-    fn announce(&mut self, collection: &str, row: &UnifiedEntity) {
-        let Some(Value::Text(key)) = row
-            .data
-            .as_row()
-            .and_then(|fields| fields.get_field("key"))
-        else {
-            return;
-        };
-        let stripe = self.store.key_stripe(collection, key);
-        if self.announced & (1 << stripe) == 0 {
-            self.announced |= 1 << stripe;
-            self.store.stripe_generation(stripe).fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    fn end_announcement(&mut self) {
-        let mut announced = std::mem::take(&mut self.announced);
-        while announced != 0 {
-            let stripe = announced.trailing_zeros() as usize;
-            self.store.stripe_generation(stripe).fetch_add(1, Ordering::Release);
-            announced &= announced - 1;
-        }
     }
 }
 
 impl Drop for KeyReplacement<'_> {
-    /// A write that failed: its caller has restored the rows.
+    /// A write that failed before it took effect. Every reader has the earlier
+    /// rows again, and the caller restores them.
     fn drop(&mut self) {
         if let Some(snapshots) = self.snapshots {
             for (_, xid) in self.writers.drain(..) {
                 snapshots.rollback(xid);
             }
         }
-        self.end_announcement();
     }
 }
 
@@ -213,19 +206,42 @@ impl UnifiedStore {
             let Some(manager) = self.get_collection(collection) else {
                 continue;
             };
-            let mut ids = Vec::with_capacity(rows.len());
-            for row in rows {
-                // The clean-up may have been here, or a rollback of the write.
-                if manager
-                    .try_get(row.id, usize::MAX)?
-                    .is_some_and(|now| now.xmin == row.created && now.xmax == row.replaced)
-                {
-                    ids.push(row.id);
-                }
+            let deleted = self.remove_ended_rows(collection, &manager, rows);
+            let gone = deleted.as_deref().unwrap_or_default();
+            removed += gone.len();
+            // Another reader walks the disk pages, or the removal failed.
+            let mut kept = self.replaced_rows.0.lock();
+            for row in rows.iter().filter(|row| !gone.contains(&row.id)) {
+                kept.push_back(row.clone());
             }
-            removed += self.delete_batch(collection, &ids)?.len();
+            drop(kept);
+            deleted?;
         }
         Ok(removed)
+    }
+
+    /// Returns the ids of `rows` that are not stored any more.
+    fn remove_ended_rows(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        rows: &[ReplacedRow],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        let mut gone = Vec::with_capacity(rows.len());
+        let mut ended = Vec::with_capacity(rows.len());
+        for row in rows {
+            // The clean-up may have been here, or a rollback of the write.
+            if manager
+                .try_get(row.id, usize::MAX)?
+                .is_some_and(|now| now.xmin == row.created && now.xmax == row.replaced)
+            {
+                ended.push(row.id);
+            } else {
+                gone.push(row.id);
+            }
+        }
+        gone.extend(self.delete_batch_between_walks(collection, &ended)?);
+        Ok(gone)
     }
 
     /// For the background worker: the kept rows that no reader needs any more
@@ -249,38 +265,54 @@ impl UnifiedStore {
         self.replaced_rows.0.lock().len()
     }
 
+    /// The rows of `ids` that are stored, with their metadata.
+    pub(crate) fn stored_key_rows(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+    ) -> Result<Vec<KeyedPreimage>, StoreError> {
+        ids.iter()
+            .filter_map(|&id| {
+                self.try_get_with_metadata(collection, id, usize::MAX)
+                    .transpose()
+            })
+            .collect()
+    }
+
+    /// Deletes rows of keys in memory. A capture of the caller takes the log
+    /// records. The caller holds the publication lock.
+    pub(crate) fn stage_key_deletion(
+        &self,
+        collection: &str,
+        rows: &[KeyedPreimage],
+    ) -> Result<(), StoreError> {
+        let mut deletion = KeyReplacement::begin(self, true);
+        for (row, _) in rows {
+            deletion.supersede(collection, row.clone())?;
+        }
+        deletion.take_effect()
+    }
+
     /// Deletes rows of keys outside of a transaction. Returns those that were
-    /// there. An open capture of the caller takes the log records, and then
-    /// the caller restores the rows if it cannot write them.
+    /// there. With an open capture the caller writes the log records, and then
+    /// it restores the rows if that fails.
     pub(crate) fn delete_key_rows(
         &self,
         collection: &str,
         ids: &[EntityId],
     ) -> Result<Vec<EntityId>, StoreError> {
         let mut publication = Some(self.vault_publication_lock.lock());
-        let mut before = Vec::with_capacity(ids.len());
-        for &id in ids {
-            if let Some((row, metadata)) = self.try_get_with_metadata(collection, id, usize::MAX)? {
-                before.push((row, metadata));
-            }
-        }
+        let before = self.stored_key_rows(collection, ids)?;
         let deleted: Vec<EntityId> = before.iter().map(|(row, _)| row.id).collect();
         if deleted.is_empty() {
             return Ok(deleted);
         }
-        let mut replacement = KeyReplacement::begin(self, true);
-        let mut stage = || {
-            for (row, _) in &before {
-                replacement.supersede(collection, row.clone())?;
-            }
-            replacement.take_effect()
-        };
         if Self::deferred_store_wal_capture_active() {
-            stage()?;
+            self.stage_key_deletion(collection, &before)?;
             return Ok(deleted);
         }
-        let capture = super::commit::StoreWalCaptureGuard::begin(self.keyed_write_session()?);
-        let staged = stage();
+        let capture = StoreWalCaptureGuard::begin(self.keyed_write_session()?);
+        let staged = self.stage_key_deletion(collection, &before);
         let actions = capture.finish();
         // As in `write_keyed_row`: a failed ticket lives through the rollback.
         let mut pending = None;
@@ -301,29 +333,31 @@ impl UnifiedStore {
         Ok(deleted)
     }
 
-    /// Puts back rows that a write took away and could not log. The caller
-    /// holds the publication lock.
+    /// Puts back rows that a write ended and could not log. They may still be
+    /// there, with its number. The caller holds the publication lock.
     pub(crate) fn restore_key_rows(
         &self,
         collection: &str,
-        rows: &[(UnifiedEntity, Option<Metadata>)],
+        rows: &[KeyedPreimage],
     ) -> Result<(), StoreError> {
+        let _announced = self.announce_keys(rows.iter().map(|(row, _)| (collection, row)));
         for (row, _) in rows {
             self.apply_replayed_action(
-                &super::commit::StoreWalAction::DeleteEntityRecord {
+                &StoreWalAction::DeleteEntityRecord {
                     collection: collection.to_string(),
                     entity_id: row.id.raw(),
                 },
                 true,
             )?;
         }
-        // A deleted slot keeps its tombstone: the rows go to a new segment.
+        // A deleted slot keeps its tombstone, which would hide the restored
+        // row: the rows go to a new segment.
         if let Some(manager) = self.get_collection(collection) {
             manager.force_seal()?;
         }
         for (row, metadata) in rows {
             self.apply_replayed_action(
-                &super::commit::StoreWalAction::upsert_entity(
+                &StoreWalAction::upsert_entity(
                     collection,
                     row,
                     metadata.as_ref(),

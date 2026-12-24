@@ -346,6 +346,7 @@ impl UnifiedStore {
 
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts,
             deletes,
@@ -900,6 +901,7 @@ pub(crate) mod tests {
                 Ok((
                     RowPublication {
                         versioned_update: None,
+                        replaces_keys: false,
                         replacements: Vec::new(),
                         inserts: vec![
                             (

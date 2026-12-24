@@ -480,6 +480,31 @@ fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
         && store.try_resident_row_count(&table.table, None).is_some()
 }
 
+/// The collection of a statement that only writes keys with given values.
+fn written_keys_collection(expr: &QueryExpr) -> Option<&str> {
+    use reddb_rql::ast::{Expr, InsertEntityType, KvCommand};
+    match expr {
+        QueryExpr::KvCommand(
+            KvCommand::Put { collection, .. }
+            | KvCommand::Delete { collection, .. }
+            | KvCommand::Incr { collection, .. }
+            | KvCommand::Cas { collection, .. },
+        ) => Some(collection),
+        QueryExpr::Insert(insert)
+            if insert.entity_type == InsertEntityType::Kv
+                && insert.source.is_none()
+                && insert
+                    .value_exprs
+                    .iter()
+                    .flatten()
+                    .all(|value| matches!(value, Expr::Literal { .. })) =>
+        {
+            Some(&insert.table)
+        }
+        _ => None,
+    }
+}
+
 impl StatementExecutionFrame {
     pub(super) fn build(
         runtime: &RedDBRuntime,
@@ -974,7 +999,7 @@ impl StatementExecutionFrame {
     ) -> RedDBResult<DispatchPreparation> {
         runtime.validate_model_operations_before_auth(expr)?;
         self.check_query_privilege(runtime, expr)?;
-        self.release_snapshot_for_maintenance(expr);
+        self.release_snapshot(runtime, expr);
         if let Some(result) = self.try_short_circuit_if_not_exists(runtime, raw_query, expr)? {
             return Ok(DispatchPreparation::ShortCircuit(result));
         }
@@ -1028,7 +1053,17 @@ impl StatementExecutionFrame {
         }
     }
 
-    pub(super) fn release_snapshot_for_maintenance(&self, expr: &QueryExpr) {
+    /// Gives up what the statement does not need of its snapshot.
+    pub(super) fn release_snapshot(&self, runtime: &RedDBRuntime, expr: &QueryExpr) {
+        // Such a statement reads its keys under their locks with a new
+        // snapshot. With its own it would keep every row that it replaces.
+        if written_keys_collection(expr)
+            .is_some_and(|name| !super::rls_injection::rls_is_enabled(runtime, name))
+        {
+            if let Some(retention) = &*self.snapshot_retention.borrow() {
+                retention.reads_no_rows();
+            }
+        }
         if matches!(
             expr,
             QueryExpr::MaintenanceCommand(reddb_rql::ast::MaintenanceCommand::Vacuum { .. })

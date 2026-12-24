@@ -1542,6 +1542,9 @@ impl RedDBRuntime {
                                     );
                                 }
                             }
+                            if let Err(error) = rt.db().store().remove_unread_replaced_rows() {
+                                tracing::warn!(%error, "earlier rows of keys stay for the clean-up");
+                            }
                             rt.try_reclaim_history_burst();
                             if !rt.hardware_governor().should_shed_background() {
                                 rt.checkpoint_for_waiting_reclaim();

@@ -152,7 +152,9 @@ impl UnifiedStore {
     /// the load lasted and their backlog grew without bound. A short wait is
     /// enough to take a turn between statements; a checkpoint holding the
     /// fence for longer still makes the tick give up until the next one.
-    fn maintenance_fence(&self) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
+    pub(super) fn maintenance_fence(
+        &self,
+    ) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         self.vault_publication_lock
             .try_lock_for(MAINTENANCE_FENCE_WAIT)
     }

@@ -148,6 +148,7 @@ impl StoreBlobCacheL2 {
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts: vec![
                 (
@@ -179,6 +180,7 @@ impl StoreBlobCacheL2 {
             .is_owned_by_current_thread());
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
@@ -203,6 +205,7 @@ impl StoreBlobCacheL2 {
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
@@ -373,6 +376,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         let previous = find_value(&self.store, &key).map(|(id, _)| (COLLECTION.to_string(), id));
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
@@ -425,6 +429,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         }
         self.publish_rows(RowPublication {
             versioned_update: None,
+            replaces_keys: false,
             replacements: Vec::new(),
             inserts,
             deletes,

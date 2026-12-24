@@ -520,6 +520,7 @@ pub struct UnifiedStore {
     /// ordered under the exclusive barrier.
     pub(super) result_cache_epoch_active: std::sync::atomic::AtomicBool,
     row_publications: row_publication::RowPublicationQueue,
+    replaced_rows: replaced_rows::ReplacedRows,
     /// Largest serialized entity a primary may accept, because its record must
     /// fit in one gRPC message. Zero when this server is not a primary.
     replicated_entity_limit: std::sync::atomic::AtomicUsize,
@@ -650,11 +651,13 @@ struct ConfigReads {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
+pub(crate) use keyed_write::KeyedPreimage;
 pub(crate) mod publication_fence;
 mod range_cursor;
 pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;
 pub(crate) use result_cache_epoch::ResultCacheRange;
+mod replaced_rows;
 mod row_publication;
 pub(crate) mod secret_guard;
 mod wal_archive_tap;

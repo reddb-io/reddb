@@ -1952,4 +1952,95 @@ mod tests {
         assert!(!mgr.is_aborted(active));
         assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));
     }
+
+    /// A writer that has committed.
+    fn committed(m: &SnapshotManager) -> Xid {
+        let xid = m.begin_in("pairs");
+        m.commit(xid);
+        xid
+    }
+
+    #[test]
+    fn a_replaced_row_is_read_by_whoever_sees_it_and_not_its_successor() {
+        let m = Arc::new(SnapshotManager::new());
+        let first = committed(&m);
+        let (_, reads_first) = m.fresh_retained_snapshot();
+        let second = committed(&m);
+        let (_, reads_second) = m.fresh_retained_snapshot();
+        let third = committed(&m);
+        let (_, reads_third) = m.fresh_retained_snapshot();
+        assert!(m.reads_replaced(first, second));
+        assert!(m.reads_replaced(second, third));
+        // The readers end in another order than they began.
+        drop(reads_second);
+        assert!(m.reads_replaced(first, second));
+        assert!(!m.reads_replaced(second, third), "the first saw neither");
+        drop(reads_first);
+        assert!(!m.reads_replaced(first, second));
+        drop(reads_third);
+    }
+
+    #[test]
+    fn readers_with_one_horizon_can_read_different_rows() {
+        let m = Arc::new(SnapshotManager::new());
+        let open = m.begin();
+        let writer = m.begin_in("pairs");
+        let (hides, before) = m.fresh_retained_snapshot();
+        m.commit(writer);
+        let (sees, after) = m.fresh_retained_snapshot();
+        assert!(hides.in_progress.contains(&open) && sees.in_progress.contains(&open));
+        assert!(hides.in_progress.contains(&writer) && !sees.in_progress.contains(&writer));
+        let replaced = committed(&m);
+        assert!(m.reads_replaced(writer, replaced), "the second one sees it");
+        drop(after);
+        assert!(
+            !m.reads_replaced(writer, replaced),
+            "the first one hides it"
+        );
+        drop(before);
+        m.commit(open);
+    }
+
+    #[test]
+    fn a_transaction_reads_replaced_rows_until_its_end() {
+        let m = Arc::new(SnapshotManager::new());
+        let created = committed(&m);
+        let reader = m.begin();
+        m.snapshot(reader);
+        let replaced = committed(&m);
+        assert!(m.reads_replaced(created, replaced));
+        m.commit(reader);
+        assert!(!m.reads_replaced(created, replaced));
+    }
+
+    #[test]
+    fn nobody_reads_undone_rows_or_those_of_a_statement_that_only_writes() {
+        let m = Arc::new(SnapshotManager::new());
+        let created = committed(&m);
+        let undone = m.begin_in("pairs");
+        m.rollback(undone);
+        let (_, statement) = m.fresh_retained_snapshot();
+        let replaced = committed(&m);
+        assert!(m.reads_replaced(created, replaced));
+        assert!(!m.reads_replaced(undone, replaced));
+        statement.reads_no_rows();
+        assert!(!m.reads_replaced(created, replaced));
+    }
+
+    #[test]
+    fn a_number_from_the_reserve_is_hidden_until_it_is_used() {
+        let m = Arc::new(SnapshotManager::new());
+        let created = m.allocate_committed_xid();
+        let (snapshot, reader) = m.fresh_retained_snapshot();
+        let replaced = m.allocate_committed_xid();
+        assert!(
+            !snapshot.sees(replaced, XID_NONE),
+            "used after the snapshot"
+        );
+        assert!(m.reads_replaced(created, replaced));
+        let next = m.allocate_committed_xid();
+        assert!(!m.reads_replaced(replaced, next), "not seen by the reader");
+        drop(reader);
+        assert!(!m.reads_replaced(created, replaced));
+    }
 }
