@@ -3531,6 +3531,7 @@ impl RedDBRuntime {
         let mut seen = IntraBatchSeen::MonotonicI64(None);
         let mut pk_buf: Vec<u8> = Vec::with_capacity(n.saturating_mul(8));
         let mut pk_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+        let mut pk_stripes = 0u64;
         let mut stack = [0u8; 16];
         let mut key_buf: Vec<u8> = Vec::new();
         for (row_index, row) in rows.iter().enumerate() {
@@ -3668,6 +3669,8 @@ impl RedDBRuntime {
             let enc = crate::runtime::value_to_bytes_cow(val, &mut stack);
             pk_buf.extend_from_slice(&enc);
             pk_ranges.push((start, pk_buf.len()));
+            pk_stripes |=
+                1 << crate::application::collection_contract_enforcer::pk_value_stripe(val);
         }
 
         // Snapshot secondary indexed columns (skipped entirely on PK-only tables).
@@ -3824,7 +3827,10 @@ impl RedDBRuntime {
                 &manager,
             );
         let (ids, pending_wal, staged_primary) = {
-            let _constraint_guard = constraint_lock.lock();
+            // The keys are enough: if one of them is in the index, or may be,
+            // the batch goes on to the writer that locks the table. A point
+            // UPDATE keeps its lock while it waits for the disk (B-801).
+            let _constraint_guard = constraint_lock.lock_pk_stripes(pk_stripes);
             let topology_lock = idx_store.collection_topology_lock(collection);
             let _topology_guard = topology_lock.read();
             let drifted = self.ddl_epoch() != ddl_epoch
