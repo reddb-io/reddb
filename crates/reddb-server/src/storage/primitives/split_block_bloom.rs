@@ -36,7 +36,7 @@ pub struct Block {
 
 impl std::fmt::Debug for Block {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Block({:08x?})", &self.words)
+        write!(f, "Block({:08x?})", self.words)
     }
 }
 

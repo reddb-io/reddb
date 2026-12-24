@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 
 def prepare(messages, destination):
@@ -56,7 +57,8 @@ def prepare(messages, destination):
     if required not in listing:
         raise RuntimeError("the executable lacks the real historical runtime qualification")
 
-    compiler = subprocess.check_output(["rustc", "+1.95.0", "-vV"], text=True)
+    pinned = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    compiler = subprocess.check_output(["rustc", f"+{pinned}", "-vV"], text=True)
     host = next(line.removeprefix("host: ") for line in compiler.splitlines()
                 if line.startswith("host: "))
     if host != "x86_64-unknown-linux-gnu":

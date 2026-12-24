@@ -600,10 +600,7 @@ impl<T> ShardedRwLock<T> {
         let mut acquired: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
             std::array::from_fn(|_| None);
         for (i, slot) in self.slots.iter().enumerate() {
-            match slot.0.try_write() {
-                Some(guard) => acquired[i] = Some(guard),
-                None => return None,
-            }
+            acquired[i] = Some(slot.0.try_write()?);
         }
         let guards = acquired.map(|g| g.expect("all slots acquired"));
         // SAFETY: Holding all 16 write guards guarantees exclusive access.
@@ -636,10 +633,7 @@ impl<T> ShardedRwLock<T> {
                     }
                 },
             };
-            match slot.0.try_write_until(dl) {
-                Some(guard) => acquired[i] = Some(guard),
-                None => return None,
-            }
+            acquired[i] = Some(slot.0.try_write_until(dl)?);
         }
         let guards = acquired.map(|g| g.expect("all slots acquired"));
         // SAFETY: Holding all 16 write guards in ascending order guarantees

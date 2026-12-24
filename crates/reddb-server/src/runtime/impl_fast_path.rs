@@ -3546,13 +3546,12 @@ impl RedDBRuntime {
                 columns: comp_cols,
                 descending,
             }
-        } else if let Some(idx) = idx_store.find_hash_index_for_column(&tq.table, &eq_col) {
+        } else {
+            let idx = idx_store.find_hash_index_for_column(&tq.table, &eq_col)?;
             RangeAccessPlan::EqHashTopK {
                 hash_index_name: Arc::from(idx.hash_lookup_name().as_ref()),
                 descending,
             }
-        } else {
-            return None;
         };
 
         let projections = effective_table_projections(&tq);

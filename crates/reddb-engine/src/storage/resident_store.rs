@@ -135,7 +135,7 @@ impl ResidentStore {
             // 48-bit local sequence starts at least at `cluster_seq_high_water`.
             let _ = self
                 .next_entity_id
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                     let cur_seq = cur & Self::CLUSTER_SEQ_MASK;
                     let target = cur_seq.max(seq_hw).max(1);
                     (cur != target).then_some(target)

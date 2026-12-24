@@ -14,7 +14,7 @@ from report import write_report
 
 HERE = Path(__file__).resolve().parent
 ARCH = {"arm64": "aarch64", "amd64": "x86_64"}
-RUST = "rust:1.95-slim-bookworm"
+RUST = "rust:1.100.1-slim-bookworm"
 PYTHON = "python:3.12-slim-trixie"
 
 

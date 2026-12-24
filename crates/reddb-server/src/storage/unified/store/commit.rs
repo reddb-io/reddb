@@ -282,7 +282,7 @@ impl CachePaddedAtomicU64 {
         fetch_order: Ordering,
         f: impl FnMut(u64) -> Option<u64>,
     ) -> Result<u64, u64> {
-        self.0.fetch_update(set_order, fetch_order, f)
+        self.0.try_update(set_order, fetch_order, f)
     }
 }
 

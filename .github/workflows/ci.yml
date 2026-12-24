@@ -312,7 +312,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -454,9 +454,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: rustfmt, clippy
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -464,7 +462,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-rust-1.91.0
+          shared-key: ubuntu-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build workflow contracts
@@ -511,7 +509,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -519,7 +517,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-rust-1.91.0
+          shared-key: ubuntu-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Real `red` binary against an R2-semantics S3 server
@@ -548,7 +546,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -556,7 +554,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-rust-1.91.0
+          shared-key: ubuntu-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Run sqllogictest conformance corpus against the server engine
@@ -583,14 +581,14 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: drivers-python-rust-1.91.0
+          shared-key: drivers-python-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
           workspaces: drivers/python -> target
@@ -629,7 +627,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -639,7 +637,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: drivers-node-rust-1.91.0
+          shared-key: drivers-node-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
           workspaces: drivers/node -> target
@@ -688,13 +686,13 @@ jobs:
             args: --all-features
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-features-rust-1.91.0-${{ matrix.features.label }}
+          shared-key: ubuntu-features-rust-${{ matrix.features.label }}
           cache-on-failure: "true"
       - name: cargo check
         run: cargo check --locked ${{ matrix.features.args }}
@@ -715,7 +713,7 @@ jobs:
       CARGO_TARGET_DIR: target/client-size
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -772,7 +770,7 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h . "$RUNNER_TEMP"
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -904,7 +902,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -1006,7 +1004,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -1014,7 +1012,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: driver-runnable-examples-rust-1.91.0
+          shared-key: driver-runnable-examples-rust
           cache-on-failure: "true"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -1085,7 +1083,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -1093,7 +1091,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-publish-dryrun-rust-1.91.0
+          shared-key: ubuntu-publish-dryrun-rust
           cache-on-failure: "true"
       - name: cargo package (workspace manifests)
         run: cargo package --workspace --allow-dirty --no-verify
@@ -1160,7 +1158,7 @@ jobs:
       RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -1168,7 +1166,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-rust-1.91.0
+          shared-key: ubuntu-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
@@ -1207,13 +1205,13 @@ jobs:
       RED_S3_SECRET_KEY: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ubuntu-rust-1.91.0
+          shared-key: ubuntu-rust
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Start Floci
@@ -1270,13 +1268,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: windows-rust-1.91.0
+          shared-key: windows-rust
           cache-on-failure: "true"
       - name: Check
         run: cargo check --locked --all
@@ -1306,13 +1304,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-rust-1.91.0
+          shared-key: macos-rust
           cache-on-failure: "true"
       - name: Check
         run: cargo check --locked --all
@@ -1387,7 +1385,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'

@@ -156,9 +156,7 @@ impl HyperLogLog {
 
     /// Clear the HLL
     pub fn clear(&mut self) {
-        for reg in &mut self.registers {
-            *reg = 0;
-        }
+        self.registers.fill(0);
     }
 
     /// Memory usage in bytes

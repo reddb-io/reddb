@@ -1113,14 +1113,10 @@ fn sql_requests_read_write_escalation(sql: &str) -> bool {
             }
         }
     }
-    if word(&first.token, "RESET")
+    word(&first.token, "RESET")
         && tokens
             .get(1)
             .is_some_and(|tok| word(&tok.token, "default_transaction_read_only"))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_read_only_query_expr(expr: &QueryExpr) -> bool {

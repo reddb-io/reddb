@@ -506,6 +506,7 @@ impl Sq8Index {
             }
             row += 4;
         }
+        #[allow(clippy::needless_range_loop)]
         for row in row..rows.end {
             let raw_dot = sq8_dot_one(query.vector, codes(row));
             out.push(finalize_sq8_candidate(self.meta[row], raw_dot, query));

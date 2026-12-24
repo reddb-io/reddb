@@ -385,7 +385,7 @@ jobs:
           node scripts/sync-version.js
           bash scripts/check-versions.sh
 
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
@@ -573,9 +573,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *sync-release-version
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools-preview
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -596,9 +597,10 @@ jobs:
       - name: Build (musl, static + Clean-Room PGO + fat LTO)
         # Keep the pinned messense musl-cross Docker images so C/C++ crypto and
         # compression crates (aws-lc-sys, ring, zstd-sys) link strictly against
-        # musl without glibc leaks. Mount only registry/ and git/ into the
-        # container's /root/.cargo (preserving the image's /root/.cargo/bin and
-        # /root/.cargo/config.toml cross-linker config), run PGO Pass 1 into a
+        # musl without glibc leaks. The image's own Rust is a different version,
+        # so mount the pinned toolchain from the host and put it first in PATH.
+        # Mount only registry/ and git/ into the container's /root/.cargo
+        # (preserving its config.toml cross-linker config), run PGO Pass 1 into a
         # disposable target dir outside the cache, train cleanly on the host
         # (natively for x86_64, via qemu-aarch64-static for aarch64), then
         # compile Pass 2 with `--profile release-pgo` (`opt-level=3`, `lto=fat`,
@@ -615,9 +617,7 @@ jobs:
           PGO_GEN_TARGET="$RUNNER_TEMP/pgo-musl-gen-${{ matrix.asset_name }}"
           rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
           mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git" "$PGO_DIR" "$PGO_GEN_TARGET"
-          cp rust-toolchain.toml "$RUNNER_TEMP/rust-toolchain.toml"
-          trap 'mv -f "$RUNNER_TEMP/rust-toolchain.toml" rust-toolchain.toml 2>/dev/null || true' EXIT
-          rm -f rust-toolchain.toml
+          RUST_SYSROOT=$(rustc --print sysroot)
 
           echo "=== Static Pass 1: build red_client + PGO-instrumented red (${{ matrix.target }}) ==="
           docker run --rm \
@@ -627,9 +627,12 @@ jobs:
             -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
             -v "$PGO_DIR:/pgo-data" \
             -v "$PGO_GEN_TARGET:/pgo-gen-target" \
+            -v "$RUST_SYSROOT:/rust:ro" \
             -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
             bash -lc '
               set -euo pipefail
+              export PATH="/rust/bin:$PATH"
+              rustc --version
               cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
               CARGO_TARGET_DIR=/pgo-gen-target \
                 CARGO_PROFILE_RELEASE_LTO=false \
@@ -669,12 +672,13 @@ jobs:
             -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
             -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
             -v "$PGO_DIR:/pgo-data" \
+            -v "$RUST_SYSROOT:/rust:ro" \
             -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
             bash -lc '
               set -euo pipefail
+              export PATH="/rust/bin:$PATH"
               FINAL_RUSTFLAGS="-C target-feature=+crt-static"
               if [[ "$PGO_READY" == "true" ]]; then
-                rustup component add llvm-tools-preview
                 LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
                 test -x "$LLVM_PROFDATA"
                 "$LLVM_PROFDATA" merge -o /pgo-data/merged.profdata /pgo-data/*.profraw
@@ -752,7 +756,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - *sync-release-version
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
       - uses: ./.github/actions/install-protoc
@@ -932,7 +936,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *sync-release-version
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -1437,7 +1441,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' && needs.plan.outputs.publish_cargo == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -2250,7 +2254,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -2482,7 +2486,9 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -2495,16 +2501,15 @@ jobs:
           set -euo pipefail
           CARGO_CACHE_DIR="${CARGO_HOME:-$HOME/.cargo}"
           mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git" docker-bin/amd64 staging-candidate
-          # The toolchain image has its own Rust with the musl target.
-          rm -f rust-toolchain.toml
-          docker run --rm \
+          # The image's own Rust is a different version. Use the pinned one.
+          docker run --rm -v "$(rustc --print sysroot):/rust:ro" \
             -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
             -e RUSTFLAGS="-C target-feature=+crt-static" \
             -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
             -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
             -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
             -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
-            bash -lc 'cargo build --locked --profile release-fast --target x86_64-unknown-linux-musl --bin red'
+            bash -lc 'PATH="/rust/bin:$PATH" cargo build --locked --profile release-fast --target x86_64-unknown-linux-musl --bin red'
           sudo chown -R "$(id -u):$(id -g)" target "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
           cp target/x86_64-unknown-linux-musl/release-fast/red docker-bin/amd64/red-static
           strip docker-bin/amd64/red-static

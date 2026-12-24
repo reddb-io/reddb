@@ -59,7 +59,7 @@ impl QueueSubscriptionState {
     fn consume_credits(&self, n: u32) {
         let _ = self
             .credits
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(n))
             });
     }
@@ -70,7 +70,7 @@ impl QueueSubscriptionState {
         }
         let _ = self
             .credits
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_add(add).min(QUEUE_SUBSCRIBE_MAX_PREFETCH))
             });
         self.credit_notify.notify_one();

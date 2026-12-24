@@ -576,10 +576,7 @@ pub fn shortest_path<N: Clone + Ord>(
         if cur == si {
             break;
         }
-        match pred[cur] {
-            Some(p) => cur = p,
-            None => return None, // no predecessor yet not src: unreachable.
-        }
+        cur = pred[cur]?; // no predecessor yet not src: unreachable.
     }
     path_idx.reverse();
 
