@@ -2623,6 +2623,13 @@ impl IndexMethodKind {
 pub(crate) const DEFAULT_H3_RESOLUTION: u8 = 9;
 
 #[cfg(test)]
+thread_local! {
+    /// How often this thread searched for the index of an equality.
+    pub(crate) static HASH_INDEX_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + Sync>;
 
 #[cfg(test)]
@@ -4433,6 +4440,8 @@ impl IndexStore {
         collection: &str,
         column: &str,
     ) -> Option<RegisteredIndex> {
+        #[cfg(test)]
+        HASH_INDEX_SEARCHES.with(|searches| searches.set(searches.get() + 1));
         self.registry
             .read()
             .values()
