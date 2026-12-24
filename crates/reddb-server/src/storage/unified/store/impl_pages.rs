@@ -3680,7 +3680,7 @@ impl UnifiedStore {
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_collection: Option<&str>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
-        release: &mut dyn FnMut(),
+        release: Option<&mut dyn FnMut()>,
     ) -> Result<(), StoreError> {
         if repack_collection.is_some() {
             return self.persist_checkpoint(
@@ -3698,7 +3698,7 @@ impl UnifiedStore {
             RepackScope::None,
             row_blocks,
             true,
-            Some(release),
+            release,
         )
     }
 
@@ -4487,6 +4487,40 @@ impl UnifiedStore {
                 self.volume_deltas.note_off_lock_overflow_reclaimed(count);
             }
         }
+        // The pages are written while writers run when every base can be
+        // installed before them, or left as it is for a reader: from the
+        // cut on, what a writer adds belongs to the next checkpoint. Until
+        // the catalog is durable the whole WAL is kept, so a crash replays
+        // these changes over the previous one.
+        let release = release.filter(|_| {
+            let wait = super::checkpoint_delta::ReaderWaits::new(false);
+            let possible = truncate_wal
+                && checkpoint.is_some()
+                && deferred_for_readers.is_empty()
+                && collections.iter().all(|(name, manager)| {
+                    if checkpoint_versions
+                        .get(name)
+                        .is_some_and(|version| version.has_unprojected_rows)
+                    {
+                        return false;
+                    }
+                    // Asking a base whose lock is reserved here would wait for it.
+                    if !replaced.contains(name)
+                        || reservations.contains_key(name)
+                        || !manager.has_backing()
+                    {
+                        return true;
+                    }
+                    let reservation = manager.reserve_backing(wait.next());
+                    let reserved = reservation.is_some();
+                    reservations.extend(reservation.map(|base| (name.clone(), base)));
+                    reserved
+                });
+            if !possible && reader_waits.is_none() {
+                reservations.clear();
+            }
+            possible
+        });
         let timing = CheckpointPhase::start("publish", "");
         let mut unpublished = Some(self.prepare_catalog(
             pager,
@@ -4497,25 +4531,6 @@ impl UnifiedStore {
             &reservations,
             &known_entity_counts,
         )?);
-        // The pages are written while writers run when every base can be
-        // installed now, without waiting for a reader without bound: from the
-        // cut on, what a writer adds belongs to the next checkpoint. Until
-        // the catalog is durable the whole WAL is kept, so a crash replays
-        // these changes over the previous one.
-        let release = release.filter(|_| {
-            truncate_wal
-                && checkpoint.is_some()
-                && deferred_for_readers.is_empty()
-                && reader_waits.is_some()
-                && collections.iter().all(|(name, manager)| {
-                    checkpoint_versions.get(name).is_none_or(|version| {
-                        !version.has_unprojected_rows
-                            && (reservations.contains_key(name)
-                                || !rebuilt_indices.contains_key(name)
-                                || (manager.has_backing() && !replaced.contains(name)))
-                    })
-                })
-        });
         if release.is_none() {
             let prepared = unpublished.take().expect("catalog prepared above");
             self.publish_catalog(pager, prepared)?;
@@ -4677,17 +4692,22 @@ impl UnifiedStore {
                                 self.format_version(),
                                 read_max,
                             )
-                        } else if let Some(wait) = backing_wait().filter(|_| {
-                            // A base may be left as it is when this checkpoint
-                            // changed it in place (it already reads what was
-                            // published), or when the collection has none yet
-                            // (its rows are all resident; a delta is refused
-                            // until it has one, see `sparse_checkpoint_tree`).
-                            // A replaced tree over an existing base was locked
-                            // above or deferred; one that was not is installed
-                            // whatever it waits for.
-                            !manager.has_backing() || !replaced.contains(name)
-                        }) {
+                        } else if let Some(wait) = backing_wait()
+                            .or(release
+                                .is_some()
+                                .then(|| super::checkpoint_delta::deferrable_backing_wait(false)))
+                            .filter(|_| {
+                                // A base may be left as it is when this checkpoint
+                                // changed it in place (it already reads what was
+                                // published), or when the collection has none yet
+                                // (its rows are all resident; a delta is refused
+                                // until it has one, see `sparse_checkpoint_tree`).
+                                // A replaced tree over an existing base was locked
+                                // above or deferred; one that was not is installed
+                                // whatever it waits for.
+                                !manager.has_backing() || !replaced.contains(name)
+                            })
+                        {
                             match manager.publish_checkpoint_backing_within(
                                 wait,
                                 cut,

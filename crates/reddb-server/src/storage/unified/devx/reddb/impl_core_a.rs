@@ -1197,17 +1197,19 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, Default::default(), None, &mut || {})?;
+        self.flush_local_data(false, None, Default::default(), None, None)?;
         self.finish_local_flush()
     }
 
     /// The caller owns publication through the first durable data cut. It
-    /// retires its runtime overlays and releases publication in finish_cut.
+    /// retires its runtime overlays and releases publication in finish_cut,
+    /// which runs before the pages are written when `release_early` allows it.
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release_early: bool,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1221,7 +1223,8 @@ impl RedDB {
                 finish();
             }
         };
-        self.flush_local_data(true, prepared, deferral, repack_collection, &mut finish)?;
+        let release: Option<&mut dyn FnMut()> = release_early.then_some(&mut finish);
+        self.flush_local_data(true, prepared, deferral, repack_collection, release)?;
         finish();
         self.finish_local_flush()
     }
@@ -1232,7 +1235,7 @@ impl RedDB {
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
-        release: &mut dyn FnMut(),
+        release: Option<&mut dyn FnMut()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
