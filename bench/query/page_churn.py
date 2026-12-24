@@ -130,7 +130,6 @@ def main():
 
     binary, root = options.binary.resolve(strict=True), options.out.resolve()
     root.mkdir()
-    os.environ["REDDB_EXPERIMENTAL_CHECKPOINT_BATCH_POSTING_DELETES"] = "0"
     seed = root / "seed"
     seed.mkdir()
     with server(binary, seed, "seed") as (client, _):
