@@ -2149,6 +2149,7 @@ impl RedDBRuntime {
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
                         let has_foreign_keys = self.db().has_foreign_keys(None);
+                        let written_keys = self.lock_written_keys(conn_id);
                         let _vault_guard =
                             (has_vault_writes || has_graph_contracts || has_foreign_keys)
                                 .then(|| store.vault_publication_lock.lock());
@@ -2177,12 +2178,21 @@ impl RedDBRuntime {
                             // conflict validation through WAL append and xid visibility.
                             // Undo takes index topology first and must run outside it.
                             let publication = store.vault_publication_lock.lock();
-                            if let Err(err) = self.check_table_row_write_conflicts(
-                                conn_id,
-                                &ctx.snapshot,
-                                &own_xids,
-                                ctx.isolation,
-                            ) {
+                            if let Err(err) = self
+                                .check_table_row_write_conflicts(
+                                    conn_id,
+                                    &ctx.snapshot,
+                                    &own_xids,
+                                    ctx.isolation,
+                                )
+                                .and_then(|()| {
+                                    self.check_key_write_conflicts(
+                                        &written_keys,
+                                        &ctx.snapshot,
+                                        &own_xids,
+                                    )
+                                })
+                            {
                                 drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
@@ -2256,6 +2266,7 @@ impl RedDBRuntime {
                                 self.recover_transactional_replication()
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
+                                drop(written_keys);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {

@@ -2717,7 +2717,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
-        crate::runtime::kv_write::create_checked(self, input)
+        crate::runtime::kv_write::create_or_replace(self, input)
     }
 
     fn create_timeseries_point(
