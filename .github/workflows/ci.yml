@@ -6,43 +6,23 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_BUILD_JOBS: 4
-  CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
-  RUST_MIN_STACK: 8388608
-
 jobs:
-  server:
-    name: Saved columns, v1.62.26 and with the range patch
+  model:
+    name: Count by position, model
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Build on v1.62.26
-        run: cargo test --locked -p reddb-io-server --test saved_column_readers --test range_count --no-run
-      - name: v1.62.26, older readers and removed rows
-        run: cargo test --locked -p reddb-io-server --test saved_column_readers -- --nocapture --test-threads=1
-      - name: v1.62.26, the range test must fail on the plan
+      - name: Cases
+        run: |
+          rustc --edition 2021 -O -C debug-assertions=on --test .github/range-count/count_by_rank_v3.rs -o "$RUNNER_TEMP/cases"
+          "$RUNNER_TEMP/cases" --nocapture
+      - name: Costs, twice
         if: ${{ !cancelled() }}
         run: |
-          if cargo test --locked -p reddb-io-server --test range_count -- --nocapture > "$RUNNER_TEMP/before.txt" 2>&1; then
-            cat "$RUNNER_TEMP/before.txt"; exit 1
-          fi
-          cat "$RUNNER_TEMP/before.txt"
-          grep -q 'left: "rows"' "$RUNNER_TEMP/before.txt"
-      - name: With the patch
-        if: ${{ !cancelled() }}
-        run: |
-          git apply --verbose .github/range-count/range-bounds.patch
-          cargo test --locked -p reddb-io-server --no-fail-fast --test range_count --test saved_column_readers --test sql_table_projection -- --nocapture --test-threads=1
+          rustc --edition 2021 -O .github/range-count/count_by_rank_v3.rs -o "$RUNNER_TEMP/costs"
+          lscpu | grep 'Model name'
+          for i in 1 2; do echo "run $i"; "$RUNNER_TEMP/costs"; done
