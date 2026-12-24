@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
+use crate::application::entity_payload::{json_string_array_field, parse_kv_value};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
 
@@ -654,19 +655,9 @@ impl RedDBServer {
             Err(response) => return response,
         };
 
-        let value = match payload.get("value") {
-            Some(JsonValue::String(s)) => Value::text(s.clone()),
-            Some(JsonValue::Integer(n)) => Value::Integer(*n),
-            Some(JsonValue::Number(n)) => {
-                if n.fract().abs() < f64::EPSILON {
-                    Value::Integer(*n as i64)
-                } else {
-                    Value::Float(*n)
-                }
-            }
-            Some(JsonValue::Bool(b)) => Value::Boolean(*b),
-            Some(JsonValue::Null) | None => Value::Null,
-            Some(other) => Value::Json(crate::json::to_vec(other).unwrap_or_default()),
+        let value = match parse_kv_value(&payload) {
+            Ok(value) => value,
+            Err(err) => return json_error(400, err.to_string()),
         };
         let tags = match json_string_array_field(&payload, "tags") {
             Ok(tags) => tags,
@@ -1397,22 +1388,6 @@ fn schema_validate_row(
             let mapped = crate::runtime::analytics_schema_registry::validation_error_to_reddb(err);
             Some(mapped.to_string())
         }
-    }
-}
-
-fn json_string_array_field(payload: &JsonValue, field: &str) -> Result<Vec<String>, String> {
-    match payload.get(field) {
-        None | Some(JsonValue::Null) => Ok(Vec::new()),
-        Some(JsonValue::Array(values)) => values
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| format!("field '{field}' must be an array of strings"))
-            })
-            .collect(),
-        _ => Err(format!("field '{field}' must be an array of strings")),
     }
 }
 

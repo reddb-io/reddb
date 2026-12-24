@@ -132,6 +132,14 @@ pub fn try_strip_within_prefix(input: &str) -> Result<Option<(ScopeOverride, &st
     }
 }
 
+/// `input` without its `WITHIN` prefixes: the statement that runs.
+pub(crate) fn inner_statement(mut input: &str) -> Result<&str, String> {
+    while let Some((_, inner)) = try_strip_within_prefix(input)? {
+        input = inner;
+    }
+    Ok(input)
+}
+
 fn expect_ident(lexer: &mut Lexer<'_>, expected: &str) -> Result<(), String> {
     let spanned = lexer.next_token().map_err(|e| e.to_string())?;
     match spanned.token {

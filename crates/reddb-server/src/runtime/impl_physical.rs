@@ -460,9 +460,11 @@ impl RedDBRuntime {
             let rollup_collection =
                 metrics_rollup_collection_for_retention(&contract.name, &policy.target);
             if store.get_collection(&rollup_collection).is_none() {
-                store
-                    .create_collection(&rollup_collection)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                    &self.inner.db.snapshot(),
+                    &rollup_collection,
+                    crate::catalog::CollectionModel::TIME_SERIES,
+                )?;
             }
 
             let mut buckets = BTreeMap::<MetricsRollupKey, MetricsRollupAccumulator>::new();
