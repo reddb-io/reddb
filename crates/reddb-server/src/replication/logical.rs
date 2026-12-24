@@ -1688,6 +1688,8 @@ impl LogicalChangeApplier {
                 // The live version can't be used when it comes from an earlier
                 // attempt at this change, because the version before that one is
                 // then live again.
+                #[cfg(test)]
+                eprintln!("WHY apply: closed {found} one {one_version}");
                 let head = store
                     .try_live_table_row_head(&record.collection, entity.logical_id())
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
@@ -2618,10 +2620,24 @@ mod tests {
         }
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
         let mut lsn = ROWS;
+        let look = |db: &RedDB, row: u64| {
+            let store = db.store();
+            let users = store.get_collection("users").expect("users");
+            let show = |e: Option<UnifiedEntity>| e.map(|e| format!("id {} row {} xmin {} xmax {} branch {} kind {:?}", e.id, e.logical_id(), e.xmin, e.xmax, e.branch_version().is_some(), e.kind));
+            eprintln!("WHY row {row}: walks {} vcs {:?} head {:?} | get {:?} | hint {:?} | runtime {}",
+                ROW_VERSION_WALKS.with(|walks| walks.get()),
+                store.get_collection(crate::application::vcs_collections::SETTINGS).map(|s| s.identity_counters()),
+                store.try_live_table_row_head("users", EntityId::new(row)).map(show),
+                users.try_get(EntityId::new(row), usize::MAX).map(show),
+                users.try_hinted_live_row_version(EntityId::new(row), usize::MAX).map(show),
+                db.runtime.get().is_some());
+        };
+        look(&db, 1); look(&db, 2);
         for round in 1..=3 {
             for row in 1..=ROWS {
                 lsn += 1;
                 apply(&db, &applier, lsn, round * 1000 + row, row);
+                if row < 4 { look(&db, row); look(&db, row + 1); }
             }
         }
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
