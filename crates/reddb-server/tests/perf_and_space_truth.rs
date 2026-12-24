@@ -1035,6 +1035,12 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         .expect("create reader");
     auth.create_user("agent_writer", "writer-pw-123", Role::Write)
         .expect("create writer");
+    auth.create_user("fixture_checkout", "checkout-test-only-24w", Role::Admin)
+        .expect("create checkout administrator");
+    let checkout_tok = auth
+        .authenticate("fixture_checkout", "checkout-test-only-24w")
+        .expect("auth checkout administrator")
+        .token;
     let read_tok = auth
         .authenticate("agent_reader", "reader-pw-123")
         .expect("auth reader")
@@ -1150,7 +1156,7 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         assert!(denied, "Role::Read MUST refuse {label}, got: {j}");
     }
 
-    // 7c. Role::Write on /mcp: unguarded reddb_update refused, VCS sandbox lifecycle works.
+    // 7c. The writer keeps its ordinary actions. A shared checkout needs an administrator.
     let (_, upd_resp) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1195,7 +1201,18 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"reddb_vcs_merge","arguments":{"branch":"agent-sandbox"}}}"#,
         ),
     ] {
-        let (st, resp) = http_post_raw(&mut stream, &mut reader, "/mcp", payload, Some(&write_tok));
+        let checkout = matches!(step, "checkout_branch" | "checkout_main");
+        if step == "checkout_branch" {
+            let (st, body) =
+                http_post_raw(&mut stream, &mut reader, "/mcp", payload, Some(&write_tok));
+            assert_eq!(st, 200);
+            let denied: serde_json::Value = serde_json::from_slice(&body).expect("checkout json");
+            assert_eq!(denied["result"]["isError"], true);
+            let why = denied["result"]["content"][0]["text"].as_str().expect("reason");
+            assert!(why.contains("permission denied") && why.contains("CHECKOUT"));
+        }
+        let token = if checkout { &checkout_tok } else { &write_tok };
+        let (st, resp) = http_post_raw(&mut stream, &mut reader, "/mcp", payload, Some(token));
         assert_eq!(st, 200);
         let j: serde_json::Value = serde_json::from_slice(&resp).expect("vcs json");
         assert!(
