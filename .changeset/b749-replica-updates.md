@@ -2,6 +2,6 @@
 "@reddb-io/cli": patch
 ---
 
-A replica no longer falls behind when the primary updates rows. For every updated row it read the whole table, so it applied fewer changes per second the larger the table was. The servers of a cluster did the same for the rows they receive from each other.
+Replicas and cluster members now reuse the locations of current row versions when applying updates. Previously, each update could read the entire table. The first update after a restart can still read the table once. A missing or stale location can also require another scan.
 
-If an older fault left a row visible twice on a replica, the first update of its table after the start now repairs all such rows. The log then says `closed older versions of rows that were visible more than once` and how many. Until now, only an update of the row itself did that. A database that uses branches does not gain from this: its replicas still read the table for every update.
+If an older fault left a row visible twice on a replica, the first update of its table after startup now closes superseded versions and logs how many it found. Previously only an update to the affected row could repair it. Databases that use branches still scan the table for each update.
