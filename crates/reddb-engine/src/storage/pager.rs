@@ -1536,6 +1536,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
 
+    /// Record the contents of pages that this ownership epoch is going to
+    /// change, and make the records durable. The change then has nothing left
+    /// to wait for. A page that is not changed in the end costs its record.
+    pub fn capture_pages_ahead(&self, page_ids: &[u32]) -> Result<(), PagerError> {
+        {
+            let _ownership = self.lock_ownership_mutations();
+            self.ensure_writeback_available()?;
+            for &page_id in page_ids {
+                self.capture_page_before_write(page_id)?;
+            }
+        }
+        self.record_ownership(|wal| wal.flush_page_ownership())
+    }
+
     /// Allocate a new page
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError> {
         let _ownership = self.lock_ownership_mutations();
