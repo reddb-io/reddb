@@ -35,11 +35,14 @@ jobs:
           cd program
           test "$(cut -d' ' -f1 red-linux-x86_64.sha256)" = "$(sha256sum red-linux-x86_64 | cut -d' ' -f1)"
           chmod +x red-linux-x86_64
+          cd ..
+          gh release download v1.52.0 -p red-linux-x86_64 -D old
+          chmod +x old/red-linux-x86_64
       - run: python3 -m pip install --user --break-system-packages grpcio grpcio-tools
       - name: Run the checks
         env:
           ONLY: ${{ inputs.only }}
-        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --only "$ONLY" --json results.json
+        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
