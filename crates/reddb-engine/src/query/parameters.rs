@@ -996,9 +996,20 @@ fn bind_validated_parameters(
             let folded = row
                 .iter()
                 .cloned()
-                .map(reddb_rql::sql_lowering::fold_insert_template_value)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| UserParamError::UnsupportedShape)?;
+                .map(|value| {
+                    let cast = matches!(value, Expr::Cast { .. });
+                    reddb_rql::sql_lowering::fold_insert_template_value(value).map_err(|_| {
+                        if cast {
+                            UserParamError::TypeMismatch {
+                                slot: "CAST in VALUES",
+                                got: "a value that can't have this type",
+                            }
+                        } else {
+                            UserParamError::UnsupportedShape
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             new_values.push(folded);
         }
         if let Some(reddb_rql::ast::OnConflictClause {

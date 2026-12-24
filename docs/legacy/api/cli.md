@@ -153,14 +153,6 @@ red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.
 | `--http` | | | Enable HTTP API in the service |
 | `--grpc-bind` | | | Explicit gRPC bind address |
 | `--http-bind` | | | Explicit HTTP bind address |
-| `--vault` | | | Keep users in the encrypted vault |
-| `--require-auth` | | | Require a login |
-| `--certificate-file` | | | Full path of the file with the vault certificate. The unit contains only the path |
-
-A service with a login needs `--vault`, `--require-auth` and `--certificate-file` together. If the
-certificate file is missing or empty, the service is installed but not started, and the command prints
-how to create the first administrator and the file. The service can't read a file below `/home`,
-`/root`, `/run/user`, `/tmp` or `/var/tmp`.
 
 Examples:
 
@@ -457,7 +449,7 @@ red tick [--bind 127.0.0.1:5000] [--operations maintenance,retention,checkpoint]
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--bind` | `-b` | `127.0.0.1:5000` | HTTP server address |
-| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations |
+| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations. Use `checkpoint` while no updates are running |
 | `--dry-run` | | `false` | Validate operation plan without applying |
 
 ## red replica
@@ -599,5 +591,5 @@ red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0
 curl -X POST http://127.0.0.1:5000/collections/users/rows -H 'content-type: application/json' -d '{"fields":{"name":"Alice","age":30}}'
 red connect --query "SELECT * FROM users" 127.0.0.1:55055
 red health --http --bind 127.0.0.1:5000
-red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```

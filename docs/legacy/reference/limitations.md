@@ -51,8 +51,8 @@ the rows that only the other lists name. `DELETE ... WHERE id NOT IN (1, 2)` fol
 `DELETE ... WHERE id NOT IN (3, 4)` deletes every row. Read the IDs first, choose the rows
 to delete in your application, and use `IN` with those.
 
-An `INSERT` with three columns works up to about 1,000 rows between `BEGIN` and `COMMIT`.
-Without `BEGIN`, 10,000 rows in one `INSERT` worked. See also
+The limit applies to an `INSERT` too: with 10 columns, [253 to 371 rows fit](../query/insert.md#multiple-rows).
+For more rows at once, use [bulk insert](../query/insert.md#bulk-insert). See also
 [the limits of the parser](../security/parser-limits.md).
 
 ## Known Issues
@@ -104,8 +104,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   1. Run `SET CONFIG durability.mode = 'strict'`. Without step 2, this protects only the rows
      that you write from now on.
-  2. Run `POST /checkpoint` until it answers `200`. In our tests, the first call sometimes
-     answered `500` with `WAL queue offset differs from writer`, and the second one worked.
+  2. Stop the updates, then run `POST /checkpoint` until it answers `200`. In our tests,
+     the first call sometimes answered `500` with `WAL queue offset differs from writer`, and the second one worked.
      After that, a killed server kept all rows, changes and deletions.
 
   If no checkpoint works, export the rows that were written in between with `SELECT`, before
@@ -702,7 +702,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   results are correct. A condition with `BETWEEN`, `<`, `<=`, `>` or `>=` on a column with a
   `BTREE` index can read the whole table instead of the index:
   - **Small ranges, up to about 3% of the rows,** are slow until the first checkpoint after
-    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index.
+    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index,
+    while no updates are running.
   - **Larger ranges** stay slow after a checkpoint, and there is no setting for this. In
     v1.62.23, they were just as slow after a restart.
 
@@ -715,13 +716,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   took 1.4 s instead of 0.2 s.
 
   To check a table, compare `entities` in `SHOW COLLECTIONS` with `SELECT COUNT(*)`. If it
-  is much higher, call `POST /checkpoint` regularly, about once for every 1,000 updates to
-  the table. With a login, this needs a user with the role `write` or `admin`. With a call
-  every second, the file stopped growing at 207 MB and the `SELECT` stayed fast. This
-  wasn't enough at 1,000 updates a second.
-
-  To repair a slow table, stop the updates and call `POST /checkpoint` once a second until
-  the two numbers match. The file itself doesn't get smaller. A restart doesn't help.
+  is much higher, stop the updates and call `POST /checkpoint` once a second until the two
+  numbers match. With a login, this needs a user with the role `write` or `admin`. The file
+  itself doesn't get smaller. A restart doesn't help. If you can't pause the updates, the
+  table keeps growing until you can.
 
   On a primary, `POST /checkpoint` doesn't remove old versions. See the next entry.
 - **On a primary, old versions of updated rows are never removed** (measured in v1.62.23;
@@ -749,10 +747,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This cleans up the primary only. The replicas keep their own old versions.
 - **The write-ahead log can grow past 1 GB** (measured in v1.62.23). Outside a cluster, the
   size of the log alone doesn't start a checkpoint. In our test with 20,000 rows and 500
-  updates a second, `data.rdb-uwal` grew to 1 GB in 30 minutes. `POST /checkpoint` makes it
-  small again: in one measurement on a single server, one call took it from 227 MB to under
-  1 MB. It also works on a primary. There, a second log, `data.rdb.logical.wal`, stays as
-  large as it was.
+  updates a second, `data.rdb-uwal` grew to 1 GB in 30 minutes. Stop the updates, then call
+  `POST /checkpoint`: it makes the log small again. In one measurement on a single server,
+  one call took it from 227 MB to under 1 MB. It also works on a primary. There, a second
+  log, `data.rdb.logical.wal`, stays as large as it was.
 - **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
   the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
   error, and `ON CONFLICT` then stores a second row or document. This affects document
@@ -1691,8 +1689,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   v1.62.24; a fix is planned). If the server is killed while a transaction with inserted vectors
   is open, `VECTOR SEARCH ... MODE APPROXIMATE` can miss vectors that you insert after the
   restart. A normal restart doesn't help. The vectors are stored, and the default search and
-  `MODE EXACT` find them. **Call `POST /checkpoint` once:** after that, the search found all
-  vectors in our tests.
+  `MODE EXACT` find them. **Call `POST /checkpoint` once, while no updates are running:**
+  after that, the search found all vectors in our tests.
 - **Approximate vector search finds too little after deletes** (measured in v1.62.23 and v1.62.24;
   a fix is planned). After vectors were deleted, `VECTOR SEARCH ... MODE APPROXIMATE` can return
   fewer results than `LIMIT` asks for, or none, although matching vectors exist. A search with a
@@ -1876,11 +1874,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   the next `POST /checkpoint`, also after a restart (measured in v1.62.23 and v1.62.24). One
   empty table is enough. Reads and writes still work, and `/health/ready` and `/health/live`
   still answer 200, but a load balancer may stop sending requests. Send `POST /checkpoint`
-  right after the rebuild.
+  after the rebuild, while no updates are running.
 - After `POST /export`, `/health` and `/ready` answer 503 until the next
   `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
   v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
-  200. Send `POST /checkpoint` right after every export.
+  200. Send `POST /checkpoint` after every export, while no updates are running.
 - `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
   marks it as `failed` (measured in v1.62.23). Searches still work. The next
   write followed by a checkpoint clears the mark.

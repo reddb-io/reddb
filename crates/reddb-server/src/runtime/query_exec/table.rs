@@ -3082,31 +3082,12 @@ fn execute_runtime_canonical_table_query_inner(
                         > = match resident_ids {
                             Some(ids) => Some(ids),
                             None if values.len() <= keys_max => {
-                                // Paged hash index: probe each distinct IN key via the
-                                // admitted per-key lookup path.
-                                let mut seen_keys =
-                                    std::collections::HashSet::with_capacity(values.len());
-                                let mut combined: Vec<EntityId> = Vec::with_capacity(values.len());
-                                for value in values {
-                                    let key = super::helpers::hash_lookup_key(value)
-                                        .expect("invariant: validated IN hash keys");
-                                    if !seen_keys.insert(key.as_ref().to_vec()) {
-                                        continue;
-                                    }
-                                    let part = idx_store
-                                        .hash_lookup(
-                                            &query.table,
-                                            lookup_name.as_ref(),
-                                            key.as_ref(),
-                                        )
-                                        .map_err(|err| {
-                                            RedDBError::Internal(format!(
-                                                "paged hash IN index lookup failed: {err}"
-                                            ))
-                                        })?;
-                                    combined.extend_from_slice(&part);
-                                }
-                                Some(combined.into())
+                                Some(super::helpers::hash_in_lookup_by_key(
+                                    &query.table,
+                                    lookup_name.as_ref(),
+                                    values,
+                                    idx_store,
+                                )?)
                             }
                             None => None,
                         };

@@ -23,7 +23,7 @@ use reddb::cli;
 use reddb::cli::types::FlagValue;
 use reddb::service_cli::{
     install_systemd_service, probe_listener, render_systemd_unit, run_server, BootstrapConfig,
-    ServerCommandConfig, ServerTransport, SystemdServiceConfig,
+    ServerCommandConfig, ServerTransport, SystemdServiceConfig, SERVICE_START_CHECK,
 };
 use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
@@ -2079,7 +2079,10 @@ fn run_cli() {
                         println!("Keep a copy of the certificate: without it, nobody can open the vault.");
                         println!("Then remove it from this shell: unset certificate");
                     } else {
-                        println!("Installed and started {}", unit_name);
+                        println!(
+                            "Installed {unit_name}. It has been running with these options for {} seconds.",
+                            SERVICE_START_CHECK.as_secs()
+                        );
                         println!("Status: systemctl status {}", unit_name);
                     }
                 }

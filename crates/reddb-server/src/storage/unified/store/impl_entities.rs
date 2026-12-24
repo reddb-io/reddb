@@ -8,6 +8,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a whole collection for the versions of one row.
+    pub(crate) static ROW_VERSION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -2196,6 +2202,8 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(());
         };
+        #[cfg(test)]
+        ROW_VERSION_WALKS.with(|walks| walks.set(walks.get() + 1));
         // The walk passes every row of the collection, not only this one.
         // Hints live in memory, so after a restart every row whose live
         // version sits in the disk base has none: without this, each of them
@@ -2224,6 +2232,88 @@ impl UnifiedStore {
         result
     }
 
+    fn vcs_never_used(&self) -> bool {
+        self.get_collection(crate::application::vcs_collections::SETTINGS)
+            .is_none_or(|settings| settings.identity_counters().0 <= 1)
+    }
+
+    /// Versions that are still open although their row has a newer open one.
+    /// An older fault can have left them, and such a row is visible twice.
+    /// Reads the collection once after a start, and again only while it finds
+    /// some. The same read fills the hints for `try_live_table_row_head`.
+    pub(crate) fn try_superseded_open_versions(
+        &self,
+        collection: &str,
+        is_aborted: impl Fn(u64) -> bool,
+    ) -> Result<Vec<UnifiedEntity>, StoreError> {
+        if self.single_versions.lock().contains(collection) || !self.vcs_never_used() {
+            return Ok(Vec::new());
+        }
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        #[cfg(test)]
+        ROW_VERSION_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let is_open = |entity: &UnifiedEntity| {
+            matches!(entity.kind, EntityKind::TableRow { .. })
+                && entity.branch_version().is_none()
+                && (entity.xmax == 0 || is_aborted(entity.xmax))
+                && !is_aborted(entity.xmin)
+        };
+        let mut rows = roaring::RoaringTreemap::new();
+        let mut doubled = std::collections::HashSet::new();
+        let mut walked = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            if is_open(entity) {
+                let row = entity.logical_id();
+                if !rows.insert(row.raw()) {
+                    doubled.insert(row);
+                }
+                if entity.id != row
+                    && entity.xmax == 0
+                    && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX
+                {
+                    walked.push((row, entity.id));
+                }
+            }
+            true
+        })?;
+        manager.remember_walked_live_row_versions(walked);
+
+        let mut candidates = HashMap::<EntityId, std::collections::BTreeSet<EntityId>>::new();
+        if !doubled.is_empty() {
+            manager.try_for_each_entity(usize::MAX, |entity| {
+                if is_open(entity) && doubled.contains(&entity.logical_id()) {
+                    candidates
+                        .entry(entity.logical_id())
+                        .or_default()
+                        .insert(entity.id);
+                }
+                true
+            })?;
+        }
+        let mut superseded = Vec::new();
+        for (row, ids) in candidates {
+            // A writer can replace a row while it is being read, so that both
+            // versions look open. The older one was closed first: ask again.
+            let mut open = Vec::with_capacity(ids.len());
+            for id in ids {
+                open.extend(manager.try_get(id, usize::MAX)?.filter(is_open));
+            }
+            open.sort_unstable_by_key(|entity| (entity.xmin, entity.id));
+            if open.len() > 1 {
+                if let Some(newest) = open.pop() {
+                    manager.remember_live_row_version(row, newest.id);
+                }
+                superseded.append(&mut open);
+            }
+        }
+        if superseded.is_empty() {
+            self.single_versions.lock().insert(collection.to_string());
+        }
+        Ok(superseded)
+    }
+
     /// Head of a row's version chain without walking the collection: the
     /// physical row itself while it was never replaced, else the hinted live
     /// version. Declined once any collection opted into VCS, where branch
@@ -2233,10 +2323,7 @@ impl UnifiedStore {
         collection: &str,
         logical_id: EntityId,
     ) -> Result<Option<UnifiedEntity>, StoreError> {
-        let vcs_never_used = self
-            .get_collection(crate::application::vcs_collections::SETTINGS)
-            .is_none_or(|settings| settings.identity_counters().0 <= 1);
-        if !vcs_never_used {
+        if !self.vcs_never_used() {
             return Ok(None);
         }
         let Some(manager) = self.get_collection(collection) else {
@@ -2629,6 +2716,37 @@ impl UnifiedStore {
         ids: &[EntityId],
     ) -> Result<Vec<EntityId>, StoreError> {
         self.delete_batch_waiting(collection, ids, None)
+    }
+
+    /// Log the removal of a row that stays in memory until its transaction ends.
+    pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
+        self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
+            collection: collection.to_string(),
+            entity_id: id.raw(),
+        }])
+    }
+
+    /// Take rows out of memory without a log record: COMMIT has written their
+    /// removal already, or ROLLBACK means that the log never had them.
+    pub(crate) fn forget_rows(&self, collection: &str, ids: &[EntityId]) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let capture =
+            (!Self::deferred_store_wal_capture_active()).then(|| StoreWalCaptureGuard::begin(None));
+        let removed = self.delete_batch(collection, ids);
+        if let Some(capture) = capture {
+            let _ = capture.finish();
+        }
+        let removed = removed?;
+        // Otherwise the next checkpoint writes the whole collection again.
+        if self.config.resident_memory_bytes_max.is_some()
+            && self.commit.is_some()
+            && self.config.embedded_wal_path.is_none()
+        {
+            if let Some(manager) = self.get_collection(collection) {
+                manager.confirm_logged_removals(&removed);
+            }
+        }
+        Ok(())
     }
 
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a

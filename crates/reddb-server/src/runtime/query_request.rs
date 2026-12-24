@@ -343,7 +343,9 @@ impl PreparedRegistry {
         // Read before the text: a definition that changes meanwhile makes the
         // plan old, never new.
         let ddl_epoch = runtime.ddl_epoch();
-        let parsed = super::impl_core::parse_for_binding(sql)?;
+        // Each run applies the scope of a `WITHIN` prefix from the text.
+        let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
+        let parsed = super::impl_core::parse_for_binding(statement)?;
         let indices = user_params::collect_indices(&parsed);
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
@@ -364,7 +366,7 @@ impl PreparedRegistry {
         // A statement whose values would land in the wrong places reports no
         // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
-            Some(form) if !mixes_up_values(sql, &form) => (form.shape, form.parameter_count),
+            Some(form) if !mixes_up_values(statement, &form) => (form.shape, form.parameter_count),
             _ => (parsed, 0),
         };
         Ok(PreparedStatement {
@@ -564,12 +566,21 @@ pub struct BoundRequest {
 
 impl BoundRequest {
     /// The bound expression of a prepared request, or `None` for text SQL,
-    /// which the runtime parses inside its own statement frame.
+    /// which the runtime parses inside its own statement frame. It doesn't
+    /// carry the scope of a `WITHIN` prefix; see [`Self::names_a_scope`].
     pub fn prepared_expr(&self) -> Option<&QueryExpr> {
         match &self.statement {
             BoundStatement::Prepared { expr, .. } => Some(expr.as_ref()),
             BoundStatement::Sql { .. } => None,
         }
+    }
+
+    /// Whether the statement has a `WITHIN` prefix. Only `execute_bound`
+    /// applies it, so nothing else may run such a statement.
+    pub(crate) fn names_a_scope(&self) -> bool {
+        let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
+            &self.statement;
+        !matches!(super::within_clause::try_strip_within_prefix(sql), Ok(None))
     }
 }
 
@@ -749,13 +760,17 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
+            // The router reads the text of a statement with `WITHIN`, as it
+            // does when it is sent unprepared.
+            let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
                     BoundStatement::Prepared { sql, expr, params } => {
-                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                        let expr = (!names_a_scope).then_some(expr.as_ref());
+                        (sql.as_str(), params.as_slice(), expr)
                     }
                 };
             if let Some(cluster_result) = cluster.intercept_query_with_expr(
@@ -962,10 +977,12 @@ fn commit_statement_kind(
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok((false, false));
     }
-    if prepared.is_none() && super::impl_fast_path::is_strict_fast_literal_batch_insert(inner) {
-        #[cfg(test)]
-        TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+    // The first word is enough here, however long the values behind it are.
+    if super::statement_frame::statement_is_write(inner) {
         return Ok((true, false));
+    }
+    if super::statement_frame::statement_is_vector_search(inner) {
+        return Ok((false, false));
     }
     let parsed = if prepared.is_some() {
         None
@@ -975,7 +992,6 @@ fn commit_statement_kind(
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
         || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
-        || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.
         || expr.is_none();
@@ -1557,8 +1573,69 @@ mod fast_classify_tests {
     }
 
     #[test]
+    fn a_vector_search_is_known_by_its_first_words() {
+        let same_as_the_full_parser = [
+            ("VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT 3", true),
+            (
+                "-- COMMIT
+ vector /* a */ search v similar to [1, 2] where a = 'COMMIT'",
+                true,
+            ),
+            (
+                "WITHIN TENANT 'acme' VECTOR SEARCH v SIMILAR TO [1, 2]",
+                true,
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2] WHERE a = 'x;y' LIMIT 3",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2];", false),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2]; DELETE FROM t WHERE id = 1",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2]; COMMIT", false),
+            ("VECTORS", false),
+            ("VECTOR", false),
+            ("CREATE VECTOR v DIM 2", false),
+            ("EXPLAIN VECTOR SEARCH v SIMILAR TO [1, 2]", false),
+        ];
+        for (sql, short) in same_as_the_full_parser {
+            let inner = sql.trim_start_matches("WITHIN TENANT 'acme'");
+            assert_eq!(
+                super::super::statement_frame::statement_is_vector_search(inner),
+                short,
+                "{sql}"
+            );
+            assert_eq!(
+                commit_statement_kind(sql, None, 0).expect("short way"),
+                slow_commit_statement_kind(sql).expect("full way"),
+                "{sql}"
+            );
+        }
+        // A wrong text is refused before anything happens, whatever its kind.
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
+            .expect("collection");
+        for sql in [
+            "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
+            "VECTOR SEARCH v SIMILAR TO [1, 2] DELETE FROM v",
+            "VECTOR SEARCH",
+        ] {
+            let kind = commit_statement_kind(sql, None, 0).expect("kind");
+            assert_eq!(kind, (false, false), "{sql}");
+            let error = runtime.execute_query(sql).expect_err(sql).to_string();
+            assert!(error.contains("Parse error"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
     fn fast_pk_select_on_published_8kib_overflow_rows_borrows_overflow_pages_with_zero_extra_clones(
     ) {
+        if crate::runtime::ran_page_counter_test_in_child() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m14-overflow-e2e.rdb");
         let opts = crate::RedDBOptions::persistent(&path)
@@ -1682,8 +1759,7 @@ mod fast_classify_tests {
     fn b114a_single_pass_batch_insert_skips_double_parse_and_preserves_policy_auth_rls_readonly_fallback(
     ) {
         use super::super::impl_fast_path::{
-            b114a_batch_insert_counters, is_strict_fast_literal_batch_insert,
-            reset_b114a_batch_insert_counters,
+            b114a_batch_insert_counters, reset_b114a_batch_insert_counters,
         };
 
         // 1. Classifier oracle parity on valid, WITHIN-wrapped, and adversarial inputs.
@@ -1708,10 +1784,28 @@ mod fast_classify_tests {
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a'); DROP TABLE bulk_t",
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') -- comment",
             "INSERT INTO kv_s KV (key, value) VALUES ('k', 'v')",
+            "INSERT INTO d DOCUMENT (body) VALUES ({\"a\": \"COMMIT\"})",
+            "-- COMMIT\nINSERT INTO bulk_t (id) VALUES (1)",
+            "/* note */ UPDATE bulk_t SET payload = 'a' WHERE id = 1",
+            "WITHIN TENANT 'acme' DELETE FROM bulk_t WHERE id = 1",
+            "INSERT INTO bulk_t (id, payload) VALUES (",
+            "insert into bulk_t (id) values (1); commit",
+            "COMMIT; INSERT INTO bulk_t (id) VALUES (1)",
+            "WITH one AS (SELECT 1 AS id) INSERT INTO bulk_t (id) SELECT id FROM one",
+            "EXPLAIN INSERT INTO bulk_t (id) VALUES (1)",
+            "INSERT INTO bulk_t (payload) VALUES (?x) :y",
+            "UPDATE",
+            "DELETE nothing at all",
+            "TRUNCATE TABLE bulk_t",
+            "MERGE 'work'",
+            "KV PUT s.k = 'COMMIT'",
+            "KV GET s.k",
+            "BEGIN",
             "COMMIT",
+            "  commit;",
+            "END",
         ];
         for sql in non_strict {
-            assert!(!is_strict_fast_literal_batch_insert(sql));
             assert_eq!(
                 commit_statement_kind(sql, None, 0).expect("fallback kind"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
@@ -1823,11 +1917,6 @@ mod fast_classify_tests {
                 ))
                 .expect("rls allowed row");
             assert_eq!(rls_ok.statement_type, "insert");
-            assert_eq!(
-                b114a_bind_fast_batch_insert_hits(),
-                1,
-                "zero-alloc strict insert classifier should still skip parse_multi under auth"
-            );
             assert_eq!(
                 b114a_batch_insert_counters(),
                 (0, 0),
@@ -2007,6 +2096,151 @@ mod fast_classify_tests {
         // Once for each change, not once for each run.
         assert_eq!(registry.parse_count(), 2);
         executor.execute(request().pinned()).unwrap();
+    }
+
+    const TENANT_ROWS: [&str; 5] = [
+        "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+        "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G'), (3, 'acme', 'B')",
+        "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        "CREATE TABLE side (num INT)",
+        "INSERT INTO side (num) VALUES (1), (2)",
+    ];
+
+    fn values(result: &crate::runtime::RuntimeQueryResult, column: &str) -> Vec<String> {
+        let mut values: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get(column).expect("column") {
+                Value::Text(text) => text.to_string(),
+                value => value.display_string(),
+            })
+            .collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let everyone = "SELECT val FROM ten";
+        let before = values(&runtime.execute_query(everyone).unwrap(), "val");
+        for (statement, column, acme, globex) in [
+            ("SELECT val FROM ten", "val", &["A", "B"][..], &["G"][..]),
+            (
+                "SELECT val FROM ten WHERE id IN (1, 2)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT val FROM ten WHERE id IN (SELECT num FROM side)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM ten WHERE id IN (1, 2, 3)",
+                "n",
+                &["2"],
+                &["1"],
+            ),
+            (
+                "WITH t AS (SELECT val FROM ten) SELECT val FROM t",
+                "val",
+                &["A", "B"],
+                &["G"],
+            ),
+        ] {
+            for (tenant, expected) in [("acme", acme), ("globex", globex)] {
+                let sql = format!("WITHIN TENANT '{tenant}' {statement}");
+                assert_eq!(
+                    values(&runtime.execute_query(&sql).unwrap(), column),
+                    expected
+                );
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                for _ in 0..2 {
+                    let result = executor
+                        .execute(QueryRequest::prepared(id, Vec::new()))
+                        .unwrap();
+                    assert_eq!(values(&result, column), expected, "{sql}");
+                    // The next statement of the connection is outside of it.
+                    let after = runtime.execute_query(everyone).unwrap();
+                    assert_eq!(values(&after, "val"), before, "after {sql}");
+                }
+            }
+        }
+
+        let by_id = "WITHIN TENANT 'acme' SELECT val FROM ten WHERE id = $1";
+        let id = registry.prepare(&runtime, by_id).unwrap().id;
+        for (row, expected) in [(1, &["A"][..]), (2, &[]), (3, &["B"])] {
+            let params = vec![ParamValue::Int64(row)];
+            let result = executor
+                .execute(QueryRequest::prepared(id, params.clone()))
+                .unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+            // The same text with values, not prepared.
+            let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+        }
+
+        // A failed run leaves no tenant behind either.
+        let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
+        let id = registry.prepare(&runtime, sql).unwrap().id;
+        assert!(executor
+            .execute(QueryRequest::prepared(id, vec![ParamValue::Int64(4)]))
+            .is_err());
+        assert_eq!(
+            values(&runtime.execute_query(everyone).unwrap(), "val"),
+            before
+        );
+        let params = vec![ParamValue::Int64(4), ParamValue::Text("C".to_string())];
+        executor
+            .execute(QueryRequest::prepared(id, params))
+            .unwrap();
+        for (tenant, expected) in [("acme", &["A", "B", "C"][..]), ("globex", &["G"])] {
+            let sql = format!("WITHIN TENANT '{tenant}' {everyone}");
+            assert_eq!(
+                values(&runtime.execute_query(&sql).unwrap(), "val"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepared_statement_cannot_name_the_tenant_of_others() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let users = crate::auth::store::AuthStore::new(crate::auth::AuthConfig::default());
+        runtime.set_auth_store(std::sync::Arc::new(users));
+        let clerk = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
+            tenant: Some("acme".to_string()),
+        };
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        with_snapshot_bundle(&clerk, || {
+            for (tenant, own) in [("acme", true), ("globex", false)] {
+                let sql =
+                    format!("WITHIN TENANT '{tenant}' SELECT val FROM ten WHERE id IN (1, 2)");
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                let prepared = executor.execute(QueryRequest::prepared(id, Vec::new()));
+                assert_eq!(prepared.is_ok(), own, "{sql}");
+                assert_eq!(runtime.execute_query(&sql).is_ok(), own, "{sql}");
+            }
+        });
     }
 
     #[test]

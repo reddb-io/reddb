@@ -934,6 +934,31 @@ fn hash_eq_lookup(
         .map_err(crate::RedDBError::Internal)
 }
 
+/// The rows of `IN (...)` from a HASH index on disk, one lookup per distinct key.
+/// Every value must have a [`hash_lookup_key`].
+pub(crate) fn hash_in_lookup_by_key(
+    table: &str,
+    index_name: &str,
+    values: &[Value],
+    idx_store: &super::super::index_store::IndexStore,
+) -> Result<crate::storage::unified::hash_index::HashCandidates, crate::RedDBError> {
+    let mut seen_keys = std::collections::HashSet::with_capacity(values.len());
+    let mut combined: Vec<EntityId> = Vec::with_capacity(values.len());
+    for value in values {
+        let key = hash_lookup_key(value).expect("invariant: validated IN hash keys");
+        if !seen_keys.insert(key.as_ref().to_vec()) {
+            continue;
+        }
+        let part = idx_store
+            .hash_lookup(table, index_name, key.as_ref())
+            .map_err(|err| {
+                crate::RedDBError::Internal(format!("paged hash IN index lookup failed: {err}"))
+            })?;
+        combined.extend_from_slice(&part);
+    }
+    Ok(combined.into())
+}
+
 /// Resident intersections retain candidate owners and propagate admission errors.
 pub(crate) fn try_resident_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,

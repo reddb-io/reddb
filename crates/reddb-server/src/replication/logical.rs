@@ -1363,6 +1363,11 @@ impl LogicalChangeApplier {
                     });
                 }
             };
+            if let Some(manager) = snapshot_manager {
+                for &xid in &tx_xids {
+                    manager.note_logged(xid);
+                }
+            }
             // Release `vault_publication_lock` and index topology guards before
             // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
             // hot-mirror range streams and local owner writes share ONE fsync!
@@ -1382,6 +1387,11 @@ impl LogicalChangeApplier {
                         source: RedDBError::Internal(error.to_string()),
                     });
                 }
+            }
+            #[cfg(test)]
+            if let Some(rt) = &runtime {
+                rt.index_store_ref()
+                    .mutation_test_hook("", crate::runtime::MutationTestPhase::LoggedBeforeCommit);
             }
             if let Some(manager) = snapshot_manager {
                 for xid in tx_xids {
@@ -1666,26 +1676,55 @@ impl LogicalChangeApplier {
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
-                // Scan both resident segments AND the paged disk base so MVCC
-                // updates after a checkpoint/restart still supersede the prior
-                // cold physical version instead of leaving duplicate live rows.
-                store
-                    .try_for_each_table_row_version(
-                        &record.collection,
-                        entity.logical_id(),
-                        |version| {
-                            if version.id != entity.id
-                                && (version.xmax == 0
-                                    || runtime.is_some_and(|runtime| {
-                                        runtime.snapshot_manager().is_aborted(version.xmax)
-                                    }))
-                            {
-                                previous.push(version.clone());
-                            }
-                            true
-                        },
-                    )
+                let is_aborted =
+                    |xid| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
+                // The store knows one live version of a row. Close the others
+                // that an older fault left, or that row stays visible twice.
+                let mut superseded = store
+                    .try_superseded_open_versions(&record.collection, is_aborted)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if !superseded.is_empty() {
+                    tracing::warn!(
+                        target: "reddb::replication::apply",
+                        collection = %record.collection,
+                        versions = superseded.len(),
+                        "closed older versions of rows that were visible more than once"
+                    );
+                }
+                let found = superseded.len();
+                superseded.retain(|version| version.logical_id() != entity.logical_id());
+                let one_version = superseded.len() == found;
+                previous.append(&mut superseded);
+                // The live version can't be used when it comes from an earlier
+                // attempt at this change, because the version before that one is
+                // then live again.
+                let head = store
+                    .try_live_table_row_head(&record.collection, entity.logical_id())
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .filter(|head| one_version && head.id != entity.id && !is_aborted(head.xmin));
+                if let Some(head) = head {
+                    previous.push(head);
+                } else {
+                    // Scan both resident segments AND the paged disk base so MVCC
+                    // updates after a checkpoint/restart still supersede the prior
+                    // cold physical version instead of leaving duplicate live rows.
+                    // The scan also finds the live versions of the other rows, so
+                    // their next change needs none.
+                    store
+                        .try_for_each_table_row_version(
+                            &record.collection,
+                            entity.logical_id(),
+                            |version| {
+                                if version.id != entity.id
+                                    && (version.xmax == 0 || is_aborted(version.xmax))
+                                {
+                                    previous.push(version.clone());
+                                }
+                                true
+                            },
+                        )
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                }
             }
         }
         // Only stage fresh rows in an existing collection. A failed combined
@@ -2534,6 +2573,116 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(applier.last_applied_lsn(), 2);
+    }
+
+    /// B-749: every update read the whole table for the version before it.
+    #[test]
+    fn updates_do_not_read_the_whole_table_for_each_row() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+
+        const ROWS: u64 = 40;
+        let (db, path) = open_db();
+        let version = |db: &RedDB, lsn: u64, id: u64, row: u64| {
+            // The API version predates logical row ids. Encode the change in
+            // the store's format, just as the primary does.
+            let mut entity = table_row_entity(row);
+            entity.id = EntityId::new(id);
+            entity.set_logical_id(EntityId::new(row));
+            entity.set_xmin(lsn);
+            entity.sequence_id = lsn;
+            let operation = if id == row {
+                ChangeOperation::Insert
+            } else {
+                ChangeOperation::Update
+            };
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                operation,
+                "users",
+                "row",
+                &entity,
+                db.store().format_version(),
+                None,
+            )
+        };
+        let live = |db: &RedDB| {
+            let mut rows = Vec::new();
+            db.store()
+                .get_collection("users")
+                .expect("users")
+                .try_for_each_entity(usize::MAX, |row| {
+                    if row.xmax == 0 {
+                        rows.push((row.logical_id().raw(), row.id.raw()));
+                    }
+                    true
+                })
+                .expect("read");
+            rows.sort_unstable();
+            rows
+        };
+        let apply = |db: &RedDB, applier: &LogicalChangeApplier, lsn: u64, id: u64, row: u64| {
+            applier
+                .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
+                .expect("apply");
+        };
+
+        let applier = LogicalChangeApplier::new(0);
+        for row in 1..=ROWS {
+            apply(&db, &applier, row, row, row);
+        }
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
+        let mut lsn = ROWS;
+        for round in 1..=3 {
+            for row in 1..=ROWS {
+                lsn += 1;
+                apply(&db, &applier, lsn, round * 1000 + row, row);
+            }
+        }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
+        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
+        assert_eq!(live(&db), expected);
+
+        // After a restart nothing is known, but one look is enough for all rows.
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
+        db.flush().expect("flush");
+        drop(db);
+        let db = RedDB::open(&path).expect("reopen");
+        let applier = LogicalChangeApplier::new(lsn);
+        for row in 1..=ROWS {
+            lsn += 1;
+            apply(&db, &applier, lsn, 4000 + row, row);
+        }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
+        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
+        assert_eq!(live(&db), expected);
+
+        // Old physical versions may have been reclaimed at the first restart.
+        // The runtime test a_row_that_was_visible_twice_stays_repaired seeds
+        // duplicates before reopening. Here check a second cold replay.
+        db.flush().expect("flush");
+        drop(db);
+        let db = RedDB::open(&path).expect("reopen");
+        assert_eq!(live(&db), expected);
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
+        let applier = LogicalChangeApplier::new(lsn);
+        for row in 1..=ROWS {
+            lsn += 1;
+            apply(&db, &applier, lsn, 5000 + row, row);
+            assert_eq!(live(&db).len(), expected.len());
+        }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
+        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 5000 + row)).collect();
+        assert_eq!(live(&db), expected);
+
+        // The same changes once more, as after a lost position.
+        let applier = LogicalChangeApplier::new(lsn - ROWS);
+        for row in 1..=ROWS {
+            apply(&db, &applier, lsn - ROWS + row, 5000 + row, row);
+        }
+        assert_eq!(live(&db), expected);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
 
     #[test]
@@ -3617,6 +3766,123 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    /// A replica logs a transaction, and commits its xid a moment later. A
+    /// checkpoint in between cuts the log, and must save the rows (B-739).
+    #[test]
+    fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
+        use crate::runtime::MutationTestPhase;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |path: &std::path::Path| {
+            crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(path)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_auto_checkpoint(0)
+                    .with_replication(crate::replication::ReplicationConfig::replica(
+                        "http://127.0.0.1:1",
+                    ))
+                    .with_replica_loop_enabled(false),
+            )
+            .expect("replica")
+        };
+        let replica = open(&dir.path().join("replica.rdb"));
+        let insert = |lsn: u64, id: u64, key: &str, value: &str| {
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(id),
+                EntityKind::TableRow {
+                    table: Arc::from("cache"),
+                    row_id: id,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::text(key), Value::text(value)],
+                    vec!["key".into(), "value".into()],
+                )),
+            );
+            entity.created_at = 100 + lsn;
+            entity.updated_at = 100 + lsn;
+            entity.sequence_id = lsn;
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                ChangeOperation::Insert,
+                "cache",
+                "kv",
+                &entity,
+                replica.db().store().format_version(),
+                None,
+            )
+        };
+        let applier = Arc::new(LogicalChangeApplier::new(0));
+        applier
+            .apply(
+                replica.db().as_ref(),
+                &insert(1, 400, "alpha", "old"),
+                ApplyMode::Replica,
+            )
+            .expect("first value");
+        replica.checkpoint().expect("save the first value");
+        let mut replace = ChangeRecord::for_refresh(
+            2,
+            102,
+            "",
+            vec![
+                delete_record(2, "cache", 400).encode_compact(),
+                insert(2, 401, "alpha", "new").encode_compact(),
+            ],
+        );
+        replace.operation = ChangeOperation::Transaction;
+        replace.entity_kind = "transaction".into();
+        // A batch of one record commits before it gives back the lock.
+        let batch = [replace, insert(3, 402, "beta", "second")];
+
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let may_go_on = std::sync::Mutex::new(may_go_on);
+        replica
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+                if phase == MutationTestPhase::LoggedBeforeCommit {
+                    logged.send(()).expect("test waits");
+                    let wait = std::time::Duration::from_secs(60);
+                    let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
+                }
+            })));
+        let copy = tempfile::tempdir().expect("copy directory");
+        std::thread::scope(|scope| {
+            let writer =
+                scope.spawn(|| applier.apply_replica_batch(replica.db().as_ref(), &batch, None));
+            is_logged
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the transaction is logged");
+            replica.checkpoint().expect("checkpoint in between");
+            copy_files(dir.path(), copy.path());
+            go_on.send(()).expect("writer waits");
+            writer.join().expect("writer").expect("transaction");
+        });
+        replica.index_store_ref().set_mutation_test_hook(None);
+        for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
+            let rows = runtime
+                .execute_query("SELECT value FROM cache ORDER BY key")
+                .expect("read")
+                .result
+                .records;
+            let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
+            assert_eq!(
+                values,
+                [Some(Value::text("new")), Some(Value::text("second"))]
+            );
+        }
+    }
+
+    /// The files as a kill at this moment would leave them.
+    fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+        for file in std::fs::read_dir(from).expect("list files") {
+            let file = file.expect("file");
+            if file.file_type().expect("file type").is_file() {
+                std::fs::copy(file.path(), to.join(file.file_name())).expect("copy");
+            }
+        }
     }
 
     #[test]
