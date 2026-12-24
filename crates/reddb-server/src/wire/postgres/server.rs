@@ -4287,7 +4287,9 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         "23505"
     } else if detail == "division by zero" {
         "22012" // division_by_zero
-    } else if detail == "arithmetic overflow in div" {
+    } else if detail.starts_with("numeric overflow in ")
+        || detail.ends_with(" failed: numeric overflow")
+    {
         "22003" // numeric_value_out_of_range
     } else if detail == "invalid regular expression" {
         "2201B" // invalid_regular_expression
