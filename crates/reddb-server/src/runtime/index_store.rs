@@ -2995,7 +2995,8 @@ impl IndexStore {
         result
     }
 
-    pub(super) fn bind_column_value(
+    /// The value under which the index holds `value`, if it is another one.
+    pub(crate) fn bind_column_value(
         &self,
         collection: &str,
         column: &str,
