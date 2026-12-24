@@ -6926,8 +6926,8 @@ mod tests {
         for (set, condition) in [
             // Refused for a document without the field, in both forms.
             ("n = n + 1", "WHERE n IS NOT NULL"),
-            ("twin = org", ""),
-            ("twin = deep.org, n = NULL", ""),
+            ("twin = org", "WHERE code <> 3"),
+            ("twin = deep.org, n = NULL", "WHERE code < 3"),
         ] {
             statements.push(format!(
                 "UPDATE docs SET {set} {condition} RETURNING code, org, n, twin"
