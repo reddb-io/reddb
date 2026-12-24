@@ -5438,6 +5438,42 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
     assert!(result.result.records.is_empty());
 }
 
+/// `LIKE` read the backslash as text and `ILIKE` as an escape (B-421).
+#[test]
+fn like_and_ilike_read_a_backslash_the_same_way() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE notes (id INT, note TEXT)");
+    run(
+        r"INSERT INTO notes (id, note) VALUES (1, '50%'), (2, '50\x'), (3, '50 euros'), (4, 'a_b')",
+    );
+    for index in ["", "CREATE INDEX i_note ON notes (note) USING BTREE"] {
+        if !index.is_empty() {
+            run(index);
+        }
+        for (pattern, expected) in [
+            (r"50\%", vec![1]),
+            // SQL text reads two backslashes as one.
+            (r"50\\\\%", vec![2]),
+            ("50%", vec![1, 2, 3]),
+            (r"a\_b", vec![4]),
+        ] {
+            for operator in ["LIKE", "ILIKE"] {
+                let sql =
+                    format!("SELECT id FROM notes WHERE note {operator} '{pattern}' ORDER BY id");
+                let result = run(&sql);
+                let ids: Vec<i64> = (0..result.result.records.len())
+                    .map(|row| int_at(&result, row, "id"))
+                    .collect();
+                assert_eq!(ids, expected, "{sql}, index: {index:?}");
+            }
+        }
+    }
+}
+
 /// A parameter or a negative number in the list must not hide the text that is
 /// no value: `NOT IN` would select every other row (B-402).
 #[test]

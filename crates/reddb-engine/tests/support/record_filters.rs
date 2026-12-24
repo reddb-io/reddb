@@ -374,6 +374,17 @@ fn exact_values_and_metadata() {
         ("50%off", "50%", true),
         ("50%_off", "50%off", true),
         ("a%", "a%b", false),
+        // The character after a backslash stands for itself.
+        ("50%", r"50\%", true),
+        (r"50\x", r"50\%", false),
+        ("50% off", r"50\% %", true),
+        ("a_b", r"a\_b", true),
+        ("acb", r"a\_b", false),
+        ("xa%b", r"%a\%b", true),
+        (r"a\b", r"a\\b", true),
+        (r"a\b", r"a\b", false),
+        (r"a\", r"a\", true),
+        ("a", r"a\", false),
     ] {
         assert_eq!(like_matches(value, pattern), expected, "{value} {pattern}");
     }
