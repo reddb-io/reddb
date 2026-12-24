@@ -70,7 +70,7 @@ Emitted only when at least one caller has been throttled (`RED_MAX_QPS_PER_CALLE
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `reddb_quota_rejected_total` | counter | `principal` | Requests denied by the per-caller token bucket. `principal` is `bearer:<sha256-prefix>`, `replica:<id>`, or `anon`. |
+| `reddb_quota_rejected_total` | counter | `principal` | Requests denied by the per-caller token bucket. `principal` is `bearer:<sha256-prefix>` or `anon`. |
 
 ## Login rate limiting
 

@@ -663,7 +663,7 @@ const METRICS_COLUMNS: [&str; 8] = [
     "created_at_ms",
 ];
 
-const SUBSCRIPTION_COLUMNS: [&str; 11] = [
+const SUBSCRIPTION_COLUMNS: [&str; 12] = [
     "name",
     "collection",
     "target_queue",
@@ -675,6 +675,7 @@ const SUBSCRIPTION_COLUMNS: [&str; 11] = [
     "outbox_lag_ms",
     "dlq_count",
     "created_at",
+    "filter_error",
 ];
 
 const SKETCH_COLUMNS: [&str; 5] = ["name", "kind", "estimate", "memory_bytes", "parameters"];
@@ -943,7 +944,13 @@ pub(super) fn red_query(
 
     let caller_is_admin = frame.identity().is_some_and(|(_, role)| role.can_admin())
         || (frame.identity().is_none() && frame.effective_scope().is_none());
-    if !caller_is_admin && frame.effective_scope().is_none() {
+    // Whoever may use branches without a tenant can also list them. They are
+    // names, no data.
+    let lists_branches = matches!(
+        virtual_kind,
+        VirtualTableKind::Branches | VirtualTableKind::Tags
+    ) && frame.identity().is_some_and(|(_, role)| role.can_write());
+    if !caller_is_admin && !lists_branches && frame.effective_scope().is_none() {
         return Err(RedDBError::Query(format!(
             "{} requires an active tenant",
             virtual_kind.public_name()
@@ -1479,6 +1486,8 @@ mod control_event_reads;
 mod governance_views;
 pub(crate) use governance_views::render_filter_for_catalog;
 mod helpers;
+pub(crate) use helpers::set_collection_tenant;
+pub(in crate::runtime) use helpers::{collection_creator, creator_key, CREATOR_KEYS};
 mod model_views;
 mod ops_views;
 mod vcs_views;
@@ -1516,6 +1525,7 @@ mod tests {
                 "outbox_lag_ms",
                 "dlq_count",
                 "created_at",
+                "filter_error",
             ]
         );
     }

@@ -193,11 +193,7 @@ impl RedDBRuntime {
             Some(ended + BUSY_RECLAIM_CHECKPOINT_EVERY.max(took * 20));
     }
 
-    fn reclaim_history_tick_count(
-        &self,
-        state: &mut MvccMaintenance,
-        limits: ReclaimSlices,
-    ) -> Option<usize> {
+    fn may_reclaim_history(&self) -> bool {
         let db = self.db();
         let options = db.options();
         // PrimaryReplica needs a distributed replica low-water mark before
@@ -205,16 +201,52 @@ impl RedDBRuntime {
         // and Cluster nodes replicate materialized logical changes and pin
         // live backfill/query snapshots in `SnapshotManager`, so local
         // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
-        if options.read_only
-            || !options.background_work
-            || !matches!(
+        !options.read_only
+            && options.background_work
+            && matches!(
                 options.storage_profile.deploy_profile,
                 DeployProfile::Embedded | DeployProfile::Serverless | DeployProfile::Cluster
             )
-            || self.replication_role() != crate::replication::ReplicationRole::Standalone
-            || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
-            || !self.config_bool("runtime.mvcc.autovacuum.enabled", true)
-        {
+            && self.replication_role() == crate::replication::ReplicationRole::Standalone
+            && self.inner.lifecycle.phase() == super::lifecycle::Phase::Ready
+            && self.config_bool("runtime.mvcc.autovacuum.enabled", true)
+    }
+
+    /// Removes dead versions from the rows the next checkpoint writes. Called
+    /// before it by the background worker, with no lock held.
+    pub(super) fn remove_dead_versions_before_checkpoint(&self, collection: &str) {
+        if !self.may_reclaim_history() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let started = Instant::now();
+        match store.remove_dead_versions_before_checkpoint(
+            collection,
+            &self.snapshot_manager(),
+            |collection| {
+                self.mvcc_vacuum_cutoff_xid_for(collection)
+                    .map_err(|error| StoreError::Serialization(error.to_string()))
+            },
+        ) {
+            Ok(removed) => tracing::debug!(
+                collection,
+                removed,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "dead versions removed before the checkpoint"
+            ),
+            // The checkpoint writes them with the mark of their end instead.
+            Err(error) => {
+                tracing::warn!(%error, collection, "dead versions stay for a later checkpoint");
+            }
+        }
+    }
+
+    fn reclaim_history_tick_count(
+        &self,
+        state: &mut MvccMaintenance,
+        limits: ReclaimSlices,
+    ) -> Option<usize> {
+        if !self.may_reclaim_history() {
             state.current = None;
             return None;
         }
@@ -407,6 +439,77 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string(),
             "0"
         );
+    }
+
+    /// A checkpoint wrote the version an `UPDATE` replaced with the mark of its
+    /// end, and a later one rewrote the same pages to remove it.
+    #[test]
+    fn a_checkpoint_writes_no_version_that_no_read_can_reach() {
+        use std::sync::atomic::AtomicBool;
+        // More than the size from which a table is saved row by row.
+        const ROWS: usize = 40_000;
+        const UPDATED: usize = 1_000;
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("versions.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+        // Only this test removes versions and saves.
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(1_000) {
+            let values = (start..start + 1_000)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO versions (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        let store = runtime.db().store();
+        let manager = store.get_collection("versions").unwrap();
+        let update = || {
+            for id in 0..UPDATED {
+                runtime
+                    .execute_query(&format!("UPDATE versions SET n = n + 1 WHERE id = {id}"))
+                    .unwrap();
+            }
+        };
+        let save = || {
+            let handoff = store
+                .claim_volume_delta_handoff_for_test("versions")
+                .expect("no other checkpoint runs");
+            runtime.execute_off_lock_volume_delta(vec![handoff], &AtomicBool::new(false));
+        };
+
+        // A transaction that began before the updates still reads what they
+        // replaced, so nothing may go.
+        let reader = runtime.snapshot_manager().begin();
+        update();
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+        runtime.snapshot_manager().commit(reader);
+
+        // The next updates replace the versions of the first ones. All of
+        // those go with this checkpoint; what it saved before stays for the
+        // ordinary reclaim.
+        update();
+        assert_eq!(manager.count(), ROWS + 2 * UPDATED);
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+
+        drop((manager, store));
+        drop(runtime);
+        let reopened = RedDBRuntime::with_options(options).unwrap();
+        let answer = reopened
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM versions")
+            .unwrap();
+        let shown = |name: &str| answer.result.records[0].get(name).unwrap().display_string();
+        assert_eq!(shown("c"), ROWS.to_string());
+        assert_eq!(shown("s").parse::<f64>().unwrap(), 2.0 * UPDATED as f64);
     }
 
     /// Reclaim stopped for as long as the machine was busy. A server busy with

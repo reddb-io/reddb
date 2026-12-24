@@ -1068,6 +1068,10 @@ fn aggregate_rows(
             cancel.check()?;
         }
     }
+    // Only the general test looks up the metadata of a vector.
+    let metadata_filter = effective_filter
+        .as_ref()
+        .filter(|filter| super::helpers::filters_metadata(filter, table_name));
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
@@ -1151,7 +1155,19 @@ fn aggregate_rows(
             }
         }
 
-        if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
+        if let Some(filter) =
+            metadata_filter.filter(|_| matches!(entity.data, crate::storage::EntityData::Vector(_)))
+        {
+            if !super::evaluate_entity_filter_result_with_db(
+                Some(db),
+                entity,
+                filter,
+                table_name,
+                table_alias,
+            )? {
+                return Ok(true);
+            }
+        } else if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
             let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
                 let Some(record) = get_or_make_record!() else {
                     return Ok(false);
@@ -6532,7 +6548,33 @@ fn columnar_range_state(
     record_ts_clock_count_batch(clock_resolved, clock_fallback);
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
-        state.fill_sum_float(sum, state.count);
+        use reddb_file::physical_metadata::SealedValueTypes;
+        // The answer has the type that the rows give: a whole number, unless
+        // one of the summed values is a FLOAT.
+        let has_float = match proof.value_types {
+            Some(SealedValueTypes::Integers) => false,
+            Some(SealedValueTypes::Floats) => true,
+            // The whole table has a FLOAT.
+            Some(SealedValueTypes::Mixed) if filter.is_none() => true,
+            // Only the rows can tell 1 + 2 from 0.5 + 2.5.
+            Some(SealedValueTypes::Mixed) if state.count > 0 && sum.fract() == 0.0 => {
+                return Ok(None);
+            }
+            Some(SealedValueTypes::Mixed) => true,
+            // A file of an older version. Until the background has read the
+            // types once, the answer is the one that version gives.
+            None => {
+                if sum.fract() == 0.0 {
+                    registry.want_value_types(&query.table);
+                }
+                true
+            }
+        };
+        if has_float {
+            state.fill_sum_float(sum, state.count);
+        } else {
+            state.fill_sum_int(sum as i128, state.count);
+        }
     }
     Ok(Some(state))
 }

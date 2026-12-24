@@ -199,10 +199,22 @@ class DumpRestore(unittest.TestCase):
             self.assertEqual(self.login(port, "second"), 401)
             self.assertEqual(self.login(port, "owner"), 200)
 
-    def test_restore_accepts_legacy_config_identity_and_republishes_canonical(self):
+    def test_restore_rejects_retired_config_collection(self):
+        retired = self.root / "retired-config.jsonl"
+        retired.write_text(json.dumps({
+            "collection": "red_config",
+            "fields": {"key": "legacy.enabled", "value": True},
+        }) + "\n", encoding="utf-8")
+        result = self.cli("restore", "--path", self.root / "retired-config.rdb",
+                          "-i", retired, success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("red_config", result.stderr)
+        self.assertIn("retired", result.stderr)
+
+    def test_restore_normalizes_legacy_keys_in_canonical_config(self):
         legacy = self.root / "legacy-config.jsonl"
         legacy.write_text("\n".join(json.dumps(record) for record in [{
-            "collection": "red_config",
+            "collection": "red.config",
             "fields": {"key": "red.config.legacy.enabled", "value": True},
         }, {
             "collection": "red.config",

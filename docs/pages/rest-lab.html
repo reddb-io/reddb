@@ -9,4 +9,4 @@
 <p>DELETE <strong data-emphasis="danger">removes the selected row from your file</strong>. To try another table, create it in the SQL editor, unpublish the current table and enter the new table and fields. List a unique key first. POST takes all published fields and PATCH accepts the non-key fields.</p>
 <h2 id="scope">What runs locally?</h2>
 <p>A service worker routes <code>/rest/v1/</code> requests from this page to the open database. Try <code>fetch('/rest/v1/notes').then(r =&gt; r.json())</code> in this tab's browser console. After the first setup you can reload offline and publish again.</p>
-<p>This is a single-owner simulation. Other clients cannot call it over the network. Server authentication, tenant policies and visitor access require a server. The <a href="../../browser/">Browser playground</a> also has a REST tab for its own SQL file.</p>
+<p>This is a single-owner simulation. Other clients cannot call it over the network. Server authentication, tenant policies and visitor access require a server.</p>

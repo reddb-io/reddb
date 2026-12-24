@@ -181,6 +181,8 @@ pub(super) fn subscriptions_snapshot(
             .copied()
             .unwrap_or(0);
         for subscription in collection.subscriptions {
+            let filter_error =
+                crate::runtime::event_filter::event_filter_error(&runtime.db(), &subscription);
             let mode = subscription_queue_mode(store.as_ref(), &subscription.target_queue)
                 .to_ascii_uppercase();
             let name = if subscription.name.is_empty() {
@@ -220,6 +222,7 @@ pub(super) fn subscriptions_snapshot(
                         &subscription.target_queue,
                     )?),
                     Value::TimestampMs(created_at as i64),
+                    filter_error.map(Value::text).unwrap_or(Value::Null),
                 ],
             ));
         }

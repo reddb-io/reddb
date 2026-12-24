@@ -7,6 +7,7 @@ use reddb_server::auth::policies::Policy;
 use reddb_server::auth::store::PrincipalRef;
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_types::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -39,7 +40,11 @@ struct Server {
 
 /// Runs `SETUP` as the embedder, whom no rule limits.
 fn server(login_on: bool) -> Server {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    server_with(RedDBOptions::in_memory(), login_on)
+}
+
+fn server_with(options: RedDBOptions, login_on: bool) -> Server {
+    let runtime = RedDBRuntime::with_options(options).expect("runtime");
     for sql in SETUP {
         runtime.execute_query(sql).expect(sql);
     }
@@ -293,6 +298,7 @@ fn allow(server: &Server, user: User, id: &str, action: &str, resource: &str) {
 }
 
 const RULE: &str = "has row policies or tenancy";
+const NO_RECORD: &str = "no record that your tenant created it";
 
 #[test]
 fn row_policies_and_tenancy_need_an_administrator_to_change() {
@@ -322,9 +328,19 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
             let (_, rows) = server.query(&login, &format!("SELECT * FROM {collection}"));
             assert!(!rows.contains("hidden"), "{user:?}: {rows}");
         }
-        // These neither show nor remove a row.
-        server.accepts(&login, "ALTER TABLE guarded ADD COLUMN extra TEXT");
-        server.accepts(&login, "CREATE INDEX by_v ON guarded (v)");
+        // These neither show nor remove a row, but no tenant extends a table
+        // of the server.
+        for sql in [
+            "ALTER TABLE guarded ADD COLUMN extra TEXT",
+            "CREATE INDEX by_v ON guarded (v)",
+            "DROP INDEX by_v ON guarded",
+        ] {
+            if matches!(user, Some((Some(_), _))) {
+                server.refuses(&login, sql, RULE);
+            } else {
+                server.accepts(&login, sql);
+            }
+        }
         // Other tables do not change.
         server.accepts(&login, "ALTER TABLE plain DROP COLUMN v");
         server.accepts(&login, "TRUNCATE TABLE plain");
@@ -351,6 +367,314 @@ fn an_access_policy_opens_one_change_of_a_guarded_table() {
     server.refuses(&chief, "DROP TABLE guarded", RULE);
     server.accepts(&writer, "DROP TABLE guarded");
     assert_eq!(server.stored("guarded"), None);
+}
+
+/// A collection with rows of every tenant needs a policy that counts for all of
+/// them.
+#[test]
+fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
+    let server = server(true);
+    let login = server.login(TENANT_ADMINISTRATOR);
+    let administrator = server.login(ADMINISTRATOR);
+    for sql in [
+        "CREATE TABLE loose (id INT, org TEXT)",
+        "CREATE INDEX by_org ON bills (org)",
+    ] {
+        server.accepts(&administrator, sql);
+    }
+    let changes = [
+        "ALTER TABLE guarded DISABLE ROW LEVEL SECURITY",
+        "ALTER TABLE bills DISABLE TENANCY",
+        "ALTER TABLE bills ADD COLUMN extra TEXT",
+        "CREATE UNIQUE INDEX one ON bills (org)",
+        "DROP INDEX by_org ON bills",
+        "TRUNCATE TABLE bills",
+        "DROP TABLE bills",
+        // Nothing protects this one yet. Who sees its rows is not for a tenant
+        // to decide.
+        "ALTER TABLE loose ENABLE TENANCY ON (org)",
+        "ALTER TABLE loose ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY mine ON loose USING (org = 'globex')",
+    ];
+    let user = || PrincipalRef::User(UserId::from_parts(Some("globex"), "admin"));
+    for (id, scope) in [
+        ("within", r#""condition":{"tenant_match":true}"#),
+        ("owned", r#""sid":"all""#),
+    ] {
+        let owner = if id == "owned" {
+            r#""tenant":"globex","#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{"id":"{id}",{owner}"version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"],{scope}}}]}}"#
+        );
+        let policy = Policy::from_json_str(&text).expect("policy");
+        server.users.put_policy(policy).expect("put");
+        server.users.attach_policy(user(), id).expect("attach");
+        for sql in changes {
+            server.refuses(&login, sql, "for every tenant");
+        }
+        assert_eq!(server.stored("bills"), Some(1), "{id}");
+        // A table that the tenant made is its own.
+        server.accepts(
+            &login,
+            "CREATE TABLE own (id INT, org TEXT) TENANT BY (org)",
+        );
+        for sql in [
+            "ALTER TABLE own ADD COLUMN extra TEXT",
+            "CREATE INDEX by_id ON own (id)",
+            "DROP INDEX by_id ON own",
+            "ALTER TABLE own DISABLE TENANCY",
+            "ALTER TABLE own ENABLE ROW LEVEL SECURITY",
+            "DROP TABLE own",
+        ] {
+            server.accepts(&login, sql);
+        }
+        server.users.detach_policy(user(), id).expect("detach");
+    }
+    // A policy for the whole server still counts, but not against a ban.
+    allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
+    let ban = r#"{"id":"ban","version":1,"statements":[{"effect":"deny","actions":["drop"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
+    let ban = Policy::from_json_str(ban).expect("policy");
+    server.users.put_policy(ban).expect("put");
+    server.users.attach_policy(user(), "ban").expect("attach");
+    server.accepts(&login, "TRUNCATE TABLE bills");
+    let (status, answer) = server.query(&login, "DROP TABLE bills");
+    assert_ne!(status, 200, "{answer}");
+    server.users.detach_policy(user(), "ban").expect("detach");
+    server.accepts(&login, "DROP TABLE bills");
+}
+
+/// A tenant changes no table that another tenant created, and doesn't stay the
+/// owner of a name whose table it dropped.
+#[test]
+fn a_collection_belongs_to_the_tenant_that_created_it_last() {
+    const OTHER: User = Some((Some("acme"), Role::Admin));
+    let server = server(true);
+    let administrator = server.login(ADMINISTRATOR);
+    let [chief, other] = [TENANT_ADMINISTRATOR, OTHER].map(|user| server.login(user));
+    let refused = |login: &str, name: &str| {
+        for sql in [
+            format!("ALTER TABLE {name} ADD COLUMN extra TEXT"),
+            format!("ALTER TABLE {name} DROP COLUMN v"),
+            format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"),
+            format!("CREATE POLICY p ON {name} USING (true)"),
+            format!("CREATE UNIQUE INDEX one ON {name} (v)"),
+            format!("TRUNCATE TABLE {name}"),
+            format!("DROP TABLE {name}"),
+        ] {
+            server.refuses(login, &sql, NO_RECORD);
+        }
+    };
+    for policies in [false, true] {
+        if policies {
+            for (tenant, id) in [("globex", "in_globex"), ("acme", "in_acme")] {
+                let text = format!(
+                    r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"],"condition":{{"tenant_match":true}}}}]}}"#
+                );
+                let policy = Policy::from_json_str(&text).expect("policy");
+                server.users.put_policy(policy).expect("put");
+                let user = PrincipalRef::User(UserId::from_parts(Some(tenant), "admin"));
+                server.users.attach_policy(user, id).expect("attach");
+            }
+        }
+        server.accepts(&chief, "CREATE TABLE reused (id INT, v TEXT)");
+        refused(&other, "reused");
+        server.accepts(&chief, "DROP TABLE reused");
+        server.accepts(&other, "CREATE TABLE reused (id INT, v TEXT)");
+        refused(&chief, "reused");
+        server.accepts(&other, "DROP TABLE reused");
+        // It belongs to the server now, not to the tenant that had the name.
+        if policies {
+            allow(&server, ADMINISTRATOR, "all", "*", "*");
+        }
+        server.accepts(&administrator, "CREATE TABLE reused (id INT, v TEXT)");
+        server.refuses(
+            &other,
+            "ALTER TABLE reused ENABLE ROW LEVEL SECURITY",
+            NO_RECORD,
+        );
+        server.accepts(&administrator, "DROP TABLE reused");
+
+        // A record that belongs to another collection with this name doesn't
+        // count, and doesn't make the table one without an owner either.
+        server.accepts(&chief, "CREATE TABLE reused (id INT, v TEXT)");
+        let store = server.runtime.db().store();
+        let key = "collection_tenants.red.created.reused";
+        let Some(Value::Text(record)) = store.get_config(key) else {
+            panic!("no record of the owner");
+        };
+        for wrong in ["1 globex", "globex", ""] {
+            store.set_config_tree(key, &reddb_server::json!(wrong));
+            refused(&chief, "reused");
+            refused(&other, "reused");
+        }
+        store.set_config_tree(key, &reddb_server::json!(record.as_ref()));
+        server.accepts(&chief, "ALTER TABLE reused DROP COLUMN v");
+        server.accepts(&chief, "DROP TABLE reused");
+    }
+}
+
+/// The routes that change the definition of one collection, as listed in
+/// `server/routes/mod.rs`. A user of a tenant can call none of them for a graph
+/// of the server, whatever the policies within the tenant allow.
+#[test]
+fn no_route_changes_a_shared_collection_for_a_tenant() {
+    // A tree needs a database file.
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("trees.rdb"));
+    let server = server_with(options, true);
+    for sql in [
+        "CREATE GRAPH forest",
+        "CREATE TREE org IN forest ROOT LABEL top PROPERTIES {org: 'acme'} MAX_CHILDREN 10",
+        // Let the row check pass even for the administrator without a tenant.
+        // Only the collection permission should keep a tenant from changing the tree.
+        "CREATE POLICY forest_rows ON forest USING (true)",
+        "ALTER TABLE forest ENABLE ROW LEVEL SECURITY",
+    ] {
+        server.runtime.execute_query(sql).expect(sql);
+    }
+    let nodes = server.stored("forest");
+    assert_eq!(nodes, Some(1));
+    let tree = r#"{"name":"extra","root":{"label":"mine","properties":{"org":"globex"}},"default_max_children":10}"#;
+    let routes = [
+        ("DELETE", "/collections/forest/trees/org", ""),
+        ("POST", "/collections/forest/trees", tree),
+        ("PUT", "/collections/forest/graph/contract", "null"),
+        ("POST", "/collections/forest/indexes/rebuild", ""),
+        ("POST", "/collections/forest/clear-integrity-flag", ""),
+        ("PUT", "/collections/forest/rest-publication", "{}"),
+        ("PUT", "/collections/forest/rest-publication/visitor", "{}"),
+        ("DELETE", "/collections/forest/rest-publication/visitor", ""),
+        (
+            "POST",
+            "/collections/forest/native-vector-artifacts/warmup",
+            "",
+        ),
+        (
+            "POST",
+            "/physical/native-vector-artifacts/forest/warmup",
+            "",
+        ),
+        ("DELETE", "/collections/forest", ""),
+    ];
+    for policies in [false, true] {
+        for (user, tenant, name) in [
+            (TENANT_WRITER, "globex", "write"),
+            (TENANT_ADMINISTRATOR, "globex", "admin"),
+        ] {
+            let login = server.login(user);
+            if policies {
+                let text = r#"{"id":"within","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
+                let policy = Policy::from_json_str(text).expect("policy");
+                server.users.put_policy(policy).expect("put");
+                let user = PrincipalRef::User(UserId::from_parts(Some(tenant), name));
+                server.users.attach_policy(user, "within").expect("attach");
+            }
+            for (method, path, body) in routes {
+                for start in ["", "/v1"] {
+                    let path = format!("{start}{path}");
+                    let (status, answer) = server.send(&login, method, &path, body);
+                    assert!(
+                        (400..500).contains(&status),
+                        "{user:?}, access policies: {policies}: {method} {path}: {answer}"
+                    );
+                    assert_eq!(server.stored("forest"), nodes, "{method} {path}: {answer}");
+                }
+            }
+        }
+    }
+    let administrator = server.login(ADMINISTRATOR);
+    allow(&server, ADMINISTRATOR, "all", "*", "*");
+    for (method, path, body) in &routes[..3] {
+        let (status, answer) = server.send(&administrator, method, path, body);
+        assert_eq!(status, 200, "{method} {path}: {answer}");
+    }
+}
+
+/// A name is free again after its collection was dropped, also when another
+/// tenant had it. A primary checks the owner before it creates one.
+#[test]
+fn the_name_of_a_dropped_collection_has_no_owner() {
+    use reddb_server::replication::ReplicationConfig;
+    use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    let kinds = [
+        ("CREATE TABLE reused (id INT)", "DROP TABLE reused"),
+        (
+            "CREATE TABLE reused (id INT, org TEXT) TENANT BY (org)",
+            "DROP TABLE reused",
+        ),
+        ("CREATE KV reused", "DROP KV reused"),
+        ("CREATE DOCUMENT reused", "DROP DOCUMENT reused"),
+        ("CREATE GRAPH reused", "DROP GRAPH reused"),
+        ("CREATE VECTOR reused DIM 3", "DROP VECTOR reused"),
+        ("CREATE TIMESERIES reused", "DROP TIMESERIES reused"),
+        ("CREATE QUEUE reused", "DROP QUEUE reused"),
+    ];
+    let single = RedDBOptions::in_memory();
+    let primary = RedDBOptions::in_memory().with_replication(ReplicationConfig::primary());
+    for options in [single, primary] {
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let run = |sql: &str| {
+            runtime.execute_query(sql).expect(sql);
+        };
+        let stored = |key: &str| {
+            let value = runtime.db().store().get_config(key);
+            value.filter(|value| !matches!(value, Value::Null))
+        };
+        let owner = || stored("collection_tenants.reused");
+        let record_of_owner = || stored("collection_tenants.red.created.reused");
+        for (create, drop) in kinds {
+            for tenant in [Some("acme"), Some("globex"), None, Some("acme")] {
+                match tenant {
+                    Some(tenant) => set_current_tenant(tenant.into()),
+                    None => clear_current_tenant(),
+                }
+                run(create);
+                // A queue has no stored owner yet.
+                if !create.starts_with("CREATE QUEUE") {
+                    assert_eq!(owner(), tenant.map(Value::text), "{create}");
+                    // It names the contract, which replicas have too.
+                    let contract = runtime.db().collection_contract("reused");
+                    let time = contract.expect("contract").created_at_unix_ms;
+                    let record = tenant.map(|tenant| Value::text(format!("{time} {tenant}")));
+                    assert_eq!(record_of_owner(), record, "{create}");
+                }
+                run(drop);
+                assert_eq!((owner(), record_of_owner()), (None, None), "{drop}");
+            }
+        }
+        clear_current_tenant();
+    }
+}
+
+#[test]
+fn only_an_administrator_without_a_tenant_changes_who_is_in_a_group() {
+    let server = server(true);
+    server.login(TENANT_WRITER);
+    let writer = UserId::from_parts(Some("globex"), "write");
+    let groups = || server.users.user_attributes(&writer).groups;
+    let chief = server.login(TENANT_ADMINISTRATOR);
+    let administrator = server.login(ADMINISTRATOR);
+    let (join, leave) = (
+        "ALTER USER globex.write ADD GROUP team",
+        "ALTER USER globex.write DROP GROUP team",
+    );
+    for policies in [false, true] {
+        if policies {
+            allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
+            allow(&server, ADMINISTRATOR, "all", "*", "*");
+        }
+        server.refuses(&chief, join, "groups belong to the whole server");
+        assert!(groups().is_empty());
+        server.accepts(&administrator, join);
+        server.refuses(&chief, leave, "groups belong to the whole server");
+        assert_eq!(groups(), ["team"]);
+        server.accepts(&administrator, leave);
+        // The rest of the account stays with the tenant.
+        server.accepts(&chief, "ALTER USER globex.write CONNECTION LIMIT 5");
+    }
 }
 
 #[test]
@@ -382,6 +706,39 @@ fn routes_that_change_the_stored_files_need_a_user_without_a_tenant() {
     }
     let (status, answer) = server.send("", "GET", "/stats", "");
     assert_ne!(status, 401, "reading them does not: {answer}");
+}
+
+#[test]
+fn projections_jobs_and_cleanup_of_the_server_need_a_user_without_a_tenant() {
+    let server = server(true);
+    let job = r#"{"kind":"graph.components"}"#;
+    let work = [
+        (
+            "/graph/projections",
+            r#"{"name":"p","source":"plain","edge_labels":["knows"]}"#,
+        ),
+        ("/graph/projections/p/stale", "{}"),
+        ("/graph/jobs", job),
+        ("/graph/jobs/stale", job),
+        ("/serverless/reclaim", "{}"),
+        ("/serverless/warmup", "{}"),
+        ("/tick", "{}"),
+    ];
+    // An access policy for everything doesn't change that.
+    for user in [WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
+        allow(&server, user, "all", "*", "*");
+    }
+    for (path, body) in work {
+        for user in [TENANT_WRITER, TENANT_ADMINISTRATOR] {
+            let (status, answer) = server.send(&server.login(user), "POST", path, body);
+            assert!(
+                status == 403 && answer.contains("beyond one tenant"),
+                "{user:?}: {path}: {status}: {answer}"
+            );
+        }
+        let (status, answer) = server.send(&server.login(WRITER), "POST", path, body);
+        assert!(![401, 403].contains(&status), "{path}: {status}: {answer}");
+    }
 }
 
 #[test]
@@ -506,12 +863,17 @@ fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
         .expect("policy");
     for user in [NOBODY, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         let login = server.login(user);
+        // A tenant's user is refused before that: the table isn't its own.
+        let reason = match user {
+            Some((Some(_), _)) => NO_RECORD,
+            _ => POLICY,
+        };
         server.refuses(
             &login,
             "CREATE POLICY everyone ON plain USING (true)",
-            POLICY,
+            reason,
         );
-        server.refuses(&login, "DROP POLICY own ON plain", POLICY);
+        server.refuses(&login, "DROP POLICY own ON plain", reason);
     }
     let administrator = server.login(ADMINISTRATOR);
     server.accepts(&administrator, "CREATE POLICY none ON plain USING (id = 0)");

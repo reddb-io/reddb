@@ -362,6 +362,9 @@ pub struct HypertableRegistry {
     watches: Arc<AtomicU64>,
     /// Grows when the stored settings of the chunk expiry change.
     expiry_settings: Arc<AtomicU64>,
+    /// Tables of which a SUM had to read the rows, because an older version
+    /// sealed them without the value types. The maintenance thread finds them.
+    wanted_value_types: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
 
 const CLOCK_PROOF_UNINIT: u8 = 0;
@@ -532,6 +535,7 @@ fn chunks_of<'a>(
 
 /// A process-local proof of which rows produced these exact immutable blocks.
 /// Never restore it from a page or infer it from a chunk's routing statistics.
+#[derive(Clone)]
 pub(crate) struct SqlProjection {
     pub source: std::sync::Weak<crate::storage::unified::SegmentManager>,
     pub revisions: Vec<(u64, u64)>,
@@ -540,6 +544,8 @@ pub(crate) struct SqlProjection {
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
+    /// `None`: the seal is from an older version. The first SUM asks for them.
+    pub value_types: Option<reddb_file::physical_metadata::SealedValueTypes>,
     pub blocks: Vec<std::sync::Weak<SealedColumnBlock>>,
     /// Half-open `[start_ns, end_ns_exclusive)` windows of chunks that are NOT
     /// covered by `blocks` (such as an active open tail chunk left unsealed by
@@ -1119,6 +1125,43 @@ impl HypertableRegistry {
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.projection_seals.insert(name.to_owned(), seal);
+    }
+
+    pub(crate) fn want_value_types(&self, name: &str) {
+        let mut wanted = self
+            .wanted_value_types
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        wanted.insert(name.to_owned());
+    }
+
+    pub(crate) fn take_wanted_value_types(&self) -> std::collections::BTreeSet<String> {
+        let mut wanted = self
+            .wanted_value_types
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut wanted)
+    }
+
+    /// Keep the value types of the rows that `projection` describes, unless
+    /// the table has another projection by now, or none.
+    pub(crate) fn remember_value_types(
+        &self,
+        name: &str,
+        projection: &Arc<SqlProjection>,
+        types: reddb_file::physical_metadata::SealedValueTypes,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.sql_projections.get_mut(name) {
+            Some(current) if Arc::ptr_eq(current, projection) => {
+                Arc::make_mut(current).value_types = Some(types);
+            }
+            _ => return false,
+        }
+        if let Some(seal) = guard.projection_seals.get_mut(name) {
+            seal.value_types.get_or_insert(types);
+        }
+        true
     }
 
     pub(crate) fn publish_sql_projection(&self, name: &str, projection: SqlProjection) {

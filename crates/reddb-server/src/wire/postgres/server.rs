@@ -1228,10 +1228,13 @@ fn plan_statement(
         .then(|| MetadataQuery::parse(query))
         .flatten();
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
-        prepared_registry.prepare(
-            runtime,
-            locking_select(&sql).map_or(sql.as_str(), |lock| lock.body),
-        )
+        let body = if sets_local_tenant(&sql) {
+            // It has no plan of its own. Like this one it returns no rows.
+            "BEGIN"
+        } else {
+            locking_select(&sql).map_or(sql.as_str(), |lock| lock.body)
+        };
+        prepared_registry.prepare(runtime, body)
     });
     let prepared_query = match plan.transpose() {
         Ok(prepared_query) => prepared_query,
@@ -2101,6 +2104,14 @@ fn execute_pg_query_result(
     }
     if let Some(result) = execute_temporary(runtime, auth_context, sql, params) {
         return result.map_err(|error| error.to_string());
+    }
+    if sets_local_tenant(sql) {
+        return execute_with_pg_auth_context(auth_context, || {
+            runtime
+                .execute_query(sql)
+                .and_then(|result| runtime.own_query_result(result))
+        })
+        .map_err(|error| error.to_string());
     }
     // Fast path for Extended Query (`Parse`/`Bind`/`Execute`) single-parameter
     // indexed point lookups and 3-parameter composite range+LIMIT pagination:
@@ -3515,9 +3526,37 @@ fn sql_execute_params(
         .collect()
 }
 
+/// `SET LOCAL TENANT`, also with a value that is not valid.
+fn sets_local_tenant(sql: &str) -> bool {
+    !matches!(
+        crate::runtime::impl_core::parse_set_local_tenant(sql),
+        Ok(None)
+    )
+}
+
+/// `SET` commands of RedDB. They run like every other statement.
+fn is_reddb_set(sql: &str) -> bool {
+    let mut lexer = reddb_rql::Lexer::new(sql);
+    let mut word = || {
+        lexer
+            .next_token()
+            .map(|token| token.token.to_string().to_ascii_uppercase())
+            .unwrap_or_default()
+    };
+    if word() != "SET" {
+        return false;
+    }
+    match word().as_str() {
+        "CONFIG" | "SECRET" | "KV" => true,
+        "LOCAL" => word() == "TENANT",
+        _ => false,
+    }
+}
+
+/// Settings of PostgreSQL that drivers send and that change nothing here.
 fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
     let lower = sql.trim().trim_end_matches(';').to_ascii_lowercase();
-    if lower.starts_with("set ") {
+    if lower.starts_with("set ") && !is_reddb_set(sql) {
         return Some("SET");
     }
     None
@@ -3882,6 +3921,7 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "create table as populated" => format!("SELECT {}", result.affected_rows),
         "rollback_to_savepoint" => "ROLLBACK".into(),
         "release_savepoint" => "RELEASE".into(),
+        "set_local_tenant" | "set_config" | "set_secret" | "set_kv" => "SET".into(),
         other => other.to_uppercase(),
     }
 }
@@ -6399,6 +6439,113 @@ mod tests {
             Some("SET")
         );
         assert_eq!(pg_session_compat_command_tag("SELECT 1"), None);
+    }
+
+    #[tokio::test]
+    async fn set_config_changes_the_setting() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let (server, mut pg) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(
+            server,
+            Arc::clone(&runtime),
+            Default::default(),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut pg).await;
+        read_until_ready(&mut pg).await;
+        for (number, set) in ["SET", "set", "SET /* a comment */"]
+            .into_iter()
+            .enumerate()
+        {
+            let sql = format!("{set} CONFIG probe.key{number} = 'value{number}'");
+            write_frontend_frame(&mut pg, b'Q', cstring_body(&sql)).await;
+            let frames = read_until_ready(&mut pg).await;
+            assert_eq!(frames[0], (b'C', b"SET ".to_vec()), "{sql}");
+            let stored = runtime.execute_query("SHOW CONFIG probe").unwrap();
+            let stored = format!("{:?}", stored.result.records);
+            assert!(
+                stored.contains(&format!("value{number}")),
+                "{sql}: {stored}"
+            );
+        }
+        for sql in [
+            "SET CONFIG probe.key",
+            "SET SECRET probe.key",
+            "SET /* a comment */ LOCAL TENANT 'acme'",
+        ] {
+            write_frontend_frame(&mut pg, b'Q', cstring_body(sql)).await;
+            let frames = read_until_ready(&mut pg).await;
+            assert_eq!(frames[0].0, b'E', "{sql}");
+        }
+        write_frontend_frame(&mut pg, b'X', Vec::new()).await;
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_tenant_lasts_until_the_transaction_ends() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let (server, mut pg) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(
+            server,
+            runtime,
+            Default::default(),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut pg).await;
+        read_until_ready(&mut pg).await;
+        for prepared in [false, true] {
+            // What it returns: the first value, or else the tag.
+            for (sql, expected) in [
+                ("SET LOCAL TENANT 'acme'", "error"),
+                ("BEGIN", "BEGIN"),
+                ("SET LOCAL TENANT 'acme'", "SET"),
+                ("SELECT CURRENT_TENANT() AS tenant", "acme"),
+                ("SET LOCAL TENANT = 'globex'", "SET"),
+                ("SELECT CURRENT_TENANT() AS tenant", "globex"),
+                ("COMMIT", "COMMIT"),
+                ("SELECT CURRENT_TENANT() AS tenant", ""),
+                ("BEGIN", "BEGIN"),
+                ("SET LOCAL TENANT 'acme'", "SET"),
+                ("ROLLBACK", "ROLLBACK"),
+                ("SELECT CURRENT_TENANT() AS tenant", ""),
+                ("BEGIN", "BEGIN"),
+                ("SET LOCAL TENANT 'acme'", "SET"),
+                ("SET LOCAL TENANT acme", "error"),
+                ("SELECT CURRENT_TENANT() AS tenant", "error"),
+                ("COMMIT", "ROLLBACK"),
+                ("SELECT CURRENT_TENANT() AS tenant", ""),
+            ] {
+                if prepared {
+                    write_frontend_frame(&mut pg, b'P', parse_body("", sql, &[])).await;
+                    write_frontend_frame(&mut pg, b'B', bind_body("", "", &[], &[], &[])).await;
+                    write_frontend_frame(&mut pg, b'D', describe_body(b'P', "")).await;
+                    write_frontend_frame(&mut pg, b'E', execute_body("", 0)).await;
+                    write_frontend_frame(&mut pg, b'S', Vec::new()).await;
+                } else {
+                    write_frontend_frame(&mut pg, b'Q', cstring_body(sql)).await;
+                }
+                let frames = read_until_ready(&mut pg).await;
+                let answer = frames
+                    .iter()
+                    .find_map(|(tag, body)| match tag {
+                        b'E' => Some("error".to_owned()),
+                        b'D' => Some(
+                            decode_data_row(body)
+                                .swap_remove(0)
+                                .map(|value| String::from_utf8(value).unwrap())
+                                .unwrap_or_default(),
+                        ),
+                        b'C' => Some(String::from_utf8_lossy(&body[..body.len() - 1]).into_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                assert_eq!(answer, expected, "{sql}, prepared: {prepared}");
+            }
+        }
+        write_frontend_frame(&mut pg, b'X', Vec::new()).await;
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

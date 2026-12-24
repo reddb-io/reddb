@@ -175,7 +175,12 @@ impl Caller<'_> {
             return Ok(());
         };
         self.runtime
-            .check_guarded_change(&auth_store, action, &[object], false)
+            .check_guarded_change(
+                &auth_store,
+                action,
+                &[object],
+                super::authz::privilege::Change::Alters,
+            )
             .map_err(denied)?;
         let Some((username, role)) = current_auth_identity() else {
             return Ok(());

@@ -30,7 +30,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::helpers::{evaluate_entity_filter, native_filter_value};
+use super::helpers::native_filter_value;
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};

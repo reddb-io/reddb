@@ -720,7 +720,7 @@ pub const ACTIONS: &[ActionEntry] = &[
         name: "queue:dlq:move",
         category: ActionCategory::Queue,
         lifecycle_state: LifecycleState::Active,
-        gates_description: "move / replay messages between a queue and its DLQ",
+        gates_description: "move / replay messages out of a queue; the target queue needs `queue:enqueue`",
     },
     ActionEntry {
         name: "queue:purge",

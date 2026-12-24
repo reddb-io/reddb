@@ -284,6 +284,7 @@ impl RedDBRuntime {
             .map(|table| table.primary_key.clone())
             .unwrap_or_default();
         let owner = crate::runtime::impl_core::current_tenant();
+        let created_at = contract.created_at_unix_ms;
         if let Some(column) = replicated_tenant_column {
             self.create_replicated_tenant_table(
                 contract,
@@ -316,12 +317,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(tenant_id) = owner {
-                store.set_config_tree(
-                    &format!("collection_tenants.{}", query.name),
-                    &crate::serde_json::Value::String(tenant_id),
-                );
-            }
+            crate::runtime::set_collection_tenant(&store, &query.name, owner, created_at)?;
             self.inner
                 .db
                 .snapshot()
@@ -524,6 +520,7 @@ impl RedDBRuntime {
             )
         };
         contract.description = query.description.clone();
+        let created_at = contract.created_at_unix_ms;
         if replicate_kv {
             self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
         } else {
@@ -532,12 +529,12 @@ impl RedDBRuntime {
                 .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-                store.set_config_tree(
-                    &format!("collection_tenants.{}", query.name),
-                    &crate::serde_json::Value::String(tenant_id),
-                );
-            }
+            crate::runtime::set_collection_tenant(
+                &store,
+                &query.name,
+                crate::runtime::impl_core::current_tenant(),
+                created_at,
+            )?;
             self.inner
                 .db
                 .snapshot()
@@ -833,17 +830,19 @@ impl RedDBRuntime {
         store
             .create_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let contract = vector_collection_contract(query);
+        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
-            .save_collection_contract(vector_collection_contract(query))
+            .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
+        crate::runtime::set_collection_tenant(
+            &store,
+            &query.name,
+            crate::runtime::impl_core::current_tenant(),
+            created_at,
+        )?;
         // ADR 0087 — `vector_collection_contract` sets
         // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
         // (no hidden `red.config` kind marker). Pre-existing vector
@@ -1340,6 +1339,12 @@ impl RedDBRuntime {
                     }
                     AlterOperation::SetRetention { .. } => {
                         self.refuse_referenced_table_ddl(&query.name)?;
+                    }
+                    AlterOperation::EnableTenancy { column } => {
+                        self.check_foreign_key_tenancy(&query.name, Some(column))?;
+                    }
+                    AlterOperation::DisableTenancy => {
+                        self.check_foreign_key_tenancy(&query.name, None)?;
                     }
                     AlterOperation::SetVersioned(true) => {
                         return Err(RedDBError::Query(
@@ -4007,6 +4012,9 @@ fn validate_event_subscriptions(
             ));
         }
         validate_subscription_auth(runtime, source, subscription)?;
+        if let Some(filter) = &subscription.where_filter {
+            super::event_filter::event_filter(&runtime.db(), source, filter)?;
+        }
         if subscription.target_queue == source
             || subscription_would_create_cycle(
                 &runtime.inner.db.snapshot(),

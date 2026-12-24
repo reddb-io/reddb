@@ -253,6 +253,20 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
         &self,
         expr: &reddb_rql::ast::Expr,
     ) -> crate::RedDBResult<Option<Value>> {
+        let policy =
+            crate::runtime::rule_columns::evaluate(expr, self.record, |policy, record| {
+                evaluate_runtime_filter_with_exists(
+                    self.db,
+                    record,
+                    policy,
+                    self.table_name,
+                    self.table_alias,
+                    self.exists,
+                )
+            })?;
+        if let Some(admitted) = policy {
+            return Ok(Some(Value::Boolean(admitted)));
+        }
         let row = RecordRow {
             db: self.db,
             record: self.record,

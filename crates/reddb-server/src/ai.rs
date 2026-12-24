@@ -27,6 +27,7 @@ fn http_post_json(
         .timeout_recv_response(Some(Duration::from_secs(read_timeout_secs)))
         .timeout_recv_body(Some(Duration::from_secs(read_timeout_secs)))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .into();
 
@@ -447,6 +448,7 @@ pub fn openai_prompt_streaming(
         .timeout_recv_response(Some(Duration::from_secs(120)))
         .timeout_recv_body(Some(Duration::from_secs(120)))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .into();
 
@@ -1571,7 +1573,7 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -2066,6 +2068,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_stay_at_the_configured_address() {
+        let listen = || TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (first, second) = (listen(), listen());
+        second.set_nonblocking(true).expect("nonblocking");
+        let address = format!("http://{}", first.local_addr().expect("address"));
+        let elsewhere = second.local_addr().expect("address");
+        thread::spawn(move || {
+            for stream in first.incoming().flatten() {
+                let mut stream = stream;
+                parse_http_request(&mut stream);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let prompt = |stream| OpenAiPromptRequest {
+            api_key: "key".to_string(),
+            model: "a-model".to_string(),
+            prompt: "hello".to_string(),
+            temperature: None,
+            seed: None,
+            max_output_tokens: None,
+            api_base: address.clone(),
+            stream,
+        };
+        let transport = crate::runtime::ai::transport::AiTransport::new(
+            crate::runtime::ai::transport::AiTransportConfig {
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+
+        let answer = http_post_json(&address, "key", &[], "{}".to_string(), 5);
+        assert_eq!(answer.map(|(status, _)| status), Ok(302));
+        assert!(openai_prompt_streaming(prompt(true), |_| Ok(())).is_err());
+        assert!(openai_prompt_async(&transport, prompt(false))
+            .await
+            .is_err());
+        assert!(crate::runtime::ai::vision::fetch_image_bytes(&address).is_err());
+        assert_eq!(
+            second.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "no request goes to the other address"
+        );
+    }
+
+    #[tokio::test]
     async fn openai_prompt_async_rejects_empty_model() {
         let transport = crate::runtime::ai::transport::AiTransport::new(Default::default());
         let request = OpenAiPromptRequest {
@@ -2249,6 +2299,7 @@ mod tests {
             "grpc-embeddings",
             "batch",
             "auto-embed",
+            "embed",
         ] {
             let response_body = if operation == "prompt" {
                 r#"{"choices":[{"message":{"content":"hello"}}],"model":"Gateway/Chat"}"#
@@ -2324,6 +2375,28 @@ mod tests {
                         rows.result.records.len(),
                         2,
                         "one row and its embedding vector"
+                    );
+                }
+                "embed" => {
+                    // `SET CONFIG` takes no hyphen in a key.
+                    runtime.db().store().set_config_tree(
+                        "ai.providers.red-router.models.embeddings",
+                        &crate::json!("Gateway/Embedding"),
+                    );
+                    for sql in [
+                        "CREATE TABLE gateway_text (body TEXT)",
+                        "CREATE TABLE gateway_vector (body TEXT, e VECTOR(2))",
+                        "INSERT INTO gateway_text (body) VALUES ('hi')",
+                        "INSERT INTO gateway_vector (body, e) SELECT body, EMBED(body) FROM gateway_text",
+                    ] {
+                        runtime.execute_query(sql).expect(sql);
+                    }
+                    let rows = runtime
+                        .execute_query("SELECT e FROM gateway_vector")
+                        .expect("rows");
+                    assert_eq!(
+                        rows.result.records[0].get("e"),
+                        Some(&reddb_types::Value::Vector(vec![0.1, 0.2]))
                     );
                 }
                 "http-embeddings" => {
@@ -2583,6 +2656,198 @@ mod tests {
     }
 
     #[test]
+    fn embed_reports_a_failure_and_stores_nothing() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql);
+        for sql in [
+            "CREATE TABLE src (id INT, body TEXT)",
+            "CREATE TABLE other (id INT, n INT)",
+            "CREATE TABLE kb (id INT, e VECTOR(2))",
+            "INSERT INTO src (id, body) VALUES (1, 'hello')",
+            "INSERT INTO other (id, n) VALUES (1, 7)",
+            "INSERT INTO kb (id) VALUES (9)",
+        ] {
+            run(sql).expect(sql);
+        }
+        // The provider has no address, so every request fails.
+        for sql in [
+            "SELECT EMBED(body, 'red-router') AS e FROM src",
+            "INSERT INTO kb (id, e) SELECT id, EMBED(body, 'red-router') FROM src",
+            "INSERT INTO kb (id, e) SELECT a.id, EMBED(a.body, 'red-router') FROM src a JOIN other b ON a.id = b.id",
+            "UPDATE kb SET e = EMBED('hello', 'red-router')",
+        ] {
+            let error = run(sql).expect_err(sql);
+            assert!(error.to_string().contains("endpoint"), "{sql}: {error}");
+        }
+        let rows = run("SELECT id FROM kb").expect("rows");
+        assert_eq!(
+            rows.result.records.len(),
+            1,
+            "a failed INSERT leaves no rows"
+        );
+        // Without text there is nothing to send.
+        for text in ["NULL", "''", "' '"] {
+            let sql = format!("SELECT EMBED({text}, 'red-router') AS e FROM src");
+            let rows = run(&sql).expect(&sql);
+            assert_eq!(
+                rows.result.records[0].get("e"),
+                Some(&reddb_types::Value::Null),
+                "{sql}"
+            );
+        }
+    }
+
+    /// A provider that gives every request the same answer and counts them.
+    fn spawn_counting_embeddings() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::clone(&count);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                parse_http_request(&mut stream);
+                requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                    BODY.len()
+                );
+            }
+        });
+        (base, count)
+    }
+
+    /// A runtime whose provider `venice` is the counting one. No other test
+    /// uses its key, so the variable can stay set.
+    pub(crate) fn runtime_with_counting_embeddings(
+    ) -> (crate::RedDBRuntime, Arc<std::sync::atomic::AtomicUsize>) {
+        let (base, count) = spawn_counting_embeddings();
+        std::env::set_var("REDDB_VENICE_API_KEY", "synthetic");
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query(&format!(
+                "SET CONFIG ai.providers.venice.base_url = '{base}'"
+            ))
+            .expect("base url");
+        (runtime, count)
+    }
+
+    #[test]
+    fn embed_in_where_works_on_a_table_that_is_scanned_in_parallel() {
+        use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
+        let (runtime, count) = runtime_with_counting_embeddings();
+        runtime
+            .execute_query("CREATE TABLE many (id INT, body TEXT)")
+            .expect("table");
+        // Only the first row has a text, so only that one needs a request.
+        let rows = (1..=2 * MIN_PARALLEL_ROWS)
+            .map(|id| format!("({id}, '{}')", if id == 1 { "hello" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO many (id, body) VALUES {rows}"))
+            .expect("rows");
+        let found = runtime
+            .execute_query("SELECT id FROM many WHERE EMBED(body, 'venice') IS NOT NULL")
+            .expect("select");
+        assert_eq!(found.result.records.len(), 1);
+        assert_eq!(
+            found.result.records[0].get("id"),
+            Some(&reddb_types::Value::Integer(1))
+        );
+        assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_materialized_view_asks_only_the_providers_its_owner_may_use() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+
+        const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        const NO_VENICE: &str = r#"{"effect":"deny","actions":["ai:provider:venice"],"resources":["ai-provider:venice"]}"#;
+        let (runtime, count) = runtime_with_counting_embeddings();
+        for sql in [
+            "CREATE TABLE notes (id INT, body TEXT)",
+            "INSERT INTO notes (id, body) VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let policy = |user: &str, statements: &str| {
+            let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("save policy");
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .expect("attach policy");
+        };
+        for (user, role) in [("root", Role::Admin), ("writer", Role::Write)] {
+            auth.create_user(user, "pw", role).expect("user");
+            policy(user, ALL);
+        }
+        runtime.set_auth_store(Arc::clone(&auth));
+        let run = |user: &str, role: Role, sql: &str| {
+            let bundle = SnapshotBundle {
+                auth: Some((user.to_string(), role)),
+                auth_principal: Some(UserId::platform(user)),
+                ..SnapshotBundle::default()
+            };
+            with_snapshot_bundle(&bundle, || runtime.execute_query(sql))
+        };
+        let requests = || count.load(std::sync::atomic::Ordering::SeqCst);
+        let refresh = "REFRESH MATERIALIZED VIEW note_vectors";
+
+        run(
+            "writer",
+            Role::Write,
+            "CREATE MATERIALIZED VIEW note_vectors AS SELECT id, EMBED(body, 'venice') AS e FROM notes",
+        )
+        .expect("create");
+        let audited = || {
+            let log = runtime.audit_log();
+            assert!(log.wait_idle(std::time::Duration::from_secs(5)));
+            std::fs::read_to_string(log.path())
+                .expect("read the audit log")
+                .lines()
+                .filter(|line| line.contains("ai.provider.gate") && line.contains("venice"))
+                .count()
+        };
+        let (before, audited_before) = (requests(), audited());
+        runtime.execute_query(refresh).expect("allowed owner");
+        assert!(requests() >= before + 3, "EMBED runs for every row");
+        assert_eq!(audited(), audited_before + 1, "one entry per statement");
+
+        policy("writer", &format!("{ALL},{NO_VENICE}"));
+        runtime
+            .execute_query("INSERT INTO notes (id, body) VALUES (4, 'later')")
+            .expect("insert");
+        let before = requests();
+        for (by, result) in [
+            // The scheduler has no user.
+            ("scheduler", runtime.execute_query(refresh)),
+            ("administrator", run("root", Role::Admin, refresh)),
+        ] {
+            let error = result.expect_err(by).to_string();
+            assert!(
+                error.contains("not allowed to use AI provider"),
+                "{by}: {error}"
+            );
+        }
+        assert_eq!(requests(), before, "nothing was sent");
+    }
+
+    #[test]
     fn gateway_connections_fail_closed_when_either_part_is_missing() {
         let provider = parse_provider("red-router").expect("router");
         let no_endpoint = |key: &str| -> crate::RedDBResult<Option<String>> {
@@ -2635,6 +2900,7 @@ mod tests {
             "https://user:pass@example.com/v1",
             "https://example.com/v1?key=secret",
             "https://example.com/v1#fragment",
+            "https://[::ffff:10.0.0.8]/v1",
         ] {
             assert!(
                 validate_custom_provider_url(endpoint).is_err(),
@@ -2642,6 +2908,32 @@ mod tests {
             );
         }
         assert!(validate_custom_provider_url("http://127.0.0.1:8000/MyGateway/v1").is_ok());
+    }
+
+    #[test]
+    fn an_allowed_private_provider_works() {
+        let private = [
+            "http://10.0.0.8:8000/v1",
+            "https://192.168.1.20/v1",
+            "https://[::ffff:10.0.0.8]/v1",
+        ];
+        for endpoint in private {
+            if std::env::var_os("REDDB_AI_ALLOW_PRIVATE_PROVIDERS").is_none() {
+                assert!(
+                    validate_custom_provider_url(endpoint).is_err(),
+                    "{endpoint}"
+                );
+            }
+        }
+        for local in ["http://127.0.0.1:11434/v1", "http://localhost:11434/v1"] {
+            assert!(validate_custom_provider_url(local).is_ok(), "{local}");
+        }
+        if crate::ran_with_test_env(&[("REDDB_AI_ALLOW_PRIVATE_PROVIDERS", "1")]) {
+            return;
+        }
+        for endpoint in private {
+            assert!(validate_custom_provider_url(endpoint).is_ok(), "{endpoint}");
+        }
     }
 
     #[test]
@@ -3384,7 +3676,7 @@ where
 }
 
 /// Resolve the ASK planner effort (`ai.ask.effort`) if set.
-/// Inert until the ASK planner slice consumes it.
+/// The planner maps recognized levels to a request under the configured cap.
 pub fn resolve_ask_effort<F>(kv_getter: &F) -> Option<String>
 where
     F: Fn(&str) -> crate::RedDBResult<Option<String>>,
@@ -4650,7 +4942,10 @@ pub(crate) fn validate_custom_provider_url(url: &str) -> crate::RedDBResult<()> 
         host_port.split(':').next().unwrap_or(host_port)
     };
     let host_lower = host.to_ascii_lowercase();
-    let literal_ip = host.parse::<std::net::IpAddr>().ok();
+    let literal_ip = host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical());
     let loopback = host_lower == "localhost"
         || host_lower.ends_with(".localhost")
         || literal_ip.is_some_and(|ip| ip.is_loopback());

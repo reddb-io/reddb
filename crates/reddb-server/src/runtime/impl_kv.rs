@@ -2737,25 +2737,42 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
         let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
-        let mut resource = crate::auth::policies::ResourceRef::new(
-            "vault",
-            Self::vault_target_resource(collection, key),
-        );
-        if let Some(owner_tenant) = owner_tenant {
-            resource = resource.with_tenant(owner_tenant.to_string());
-        } else if tenant.is_some() {
-            resource.name = format!("tenant/platform/{}", resource.name);
-        }
+        let resource_of = |key: &str| {
+            let mut resource = crate::auth::policies::ResourceRef::new(
+                "vault",
+                Self::vault_target_resource(collection, key),
+            );
+            if let Some(owner_tenant) = owner_tenant {
+                resource = resource.with_tenant(owner_tenant.to_string());
+            } else if tenant.is_some() {
+                resource.name = format!("tenant/platform/{}", resource.name);
+            }
+            resource
+        };
+        let resource = resource_of(key);
+        // A denial holds for every name of the entry, a permission for one.
+        let others = super::rule_columns::other_key_names(key);
         let ctx = crate::auth::policies::EvalContext {
             principal_tenant: tenant.clone(),
-            current_tenant: tenant,
+            current_tenant: tenant.clone(),
             peer_ip: None,
             mfa_present: false,
             now_ms: crate::utils::now_unix_millis() as u128,
             principal_is_admin_role: role == crate::auth::Role::Admin,
             principal_is_platform_scoped: principal_id.tenant.is_none(),
         };
-        let allowed = if owner_tenant != ctx.principal_tenant.as_deref() {
+        let denied = !others.is_empty() && {
+            use crate::auth::policies::{evaluate, Decision, Policy};
+            let policies = auth_store.effective_policies(&principal_id);
+            let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+            others.iter().any(|other| {
+                let decision = evaluate(&policies, action, &resource_of(other), &ctx);
+                matches!(decision, Decision::Deny { .. })
+            })
+        };
+        let allowed = if denied {
+            false
+        } else if owner_tenant != ctx.principal_tenant.as_deref() {
             // Legacy admin role is authority inside its own tenant, never an
             // implicit platform or cross-tenant secret grant.
             auth_store.check_policy_authz(&principal_id, action, &resource, &ctx)

@@ -1,6 +1,8 @@
 use super::*;
 use crate::application::entity::metadata_to_json;
-use reddb_rql::ast::{CreateTreeQuery, DropTreeQuery, TreeCommand, TreeNodeSpec, TreePosition};
+use reddb_rql::ast::{
+    CreateTreeQuery, DropTreeQuery, QueryExpr, TreeCommand, TreeNodeSpec, TreePosition,
+};
 
 fn api_tree_query(label: &str, collection: &str, tree: &str) -> String {
     format!("api.{label}({collection}.{tree})")
@@ -58,6 +60,7 @@ impl RuntimeTreePort for RedDBRuntime {
             default_max_children: input.default_max_children,
             if_not_exists: input.if_not_exists,
         };
+        self.authorize_statement(&QueryExpr::CreateTree(query.clone()))?;
         RedDBRuntime::execute_create_tree(self, &raw_query, &query)
     }
 
@@ -68,6 +71,7 @@ impl RuntimeTreePort for RedDBRuntime {
             name: input.name,
             if_exists: input.if_exists,
         };
+        self.authorize_statement(&QueryExpr::DropTree(query.clone()))?;
         RedDBRuntime::execute_drop_tree(self, &raw_query, &query)
     }
 
