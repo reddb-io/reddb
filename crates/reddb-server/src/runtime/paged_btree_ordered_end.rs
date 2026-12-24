@@ -17,7 +17,7 @@ const FEW_ROWS: usize = 64;
 /// A row found through the index costs several times one of a full read. Under
 /// a condition on other columns, no more than one row in this many is looked up
 /// before two of them match, so a page without a match stays almost as fast.
-const ROWS_PER_LOOKUP_WITHOUT_MATCH: usize = 256;
+const ROWS_PER_LOOKUP_WITHOUT_MATCH: usize = 512;
 /// Attempts to prove that an index has every row, for as long as it is open.
 const PROOF_ATTEMPTS_MAX: u64 = 3;
 
@@ -88,6 +88,11 @@ impl OrderedEnd {
         let overlay = self.index.overlay.read();
         overlay.revision == self.revision
             && self.index.generation.load(Ordering::Acquire) == self.generation
+    }
+
+    /// Postings to read at most, whatever they promise.
+    pub(in crate::runtime) fn limit(&self) -> usize {
+        self.budget.limit
     }
 
     pub(in crate::runtime) fn spent(&self) -> usize {

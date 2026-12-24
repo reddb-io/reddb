@@ -747,15 +747,15 @@ fn disjoint_all_equal_cannot_bypass_the_posting_limit() {
 }
 
 /// Nothing matches, so every part of the index is read in vain. The server stops
-/// after one row in 256. The limit for any page, one row in 32 or 64 rows and
+/// after one row in 512. The limit for any page, one row in 32 or 64 rows and
 /// 1,024 rows beyond the page, holds without that rule too.
 #[test]
 fn a_reverse_page_without_a_match_stops_at_its_limit() {
     let parts: [(i64, &[usize], &[usize]); 4] = [
         (512, &[], &[18]),
-        (4_096, &[16], &[18, 74]),
-        (20_000, &[18, 74, 78], &[18, 74, 522]),
-        (36_000, &[18, 74, 140], &[18, 74, 522, 1_034]),
+        (4_096, &[8], &[18, 74]),
+        (20_000, &[18, 39], &[18, 74, 522]),
+        (36_000, &[18, 70], &[18, 74, 522, 1_034]),
     ];
     for (rows, server, any_page) in parts {
         let dir = tempfile::tempdir().unwrap();
@@ -797,9 +797,9 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     STOP_WITHOUT_MATCHES.set(true);
     let cases: [(&str, &[usize], &[usize]); 3] = [
         ("kind <> 3", &[18], &[17]),
-        // Eight rows match within the first 140, which promises the page.
-        ("kind = 3", &[18, 74, 140, 522], &[1, 0, 7, 18]),
-        ("kind = 99", &[18, 74, 140], &[0, 0, 0]),
+        // Three rows match within the first 70, which promises the page.
+        ("kind = 5", &[18, 70, 74, 522], &[0, 3, 0, 19]),
+        ("kind = 99", &[18, 70], &[0, 0]),
     ];
     for (condition, spent, hits) in cases {
         let sql = format!("SELECT id, at FROM t WHERE {condition} ORDER BY at DESC LIMIT 10");
@@ -810,6 +810,25 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
         assert_disjoint(&trace, spent);
         assert_eq!(trace.hits, hits, "{condition}");
     }
+
+    // A step beyond the last row that may be read ends there. Without that, the
+    // first 74 were read in vain.
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    db.stop_background_tasks_for_test();
+    run(&db, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&db, "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)");
+    run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
+    insert(&db, &mut Random(7), 0..5_000, |_, id| Some(id.to_string()));
+    db.flush().expect("publish fixture");
+    STOP_WITHOUT_MATCHES.set(true);
+    let sql = "SELECT id, at FROM t WHERE kind < 2 ORDER BY at DESC LIMIT 10";
+    start(Trace::default());
+    let (_, used) = same(&db, sql, "one row in ten matches");
+    let trace = finish();
+    assert!(used);
+    assert_disjoint(&trace, &[9, 18, 74, 156]);
+    assert_eq!(trace.hits, [2, 0, 6, 7]);
 
     // Every row of the range meets a condition on the ordered column alone, so
     // this table is not too small.
