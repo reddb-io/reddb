@@ -3495,12 +3495,21 @@ impl RedDBRuntime {
         if manager.column_schema().is_none() {
             manager.set_column_schema_if_empty(column_names.as_ref().clone());
         }
-        let Some(target_schema) = manager.column_schema() else {
+        let Some(shared_schema) = manager.column_schema() else {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         };
-        if target_schema.as_slice() != column_names.as_slice() {
+        let target_schema = if shared_schema.as_slice() == column_names.as_slice() {
+            shared_schema
+        } else if shared_schema.len() == column_names.len()
+            && shared_schema.iter().all(|name| column_names.contains(name))
+        {
+            // The same columns in another order: the other writer sorts them.
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
-        }
+        } else {
+            // The shared list is from before an `ADD COLUMN`. These rows keep
+            // their own, as they do in the other writer.
+            Arc::clone(column_names)
+        };
         let schema_epoch = manager.column_schema_epoch();
         let ddl_epoch = self.ddl_epoch();
 
