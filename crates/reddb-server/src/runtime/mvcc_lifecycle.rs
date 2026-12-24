@@ -1381,11 +1381,6 @@ impl RedDBRuntime {
         store
             .delete_batch(collection, &[new_id])
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        #[cfg(test)]
-        self.index_store_ref().mutation_test_hook(
-            collection,
-            super::index_store::MutationTestPhase::UndoVersionRemoved,
-        );
         if let Some(manager) = store.get_collection(collection) {
             if let Some(mut old) = manager.get(old_id) {
                 if epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == xid {

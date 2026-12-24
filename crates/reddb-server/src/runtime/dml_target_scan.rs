@@ -28,9 +28,6 @@ pub(super) struct DmlTargetScan<'a> {
     delete_exists: Option<&'a super::having_exists::RowExists<'a>>,
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
-    /// The transactions in progress when a scan of live rows began, without
-    /// this one.
-    peers: Option<crate::storage::transaction::snapshot::Snapshot>,
     declared_table: bool,
 }
 
@@ -130,7 +127,6 @@ impl<'a> DmlTargetScan<'a> {
             delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
-            peers: None,
             declared_table: false,
         }
     }
@@ -151,7 +147,6 @@ impl<'a> DmlTargetScan<'a> {
             delete_exists: None,
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
-            peers: None,
             declared_table: runtime
                 .db()
                 .collection_contract_arc(table)
@@ -172,13 +167,6 @@ impl<'a> DmlTargetScan<'a> {
     pub(super) fn with_live_table_rows(mut self) -> Self {
         self.live_table_rows = crate::runtime::impl_core::capture_current_snapshot()
             .is_none_or(|context| context.branch.is_none());
-        self.peers = self.live_table_rows.then(|| {
-            let mut peers = self.runtime.snapshot_manager().fresh_read_snapshot();
-            for xid in self.runtime.own_transaction_xids() {
-                peers.in_progress.remove(&xid);
-            }
-            peers
-        });
         self
     }
 
@@ -227,14 +215,6 @@ impl<'a> DmlTargetScan<'a> {
                         .try_resolve_logical_id(&store, self.table, logical_id)?
                 };
                 if let Some(entity) = entity {
-                    let mut ids = Vec::new();
-                    if self.replaced_by_peer(&entity)
-                        && self.matches_update_target(&entity)
-                        && self.matches_filter(&entity, compiled_filter.as_ref())?
-                    {
-                        self.add_restored_rows(&store, &[(entity.id, entity.xmax)], &mut ids)?;
-                        return Ok(ids);
-                    }
                     return self.target_ids_from_entities([entity], compiled_filter.as_ref());
                 }
                 // Non-table-row entities (e.g. vectors) carry their
@@ -332,7 +312,6 @@ impl<'a> DmlTargetScan<'a> {
         }
 
         let mut ids = Vec::new();
-        let mut replaced = Vec::new();
         let mut predicate_failure = None;
         if let Some(filter) = self.filter {
             let mut owned_zone_preds = Vec::new();
@@ -377,12 +356,10 @@ impl<'a> DmlTargetScan<'a> {
                     predicate_failure = Some(error);
                     return false;
                 }
-                let by_peer = self.replaced_by_peer(entity);
-                if (by_peer || self.candidate_visible(snapshot.as_ref(), entity))
+                if self.candidate_visible(snapshot.as_ref(), entity)
                     && self.matches_update_target(entity)
                 {
                     match self.matches_filter(entity, compiled_filter.as_ref()) {
-                        Ok(true) if by_peer => replaced.push((entity.id, entity.xmax)),
                         Ok(true) => {
                             ids.push(entity.id);
                             if self.limit.map(|limit| ids.len() >= limit).unwrap_or(false) {
@@ -414,10 +391,7 @@ impl<'a> DmlTargetScan<'a> {
                     predicate_failure = Some(error);
                     return false;
                 }
-                let by_peer = self.replaced_by_peer(entity);
-                if by_peer && self.matches_update_target(entity) {
-                    replaced.push((entity.id, entity.xmax));
-                } else if self.candidate_visible(snapshot.as_ref(), entity)
+                if self.candidate_visible(snapshot.as_ref(), entity)
                     && self.matches_update_target(entity)
                 {
                     ids.push(entity.id);
@@ -429,51 +403,10 @@ impl<'a> DmlTargetScan<'a> {
             })?;
         }
 
-        if let Some(error) = predicate_failure {
-            return Err(error);
+        match predicate_failure {
+            Some(error) => Err(error),
+            None => Ok(ids),
         }
-        self.add_restored_rows(&store, &replaced, &mut ids)?;
-        Ok(ids)
-    }
-
-    /// Whether a transaction of another connection replaced this version and
-    /// was still in progress when the scan began.
-    fn replaced_by_peer(&self, entity: &crate::storage::UnifiedEntity) -> bool {
-        entity.xmax != 0
-            && matches!(entity.kind, EntityKind::TableRow { .. })
-            && self.peers.as_ref().is_some_and(|peers| {
-                entity.xmax > peers.xid || peers.in_progress.contains(&entity.xmax)
-            })
-            && !crate::runtime::ai::moderation::entity_moderation_hidden(entity)
-    }
-
-    /// A ROLLBACK removes the new version of a row before it restores the old
-    /// one, so a scan for live versions can pass both places and see neither.
-    /// Each row is undone under the publication lock: once that was free, an
-    /// old version that is still replaced had its new one there for the scan.
-    fn add_restored_rows(
-        &self,
-        store: &crate::storage::UnifiedStore,
-        replaced: &[(EntityId, u64)],
-        ids: &mut Vec<EntityId>,
-    ) -> RedDBResult<()> {
-        if replaced.is_empty() || self.limit.is_some_and(|limit| ids.len() >= limit) {
-            return Ok(());
-        }
-        drop(store.vault_publication_lock.lock());
-        for (id, xmax) in replaced {
-            super::query_budget::charge(1)?;
-            if store
-                .try_get(self.table, *id, usize::MAX)?
-                .is_some_and(|entity| entity.xmax != *xmax)
-            {
-                ids.push(*id);
-                if self.limit.is_some_and(|limit| ids.len() >= limit) {
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// DELETE holds the collection topology read guard. While another writer

@@ -3598,11 +3598,6 @@ impl RedDBRuntime {
             };
             target_scan.find_target_ids()?
         };
-        #[cfg(test)]
-        self.index_store_ref().mutation_test_hook(
-            &query.table,
-            super::index_store::MutationTestPhase::DmlTargetsSelected,
-        );
         #[cfg(not(target_family = "wasm"))]
         let ids_to_update = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
             &store,
@@ -3883,7 +3878,6 @@ impl RedDBRuntime {
             lock_entries.dedup_by(|left, right| left.0 == right.0);
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
-        let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
@@ -3894,7 +3888,9 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::DmlPostImageCandidate,
             );
             super::query_budget::charge(1)?;
-            let Some(entity) = pre_images.read(*logical_id)? else {
+            let Some(entity) =
+                try_resolve_update_entity_by_logical_id(self, &query.table, *logical_id)?
+            else {
                 continue;
             };
             if let Some(filter) = effective_filter {
