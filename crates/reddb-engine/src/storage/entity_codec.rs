@@ -1310,6 +1310,10 @@ pub struct GroupAggProjectionSpec<'a> {
     /// Bit per slot that a condition compares. Such a slot may only hold an
     /// integer or NULL; any other value needs the full row.
     pub compared_slots: u8,
+    /// Bit per slot whose value must come back exactly: NULL, a float with its
+    /// bit in `float_slots`, or an integer that `f64` holds without rounding.
+    /// Any other value needs the full row.
+    pub exact_slots: u8,
 }
 
 /// Zero-allocation projected row decoded straight from a pinned B-tree leaf
@@ -1322,6 +1326,8 @@ pub struct ProjectedGroupRow<'a> {
     pub xmax: u64,
     pub group_value: reddb_file::native_value::BorrowedGroupValue<'a>,
     pub agg_values: [Option<f64>; MAX_PROJECTED_AGG_SLOTS],
+    /// Bit per slot of `exact_slots` that is stored as a float.
+    pub float_slots: u8,
 }
 
 /// Result of attempting zero-allocation group-aggregate projection on a single
@@ -1419,14 +1425,26 @@ fn borrowed_group_value_to_agg_f64(
     }
 }
 
+/// Every integer below this size has its own `f64`.
+#[cfg(feature = "full")]
+const EXACT_F64_INTEGERS: u64 = 1 << 53;
+
+/// Whether a group value that is also a compared or exact number is NULL or an
+/// integer, and with `exact` one that `f64` holds without rounding.
 #[cfg(feature = "full")]
 #[inline]
-fn comparable_as_integer(value: reddb_file::native_value::BorrowedGroupValue<'_>) -> bool {
+fn projectable_integer(
+    value: reddb_file::native_value::BorrowedGroupValue<'_>,
+    exact: bool,
+) -> bool {
     use reddb_file::native_value::BorrowedGroupValue;
-    matches!(
-        value,
-        BorrowedGroupValue::Null | BorrowedGroupValue::Int(_) | BorrowedGroupValue::BigInt(_)
-    )
+    match value {
+        BorrowedGroupValue::Null => true,
+        BorrowedGroupValue::Int(n) | BorrowedGroupValue::BigInt(n) => {
+            !exact || n.unsigned_abs() < EXACT_F64_INTEGERS
+        }
+        _ => false,
+    }
 }
 
 /// Project only the group column, up to `MAX_PROJECTED_AGG_SLOTS` numeric
@@ -1490,6 +1508,9 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     let mut moderation_hidden = false;
     let agg_count = spec.agg_slot_count;
     let compared = spec.compared_slots;
+    let exact = spec.exact_slots;
+    let typed = compared | exact;
+    let mut float_slots = 0u8;
 
     macro_rules! project_column {
         ($is_group:expr, $agg_mask:expr, $is_mod:expr) => {{
@@ -1517,7 +1538,7 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                     .read_borrowed_group_value()
                     .map_err(super::metadata_codec::decode_error)?;
                 if gv == BorrowedGroupValue::Unsupported
-                    || ($agg_mask & compared != 0 && !comparable_as_integer(gv))
+                    || ($agg_mask & typed != 0 && !projectable_integer(gv, $agg_mask & exact != 0))
                 {
                     return Ok(ProjectedRowOutcome::NeedFullDecode);
                 }
@@ -1536,14 +1557,24 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                     return Ok(ProjectedRowOutcome::NeedFullDecode);
                 }
                 group_val = Some(gv);
-            } else if $agg_mask & compared != 0 {
-                let value = reader
-                    .read_borrowed_group_value()
-                    .map_err(super::metadata_codec::decode_error)?;
-                if !comparable_as_integer(value) {
-                    return Ok(ProjectedRowOutcome::NeedFullDecode);
-                }
-                let f = borrowed_group_value_to_agg_f64(value);
+            } else if $agg_mask & typed != 0 {
+                use reddb_file::native_value::BorrowedNumber;
+                let f = match reader
+                    .read_number()
+                    .map_err(super::metadata_codec::decode_error)?
+                {
+                    BorrowedNumber::Null => None,
+                    BorrowedNumber::Int(n)
+                        if $agg_mask & exact == 0 || n.unsigned_abs() < EXACT_F64_INTEGERS =>
+                    {
+                        Some(n as f64)
+                    }
+                    BorrowedNumber::Float(f) if $agg_mask & compared == 0 => {
+                        float_slots |= $agg_mask;
+                        Some(f)
+                    }
+                    _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
+                };
                 for slot in 0..agg_count {
                     if ($agg_mask & (1u8 << slot)) != 0 {
                         agg_vals[slot] = f;
@@ -1705,6 +1736,7 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         xmax,
         group_value,
         agg_values: agg_vals,
+        float_slots,
     }))
 }
 
