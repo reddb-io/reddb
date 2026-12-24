@@ -147,13 +147,6 @@ pub struct Parser<'a> {
     /// Joins and set operations on the way to the current token, against
     /// [`MAX_CHAINED_JOINS`].
     pub(crate) chained_joins: usize,
-    /// Tracks placeholder style used so far in this statement.
-    /// Mixing `$N` and `?` in one statement is a parse error
-    /// (PRD #351 / issue #354).
-    pub(crate) placeholder_mode: PlaceholderMode,
-    /// Counter for `?` positional placeholders, numbered 1-based
-    /// in source. Unused when mode is `Dollar` or `None`.
-    pub(crate) question_count: usize,
     /// Parameters of the vector search that is being read.
     pub(crate) vector_params: VectorParameters,
     /// Filled only by the binding parser. Ordinary callers never receive
@@ -161,6 +154,13 @@ pub struct Parser<'a> {
     vector_bindings: Option<Vec<VectorParameters>>,
     /// Values read so far in the filter of that search.
     pub(crate) vector_filter_values: usize,
+    /// Tracks placeholder style used so far in this statement.
+    /// Mixing `$N` and `?` in one statement is a parse error
+    /// (PRD #351 / issue #354).
+    pub(crate) placeholder_mode: PlaceholderMode,
+    /// Counter for `?` positional placeholders, numbered 1-based
+    /// in source. Unused when mode is `Dollar` or `None`.
+    pub(crate) question_count: usize,
     /// Tokens in the statement prefix and current row or list item.
     pub(crate) tokens_consumed: usize,
     /// Cumulative charges shared by all lists, including those in subqueries.
@@ -219,11 +219,11 @@ impl<'a> Parser<'a> {
             current,
             depth: DepthCounter::new(limits.max_depth),
             chained_joins: 0,
+            vector_params: VectorParameters::default(),
+            vector_bindings: None,
+            vector_filter_values: 0,
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
-            vector_params: VectorParameters::default(),
-            vector_filter_values: 0,
-            vector_bindings: None,
             tokens_consumed: 0,
             values_cells: 0,
             extra_in_tokens: 0,
