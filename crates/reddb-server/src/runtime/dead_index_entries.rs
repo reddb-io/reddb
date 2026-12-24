@@ -105,6 +105,7 @@ impl RedDBRuntime {
             for turn in rows.chunks(ROWS_PER_TURN) {
                 // An index is being built or dropped: don't wait for that.
                 let Some(_topology) = topology.try_read() else {
+                    eprintln!("why: {collection} topology is taken");
                     break;
                 };
                 let _indexed_mutation = indexes.begin_indexed_mutation(collection);
@@ -118,6 +119,7 @@ impl RedDBRuntime {
                         manager.get(*id).filter(|row| made_dead_by(row) == *xid)
                     })
                     .collect();
+                eprintln!("why: {collection} dead {turn:?}, found {}", gone.len());
                 if let Err(error) = indexes.index_entity_delete_batch(collection, &gone) {
                     tracing::warn!(%collection, %error, "index entries of dead rows stay");
                     break;

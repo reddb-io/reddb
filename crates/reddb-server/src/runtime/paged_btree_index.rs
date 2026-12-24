@@ -6058,6 +6058,72 @@ mod tests {
         (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
     }
 
+    /// Why the index does not answer: every entry whose row is not simply live.
+    fn why(runtime: &RedDBRuntime) -> String {
+        let store = runtime.db().store();
+        let manager = store.get_collection("numbers").expect("numbers");
+        let snapshots = runtime.snapshot_manager();
+        let row = |id: EntityId| match manager.try_get(id, usize::MAX) {
+            Ok(Some(row)) => format!(
+                "xmin {} (aborted {}) xmax {}",
+                row.xmin,
+                snapshots.is_aborted(row.xmin),
+                row.xmax
+            ),
+            Ok(None) => "gone".to_string(),
+            Err(error) => format!("unreadable: {error}"),
+        };
+        let mut out = format!(
+            "rows {} topology free {}",
+            manager.count(),
+            runtime
+                .index_store_ref()
+                .collection_topology_lock("numbers")
+                .try_read()
+                .is_some()
+        );
+        for (provider, _) in runtime
+            .index_store_ref()
+            .paged_btree_choices("numbers", &v_between(10, 19))
+        {
+            let overlay = provider.overlay.read();
+            let mut published = Vec::new();
+            let fenced = provider.postings(&store, &manager, true);
+            if let Some(tree) = &fenced {
+                let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+                let mut cursor = tree
+                    .ordered_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                    .expect("published");
+                while let Some((length, id)) = cursor.next_posting(&mut key).expect("posting") {
+                    let found = row(id);
+                    if !found.ends_with("xmax 0") {
+                        published.push((id.raw(), key[..length].to_vec(), found));
+                    }
+                }
+            }
+            let entries: Vec<_> = overlay
+                .touched
+                .iter()
+                .map(|(id, (revision, key))| (id.raw(), *revision, key.clone(), row(*id)))
+                .collect();
+            out += &format!(
+                "
+{}: generation {} revision {} scan_required {:?} omitted {:?} holds_every_row {}                  published fenced {} unfenced {}
+  overlay {entries:?}
+  published without a live row {published:?}",
+                provider.name,
+                provider.generation.load(std::sync::atomic::Ordering::Acquire),
+                overlay.revision,
+                overlay.scan_required,
+                overlay.omitted_rows,
+                overlay.holds_every_row,
+                fenced.is_some(),
+                provider.postings(&store, &manager, false).is_some(),
+            );
+        }
+        out
+    }
+
     fn sorted_ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
         let mut found = ids(runtime, sql);
         found.sort_unstable();
@@ -6090,7 +6156,8 @@ mod tests {
         let verify = |runtime: &RedDBRuntime, when: &str| {
             assert!(
                 named(runtime, &v_between(10, 19)).0.is_some(),
-                "{when}: the index did not answer"
+                "{when}: the index did not answer: {}",
+                why(runtime)
             );
             for (condition, expected) in [
                 ("v BETWEEN 10 AND 19", (12..20).collect::<Vec<_>>()),
@@ -6475,7 +6542,8 @@ mod tests {
             assert_eq!(
                 named(runtime, &filter).0,
                 Some(expected.len()),
-                "{when}: rows that the index names for {condition}"
+                "{when}: rows that the index names for {condition}: {}",
+                why(runtime)
             );
             assert_eq!(pairs(runtime, condition), expected, "{when}: {condition}");
         }
