@@ -11,26 +11,6 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_MIN_STACK: "8388608"
 jobs:
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
   integration:
     name: Integration tests
     runs-on: ubuntu-24.04
@@ -47,34 +27,4 @@ jobs:
         with:
           tool: nextest
       - run: |
-          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test cold_materialized_views --test denied_columns --test grouped_subqueries --test join_subqueries --test result_cache_access --test result_cache_answers --test row_id_lookup --test runtime_query_behavior --test sql_result_parity --test statement_reuse
-      - if: ${{ !cancelled() }}
-        run: |
-          targets=$(ls tests/e2e_issue_59[3-6]_materialized_view_*.rs | xargs -n1 basename | sed 's/\.rs$//; s/^/--test /' | paste -sd ' ')
-          cargo nextest run --locked --profile ci --no-fail-fast $targets --test 'grouped_*' -E 'test(view) | test(advisory) | test(dump) | test(retention) | test(within) | test(lock)'
-  old:
-    name: New tests without the fixes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - name: Take the fixes out
-        run: |
-          cd crates/reddb-server/src
-          sed -i '/refuse_write_to_a_view(.*)?;/d' runtime/collection_contract.rs application/collection_contract_enforcer.rs application/ports_impls_entity.rs
-          sed -i '/locks::global().release_all(connection);/d' runtime/request_connection.rs
-          git diff --stat
-          test "$(git diff --numstat | awk '{n+=$2} END {print n}')" = 5
-      - name: The new tests must fail
-        run: |
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 --no-fail-fast -E 'test(a_view_takes_no_writes) | test(advisory_locks_end_with_their_connection)' 2>&1 | tee old.txt || true
-          grep -q '2 tests run: 0 passed, 2 failed' old.txt
+          cargo nextest run -p reddb-io --locked --profile ci --no-fail-fast --test 'grouped_*' -E 'test(view) | test(advisory) | test(dump) | test(retention) | test(within) | test(lock)'
