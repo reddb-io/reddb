@@ -41,8 +41,13 @@ fn sorts_alone(key: &[u8]) -> bool {
 /// One end of one index, chosen for a statement.
 pub(in crate::runtime) struct OrderedEnd {
     index: Arc<RuntimeBtreeIndex>,
+    generation: u64,
+    revision: u64,
+    budget: PostingBudget,
     range: Range,
     ascending: bool,
+    /// Try just OFFSET + LIMIT before asking for spare candidates.
+    pub(in crate::runtime) start_at_limit: bool,
     /// The WHERE excludes every row outside `range`.
     filtered: bool,
     /// NULLs come after every value, or the WHERE excludes them.
@@ -56,13 +61,13 @@ pub(in crate::runtime) struct EndRows {
     pub(in crate::runtime) ids: HashCandidates,
     /// No other row satisfies the statement.
     pub(in crate::runtime) complete: bool,
+    /// No more indexed values. Missing values may still require a scan.
+    pub(in crate::runtime) exhausted: bool,
 }
 
 enum Walk {
     /// The rows of this range, and whether it is the whole range.
     Range(Range, bool),
-    /// A checkpoint retired the overlay meanwhile.
-    Retry,
     /// Nobody knows yet whether the index has every row.
     Unproven,
     Refused,
@@ -73,42 +78,96 @@ impl OrderedEnd {
         &self.index.name
     }
 
-    /// The rows between this end and at least `wanted` postings, if that many
-    /// exist. `None`: the statement reads the collection.
-    pub(in crate::runtime) fn read(&self, wanted: usize) -> Option<EndRows> {
+    pub(in crate::runtime) fn current(&self) -> bool {
+        let overlay = self.index.overlay.read();
+        overlay.revision == self.revision
+            && self.index.generation.load(Ordering::Acquire) == self.generation
+    }
+
+    pub(in crate::runtime) fn spent(&self) -> usize {
+        self.budget.spent
+    }
+
+    pub(in crate::runtime) fn reserve(
+        &self,
+        bytes: usize,
+    ) -> Option<crate::runtime::memory_admission::QueryBufferReservation> {
+        RedDBRuntime {
+            inner: self.index.runtime.upgrade()?,
+            background_tasks: None,
+        }
+        .try_reserve_query_buffer_for_result(bytes)
+    }
+
+    /// Read only the part beyond the last complete group. The target counts
+    /// from the original end, including touched postings and boundary ties.
+    pub(in crate::runtime) fn read(&mut self, target: usize) -> Option<EndRows> {
         let runtime = RedDBRuntime {
             inner: self.index.runtime.upgrade()?,
             background_tasks: None,
         };
         let store = runtime.db().store();
         let manager = store.get_collection(&self.index.collection)?;
-        if wanted == 0 || wanted > candidates_max(manager.count(), false) {
+        let wanted = target.checked_sub(self.budget.spent)?;
+        if wanted == 0 || target > self.budget.limit || !self.current() {
             return None;
         }
-        for _ in 0..UNFENCED_ATTEMPTS {
-            // The walk of the collection reports what can't be read.
-            match self.walk(&store, &manager, wanted).ok()? {
-                Walk::Range(range, whole) => {
-                    let too_many = std::cell::Cell::new(false);
-                    let ids = self
-                        .index
-                        .lookup(&range, false, false, &too_many, None)
-                        .ok()??;
-                    return Some(EndRows {
-                        ids,
-                        complete: whole && (self.filtered || !self.nulls_last),
-                    });
-                }
-                Walk::Retry => {}
-                Walk::Unproven => {
-                    if !self.index.prove_every_row_posted(&runtime, &manager) {
-                        return None;
-                    }
-                }
-                Walk::Refused => return None,
+        let mut walk = self.walk(&store, &manager, wanted).ok()?;
+        if matches!(walk, Walk::Unproven) {
+            if self.budget.spent != 0
+                || !self.index.prove_every_row_posted(&runtime, &manager)
+                || !self.current()
+            {
+                return None;
+            }
+            walk = self.walk(&store, &manager, wanted).ok()?;
+        }
+        let Walk::Range(range, whole) = walk else {
+            return None;
+        };
+        let before = self.budget.spent;
+        let ids = self
+            .index
+            .lookup_with_rows(
+                &range,
+                false,
+                false,
+                &std::cell::Cell::new(false),
+                None,
+                None,
+                Some(&mut self.budget),
+            )
+            .ok()??;
+        if !self.current() {
+            return None;
+        }
+        if !whole {
+            if self.budget.spent == before {
+                return None;
+            }
+            // All IDs sharing this key were included, even if none matched.
+            if self.ascending {
+                let Included(last) = range.upper else {
+                    return None;
+                };
+                self.range.lower = Excluded(last);
+            } else {
+                let Included(last) = range.lower else {
+                    return None;
+                };
+                self.range.upper = Excluded(last);
             }
         }
-        None
+        Some(EndRows {
+            ids,
+            complete: whole && (self.filtered || !self.nulls_last),
+            exhausted: whole,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn invalidate_for_test(&self) {
+        self.index.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The part of the range that holds `wanted` postings, from its end on.
@@ -118,7 +177,6 @@ impl OrderedEnd {
         manager: &crate::storage::unified::SegmentManager,
         wanted: usize,
     ) -> Result<Walk, StoreError> {
-        let generation = self.index.generation.load(Ordering::Acquire);
         let Some(published) = self.index.postings(store, manager, false) else {
             return Ok(Walk::Refused);
         };
@@ -215,8 +273,8 @@ impl OrderedEnd {
             keys.sort_unstable_by(|left, right| right.cmp(left));
         }
         drop(overlay);
-        if self.index.generation.load(Ordering::Acquire) != generation {
-            return Ok(Walk::Retry);
+        if !self.current() {
+            return Ok(Walk::Refused);
         }
         // Beyond the last posting read, others can lie before those of the
         // overlay: the end that comes first counts.
@@ -447,11 +505,29 @@ impl IndexStore {
         if let Unbounded = range.lower {
             range.lower = Included(FIRST_VALUE.to_vec());
         }
+        let revision = index.overlay.read().revision;
+        // The newest page and a strict upper cursor have no residual
+        // predicate. Visibility can still require another interval.
+        let start_at_limit = !ascending
+            && match filter {
+                None => true,
+                Some(Filter::Compare {
+                    op: CompareOp::Lt, ..
+                }) => filtered,
+                _ => false,
+            };
         Some(OrderedEnd {
+            generation: index.generation.load(Ordering::Acquire),
+            revision,
+            budget: PostingBudget {
+                limit: candidates_max(manager.count(), false),
+                spent: 0,
+            },
             not_null: index.excludes_null(),
             index,
             range,
             ascending,
+            start_at_limit,
             filtered,
             nulls_last: if filtered {
                 nulls_excluded
