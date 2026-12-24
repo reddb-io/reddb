@@ -415,7 +415,8 @@ impl UnifiedStore {
         if !manager.has_backing() {
             return Ok(None);
         }
-        let max_bytes = budget.min(4 * 16 * 1024 * 1024);
+        let large = self.takes_large_deltas();
+        let max_bytes = budget.min(if large { 64 } else { 16 } * 1024 * 1024);
         if max_bytes < 256 * 1024 {
             return Ok(None);
         }
@@ -1064,7 +1065,7 @@ impl UnifiedStore {
         let mut logged = std::collections::BTreeSet::new();
         let mut looked_at = std::collections::HashSet::new();
         let mut rounds = 0;
-        while rounds < PAGES_AHEAD_ROUNDS {
+        while large && rounds < PAGES_AHEAD_ROUNDS {
             let Some(mut changed) = manager.checkpoint_mutations_since(&previous_segments) else {
                 break;
             };
