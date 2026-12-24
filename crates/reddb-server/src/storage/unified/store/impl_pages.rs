@@ -5048,7 +5048,7 @@ mod checkpoint_work_tests {
             command
                 .args(["--exact", "storage::unified::store::impl_pages::checkpoint_work_tests::interrupted_inline_sparse_checkpoint_replays_durable_rows", "--nocapture"])
                 .env(CHILD, &path)
-                .env("REDDB_TEST_EXIT_AFTER_INLINE_SPARSE_WRITE", "1");
+                .env("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH", "1");
             if insert {
                 command.env("REDDB_TEST_INLINE_SPARSE_INSERT", "1");
             }
@@ -5058,7 +5058,7 @@ mod checkpoint_work_tests {
             let output = command.output().expect("crash child");
             assert_eq!(
                 output.status.code(),
-                Some(190),
+                Some(193),
                 "insert={insert} multi={multi}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
