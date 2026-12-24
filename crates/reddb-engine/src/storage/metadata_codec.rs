@@ -83,6 +83,21 @@ pub fn serialize_paged_entity_record(
     serialize_paged_entity_record_with_compression(entity, metadata, version, None)
 }
 
+/// Whether a checkpoint may write a changed entity of this kind over the
+/// published one. A queue message has index entries that this does not
+/// maintain. Points are packed into blocks only when the whole collection is
+/// written.
+fn changes_in_place(kind: &super::entity::EntityKind) -> bool {
+    use super::entity::EntityKind;
+    match kind {
+        EntityKind::TableRow { .. }
+        | EntityKind::GraphNode(_)
+        | EntityKind::GraphEdge(_)
+        | EntityKind::Vector { .. } => true,
+        EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => false,
+    }
+}
+
 /// Relative span of one serialized native entity record inside a flat
 /// `BulkUpsertEntityRecords` WAL action buffer (`M-15` Slice 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +106,8 @@ pub struct FlatSerializedEntityRecordRef {
     pub offset: usize,
     pub length: u32,
     pub plain_record: bool,
-    pub is_table_row: bool,
+    /// Whether a checkpoint may write this record over the published one.
+    pub changes_in_place: bool,
 }
 
 /// Serialize `entities` directly into a single flat `BulkUpsertEntityRecords`
@@ -133,7 +149,7 @@ pub fn append_paged_entity_records_bulk_action(
                 offset: rec_start - start_len,
                 length: rec_len_u32,
                 plain_record: names.is_empty(),
-                is_table_row: matches!(entity.kind, super::entity::EntityKind::TableRow { .. }),
+                changes_in_place: changes_in_place(&entity.kind),
             });
         }
     });
@@ -830,7 +846,7 @@ mod m15_flat_bulk_tests {
             assert_eq!(r.offset, off);
             assert_eq!(r.length as usize, len);
             assert_eq!(r.plain_record, plain);
-            assert!(r.is_table_row);
+            assert!(r.changes_in_place);
         }
     }
 }
