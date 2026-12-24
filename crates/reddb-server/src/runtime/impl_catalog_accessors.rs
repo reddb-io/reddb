@@ -325,6 +325,7 @@ impl RedDBRuntime {
                 prepared.as_ref(),
                 deferral,
                 repack_collection,
+                is_volume_delta,
                 || {
                     // Rows the checkpoint deferred keep their resident index
                     // entries: their postings were not published.
