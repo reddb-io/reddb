@@ -926,6 +926,14 @@ impl SlottedAggState {
         }
     }
 
+    /// Fill every sum slot with a precomputed exact integer sum of `count` values.
+    #[inline]
+    pub fn fill_sum_int(&mut self, sum: i128, count: u64) {
+        for slot in 0..self.sums.len() {
+            self.set_sum_int(slot, sum, count);
+        }
+    }
+
     /// Fill every sum slot with a precomputed floating-point sum of `count` values.
     #[inline]
     pub fn fill_sum_float(&mut self, sum: f64, count: u64) {
