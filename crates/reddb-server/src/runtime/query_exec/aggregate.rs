@@ -7612,6 +7612,7 @@ impl FastSingleGroupTable {
 mod parallel_group_by_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
+    use std::collections::HashMap;
 
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory())
@@ -8502,6 +8503,182 @@ mod parallel_group_by_tests {
             (2..=7).contains(&stats.fallback_unsupported_value),
             "{stats:?}"
         );
+    }
+
+    /// Counts, sums and filtered counts per group, from the rows themselves.
+    fn assert_totals_from_rows(rt: &RedDBRuntime, group_type: &str, value_type: &str, odd: usize) {
+        let odd_group = "a rather long group name ".repeat(200);
+        rt.execute_query("DROP TABLE IF EXISTS mixed").unwrap();
+        rt.execute_query(&format!(
+            "CREATE TABLE mixed (id INT PRIMARY KEY, grp {group_type}, amount {value_type})"
+        ))
+        .unwrap();
+        let mut want: HashMap<String, (i64, i128)> = HashMap::new();
+        let mut rows = Vec::new();
+        for id in 0..2_500usize {
+            let text = group_type == "TEXT";
+            let (group, amount) = match (id == odd, text) {
+                (true, true) => (odd_group.clone(), 5),
+                (true, false) => ("4".to_string(), 9_007_199_254_740_993i64),
+                (false, _) => ((id % 6).to_string(), (id % 90) as i64),
+            };
+            let total = want.entry(group.clone()).or_default();
+            total.0 += 1;
+            total.1 += i128::from(amount);
+            let group = if text { format!("'{group}'") } else { group };
+            rows.push(format!("({id}, {group}, {amount})"));
+        }
+        for part in rows.chunks(500) {
+            rt.execute_query(&format!(
+                "INSERT INTO mixed (id, grp, amount) VALUES {}",
+                part.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        let conditions = if value_type.starts_with("UNSIGNED") {
+            vec![""]
+        } else {
+            vec!["", "WHERE amount >= 0"]
+        };
+        for condition in conditions {
+            for pass in 0..4 {
+                let result = rt
+                    .execute_query(&format!(
+                        "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM mixed \
+                         {condition} GROUP BY grp"
+                    ))
+                    .unwrap();
+                let got: HashMap<String, (i64, i128)> = result
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| {
+                        let number = |column: &str| match record.get(column) {
+                            Some(Value::Integer(n) | Value::BigInt(n)) => i128::from(*n),
+                            Some(Value::UnsignedInteger(n)) => i128::from(*n),
+                            other => panic!("{column}: {other:?}"),
+                        };
+                        let group = match record.get("grp") {
+                            Some(Value::Text(text)) => text.to_string(),
+                            _ => number("grp").to_string(),
+                        };
+                        (group, (number("cnt") as i64, number("total")))
+                    })
+                    .collect();
+                assert!(
+                    got == want,
+                    "{group_type}/{value_type}, odd row {odd}, `{condition}`, pass {pass}"
+                );
+            }
+        }
+    }
+
+    /// One row in a block needs the full reader, all others do not.
+    #[test]
+    fn one_unusual_row_in_a_block_keeps_totals_exact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-unusual-row.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        for odd in [0, 700, 1_023, 1_024, 2_499] {
+            assert_totals_from_rows(&rt, "INT", "BIGINT", odd);
+            assert_totals_from_rows(&rt, "INT", "UNSIGNED INTEGER", odd);
+            assert_totals_from_rows(&rt, "TEXT", "BIGINT", odd);
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(stats.hits > 0, "no query used the cache: {stats:?}");
+    }
+
+    /// Every statement moves one row to another group, so all groups together
+    /// keep their count and sum in every state that a reader may see.
+    #[test]
+    fn cached_totals_stay_constant_beside_writers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("beside-writers.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 12_000);
+        rt.checkpoint().unwrap();
+        let ask = || {
+            let result = rt
+                .execute_query(
+                    "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+                     WHERE amount >= 30 GROUP BY grp",
+                )
+                .unwrap();
+            let sum = |column: &str| -> i64 {
+                result
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| match record.get(column) {
+                        Some(Value::Integer(n)) => *n,
+                        other => panic!("{column}: {other:?}"),
+                    })
+                    .sum()
+            };
+            (sum("cnt"), sum("total"))
+        };
+        let want = ask();
+        let stop = AtomicBool::new(false);
+        let (reads, writes) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for writer in 0..2i64 {
+                let (rt, stop, writes) = (&rt, &stop, &writes);
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let mut step = writer;
+                    while !stop.load(Ordering::Relaxed)
+                        && started.elapsed() < std::time::Duration::from_secs(60)
+                    {
+                        step += 2;
+                        let id = (step * 7_919) % 12_000;
+                        rt.execute_query(&format!(
+                            "UPDATE sales SET grp = {} WHERE id = {id}",
+                            step % 13
+                        ))
+                        .unwrap();
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let started = std::time::Instant::now();
+                        while started.elapsed() < std::time::Duration::from_secs(4) {
+                            let got = ask();
+                            if got != want {
+                                stop.store(true, Ordering::Relaxed);
+                                panic!("a reader saw {got:?} instead of {want:?}");
+                            }
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                rt.checkpoint().unwrap();
+            }
+            let results: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+            stop.store(true, Ordering::Relaxed);
+            for result in results {
+                result.unwrap();
+            }
+        });
+        assert_eq!(ask(), want);
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        println!(
+            "{} reads beside {} updates: {stats:?}",
+            reads.load(Ordering::Relaxed),
+            writes.load(Ordering::Relaxed)
+        );
+        assert!(stats.repairs > 0, "{stats:?}");
+        assert!(stats.hits > stats.fallbacks, "{stats:?}");
     }
 
     #[test]
