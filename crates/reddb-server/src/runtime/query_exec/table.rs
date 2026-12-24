@@ -1278,6 +1278,15 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
         return false;
     }
     let original_len = cols.len();
+    let mut add = |column: String| {
+        // `info.n` is a field inside the column `info`.
+        let object = column.split_once('.').map(|(object, _)| object.to_string());
+        for name in object.into_iter().chain([column]) {
+            if !cols.contains(&name) {
+                cols.push(name);
+            }
+        }
+    };
     let effective_projections = effective_table_projections(query);
     let table_alias = query.alias.as_deref().unwrap_or(query.table.as_str());
     let resolved_order_by = resolve_order_by_projection_aliases(
@@ -1295,12 +1304,9 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
                 query.alias.as_deref(),
                 &mut referenced,
             );
-            referenced.retain(|column| !cols.contains(column));
-            cols.extend(referenced);
+            referenced.into_iter().for_each(&mut add);
         } else if let FieldRef::TableColumn { column, .. } = &clause.field {
-            if !cols.contains(column) {
-                cols.push(column.clone());
-            }
+            add(column.clone());
         }
     }
     cols.len() > original_len
@@ -1729,6 +1735,8 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let own = crate::runtime::single_table_fields::own_fields(db, query);
+    let query = own.as_ref();
     let queryable = canonical_table_indexes(db, query, index_store);
     let (Some(store), Some(mut snapshot)) = (
         queryable,
@@ -1811,6 +1819,8 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let own = crate::runtime::single_table_fields::own_fields(db, query);
+    let query = own.as_ref();
     let index_store = canonical_table_indexes(db, query, index_store);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let Some(mut snapshot) = snapshot else {
