@@ -612,7 +612,7 @@ impl EmbeddingSlot {
 /// 64-byte L1 cache line** before warm payload (`data`, `kind`) or cold audit
 /// metadata (`sequence_id`, `created_at`, `updated_at`, `aux`) is ever touched.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct UnifiedEntity {
     /// Unique entity identifier (hot L1 line, bytes 0..8)
     pub id: EntityId,
@@ -663,7 +663,7 @@ pub struct UnifiedEntity {
 }
 
 /// Auxiliary entity data — only allocated when needed.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct EntityAux {
     /// Embedding slots (for multi-vector support)
     pub embeddings: Vec<EmbeddingSlot>,
