@@ -572,6 +572,7 @@ impl McpServer {
             },
             plan_only: false,
             steps: None,
+            budget_microusd: None,
         };
         let result = self
             .runtime

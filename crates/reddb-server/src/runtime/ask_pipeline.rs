@@ -218,6 +218,28 @@ impl AskPipeline {
         min_score: Option<f32>,
         graph_depth: Option<usize>,
     ) -> RedDBResult<AskContext> {
+        Self::retrieve(
+            runtime,
+            scope,
+            question,
+            row_cap,
+            min_score,
+            graph_depth,
+            true,
+        )
+    }
+
+    /// Budgeted turns use local retrieval. The optional NER and embedding
+    /// transports do not participate in the ASK generation ledger.
+    pub(super) fn retrieve(
+        runtime: &RedDBRuntime,
+        scope: &EffectiveScope,
+        question: &str,
+        row_cap: usize,
+        min_score: Option<f32>,
+        graph_depth: Option<usize>,
+        remote: bool,
+    ) -> RedDBResult<AskContext> {
         let span = info_span!(
             "ask_pipeline.execute",
             tenant = ?scope.effective_scope(),
@@ -233,7 +255,11 @@ impl AskPipeline {
         // opt-in LLM NER without converting the surrounding pipeline
         // to async (see `extract_tokens_routed` for the rationale).
         let stage1 = Instant::now();
-        let tokens = extract_tokens_routed(runtime, scope, question)?;
+        let tokens = if remote {
+            extract_tokens_routed(runtime, scope, question)?
+        } else {
+            extract_tokens(question)
+        };
         let extract_us = stage1.elapsed().as_micros() as u64;
         debug!(
             target: "ask_pipeline",
@@ -281,8 +307,11 @@ impl AskPipeline {
 
         // Stage 3b.
         let stage3b = Instant::now();
-        let vector_hits =
-            vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score);
+        let vector_hits = if remote {
+            vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score)
+        } else {
+            Vec::new()
+        };
         let vector_us = stage3b.elapsed().as_micros() as u64;
         debug!(
             target: "ask_pipeline",

@@ -421,6 +421,7 @@ silently re-routes to a different provider.
 | `ai.ask.planner_model` | ASK model | Planner model for the ASK planner |
 | `ai.ask.effort` | — | Default ASK plan budget in steps. `low` = 1, `medium` = 2, `high` = 3, `xhigh` = 5, `xxhigh` = 7. A query can override it with either `EFFORT` or `STEPS`. Unset or unrecognized levels use the configured ceiling. |
 | `ai.ask.max_plan_steps` | `3` | Hard cap shared by ASK planning, the terminal query and any additional evidence reads |
+| `ai.ask.pricing` | unset | [USD per million input and output tokens](#ask-budget-prices) for ASK queries with `BUDGET` |
 | `ai.ask.evidence_review` | `off` | Optional review of factual answers. `chat` uses the synthesis model. `systemone` also scores possible omissions and contradictions with Jev when the selected provider is OpenRouter. See [evidence review](#ask-evidence-review). |
 | `ai.collection_descriptions.auto_enrich` | `false` | Generate missing collection and attribute descriptions after collection DDL; Cloud may enable this for its AI plan |
 | `ai.default.provider` | `openai` | Global fallback provider when no task pointer is set |
@@ -443,6 +444,22 @@ local installation can opt in with its own provider. Manual descriptions take
 priority over generated suggestions.
 For a container environment override, set
 `REDDB_AI_COLLECTION_DESCRIPTIONS_AUTO_ENRICH=true`.
+
+### ASK budget prices
+
+For a query with `BUDGET`, set a JSON object keyed by the provider token,
+a slash and the exact model identifier. These example rates are illustrative.
+
+```sql
+SET CONFIG ai.ask.pricing = '{"openai/example-model":{"input":0.5,"output":2}}';
+```
+
+Both rates are positive USD per million tokens, rounded up to the nearest
+millionth of a dollar per million tokens. The maximum rate is 1,000,000.
+With a price table, include each planner, synthesis, fallback and review model.
+A missing or invalid price blocks the relevant call. With the setting unset,
+the estimate uses the existing ASK rate of $1 per million tokens. This table
+does not change the separate tenant daily cost calculation.
 
 ### ASK evidence review
 

@@ -111,6 +111,9 @@ export interface AskReasoning {
 
 export interface AskQueryResult {
   answer: string
+  /** Optional per-turn USD ceiling and cumulative estimate when BUDGET was used. */
+  budget_usd?: number
+  budget_used_usd?: number
   cache_hit: boolean
   citations: AskCitation[]
   completion_tokens: number

@@ -16,6 +16,18 @@ use reddb_types::types::Value;
 /// depth cap is co-located with [`crate::limits::ParserLimits`].
 pub(crate) use crate::limits::JSON_LITERAL_MAX_DEPTH;
 
+fn ask_budget_microusd(raw: &str) -> Option<u64> {
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if fraction.len() > 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let dollars = whole.parse::<u64>().ok()?.checked_mul(1_000_000)?;
+    let digits = fraction
+        .bytes()
+        .fold(0_u64, |n, b| n * 10 + u64::from(b - b'0'));
+    dollars.checked_add(digits * 10_u64.pow(6 - fraction.len() as u32))
+}
+
 /// Walk a `JsonValue` tree and bail out if nesting exceeds
 /// `JSON_LITERAL_MAX_DEPTH`.
 ///
@@ -973,11 +985,12 @@ impl<'a> Parser<'a> {
         let mut plan_only = false;
         let mut steps = None;
         let mut effort = None;
+        let mut budget_microusd = None;
         let mut thread = None;
 
         // Parse optional clauses in any order. Loop bound = number of
         // clause kinds, so each can appear at most once.
-        for _ in 0..17 {
+        for _ in 0..18 {
             if self.consume(&Token::Using)? {
                 provider = Some(match &self.current.token {
                     Token::String(_) => self.parse_string()?,
@@ -1065,6 +1078,30 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 thread = Some(self.parse_string()?);
+            } else if self.consume_ident_ci("BUDGET")? {
+                if budget_microusd.is_some() {
+                    return Err(ParseError::new(
+                        "ASK BUDGET specified more than once",
+                        self.position(),
+                    ));
+                }
+                // Parse the source spelling, before any floating-point rounding.
+                let token = &self.current;
+                let amount = match token.token {
+                    Token::Integer(_) | Token::Float(_) => self
+                        .lexer
+                        .source()
+                        .get(token.start.offset as usize..token.end.offset as usize)
+                        .and_then(ask_budget_microusd),
+                    _ => None,
+                };
+                budget_microusd = Some(amount.ok_or_else(|| {
+                    ParseError::new(
+                        "ASK BUDGET expects non-negative USD with up to six decimal places",
+                        self.position(),
+                    )
+                })?);
+                self.advance()?;
             } else if self.consume_ident_ci("EFFORT")? {
                 if effort.is_some() {
                     return Err(ParseError::new(
@@ -1128,6 +1165,7 @@ impl<'a> Parser<'a> {
             cache,
             plan_only,
             steps: steps.or(effort),
+            budget_microusd,
         }))
     }
 
@@ -2175,6 +2213,34 @@ mod tests {
         assert_eq!(query.steps, Some(5));
         assert_eq!(query.depth, Some(3));
         assert_eq!(query.limit, Some(4));
+    }
+
+    #[test]
+    fn ask_budget_is_exact_and_independent_of_steps() {
+        assert_eq!(ask("ASK 'q'").budget_microusd, None);
+        for (clause, amount, steps) in [
+            ("EFFORT HIGH BUDGET 0.01", 10_000, Some(3)),
+            ("budget 0.000001 STEPS 2", 1, Some(2)),
+            ("BUDGET 0 PLAN", 0, None),
+            ("BUDGET 2.000500 EFFORT XXHIGH", 2_000_500, Some(7)),
+            ("BUDGET 3", 3_000_000, None),
+        ] {
+            let query = ask(&format!("ASK $1 {clause}"));
+            assert_eq!(query.budget_microusd, Some(amount));
+            assert_eq!(query.steps, steps);
+        }
+        for clause in [
+            "BUDGET",
+            "BUDGET -1",
+            "BUDGET NaN",
+            "BUDGET '0.01'",
+            "BUDGET 0.0000001",
+            "BUDGET 18446744073710",
+            "BUDGET 0 BUDGET 1",
+        ] {
+            let sql = format!("ASK 'q' {clause}");
+            assert!(make_parser(&sql).parse_ask_query().is_err(), "{sql}");
+        }
     }
 
     #[test]

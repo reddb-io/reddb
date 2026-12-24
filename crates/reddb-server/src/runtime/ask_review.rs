@@ -29,6 +29,7 @@ const MAX_EDITS: usize = 8;
 
 pub(super) struct Review<'a> {
     pub runtime: &'a RedDBRuntime,
+    pub spend: &'a super::Spend,
     pub scope: &'a EffectiveScope,
     pub question: &'a str,
     pub slice: &'a NarrowedSlice,
@@ -231,6 +232,17 @@ impl Session<'_, '_> {
         }
         let provider = &self.draft.provider;
         crate::runtime::ai::provider_gate::enforce(r.runtime, provider)?;
+        // Optional work never displaces the cited answer. System One scores
+        // supplied alternatives and has no generated completion to reserve.
+        let model = if score { JEV } else { r.model };
+        let output = if score {
+            0
+        } else {
+            r.settings.max_completion_tokens
+        };
+        let Ok(reservation) = r.spend.reserve(provider.token(), model, tokens, output) else {
+            return Ok(None);
+        };
         let connection =
             crate::ai::resolve_connection_from_runtime(provider, r.credential, r.runtime)?;
         let mut config = AiTransportConfig::from_runtime(r.runtime);
@@ -239,12 +251,17 @@ impl Session<'_, '_> {
         let transport = AiTransport::new(config);
         self.calls += 1;
         let start = Instant::now();
+        let mut reported = (None, None);
         let raw = if score {
             let Some(body) = systemone(transport, connection, prompt) else {
                 return Ok(None);
             };
             if let Ok(response) = json::from_str::<Value>(&body) {
                 let billed = &response["usage"];
+                reported = (
+                    billed["prompt_tokens"].as_u64(),
+                    billed["completion_tokens"].as_u64(),
+                );
                 usage.prompt_tokens = billed["prompt_tokens"]
                     .as_u64()
                     .map(u64_to_u32_saturating)
@@ -263,7 +280,7 @@ impl Session<'_, '_> {
                 r.model.to_string(),
                 prompt,
                 connection.api_base,
-                r.settings.max_completion_tokens as usize,
+                reservation.max_output as usize,
                 self.draft.temperature,
                 self.draft.seed,
                 false,
@@ -271,6 +288,7 @@ impl Session<'_, '_> {
             ) else {
                 return Ok(None);
             };
+            reported = (response.prompt_tokens, response.completion_tokens);
             usage.prompt_tokens = response
                 .prompt_tokens
                 .map(u64_to_u32_saturating)
@@ -286,6 +304,7 @@ impl Session<'_, '_> {
             estimate_ask_cost_usd(usage.prompt_tokens, usage.completion_tokens);
         r.runtime
             .check_and_record_ask_daily_cost(r.tenant, &usage, r.settings)?;
+        reservation.settle(reported.0, reported.1)?;
         self.draft.prompt_tokens = self.draft.prompt_tokens.saturating_add(usage.prompt_tokens);
         self.draft.completion_tokens = self
             .draft

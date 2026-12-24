@@ -1001,6 +1001,8 @@ pub struct AskQuery {
     /// Requested plan steps from `STEPS n` or its named form `EFFORT level`.
     /// The runtime supplies the default and enforces `ai.ask.max_plan_steps`.
     pub steps: Option<usize>,
+    /// Per-turn estimated USD limit in millionths of a dollar. Independent of steps.
+    pub budget_microusd: Option<u64>,
 }
 
 impl AskQuery {
