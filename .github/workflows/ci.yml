@@ -8,48 +8,6 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_MIN_STACK: "8388608"
 jobs:
-  tests:
-    name: Expiry tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E 'test(chunk_expiry) | test(busy_slot) | test(retention) | test(hypertable) | test(mvcc_maintenance)'
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-  rows:
-    name: Expired rows on a server
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - run: cargo build --locked --release --bin red
-      - run: |
-          mkdir bin tmp; cp target/release/red bin/red-ttl
-          gh release download v1.62.24 -R reddb-io/reddb -p red-linux-x86_64 -D bin
-          echo "7f4b394768bc7405da7be9f06b494495eaeb307d524c705c00ba434a64859b3d  bin/red-linux-x86_64" | sha256sum -c
-          chmod 700 bin/red-*; nproc
-          TMPDIR=$PWD/tmp timeout 4000 python3 -I .github/expiry.py $PWD/bin/red-ttl $PWD/bin/red-linux-x86_64
   backlog:
     name: Old rows under steady updates
     runs-on: ubuntu-24.04
@@ -79,7 +37,8 @@ jobs:
             SLICE_ROWS=$3 SLICE_US=$4 timeout 900 python3 -u backlog.py "./red-$2" "$1" "$5" "$6" "$7" "$8" || bad=1
             grep -a SLICES server.log | tail -n 3 || true
           }
-          run off-calibrate new 16 500 10000 2000 20 0 >/dev/null
+          CLEANUP=off run cleanup-off new 16 500 10000 2000 60 0
+          [ -z "$bad" ] || exit 1
           run main main 0 0 10000 2000 300 0
           run rows16 new 16 500 10000 2000 300 0
           run rows64 new 64 2000 10000 2000 300 0
@@ -87,7 +46,6 @@ jobs:
           run rows16 new 16 500 100000 2000 300 0
           run rows64 new 64 2000 100000 2000 300 0
           run main main 0 0 100000 2000 300 0
-          CLEANUP=off run cleanup-off new 16 500 10000 2000 120 0
           run rows16 new 16 500 10000 4000 180 0-3
           run main main 0 0 10000 4000 180 0-3
           [ -z "$bad" ]

@@ -76,24 +76,13 @@ def read(number, begin):
         k += READERS
 
 
-def find(value, key):
-    if isinstance(value, dict):
-        if key in value:
-            return value[key]
-        value = list(value.values())
-    if isinstance(value, list):
-        for v in value:
-            got = find(v, key)
-            if got is not None:
-                return got
-
-
 def get(path):
     return urllib.request.urlopen(f"http://127.0.0.1:{HTTP}{path}", timeout=60).read().decode()
 
 
-def stored():
-    return int(find(json.loads(get("/catalog/collections/t")), "entities"))
+def stored(w):
+    """The rows of the table with every old version that is still there."""
+    return int(w.ask("SELECT entities FROM red.collections WHERE name = 't'")[0]["entities"])
 
 
 def main():
@@ -113,7 +102,7 @@ def main():
         w.ask("INSERT INTO t (id, n, note) VALUES " + ",".join(f"({i}, 0, 'note {i}')" for i in range(a, min(a + 1000, ROWS + 1))))
     if os.environ.get("CLEANUP") == "off":
         w.ask("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-    print(NAME, "stored after the load:", stored(), flush=True)
+    print(NAME, "stored after the load:", stored(w), flush=True)
     time.sleep(3)
     begin, waits = time.time() + 2, mp.Queue()
     jobs = [mp.Process(target=write, args=(n, begin, waits)) for n in range(WRITERS)] + [mp.Process(target=read, args=(n, begin)) for n in range(READERS)]
@@ -123,7 +112,7 @@ def main():
         time.sleep(max(0, begin + at - time.time()))
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, names in os.walk(folder) for f in names)
         shed = [line.split()[-1] for line in get("/metrics").splitlines() if line.startswith("reddb_governor_background_shed ")]
-        samples.append(dict(at=at, old=stored() - ROWS, mb=round(size / 1e6), busy=shed))
+        samples.append(dict(at=at, old=stored(w) - ROWS, mb=round(size / 1e6), busy=shed))
         print(NAME, json.dumps(samples[-1]), flush=True)
     mine = [x for _ in range(WRITERS * THREADS) for x in waits.get()]
     [j.join() for j in jobs]
@@ -132,6 +121,8 @@ def main():
     count = int(w.ask("SELECT COUNT(*) AS c FROM t")[0]["c"])
     if total != done or count != ROWS:
         raise RuntimeError(f"WRONG: {done} updates confirmed, sum {total}, {count} rows")
+    if os.environ.get("CLEANUP") == "off" and samples[-1]["old"] < done * 0.9:
+        raise RuntimeError(f"the count misses old versions: {samples[-1]} after {done} updates")
     ms = sorted(m for _, m in mine)
     part = lambda a, b: [s["old"] for s in samples if a < s["at"] <= b]
     mean = lambda v: round(sum(v) / max(1, len(v)))
