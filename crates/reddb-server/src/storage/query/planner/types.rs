@@ -4,7 +4,9 @@ use crate::storage::RedDB;
 use reddb_rql::ast::QueryExpr;
 use reddb_rql::planner::{QueryOptimizer, QueryRewriter};
 
-use super::logical::{logical_plan_node_with_catalog, table_plan_node_over_candidates};
+use super::logical::{
+    logical_plan_node_to_run, logical_plan_node_with_catalog, table_plan_node_over_candidates,
+};
 use super::{CachedPlan, CostEstimator, PlanCache, PlanCost, StatsProvider};
 
 /// Query plan ready for execution
@@ -172,6 +174,14 @@ impl<'a> CanonicalPlanner<'a> {
     ) -> CanonicalLogicalPlan {
         CanonicalLogicalPlan {
             root: table_plan_node_over_candidates(self.db, query, candidates),
+        }
+    }
+
+    /// The plan [`Self::build`] gives `expr`, to run it: the same operators
+    /// without the index names and row estimates that only `EXPLAIN` shows.
+    pub fn build_to_run(&self, expr: &QueryExpr) -> CanonicalLogicalPlan {
+        CanonicalLogicalPlan {
+            root: logical_plan_node_to_run(self.db, expr),
         }
     }
 }

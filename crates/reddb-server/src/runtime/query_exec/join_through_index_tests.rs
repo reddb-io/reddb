@@ -448,3 +448,20 @@ fn a_tenant_sees_its_own_rows_only() {
     clear_current_tenant();
     check(&runtime, sql, None);
 }
+
+/// The plan of a join took two snapshots of the catalog. Each one parsed the
+/// stored metadata and visited every row in memory.
+#[test]
+fn planning_a_join_reads_no_catalog() {
+    let runtime = shop();
+    let sql = "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id                WHERE c.id = 42";
+    let _ = crate::catalog::take_catalog_reads_for_test();
+    let (rows, reads) = answer(&runtime, sql, false);
+    assert!(!rows.expect("join").1.is_empty());
+    assert_eq!(reads, 1);
+    assert_eq!(crate::catalog::take_catalog_reads_for_test(), (0, 0));
+
+    // EXPLAIN still reads the catalog to name the indexes.
+    run(&runtime, &format!("EXPLAIN {sql}"));
+    assert!(crate::catalog::take_catalog_reads_for_test().1 > 0);
+}
