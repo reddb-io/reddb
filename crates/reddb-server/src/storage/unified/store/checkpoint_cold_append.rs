@@ -74,8 +74,6 @@ pub(super) struct PostingPlan<'a> {
 pub(super) struct PostingApplyTiming {
     pub(super) inserted: usize,
     pub(super) removed: usize,
-    pub(super) insert: std::time::Duration,
-    pub(super) remove: std::time::Duration,
     pub(super) bulk_trees: u64,
     pub(super) sorted_trees: u64,
 }
@@ -283,7 +281,7 @@ impl<'a> PostingPlan<'a> {
         self.buckets.iter().map(|bucket| bucket.tree).collect()
     }
 
-    /// Add and remove the planned entries, each tree's in one sorted pass
+    /// Add and remove the planned entries, each tree in one sorted pass
     /// instead of a descent and a leaf write for every entry.
     pub(super) fn apply(self) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
@@ -293,36 +291,27 @@ impl<'a> PostingPlan<'a> {
                 bucket.added.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 bucket.removed.sort_unstable();
             }
-            if !bucket.added.is_empty() {
-                let started = std::time::Instant::now();
-                if bucket.added.len() > 1 && is_strictly_past_tree_tail(bucket.tree, &bucket.added)?
-                {
-                    bucket
-                        .tree
-                        .bulk_insert_sorted(&bucket.added)
-                        .map_err(failed)?;
-                    timing.bulk_trees += 1;
-                } else {
-                    bucket.tree.insert_sorted(&bucket.added).map_err(failed)?;
-                    timing.sorted_trees += 1;
-                }
-                timing.insert += started.elapsed();
-                timing.inserted += bucket.added.len();
-            }
-            if !bucket.removed.is_empty() {
-                let removed_refs: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
-                let started = std::time::Instant::now();
-                if !bucket
+            timing.inserted += bucket.added.len();
+            timing.removed += bucket.removed.len();
+            if bucket.added.len() > 1 && is_strictly_past_tree_tail(bucket.tree, &bucket.added)? {
+                bucket
                     .tree
-                    .delete_sorted_postings(&removed_refs)
-                    .map_err(failed)?
-                {
-                    return Err(StoreError::Serialization(
-                        "validated index posting disappeared".into(),
-                    ));
-                }
-                timing.remove += started.elapsed();
-                timing.removed += bucket.removed.len();
+                    .bulk_insert_sorted(&bucket.added)
+                    .map_err(failed)?;
+                bucket.added.clear();
+                timing.bulk_trees += 1;
+            } else if !bucket.added.is_empty() {
+                timing.sorted_trees += 1;
+            }
+            let removed: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
+            if !bucket
+                .tree
+                .change_sorted(&removed, &bucket.added)
+                .map_err(failed)?
+            {
+                return Err(StoreError::Serialization(
+                    "validated index posting disappeared".into(),
+                ));
             }
         }
         Ok(timing)
@@ -429,10 +418,13 @@ impl UnifiedStore {
                 |s| s.checkpoint_projection_state(),
             );
             let pending = self.pending_vault_versions.read().clone();
-            if !self
+            let hidden_graph_ids = self
                 .resident
-                .snapshot_excluded_graph_ids(&pending, &excluded)
-                .is_empty()
+                .snapshot_excluded_graph_ids(&pending, &excluded);
+            if self
+                .resident
+                .collections_referencing_excluded(&hidden_graph_ids, &pending, &excluded)
+                .contains(collection)
             {
                 return Ok(None);
             }
@@ -1632,14 +1624,19 @@ impl UnifiedStore {
                         if applied.is_some() {
                             // Data and projections share the active page-undo epoch;
                             // their roots publish together in the existing catalog fence.
-                            for id in data_deletes {
-                                if !tree.delete(&id.raw().to_be_bytes()).map_err(|e| {
-                                    StoreError::Io(std::io::Error::other(e.to_string()))
-                                })? {
-                                    return Err(StoreError::Serialization(
-                                        "validated physical row disappeared".into(),
-                                    ));
-                                }
+                            let removed: Vec<_> = data_deletes
+                                .iter()
+                                .map(|id| id.raw().to_be_bytes())
+                                .collect();
+                            let removed: Vec<&[u8]> =
+                                removed.iter().map(|key| key.as_slice()).collect();
+                            if !tree
+                                .change_sorted(&removed, &[])
+                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                            {
+                                return Err(StoreError::Serialization(
+                                    "validated physical row disappeared".into(),
+                                ));
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.len();
@@ -1668,8 +1665,6 @@ impl UnifiedStore {
                                     posting_changes,
                                     posting_inserts = posting_timing.inserted,
                                     posting_removes = posting_timing.removed,
-                                    posting_insert_us = posting_timing.insert.as_micros() as u64,
-                                    posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
                                     "checkpoint applied cold delta"
@@ -1684,8 +1679,6 @@ impl UnifiedStore {
                                     posting_changes,
                                     posting_inserts = posting_timing.inserted,
                                     posting_removes = posting_timing.removed,
-                                    posting_insert_us = posting_timing.insert.as_micros() as u64,
-                                    posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
                                     "checkpoint applied cold delta"

@@ -2203,37 +2203,41 @@ impl SegmentManager {
         None
     }
 
-    /// Resolve a physical graph node reference without cloning historical payloads.
+    /// Resolve a physical graph node reference without cloning historical payloads:
+    /// the logical node, and the transaction that wrote this version of it.
     /// This deliberately ignores MVCC: callers must authorize the visible logical
-    /// node separately. The callback bounds every segment probe, including misses.
+    /// node separately. The callback bounds every segment probe, including misses,
+    /// and the read of a node that a checkpoint left only on disk.
     #[doc(hidden)]
     pub fn graph_node_logical_id(
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Option<EntityId> {
+    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
+        let identity = |entity: &UnifiedEntity| {
+            matches!(entity.kind, EntityKind::GraphNode(_))
+                .then(|| (entity.logical_id(), entity.xmin))
+        };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = growing_arc.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
+        for segment in self.sealed.read().iter() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let segment = segment.read();
-            if let Some(entity) = segment.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = segment.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        None
+        if !self.has_backing() || !before_segment() {
+            return Ok(None);
+        }
+        Ok(self.try_get(id, usize::MAX)?.as_ref().and_then(identity))
     }
 
     /// Pin the source inventory across sealing/consolidation. Consumers hydrate
@@ -4300,6 +4304,20 @@ impl SegmentManager {
             |segment| segment.may_contain_graph_kind(kind),
             before_segment,
             |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
+        );
+    }
+
+    /// Visit every resident entity of the segments that may hold a graph
+    /// record, whatever its visibility. A collection without any costs one
+    /// check per segment.
+    pub(super) fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_in_segments(
+            |segment| {
+                segment.may_contain_graph_kind(GraphEntityKind::Node)
+                    || segment.may_contain_graph_kind(GraphEntityKind::Edge)
+            },
+            || true,
+            callback,
         );
     }
 

@@ -484,6 +484,13 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
     runtime
         .record_failover_timeline_promotion("replica-a", runtime.primary_logical_head_lsn())
         .expect("record promotion timeline");
+    // A primary keeps its timeline while it runs. A promoted node starts as
+    // primary after the new timeline is stored.
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("promoted primary boots");
 
     let promoted_plan = runtime
         .primary_replica_file_plan()

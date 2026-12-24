@@ -4,6 +4,7 @@ use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
+use crate::utils::contains_ascii_ci;
 use reddb_rql::ast::TableSource;
 // Authorization surface moved to `super::authz` (issue #1622). Re-export the
 // free IAM/policy-column helpers so this module's remaining dispatch code
@@ -5017,19 +5018,6 @@ impl RedDBRuntime {
 /// of raw SQL text in heap memory (`B-46b`).
 const SLOW_LOG_SQL_MAX_BYTES: usize = 2048;
 
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    let bytes = haystack.as_bytes();
-    if bytes.len() < needle_lower.len() {
-        return false;
-    }
-    bytes
-        .windows(needle_lower.len())
-        .any(|window| window.eq_ignore_ascii_case(needle_lower))
-}
-
 fn truncate_sql_for_slow_log(query: &str) -> String {
     if query.len() <= SLOW_LOG_SQL_MAX_BYTES {
         return query.to_string();
@@ -5068,15 +5056,17 @@ pub(super) fn calls_password_function(query: &str) -> bool {
 }
 
 fn redact_sql_for_slow_log(query: &str) -> String {
-    if contains_ascii_ci(query, b"secret") || contains_ascii_ci(query, b"vault") {
+    let contains = |word: &[u8]| contains_ascii_ci(query.as_bytes(), word);
+    if contains(b"secret") || contains(b"vault") {
         return "secret statement (SQL redacted)".to_string();
+    }
+    if !contains(b"password") {
+        return truncate_sql_for_slow_log(query);
     }
     if calls_password_function(query) {
         return "credential statement (SQL redacted)".to_string();
     }
-    let credential_candidate = contains_ascii_ci(query, b"password")
-        && contains_ascii_ci(query, b"user")
-        && (contains_ascii_ci(query, b"create") || contains_ascii_ci(query, b"alter"));
+    let credential_candidate = contains(b"user") && (contains(b"create") || contains(b"alter"));
     if !credential_candidate {
         return truncate_sql_for_slow_log(query);
     }

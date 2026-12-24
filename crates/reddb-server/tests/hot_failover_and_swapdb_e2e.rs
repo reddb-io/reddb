@@ -137,6 +137,30 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
     task.abort();
 }
 
+/// The newest change of a primary is in the log of its current timeline, and
+/// in no other timeline's log.
+async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
+    let plan = node.primary_replica_file_plan().expect("file plan");
+    assert_eq!(plan.timeline, reddb_file::TimelineId(timeline));
+    let head = node.primary_logical_head_lsn();
+    let logged = |timeline| {
+        let plan = reddb_file::PrimaryReplicaFilePlan::new(
+            plan.root.clone(),
+            reddb_file::TimelineId(timeline),
+        );
+        reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(head))
+            .is_ok_and(|segment| segment.records.iter().any(|record| record.lsn == head))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !logged(timeline) {
+        assert!(Instant::now() < deadline, "{head} is not in the log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for other in (1..=timeline + 1).filter(|other| *other != timeline) {
+        assert!(!logged(other), "{head} is in the log of timeline {other}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -182,6 +206,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             ))
             .expect("insert before failover");
     }
+    assert_logged_in_current_timeline(&node_a, 1).await;
 
     // Wait for B to catch up to A via live gRPC WAL stream.
     wait_until_count(
@@ -246,6 +271,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             ))
             .expect("insert on promoted primary B");
     }
+    assert_logged_in_current_timeline(&node_b, 2).await;
 
     // 4) Old Primary A (now Replica following B) automatically receives all 10 new rows!
     wait_until_count(
@@ -261,8 +287,47 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     assert_eq!(after_rows.result.records.len(), 10);
     assert_eq!(node_a.current_replication_term(), 2);
 
+    // 5) The old primary takes over again: a new timeline, also in the log.
+    let applied = node_a.current_durable_logical_lsn();
+    let again = node_a
+        .promote_to_primary_in_process("node-a", 3, applied)
+        .expect("promote A again");
+    node_a
+        .execute_query("INSERT INTO failover_items (id, phase) VALUES (21, 'again')")
+        .expect("insert on A after its second promotion");
+    assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
     task_a.abort();
     task_b.abort();
+    drop((node_a, node_b));
+
+    // 6) After a restart it stays on that timeline.
+    let node_a = tokio::task::spawn_blocking(move || {
+        // Background work of the dropped runtime may hold the file a little longer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let opened = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path_a)
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("profile a")
+                    .with_replication(ReplicationConfig::primary()),
+            );
+            match opened {
+                Err(error)
+                    if error.to_string().contains("Database is locked")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                opened => break opened.expect("restart A as primary"),
+            }
+        }
+    })
+    .await
+    .expect("join restart of A");
+    node_a
+        .execute_query("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')")
+        .expect("insert after the restart");
+    assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::RuntimeQueryResult {

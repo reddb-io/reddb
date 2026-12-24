@@ -320,7 +320,13 @@ const nano = resolve(output, 'guide/nano-esp32')
 await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
 await cp(fileURLToPath(import.meta.resolve('esptool-js/LICENSE')), resolve(nano, 'esptool-LICENSE.txt'))
 await writeFile(resolve(nano, 'firmware.json'), '[]\n')
-await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browser'), { recursive: true })
+// The reader uses the SDK assets. Keep the docs redirect and retirement worker
+// from docs/site/browser instead of publishing the standalone demo entry points.
+const browserDist = resolve(repo, 'packages/browser-example/dist')
+const demoEntries = new Set(['index.html', 'service-worker.js'])
+await cp(browserDist, resolve(output, 'browser'), {
+  recursive: true, filter: source => !demoEntries.has(relative(browserDist, source)),
+})
 // Use this build's assets, even if output still contains files from an older build.
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
@@ -329,13 +335,14 @@ const syntax = []
 const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
   'search-headings.json', ...Object.keys(designSystemAssets).map(file => 'vendor/design-system/' + file)]
 for (const [source, prefix] of [
-  [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
+  [browserDist, 'browser/'],
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
 ]) {
   for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
     // Download the sample only after confirmation. Offline labs reopen the user's OPFS file.
     if (!entry.isFile() || entry.name.startsWith('flight-sample.rdb-')) continue
     const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
+    if (source === browserDist && demoEntries.has(parts.join('/'))) continue
     // The Pages artifact excludes hidden files and directories.
     if (parts.some(part => part.startsWith('.'))) continue
     const file = prefix + parts.join('/')
