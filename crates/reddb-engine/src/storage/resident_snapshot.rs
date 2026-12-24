@@ -114,10 +114,9 @@ impl ResidentStore {
                     .map_err(|err| err.to_string())?;
                 if !graph_labels.is_empty() {
                     let mut idx = self.store.graph_label_index.write();
+                    let ids = &mut idx.entry(collection.to_owned()).or_default().ids;
                     for (label, id) in graph_labels {
-                        idx.entry((collection.to_owned(), label))
-                            .or_default()
-                            .push(id);
+                        ids.entry(label).or_default().push(id);
                     }
                 }
                 Ok(())
