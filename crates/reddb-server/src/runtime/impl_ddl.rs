@@ -5007,7 +5007,7 @@ mod tests {
         for (condition, updated) in [
             ("", 3),
             ("WHERE org = 'x'", 1),
-            ("WHERE org NOT IN ('x')", 1),
+            ("WHERE org <> 'x'", 1),
             ("WHERE org IS NULL", 1),
             ("WHERE n > 6", 3),
         ] {

@@ -6901,14 +6901,14 @@ mod tests {
                 .records
                 .iter()
                 .map(|row| {
-                    ["code", "org", "n", "hit", "copy"]
+                    ["code", "org", "n", "hit", "twin"]
                         .iter()
                         .map(|column| row.get(column).cloned())
                         .collect()
                 })
                 .collect()
         };
-        let all = "SELECT code, org, n, hit, copy FROM docs ORDER BY code";
+        let all = "SELECT code, org, n, hit, twin FROM docs ORDER BY code";
         let mut statements = Vec::new();
         for condition in CONDITIONS {
             statements.push(format!(
@@ -6926,11 +6926,11 @@ mod tests {
         for (set, condition) in [
             // Refused for a document without the field, in both forms.
             ("n = n + 1", "WHERE n IS NOT NULL"),
-            ("copy = org", ""),
-            ("copy = deep.org, n = NULL", ""),
+            ("twin = org", ""),
+            ("twin = deep.org, n = NULL", ""),
         ] {
             statements.push(format!(
-                "UPDATE docs SET {set} {condition} RETURNING code, org, n, copy"
+                "UPDATE docs SET {set} {condition} RETURNING code, org, n, twin"
             ));
         }
         statements.push("UPDATE docs SET hit = 1 ORDER BY n DESC LIMIT 1".into());
