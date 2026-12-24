@@ -234,7 +234,7 @@ fn a_group_gets_the_events_and_moved_messages_of_a_transaction() {
         run(&rt, 2, "CREATE TABLE t (id INT) WITH EVENTS TO q");
         for statement in [
             "INSERT INTO t (id) VALUES (1)",
-            "DELETE FROM t WHERE id = 1",
+            "UPDATE t SET id = 5 WHERE id = 1",
             "QUEUE MOVE FROM source TO q LIMIT 1",
         ] {
             run(&rt, 1, "BEGIN");
