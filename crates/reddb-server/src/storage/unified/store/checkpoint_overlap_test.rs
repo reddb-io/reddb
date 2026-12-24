@@ -370,18 +370,15 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
 }
 
 thread_local! {
-    static PAUSE_CATALOG: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    static PAUSE_CATALOG: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn pause_catalog_publication() {
-    PAUSE_CATALOG.with_borrow_mut(|slot| {
-        if let Some(ready) = slot.take() {
-            ready.send(()).unwrap();
-            loop {
-                thread::park();
-            }
-        }
-    });
+    if let Some((ready, resume)) = PAUSE_CATALOG.take() {
+        ready.send(()).unwrap();
+        // Goes on when the test asks for it or has failed.
+        let _ = resume.recv();
+    }
 }
 
 /// An SQL statement is admitted after a checkpoint and appends under its
@@ -444,9 +441,10 @@ fn sparse_catalog_recovery(
             assert_eq!(updated.affected_rows, 1);
         }
         let (ready, paused) = mpsc::channel();
+        let (_never, resume) = mpsc::channel();
         let checkpoint = Arc::clone(&db);
         thread::spawn(move || {
-            PAUSE_CATALOG.with_borrow_mut(|slot| *slot = Some(ready));
+            PAUSE_CATALOG.set(Some((ready, resume)));
             checkpoint.checkpoint().unwrap();
         });
         paused
@@ -534,4 +532,146 @@ fn sparse_catalog_recovery(
             .map(reddb_types::Value::Integer)
             .collect::<Vec<_>>()
     );
+}
+
+/// Writing the pages of a checkpoint held every writer until the last one was
+/// on disk. What they change meanwhile belongs to the next checkpoint: it
+/// survives a kill at any moment, and the WAL records of those rows are still
+/// known after the cut has moved them.
+#[test]
+fn writers_go_on_while_a_checkpoint_writes_its_pages() {
+    writers_go_on(false);
+}
+
+/// The next checkpoint waits for those pages without holding the writers.
+#[test]
+fn writers_go_on_while_the_next_checkpoint_waits() {
+    writers_go_on(true);
+}
+
+fn writers_go_on(next_waits: bool) {
+    const ROWS: usize = 40_000;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("late.rdb");
+    let db = open_with_budget(&path, 256 * 1024 * 1024);
+    for sql in [
+        "CREATE TABLE late (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE INDEX late_n ON late (n) USING BTREE",
+    ] {
+        db.execute_query(sql).unwrap();
+    }
+    for start in (0..ROWS).step_by(1_000) {
+        let values = (start..start + 1_000)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_query(&format!("INSERT INTO late (id, n) VALUES {values}"))
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    let update = |id: usize, n: usize| {
+        let sql = format!("UPDATE late SET n = {n} WHERE id = {id}");
+        assert_eq!(db.execute_query(&sql).unwrap().affected_rows, 1);
+    };
+    let check = |db: &RedDBRuntime, when: &str, expected: &[(usize, Option<usize>)]| {
+        let ids = |sql: &str| -> Vec<i64> {
+            let found = db.execute_query(sql).unwrap().result.records;
+            found
+                .iter()
+                .map(|row| match row.get("id").unwrap() {
+                    reddb_types::Value::Integer(id) => *id,
+                    other => panic!("{when}: {other:?}"),
+                })
+                .collect()
+        };
+        for &(id, n) in expected {
+            let wanted: Vec<i64> = n.map(|_| id as i64).into_iter().collect();
+            assert_eq!(
+                ids(&format!("SELECT id FROM late WHERE id = {id}")),
+                wanted,
+                "{when}: {id} by key"
+            );
+            if let Some(n) = n {
+                assert_eq!(
+                    ids(&format!("SELECT id FROM late WHERE n = {n}")),
+                    wanted,
+                    "{when}: {id} by value"
+                );
+            }
+        }
+    };
+    let kill = |name: &str, expected: &[(usize, Option<usize>)]| {
+        let copy = directory.path().join(name);
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(directory.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        let killed = open_with_budget(&copy.join("late.rdb"), 256 * 1024 * 1024);
+        check(&killed, name, expected);
+        let findings = killed.verify_persisted_indexes("late").unwrap();
+        assert!(findings.is_empty(), "{name}: {findings:?}");
+    };
+
+    for id in 0..100 {
+        update(id, 1_000 + id);
+    }
+    let (ready, paused) = mpsc::channel();
+    let (go_on, resume) = mpsc::channel();
+    // Saved by this checkpoint and changed again, only changed after it,
+    // inserted, and deleted.
+    let expected = [
+        (0, Some(5_000)),
+        (1, Some(1_001)),
+        (200, Some(5_200)),
+        (ROWS, Some(5_300)),
+        (2, None),
+        (300, None),
+    ];
+    let keyed = &expected[..];
+    thread::scope(|scope| {
+        // Owned here, so that a failed assertion lets the checkpoint finish.
+        let go_on = go_on;
+        let saving = scope.spawn(|| {
+            PAUSE_CATALOG.set(Some((ready, resume)));
+            db.checkpoint_for_volume_delta(|| {})
+        });
+        paused
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the checkpoint writes its pages");
+        let (update, db) = (&update, &db);
+        if next_waits {
+            scope.spawn(move || db.checkpoint_for_volume_delta(|| {}).expect("next"));
+            thread::sleep(Duration::from_millis(500));
+        }
+        let (written, answered) = mpsc::channel();
+        scope.spawn(move || {
+            update(0, 5_000);
+            update(200, 5_200);
+            db.execute_query(&format!("INSERT INTO late (id, n) VALUES ({ROWS}, 5300)"))
+                .unwrap();
+            db.execute_query("DELETE FROM late WHERE id = 2").unwrap();
+            db.execute_query("DELETE FROM late WHERE id = 300").unwrap();
+            written.send(()).unwrap();
+        });
+        answered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("writers wait until the pages are on disk");
+        check(db, "while the pages are written", keyed);
+        kill("killed-before", keyed);
+        go_on.send(()).unwrap();
+        saving.join().unwrap().expect("checkpoint");
+    });
+    check(&db, "after the cut", keyed);
+    kill("killed-after", keyed);
+    let _ = super::take_republished_collections();
+    db.checkpoint_for_volume_delta(|| {})
+        .expect("next checkpoint");
+    assert_eq!(super::take_republished_collections(), Vec::<String>::new());
+    check(&db, "after the next checkpoint", keyed);
+    kill("killed-later", keyed);
+    let findings = db.verify_persisted_indexes("late").unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
 }
