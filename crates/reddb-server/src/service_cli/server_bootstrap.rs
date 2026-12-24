@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use super::starting_port::StartingPort;
 use super::*;
 use crate::server::tls::{self, HttpTlsProfile};
 use crate::transport::{
@@ -94,6 +95,8 @@ struct BoundTransport {
     /// binds the socket itself.
     listener: Option<TcpListener>,
     prepared: PreparedTransport,
+    /// Answers `red health` until this port is served.
+    starting: Option<StartingPort>,
 }
 
 /// Everything a transport's serve future needs from the booted node.
@@ -173,9 +176,13 @@ impl BootedNode {
                 descriptor: descriptor.clone(),
                 listener,
                 prepared: PreparedTransport::Plain,
+                starting: None,
             });
         }
         resolve_degraded_front_binds(shape, &config, &mut front)?;
+        for bound in &mut front {
+            bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
+        }
 
         let db_options = config.to_db_options()?;
         let rt_config = detect_runtime_config();
@@ -609,6 +616,7 @@ fn bind_deferred_transport(
             descriptor,
             listener: None,
             prepared,
+            starting: None,
         }));
     }
 
@@ -635,6 +643,7 @@ fn bind_deferred_transport(
         descriptor,
         listener: Some(listener),
         prepared,
+        starting: None,
     }))
 }
 
@@ -1089,6 +1098,7 @@ fn serve_transport(
         grpc_server,
     } = context;
     let bind_addr = bound.descriptor.bind_addr.clone();
+    let kept = bound.starting.map(StartingPort::finish).unwrap_or_default();
 
     match (bound.descriptor.kind, bound.listener, bound.prepared) {
         (TransportKind::Router, Some(listener), PreparedTransport::Plain) => {
@@ -1144,6 +1154,7 @@ fn serve_transport(
             let server = apply_ui_bundle(server, config)?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "http", bind = %bind_addr, "listener online");
+                serve_kept_connections(server.clone(), kept).await;
                 join_http_thread(server.serve_in_background_on(listener)).await
             }))
         }
@@ -1185,7 +1196,7 @@ fn serve_transport(
                     "listener online"
                 );
                 server
-                    .serve_on(listener)
+                    .serve_on_with(listener, kept)
                     .await
                     .map_err(|err| err.to_string())
             }))
