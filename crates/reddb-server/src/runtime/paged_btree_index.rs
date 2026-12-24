@@ -6090,7 +6090,7 @@ mod tests {
             let mut published = Vec::new();
             let fenced = provider.postings(&store, &manager, true);
             if let Some(tree) = &fenced {
-                let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+                let mut key = [0; reddb_engine::storage::secondary_index_read::SECONDARY_KEY_BYTES_MAX];
                 let mut cursor = tree
                     .ordered_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
                     .expect("published");
