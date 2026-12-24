@@ -17,10 +17,13 @@ fn matches_node(entity: &UnifiedEntity, pattern: &RuntimeGraphPattern) -> bool {
             && pattern.node_type.as_ref().is_none_or(|kind| *kind == node.node_type))
 }
 
-/// The value that a filter compares: a column, a property or a field of a
-/// document, as in `WHERE`. `columns` names the values of a row that is stored
-/// without names.
-fn filter_value(entity: &UnifiedEntity, columns: Option<&[String]>, name: &str) -> Option<Value> {
+/// The value of a column, a property or a field of a document, as in `WHERE`.
+/// `columns` names the values of a row that is stored without names.
+pub(crate) fn search_field_value(
+    entity: &UnifiedEntity,
+    columns: Option<&[String]>,
+    name: &str,
+) -> Option<Value> {
     if let EntityData::Row(row) = &entity.data {
         let index = columns.and_then(|columns| columns.iter().position(|column| column == name));
         if let Some(value) = row.get_field_at(index, name) {
@@ -168,7 +171,7 @@ impl RedDBRuntime {
                 let accepted = {
                     let row = stored.read(&entity);
                     filters.iter().all(|filter| {
-                        let value = filter_value(&row, columns, &filter.field);
+                        let value = search_field_value(&row, columns, &filter.field);
                         match_filter(&value, &filter.op, &filter.value)
                     })
                 };

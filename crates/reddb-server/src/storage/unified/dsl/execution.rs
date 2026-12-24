@@ -22,7 +22,9 @@ use super::cross_modal::{
     cross_modal_lookup_graph_nodes_by_ref, cross_modal_ref_matches_edge_label,
     cross_modal_value_matches_entity, merge_cross_modal_match,
 };
-use super::helpers::{apply_filters, calculate_entity_similarity, extract_searchable_text};
+use super::helpers::{
+    apply_filters, calculate_entity_similarity, extract_field_text, extract_searchable_text,
+};
 use super::types::{MatchComponents, QueryResult, ScoredMatch};
 
 fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>) {
@@ -444,9 +446,11 @@ pub(crate) fn execute_text_query_filtered(
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
+    let fields = query.fields.as_deref().filter(|fields| !fields.is_empty());
 
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
+            let columns = fields.and_then(|_| manager.column_schema());
             RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;
 
@@ -460,7 +464,12 @@ pub(crate) fn execute_text_query_filtered(
                     }
 
                     // Extract searchable text from entity
-                    extract_searchable_text(row)
+                    match fields {
+                        Some(fields) => {
+                            extract_field_text(row, columns.as_deref().map(Vec::as_slice), fields)
+                        }
+                        None => extract_searchable_text(row),
+                    }
                 };
                 let text_lower = text.to_lowercase();
 

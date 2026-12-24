@@ -194,6 +194,22 @@ fn push_json_text(json: &crate::json::Value, parts: &mut Vec<String>) {
     }
 }
 
+/// Extract the text of the named fields only. `columns` names the values of a
+/// row that is stored without names.
+pub fn extract_field_text(
+    entity: &UnifiedEntity,
+    columns: Option<&[String]>,
+    fields: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    for field in fields {
+        if let Some(value) = crate::runtime::search_field_value(entity, columns, field) {
+            push_text(&value, &mut parts);
+        }
+    }
+    parts.join(" ")
+}
+
 /// Extract searchable text from an entity
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
