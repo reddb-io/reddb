@@ -164,8 +164,11 @@ operation.
 ## JavaScript example
 
 ```javascript
+import { hostname } from 'node:os'
+
+const host = hostname().replace(/[^A-Za-z0-9_]/g, '_')
 const worker = db.queue('emails').consumer({
-  consumer: `mailer_${process.env.HOSTNAME.replace(/[^A-Za-z0-9_]/g, '_')}`,
+  consumer: `mailer_${host}_${process.pid}`,
   group: 'mailers',
   waitMs: 30_000,
   retryDelay: '5s',

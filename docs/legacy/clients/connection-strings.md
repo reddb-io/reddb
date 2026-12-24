@@ -205,14 +205,16 @@ const db = await connect('grpc://reddb.example.com:5051?proto=spawn-grpc')
 | `apiKey`             | string                  | Alias for `token` |
 | `loginUrl`           | URL with the path       | Where the client logs in with a user name and a password |
 
-**In JavaScript, a `red://` address with a user name and a password needs `loginUrl`,** because the
-client gets its token over HTTP. Encode it with `encodeURIComponent`:
+With a user name and password over `red://`, `@reddb-io/client` requests a token from
+`https://<host>/auth/login` on port 443 by default. If your login endpoint differs, set
+`loginUrl` to its full URL, including the path. Use `encodeURIComponent` when you put it in the
+connection string. This example uses a local server with HTTP on port 5000.
 
 ```text
 red://ann:secret@localhost:5050?loginUrl=http%3A%2F%2Flocalhost%3A5000%2Fauth%2Flogin
 ```
 
-`http://` and `https://` addresses don't need it: the login goes to the same server and port.
+For an `http://` or `https://` connection, the client uses `/auth/login` on the same host and port.
 
 ## Server-side requirements
 

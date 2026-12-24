@@ -2,8 +2,9 @@
 
 How to connect from Node.js, read and write, change rows together, load many rows and process jobs.
 
-The examples use `@reddb-io/client` and belong together: put them into one file, one after the
-other. For a database inside your own program, see the
+Start with an empty local database. The examples use HTTP on port 5000 and RedWire on port 5050.
+Set `REDDB_PASSWORD` to the password for the `admin` account. Copy the JavaScript blocks into
+`example.mjs` in order and run `node example.mjs`. For a database inside your own program, see the
 [JavaScript and TypeScript driver](./javascript-typescript-driver.md).
 
 ```bash
@@ -62,11 +63,14 @@ const openForTransactions = () => connect('red://localhost:5050', {
 })
 
 async function transfer(from, to, cents) {
+  if (!Number.isSafeInteger(cents) || cents <= 0) throw new Error('Invalid amount')
   const connection = await openForTransactions()
   try {
     await connection.transaction(async (tx) => {
-      const { rows } = await tx.query('SELECT cents FROM accounts WHERE id = $1', [from])
-      if (rows[0].cents < cents) throw new Error('Not enough money')
+      const { rows } = await tx.query('SELECT id, cents FROM accounts WHERE id IN ($1, $2)', [from, to])
+      if (rows.length !== 2) throw new Error('Choose two different accounts that exist')
+      const sender = rows.find((row) => row.id === from)
+      if (sender.cents < cents) throw new Error('Not enough money')
       await tx.query('UPDATE accounts SET cents = cents - $1 WHERE id = $2', [cents, from])
       await tx.query('UPDATE accounts SET cents = cents + $1 WHERE id = $2', [cents, to])
     })
@@ -79,16 +83,15 @@ await transfer(1, 2, 2000)
 await transfer(1, 2, 9000).catch((error) => console.log(error.message)) // Not enough money
 ```
 
-- **Set `loginUrl` when you use a user name and a password with `red://`.** The client gets its
-  token from this address.
+- **Set `loginUrl` if your login endpoint differs from `https://<host>/auth/login`.** This local
+  example uses HTTP on port 5000. See [connection strings](../clients/connection-strings.md).
 - **One transaction at a time for each connection.** While it is open, every query on the same
   connection belongs to it. The example opens a connection for each transfer. If you have many,
   keep some connections open and use each for one transaction at a time.
 - Do slow work, such as a call to another service, before or after the transaction.
 
-**If two transactions change the same row at the same time, one of them fails** with
-`serialization conflict` and changes nothing. Run the whole function again, so that it reads the new
-values:
+Concurrent changes to the same row can cause a `serialization conflict`. The failed transaction
+changes nothing. Retry the whole transaction so it reads the new balances.
 
 ```js
 async function withRetry(change, attempts = 5) {
@@ -159,7 +162,7 @@ await db.queue('emails').push({ subject: 'Hello' })
   `WITH DLQ`, they are deleted.
 - `concurrency: 4` handles four jobs at the same time. Over `red://`, use `concurrency: 1`.
 - Give each worker its own `consumer` name. Use only letters, digits and `_`.
-- After a restart of the server, the worker goes on by itself.
+- After a server restart, the HTTP worker in this example resumes automatically.
 
 **Stop the worker before your program ends.** `stop()` waits for the running jobs:
 
