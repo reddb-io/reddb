@@ -54,7 +54,7 @@ const db = await connect('https://reddb.example.com:55555', {
 const db = await connect('red://reddb.example.com:5050', {
   auth: { token: 'sk-abc' },                            // bearer
 })
-// Or anonymous (server has auth.enabled=false):
+// Or without a login (server started without --require-auth):
 const db = await connect('red://reddb.example.com:5050')
 ```
 
@@ -126,7 +126,7 @@ export REDDB_GRPC_TLS_BIND=0.0.0.0:55555
 export REDDB_GRPC_TLS_CERT=/run/secrets/grpc.crt
 export REDDB_GRPC_TLS_KEY=/run/secrets/grpc.key
 export REDDB_GRPC_TLS_CLIENT_CA=/run/secrets/clients-ca.pem
-red server --require-auth --grpc --grpc-bind 127.0.0.1:55055
+red server --vault --require-auth --grpc --grpc-bind 127.0.0.1:55055
 ```
 
 Full flag / env-var reference:
@@ -203,7 +203,18 @@ const db = await connect('grpc://reddb.example.com:5051?proto=spawn-grpc')
 | `rejectUnauthorized` | `true` / `false`        | Skip server cert verify (dev only) |
 | `token`              | string                  | Bearer / API-key token |
 | `apiKey`             | string                  | Alias for `token` |
-| `loginUrl`           | absolute URL            | Override `/auth/login` for username/password flow |
+| `loginUrl`           | URL with the path       | Where the client logs in with a user name and a password |
+
+With a user name and password over `red://`, `@reddb-io/client` requests a token from
+`https://<host>/auth/login` on port 443 by default. If your login endpoint differs, set
+`loginUrl` to its full URL, including the path. Use `encodeURIComponent` when you put it in the
+connection string. This example uses a local server with HTTP on port 5000.
+
+```text
+red://ann:secret@localhost:5050?loginUrl=http%3A%2F%2Flocalhost%3A5000%2Fauth%2Flogin
+```
+
+For an `http://` or `https://` connection, the client uses `/auth/login` on the same host and port.
 
 ## Server-side requirements
 

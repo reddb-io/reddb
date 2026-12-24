@@ -1801,6 +1801,7 @@ impl UnifiedStore {
             key_indices: RwLock::new(HashMap::new()),
             secondary_index_specs: RwLock::new(HashMap::new()),
             count_builds: RwLock::new(HashMap::new()),
+            single_versions: parking_lot::Mutex::default(),
             count_projection_seeds: parking_lot::Mutex::new(HashMap::new()),
             queue_dedup_cursors: parking_lot::Mutex::new(HashMap::new()),
             recovery_xid_summary: RwLock::new(None),
@@ -2078,6 +2079,7 @@ impl UnifiedStore {
             key_indices: RwLock::new(HashMap::new()),
             secondary_index_specs: RwLock::new(HashMap::new()),
             count_builds: RwLock::new(HashMap::new()),
+            single_versions: parking_lot::Mutex::default(),
             count_projection_seeds: parking_lot::Mutex::new(HashMap::new()),
             queue_dedup_cursors: parking_lot::Mutex::new(HashMap::new()),
             recovery_xid_summary: RwLock::new(None),
@@ -3724,6 +3726,13 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&pending_vault_versions, &excluded);
+        // Only the full copy filters references to a record it hides. Every
+        // other collection keeps the cheaper paths.
+        let references_hidden = self.resident.collections_referencing_excluded(
+            &hidden_graph_ids,
+            &pending_vault_versions,
+            &excluded,
+        );
         let collections = self.resident.collections.read();
         let mut btree_indices = self.btree_indices.write();
         drop(timing);
@@ -3842,7 +3851,7 @@ impl UnifiedStore {
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
             ) {
-                if hidden_graph_ids.is_empty()
+                if !references_hidden.contains(name)
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.segments == version.segments
                     && previous.format_version == version.format_version
@@ -3876,7 +3885,7 @@ impl UnifiedStore {
                     &excluded,
                     &pending_vault_versions,
                     untracked_visibility_revision,
-                    &hidden_graph_ids,
+                    references_hidden.contains(name),
                     &mut version,
                 )? {
                     if reader_waits.is_some() {
@@ -3898,7 +3907,7 @@ impl UnifiedStore {
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
             ) {
-                if hidden_graph_ids.is_empty()
+                if !references_hidden.contains(name)
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
@@ -4665,6 +4674,10 @@ impl UnifiedStore {
 }
 
 #[cfg(test)]
+#[path = "checkpoint_hidden_refs_test.rs"]
+mod checkpoint_hidden_refs;
+
+#[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
 mod checkpoint_overlap;
 
@@ -5046,7 +5059,7 @@ mod checkpoint_work_tests {
             command
                 .args(["--exact", "storage::unified::store::impl_pages::checkpoint_work_tests::interrupted_inline_sparse_checkpoint_replays_durable_rows", "--nocapture"])
                 .env(CHILD, &path)
-                .env("REDDB_TEST_EXIT_AFTER_INLINE_SPARSE_WRITE", "1");
+                .env("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH", "1");
             if insert {
                 command.env("REDDB_TEST_INLINE_SPARSE_INSERT", "1");
             }
@@ -5056,7 +5069,7 @@ mod checkpoint_work_tests {
             let output = command.output().expect("crash child");
             assert_eq!(
                 output.status.code(),
-                Some(190),
+                Some(193),
                 "insert={insert} multi={multi}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );

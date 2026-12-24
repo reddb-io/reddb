@@ -117,10 +117,48 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
         .expect("idle replica must confirm the link before the 30s WAL wait");
     };
     wait_healthy(0).await;
-    trigger.notify_one();
-    wait_healthy(1).await;
+    // A cut between two requests goes unnoticed: the next one just opens a new
+    // connection. Cut again until one hits the request that waits for data.
+    let cut_until_noticed = async {
+        loop {
+            if replica.replication_reconnects_count() == 0
+                && replica.replica_apply_health().as_deref() == Some("healthy")
+            {
+                trigger.notify_one();
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        () = wait_healthy(1) => {}
+        () = cut_until_noticed => {}
+    }
     relay.abort();
     task.abort();
+}
+
+/// The newest change of a primary is in the log of its current timeline, and
+/// in no other timeline's log.
+async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
+    let plan = node.primary_replica_file_plan().expect("file plan");
+    assert_eq!(plan.timeline, reddb_file::TimelineId(timeline));
+    let head = node.primary_logical_head_lsn();
+    let logged = |timeline| {
+        let plan = reddb_file::PrimaryReplicaFilePlan::new(
+            plan.root.clone(),
+            reddb_file::TimelineId(timeline),
+        );
+        reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(head))
+            .is_ok_and(|segment| segment.records.iter().any(|record| record.lsn == head))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !logged(timeline) {
+        assert!(Instant::now() < deadline, "{head} is not in the log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for other in (1..=timeline + 1).filter(|other| *other != timeline) {
+        assert!(!logged(other), "{head} is in the log of timeline {other}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -168,6 +206,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             ))
             .expect("insert before failover");
     }
+    assert_logged_in_current_timeline(&node_a, 1).await;
 
     // Wait for B to catch up to A via live gRPC WAL stream.
     wait_until_count(
@@ -232,6 +271,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             ))
             .expect("insert on promoted primary B");
     }
+    assert_logged_in_current_timeline(&node_b, 2).await;
 
     // 4) Old Primary A (now Replica following B) automatically receives all 10 new rows!
     wait_until_count(
@@ -247,8 +287,290 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     assert_eq!(after_rows.result.records.len(), 10);
     assert_eq!(node_a.current_replication_term(), 2);
 
+    // 5) The old primary takes over again: a new timeline, also in the log.
+    let applied = node_a.current_durable_logical_lsn();
+    let again = node_a
+        .promote_to_primary_in_process("node-a", 3, applied)
+        .expect("promote A again");
+    node_a
+        .execute_query("INSERT INTO failover_items (id, phase) VALUES (21, 'again')")
+        .expect("insert on A after its second promotion");
+    assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
     task_a.abort();
     task_b.abort();
+    drop((node_a, node_b));
+
+    // 6) After a restart it stays on that timeline.
+    let node_a = tokio::task::spawn_blocking(move || {
+        // Background work of the dropped runtime may hold the file a little longer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let opened = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path_a)
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("profile a")
+                    .with_replication(ReplicationConfig::primary()),
+            );
+            match opened {
+                Err(error)
+                    if error.to_string().contains("Database is locked")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                opened => break opened.expect("restart A as primary"),
+            }
+        }
+    })
+    .await
+    .expect("join restart of A");
+    node_a
+        .execute_query("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')")
+        .expect("insert after the restart");
+    assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
+}
+
+fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::RuntimeQueryResult {
+    runtime
+        .execute_query(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn texts(result: &reddb_server::RuntimeQueryResult, column: &str) -> Vec<String> {
+    let mut texts: Vec<_> = result
+        .result
+        .records
+        .iter()
+        .filter_map(|record| record.get(column))
+        .filter_map(|value| value.as_text().map(str::to_string))
+        .collect();
+    texts.sort();
+    texts
+}
+
+fn take(runtime: &RedDBRuntime, queue: &str, count: usize) -> Vec<String> {
+    let sql = format!("QUEUE READ {queue} GROUP g CONSUMER c COUNT {count}");
+    texts(&run(runtime, &sql), "message_id")
+}
+
+fn in_transaction(runtime: &RedDBRuntime, end: &str, statements: impl FnOnce()) {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    set_current_connection_id(9500);
+    run(runtime, "BEGIN");
+    statements();
+    run(runtime, end);
+    clear_current_connection_id();
+}
+
+type QueueStep = fn(&RedDBRuntime, &str);
+
+/// Each starts with six messages in the queue and an empty queue `<queue>_to`.
+const QUEUE_STEPS: &[(&str, QueueStep)] = &[
+    ("read", |rt, queue| {
+        take(rt, queue, 2);
+    }),
+    ("ack", |rt, queue| {
+        for id in &take(rt, queue, 3)[..2] {
+            run(rt, &format!("QUEUE ACK {queue} GROUP g '{id}'"));
+        }
+    }),
+    // One wrong id: nothing changes, so nothing may be sent either.
+    ("refused_ack", |rt, queue| {
+        let ids = take(rt, queue, 2);
+        let sql = format!(
+            "QUEUE ACK {queue} BATCH GROUP g ('{}', '999999999')",
+            ids[0]
+        );
+        assert!(rt.execute_query(&sql).is_err(), "{sql}");
+    }),
+    ("claim", |rt, queue| {
+        take(rt, queue, 2);
+        std::thread::sleep(Duration::from_millis(5));
+        run(
+            rt,
+            &format!("QUEUE CLAIM {queue} GROUP g CONSUMER other MIN_IDLE 1"),
+        );
+    }),
+    ("pop", |rt, queue| {
+        run(rt, &format!("QUEUE POP {queue} COUNT 2"));
+    }),
+    ("purge", |rt, queue| {
+        run(rt, &format!("QUEUE PURGE {queue}"));
+    }),
+    ("truncate", |rt, queue| {
+        run(rt, &format!("TRUNCATE QUEUE {queue}"));
+    }),
+    ("move", |rt, queue| {
+        run(
+            rt,
+            &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+        );
+    }),
+    ("move_in_transaction", |rt, queue| {
+        in_transaction(rt, "COMMIT", || {
+            run(
+                rt,
+                &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+            );
+        });
+    }),
+    // The messages stay in work on both sides, not only on the replica.
+    ("ack_rolled_back", |rt, queue| {
+        let ids = take(rt, queue, 3);
+        if queue.ends_with("fanout") {
+            return; // Refused in a transaction.
+        }
+        in_transaction(rt, "ROLLBACK", || {
+            for id in &ids[..2] {
+                run(rt, &format!("QUEUE ACK {queue} GROUP g '{id}'"));
+            }
+        });
+    }),
+    ("move_rolled_back", |rt, queue| {
+        in_transaction(rt, "ROLLBACK", || {
+            run(
+                rt,
+                &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+            );
+        });
+    }),
+    ("push_once", |rt, queue| {
+        run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
+    }),
+    ("push_once_in_transaction", |rt, queue| {
+        in_transaction(rt, "COMMIT", || {
+            run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
+        });
+    }),
+];
+
+/// Every queue command that stores or removes something must reach the replica.
+/// After a takeover no message may be missing, and none may come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_takeover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = |name: &str, replication: ReplicationConfig| {
+        RedDBOptions::persistent(dir.path().join(name))
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
+            .with_replication(replication)
+    };
+    let primary = RedDBRuntime::with_options(options("primary.rdb", ReplicationConfig::primary()))
+        .expect("primary");
+    let (port, task) = spawn_grpc(primary.clone());
+    wait_for_port(port).await;
+    let mut follow = ReplicationConfig::replica(format!("http://127.0.0.1:{port}"));
+    follow.poll_interval_ms = 20;
+    let replica_options = options("replica.rdb", follow);
+    let replica = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(replica_options).expect("replica")
+    })
+    .await
+    .expect("join replica boot");
+
+    let mut queues = Vec::new();
+    for (kind, fanout, versioned) in [
+        ("work", "", false),
+        ("versioned_work", "", true),
+        ("fanout", "FANOUT", false),
+        ("versioned_fanout", "FANOUT", true),
+    ] {
+        for (step, apply) in QUEUE_STEPS {
+            let queue = format!("{step}_{kind}");
+            for name in [&queue, &format!("{queue}_to")] {
+                run(
+                    &primary,
+                    &format!("CREATE QUEUE {name} {fanout} LOCK_DEADLINE_MS 900000"),
+                );
+                if versioned {
+                    run(
+                        &primary,
+                        &format!("ALTER TABLE {name} SET VERSIONED = true"),
+                    );
+                }
+                run(&primary, &format!("QUEUE GROUP CREATE {name} g"));
+            }
+            for number in 0..6 {
+                run(&primary, &format!("QUEUE PUSH {queue} 'msg-{number}'"));
+            }
+            apply(&primary, &queue);
+            queues.push(queue);
+        }
+    }
+
+    let head = primary.primary_logical_head_lsn();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let applied = loop {
+        let applied = match replica
+            .db()
+            .store()
+            .get_config("replication.last_applied_lsn")
+        {
+            Some(Value::UnsignedInteger(lsn)) => lsn,
+            Some(Value::Integer(lsn)) => lsn as u64,
+            _ => 0,
+        };
+        if applied >= head {
+            break applied;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {applied} of {head}: {:?}",
+            replica.replica_apply_health()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let mut different = Vec::new();
+    let mut compare = |what: String, on_primary: Vec<String>, on_replica: Vec<String>| {
+        if on_primary != on_replica {
+            different.push(format!(
+                "{what}: primary {on_primary:?}, replica {on_replica:?}"
+            ));
+        }
+    };
+    for queue in &queues {
+        for name in [queue, &format!("{queue}_to")] {
+            let held = |rt| texts(&run(rt, &format!("QUEUE PEEK {name} 50")), "payload");
+            if queue.starts_with("move") {
+                let count = match (queue.starts_with("move_rolled_back"), name == queue) {
+                    (true, source) => 6 * usize::from(source),
+                    (false, true) => 4,
+                    (false, false) => 2,
+                };
+                assert_eq!(held(&primary).len(), count, "{name} on the primary");
+            }
+            compare(format!("{name} holds"), held(&primary), held(&replica));
+            let taken = |rt| {
+                let sql = format!("QUEUE PENDING {name} GROUP g");
+                texts(&run(rt, &sql), "message_id")
+            };
+            compare(format!("{name} in work"), taken(&primary), taken(&replica));
+        }
+    }
+
+    replica
+        .promote_to_primary_in_process("replica", 2, applied)
+        .expect("takeover");
+    for queue in &queues {
+        for name in [queue, &format!("{queue}_to")] {
+            let next = |rt| {
+                if queue.starts_with("push_once") && name == queue {
+                    run(rt, &format!("QUEUE PUSH {name} 'again' DEDUP 'key'"));
+                }
+                let sql = format!("QUEUE READ {name} GROUP g CONSUMER new COUNT 50");
+                texts(&run(rt, &sql), "payload")
+            };
+            compare(format!("{name} delivers"), next(&primary), next(&replica));
+        }
+    }
+    assert!(
+        different.is_empty(),
+        "{} differences:\n{}",
+        different.len(),
+        different.join("\n")
+    );
+    task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

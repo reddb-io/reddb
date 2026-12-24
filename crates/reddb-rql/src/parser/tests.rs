@@ -7045,6 +7045,104 @@ fn dos_limit_token_budget_is_structured() {
     ));
 }
 
+/// Rows and list items count one at a time, wherever they stand. What follows
+/// them, and everything else, still counts from the start of the statement.
+#[test]
+fn dos_limit_token_budget_counts_rows_and_list_items_one_at_a_time() {
+    use super::limits::ParserLimits;
+    let limits = ParserLimits {
+        max_tokens: 24,
+        ..ParserLimits::default()
+    };
+    let parse = |sql: &str| {
+        super::Parser::with_limits(sql, limits)
+            .expect("ctor ok")
+            .parse_with_cte()
+            .map_err(|error| error.kind)
+    };
+    let many = |item: &str| vec![item; 100].join(", ");
+    for sql in [
+        format!("INSERT INTO t (a, b) VALUES {}", many("(1, $1)")),
+        format!(
+            "INSERT INTO v VECTOR (dense) VALUES {}",
+            many("([1, 2, 3])")
+        ),
+        format!("SELECT a FROM t WHERE a IN ({})", many("1")),
+        format!("SELECT a FROM t WHERE a NOT IN ({})", many("1 + $1")),
+        format!("SELECT a IN ({}) FROM t", many("1")),
+        format!("DELETE FROM t WHERE a IN ({})", many("'x'")),
+        format!("WITH v AS (VALUES {}) SELECT * FROM v", many("(1, 2)")),
+    ] {
+        assert!(parse(&sql).is_ok(), "{sql}: {:?}", parse(&sql).err());
+    }
+    let long = many("1");
+    let sum = vec!["1"; 100].join(" + ");
+    for sql in [
+        format!("INSERT INTO t (a) VALUES (1), ({long})"),
+        format!("INSERT INTO v VECTOR (dense) VALUES ([1]), ([{long}])"),
+        format!("SELECT a FROM t WHERE a IN (1, {sum})"),
+        format!("SELECT a FROM t WHERE a IN (1, coalesce({long}))"),
+        format!("SELECT a FROM t WHERE a IN (1, 2) AND b = f({long})"),
+        format!("SELECT {long} FROM t"),
+    ] {
+        assert_eq!(
+            parse(&sql).err(),
+            Some(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_tokens",
+                value: 24,
+            }),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn repeated_values_and_in_lists_share_statement_limits() {
+    use crate::limits::{MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
+    let parse = |sql: &str| {
+        super::Parser::new(sql)
+            .unwrap()
+            .parse_with_cte()
+            .map(|_| ())
+            .map_err(|err| err.kind)
+    };
+    let rows = vec!["(1,2)"; MAX_VALUES_CELLS / 2].join(",");
+    let insert = format!("INSERT INTO t (a,b) VALUES {rows}");
+    assert_eq!(parse(&insert), Ok(()));
+    for sql in [
+        format!("{insert},(3,4)"),
+        format!("WITH v AS (VALUES {rows}), w AS (VALUES (3)) SELECT * FROM v"),
+    ] {
+        assert_eq!(
+            parse(&sql),
+            Err(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_values_cells",
+                value: MAX_VALUES_CELLS,
+            })
+        );
+    }
+
+    // The final item stays in the ordinary token budget. Every earlier
+    // expression costs three tokens plus the comma.
+    let items = "1+1,".repeat(MAX_EXTRA_IN_TOKENS / 4);
+    let predicate = format!("a IN ({items}0)");
+    assert_eq!(parse(&format!("SELECT * FROM t WHERE {predicate}")), Ok(()));
+    for sql in [
+        format!("SELECT * FROM t WHERE a IN ({items}0,1)"),
+        format!("SELECT a IN ({items}0,1) FROM t"),
+        format!("SELECT {predicate} FROM t WHERE b NOT IN (0,1)"),
+        format!("SELECT a IN (0, {predicate}) FROM t"),
+    ] {
+        assert_eq!(
+            parse(&sql),
+            Err(super::ParseErrorKind::TokenLimit {
+                limit_name: "max_extra_in_tokens",
+                value: MAX_EXTRA_IN_TOKENS,
+            })
+        );
+    }
+}
+
 #[test]
 fn dos_limit_flat_operator_chain_hits_default_token_budget() {
     let input = format!(

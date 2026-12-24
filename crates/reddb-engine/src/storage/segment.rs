@@ -1109,8 +1109,12 @@ impl GrowingSegment {
             return None;
         }
         let mut ids = Vec::new();
-        for &(sequence, id) in &self.checkpoint_mutations {
-            if sequence > revision && self.checkpoint_latest_mutations.get(&id) == Some(&sequence) {
+        // The journal is in revision order, so skip what is already known.
+        let known = self
+            .checkpoint_mutations
+            .partition_point(|&(sequence, _)| sequence <= revision);
+        for &(sequence, id) in self.checkpoint_mutations.range(known..) {
+            if self.checkpoint_latest_mutations.get(&id) == Some(&sequence) {
                 ids.push(id);
             }
         }

@@ -97,7 +97,8 @@ fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
     assert_eq!(lookup(101), None);
     assert_eq!(
         crate::runtime::impl_queue::reclaim_expired_queue_dedup(&store, "jobs", 100)
-            .expect("first bounded cleanup"),
+            .expect("first bounded cleanup")
+            .len(),
         64
     );
     assert!(
@@ -108,7 +109,8 @@ fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
     let mut reclaimed = 64;
     loop {
         let count = crate::runtime::impl_queue::reclaim_expired_queue_dedup(&store, "jobs", 100)
-            .expect("cleanup");
+            .expect("cleanup")
+            .len();
         assert!(count <= 64);
         reclaimed += count;
         if count == 0 {

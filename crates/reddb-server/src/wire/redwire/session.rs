@@ -24,6 +24,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
+use crate::utils::contains_ascii_ci;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
     FEATURE_PARAMS,
@@ -516,7 +517,7 @@ where
 
 /// Shared-execution dispatch with a watchdog ticket (staging incident
 /// 2026-11-17): a wire execution that outlives `execution_queue_timeout`
-/// degrades `/health/ready` exactly like an HTTP handler that overruns
+/// counts for `/health/ready` exactly like an HTTP handler that overruns
 /// `handler_timeout`. Without this, a wedged wire worker holds its
 /// admission permit invisibly while probes keep answering ready.
 async fn redwire_spawn_blocking_with_ticket<F, R>(
@@ -530,7 +531,7 @@ where
     R: Send + 'static,
 {
     let ticket = runtime.execution_watchdog().start();
-    // Deadline marker runs on its own task: it degrades readiness the moment
+    // Deadline marker runs on its own task: it reports the execution the moment
     // a *running* span overruns the deadline. Spans the worker spends
     // intentionally parked (QUEUE READ … WAIT on an empty queue) suspend the
     // deadline, which restarts when work resumes — a long-poll is idle by
@@ -862,17 +863,6 @@ fn record_prepared_latency_from_reply(
         ]);
         prepared_latency.insert(stmt_id, redwire_sql_is_latency_sensitive(prepare_sql));
     }
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
-        return false;
-    }
-    haystack.windows(needle_upper.len()).any(|w| {
-        w.iter()
-            .zip(needle_upper)
-            .all(|(a, b)| a.to_ascii_uppercase() == *b)
-    })
 }
 
 /// Returns true for commands that may intentionally park or run for long spans
@@ -3500,6 +3490,22 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
     })
 }
 
+/// Run a write command and reply when the configured commit policy is met.
+pub(super) fn reply_after_commit_policy(
+    runtime: &RedDBRuntime,
+    frame: &Frame,
+    write: impl FnOnce() -> Frame,
+) -> Frame {
+    let confirmed =
+        runtime.write_under_commit_policy(write, |reply| reply.kind != MessageKind::Error);
+    confirmed.unwrap_or_else(|error| {
+        build_error_frame_lossy(
+            frame.correlation_id,
+            &crate::api::client_facing_message(&error),
+        )
+    })
+}
+
 fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_typed_insert(&frame.payload) {
         Ok(request) => request,
@@ -3582,6 +3588,10 @@ where
 }
 
 fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    reply_after_commit_policy(runtime, frame, || insert_dispatch(runtime, frame))
+}
+
+fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_insert_dispatch_payload(&frame.payload) {
         Ok(request) => request,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -3646,7 +3656,11 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
 
         if crate::rpc_stdio::should_bulk_insert_graph(runtime, collection, &objects) {
-            return match crate::rpc_stdio::bulk_insert_graph(runtime, collection, &objects) {
+            let inserted = match runtime.check_direct_write() {
+                Ok(()) => crate::rpc_stdio::bulk_insert_graph(runtime, collection, &objects),
+                Err(error) => Err(error),
+            };
+            return match inserted {
                 Ok(body) => {
                     let payload = body.to_string_compact().into_bytes();
                     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
@@ -3659,7 +3673,7 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         let mut ids = Vec::with_capacity(objects.len());
         for row in objects {
             let sql = insert_sql_returning_rid(collection, row.iter());
-            match runtime.execute_query(&sql) {
+            match runtime.execute_client_query(&sql) {
                 Ok(qr) => {
                     affected += qr.affected_rows;
                     if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
@@ -3691,7 +3705,7 @@ fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
     };
     let sql = insert_sql_returning_rid(collection, row.iter());
-    match runtime.execute_query(&sql) {
+    match runtime.execute_client_query(&sql) {
         Ok(qr) => {
             let body = crate::rpc_stdio::insert_result_to_json(&qr);
             let payload = body.to_string_compact().into_bytes();
@@ -3792,6 +3806,10 @@ fn run_get(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 /// Bridges to `DELETE FROM <coll> WHERE rid = <id>`.
 /// Reply: DeleteOk frame with `{ affected }`.
 fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    reply_after_commit_policy(runtime, frame, || delete(runtime, frame))
+}
+
+fn delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_delete_payload(&frame.payload) {
         Ok(request) => request,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -3805,7 +3823,7 @@ fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         return build_dispatch_reply_frame(frame.correlation_id, MessageKind::DeleteOk, payload);
     };
     let sql = format!("DELETE FROM {collection} WHERE rid = {rid}");
-    match runtime.execute_query(&sql) {
+    match runtime.execute_client_query(&sql) {
         Ok(qr) => {
             let payload = encode_delete_ok_payload(qr.affected_rows);
             build_dispatch_reply_frame(frame.correlation_id, MessageKind::DeleteOk, payload)

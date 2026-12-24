@@ -1,6 +1,6 @@
 # RedDB Browser playground
 
-[Open the deployed example](https://reddb-io.github.io/reddb/browser/).
+The standalone SDK demo runs locally. On the [documentation site](https://docs.reddb.io/lab/#sql-editor), run examples in the article, edit SQL and manage files in the Developer Console, and inspect results in the right drawer.
 
 This Svelte 5/TypeScript/Vite application bundles the workspace build of
 `@reddb-io/browser`, including its Worker and both WASM engines.

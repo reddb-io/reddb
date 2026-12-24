@@ -12,7 +12,15 @@ pub(super) struct MvccMaintenance {
     after_collection: Option<String>,
     retry_after: Option<Instant>,
     last_warning: Option<Instant>,
+    /// A collection whose reclaim used up its share of the next checkpoint.
+    waiting: Option<String>,
+    next_checkpoint: Option<Instant>,
 }
+
+/// The shortest time between two checkpoints taken for reclaim alone. After a
+/// long one it is ten times what that took, so they hold back statements for
+/// a small part of the time at most.
+const RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 
 impl RedDBRuntime {
     /// Foreground pressure and the periodic worker share one paced cursor.
@@ -21,7 +29,8 @@ impl RedDBRuntime {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return false;
         };
-        self.reclaim_history_tick_count(&mut state).is_some()
+        self.reclaim_history_tick_count(&mut state, usize::MAX)
+            .is_some()
     }
 
     /// Background maintenance burst: advances past clean collections and drains
@@ -29,23 +38,50 @@ impl RedDBRuntime {
     /// tables in Cluster/Serverless/Embedded deployments) within a strict
     /// wall-clock and tick cap while honoring `maintenance_allowance` so
     /// checkpoints remain sparse deltas (B-33).
+    ///
+    /// Each tick holds the publication fence once, for about two
+    /// milliseconds. Several in a row held a statement for all of them; the
+    /// pause lets it through after one (B-516).
+    ///
+    /// On a busy machine it does little, but goes on: a server busy with its
+    /// own updates stayed busy, reclaimed nothing and only got slower.
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
-        const MAX_PRODUCTIVE_TICKS: usize = 8;
+        const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
-        const MAX_BURST_WALL: Duration = Duration::from_millis(15);
+        const MAX_BURST_WALL: Duration = Duration::from_millis(150);
+        const PAUSE: Duration = Duration::from_millis(10);
+        // A tick shorter than this found next to nothing to read or remove.
+        const PAUSE_AFTER: Duration = Duration::from_millis(1);
+        const BUSY_TICKS: usize = 4;
+        const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
-        let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
-            return 0;
+        let busy = self.hardware_governor().should_shed_background();
+        let (ticks_max, pause) = if busy {
+            (BUSY_TICKS, BUSY_PAUSE)
+        } else {
+            (MAX_PRODUCTIVE_TICKS, PAUSE)
         };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
         let mut empty_scans = 0usize;
-        while let Some(reclaimed) = self.reclaim_history_tick_count(&mut state) {
+        loop {
+            let tick_started = Instant::now();
+            // Not held during the pause: statements under memory pressure
+            // share the cursor.
+            let Some(reclaimed) = self
+                .inner
+                .mvcc_maintenance
+                .try_lock()
+                .and_then(|mut state| self.reclaim_history_tick_count(&mut state, 1))
+            else {
+                break;
+            };
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
-            if reclaimed > 0 {
+            let worked = tick_started.elapsed() >= PAUSE_AFTER || (busy && reclaimed > 0);
+            if reclaimed > 0 || (busy && worked) {
                 productive_ticks += 1;
-                if productive_ticks >= MAX_PRODUCTIVE_TICKS {
+                if productive_ticks >= ticks_max {
                     break;
                 }
             } else {
@@ -54,16 +90,69 @@ impl RedDBRuntime {
                     break;
                 }
             }
-            if started.elapsed() >= MAX_BURST_WALL
-                || self.hardware_governor().should_shed_background()
+            if (!busy && started.elapsed() >= MAX_BURST_WALL)
+                || self.hardware_governor().should_shed_background() != busy
             {
                 break;
+            }
+            if worked {
+                std::thread::sleep(pause);
             }
         }
         total_reclaimed
     }
 
-    fn reclaim_history_tick_count(&self, state: &mut MvccMaintenance) -> Option<usize> {
+    /// Takes the checkpoint that reclaim of a large table waits for.
+    ///
+    /// Statements ask for one once they changed enough rows. A table that got
+    /// few or no statements after a burst of updates never did, and kept the
+    /// old versions of the burst (B-516).
+    pub(super) fn checkpoint_for_waiting_reclaim(&self) {
+        let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
+            return;
+        };
+        let Some(collection) = state.waiting.as_deref() else {
+            return;
+        };
+        let db = self.db();
+        if state.next_checkpoint.is_some_and(|at| Instant::now() < at)
+            || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
+            || db.options().auto_checkpoint_pages == 0
+            || !self.reader_deferral_available()
+        {
+            return;
+        }
+        // The members of a cluster take turns: see `checkpoint_cluster_delta`.
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return;
+        }
+        // A checkpoint came meanwhile, and reclaim goes on without this one.
+        if db.store().maintenance_allowance_up_to(collection, 1) > 0 {
+            state.waiting = None;
+            return;
+        }
+        // A reader of the table, or a checkpoint for its statements, is in the
+        // way: ask again at the next tick.
+        let Some(mut handoff) = db.store().claim_delta_for_maintenance(collection) else {
+            return;
+        };
+        state.waiting = None;
+        drop(state);
+        let started = Instant::now();
+        let result = self.checkpoint_for_volume_delta(|| {
+            handoff.mark_completed();
+            drop(handoff);
+        });
+        let took = started.elapsed();
+        if let Err(error) = result {
+            tracing::warn!(target: "reddb::checkpoint", %error, "checkpoint for reclaim failed");
+        }
+        self.inner.mvcc_maintenance.lock().next_checkpoint =
+            Some(Instant::now() + RECLAIM_CHECKPOINT_EVERY.max(took * 10));
+    }
+
+    fn may_reclaim_history(&self) -> bool {
         let db = self.db();
         let options = db.options();
         // PrimaryReplica needs a distributed replica low-water mark before
@@ -71,16 +160,52 @@ impl RedDBRuntime {
         // and Cluster nodes replicate materialized logical changes and pin
         // live backfill/query snapshots in `SnapshotManager`, so local
         // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
-        if options.read_only
-            || !options.background_work
-            || !matches!(
+        !options.read_only
+            && options.background_work
+            && matches!(
                 options.storage_profile.deploy_profile,
                 DeployProfile::Embedded | DeployProfile::Serverless | DeployProfile::Cluster
             )
-            || self.replication_role() != crate::replication::ReplicationRole::Standalone
-            || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
-            || !self.config_bool("runtime.mvcc.autovacuum.enabled", true)
-        {
+            && self.replication_role() == crate::replication::ReplicationRole::Standalone
+            && self.inner.lifecycle.phase() == super::lifecycle::Phase::Ready
+            && self.config_bool("runtime.mvcc.autovacuum.enabled", true)
+    }
+
+    /// Removes dead versions from the rows the next checkpoint writes. Called
+    /// before it by the background worker, with no lock held.
+    pub(super) fn remove_dead_versions_before_checkpoint(&self, collection: &str) {
+        if !self.may_reclaim_history() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let started = Instant::now();
+        match store.remove_dead_versions_before_checkpoint(
+            collection,
+            &self.snapshot_manager(),
+            |collection| {
+                self.mvcc_vacuum_cutoff_xid_for(collection)
+                    .map_err(|error| StoreError::Serialization(error.to_string()))
+            },
+        ) {
+            Ok(removed) => tracing::debug!(
+                collection,
+                removed,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "dead versions removed before the checkpoint"
+            ),
+            // The checkpoint writes them with the mark of their end instead.
+            Err(error) => {
+                tracing::warn!(%error, collection, "dead versions stay for a later checkpoint");
+            }
+        }
+    }
+
+    fn reclaim_history_tick_count(
+        &self,
+        state: &mut MvccMaintenance,
+        slices_max: usize,
+    ) -> Option<usize> {
+        if !self.may_reclaim_history() {
             state.current = None;
             return None;
         }
@@ -134,6 +259,7 @@ impl RedDBRuntime {
             },
             scan_budget,
             reclaim_budget,
+            slices_max,
         );
         match result {
             Ok(reclaimed) => {
@@ -143,6 +269,9 @@ impl RedDBRuntime {
                         "paced MVCC history reclamation");
                 }
                 if cursor.finished() {
+                    if cursor.waits_for_checkpoint() {
+                        state.waiting = Some(cursor.collection.clone());
+                    }
                     state.after_collection = Some(cursor.collection.clone());
                     state.current = None;
                 }
@@ -270,6 +399,316 @@ mod tests {
         );
     }
 
+    /// A checkpoint wrote the version an `UPDATE` replaced with the mark of its
+    /// end, and a later one rewrote the same pages to remove it.
+    #[test]
+    fn a_checkpoint_writes_no_version_that_no_read_can_reach() {
+        use std::sync::atomic::AtomicBool;
+        // More than the size from which a table is saved row by row.
+        const ROWS: usize = 40_000;
+        const UPDATED: usize = 1_000;
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("versions.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+        // Only this test removes versions and saves.
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE versions (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(1_000) {
+            let values = (start..start + 1_000)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO versions (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        let store = runtime.db().store();
+        let manager = store.get_collection("versions").unwrap();
+        let update = || {
+            for id in 0..UPDATED {
+                runtime
+                    .execute_query(&format!("UPDATE versions SET n = n + 1 WHERE id = {id}"))
+                    .unwrap();
+            }
+        };
+        let save = || {
+            let handoff = store
+                .claim_volume_delta_handoff_for_test("versions")
+                .expect("no other checkpoint runs");
+            runtime.execute_off_lock_volume_delta(vec![handoff], &AtomicBool::new(false));
+        };
+
+        // A transaction that began before the updates still reads what they
+        // replaced, so nothing may go.
+        let reader = runtime.snapshot_manager().begin();
+        update();
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+        runtime.snapshot_manager().commit(reader);
+
+        // The next updates replace the versions of the first ones. All of
+        // those go with this checkpoint; what it saved before stays for the
+        // ordinary reclaim.
+        update();
+        assert_eq!(manager.count(), ROWS + 2 * UPDATED);
+        save();
+        assert_eq!(manager.count(), ROWS + UPDATED);
+
+        drop((manager, store));
+        drop(runtime);
+        let reopened = RedDBRuntime::with_options(options).unwrap();
+        let answer = reopened
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM versions")
+            .unwrap();
+        let shown = |name: &str| answer.result.records[0].get(name).unwrap().display_string();
+        assert_eq!(shown("c"), ROWS.to_string());
+        assert_eq!(shown("s").parse::<f64>().unwrap(), 2.0 * UPDATED as f64);
+    }
+
+    /// Reclaim stopped for as long as the machine was busy. A server busy with
+    /// its own updates kept every old version (B-516).
+    #[test]
+    fn reclaim_goes_on_while_the_machine_stays_busy() {
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 2_000;
+        const PER_STATEMENT: usize = 500;
+        const STATEMENTS: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        // With its background worker, which is what stopped.
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("busy.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.hardware_governor().stay_busy_for_test();
+        runtime
+            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        for start in (0..ROWS).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO busy (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        let store = runtime.db().store();
+        let manager = store.get_collection("busy").unwrap();
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % ROWS;
+            runtime
+                .execute_query(&format!(
+                    "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + PER_STATEMENT
+                ))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while manager.count() - ROWS > PER_STATEMENT {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} old versions left after {} updates",
+                    manager.count() - ROWS,
+                    (statement + 1) * PER_STATEMENT
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(runtime.hardware_governor().should_shed_background());
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM busy")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), ROWS.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (STATEMENTS * PER_STATEMENT).to_string()
+        );
+    }
+
+    /// Reclaim took a fixed share of each checkpoint. Statements that changed
+    /// more rows than that between two checkpoints left old versions behind
+    /// for good, and every scan of the table read them (B-516).
+    #[test]
+    fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        const PER_STATEMENT: usize = 2_500;
+        const STATEMENTS: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("steady.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 7_232;
+        for start in (0..rows).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO steady (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("steady").unwrap();
+        assert_eq!(manager.count(), rows);
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % rows;
+            runtime
+                .execute_query(&format!(
+                    "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + PER_STATEMENT
+                ))
+                .unwrap();
+            // What the periodic worker does between two statements.
+            let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
+            for _ in 0..10_000 {
+                store
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &runtime.snapshot_manager(),
+                        runtime.mvcc_vacuum_cutoff_xid(),
+                        4096,
+                        1024,
+                    )
+                    .unwrap();
+                if cursor.finished() {
+                    break;
+                }
+            }
+            assert!(cursor.finished(), "the pass over the table did not end");
+        }
+        let left = manager.count() - rows;
+        assert!(
+            left <= 2 * PER_STATEMENT,
+            "{left} old versions left after {} updates",
+            STATEMENTS * PER_STATEMENT
+        );
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("steady:"))
+            .collect();
+        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (STATEMENTS * PER_STATEMENT).to_string()
+        );
+    }
+
+    /// Reclaim of a large table waits for a checkpoint once it used up its
+    /// share. Without statements none came, and the old versions of a burst of
+    /// updates stayed (B-516).
+    #[test]
+    fn reclaim_after_a_burst_of_updates_takes_the_checkpoints_it_waits_for() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+            MAINTENANCE_ROWS_PER_CHECKPOINT,
+        };
+        const UPDATED: usize = 3 * MAINTENANCE_ROWS_PER_CHECKPOINT;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("burst.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE burst (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_232;
+        for start in (0..rows).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO burst (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        for from in (0..UPDATED).step_by(1_024) {
+            runtime
+                .execute_query(&format!(
+                    "UPDATE burst SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + 1_024
+                ))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("burst").unwrap();
+        assert_eq!(manager.count(), rows + UPDATED);
+        // The periodic worker from here on, and no statement.
+        let mut checkpoints = 0;
+        while manager.count() > rows {
+            assert!(
+                checkpoints <= 8,
+                "{} old versions left after {checkpoints} checkpoints",
+                manager.count() - rows
+            );
+            for _ in 0..1_000 {
+                runtime.try_reclaim_history_tick();
+                if manager.count() == rows
+                    || runtime.inner.mvcc_maintenance.lock().waiting.is_some()
+                {
+                    break;
+                }
+            }
+            runtime.inner.mvcc_maintenance.lock().next_checkpoint = None;
+            store.expire_heavy_sorted_cooldown_for_test();
+            runtime.checkpoint_for_waiting_reclaim();
+            checkpoints += 1;
+            let mut state = runtime.inner.mvcc_maintenance.lock();
+            if state.next_checkpoint.is_some() {
+                // One was taken. The next has to wait, whoever asks for it.
+                state.waiting = Some("burst".into());
+                drop(state);
+                runtime.checkpoint_for_waiting_reclaim();
+                let mut state = runtime.inner.mvcc_maintenance.lock();
+                assert!(state.waiting.take().is_some(), "two checkpoints in a row");
+            }
+        }
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("burst:"))
+            .collect();
+        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM burst")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            UPDATED.to_string()
+        );
+    }
+
     /// A load passes the rows a delta takes long before a checkpoint is due
     /// by time or memory, and that checkpoint then copied the whole table with
     /// every writer waiting.
@@ -323,6 +762,192 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string(),
             total.to_string()
         );
+    }
+
+    /// Only table rows had a proof in the log, so every checkpoint copied a
+    /// collection of vectors, nodes or edges again, whatever its size (B-772).
+    /// Points still are: only a whole copy packs them into blocks.
+    #[test]
+    fn a_checkpoint_writes_only_the_changed_vectors_nodes_and_edges() {
+        use crate::storage::unified::store::take_republished_collections;
+        // More than the rows below which a checkpoint always copies.
+        const BATCH: usize = 700;
+        const FIRST: usize = 3 * BATCH;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("kinds.rdb");
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let mut runtime = open();
+        let run = |runtime: &RedDBRuntime, sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(120)]))
+        };
+        for sql in [
+            "CREATE VECTOR points DIM 4 METRIC cosine",
+            "CREATE COLLECTION quick KIND vector.turbo DIM 4",
+            "CREATE GRAPH people",
+            "CREATE GRAPH roads",
+            "CREATE TIMESERIES samples",
+        ] {
+            run(&runtime, sql);
+        }
+        // Reuse the same endpoints across checkpoints and restarts without
+        // depending on the in-memory graph label index.
+        let town = |name: &str| {
+            let inserted = run(
+                &runtime,
+                &format!(
+                    "INSERT INTO roads NODE (label, name) VALUES ('town-{name}', '{name}') RETURNING rid"
+                ),
+            );
+            inserted.result.records[0]
+                .get("rid")
+                .unwrap()
+                .display_string()
+        };
+        let (from_rid, to_rid) = (town("a"), town("b"));
+        assert_ne!(from_rid, to_rid);
+        let vector = |id: usize| format!("([{},{},1,0.5],'v-{id}')", id % 97 + 1, id % 89 + 1);
+        let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
+            let values =
+                |one: &dyn Fn(usize) -> String| (from..to).map(one).collect::<Vec<_>>().join(",");
+            for name in ["points", "quick"] {
+                let values = values(&vector);
+                let sql = format!("INSERT INTO {name} VECTOR (dense, content) VALUES {values}");
+                run(runtime, &sql);
+            }
+            let nodes = values(&|id| format!("('n-{id}', {id})"));
+            run(
+                runtime,
+                &format!("INSERT INTO people NODE (label, n) VALUES {nodes}"),
+            );
+            let edges = values(&|id| format!("('e-{id}', {from_rid}, {to_rid}, 1.0)"));
+            run(
+                runtime,
+                &format!("INSERT INTO roads EDGE (label, from_rid, to_rid, weight) VALUES {edges}"),
+            );
+            let points = values(&|id| format!("('idle', {id}, {})", 1_000 + id));
+            run(
+                runtime,
+                &format!("INSERT INTO samples (metric, value, timestamp) VALUES {points}"),
+            );
+        };
+        let count = |runtime: &RedDBRuntime, sql: &str| {
+            run(runtime, sql).result.records[0]
+                .get("n")
+                .unwrap()
+                .display_string()
+        };
+        let copied = || -> Vec<String> {
+            take_republished_collections()
+                .into_iter()
+                .filter(|entry| {
+                    ["points:", "quick:", "people:", "roads:", "samples:"]
+                        .iter()
+                        .any(|name| entry.starts_with(name))
+                })
+                .map(|entry| entry.split(':').next().unwrap().to_string())
+                .collect()
+        };
+        let check = |runtime: &RedDBRuntime, total: usize, when: &str| {
+            // One vector, one node and one edge of the first load are deleted.
+            for (name, extra) in [("points", 0), ("quick", 0), ("people", 0), ("roads", 2)] {
+                assert_eq!(
+                    count(runtime, &format!("SELECT COUNT(*) AS n FROM {name}")),
+                    (total - 1 + extra).to_string(),
+                    "{name} {when}"
+                );
+            }
+            assert_eq!(
+                count(runtime, "SELECT COUNT(*) AS n FROM samples"),
+                total.to_string(),
+                "samples {when}"
+            );
+            assert_eq!(
+                count(
+                    runtime,
+                    "SELECT COUNT(*) AS n FROM samples WHERE value >= 100 AND value < 200"
+                ),
+                "100",
+                "values of samples {when}"
+            );
+            assert_eq!(
+                count(runtime, "SELECT COUNT(*) AS n FROM people WHERE n = 777777"),
+                "1",
+                "the changed node {when}"
+            );
+            for name in ["points", "quick"] {
+                let missing = (0..total)
+                    .filter(|id| {
+                        *id != 5
+                            && (*id < 20 || *id + 20 > total)
+                            && count(
+                                runtime,
+                                &format!(
+                                    "SELECT COUNT(*) AS n FROM {name} WHERE content = 'v-{id}'"
+                                ),
+                            ) != "1"
+                    })
+                    .collect::<Vec<_>>();
+                assert!(missing.is_empty(), "{name} {when}: {missing:?}");
+            }
+        };
+        // A statement holds a limited number of words.
+        let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
+            for start in (from..to).step_by(BATCH / 7) {
+                load(runtime, start, start + BATCH / 7);
+            }
+        };
+        load(&runtime, 0, FIRST);
+        runtime.checkpoint().unwrap();
+        copied();
+
+        let mut total = FIRST;
+        for round in 0..3 {
+            load(&runtime, total, total + BATCH);
+            total += BATCH;
+            if round == 0 {
+                run(&runtime, "DELETE FROM points WHERE content = 'v-5'");
+                run(&runtime, "DELETE FROM quick WHERE content = 'v-5'");
+                run(&runtime, "DELETE FROM people WHERE label = 'n-5'");
+                run(&runtime, "DELETE FROM roads WHERE label = 'e-5'");
+                run(
+                    &runtime,
+                    "UPDATE people NODES SET n = 777777 WHERE label = 'n-6'",
+                );
+            }
+            runtime.checkpoint().unwrap();
+            let copied = copied();
+            assert_eq!(copied, ["samples"], "round {round}");
+            check(&runtime, total, "before a restart");
+        }
+        drop(runtime);
+        runtime = open();
+        check(&runtime, total, "after a restart");
+        // A rollback leaves nothing behind in the next checkpoint.
+        run(&runtime, "BEGIN");
+        run(
+            &runtime,
+            "INSERT INTO points VECTOR (dense, content) VALUES ([1,0,0,0], 'undone')",
+        );
+        run(&runtime, "ROLLBACK");
+        load(&runtime, total, total + BATCH);
+        total += BATCH;
+        copied();
+        runtime.checkpoint().unwrap();
+        let copied = copied();
+        assert_eq!(copied, ["samples"], "after a restart");
+        drop(runtime);
+        check(&open(), total, "after the second restart");
     }
 
     /// A checkpoint is due by volume at half a delta so that a statement of a

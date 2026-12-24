@@ -40,11 +40,14 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             let b = resolve_scalar_arg(args, 1, source)?;
             Some(arith_binop(func_name, a, b))
         }
-        "CONCAT" => {
+        "||" | "CONCAT" => {
             let mut out = String::new();
             for idx in 0..args.len() {
                 let value = resolve_scalar_arg(args, idx, source)?;
                 if matches!(value, Value::Null) {
+                    if func_name == "||" {
+                        return Some(Value::Null);
+                    }
                     continue;
                 }
                 out.push_str(&value.plain_text());

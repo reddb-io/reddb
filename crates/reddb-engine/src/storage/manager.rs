@@ -839,6 +839,8 @@ pub struct SegmentManager {
     visibility_map: VisibilityMap,
     uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
+    /// Another number each time the collection is opened.
+    opening: u64,
     /// Disk-backed published collection view (reader-sharded to eliminate
     /// cross-core MESI cache-line bouncing on concurrent published point reads,
     /// `M-14`).
@@ -864,6 +866,7 @@ impl SegmentManager {
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
+            opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
@@ -2201,37 +2204,41 @@ impl SegmentManager {
         None
     }
 
-    /// Resolve a physical graph node reference without cloning historical payloads.
+    /// Resolve a physical graph node reference without cloning historical payloads:
+    /// the logical node, and the transaction that wrote this version of it.
     /// This deliberately ignores MVCC: callers must authorize the visible logical
-    /// node separately. The callback bounds every segment probe, including misses.
+    /// node separately. The callback bounds every segment probe, including misses,
+    /// and the read of a node that a checkpoint left only on disk.
     #[doc(hidden)]
     pub fn graph_node_logical_id(
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Option<EntityId> {
+    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
+        let identity = |entity: &UnifiedEntity| {
+            matches!(entity.kind, EntityKind::GraphNode(_))
+                .then(|| (entity.logical_id(), entity.xmin))
+        };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = growing_arc.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
+        for segment in self.sealed.read().iter() {
             if !before_segment() {
-                return None;
+                return Ok(None);
             }
-            let segment = segment.read();
-            if let Some(entity) = segment.get(id) {
-                return matches!(entity.kind, EntityKind::GraphNode(_))
-                    .then(|| entity.logical_id());
+            if let Some(entity) = segment.read().get(id) {
+                return Ok(identity(entity));
             }
         }
-        None
+        if !self.has_backing() || !before_segment() {
+            return Ok(None);
+        }
+        Ok(self.try_get(id, usize::MAX)?.as_ref().and_then(identity))
     }
 
     /// Pin the source inventory across sealing/consolidation. Consumers hydrate
@@ -3537,6 +3544,7 @@ impl SegmentManager {
         (check.segments == self.checkpoint_revisions()).then_some(check.signature)
     }
 
+    /// Older servers call this when linked against a newer 1.x engine.
     /// Reuse the derived metadata fingerprint only while its rows and stats match.
     #[doc(hidden)]
     pub fn cached_physical_root(&self, seed: u64, compute: impl FnOnce() -> u64) -> u64 {
@@ -3554,6 +3562,14 @@ impl SegmentManager {
             root,
         });
         root
+    }
+
+    /// Changes with every change of the rows in memory, without reading them.
+    /// The revisions start again when the collection is opened, so the number
+    /// of the opening is part of it.
+    #[doc(hidden)]
+    pub fn content_revision(&self) -> (u64, Vec<(u64, u64)>) {
+        (self.opening, self.checkpoint_revisions())
     }
 
     /// Visit rows in the same stable ID order as sorting `query_all`, without
@@ -4302,6 +4318,20 @@ impl SegmentManager {
             |segment| segment.may_contain_graph_kind(kind),
             before_segment,
             |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
+        );
+    }
+
+    /// Visit every resident entity of the segments that may hold a graph
+    /// record, whatever its visibility. A collection without any costs one
+    /// check per segment.
+    pub(super) fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_in_segments(
+            |segment| {
+                segment.may_contain_graph_kind(GraphEntityKind::Node)
+                    || segment.may_contain_graph_kind(GraphEntityKind::Edge)
+            },
+            || true,
+            callback,
         );
     }
 
@@ -5182,6 +5212,23 @@ mod tests {
     use crate::storage::entity::{EntityData, EntityKind, RowData};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use reddb_types::Value;
+
+    #[test]
+    fn legacy_physical_root_cache_checks_seed_and_row_revision() {
+        let manager = SegmentManager::new("events");
+        assert_eq!(manager.cached_physical_root(1, || 10), 10);
+        assert_eq!(manager.cached_physical_root(1, || 11), 10);
+        assert_eq!(manager.cached_physical_root(2, || 20), 20);
+        manager
+            .insert(UnifiedEntity::table_row(
+                EntityId::new(1),
+                "events",
+                1,
+                vec![],
+            ))
+            .unwrap();
+        assert_eq!(manager.cached_physical_root(2, || 30), 30);
+    }
 
     #[test]
     fn resident_count_visits_only_the_segment_with_an_aborted_writer() {

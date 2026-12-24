@@ -340,6 +340,31 @@ impl RedDBRuntime {
             .map(|outcome| outcome.columnar_chunks_sealed)
     }
 
+    /// Earlier versions kept a hypertable in the metadata after `DROP TABLE`.
+    /// Forget it when the name is free, or when `CREATE TABLE` made a new table
+    /// with it: only that statement saves a table definition before the first
+    /// `ALTER TABLE`. The rows of the new table stay. In every other case the
+    /// hypertable stays too.
+    pub(super) fn forget_dropped_hypertables(&self) {
+        let db = self.db();
+        let hypertables = db.hypertables();
+        for name in hypertables.names() {
+            let dropped = match db.collection_contract_arc(&name) {
+                None => db.store().get_collection(&name).is_none(),
+                Some(contract) => {
+                    contract.origin == crate::physical::ContractOrigin::Explicit
+                        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+                        && contract.table_def.is_some()
+                        && contract.version == 1
+                        && contract.updated_at_unix_ms == contract.created_at_unix_ms
+                }
+            };
+            if dropped {
+                hypertables.unregister(&name);
+            }
+        }
+    }
+
     pub(crate) fn seal_hypertable_chunks_for_checkpoint(
         &self,
         max_chunks: usize,
@@ -5104,7 +5129,11 @@ mod hydration_tests {
         );
 
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            // The clean-up of the row deleted below can meet one of the reads.
+            // It then leaves that row in memory, and the read can't learn the
+            // limits of the block.
+            rt.stop_background_tasks_for_test();
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable result cache");
             rt.execute_query("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'")

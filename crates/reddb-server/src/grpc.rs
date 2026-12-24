@@ -55,6 +55,10 @@ use tonic::{Request, Response, Status};
 // `crate::grpc::proto::…` imports keep resolving.
 pub use reddb_grpc_proto as proto;
 
+/// The CLI asks only whether this listener can process a request. Ordinary
+/// Health and Ready calls still report the state of the database.
+pub(crate) const HEALTH_PROBE: &str = "x-reddb-health-probe";
+
 use proto::red_db_server::{RedDb, RedDbServer};
 use proto::{
     ask_stream_event, AskAnswerToken, AskReply, AskRequest, AskSources, AskStreamEvent,
@@ -316,9 +320,26 @@ impl RedDBGrpcServer {
         &self,
         listener: std::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.serve_on_with(listener, Vec::new()).await
+    }
+
+    /// Serve the connections in `kept` too. They were accepted earlier.
+    pub(crate) async fn serve_on_with(
+        &self,
+        listener: std::net::TcpListener,
+        kept: Vec<std::net::TcpStream>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio_stream::StreamExt;
+
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        self.serve_incoming(TcpListenerStream::new(listener)).await
+        let kept: Vec<_> = kept
+            .into_iter()
+            .filter_map(|stream| tokio::net::TcpStream::from_std(stream).ok())
+            .map(Ok)
+            .collect();
+        self.serve_incoming(tokio_stream::iter(kept).chain(TcpListenerStream::new(listener)))
+            .await
     }
 
     /// Serve the already-classified sockets delivered by the shared port.
@@ -1254,6 +1275,45 @@ mod grpc_query_value_tests {
             .await
             .expect("complete batch");
         assert_eq!(rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn grpc_patch_entity_waits_for_the_commit_policy() {
+        if crate::ran_with_test_env(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_options(
+            crate::api::RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        for sql in [
+            "CREATE TABLE patched (id INTEGER, name TEXT)",
+            "INSERT INTO patched (id, name) VALUES (1, 'old')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let page = runtime.scan_collection("patched", None, 1).expect("scan");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let error = RedDb::patch_entity(
+            &service,
+            Request::new(UpdateEntityRequest {
+                collection: "patched".to_string(),
+                id: page.items[0].id.raw(),
+                payload_json: r#"{"fields":{"name":"new"}}"#.to_string(),
+            }),
+        )
+        .await
+        .expect_err("no replica confirms");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
+        let rows = runtime
+            .execute_query("SELECT id FROM patched WHERE name = 'new'")
+            .expect("rows");
+        assert_eq!(rows.result.records.len(), 1, "the change is stored");
     }
 
     #[tokio::test]

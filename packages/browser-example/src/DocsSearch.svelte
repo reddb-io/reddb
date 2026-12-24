@@ -16,7 +16,7 @@
     { id: 'guide/collection-models/', label: 'Collection models' },
     { id: 'guide/queues/', label: 'Queues' },
     { id: 'reference/', label: 'Queries', keywords: ['SQL', 'RQL'] },
-    { id: 'browser/', label: 'Browser playground', keywords: ['SQL editor'] },
+    { id: 'lab/#sql-editor', label: 'Open SQL editor', keywords: ['playground', 'local database', 'developer console'] },
     { id: 'lab/rest/', label: 'Local REST API' },
     { id: 'lab/route-selection/', label: 'Explore route selection' },
   ]
@@ -37,6 +37,8 @@
   }
 
   function navigate({ id }: CommandPaletteCommand) {
+    // Keep the current article and its open database when the reader is mounted.
+    if (id === 'lab/#sql-editor' && !document.dispatchEvent(new Event('reddb:edit-sql', { cancelable: true }))) return
     const destination = new URL(id, root)
     if (destination.href.startsWith(root.href)) location.assign(destination)
   }

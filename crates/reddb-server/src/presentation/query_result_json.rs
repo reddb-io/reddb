@@ -958,6 +958,10 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
             if result.statement == "join" {
                 return "multi";
             }
+            // Only a read has a table source. The text of a write can be long.
+            if matches!(result.statement_type, "insert" | "update" | "delete") {
+                return query_mode_capability(result.mode);
+            }
             if query_may_be_universal_or_join(&result.query) && is_any_table_query(&result.query) {
                 "multi"
             } else {
@@ -978,7 +982,7 @@ fn query_may_be_universal_or_join(query: &str) -> bool {
         return false;
     }
     // Any Join query contains ASCII case-insensitive `JOIN`.
-    if bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"join")) {
+    if crate::utils::contains_ascii_ci(bytes, b"join") {
         return true;
     }
     // Check tokens immediately following an ASCII case-insensitive `FROM`

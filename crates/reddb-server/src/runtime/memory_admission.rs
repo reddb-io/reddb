@@ -987,7 +987,10 @@ impl crate::RedDBRuntime {
         self.checkpoint_local_with(deferral, None)
     }
 
-    fn checkpoint_for_volume_delta(&self, on_cut_complete: impl FnOnce()) -> RedDBResult<()> {
+    pub(crate) fn checkpoint_for_volume_delta(
+        &self,
+        on_cut_complete: impl FnOnce(),
+    ) -> RedDBResult<()> {
         let deferral = if self.reader_deferral_available()
             && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
         {
@@ -1123,6 +1126,7 @@ impl crate::RedDBRuntime {
                     "checkpoints by write volume are close together"
                 );
             }
+            self.remove_dead_versions_before_checkpoint(&handoff.collection);
         }
         // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
         // as the paged snapshot commits and `vault_publication_lock` unlocks —

@@ -498,13 +498,10 @@ impl HypertableRegistry {
     /// backing collection separately — this is registry housekeeping
     /// only.
     pub fn unregister(&self, name: &str) -> Option<HypertableSpec> {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.projection_seals.remove(name);
-        guard.sql_projections.remove(name);
-        guard.specs.remove(name)
+        let spec = self.get(name);
+        // The chunks go too: the next hypertable with this name starts empty.
+        self.drop_hypertable(name);
+        spec
     }
 
     /// Route a write: returns the `ChunkId` the row belongs in,

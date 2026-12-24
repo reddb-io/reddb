@@ -75,6 +75,25 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
         self.assertIn('GITHUB_STEP_SUMMARY', docs)
         self.assertNotIn('sleep', docs)
 
+    def test_native_promotion_skips_compilation_but_keeps_smoke_and_upload(self):
+        jobs = RELEASE['jobs']
+        self.assertIn('inputs.build_only', jobs['qualification']['if'])
+        self.assertIn('verify-native-sdk', jobs['qualification']['needs'])
+        for job, smoke in [('build', 'Smoke test'), ('build-static', 'Verify static linkage for distroless'),
+                           ('build-addon', 'Smoke-test Node addon')]:
+            steps = jobs[job]['steps']
+            restores = [s for s in steps if 'release_artifacts.py restore' in s.get('run', '')]
+            self.assertEqual(len(restores), 1)
+            self.assertEqual(restores[0]['if'], "needs.plan.outputs.archives != ''")
+            builds = [s for s in steps if 'cargo build' in s.get('run', '')]
+            self.assertTrue(builds)
+            for step in builds:
+                self.assertEqual(step['if'], "needs.plan.outputs.archives == ''")
+            check = next(s for s in steps if s.get('name') == smoke)
+            self.assertEqual(check.get('if'), 'matrix.smoke != false' if job == 'build' else None)
+            self.assertTrue(steps[-1]['uses'].startswith('actions/upload-artifact@'))
+            self.assertNotIn('if', steps[-1])
+
     def test_standard_native_arm_runner_is_accepted(self):
         workflow = {'on': {'workflow_dispatch': {}}, 'jobs': {'build': {'runs-on': 'ubuntu-24.04-arm'}}}
         self.assertEqual(self.check_workflow(workflow).returncode, 0)
@@ -194,6 +213,31 @@ process.stdout.write(JSON.stringify(results));
         self.assertEqual(modes['unpublishedImages'], [True, False])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
+
+    def test_a_tag_push_starts_and_shares_its_queue_with_a_manual_release(self):
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const {group, 'cancel-in-progress': cancel} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+function start(inputs, ref = 'refs/tags/v1.2.3') {
+  const run = expression => vm.runInNewContext(expression, {inputs, github: {ref}});
+  return {group: group.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => run(expression) ?? ''),
+          cancel: run(cancel.slice(3, -2))};
+}
+const manual = {channel: 'stable', version: '1.2.3', publish_cargo: true};
+const tag = start({});
+// GitHub ends the run before its first job unless this is a boolean.
+assert.equal(tag.cancel, false);
+// Two publishers of one tag run one after the other, and none stops the other.
+assert.deepEqual(start({...manual, preview_platforms: false, build_only: false}), tag);
+assert.notEqual(start({}, 'refs/tags/v1.2.4').group, tag.group);
+for (const flag of ['preview_platforms', 'build_only']) {
+  const check = start({...manual, preview_platforms: false, build_only: false, [flag]: true});
+  assert.equal(check.cancel, true);
+  assert.notEqual(check.group, tag.group);
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['concurrency']), text=True, check=True)
 
     def test_candidate_channels_are_manual_and_isolated(self):
         jobs = RELEASE['jobs']

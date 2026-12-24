@@ -29,7 +29,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
@@ -215,6 +215,28 @@ impl PartialEq for VectorCollectionGeneration {
 
 impl Eq for VectorCollectionGeneration {}
 
+impl VectorCollectionGeneration {
+    /// The rows changed since this state, in ID order. `None` when the
+    /// collection doesn't know them, for example after a checkpoint.
+    ///
+    /// `now` is a state of the same collection that was read earlier.
+    fn changed_rows(
+        &self,
+        now: &Self,
+        manager: &SegmentManager,
+        backing: impl Fn() -> Option<(u64, u64)>,
+    ) -> Option<Vec<EntityId>> {
+        let same_base =
+            self.source.ptr_eq(&now.source) && self.dim == now.dim && self.backing == now.backing;
+        if !same_base {
+            return None;
+        }
+        let changed = manager.checkpoint_mutations_since(&self.segment_revisions)?;
+        // A checkpoint in between would have moved changed rows to the base.
+        (backing() == self.backing).then_some(changed)
+    }
+}
+
 /// Immutable flat-arena `SQ8` quantized vector index (~4× smaller than raw `f32`).
 #[derive(Debug)]
 pub struct Sq8Index {
@@ -224,6 +246,8 @@ pub struct Sq8Index {
     codes: Vec<u8>,
     meta: Vec<Sq8Meta>,
     payload_bytes: usize,
+    /// A search is building the next copy.
+    replacing: AtomicBool,
 }
 
 /// Rows scored before a search drops the candidates that cannot be a result:
@@ -364,6 +388,7 @@ impl Sq8Builder {
             codes: self.codes,
             meta: self.meta,
             payload_bytes,
+            replacing: AtomicBool::new(false),
         })
     }
 }
@@ -405,6 +430,16 @@ impl Sq8Index {
     #[inline]
     pub fn payload_bytes(&self) -> usize {
         self.payload_bytes
+    }
+
+    /// Whether a search should compare `changed` rows one by one and use this
+    /// copy for the others, or build a new copy.
+    ///
+    /// One search builds the next copy. The others go on with this one, unless
+    /// too many rows have changed by then.
+    fn worth_using(&self, changed: usize) -> bool {
+        let few = (self.len() / 64).max(64);
+        changed <= few || (changed <= few * 8 && self.replacing.swap(true, AtomicOrdering::AcqRel))
     }
 
     #[inline]
@@ -883,27 +918,41 @@ impl VectorSq8Cache {
         self.vectors_count.store(vectors, AtomicOrdering::Relaxed);
     }
 
-    /// Look up a cached `Sq8Index` matching `generation`. Evicts any stale entry
-    /// for `collection` immediately if its generation changed.
-    pub fn get_if_fresh(
+    /// The cached copy of a collection and the rows changed since it was built,
+    /// in ID order. The copy is out of date for those rows: the search has to
+    /// read them itself. `None` when the search should build a new copy.
+    pub fn get_usable(
         &self,
         collection: &str,
         generation: &VectorCollectionGeneration,
-    ) -> Option<Arc<Sq8Index>> {
+        manager: &SegmentManager,
+        backing: impl Fn() -> Option<(u64, u64)>,
+    ) -> Option<(Arc<Sq8Index>, Vec<EntityId>)> {
         if !vector_sq8_enabled() {
             return None;
         }
+        let index = {
+            let mut guard = self.inner.lock();
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            let entry = guard.entries.get_mut(collection)?;
+            entry.last_used_tick = tick;
+            Arc::clone(&entry.index)
+        };
+        if index.generation() == generation {
+            return Some((index, Vec::new()));
+        }
+        let changed = index
+            .generation()
+            .changed_rows(generation, manager, backing);
+        if let Some(changed) = changed {
+            // Keep the copy also when this search builds the next one: other
+            // searches use it in the meantime.
+            return index.worth_using(changed.len()).then_some((index, changed));
+        }
         let mut guard = self.inner.lock();
-        if let Some(entry) = guard.entries.get(collection) {
-            if entry.index.generation() == generation {
-                let index = Arc::clone(&entry.index);
-                guard.clock = guard.clock.wrapping_add(1);
-                let tick = guard.clock;
-                if let Some(e) = guard.entries.get_mut(collection) {
-                    e.last_used_tick = tick;
-                }
-                return Some(index);
-            }
+        let same = |entry: &CacheEntry| Arc::ptr_eq(&entry.index, &index);
+        if guard.entries.get(collection).is_some_and(same) {
             guard.entries.remove(collection);
             self.recompute_counters_locked(&guard);
             VECTOR_SQ8_EVICTIONS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1253,6 +1302,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn b288_one_search_replaces_a_copy_with_many_changes() {
+        let generation = VectorCollectionGeneration {
+            source: Weak::new(),
+            dim: 1,
+            count: 6400,
+            backing: None,
+            segment_revisions: vec![(1, 6400)],
+        };
+        let row = [1.0f32];
+        let ids = (1..=6400).map(|id| (EntityId::new(id), row.as_slice()));
+        let copy = Sq8Index::build_from_iter(1, generation, 8 << 20, ids).expect("sq8 index");
+        assert!(copy.worth_using(100));
+        assert!(!copy.worth_using(101), "the first search makes a new copy");
+        assert!(copy.worth_using(101), "the others don't wait for it");
+        assert!(copy.worth_using(800));
+        assert!(
+            !copy.worth_using(801),
+            "too many rows to compare one by one"
+        );
     }
 
     #[test]

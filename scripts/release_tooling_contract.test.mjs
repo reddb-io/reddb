@@ -355,7 +355,7 @@ test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
 
   assert.match(buildJob, /cargo build --locked --release --target \$\{\{ matrix\.target \}\} -p reddb-io-ffi/);
   assert.match(buildJob, /name: Package shared embedded ABI[\s\S]*reddb_abi_version[\s\S]*reddb_open/);
-  assert.match(buildJob, /reddb-ffi-\$\{\{ matrix\.asset_name \}\}\*/);
+  assert.match(buildJob, /reddb-ffi-\$\{\{ matrix\.asset_name \}\}\.tar\.gz\*/);
   assert.match(workflow, /-name 'reddb-ffi-\*'/);
   assert.match(verifier, /NATIVE_SUFFIXES=\(\)/);
   assert.match(verifier, /reddb-ffi-\$\{suffix\}\.tar\.gz/);

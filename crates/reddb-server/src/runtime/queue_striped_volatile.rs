@@ -891,18 +891,18 @@ impl QueueVolatileRegistry {
         // Terminal NACK only plans retirement. The durable publisher removes
         // the lease after the source and destination commit together.
         let lease = st.leases.get(&msg_id).expect("checked");
-        let next_attempts = lease.attempts.saturating_add(1);
-        if next_attempts >= max_attempts {
+        // The claim has counted this delivery.
+        let attempts = lease.attempts;
+        if attempts >= max_attempts {
             return Some(VolatileNackResult::Exhausted {
                 message_id: msg_id,
                 group: lease.group.clone(),
-                attempts: next_attempts,
+                attempts,
             });
         }
         let lease = st.leases.remove(&msg_id).expect("checked");
         st.deadlines.remove(&(lease.lock_deadline_ns, msg_id));
-        st.attempts
-            .insert((lease.group.clone(), msg_id), next_attempts);
+        st.attempts.insert((lease.group.clone(), msg_id), attempts);
         if mark_delayed {
             pool.has_delayed.store(true, Ordering::Relaxed);
         }
@@ -913,7 +913,7 @@ impl QueueVolatileRegistry {
         Some(VolatileNackResult::Requeued {
             message_id: msg_id,
             group: lease.group,
-            attempts: next_attempts,
+            attempts,
         })
     }
 
@@ -1398,13 +1398,13 @@ mod tests {
         assert!(reg.resolve_delivery("q", &d11, 601).is_none());
         assert!(reg.resolve_delivery("q", &d11_v2, 601).is_some());
 
-        // NACK message 11 at max_attempts=3 -> attempts becomes 3 -> Exhausted!
-        let nack = reg.nack_delivery("q", &d11_v2, 3, 602, false).unwrap();
+        // Message 11 was delivered twice, so max_attempts=2 is used up.
+        let nack = reg.nack_delivery("q", &d11_v2, 2, 602, false).unwrap();
         assert!(matches!(
             nack,
             VolatileNackResult::Exhausted {
                 message_id: 11,
-                attempts: 3,
+                attempts: 2,
                 ..
             }
         ));

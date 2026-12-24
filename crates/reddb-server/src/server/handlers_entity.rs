@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
+use crate::application::entity_payload::{json_string_array_field, parse_kv_value};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
 
@@ -60,7 +61,7 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-        let input = match crate::application::entity_payload::parse_create_row_input(
+        let input = match crate::application::entity_payload::parse_client_row_input(
             collection.to_string(),
             &payload,
         ) {
@@ -73,7 +74,10 @@ impl RedDBServer {
             Err(err) => return json_error(403, err.to_string()),
         };
         crate::server::transport::run_use_case(
-            move || self.runtime.create_row_ctx(&ctx, input),
+            move || {
+                self.runtime.check_direct_write()?;
+                self.runtime.create_row_ctx(&ctx, input)
+            },
             crate::presentation::entity_json::created_entity_output_json,
         )
     }
@@ -96,7 +100,10 @@ impl RedDBServer {
             Err(err) => return json_error(403, err.to_string()),
         };
         crate::server::transport::run_use_case(
-            move || self.runtime.create_node_ctx(&ctx, input),
+            move || {
+                self.runtime.check_direct_write()?;
+                self.runtime.create_node_ctx(&ctx, input)
+            },
             crate::presentation::entity_json::created_entity_output_json,
         )
     }
@@ -190,16 +197,25 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-        let Some(items) = payload.get("items").and_then(JsonValue::as_array) else {
-            return json_error(400, "JSON body must contain an array field named 'items'");
+        // The client libraries send `rows` and need the IDs of the new rows.
+        let (name, wants_ids) = match payload.get("items") {
+            Some(_) => ("items", false),
+            None if payload.get("rows").is_some() => ("rows", true),
+            None => ("items", false),
+        };
+        let Some(items) = payload.get(name).and_then(JsonValue::as_array) else {
+            return json_error(
+                400,
+                format!("JSON body must contain an array field named '{name}'"),
+            );
         };
         if items.is_empty() {
-            return json_error(400, "field 'items' cannot be empty");
+            return json_error(400, format!("field '{name}' cannot be empty"));
         }
 
         let mut rows = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
-            match crate::application::entity_payload::parse_create_row_input(
+            match crate::application::entity_payload::parse_client_row_input(
                 collection.to_string(),
                 item,
             ) {
@@ -215,20 +231,29 @@ impl RedDBServer {
         }
 
         let count = rows.len();
-        if let Err(err) =
-            self.entity_use_cases()
-                .create_rows_batch(crate::application::CreateRowsBatchInput {
-                    collection: collection.to_string(),
-                    rows,
-                    suppress_events: false,
-                })
-        {
-            return json_error(400, err.to_string());
-        }
+        let created = match self.entity_use_cases().create_rows_batch(
+            crate::application::CreateRowsBatchInput {
+                collection: collection.to_string(),
+                rows,
+                suppress_events: false,
+            },
+        ) {
+            Ok(created) => created,
+            Err(err) => return json_error(400, err.to_string()),
+        };
 
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         object.insert("count".to_string(), JsonValue::Number(count as f64));
+        if wants_ids {
+            let ids: Vec<_> = created
+                .iter()
+                .map(|row| crate::query_payload_render::exact_u64_to_json(row.id.raw()))
+                .collect();
+            object.insert("affected".to_string(), JsonValue::Number(count as f64));
+            object.insert("ids".to_string(), JsonValue::Array(ids.clone()));
+            object.insert("rids".to_string(), JsonValue::Array(ids));
+        }
         json_response(200, JsonValue::Object(object))
     }
 
@@ -575,7 +600,11 @@ impl RedDBServer {
 
         let new_value = Value::Json(crate::json::to_vec(&json_value).unwrap_or_default());
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.set_with_tags(collection, key, new_value, None, &[], false) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.set_with_tags(collection, key, new_value, None, &[], false))
+        {
             Ok((_created, id)) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -626,19 +655,9 @@ impl RedDBServer {
             Err(response) => return response,
         };
 
-        let value = match payload.get("value") {
-            Some(JsonValue::String(s)) => Value::text(s.clone()),
-            Some(JsonValue::Integer(n)) => Value::Integer(*n),
-            Some(JsonValue::Number(n)) => {
-                if n.fract().abs() < f64::EPSILON {
-                    Value::Integer(*n as i64)
-                } else {
-                    Value::Float(*n)
-                }
-            }
-            Some(JsonValue::Bool(b)) => Value::Boolean(*b),
-            Some(JsonValue::Null) | None => Value::Null,
-            Some(other) => Value::Json(crate::json::to_vec(other).unwrap_or_default()),
+        let value = match parse_kv_value(&payload) {
+            Ok(value) => value,
+            Err(err) => return json_error(400, err.to_string()),
         };
         let tags = match json_string_array_field(&payload, "tags") {
             Ok(tags) => tags,
@@ -646,7 +665,11 @@ impl RedDBServer {
         };
 
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.set_with_tags(collection, key, value, None, &tags, false) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.set_with_tags(collection, key, value, None, &tags, false))
+        {
             Ok((created, id)) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -677,7 +700,11 @@ impl RedDBServer {
             Err(message) => return json_error(400, message),
         };
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.invalidate_tags(collection, &tags) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.invalidate_tags(collection, &tags))
+        {
             Ok(count) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -1364,22 +1391,6 @@ fn schema_validate_row(
     }
 }
 
-fn json_string_array_field(payload: &JsonValue, field: &str) -> Result<Vec<String>, String> {
-    match payload.get(field) {
-        None | Some(JsonValue::Null) => Ok(Vec::new()),
-        Some(JsonValue::Array(values)) => values
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| format!("field '{field}' must be an array of strings"))
-            })
-            .collect(),
-        _ => Err(format!("field '{field}' must be an array of strings")),
-    }
-}
-
 fn parse_tree_node_input(
     payload: &JsonValue,
     allow_max_children: bool,
@@ -1745,6 +1756,51 @@ mod tests {
     }
 
     #[test]
+    fn the_bodies_of_the_client_libraries_are_accepted() {
+        let server = make_server();
+        let read = |sql: &str| {
+            let body = format!(r#"{{"query": "{sql}"}}"#);
+            let response = server.handle_query(body.into_bytes());
+            assert_eq!(response.status, 200);
+            String::from_utf8_lossy(&response.body).into_owned()
+        };
+        read("CREATE TABLE declared (id INTEGER, v TEXT)");
+        for table in ["declared", "made_by_insert"] {
+            let one = server.handle_create_row(table, br#"{"id": 1, "v": "one"}"#.to_vec());
+            assert_eq!(one.status, 200, "{}", String::from_utf8_lossy(&one.body));
+
+            for (first, body) in [
+                (2, r#"{"rows": [{"id": 2, "v": "x"}, {"id": 3, "v": "x"}]}"#),
+                (
+                    4,
+                    r#"{"rows": [{"fields": {"id": 4, "v": "x"}}, {"fields": {"id": 5, "v": "x"}}]}"#,
+                ),
+            ] {
+                let many = post_bulk_rows(&server, table, body);
+                let text = String::from_utf8_lossy(&many.body).into_owned();
+                assert_eq!(many.status, 200, "{text}");
+                let parsed = crate::json::parse_json(&text).expect("answer");
+                let ids = parsed.get("ids").and_then(|ids| ids.as_array());
+                assert_eq!(ids.map(|ids| ids.len()), Some(2), "{text}");
+                assert_eq!(parsed.get("affected").and_then(|n| n.as_f64()), Some(2.0));
+                assert_eq!(parsed.get("rids"), parsed.get("ids"));
+                let found = read(&format!(
+                    "SELECT v FROM {table} WHERE id >= {first} AND v = 'x'"
+                ));
+                assert!(found.contains(r#""v":"x""#), "{found}");
+            }
+            let count = read(&format!("SELECT COUNT(*) AS n FROM {table}"));
+            assert!(count.contains(r#""n":5"#), "{count}");
+        }
+
+        let nothing = post_bulk_rows(&server, "declared", r#"{"rows": []}"#);
+        assert_eq!(nothing.status, 400);
+        let wrong = post_bulk_rows(&server, "declared", r#"{"rows": [{"id": 9, "v": "y"}, 7]}"#);
+        assert_eq!(wrong.status, 400);
+        assert!(read("SELECT COUNT(*) AS n FROM declared").contains(r#""n":5"#));
+    }
+
+    #[test]
     fn bulk_rows_with_embed_missing_provider_returns_400() {
         let server = make_server();
         let ddl = r#"{"query": "CREATE TABLE docs (body TEXT)"}"#;
@@ -1815,7 +1871,7 @@ mod tests {
     #[test]
     fn bulk_rows_missing_items_returns_400() {
         let server = make_server();
-        let r = post_bulk_rows(&server, "any", r#"{"rows": []}"#);
+        let r = post_bulk_rows(&server, "any", r#"{"other": []}"#);
         assert_eq!(r.status, 400);
     }
 
