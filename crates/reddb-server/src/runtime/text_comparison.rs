@@ -192,7 +192,10 @@ pub(super) fn refuse_policy(
     is_new: bool,
 ) -> Option<RedDBError> {
     let columns = ColumnTypes::new(db, &policy.table, &policy.table);
-    unreadable(&columns, None, Some(&*policy.using), !is_new)
+    unreadable(&columns, None, Some(&*policy.using), !is_new).or_else(|| {
+        let condition = filter_to_expr(&policy.using);
+        super::enum_lists::refuse_condition(db, &policy.table, &condition)
+    })
 }
 
 /// The condition of a join, with its literals as values of the columns' types.

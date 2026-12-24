@@ -2149,6 +2149,7 @@ pub mod disk_space_monitor;
 mod dml_target_scan;
 mod dump;
 pub(crate) mod engine_config_keys;
+mod enum_lists;
 pub use dump::{RestoredOwners, RowExpiry};
 mod event_filter;
 pub mod evidence_export;

@@ -912,8 +912,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
     `DELETE` then removes them. Check the text before you send it.
   - A join of a `TEXT` column with a number finds only text that is written like
     the number: `'7'`, but not `'7.0'`.
-  - A join of two `ENUM` columns compares the positions in their lists. Use it
-    only when both lists are the same.
+  - Two `ENUM` columns can be compared, joined, combined (`UNION`, `CASE`,
+    `COALESCE`) or copied from one to the other only when they have the same list
+    of values, or when one list only adds values at the end of the other. Any
+    other pair is an error. To compare them anyway, name the values:
+    `(a.s = 'new' AND b.s = 'new') OR (a.s = 'paid' AND b.s = 'paid')`. A `CAST` to
+    `TEXT` doesn't help, because it gives the place in the list, such as `enum(1)`.
   - `CASE`, `EXISTS`, `MERGE` and `DELETE ... USING` give an error for many pairs
     of different types.
   - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
