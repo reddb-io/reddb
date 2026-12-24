@@ -488,3 +488,60 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
 }
+
+/// A copy could not be opened, and neither could the previous database. The
+/// process ends then. The next start uses the previous database.
+#[test]
+fn a_start_after_a_failed_switch_uses_the_previous_database() {
+    let paged_with_four_logs = |path: &std::path::Path| {
+        let mut options = RedDBOptions::persistent(path)
+            .with_storage_profile(
+                reddb_server::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        options.wal_lanes = Some(4);
+        options
+    };
+    let single_file =
+        |path: &std::path::Path| RedDBOptions::persistent(path).with_bounded_disk_residency(false);
+    let kinds: [(&str, &dyn Fn(&std::path::Path) -> RedDBOptions); 2] =
+        [("paged", &paged_with_four_logs), ("single", &single_file)];
+    for (name, options) in kinds {
+        let folder = tempfile::tempdir().expect("folder");
+        let data_path = folder.path().join("data.rdb");
+        {
+            let old = RedDBRuntime::with_options(options(&data_path)).expect("old database");
+            old.execute_query("CREATE TABLE items (id INT PRIMARY KEY)")
+                .expect("create table");
+            for id in 1..=40 {
+                old.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
+                    .expect("insert");
+            }
+        }
+        let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
+        reddb_file::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"not a snapshot")
+            .expect("broken copy");
+        reddb_file::write_rebootstrap_ready_marker(
+            &data_path,
+            &reddb_file::ReplicaRebootstrapReadyMarker {
+                pending_path,
+                checkpoint_lsn: 25,
+                timeline: reddb_file::TimelineId(2),
+            },
+        )
+        .expect("ready marker");
+        reddb_file::promote_rebootstrap_pending_database(&data_path).expect("switch the files");
+        assert!(
+            RedDBRuntime::with_options(options(&data_path)).is_err(),
+            "{name}: the copy is broken"
+        );
+        reddb_file::undo_rebootstrap_promotion(&data_path).expect("put the files back");
+
+        let started = RedDBRuntime::with_options(options(&data_path))
+            .unwrap_or_else(|error| panic!("{name}: start: {error}"));
+        let rows = started
+            .execute_query("SELECT id FROM items")
+            .unwrap_or_else(|error| panic!("{name}: read: {error}"));
+        assert_eq!(rows.result.records.len(), 40, "{name}");
+    }
+}

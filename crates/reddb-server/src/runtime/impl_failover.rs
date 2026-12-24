@@ -1102,6 +1102,18 @@ mod tests {
         online_swap(|path| RedDBOptions::persistent(path).with_bounded_disk_residency(false));
     }
 
+    /// Every log of the old database has to leave with it.
+    #[test]
+    fn online_swapdb_rebootstrap_works_with_four_logs() {
+        online_swap(|path| {
+            let mut options = RedDBOptions::persistent(path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile");
+            options.wal_lanes = Some(4);
+            options
+        });
+    }
+
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
@@ -1117,6 +1129,14 @@ mod tests {
                 .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
                 .expect("insert v1");
             seed_v1.checkpoint().expect("checkpoint v1");
+            // These can still be in the logs when the copy arrives.
+            for id in 2..=40 {
+                seed_v1
+                    .execute_query(&format!(
+                        "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
+                    ))
+                    .expect("insert late v1");
+            }
         }
 
         // Materialize v2 replacement database at pending_path.
@@ -1188,6 +1208,14 @@ mod tests {
             kept_rows.result.records[0].get("tag"),
             Some(&Value::text("v1-old"))
         );
+        let all_rows = |when: &str| {
+            let rows = runtime.execute_query("SELECT id FROM items");
+            rows.unwrap_or_else(|error| panic!("{when}: {error}"))
+                .result
+                .records
+                .len()
+        };
+        assert_eq!(all_rows("after a failed switch"), 40);
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
@@ -1245,6 +1273,7 @@ mod tests {
             .execute_query("SELECT id FROM items WHERE id = 1")
             .expect("old id gone");
         assert_eq!(old_lookup.result.records.len(), 0);
+        assert_eq!(all_rows("after the switch"), 1);
         let new_lookup = runtime
             .execute_query("SELECT id, tag FROM items WHERE id = 42")
             .expect("new id visible");
