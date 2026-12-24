@@ -214,7 +214,8 @@ fn many_replacements_keep_one_row_for_a_reader() {
             if reader {
                 run_as(101, &runtime, BEGIN).expect(BEGIN);
             }
-            for n in 0..500 {
+            let first = if reader { 500 } else { 0 };
+            for n in first..first + 490 {
                 let sql = format!("KV PUT pairs.one = {n}");
                 run_as(1, &runtime, &sql).expect(&sql);
                 let rows = stored(&runtime, "one");
@@ -222,9 +223,9 @@ fn many_replacements_keep_one_row_for_a_reader() {
                 assert!(rows <= 6, "{server}, reader {reader}, write {n}: {rows}");
             }
             clean(&runtime, 1 + usize::from(reader), server);
-            check(&runtime, 2, Some(499), server);
+            check(&runtime, 2, Some(first + 489), server);
         }
-        check(&runtime, 101, Some(499), server);
+        check(&runtime, 101, Some(489), server);
         run_as(101, &runtime, "COMMIT").expect("end");
         clean(&runtime, 1, server);
     }
@@ -385,7 +386,10 @@ fn no_read_misses_a_key_that_writers_replace() {
                         "SELECT key FROM pairs WHERE value >= 0".to_string(),
                         format!("SELECT key FROM pairs WHERE key IN ('{list}')"),
                     ];
-                    let expected: Vec<Value> = names.iter().map(Value::text).collect();
+                    let expected: Vec<Value> = names
+                        .iter()
+                        .map(|name| Value::text(name.as_str()))
+                        .collect();
                     for turn in 0..400 {
                         let sql = &queries[turn % queries.len()];
                         let mut found = column(&runtime, sql, "key");

@@ -132,9 +132,9 @@ impl UnifiedStore {
     /// Announces a change of `rows` to lookups that take no lock. It lasts as
     /// long as the result.
     pub(super) fn announce_keys<'a>(
-        &'a self,
+        &self,
         rows: impl IntoIterator<Item = (&'a str, &'a UnifiedEntity)>,
-    ) -> AnnouncedKeys<'a> {
+    ) -> AnnouncedKeys<'_> {
         let mut announced = AnnouncedKeys::none(self);
         for (collection, row) in rows {
             announced.add_row(collection, row);
