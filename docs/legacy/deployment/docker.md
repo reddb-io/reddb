@@ -401,13 +401,18 @@ docker run -d \
 
 ## Health Checks
 
-The `/health` endpoint returns HTTP 200 when healthy and 503 when degraded:
-
 ```bash
-curl -f http://localhost:5000/health
+# Does the process answer? Use this to decide about a restart
+curl -f http://localhost:5000/health/live
+
+# Can it take requests? Use this to decide about traffic
+curl -f http://localhost:5000/health/ready
 ```
 
-For gRPC health checks, use the `red health` command:
+`/health` gives more details. It answers `503` when the server is degraded, but such a
+server can still answer queries, so don't restart it because of that.
+
+To check whether the gRPC port accepts connections, use `red health`:
 
 ```bash
 red health --grpc --bind localhost:55055

@@ -103,7 +103,7 @@ red server --path ./data/primary.rdb --role primary --vault --require-auth --grp
 
 # First boot from mounted files, with no secrets on argv
 REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
-red server --path /data/reddb.rdb --vault \
+red server --path /data/reddb.rdb --vault --require-auth \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -138,7 +138,7 @@ The reason after the path is one of: `the data file does not exist`, `the data p
 Install or inspect a systemd unit.
 
 ```bash
-red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.0.0:55055] [--http-bind 0.0.0.0:5000] [--path /var/lib/reddb/data.rdb]
+red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb]
 ```
 
 | Flag | Short | Default | Description |
@@ -160,12 +160,12 @@ Examples:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:5050
+  --bind 127.0.0.1:5050
 
 red service print-unit \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## red query
@@ -380,7 +380,9 @@ red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
 
 ## red health
 
-Check server health.
+Check whether a port of the server accepts a connection. The exit code is `0` if it does
+and `1` if not. The command sends no request. To check whether the server answers, ask
+`GET /health/live` or `GET /health/ready`.
 
 ```bash
 red health [--bind host:port] [--grpc|--http]
@@ -389,8 +391,8 @@ red health [--bind host:port] [--grpc|--http]
 | Flag | Short | Description |
 |:-----|:------|:------------|
 | `--bind` | `-b` | Server address. Defaults to `127.0.0.1:5050` when no transport is selected |
-| `--grpc` | | Probe gRPC listener |
-| `--http` | | Probe HTTP listener |
+| `--grpc` | | Check the gRPC port |
+| `--http` | | Check the HTTP port |
 
 ## red doctor
 
@@ -447,7 +449,7 @@ red tick [--bind 127.0.0.1:5000] [--operations maintenance,retention,checkpoint]
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--bind` | `-b` | `127.0.0.1:5000` | HTTP server address |
-| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations |
+| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations. Use `checkpoint` while no updates are running |
 | `--dry-run` | | `false` | Validate operation plan without applying |
 
 ## red replica
@@ -589,5 +591,5 @@ red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0
 curl -X POST http://127.0.0.1:5000/collections/users/rows -H 'content-type: application/json' -d '{"fields":{"name":"Alice","age":30}}'
 red connect --query "SELECT * FROM users" 127.0.0.1:55055
 red health --http --bind 127.0.0.1:5000
-red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```

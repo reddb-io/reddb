@@ -2711,8 +2711,9 @@ impl Drop for SnapshotApplyGuard<'_> {
 
 /// Live cluster readiness snapshot surfaced by `/health/ready` and
 /// `/health/startup` (B-09) so orchestrators and load balancers wait until
-/// catalog recovery, range awareness, quorum lease, and local range snapshot
-/// installs are complete before routing traffic to a restarted node.
+/// catalog recovery, range awareness, quorum lease, and the range snapshot
+/// installs of the start are complete before routing traffic to a restarted
+/// node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterReadinessSnapshot {
     pub node_id: String,
@@ -2723,6 +2724,9 @@ pub struct ClusterReadinessSnapshot {
     pub mirror_ranges: usize,
     pub incomplete_snapshot_installs: usize,
     pub data_complete: bool,
+    /// Every range that this node held at its start was checked or copied. It
+    /// stays true for later copies.
+    pub start_copies_done: bool,
 }
 
 pub struct LiveClusterCoordinator {
@@ -3020,6 +3024,7 @@ impl LiveClusterCoordinator {
             mirror_ranges,
             incomplete_snapshot_installs,
             data_complete: incomplete_snapshot_installs == 0,
+            start_copies_done: self.start_copies_done(),
         }
     }
 
@@ -18468,6 +18473,10 @@ where
             };
         }
     }
+    if compares_rows_of_servers(&tq, &shard_col) {
+        // One server answers from its own copy of the whole table, or refuses.
+        return ClusterStatement::LocalOnly;
+    }
     let is_count_star = is_count_star_query(&tq);
     let has_filter = tq.where_expr.is_some() || tq.filter.is_some();
     ClusterStatement::ScatterRead {
@@ -18476,6 +18485,44 @@ where
         has_filter,
         limit: tq.limit,
     }
+}
+
+/// Whether a window function or `DISTINCT` compares rows that can be on
+/// different servers. Rows with the same shard key are on one server, so with
+/// that column in the partition or in the compared columns each server can
+/// answer for its own rows (B-678).
+fn compares_rows_of_servers(tq: &TableQuery, shard_col: &str) -> bool {
+    let is_shard_col = |expr: &Expr| {
+        matches!(expr, Expr::Column { field, .. }
+            if field_ref_column_name(field)
+                .is_some_and(|name| name.eq_ignore_ascii_case(shard_col)))
+    };
+    let selected = || {
+        tq.select_items.iter().filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        })
+    };
+    if !tq.distinct_on.is_empty() {
+        if !tq.distinct_on.iter().any(is_shard_col) {
+            return true;
+        }
+    } else if tq.distinct
+        && !tq.select_items.is_empty()
+        && !tq.select_items.contains(&SelectItem::Wildcard)
+        && !selected().any(is_shard_col)
+    {
+        return true;
+    }
+    let sort_keys = tq.order_by.iter().filter_map(|key| key.expr.as_ref());
+    selected().chain(sort_keys).any(|expr| {
+        let mut found = false;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+            found |= matches!(part, Expr::WindowFunctionCall { window, .. }
+                if !window.partition_by.iter().any(is_shard_col));
+        });
+        found
+    })
 }
 
 fn is_cluster_hypertable_maintenance_select(tq: &TableQuery) -> bool {
@@ -26442,8 +26489,15 @@ mod tests {
         assert_eq!(installs.incomplete_count(), 2);
         installs.finish(None, "orders", 0, 8192).expect("finish 0");
         assert_eq!(installs.incomplete_count(), 1);
+        assert!(!installs.were_all_finished());
         installs.finish(None, "orders", 1, 16384).expect("finish 1");
         assert_eq!(installs.incomplete_count(), 0);
+        // A later copy doesn't take the server out of service again.
+        installs
+            .begin(None, "orders", 0, 8192)
+            .expect("begin again");
+        assert_eq!(installs.incomplete_count(), 1);
+        assert!(installs.were_all_finished());
     }
 
     #[tokio::test]

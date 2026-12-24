@@ -23,7 +23,7 @@ use reddb::cli;
 use reddb::cli::types::FlagValue;
 use reddb::service_cli::{
     install_systemd_service, probe_listener, render_systemd_unit, run_server, BootstrapConfig,
-    ServerCommandConfig, ServerTransport, SystemdServiceConfig,
+    ServerCommandConfig, ServerTransport, SystemdServiceConfig, SERVICE_START_CHECK,
 };
 use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
@@ -2048,7 +2048,8 @@ fn run_cli() {
                             std::process::exit(1);
                         });
 
-                    install_systemd_service(&config).unwrap_or_else(|err| {
+                    let first_steps = config.first_start_steps();
+                    let started = install_systemd_service(&config).unwrap_or_else(|err| {
                         if json_mode {
                             json_error("service.install", &err);
                         }
@@ -2061,7 +2062,7 @@ fn run_cli() {
                         json_ok(
                             "service.install",
                             &format!(
-                                "{{\"unit\":\"{}\",\"path\":\"{}\",\"router_bind\":{},\"grpc_bind\":{},\"http_bind\":{}}}",
+                                "{{\"unit\":\"{}\",\"path\":\"{}\",\"router_bind\":{},\"grpc_bind\":{},\"http_bind\":{},\"started\":{started}}}",
                                 json_escape(&unit_name),
                                 json_escape(&config.unit_path().display().to_string()),
                                 json_optional_string(config.router_bind_addr.as_deref()),
@@ -2069,8 +2070,19 @@ fn run_cli() {
                                 json_optional_string(config.http_bind_addr.as_deref())
                             ),
                         );
+                    } else if let (false, Some(steps)) = (started, first_steps) {
+                        println!("Installed {unit_name}. It isn't started yet, because the certificate file is missing or empty.");
+                        println!("Create the database with its first administrator, then start the service:\n\n{steps}\n");
+                        println!(
+                            "The first command waits for the new password and shows what you type."
+                        );
+                        println!("Keep a copy of the certificate: without it, nobody can open the vault.");
+                        println!("Then remove it from this shell: unset certificate");
                     } else {
-                        println!("Installed and started {}", unit_name);
+                        println!(
+                            "Installed {unit_name}. It has been running with these options for {} seconds.",
+                            SERVICE_START_CHECK.as_secs()
+                        );
                         println!("Status: systemctl status {}", unit_name);
                     }
                 }
@@ -5409,6 +5421,43 @@ fn build_systemd_service_config(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/reddb/data.rdb"));
+    let certificate_file = flag_string(flags, "certificate-file").filter(|value| !value.is_empty());
+    let login = [
+        ("--vault", flag_bool(flags, "vault")),
+        ("--require-auth", flag_bool(flags, "require-auth")),
+        ("--certificate-file <path>", certificate_file.is_some()),
+    ];
+    let missing: Vec<_> = login
+        .iter()
+        .filter(|(_, given)| !given)
+        .map(|(name, _)| *name)
+        .collect();
+    if !missing.is_empty() && missing.len() < login.len() {
+        return Err(format!(
+            "a service with a login also needs {}",
+            missing.join(" and ")
+        ));
+    }
+    if certificate_file
+        .as_ref()
+        .is_some_and(|path| !path.starts_with('/') || path.contains(char::is_control))
+    {
+        return Err(
+            "--certificate-file needs a full path, such as /etc/reddb/certificate".to_string(),
+        );
+    }
+    // The unit hides these directories from the service.
+    let hidden = ["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+    if certificate_file.as_ref().is_some_and(|path| {
+        hidden
+            .iter()
+            .any(|folder| std::path::Path::new(path).starts_with(folder))
+    }) {
+        return Err(format!(
+            "the service can't read a certificate file below {}. Use a path such as /etc/reddb/certificate",
+            hidden.join(", ")
+        ));
+    }
 
     Ok(SystemdServiceConfig {
         service_name: flag_string(flags, "service-name")
@@ -5425,6 +5474,7 @@ fn build_systemd_service_config(
         router_bind_addr,
         grpc_bind_addr,
         http_bind_addr,
+        login_certificate_file: certificate_file.map(PathBuf::from),
     })
 }
 
@@ -8485,6 +8535,53 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(config.router_bind_addr, None);
         assert_eq!(config.grpc_bind_addr, None);
         assert_eq!(config.http_bind_addr.as_deref(), Some("0.0.0.0:5000"));
+        assert_eq!(config.login_certificate_file, None);
+    }
+
+    #[test]
+    fn a_service_with_a_login_needs_its_three_flags_together() {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::clear(&[
+            "REDDB_BIND_ADDR",
+            "REDDB_GRPC_BIND_ADDR",
+            "REDDB_HTTP_BIND_ADDR",
+            "REDDB_WIRE_BIND_ADDR",
+        ]);
+        let build = |vault: bool, login: bool, file: Option<&str>| {
+            let mut flags = HashMap::new();
+            if vault {
+                flags.insert("vault".to_string(), FlagValue::Bool(true));
+            }
+            if login {
+                flags.insert("require-auth".to_string(), FlagValue::Bool(true));
+            }
+            if let Some(file) = file {
+                flags.insert("certificate-file".to_string(), str_flag(file));
+            }
+            build_systemd_service_config(&flags)
+        };
+        let file = "/etc/reddb/certificate";
+        let config = build(true, true, Some(file)).unwrap();
+        assert_eq!(config.login_certificate_file, Some(PathBuf::from(file)));
+        for (vault, login, file, says) in [
+            (true, false, None, "--require-auth and --certificate-file"),
+            (false, true, None, "--vault and --certificate-file"),
+            (true, true, None, "needs --certificate-file"),
+            (false, false, Some(file), "--vault and --require-auth"),
+            (true, false, Some(file), "needs --require-auth"),
+            (false, true, Some(file), "needs --vault"),
+            (true, true, Some("certificate"), "full path"),
+            (true, true, Some("/root/certificate"), "can't read"),
+            (
+                true,
+                true,
+                Some("/etc/a\nExecStartPre=/bin/true"),
+                "full path",
+            ),
+        ] {
+            let error = build(vault, login, file).expect_err(says);
+            assert!(error.contains(says), "{error}");
+        }
     }
 
     // Prior art: the client URI parser test module.
