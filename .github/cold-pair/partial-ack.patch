@@ -1,0 +1,531 @@
+diff --git a/crates/reddb-server/src/runtime/primary_queue_store.rs b/crates/reddb-server/src/runtime/primary_queue_store.rs
+--- a/crates/reddb-server/src/runtime/primary_queue_store.rs
++++ b/crates/reddb-server/src/runtime/primary_queue_store.rs
+@@ -563,6 +563,15 @@
+         rows: &mut crate::storage::unified::store::RowPublication,
+     ) -> FanoutHotApply {
+         let hot = self.runtime.queue_hot_index();
++        #[cfg(test)]
++        if queue == "fifo_acks" {
++            store.test_record_ack_plan(
++                group,
++                acked_msg_ids,
++                previous.len(),
++                hot.is_pending_seeded(queue),
++            );
++        }
+         self.ensure_ready_seeded(queue);
+         self.ensure_pending_seeded(queue);
+         let (prev_ins, prev_del) = Self::collect_previous_meta_eids(previous);
+@@ -6441,6 +6450,377 @@
+         );
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn volatile_fanout_split_live_kill() {
++        use crate::api::DurabilityMode;
++        use crate::runtime::queue_striped_volatile::VolatileLeaseSnapshot;
++        use std::fs;
++        use std::io::Write;
++        const Q: &str = "fifo_acks";
++        const GROUPS: [&str; 3] = ["g1", "g2", "g_audit"];
++        const VALUES: [&str; 4] = ["first", "second", "third", "fourth"];
++        const TEST: &str = "runtime::primary_queue_store::tests::volatile_fanout_split_live_kill";
++        const CHILD: &str = "REDDB_FANOUT_CRASH_CHILD";
++        let Some(work) = std::env::var_os(CHILD) else {
++            use std::os::unix::process::ExitStatusExt;
++            use std::process::Command;
++            let tmp = tempfile::tempdir().unwrap();
++            for phase in 0..=2 {
++                let marker = tmp.path().join(format!("{phase}.ready"));
++                let mut child = Command::new(std::env::current_exe().unwrap())
++                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
++                    .env(CHILD, tmp.path())
++                    .env("REDDB_FANOUT_CRASH_PHASE", phase.to_string())
++                    .spawn()
++                    .unwrap();
++                let deadline = Instant::now() + Duration::from_secs(35);
++                loop {
++                    if let Some(status) = child.try_wait().unwrap() {
++                        assert_eq!(phase, 2, "premature exit: {status}");
++                        assert!(
++                            status.success() && marker.exists(),
++                            "reopen failed: {status}"
++                        );
++                        assert_eq!(fs::read_to_string(&marker).unwrap(), child.id().to_string());
++                        println!("FINAL_REOPEN pid={} status={status}", child.id());
++                        break;
++                    }
++                    if phase < 2 && marker.exists() {
++                        // Kill only the child we still own. Never signal a PID from a file.
++                        let ready = fs::read_to_string(&marker);
++                        let killed = child.kill();
++                        let status = child.wait().unwrap();
++                        killed.unwrap();
++                        assert_eq!(ready.unwrap(), child.id().to_string());
++                        assert_eq!(status.signal(), Some(9));
++                        println!("KILLED phase={phase} pid={} signal=9", child.id());
++                        break;
++                    }
++                    if Instant::now() >= deadline {
++                        let _ = child.kill();
++                        let _ = child.wait();
++                        panic!("child phase {phase} exceeded 35 seconds");
++                    }
++                    std::thread::sleep(Duration::from_millis(10));
++                }
++            }
++            return;
++        };
++        let phase: usize = std::env::var("REDDB_FANOUT_CRASH_PHASE")
++            .unwrap()
++            .parse()
++            .unwrap();
++        assert!(phase <= 2);
++        let dir = std::path::PathBuf::from(work);
++        let opts = RedDBOptions::persistent(dir.join("session.rdb"))
++            .with_auto_checkpoint(0)
++            .with_durability_mode(DurabilityMode::WalDurableGrouped)
++            .with_group_commit_max_statements(4)
++            .with_group_commit_max_wal_bytes(1);
++        let rt = RedDBRuntime::with_options(opts).unwrap();
++        let store = rt.db().store();
++        let ps = PrimaryQueueStore::new(rt.clone());
++        assert_eq!(
++            store.config().durability_mode,
++            DurabilityMode::WalDurableGrouped
++        );
++        assert_eq!(store.config().group_commit.max_wal_bytes, 1);
++        assert_eq!(store.config().group_commit.max_statements, 4);
++        let live = |did: &str| {
++            rt.queue_hot_index()
++                .volatile()
++                .fanout_resolve_delivery(Q, did, now_unix_ns())
++        };
++        let read = |group: &str, order: &[usize]| -> Vec<VolatileLeaseSnapshot> {
++            let answer = rt
++                .execute_query(&format!("QUEUE READ {Q} GROUP {group} CONSUMER c COUNT 8"))
++                .unwrap();
++            assert_eq!(
++                answer.result.records.len(),
++                order.len(),
++                "phase {phase} group {group}"
++            );
++            let mut out = Vec::with_capacity(order.len());
++            for (row, &idx) in answer.result.records.iter().zip(order) {
++                let text = |field: &str| match row.get(field) {
++                    Some(Value::Text(s)) => s.to_string(),
++                    x => panic!("{field} {x:?}"),
++                };
++                let lease = live(&text("delivery_id")).expect("fresh lease");
++                let payload = text("payload");
++                assert_eq!(lease.message_id, text("message_id").parse::<u64>().unwrap());
++                assert_eq!(payload, VALUES[idx]);
++                assert_eq!(lease.group, group);
++                println!(
++                    "READ phase={phase} group={group} idx={idx} id={} pos={} value={payload}",
++                    lease.message_id, lease.position
++                );
++                out.push(lease);
++            }
++            out
++        };
++        let ready = || {
++            std::io::stdout().flush().unwrap();
++            let pending = dir.join(format!("{phase}.pending"));
++            fs::write(&pending, std::process::id().to_string()).unwrap();
++            fs::rename(pending, dir.join(format!("{phase}.ready"))).unwrap();
++        };
++        if phase == 0 {
++            rt.execute_query(
++                "CREATE QUEUE fifo_acks FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
++            )
++            .unwrap();
++            for group in GROUPS {
++                rt.execute_query(&format!("QUEUE GROUP CREATE {Q} {group}"))
++                    .unwrap();
++            }
++            rt.execute_query("QUEUE PUSH fifo_acks BATCH ('first','second','third','fourth')")
++                .unwrap();
++            rt.checkpoint().unwrap();
++            for group in GROUPS {
++                let state = ps.snapshot_fanout_group_durable_state(Q, group);
++                assert_eq!(state.watermark, None);
++                assert!(state.residual_acked_ids.is_empty());
++            }
++        }
++        let table = dir.join("keys.tsv");
++        let old_path = dir.join("old.txt");
++        let old = if phase == 0 {
++            String::new()
++        } else {
++            fs::read_to_string(&old_path).unwrap()
++        };
++        let previous = old.lines().collect::<Vec<_>>();
++        assert_eq!(previous.len(), [0, 12, 21][phase]);
++        assert!(previous.iter().all(|id| live(id).is_none()));
++        let orders: [&[usize]; 3] = match phase {
++            0 => [&[0, 1, 2, 3], &[0, 1, 2, 3], &[0, 1, 2, 3]],
++            1 => [&[1, 2], &[1, 2, 3], &[0, 1, 2, 3]],
++            2 => [&[], &[2, 3], &[0, 1, 2, 3]],
++            _ => unreachable!(),
++        };
++        let inspect = |tag: &str, keys: &[(u64, u64)], wm1: usize, wm2: usize, gap: bool| {
++            for (k, group) in GROUPS.iter().copied().enumerate() {
++                let state = ps.snapshot_fanout_group_durable_state(Q, group);
++                let want = match k {
++                    0 => Some(keys[wm1]),
++                    1 => Some(keys[wm2]),
++                    _ => None,
++                };
++                let extra = if gap && k == 0 {
++                    vec![keys[3].1]
++                } else {
++                    Vec::new()
++                };
++                let counts = [KIND_GROUP_OFFSET_LC, KIND_ACKED_LC, KIND_PENDING_LC]
++                    .map(|kind| ps.subject_rows(kind, Q, Some(group), None).len());
++                println!("STATE phase={phase} tag={tag} group={group} watermark={:?} residual={:?} counts={counts:?}",state.watermark,state.residual_acked_ids);
++                assert_eq!(state.watermark, want);
++                assert_eq!(state.residual_acked_ids, extra);
++                assert_eq!(counts, [usize::from(want.is_some()), extra.len(), 0]);
++                // Scan independently of the subject index. Duplicates must remain visible here.
++                let raw = crate::runtime::vcs_queue::metadata_rows(&store, |row| {
++                    row_text(row, "queue").as_deref() == Some(Q)
++                        && row_text(row, "group").as_deref() == Some(group)
++                        && matches!(
++                            row_text(row, "kind").as_deref(),
++                            Some(KIND_GROUP_OFFSET_LC | KIND_ACKED_LC | KIND_PENDING_LC)
++                        )
++                })
++                .unwrap();
++                assert_eq!(raw.len(), counts.iter().sum::<usize>());
++                for (_, row) in raw {
++                    match row_text(&row, "kind").as_deref() {
++                        Some(KIND_GROUP_OFFSET_LC) => assert_eq!(
++                            Some((
++                                row_u64(&row, "committed_position").unwrap(),
++                                row_u64(&row, "committed_message_id").unwrap()
++                            )),
++                            want
++                        ),
++                        Some(KIND_ACKED_LC) => {
++                            assert_eq!(extra, [row_u64(&row, "message_id").unwrap()])
++                        }
++                        _ => panic!("volatile pending row persisted"),
++                    }
++                }
++            }
++        };
++        let mut keys = Vec::new();
++        if phase != 0 {
++            let data = fs::read_to_string(&table).unwrap();
++            for line in data.lines() {
++                let (pos, id) = line.split_once('\t').unwrap();
++                keys.push((pos.parse::<u64>().unwrap(), id.parse::<u64>().unwrap()));
++            }
++            assert_eq!(keys.len(), 4);
++            if phase == 1 {
++                inspect("replay", &keys, 0, 0, true);
++            } else {
++                inspect("replay", &keys, 3, 1, false);
++            }
++        }
++        let deliveries = GROUPS
++            .iter()
++            .zip(orders)
++            .map(|(g, order)| read(g, order))
++            .collect::<Vec<_>>();
++        if phase == 0 {
++            keys = deliveries[0]
++                .iter()
++                .map(|v| (v.position, v.message_id))
++                .collect();
++            assert_eq!(
++                keys.iter()
++                    .map(|v| v.1)
++                    .collect::<std::collections::HashSet<_>>()
++                    .len(),
++                4
++            );
++            fs::write(
++                &table,
++                keys.iter()
++                    .map(|(p, id)| format!("{p}\t{id}\n"))
++                    .collect::<String>(),
++            )
++            .unwrap();
++        }
++        let mut all = old.clone();
++        for (leases, order) in deliveries.iter().zip(orders) {
++            for (lease, &idx) in leases.iter().zip(order) {
++                assert_eq!((lease.position, lease.message_id), keys[idx]);
++                assert!(!all.lines().any(|x| x == lease.delivery_id.as_str()));
++                all.push_str(&lease.delivery_id);
++                all.push('\n');
++            }
++        }
++        assert!(previous.iter().all(|id| live(id).is_none()));
++        for id in &previous {
++            assert!(ps.ack_volatile_fanout_delivery(Q, id).unwrap().is_none());
++        }
++        for v in deliveries.iter().flatten() {
++            assert_eq!(live(&v.delivery_id).unwrap().message_id, v.message_id);
++        }
++        println!(
++            "HANDLES phase={phase} stale_absent={} fresh={}",
++            previous.len(),
++            all.lines().count() - previous.len()
++        );
++        fs::write(&old_path, &all).unwrap();
++        for group in GROUPS {
++            assert!(batch_ids(&rt, Q, group, 8).is_empty());
++        }
++        if phase == 2 {
++            println!("REPLAY_COMPLETE exact=true");
++            ready();
++            return;
++        }
++        let checkpoints = {
++            let _fence = store.vault_publication_lock.lock();
++            store.test_ack_checkpoint_count()
++        };
++        let syncs = store.wal_fsync_count();
++        let overflows = store.embedded_wal_overflow_checkpoint_count();
++        println!("BEGIN_ACK phase={phase} syncs={syncs} overflow={overflows}");
++        std::io::stdout().flush().unwrap();
++        let ack = |v: &VolatileLeaseSnapshot| {
++            let reply = ps
++                .ack_volatile_fanout_delivery(Q, &v.delivery_id)
++                .unwrap()
++                .unwrap();
++            assert_eq!(reply.message_id, v.message_id);
++            assert!(live(&v.delivery_id).is_none());
++            println!("ACK phase={phase} group={} id={}", v.group, v.message_id);
++        };
++        if phase == 0 {
++            ack(&deliveries[1][0]);
++            let writers = keys
++                .iter()
++                .map(|&(_, id)| {
++                    let target = PrimaryQueueStore::new(rt.clone());
++                    move || {
++                        target
++                            .ack_volatile_fanout_batch(Q, "g1", &[id])
++                            .map_err(|err| err.to_string())
++                    }
++                })
++                .collect::<Vec<_>>();
++            let (replies, widths, plans) = store.test_fifo_acks(writers);
++            assert_eq!(plans.len(), 4);
++            for (n, plan) in plans.iter().enumerate() {
++                assert_eq!(plan.0, "g1");
++                assert_eq!(plan.1, [keys[n].1]);
++                assert_eq!(plan.2, [0, 1, 1, 0][n]);
++                assert!(plan.3);
++            }
++            assert!(!plans[3].4, "fourth writer observed a failed reservation");
++            println!("SPLIT widths={widths:?} replies={replies:?}");
++            assert_eq!(widths, [1, 1, 1]);
++            assert!(replies[0].is_ok() && replies[3].is_ok());
++            assert!(replies[1]
++                .as_ref()
++                .unwrap_err()
++                .contains("injected row publication failure"));
++            assert_eq!(replies[1], replies[2]);
++            inspect("split", &keys, 0, 0, true);
++            let mut kept = 0;
++            for (g, group) in deliveries.iter().enumerate() {
++                for (idx, v) in group.iter().enumerate() {
++                    let actual = live(&v.delivery_id);
++                    if matches!((g, idx), (0, 0) | (0, 3) | (1, 0)) {
++                        assert!(actual.is_none());
++                    } else {
++                        let got = actual.unwrap();
++                        assert_eq!(
++                            (
++                                got.message_id,
++                                got.position,
++                                &got.delivery_id,
++                                &got.group,
++                                &got.consumer,
++                                got.delivered_at_ns,
++                                got.lock_deadline_ns,
++                                got.attempts
++                            ),
++                            (
++                                v.message_id,
++                                v.position,
++                                &v.delivery_id,
++                                &v.group,
++                                &v.consumer,
++                                v.delivered_at_ns,
++                                v.lock_deadline_ns,
++                                v.attempts
++                            )
++                        );
++                        kept += 1;
++                    }
++                }
++            }
++            assert_eq!(kept, 9);
++            println!("LIVE retained={kept} retired=3");
++        } else {
++            ack(&deliveries[0][0]);
++            inspect("first_gap", &keys, 1, 0, true);
++            ack(&deliveries[0][1]);
++            inspect("closed", &keys, 3, 0, false);
++            ack(&deliveries[1][0]);
++            inspect("advanced", &keys, 3, 1, false);
++        }
++        // Keep the checkpoint fence from final observation through process death.
++        let _fence = store.vault_publication_lock.lock();
++        assert_eq!(store.test_ack_checkpoint_count(), checkpoints);
++        let delta = store.wal_fsync_count().checked_sub(syncs).unwrap();
++        assert_eq!(store.embedded_wal_overflow_checkpoint_count(), overflows);
++        println!("DURABLE phase={phase} sync_delta={delta} overflow_delta=0");
++        assert!(delta >= 3);
++        println!("FENCED phase={phase} checkpoints_while_writing=0");
++        ready();
++        std::thread::sleep(Duration::from_secs(40));
++        panic!("supervisor failed to terminate phase {phase}");
++    }
++
+     #[test]
+     fn failed_volatile_fanout_ack_preserves_live_handles_and_the_gap() {
+         const Q: &str = "fanout_failure";
+diff --git a/crates/reddb-server/src/storage/unified/store/impl_pages.rs b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+--- a/crates/reddb-server/src/storage/unified/store/impl_pages.rs
++++ b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+@@ -1,5 +1,15 @@
+ use super::*;
+ use parking_lot::RwLock;
++
++#[cfg(test)]
++static ACK_CHECKPOINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++#[cfg(test)]
++impl UnifiedStore {
++    pub(crate) fn test_ack_checkpoint_count(&self) -> u64 {
++        ACK_CHECKPOINTS.load(Ordering::Relaxed)
++    }
++}
+ 
+ const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
+ // Spread large tree writes over the build instead of pushing the entire
+@@ -3620,6 +3630,8 @@
+         let prepared = prepared.or(auto_prepared.as_ref());
+         let timing = CheckpointPhase::start("publication_lock", "");
+         let _vault_guard = self.vault_publication_lock.lock();
++        #[cfg(test)]
++        ACK_CHECKPOINTS.fetch_add(1, Ordering::Relaxed);
+         self.volume_deltas.begin_checkpoint_phase_accum();
+         drop(timing);
+         // Writers wait from here to the end. Each lap is one phase of that
+diff --git a/crates/reddb-server/src/storage/unified/store/row_publication.rs b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+--- a/crates/reddb-server/src/storage/unified/store/row_publication.rs
++++ b/crates/reddb-server/src/storage/unified/store/row_publication.rs
+@@ -65,12 +65,81 @@
+ 
+ #[derive(Default)]
+ pub(super) struct RowPublicationQueue {
++    #[cfg(test)]
++    test_ack_flush: parking_lot::Mutex<Option<Vec<usize>>>,
++    #[cfg(test)]
++    test_ack_plans: parking_lot::Mutex<Vec<(String, Vec<u64>, usize, bool, bool)>>,
+     state: parking_lot::Mutex<QueueState>,
+     changed: parking_lot::Condvar,
+     counter_generations: [CachePaddedAtomicU64; 32],
+ }
+ 
+ impl UnifiedStore {
++    // Hold leader election until all real writers are queued in the requested order.
++    #[cfg(test)]
++    pub(crate) fn test_fifo_acks<T: Send, F: FnOnce() -> T + Send>(
++        &self,
++        writers: Vec<F>,
++    ) -> (
++        Vec<T>,
++        Vec<usize>,
++        Vec<(String, Vec<u64>, usize, bool, bool)>,
++    ) {
++        let queue = &self.row_publications;
++        queue.test_ack_plans.lock().clear();
++        *queue.test_ack_flush.lock() = Some(Vec::new());
++        let results = std::thread::scope(|scope| {
++            let mut state = queue.state.lock();
++            assert!(!state.active && state.requests.is_empty());
++            state.active = true;
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
++            let count = writers.len();
++            let mut handles = Vec::new();
++            for writer in writers {
++                handles.push(scope.spawn(writer));
++                while state.requests.len() < handles.len() && std::time::Instant::now() < deadline {
++                    queue.changed.wait_until(&mut state, deadline);
++                }
++                if state.requests.len() != handles.len() {
++                    break;
++                }
++            }
++            let observed = state.requests.len();
++            state.active = false;
++            queue.changed.notify_all();
++            drop(state);
++            let replies = handles
++                .into_iter()
++                .map(|h| h.join().unwrap())
++                .collect::<Vec<_>>();
++            assert_eq!(observed, count, "unexpected FIFO membership");
++            replies
++        });
++        let widths = queue.test_ack_flush.lock().take().unwrap();
++        let plans = std::mem::take(&mut *queue.test_ack_plans.lock());
++        (results, widths, plans)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn test_record_ack_plan(
++        &self,
++        group: &str,
++        ids: &[u64],
++        previous: usize,
++        seeded: bool,
++    ) {
++        let queue = &self.row_publications;
++        if queue.test_ack_flush.lock().is_some() {
++            queue.test_ack_plans.lock().push((
++                group.to_owned(),
++                ids.to_vec(),
++                previous,
++                self.vault_publication_lock.is_owned_by_current_thread(),
++                seeded,
++            ));
++        }
++    }
++
+     fn counter_generation(&self, collection: &str, key: &str) -> &std::sync::atomic::AtomicU64 {
+         use std::hash::{Hash, Hasher};
+         let mut hash = std::collections::hash_map::DefaultHasher::new();
+@@ -526,6 +595,20 @@
+         >,
+     ) -> Result<(), StoreError> {
+         let _publication = self.vault_publication_lock.lock();
++        #[cfg(test)]
++        if rows.iter().any(|row| {
++            row.inserts
++                .iter()
++                .any(|(name, _, _)| name == "red.queue.meta")
++        }) {
++            if let Some(widths) = self.row_publications.test_ack_flush.lock().as_mut() {
++                widths.push(rows.len());
++                if widths.len() == 2 {
++                    self.test_fail_deferred_wal_append
++                        .store(true, Ordering::Release);
++                }
++            }
++        }
+         for request in &rows {
+             self.validate_row_publication(request)?;
+         }

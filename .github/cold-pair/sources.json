@@ -1,0 +1,16 @@
+{
+  "base": "07c2099ac168c439eb75cfa0164c7ae7d9dc21cb",
+  "candidate": "dc4c1a7258b4e0a01d67ceefe8e1044949ca1832",
+  "cold_order": ["A1", "B1", "B2", "A2"],
+  "cold_test": "storage::unified::store::commit::storage_apocalypse::cold_checkpoint_and_recovery_crash_matrix",
+  "ack_test": "runtime::primary_queue_store::tests::volatile_fanout_split_live_kill",
+  "arms": {
+    "A": {"tree": "f76337e358afb18ba725a21d0befca54b73c627a", "patches": []},
+    "B": {"tree": "699f734ebde7c9e99a3351074eec3aef14247be6", "patches": ["candidate.patch"]},
+    "C": {"tree": "3bfcb49b7368efee2855894e8856a26d057935b6", "patches": ["candidate.patch", "partial-ack.patch"]}
+  },
+  "sha256": {
+    "candidate.patch": "9ad53e39d756708b2b6ea9c708da234935195f7e8a274ec606b63b58f7f1e253",
+    "partial-ack.patch": "62e3c1cec188a7b917cd168224cf48cd124c166f9e810676075abef07cf5918c"
+  }
+}
