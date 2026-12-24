@@ -503,6 +503,8 @@ impl RedDBRuntime {
             self.flush_deferred_cache_invalidation();
             return result;
         }
+        #[cfg(test)]
+        crate::runtime::insert_wait::run_before_commit()?;
         let simple_document = document.filter(|query| {
             graph_writer.is_none()
                 && !deletions.has_pending()
