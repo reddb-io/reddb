@@ -559,6 +559,7 @@ fn a_queue_command_and_its_records_survive_a_crash_together() {
         ("pop", "QUEUE POP jobs COUNT 1"),
         ("read", "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1"),
         ("ack", "QUEUE ACK jobs GROUP workers '{delivered}'"),
+        ("move", "QUEUE MOVE FROM jobs TO other LIMIT 3"),
         ("group", "QUEUE GROUP CREATE jobs others"),
         ("settings", "ALTER QUEUE jobs SET MAX_ATTEMPTS 7"),
     ] {
@@ -626,6 +627,10 @@ fn a_queue_command_and_its_records_survive_a_crash_together() {
                 wrong.push(format!(
                     "{name}, {point}: the primary has the change: {kept}"
                 ));
+            }
+            // On both servers, a message is in one of the two queues.
+            if name == "move" && here[0].len() + here[1].len() != 4 {
+                wrong.push(format!("{name}, {point}: messages {here:?}"));
             }
             if name == "push with a key" {
                 primary.execute_query(&command).expect("the same PUSH");

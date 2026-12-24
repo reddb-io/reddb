@@ -292,7 +292,7 @@ impl RedDBRuntime {
 }
 
 /// Whether an earlier publication of the same group removes or replaces a row.
-fn taken_before(previous: &[RowPublication], collection: &str, id: EntityId) -> bool {
+pub(super) fn taken_before(previous: &[RowPublication], collection: &str, id: EntityId) -> bool {
     previous.iter().any(|rows| {
         rows.deletes
             .iter()

@@ -3571,42 +3571,25 @@ impl RedDBRuntime {
             }
         }
 
-        let xid = self.current_xid();
-        let mut inserted = Vec::new();
-        for message in &selected {
-            match insert_moved_queue_message(
-                store.as_ref(),
+        let moved = if self.queue_autocommit(store.as_ref()) {
+            self.move_queue_messages(&store, source, destination, &destination_config, &selected)
+        } else {
+            self.move_queue_messages_in_transaction(
+                &store,
+                source,
                 destination,
                 &destination_config,
-                message,
-                xid,
-            ) {
-                Ok(id) => inserted.push(id),
-                Err(err) => {
-                    for id in inserted {
-                        let _ = store.delete(destination, id);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        // The replicas get the messages before they lose them in the source
-        // queue: after an error they can be in both queues, but not in none.
-        self.send_stored_messages(destination, &inserted)?;
-
-        let (move_lifecycle, _move_ps, move_txn) = runtime_lifecycle(self, source);
-        for message in &selected {
-            move_lifecycle
-                .delete_with_state(source, message.id.raw(), &move_txn)
-                .map_err(map_qse)?;
-        }
+                &selected,
+            )
+        };
+        // Also after an error: some of the messages can have moved.
         if !selected.is_empty() {
             self.queue_hot_index().invalidate_queue(source);
             self.queue_hot_index().invalidate_queue(destination);
             self.invalidate_queue_result_cache(source);
             self.invalidate_queue_result_cache(destination);
         }
+        moved?;
 
         let selected_count = selected.len() as u64;
         self.audit_log().record_event(
@@ -3647,6 +3630,118 @@ impl RedDBRuntime {
             bookmark: None,
             notice: None,
         })
+    }
+
+    /// Moves messages in writes that each store some of them in the destination
+    /// and remove the same ones from the source, also for the replicas: after a
+    /// crash, every message is in one of the two queues, on every server.
+    fn move_queue_messages(
+        &self,
+        store: &UnifiedStore,
+        source: &str,
+        destination: &str,
+        config: &QueueRuntimeConfig,
+        messages: &[QueueMessageView],
+    ) -> RedDBResult<()> {
+        /// Together with the deliveries, far below the limits for one
+        /// transaction on the way to a replica.
+        const MESSAGES: usize = 1_024;
+        const BYTES: usize = 512 * 1024;
+
+        let mut rest = messages;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let count = rest
+                .iter()
+                .take(MESSAGES)
+                .take_while(|message| {
+                    let fits = bytes < BYTES;
+                    bytes +=
+                        crate::storage::unified::memory_size::value_heap_bytes(&message.payload);
+                    fits
+                })
+                .count();
+            let (now, later) = rest.split_at(count);
+            rest = later;
+
+            let (positions, positions_guard) =
+                self.reserve_queue_positions(store, destination, QueueSide::Right, count)?;
+            let mut rows = RowPublication::default();
+            for (message, position) in now.iter().zip(positions) {
+                let (mut entity, metadata) =
+                    moved_queue_message(store, destination, config, message, position, None)?;
+                entity.id = store.next_entity_id();
+                rows.inserts
+                    .push((destination.to_string(), entity, metadata));
+                rows.deletes.push((source.to_string(), message.id));
+                let state =
+                    super::primary_queue_store::message_state_rows(store, source, message.id.raw());
+                rows.deletes.extend(
+                    state
+                        .into_iter()
+                        .map(|id| (QUEUE_META_COLLECTION.to_string(), id)),
+                );
+            }
+            let too_many = self.refuse_queue_push(destination, None, config.max_size, count);
+            let taken: Vec<EntityId> = now.iter().map(|message| message.id).collect();
+            let from = source.to_string();
+            let stored = self.store_queue_rows_unless(rows, true, move |store, previous| {
+                for id in taken {
+                    if super::queue_records::taken_before(previous, &from, id)
+                        || store.try_get(&from, id, usize::MAX)?.is_none()
+                    {
+                        return Err(RedDBError::Query(format!(
+                            "message '{}' is no longer available on queue '{from}'",
+                            id.raw()
+                        )));
+                    }
+                }
+                too_many(store, previous)
+            })?;
+            drop(positions_guard);
+            for message in now {
+                forget_queue_message_lock(self, source, message.id);
+            }
+            if let Ok(stored) = stored {
+                stored.send()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// MOVE inside a transaction or a versioned operation, which makes all of
+    /// its changes visible together.
+    fn move_queue_messages_in_transaction(
+        &self,
+        store: &UnifiedStore,
+        source: &str,
+        destination: &str,
+        config: &QueueRuntimeConfig,
+        messages: &[QueueMessageView],
+    ) -> RedDBResult<()> {
+        let xid = self.current_xid();
+        let mut inserted = Vec::new();
+        for message in messages {
+            match insert_moved_queue_message(store, destination, config, message, xid) {
+                Ok(id) => inserted.push(id),
+                Err(err) => {
+                    for id in inserted {
+                        let _ = store.delete(destination, id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        // The replicas get the messages before they lose them in the source
+        // queue: after an error they can be in both queues, but not in none.
+        self.send_stored_messages(destination, &inserted)?;
+        let (lifecycle, _store, txn) = runtime_lifecycle(self, source);
+        for message in messages {
+            lifecycle
+                .delete_with_state(source, message.id.raw(), &txn)
+                .map_err(map_qse)?;
+        }
+        Ok(())
     }
 
     /// Issue #723: routine retries are observable through metrics
@@ -4594,6 +4689,27 @@ fn insert_moved_queue_message(
     xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
     let position = next_queue_position(store, queue, QueueSide::Right)?;
+    let (entity, metadata) = moved_queue_message(store, queue, config, message, position, xid)?;
+    let id = store
+        .insert_auto(queue, entity)
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    if let Some(metadata) = metadata {
+        store
+            .set_metadata(queue, id, metadata)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    }
+    Ok(id)
+}
+
+/// The row for `message` in the queue that it moves to.
+fn moved_queue_message(
+    store: &UnifiedStore,
+    queue: &str,
+    config: &QueueRuntimeConfig,
+    message: &QueueMessageView,
+    position: u64,
+    xid: Option<u64>,
+) -> RedDBResult<(UnifiedEntity, Option<Metadata>)> {
     let mut entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::QueueMessage {
@@ -4602,11 +4718,7 @@ fn insert_moved_queue_message(
         },
         EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: message.payload.clone(),
-            priority: if config.priority {
-                Some(message.priority)
-            } else {
-                None
-            },
+            priority: config.priority.then_some(message.priority),
             enqueued_at_ns: message.enqueued_at_ns,
             attempts: 0,
             max_attempts: config.max_attempts,
@@ -4617,19 +4729,9 @@ fn insert_moved_queue_message(
         entity.set_xmin(xid);
     }
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
-    let id = store
-        .insert_auto(queue, entity)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    if config.ttl_ms.is_some() || message.ordering_key.is_some() {
-        store
-            .set_metadata(
-                queue,
-                id,
-                queue_message_metadata(config.ttl_ms, None, message.ordering_key.as_deref()),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    }
-    Ok(id)
+    let metadata = (config.ttl_ms.is_some() || message.ordering_key.is_some())
+        .then(|| queue_message_metadata(config.ttl_ms, None, message.ordering_key.as_deref()));
+    Ok((entity, metadata))
 }
 
 fn queue_push_answer(
