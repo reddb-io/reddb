@@ -77,7 +77,9 @@ Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/releas
 
 ## Section search
 
-Click **Search docs** or press **Ctrl+K**, **Cmd+K** or **/**. The design system's CommandPalette shows common destinations before you type. Use the arrow keys to change the selection, Enter to open it or Escape to close search. The playground and interactive labs have direct shortcuts.
+Click **Search docs** or press **Ctrl+K**, **Cmd+K** or **/**. The design system's CommandPalette shows common destinations before you type. Use the arrow keys to change the selection, Enter to open it or Escape to close search. **Open SQL editor** keeps the current article and opens the bottom Developer Console. From the landing page it opens the editor in the Lab.
+
+Keep runnable examples in the article, SQL and local file controls in the Developer Console, and data exploration in the right drawer. The standalone SDK demo runs locally. The published `/browser/` directory hosts shared assets and redirects old bookmarks to the Lab editor.
 
 Opening the palette starts a dedicated worker. A small Rust WebAssembly module ranks keywords immediately after the index loads. Once the model is ready, multiword queries with a keyword match also search section vectors by cosine similarity. Weighted reciprocal rank fusion favors literal terms, and exact section titles take priority. All of this runs in the browser. The search worker sends no query text to a provider and never opens the playground database.
 
