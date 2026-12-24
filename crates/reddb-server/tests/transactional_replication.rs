@@ -539,7 +539,8 @@ fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
         let Some(rows) = store.get_collection(name) else {
             return Default::default();
         };
-        rows.query_all(|_| true)
+        // A replica keeps a removed row for its older readers.
+        rows.query_all(|row| row.xmax == 0)
             .into_iter()
             .map(|row| row.id.raw())
             .collect()

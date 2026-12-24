@@ -3119,10 +3119,13 @@ mod receipt_tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .unwrap();
-        rt.execute_query("CREATE TABLE items (id INTEGER, n INTEGER)")
-            .unwrap();
-        rt.execute_query("INSERT INTO items (id, n) VALUES (0, 0), (1, 0), (2, 0)")
-            .unwrap();
+        // UPDATEs of one table without a key wait for each other.
+        for table in 0..3 {
+            rt.execute_query(&format!("CREATE TABLE items{table} (n INTEGER)"))
+                .unwrap();
+            rt.execute_query(&format!("INSERT INTO items{table} (n) VALUES (0)"))
+                .unwrap();
+        }
         let primary = rt.primary_replication().unwrap();
         let store = rt.db().store();
         let logged = || rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
@@ -3132,10 +3135,10 @@ mod receipt_tests {
             // replicas.
             let sending = rt.inner.logical_sending.lock();
             let writers: Vec<_> = (0..3)
-                .map(|id| {
+                .map(|table| {
                     let rt = &rt;
                     scope.spawn(move || {
-                        rt.execute_query(&format!("UPDATE items SET n = 1 WHERE id = {id}"))
+                        rt.execute_query(&format!("UPDATE items{table} SET n = 1"))
                             .unwrap();
                     })
                 })
