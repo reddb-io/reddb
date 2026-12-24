@@ -504,9 +504,21 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
 
 /// Whether a column `name` can come from the FROM of `query`.
 fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
-    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
     match query {
-        QueryExpr::Table(table) => match &table.source {
+        QueryExpr::Table(table) => table_may_read(db, table, name),
+        QueryExpr::Join(join) => join_may_read(db, join, name),
+        _ => true,
+    }
+}
+
+pub(super) fn join_may_read(db: &RedDB, join: &JoinQuery, name: &str) -> bool {
+    is_row_field(name) || may_read(db, &join.left, name) || may_read(db, &join.right, name)
+}
+
+pub(super) fn table_may_read(db: &RedDB, table: &TableQuery, name: &str) -> bool {
+    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
+    is_row_field(name)
+        || match &table.source {
             None | Some(TableSource::Name(_)) => {
                 declares(db, &table.table, name) != Some(false)
                     || db
@@ -523,10 +535,7 @@ fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
                 columns, anchor, ..
             }) => columns.iter().any(is_name) || columns.is_empty() && may_give(db, anchor, name),
             Some(_) => true,
-        },
-        QueryExpr::Join(join) => may_read(db, &join.left, name) || may_read(db, &join.right, name),
-        _ => true,
-    }
+        }
 }
 
 /// Whether the rows of `query` can have a column `name`.
