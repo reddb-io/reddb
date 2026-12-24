@@ -242,7 +242,8 @@ mod tests {
         early
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .expect("write");
-        std::thread::sleep(Duration::from_millis(200));
+        // Wait for the listener to accept the earlier connection.
+        assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
 
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let http = crate::server::RedDBServer::new(runtime.clone());
@@ -253,7 +254,11 @@ mod tests {
         let mut listeners = listeners.into_iter();
         let (http_listener, grpc_listener) = (listeners.next().unwrap(), listeners.next().unwrap());
         let (http_kept, grpc_kept) = (kept.next().unwrap(), kept.next().unwrap());
-        assert_eq!(http_kept.len(), 1);
+        // The timed-out readiness request may still be queued as well.
+        let early_address = early.local_addr().expect("early client address");
+        assert!(http_kept
+            .iter()
+            .any(|stream| stream.peer_addr().ok() == Some(early_address)));
         tasks.spawn(super::super::serve_kept_connections(
             http.clone(),
             http_kept,
