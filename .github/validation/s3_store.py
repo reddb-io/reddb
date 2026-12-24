@@ -1,10 +1,9 @@
 """Backups in a real S3 interface: v1.62.26 and the new version (B-370, B-802, B-812, B-816).
-usage: python s3_store.py <old red with S3> <new red with S3> <MinIO container>
+usage: python s3_store.py <old red with S3> <new red with S3> 
 Loopback only, made-up data, temporary folders."""
 import http.client, json, os, shutil, subprocess, sys, tempfile, time
 
 OLD, NEW = map(os.path.abspath, sys.argv[1:3])
-MINIO = sys.argv[3]
 failed = []
 running = []
 
@@ -102,17 +101,17 @@ def log_parts(folder):
 
 def objects(prefix=""):
     """Names of the stored objects. MinIO keeps each one as a folder with xl.meta."""
-    out = subprocess.run(["docker", "exec", MINIO, "find", "/data/reddb", "-name", "xl.meta"], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["find", "/data/reddb", "-name", "xl.meta"], capture_output=True, text=True, check=True).stdout
     names = [line[len("/data/reddb/"):-len("/xl.meta")] for line in out.split()]
     return sorted(n for n in names if n.startswith(prefix))
 
 
 def content(name):
-    return subprocess.run(["docker", "exec", MINIO, "sh", "-c", "cat '/data/reddb/%s/xl.meta' | md5sum" % name], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["sh", "-c", "cat '/data/reddb/%s/xl.meta' | md5sum" % name], capture_output=True, text=True, check=True).stdout
 
 
 def remove(name):
-    subprocess.run(["docker", "exec", MINIO, "rm", "-r", "/data/reddb/" + name], check=True)
+    subprocess.run(["rm", "-r", "/data/reddb/" + name], check=True)
 
 
 def rows(p, port):
