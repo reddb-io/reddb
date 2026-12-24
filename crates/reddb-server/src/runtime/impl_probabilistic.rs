@@ -218,6 +218,8 @@ impl RedDBRuntime {
         let store = db.store();
 
         // 1. Canonical ADR 0087 single system collection `red.sketches.state`.
+        //    Dropped sketches count too: an older row must not bring one back.
+        let mut stored = std::collections::BTreeSet::new();
         if let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) {
             let mut latest_by_name: std::collections::BTreeMap<
                 String,
@@ -263,13 +265,18 @@ impl RedDBRuntime {
             })?;
             for (name, (_, kind, payload)) in latest_by_name {
                 self.install_probabilistic_state(&kind, &name, payload.as_deref());
+                stored.insert(name);
             }
         }
 
-        // 2. Read-only legacy fallback for pre-ADR-0087 per-sketch collections.
+        // 2. Sketches of v1.61 and older, each in its own collection. They are
+        //    newer than a value in `red.config`. `move_old_sketches` moves them.
         let snapshot = db.catalog_model_snapshot();
         for coll in snapshot.collections {
-            if coll.name == SKETCHES_STATE_COLLECTION || coll.declared_model.is_some() {
+            if coll.name == SKETCHES_STATE_COLLECTION
+                || coll.declared_model.is_some()
+                || stored.contains(&coll.name)
+            {
                 continue;
             }
             if coll.entities > 16 {
@@ -305,11 +312,57 @@ impl RedDBRuntime {
                 true
             })?;
             if let Some((_, kind, bytes)) = latest {
-                if self.sketch_kind_for(&coll.name).is_none() {
-                    self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
-                }
+                self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
             }
         }
+        Ok(())
+    }
+
+    /// Move the sketches of v1.61 and older into `red.sketches.state`, then drop
+    /// the collection each of them had. A start that is killed on the way leaves
+    /// the rest to the next one: such a collection has no declaration, a live
+    /// sketch has its name, and it holds nothing else.
+    pub(super) fn move_old_sketches(&self) -> RedDBResult<()> {
+        let db = self.db();
+        if db.options().read_only
+            || self.write_gate().is_read_only()
+            || db.options().storage_profile.deploy_profile == crate::storage::DeployProfile::Cluster
+        {
+            return Ok(());
+        }
+        let store = db.store();
+        let mut old = Vec::new();
+        for name in store.list_collections() {
+            if self.sketch_kind_for(&name).is_none() || db.collection_contract(&name).is_some() {
+                continue;
+            }
+            let Some(manager) = store.get_collection(&name) else {
+                continue;
+            };
+            let mut only_state = true;
+            manager.try_for_each_entity(usize::MAX, |entity| {
+                only_state = matches!(
+                    &entity.data,
+                    EntityData::Row(row) if row.get_field(PROB_STATE_KIND_FIELD).is_some()
+                );
+                only_state
+            })?;
+            if only_state {
+                old.push(name);
+            }
+        }
+        if old.is_empty() {
+            return Ok(());
+        }
+        self.persist_probabilistic_snapshots()?;
+        let _publication = store.vault_publication_lock.lock();
+        for name in &old {
+            self.publish_collection_drop(name)?;
+            access_rules::remove_stored_collection(&db, name)?;
+            db.remove_collection_contract(name)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        tracing::info!(sketches = %old.join(", "), "moved sketches of an older version to red.sketches");
         Ok(())
     }
 

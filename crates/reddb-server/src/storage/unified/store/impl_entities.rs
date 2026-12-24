@@ -982,6 +982,20 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.metadata", key)
     }
 
+    /// Refuse the database before recovery writes to it, if one of its
+    /// collections has a model this version can't read.
+    pub(super) fn check_collection_models(&self) -> std::io::Result<()> {
+        let document = self
+            .try_get_storage_metadata(super::PHYSICAL_METADATA_KEY)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        match document {
+            Some(reddb_types::Value::Text(document)) => {
+                crate::physical::check_collection_models(&document)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn try_get_key_value(
         &self,
         collection: &str,

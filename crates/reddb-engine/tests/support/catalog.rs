@@ -186,6 +186,37 @@ fn legacy_defaults_and_corruption() {
             "typed failure for retired model {retired}"
         );
     }
+
+    // A whole catalog opens without its old sketch declarations, and a refusal
+    // names every collection that needs work.
+    let named = |name: &str, model: &str| {
+        let mut value = collection_contract_to_json(&contract());
+        value["name"] = reddb_types::json::Value::String(name.into());
+        value["declared_model"] = reddb_types::json::Value::String(model.into());
+        value
+    };
+    let blob = |items: Vec<reddb_types::json::Value>| {
+        reddb_types::json::Value::Array(items)
+            .to_string_compact()
+            .into_bytes()
+    };
+    let restored = deserialize_collection_contracts(&blob(vec![
+        named("visitors", "hll"),
+        named("people", "table"),
+        named("hits", "sketch"),
+        named("seen", "filter"),
+    ]))
+    .expect("catalog with old sketches");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].name, "people");
+    let error = deserialize_collection_contracts(&blob(vec![
+        named("one", "mixed"),
+        named("people", "table"),
+        named("two", "mixed"),
+    ]))
+    .expect_err("mixed collections");
+    assert!(is_collection_contract_decode_error(&error));
+    assert!(error.to_string().contains("one, two"), "{error}");
 }
 
 fn schema_resolution() {

@@ -1100,6 +1100,7 @@ impl RedDBRuntime {
         runtime.publish_all_table_rules()?;
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
+            runtime.move_old_sketches()?;
         }
         if matches!(
             options.replication.role,
