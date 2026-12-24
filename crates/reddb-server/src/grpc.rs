@@ -55,6 +55,10 @@ use tonic::{Request, Response, Status};
 // `crate::grpc::proto::…` imports keep resolving.
 pub use reddb_grpc_proto as proto;
 
+/// The CLI asks only whether this listener can process a request. Ordinary
+/// Health and Ready calls still report the state of the database.
+pub(crate) const HEALTH_PROBE: &str = "x-reddb-health-probe";
+
 use proto::red_db_server::{RedDb, RedDbServer};
 use proto::{
     ask_stream_event, AskAnswerToken, AskReply, AskRequest, AskSources, AskStreamEvent,

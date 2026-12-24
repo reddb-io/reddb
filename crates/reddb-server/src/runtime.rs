@@ -2267,6 +2267,8 @@ pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+#[cfg(test)]
+mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
