@@ -188,7 +188,7 @@ spec:
     spec:
       serviceAccountName: reddb-ha
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 600 # a planned stop saves everything first
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -266,7 +266,7 @@ spec:
               path: /health/startup
               port: http
             periodSeconds: 5
-            failureThreshold: 30
+            failureThreshold: 360 # 30 minutes, a recovery can take long
             timeoutSeconds: 3
           readinessProbe:
             httpGet:
@@ -340,7 +340,7 @@ spec:
     spec:
       serviceAccountName: reddb-ha
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 600 # a planned stop saves everything first
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -442,7 +442,7 @@ spec:
               path: /health/startup
               port: http
             periodSeconds: 5
-            failureThreshold: 30
+            failureThreshold: 360 # 30 minutes, a recovery can take long
             timeoutSeconds: 3
           readinessProbe:
             httpGet:

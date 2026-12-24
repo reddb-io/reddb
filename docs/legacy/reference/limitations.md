@@ -51,8 +51,8 @@ the rows that only the other lists name. `DELETE ... WHERE id NOT IN (1, 2)` fol
 `DELETE ... WHERE id NOT IN (3, 4)` deletes every row. Read the IDs first, choose the rows
 to delete in your application, and use `IN` with those.
 
-An `INSERT` with three columns works up to about 1,000 rows between `BEGIN` and `COMMIT`.
-Without `BEGIN`, 10,000 rows in one `INSERT` worked. See also
+The limit applies to an `INSERT` too: with 10 columns, [253 to 371 rows fit](../query/insert.md#multiple-rows).
+For more rows at once, use [bulk insert](../query/insert.md#bulk-insert). See also
 [the limits of the parser](../security/parser-limits.md).
 
 ## Known Issues
