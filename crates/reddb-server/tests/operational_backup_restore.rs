@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
+use reddb_server::replication::ReplicationConfig;
 use reddb_server::storage::backend::{BackendError, LocalBackend, RemoteBackend};
 use reddb_server::storage::wal::PointInTimeRecovery;
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -334,4 +335,77 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
             .len(),
         1
     );
+}
+
+#[test]
+fn a_primary_restores_to_a_time_between_two_backups() {
+    let directory = tempfile::tempdir().expect("test directory");
+    let folder = |name: &str| {
+        let folder = directory.path().join(name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        folder
+    };
+    let remote = folder("remote");
+    let snapshots = format!("{}/", remote.join("snapshots").display());
+    let wal = format!("{}/", remote.join("wal").display());
+    let backend = Arc::new(LocalBackend);
+    let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+        .with_replication(ReplicationConfig::primary())
+        .with_remote_backend(backend.clone(), remote.join("head.rdb").to_string_lossy())
+        .with_metadata("red.config.backup.snapshot_prefix", &snapshots)
+        .with_metadata("red.config.wal.archive.prefix", &wal)
+        .with_metadata(
+            "red.config.backup.head_key",
+            remote.join("HEAD.json").to_string_lossy(),
+        );
+    let primary = RedDBRuntime::with_options(options).expect("primary");
+    // Changes and backups must not share a millisecond with the chosen times.
+    let now = || {
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+        wait();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time");
+        wait();
+        now.as_millis() as u64
+    };
+    let run = |sql: &str| primary.execute_query(sql).expect("write");
+    run("CREATE TABLE orders (id INTEGER, note TEXT)");
+    let mut times = Vec::new();
+    // Three backups with two inserts each, and one time after every insert.
+    for id in 1..=6 {
+        run(&format!(
+            "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
+        ));
+        times.push((now(), id));
+        if id % 2 == 0 {
+            assert!(primary.trigger_backup().expect("backup").uploaded);
+        }
+    }
+    // The first backup was made after the second insert.
+    for (time, last) in times.into_iter().filter(|(_, id)| *id > 2) {
+        let path = folder(&format!("restored-{last}")).join("data.rdb");
+        PointInTimeRecovery::new(backend.clone(), &snapshots, &wal)
+            .restore_to(time, &path)
+            .unwrap_or_else(|error| panic!("restore to order {last}: {error}"));
+        let restored =
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+        let found = restored
+            .execute_query("SELECT id, note FROM orders ORDER BY id")
+            .expect("read")
+            .result
+            .records
+            .iter()
+            .map(|row| (row.get("id").cloned(), row.get("note").cloned()))
+            .collect::<Vec<_>>();
+        let expected = (1..=last)
+            .map(|id| {
+                (
+                    Some(reddb_types::Value::Integer(id)),
+                    Some(reddb_types::Value::text(format!("order {id}"))),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected, "restored to order {last}");
+    }
 }
