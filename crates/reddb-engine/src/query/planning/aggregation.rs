@@ -632,7 +632,7 @@ fn render_binop_signature_name(op: BinOp) -> &'static str {
         BinOp::Mul => "MUL",
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
-        BinOp::Concat => "CONCAT",
+        BinOp::Concat => "||",
         BinOp::Eq
         | BinOp::Ne
         | BinOp::Lt

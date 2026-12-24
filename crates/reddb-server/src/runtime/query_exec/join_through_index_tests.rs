@@ -206,8 +206,12 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.id WHERE c.id = 42", false),
         // One table twice.
         ("SELECT a.id, b.id, b.total FROM orders a JOIN orders b ON a.customer = b.id WHERE a.id < 30", true),
-        // The conditions of a third table's join stay where they are.
-        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.id = 105", false),
+        // Only a qualified key of the inner join can narrow both reads.
+        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.id = 105", true),
+        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.id = 99999", true),
+        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE p.num = 105", false),
+        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id JOIN picks p ON p.num = c.id WHERE c.big = 105", false),
+        ("SELECT o.id, p.label FROM orders o JOIN customers c ON o.customer = c.id LEFT JOIN picks p ON p.num = c.id WHERE c.id = 105", false),
     ] {
         check(&runtime, sql, Some(uses_index));
     }

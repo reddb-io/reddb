@@ -181,6 +181,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let mut bound = query.clone();
+    through_index::copy_inner_key_condition(runtime, db, &mut bound);
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
         // key. Adding those projected columns leaves group membership intact.
