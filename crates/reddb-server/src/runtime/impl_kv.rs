@@ -2080,13 +2080,15 @@ impl<'a> KvAtomicOps<'a> {
             },
             crate::storage::EntityData::Row(row),
         );
-        self.stage_or_store_vault_version(
+        let stored = self.stage_or_store_vault_version(
             collection,
             key,
             entity,
             Metadata::with_fields(vault_tags_metadata(tags)),
             previous.as_ref().map(|entry| entry.id),
-        )
+        );
+        super::execution_context::forget_current_secrets();
+        stored
     }
 
     fn purge_vault_versions(&self, collection: &str, key: &str) -> RedDBResult<usize> {
@@ -2108,6 +2110,7 @@ impl<'a> KvAtomicOps<'a> {
         let versions = self.vault_versions(collection, key)?;
         let ids: Vec<_> = versions.iter().map(|entry| entry.id).collect();
         let deleted = self.runtime.delete_vault_versions(collection, &ids)?;
+        super::execution_context::forget_current_secrets();
         for id in &deleted {
             vault_store.context_index().remove_entity(*id);
         }

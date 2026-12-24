@@ -92,8 +92,8 @@ pub(crate) use super::execution_context::{
     current_role_projected, current_scope_override, current_secret_value,
     current_snapshot_requires_index_fallback, current_user_projected, has_scope_override_active,
     parse_set_local_tenant, update_current_config_value, update_current_kv_value,
-    update_current_secret_value, xids_visible_under_current_snapshot, ConfigSnapshotGuard,
-    CurrentSnapshotGuard, KvStoreGuard, ScopeOverrideGuard, SecretStoreGuard, TxLocalTenantGuard,
+    xids_visible_under_current_snapshot, ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard,
+    ScopeOverrideGuard, SecretStoreGuard, TxLocalTenantGuard,
 };
 
 /// Cheap prefix check for a leading `WITH` keyword. Used to gate the
@@ -1221,6 +1221,7 @@ impl RedDBRuntime {
                 | QueryExpr::DetachPolicy { .. }
                 | QueryExpr::MigratePolicyMode { dry_run: false, .. }
         );
+        super::statement_values::prepare(&expr)?;
         let mut query_result = match expr {
             QueryExpr::Function(ref command) => self.execute_function(query, command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {
@@ -1806,8 +1807,7 @@ impl RedDBRuntime {
                 } else {
                     Some(secret_sql_value_to_string(value)?)
                 };
-                self.set_user_secret(key, value.clone())?;
-                update_current_secret_value(key, value);
+                self.set_user_secret(key, value)?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("secret set: {key}"),
@@ -1826,7 +1826,6 @@ impl RedDBRuntime {
                     ));
                 }
                 self.set_user_secret(key, None)?;
-                update_current_secret_value(key, None);
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("secret deleted: {key}"),
@@ -4194,6 +4193,7 @@ impl RedDBRuntime {
         mode: QueryMode,
     ) -> RedDBResult<RuntimeQueryResult> {
         let statement = query_expr_name(&expr);
+        super::statement_values::prepare(&expr)?;
         match expr {
             QueryExpr::Function(command) => self.execute_function(query_str, &command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {

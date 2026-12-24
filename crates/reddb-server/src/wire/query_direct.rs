@@ -215,6 +215,15 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if tq.offset.is_some() {
         return false;
     }
+    // This path runs without a statement, so it can't tell who asks for a
+    // secret, a stored value or an embedding.
+    if tq
+        .where_expr
+        .as_ref()
+        .is_some_and(crate::runtime::where_subquery::expr_reads_as_caller)
+    {
+        return false;
+    }
     if tq.select_items.is_empty() {
         return false;
     }
@@ -1914,6 +1923,22 @@ mod tests {
         }
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         assert_eq!(nrows, 3, "fast path should emit exactly LIMIT rows");
+    }
+
+    /// A secret, a stored value or an embedding depends on who asks for it, and
+    /// the fast path does not know that.
+    #[test]
+    fn a_value_that_depends_on_the_caller_misses_the_fast_path() {
+        let rt = mk_runtime();
+        seed_users(&rt);
+        for value in [
+            "$secret.my.attack",
+            "KV(cache, open)",
+            "UPPER($secret.my.attack)",
+        ] {
+            let sql = format!("SELECT id FROM users WHERE age > 20 AND name = {value}");
+            assert!(try_handle_query_binary_direct(&rt, &sql).is_none(), "{sql}");
+        }
     }
 
     #[test]

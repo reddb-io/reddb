@@ -43,21 +43,24 @@ pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
 /// rights of the user who runs the statement. A scan worker does not know who
 /// that is.
 pub(super) fn reads_as_caller(filter: &Filter) -> bool {
-    any_expr(filter, &|expr| {
-        any_part(expr, |part| {
-            matches!(part, Expr::FunctionCall { name, .. }
-                if [
-                    "KV",
-                    "CONFIG",
-                    "__KV_REF",
-                    "SEMANTIC_CACHE_GET",
-                    "SEMANTIC_CACHE_PUT",
-                    "EMBED",
-                ]
-                .iter()
-                .any(|known| name.eq_ignore_ascii_case(known))
-                    || super::function_access::is_checked(name))
-        })
+    any_expr(filter, &expr_reads_as_caller)
+}
+
+pub(crate) fn expr_reads_as_caller(expr: &Expr) -> bool {
+    any_part(expr, |part| {
+        matches!(part, Expr::FunctionCall { name, .. }
+            if [
+                "KV",
+                "CONFIG",
+                "__KV_REF",
+                "__SECRET_REF",
+                "SEMANTIC_CACHE_GET",
+                "SEMANTIC_CACHE_PUT",
+                "EMBED",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+                || super::function_access::is_checked(name))
     })
 }
 

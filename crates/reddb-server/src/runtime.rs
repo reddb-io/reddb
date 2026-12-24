@@ -2368,6 +2368,9 @@ pub mod signed_writes_kind;
 pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
+mod statement_values;
+#[cfg(test)]
+mod statement_values_tests;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_definition;
 mod table_row_mvcc_resolver;
@@ -2379,7 +2382,7 @@ mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
-mod where_subquery;
+pub(crate) mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

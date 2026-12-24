@@ -659,7 +659,7 @@ fn special_default_expr_value(
     }
 }
 
-fn expr_path_text(expr: &Expr) -> Option<String> {
+pub(super) fn expr_path_text(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Column { field, .. } => field_ref_path_text(field),
         Expr::Literal { value, .. } => literal_path_text(value),
@@ -799,6 +799,9 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
 /// lookup as `ASK` and `AUTO EMBED`, and reports every failure: a stored `NULL`
 /// would look like a row without text. Empty text has no embedding.
 pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDBResult<Value> {
+    if let Some(embedding) = super::execution_context::kept_embedding(text, provider) {
+        return Ok(embedding);
+    }
     let text = match text {
         Value::Null => return Ok(Value::Null),
         Value::Text(text) => text.to_string(),
