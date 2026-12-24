@@ -3596,6 +3596,11 @@ impl RedDBRuntime {
             };
             target_scan.find_target_ids()?
         };
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            &query.table,
+            super::index_store::MutationTestPhase::DmlTargetsSelected,
+        );
         #[cfg(not(target_family = "wasm"))]
         let ids_to_update = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
             &store,
