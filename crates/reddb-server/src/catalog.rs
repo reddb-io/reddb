@@ -786,6 +786,25 @@ pub(crate) fn take_observed_entities_for_test() -> usize {
     OBSERVED_ENTITIES.with(|count| count.replace(0))
 }
 
+#[cfg(test)]
+thread_local! {
+    static CATALOG_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts snapshots of the catalog, and the entities that they visit.
+#[cfg(test)]
+pub(crate) fn count_catalog_read_for_test(snapshots: usize, entities: usize) {
+    CATALOG_READS.with(|count| {
+        let (before_snapshots, before_entities) = count.get();
+        count.set((before_snapshots + snapshots, before_entities + entities));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_catalog_reads_for_test() -> (usize, usize) {
+    CATALOG_READS.with(|count| count.replace((0, 0)))
+}
+
 /// The number of entities comes from the manager's counter, which includes those
 /// that are only on disk. They are not read here: this runs for many statements.
 fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize, usize) {
@@ -793,6 +812,8 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
     manager.for_each_entity(|entity| {
         #[cfg(test)]
         OBSERVED_ENTITIES.with(|count| count.set(count.get() + 1));
+        #[cfg(test)]
+        count_catalog_read_for_test(0, 1);
         observations.observe(entity);
         true
     });
