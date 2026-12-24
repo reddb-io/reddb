@@ -3482,40 +3482,7 @@ impl GrowingSegment {
         modified_columns: &[String],
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
-        if !self.has_live_entity(entity.id) {
-            return Err(SegmentError::NotFound(entity.id));
-        }
-        self.drop_sealed_zones_of_new_values(entity);
-        self.apply_hot_update_with_metadata(entity, modified_columns, metadata)?;
-        self.last_write_at = current_unix_secs();
-        Ok(())
-    }
-
-    /// The intervals of a sealed segment cover the values it was sealed with.
-    /// A column that gets another value goes back to its plain lower and upper
-    /// bound, which every change widens.
-    fn drop_sealed_zones_of_new_values(&mut self, entity: &UnifiedEntity) {
-        if self.sealed_col_zones.is_empty() {
-            return;
-        }
-        let EntityData::Row(new) = &entity.data else {
-            return;
-        };
-        let old = self.get(entity.id).and_then(|old| old.data.as_row());
-        let changed: Vec<&str> = new
-            .iter_fields()
-            .filter(|(column, value)| {
-                self.sealed_col_zones.contains_key(*column)
-                    && old.and_then(|old| old.get_field(column)) != Some(*value)
-            })
-            .map(|(column, _)| column)
-            .collect();
-        for column in changed {
-            if let Some(zone) = self.sealed_col_zones.remove(column) {
-                let bytes: usize = zone.intervals.iter().map(ColZone::payload_bytes).sum();
-                self.zone_payload_bytes = self.zone_payload_bytes.saturating_sub(bytes);
-            }
-        }
+        self.apply_hot_update_with_metadata(entity, modified_columns, metadata)
     }
 }
 

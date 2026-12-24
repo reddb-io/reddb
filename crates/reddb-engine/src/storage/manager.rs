@@ -181,14 +181,15 @@ struct SourceProgress {
     id: SegmentId,
     /// Ids copied out of this source into the merged segment.
     copied: Vec<EntityId>,
-    /// The source's mutation counter when the run opened it, and `None` before
-    /// that. The swap brings every row that was deleted or changed since then
-    /// up to date.
+    /// The source's tombstone count when the run opened it, and `None` before
+    /// that. Tombstones only ever grow, so a source whose count is unchanged at
+    /// swap time saw no deletes after we started reading it — and every row we
+    /// copied out of it is still live. Anything else needs a per-row check.
     ///
     /// Recording this when the source is *opened*, not when it is drained, is
     /// what makes the check sound: a row deleted between two copy ticks would
     /// otherwise be invisible to the swap and get resurrected.
-    revision_at_open: Option<u64>,
+    tombstones_at_open: Option<usize>,
 }
 
 struct PhysicalRootCacheEntry {
@@ -2471,24 +2472,43 @@ impl SegmentManager {
         None
     }
 
-    /// Change a row in the sealed segment that holds it. A row that left its
-    /// segment for the growing one would be in neither for a moment, and a full
-    /// read that has already passed the growing segment would never see it.
-    fn update_sealed(
+    fn find_sealed_segment_arc(&self, id: EntityId) -> Option<Arc<ShardedRwLock<GrowingSegment>>> {
+        let sealed = self.sealed.read();
+        sealed
+            .iter()
+            .find(|segment_arc| segment_arc.read().contains(id))
+            .map(Arc::clone)
+    }
+
+    fn rewrite_sealed_entity_into_growing(
         &self,
-        entity: &UnifiedEntity,
+        entity: UnifiedEntity,
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
-        // Held until the change is done: a merge replaces segments in this list.
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
-            if segment.read().contains(entity.id) {
-                return segment
-                    .write()
-                    .force_update_with_metadata(entity, &[], metadata);
+        let entity_id = entity.id;
+        let sealed_arc = self
+            .find_sealed_segment_arc(entity_id)
+            .ok_or(SegmentError::NotFound(entity_id))?;
+
+        let metadata_to_apply = {
+            let mut sealed = sealed_arc.write();
+            let existing_metadata = sealed.get_metadata(entity_id);
+            if !sealed.force_delete(entity_id) {
+                return Err(SegmentError::NotFound(entity_id));
             }
-        }
-        Err(SegmentError::NotFound(entity.id))
+            metadata.cloned().or(existing_metadata)
+        };
+
+        let growing_id = self.with_restoration_segment(entity_id, |growing| {
+            growing.insert_preserving_sequence(entity)?;
+            if let Some(metadata) = metadata_to_apply {
+                growing.set_metadata(entity_id, metadata)?;
+            }
+            Ok(growing.id())
+        })?;
+
+        self.entity_segment.write().insert(entity_id, growing_id);
+        Ok(())
     }
 
     /// Stamp `xmax` (or `branch_xmax`) in place on all growing-segment entities
@@ -2588,7 +2608,7 @@ impl SegmentManager {
         }
 
         if let Some(entity) = entity.take() {
-            return self.update_sealed(&entity, None);
+            return self.rewrite_sealed_entity_into_growing(entity, None);
         }
 
         Err(SegmentError::NotFound(entity_id))
@@ -2638,7 +2658,7 @@ impl SegmentManager {
         }
 
         if let Some(entity) = entity.take() {
-            self.update_sealed(&entity, metadata)?;
+            self.rewrite_sealed_entity_into_growing(entity, metadata)?;
             if metadata.is_some() {
                 self.metadata_expiry.write().replace(entity_id, deadline_ms);
             }
@@ -2685,7 +2705,7 @@ impl SegmentManager {
         }
 
         if let Some(entity) = entity.take() {
-            return self.update_sealed(&entity, None);
+            return self.rewrite_sealed_entity_into_growing(entity, None);
         }
 
         Err(SegmentError::NotFound(entity_id))
@@ -2740,7 +2760,7 @@ impl SegmentManager {
         }
 
         if let Some(entity) = entity.take() {
-            self.update_sealed(&entity, metadata)?;
+            self.rewrite_sealed_entity_into_growing(entity, metadata)?;
             if metadata.is_some() {
                 self.metadata_expiry.write().replace(entity_id, deadline_ms);
             }
@@ -3097,7 +3117,7 @@ impl SegmentManager {
         }
 
         if let Some(entity) = self.get(id) {
-            return self.update_sealed(&entity, Some(&metadata));
+            return self.rewrite_sealed_entity_into_growing(entity, Some(&metadata));
         }
 
         Err(SegmentError::NotFound(id))
@@ -3623,33 +3643,17 @@ impl SegmentManager {
         });
     }
 
-    /// The growing segment and the sealed ones as they are at one moment, in
-    /// the lock order of sealing. Looking at one list after the other finds a
-    /// segment twice that is sealed in between. No list stays locked, so a long
-    /// read doesn't hold up a seal, and with it every writer.
-    #[allow(clippy::type_complexity)]
-    fn segments_at_once(
-        &self,
-    ) -> (
-        Option<Arc<ShardedRwLock<GrowingSegment>>>,
-        Vec<Arc<ShardedRwLock<GrowingSegment>>>,
-    ) {
-        let growing = self.growing.read();
-        let sealed = self.sealed.read();
-        (growing.clone(), sealed.clone())
-    }
-
     fn for_each_entity_source(
         &self,
         mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
     ) {
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             if !growing.for_each_fast(|entity| callback(&growing, entity)) {
                 return;
             }
         }
+        let sealed = self.sealed.read();
         for segment_arc in sealed.iter() {
             let segment = segment_arc.read();
             if !segment.for_each_fast(|entity| callback(&segment, entity)) {
@@ -3666,11 +3670,10 @@ impl SegmentManager {
     ) where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        let (growing, sealed) = self.segments_at_once();
         // Growing segment — direct iteration (no Box<dyn>)
         // Try non-blocking read first; fall back to blocking only when a writer
         // is actively holding the write lock (rare in read-heavy workloads).
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
                 return;
             }
@@ -3685,6 +3688,7 @@ impl SegmentManager {
         }
 
         // Sealed segments
+        let sealed = self.sealed.read();
         for segment_arc in sealed.iter() {
             if !before_segment() {
                 return;
@@ -3791,8 +3795,7 @@ impl SegmentManager {
         // Growing segment — always sequential (single writer lock,
         // usually small working set).
         let mut acc = init();
-        let (growing, segments) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = if let Some(g) = growing_arc.try_read() {
                 g
             } else {
@@ -3804,7 +3807,14 @@ impl SegmentManager {
             });
         }
 
-        // Sealed segments: rayon workers fan out without blocking writers.
+        // Sealed segments — snapshot the Arc list under the read lock,
+        // then drop the lock so rayon workers can fan out without
+        // blocking writers.
+        let segments: Vec<_> = {
+            let sealed = self.sealed.read();
+            sealed.iter().cloned().collect()
+        };
+
         if segments.len() <= 1 {
             for seg_arc in &segments {
                 let seg = seg_arc.read();
@@ -3855,8 +3865,7 @@ impl SegmentManager {
         use rayon::prelude::*;
 
         let mut acc = init();
-        let (growing, segments) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = if let Some(g) = growing_arc.try_read() {
                 g
             } else {
@@ -3867,6 +3876,11 @@ impl SegmentManager {
                 true
             });
         }
+
+        let segments: Vec<_> = {
+            let sealed = self.sealed.read();
+            sealed.iter().cloned().collect()
+        };
 
         if segments.len() <= 1 {
             for seg_arc in &segments {
@@ -3929,8 +3943,7 @@ impl SegmentManager {
         // (holding the write lock), try_read() returns None and we fall back to
         // the blocking read.  In low-contention workloads (reads far outnumber
         // writes) the try_read() almost always succeeds and readers never stall.
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             scan_stats.segments_total += 1;
             scan_stats.segments_scanned += 1;
             let growing = if let Some(g) = growing_arc.try_read() {
@@ -3944,6 +3957,7 @@ impl SegmentManager {
         }
 
         // Sealed segments — check zone maps before iterating
+        let sealed = self.sealed.read();
         for segment_arc in sealed.iter() {
             scan_stats.segments_total += 1;
             let segment = segment_arc.read();
@@ -4006,8 +4020,7 @@ impl SegmentManager {
 
         // Growing segment — always scan, no zone skip (zones are partial).
         // Non-blocking try_read() avoids stalling behind in-progress inserts.
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             scan_stats.segments_total += 1;
             scan_stats.segments_scanned += 1;
             let growing = if let Some(g) = growing_arc.try_read() {
@@ -4019,6 +4032,7 @@ impl SegmentManager {
         }
 
         // Sealed segments: zone-prune on main thread, then scan in parallel.
+        let sealed = self.sealed.read();
         // Collect only the segments that survive zone-predicate pruning.
         let surviving: Vec<_> = sealed
             .iter()
@@ -4170,11 +4184,10 @@ impl SegmentManager {
                 false
             });
         };
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing) = growing {
+        if let Some(growing) = self.growing.read().as_ref() {
             collect(&growing.read());
         }
-        for segment in sealed {
+        for segment in self.sealed.read().iter() {
             collect(&segment.read());
         }
         rows
@@ -4194,8 +4207,7 @@ impl SegmentManager {
         let mut visible = |entity: &UnifiedEntity| {
             (key.is_some() && !Self::scan_entity_visible(snapshot, entity)) || visit(entity)
         };
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing) = growing {
+        if let Some(growing) = self.growing.read().as_ref() {
             if !growing
                 .read()
                 .visit_queue_dedup(queue, key, now, &mut visible)
@@ -4203,7 +4215,7 @@ impl SegmentManager {
                 return;
             }
         }
-        for segment in sealed {
+        for segment in self.sealed.read().iter() {
             if !segment
                 .read()
                 .visit_queue_dedup(queue, key, now, &mut visible)
@@ -4586,8 +4598,7 @@ impl SegmentManager {
 
         // Query growing segment — try non-blocking read first (avoids stalling
         // behind an in-progress insert; falls back to blocking if writer is active).
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = if let Some(g) = growing_arc.try_read() {
                 g
             } else {
@@ -4599,6 +4610,7 @@ impl SegmentManager {
         }
 
         // Query sealed segments — parallel when multiple exist AND multi-core
+        let sealed = self.sealed.read();
         let use_parallel = sealed.len() > 1 && crate::execution::should_parallelize();
         if use_parallel {
             let filter_ref = &filter;
@@ -4670,13 +4682,13 @@ impl SegmentManager {
         let mut results = Vec::new();
 
         // Growing segment
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             results.extend(growing.filter_metadata(filters));
         }
 
         // Sealed segments
+        let sealed = self.sealed.read();
         for segment in sealed.iter() {
             results.extend(segment.filter_metadata(filters));
         }
@@ -4689,8 +4701,7 @@ impl SegmentManager {
         let mut results = Vec::new();
 
         // Growing segment
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
+        if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             for entity in growing.iter_kind(kind) {
                 results.push(entity.clone());
@@ -4701,6 +4712,7 @@ impl SegmentManager {
         // `Arc<RwLock<GrowingSegment>>` impl of `iter_kind` — that one cannot
         // hand out references across the lock, so it returns an empty iterator
         // and every sealed entity was silently missing from the result.
+        let sealed = self.sealed.read();
         for segment_arc in sealed.iter() {
             let segment = segment_arc.read();
             for entity in segment.iter_kind(kind) {
@@ -4861,7 +4873,7 @@ impl SegmentManager {
                 .map(|id| SourceProgress {
                     id,
                     copied: Vec::new(),
-                    revision_at_open: None,
+                    tombstones_at_open: None,
                 })
                 .collect(),
             merged_id,
@@ -5019,11 +5031,11 @@ impl SegmentManager {
                 continue;
             };
 
-            if run.sources[run.cursor].revision_at_open.is_none() {
+            if run.sources[run.cursor].tombstones_at_open.is_none() {
                 let source = source_arc.read();
                 run.pending_ids = source.live_entity_ids();
                 run.pending_cursor = 0;
-                run.sources[run.cursor].revision_at_open = Some(source.checkpoint_revision());
+                run.sources[run.cursor].tombstones_at_open = Some(source.tombstone_count());
             }
 
             {
@@ -5055,10 +5067,9 @@ impl SegmentManager {
 
     /// Atomically replace the source segments with the merged one.
     ///
-    /// The `sealed` write lock is the boundary: a reader takes the whole list
-    /// under the read lock, so it observes either the old set or the new set,
-    /// never a gap and never both copies of a row. A change of a sealed row
-    /// holds the read lock too, so none is lost in a source that is replaced.
+    /// The `sealed` write lock is the boundary: a reader holds the read lock
+    /// for the whole of its scan, so it observes either the old set or the new
+    /// set, never a gap and never both copies of a row.
     fn finish_consolidation(&self, mut run: Consolidation) {
         let mut sealed = self.sealed.write();
 
@@ -5076,8 +5087,10 @@ impl SegmentManager {
         }
         positions.sort_unstable();
 
-        // Rows deleted from a source after we copied them must not come back,
-        // and changed ones not in their old form.
+        // Rows deleted from a source after we copied them must not come back.
+        // A source whose tombstone count is unchanged saw no deletes while the
+        // merge ran, so its copied rows need no per-row check.
+        let mut stale = Vec::new();
         for source in &run.sources {
             let Some(source_arc) = sealed
                 .iter()
@@ -5086,23 +5099,19 @@ impl SegmentManager {
                 continue;
             };
             let segment = source_arc.read();
-            let Some(opened) = source.revision_at_open else {
+            if source.tombstones_at_open == Some(segment.tombstone_count()) {
                 continue;
-            };
-            let changed = segment.checkpoint_mutations_since(opened);
-            for &id in changed.as_ref().unwrap_or(&source.copied) {
-                let Some(row) = segment.get(id) else {
-                    run.merged.evict_entity(id);
-                    continue;
-                };
-                if run.merged.get(id) != Some(row)
-                    || run.merged.metadata_fields(id) != segment.metadata_fields(id)
-                {
-                    run.merged
-                        .force_update_with_metadata(row, &[], segment.get_metadata(id).as_ref())
-                        .expect("invariant: a sealed segment gets no new rows");
-                }
             }
+            stale.extend(
+                source
+                    .copied
+                    .iter()
+                    .copied()
+                    .filter(|id| !segment.contains(*id)),
+            );
+        }
+        for id in stale {
+            run.merged.evict_entity(id);
         }
 
         let reclaimed_bytes: u64 = positions
