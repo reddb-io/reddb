@@ -2905,7 +2905,9 @@ impl RedDBRuntime {
         entity.set_xmin(writer_xid);
         self.stamp_vcs_creation(collection, &mut entity)?;
 
-        let store = self.inner.db.snapshot().store();
+        let db = self.inner.db.snapshot();
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
+        let store = db.store();
         let id = store
             .insert_auto(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
