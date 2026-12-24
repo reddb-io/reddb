@@ -122,7 +122,7 @@
   let directCents = $state(16000)
   let title = $state('Query result'), error = $state('')
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
-  let setup = $state<{ note: string; resume: () => Promise<void> }>()
+  let setup = $state<{ note: string; allowEmpty: boolean; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
   const report: engine.Progress = (label, fraction) => { progress = label === undefined ? undefined : { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
@@ -144,23 +144,26 @@
     if (deleted) save(lastFile ? [] : history.filter(entry => entry.source !== deleted))
     if (isFlightMode(mode)) { mode = ''; airports = new Map(); cityCountries = new Map() }
   }
-  function needsSetup(e: unknown, resume: () => Promise<void>) {
+  function needsSetup(e: unknown, resume: () => Promise<void>, allowEmpty = false) {
     if (!(e instanceof engine.SampleRequired)) return false
-    if (drawerOpen) setup = { note: e.message, resume }
+    if (drawerOpen) setup = { note: e.message, allowEmpty, resume }
     return true
   }
-  async function confirmSetup() {
+  async function confirmSetup(empty = false) {
     if (busy || !setup) return
     const { resume } = setup
     busy = true; error = ''
-    try { await engine.connect(report, true) }
+    try {
+      if (empty) await engine.createEmpty()
+      else await engine.connect(report, true)
+    }
     catch (e) { error = e instanceof Error ? e.message : String(e); return }
     finally { busy = false; progress = undefined }
     setup = undefined
     if (drawerOpen) await resume()
   }
 
-  async function execute(inline = false, bindings = '') {
+  async function execute(inline = false, bindings?: string) {
     if (busy || !sql.trim()) return
     busy = true; error = ''; edges = undefined; result = undefined; drawerOpen = true
     const algorithm = mode, start = source, end = target
@@ -178,11 +181,13 @@
     const flight = isFlightMode(algorithm)
     const criterion = algorithm === 'flight-fare' ? 'Lowest fare' : 'Fewest connections'
     try {
-      let values: unknown = []
-      if (bindings.trim()) {
-        try { values = JSON.parse(bindings) }
+      let values: unknown[] = []
+      if (bindings?.trim()) {
+        let parsed: unknown
+        try { parsed = JSON.parse(bindings) }
         catch { throw new Error('Enter parameters as a JSON array, for example [1, "Lisbon"].') }
-        if (!Array.isArray(values)) throw new Error('Parameters must be a JSON array.')
+        if (!Array.isArray(parsed)) throw new Error('Parameters must be a JSON array.')
+        values = parsed
       }
       if (flight) {
         phase = 'Load airport catalog'
@@ -202,7 +207,7 @@
       statements.push(statement)
       let data: Rows
       try {
-        data = sandbox ? await sandbox.query(statement) : await engine.query(statement, report, values as unknown[])
+        data = sandbox ? await sandbox.query(statement) : await engine.query(statement, report, values)
         finishPhase()
       } finally { await sandbox?.close() }
       if (/^(CREATE|DROP|ALTER)\b/i.test(statement.trim())) collections = undefined
@@ -257,7 +262,8 @@
       if (data.columns.includes('origin') && data.columns.includes('destination')) edges = data
       if (inline) { showInline(algorithm, result); drawerOpen = false }
     } catch (e) {
-      if (needsSetup(e, () => execute(inline, bindings))) return
+      // Article examples depend on the sample. A custom SQL statement can start from scratch.
+      if (needsSetup(e, () => execute(inline, bindings), !algorithm && bindings !== undefined)) return
       finishPhase()
       error = e instanceof Error ? e.message : String(e)
     } finally { busy = false; progress = undefined }
@@ -306,7 +312,7 @@
     if (busy) return
     busy = true; error = ''
     try { collections = await engine.openSample(report) }
-    catch (e) { if (!needsSetup(e, browse)) error = e instanceof Error ? e.message : String(e) }
+    catch (e) { if (!needsSetup(e, browse, true)) error = e instanceof Error ? e.message : String(e) }
     finally { busy = false; progress = undefined }
   }
   function inspect(name: string) {

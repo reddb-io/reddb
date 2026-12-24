@@ -14,7 +14,7 @@
   import { isFlightMode } from './docs-flights'
   let { open = $bindable(false), result, edges, title, error, busy, collections, setup, progress, confirmSetup, closed, mode = $bindable(), source = $bindable(), target = $bindable(), airports, cityCountries, browse, inspect, inspectNative, edit, viewQuery, rerun }: {
     open: boolean; result?: Result; edges?: Rows; title: string; error: string; busy: boolean; collections?: ExplorerCollection[]
-    setup?: { note: string }; progress?: { label: string; fraction?: number }; confirmSetup: () => void; closed: () => void
+    setup?: { note: string; allowEmpty: boolean }; progress?: { label: string; fraction?: number }; confirmSetup: (empty?: boolean) => void; closed: () => void
     inspectNative: (type: NativeType, key: string | number) => void
     mode: string; source: string; target: string; airports: ReadonlyMap<string, string>
     cityCountries: ReadonlyMap<string, string>
@@ -113,7 +113,10 @@
           {#snippet actions()}
             {#if setup.note}<p>{setup.note}</p>{/if}
             {#if error}<p class="tool-error" role="alert">{error}</p>{/if}
-            <Button disabled={busy} onclick={confirmSetup}>Create local database</Button>
+            <Button disabled={busy} onclick={() => confirmSetup()}>Create local database</Button>
+            {#if setup.allowEmpty}
+              <Button variant="secondary" disabled={busy} onclick={() => confirmSetup(true)}>Start with an empty database</Button>
+            {/if}
           {/snippet}
         </EmptyState>
       </div>
@@ -189,7 +192,7 @@
       {/if}</div>
       {#if view === 'json'}
         {#if result.rows.length > 100}<p>Showing the first 100 rows.</p>{/if}
-        <pre class="json-document"><code>{JSON.stringify({ columns: result.columns, rows: result.rows.slice(0, 100) }, null, 2)}</code></pre>
+        <pre class="json-document"><code>{JSON.stringify({ columns: result.columns, rows: result.rows.slice(0, 100) }, (_, v) => typeof v === 'bigint' ? v.toString() : v, 2)}</code></pre>
       {:else if view === 'documents' || view === 'kv'}
         {#key result}<DocsCollectionValues {result} {view}/>{/key}
       {:else if view === 'document'}
