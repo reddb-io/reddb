@@ -20,7 +20,6 @@ mod timeline;
 mod wal;
 
 pub use basebackup::*;
-pub(crate) use rebootstrap::fsync_parent_dir;
 pub use rebootstrap::*;
 pub use relay::*;
 pub use slots::*;
