@@ -124,6 +124,8 @@ fn a_cast_of_null_is_null_and_not_the_text() {
         ("CAST(a AS FLOAT)", "7", "NULL"),
         ("COALESCE(CAST(a AS TEXT), 'none')", "7", "none"),
         ("CAST(a AS TEXT) || 'x'", "7x", "NULL"),
+        ("'x' || CAST(a AS TEXT)", "x7", "NULL"),
+        ("COALESCE('x' || CAST(a AS TEXT), 'none')", "x7", "none"),
         ("CONCAT(CAST(a AS TEXT), 'x')", "7x", "x"),
         (
             "CASE WHEN CAST(a AS TEXT) IS NULL THEN 1 ELSE 0 END",
