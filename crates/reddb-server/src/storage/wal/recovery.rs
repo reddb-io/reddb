@@ -801,7 +801,7 @@ mod tests {
         let check = |target_time, reached, archived, current_lsn| {
             RestorePlan {
                 timeline_id: "main".into(),
-                snapshot_key: "2-200.snapshot".into(),
+                snapshot_key: reddb_file::archived_snapshot_key("", 2, 200),
                 snapshot_id: 2,
                 snapshot_time: 200,
                 base_lsn: 20,
@@ -812,7 +812,7 @@ mod tests {
                 log_end: reached,
                 newest_backup: Ok(reddb_file::BackupHead {
                     timeline_id: "main".into(),
-                    snapshot_key: "3-300.snapshot".into(),
+                    snapshot_key: reddb_file::archived_snapshot_key("", 3, 300),
                     snapshot_id: 3,
                     snapshot_time: 300,
                     current_lsn,
