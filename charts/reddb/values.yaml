@@ -379,7 +379,9 @@ primary:
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
-  terminationGracePeriodSeconds: 60
+  # A planned stop saves everything first. Kubernetes kills the server when that
+  # takes longer than this. A server that is done earlier doesn't wait.
+  terminationGracePeriodSeconds: 600
 
   updateStrategy:
     type: RollingUpdate
@@ -431,7 +433,9 @@ replica:
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
-  terminationGracePeriodSeconds: 60
+  # A planned stop saves everything first. Kubernetes kills the server when that
+  # takes longer than this. A server that is done earlier doesn't wait.
+  terminationGracePeriodSeconds: 600
 
   updateStrategy:
     type: RollingUpdate
@@ -496,7 +500,9 @@ cluster:
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
-  terminationGracePeriodSeconds: 60
+  # A planned stop saves everything first. Kubernetes kills the server when that
+  # takes longer than this. A server that is done earlier doesn't wait.
+  terminationGracePeriodSeconds: 600
 
   updateStrategy:
     type: RollingUpdate
@@ -553,13 +559,17 @@ router:
 # -----------------------------------------------------------------------------
 probes:
   # "httpGet" (recommended, low-overhead, surfaces /health/ready cluster state)
-  # or "exec" (legacy `/usr/local/bin/red health` exec probe).
+  # or "exec" (readiness runs `red health ready`, which older images
+  # treat as `red health`).
   type: httpGet
   startup:
     enabled: true
     path: /health/startup
     periodSeconds: 5
-    failureThreshold: 30
+    # 30 minutes. The server answers only when its recovery is done, and
+    # Kubernetes restarts it when this limit is over. A server that crashes
+    # during its start is restarted at once, whatever the limit.
+    failureThreshold: 360
     timeoutSeconds: 3
   liveness:
     enabled: true

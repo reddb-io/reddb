@@ -12575,7 +12575,10 @@ mod b111_single_seg_group_by_tests {
     use reddb_types::Value;
 
     fn mk_runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime")
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime");
+        runtime.hardware_governor().stay_balanced_for_test();
+        runtime
     }
 
     fn open_persistent(path: &std::path::Path) -> RedDBRuntime {

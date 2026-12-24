@@ -4828,7 +4828,11 @@ mod hydration_tests {
         );
 
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            // The clean-up of the row deleted below can meet one of the reads.
+            // It then leaves that row in memory, and the read can't learn the
+            // limits of the block.
+            rt.stop_background_tasks_for_test();
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable result cache");
             rt.execute_query("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'")
