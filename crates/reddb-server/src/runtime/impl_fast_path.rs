@@ -1626,7 +1626,7 @@ fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
     Some((collection, raw_key))
 }
 
-/// Splits `SELECT * FROM <table> WHERE _entity_id = <id>` into the text before
+/// Splits `SELECT … FROM <table> WHERE _entity_id = <id>` into the text before
 /// `WHERE`, the table and the ID.
 fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
     let q = query.trim();
@@ -1656,6 +1656,15 @@ thread_local! {
     /// committed. A hook of the index store turns the fast way off.
     pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Whether the text before `WHERE` selects the plain row.
+fn selects_all_columns(head: &str) -> bool {
+    let mut words = head.split_whitespace().skip(1);
+    words.next() == Some("*")
+        && words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("FROM"))
 }
 
 impl RedDBRuntime {
@@ -4106,8 +4115,8 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        let (_, table_name, entity_id) = parse_entity_lookup(query)?;
-        if !self.entity_lookup_needs_no_check(table_name) {
+        let (head, table_name, entity_id) = parse_entity_lookup(query)?;
+        if !selects_all_columns(head) || !self.entity_lookup_needs_no_check(table_name) {
             return None;
         }
 
@@ -4163,10 +4172,10 @@ impl RedDBRuntime {
 
     /// `query` with `rid` in place of `_entity_id`, when it is a lookup that
     /// [`Self::try_fast_entity_lookup`] leaves to the full path. That path has
-    /// all the checks, but knows the row ID only as `rid`.
+    /// all the checks and reads the select list, but knows the row ID only as `rid`.
     pub(super) fn checked_entity_lookup(&self, query: &str) -> Option<String> {
         let (head, table, entity_id) = parse_entity_lookup(query)?;
-        (!self.entity_lookup_needs_no_check(table))
+        (!selects_all_columns(head) || !self.entity_lookup_needs_no_check(table))
             .then(|| format!("{head}WHERE rid = {entity_id}"))
     }
 
