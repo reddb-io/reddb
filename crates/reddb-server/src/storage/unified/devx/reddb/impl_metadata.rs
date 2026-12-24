@@ -1930,6 +1930,10 @@ mod catalog_observation_tests {
             assert!(model != "mixed" || error.contains("odd"), "{error}");
             let after = files(killed.path());
             for (name, bytes) in &before {
+                // Names the pages to load first. It holds no data.
+                if name.to_string_lossy().ends_with(".warmup") {
+                    continue;
+                }
                 assert!(after.get(name) == Some(bytes), "{model}: {name:?} changed");
             }
         }
