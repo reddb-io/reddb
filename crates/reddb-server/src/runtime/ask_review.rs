@@ -383,9 +383,6 @@ fn read_spec<'a>(item: &'a Value, question: &str) -> Option<(&'a str, String)> {
             .split_whitespace()
             .next()?
             .eq_ignore_ascii_case("select")
-        || !sql
-            .split_whitespace()
-            .any(|word| word.eq_ignore_ascii_case("from"))
         || sql.strip_suffix(';').unwrap_or(sql).contains(';')
         || sql.contains("--")
         || sql.contains("/*")
@@ -393,8 +390,35 @@ fn read_spec<'a>(item: &'a Value, question: &str) -> Option<(&'a str, String)> {
         return None;
     }
     let candidate = validate_candidate(sql).ok()?;
-    (candidate.is_read_only() && matches!(candidate.statement_type, "select" | "join"))
-        .then_some((span, candidate.rql))
+    (candidate.is_read_only()
+        && matches!(candidate.statement_type, "select" | "join")
+        && has_outer_from(&candidate.rql))
+    .then_some((span, candidate.rql))
+}
+
+// RQL permits projections without a source (implicit ANY). A column named
+// FROM, a string literal or a nested SELECT cannot supply the outer source.
+fn has_outer_from(sql: &str) -> bool {
+    use reddb_rql::{Lexer, Token};
+
+    let mut lexer = Lexer::new(sql);
+    let mut depth = 0_usize;
+    let mut projected = false;
+    while let Ok(item) = lexer.next_token() {
+        match item.token {
+            Token::Eof => break,
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::From if depth == 0 && projected => {
+                return lexer
+                    .next_token()
+                    .is_ok_and(|next| next.token != Token::Eof);
+            }
+            Token::Select | Token::Distinct | Token::All => {}
+            _ => projected = true,
+        }
+    }
+    false
 }
 
 // The in-house JSON integer accessor accepts fractions by truncating them.

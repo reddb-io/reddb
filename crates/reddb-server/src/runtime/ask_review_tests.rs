@@ -20,11 +20,22 @@ fn read_is_a_single_select_anchored_to_verbatim_question_text() {
         assert!(read(span, select).is_none());
     }
     for sql in [
+        "select count(*) from jobs",
+        "SELECT 'sent FROM here' AS label FROM jobs",
+        "SELECT * FROM travelers JOIN trips ON travelers.passport = trips.passport",
+    ] {
+        assert_eq!(read("produção", sql).as_deref(), Some(sql));
+    }
+    for sql in [
         "DELETE FROM jobs",
         "SELECT 1",
         "SELECT id FROM jobs; DROP TABLE jobs",
         "SELECT id FROM jobs -- extra",
         "SELECT FROM",
+        "SELECT FROM jobs",
+        "SELECT id FROM ;",
+        "SELECT 'sent FROM here'",
+        "SELECT (SELECT id FROM jobs)",
         "SELECT id FROM jobs;;",
     ] {
         assert!(read("produção", sql).is_none(), "{sql}");
