@@ -9772,6 +9772,117 @@ mod indexed_aggregate_tests {
         runtime
     }
 
+    fn check_prefix_count(runtime: &RedDBRuntime, condition: &str, expected: i64, indexed: bool) {
+        runtime.invalidate_result_cache();
+        let sql = format!("SELECT COUNT(*) AS n FROM labels AS l WHERE {condition}");
+        let before = indexed_aggregates();
+        let result = runtime.execute_query(&sql).expect(&sql).result;
+        assert_eq!(result.records.len(), 1, "{sql}");
+        let value = result.records[0].get("n");
+        assert_eq!(value, Some(&Value::Integer(expected)), "{sql}");
+        let hits = indexed_aggregates() - before;
+        assert_eq!(hits, u64::from(indexed), "index choice for {sql}");
+    }
+
+    #[test]
+    fn scalar_count_rechecks_like_at_the_inclusive_text_endpoint() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = disk_resident(&directory);
+        runtime
+            .execute_query("CREATE TABLE labels (id INTEGER, label TEXT)")
+            .expect("table");
+        runtime
+            .execute_query(
+                "INSERT INTO labels (id, label) VALUES (1,'key-30'), (2,'key-31'), (3,'key-33'), \
+                 (4,'é'), (5,'école'), (6,'ê'), (7,NULL), (8,'École'), (9,'é%'), \
+                 (11,'tag_a'), (12,'tag%'), (13,'tag'), (14,'tah'), (15,'tagged')",
+            )
+            .expect("labels");
+        runtime
+            .execute_query_with_params(
+                "INSERT INTO labels (id, label) VALUES (10, $1)",
+                &[Value::text(r"tag\a")],
+            )
+            .expect("backslash");
+        let check = |db: &RedDBRuntime, has_index: bool| {
+            for (condition, expected, eligible) in [
+                ("label LIKE 'é_'", 1, false),
+                ("label LIKE 'é%le'", 1, false),
+                (r"label LIKE 'tag\%'", 1, false),
+                (r"label LIKE 'tag\_%'", 1, false),
+                (r"label LIKE 'tag\%%'", 1, false),
+                ("label LIKE 'key-30%' HAVING SUM(id) = 1", 1, false),
+                ("label LIKE 'key-30%' ORDER BY n", 1, false),
+                ("l.label LIKE 'key-30%'", 1, true),
+                // The only candidate is key-33, the inclusive upper endpoint.
+                ("label LIKE 'key-32%'", 0, true),
+                ("label LIKE 'zzz%'", 0, true),
+                ("label LIKE 'é%'", 3, true),
+            ] {
+                check_prefix_count(db, condition, expected, has_index && eligible);
+            }
+        };
+        check(&runtime, false);
+        runtime
+            .execute_query("CREATE INDEX labels_text ON labels (label) USING BTREE")
+            .expect("index");
+        runtime.checkpoint().expect("checkpoint");
+        drop(runtime);
+        let reopened = disk_resident(&directory);
+        {
+            let _writer = reopened.index_store_ref().begin_indexed_mutation("labels");
+            check_prefix_count(&reopened, "label LIKE 'key-30%'", 1, false);
+        }
+        check(&reopened, true);
+        reopened
+            .execute_query("UPDATE labels SET label = 'key-30-new' WHERE id = 3")
+            .expect("move into range");
+        check_prefix_count(&reopened, "label LIKE 'key-30%'", 2, true);
+        reopened
+            .execute_query("DELETE FROM labels WHERE id = 1")
+            .expect("remove old match");
+        check_prefix_count(&reopened, "label LIKE 'key-30%'", 1, true);
+    }
+
+    #[test]
+    fn scalar_count_uses_the_text_index_only_for_a_selective_prefix() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE labels (id INTEGER, label TEXT)")
+            .expect("table");
+        let expected: Vec<i64> = std::iter::once(1038).chain(10380..=10389).collect();
+        // More than 64 values match user1%, including both neighbors of user1038.
+        let values = (100..=164)
+            .chain([1037, 1039])
+            .chain(expected.iter().copied())
+            .map(|id| format!("({id},'user{id}@example.com')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO labels (id, label) VALUES {values}"))
+            .expect("emails");
+        for indexed in [false, true] {
+            if indexed {
+                runtime
+                    .execute_query("CREATE INDEX labels_text ON labels (label) USING BTREE")
+                    .expect("index");
+            }
+            runtime.invalidate_result_cache();
+            let rows = runtime
+                .execute_query("SELECT id FROM labels WHERE label LIKE 'user1038%' ORDER BY id")
+                .expect("matching IDs")
+                .result
+                .records;
+            let ids = rows
+                .iter()
+                .map(|row| integer(row, "id", "id").expect("id"))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected);
+            check_prefix_count(&runtime, "label LIKE 'user1%'", 78, false);
+            check_prefix_count(&runtime, "label LIKE 'user1038%'", 11, indexed);
+        }
+    }
+
     /// `SELECT organization_id … GROUP BY organization_id ORDER BY
     /// organization_id LIMIT n`: the organizations of a period, page after
     /// page, from the published tree and from changes made after it.
