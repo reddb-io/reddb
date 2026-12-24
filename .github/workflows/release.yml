@@ -52,7 +52,8 @@ env:
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 concurrency:
   group: release-${{ inputs.channel || 'stable' }}-${{ github.ref }}-${{ inputs.preview_platforms && 'preview' || inputs.build_only && 'build' || 'publish' }}
-  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only }}
+  # A tag push has no inputs, and GitHub refuses an empty value here.
+  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only || false }}
 
 jobs:
   platforms:
