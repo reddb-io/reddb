@@ -995,6 +995,32 @@ fn node_loss_is_bounded_by_the_archive_window() {
     );
 }
 
+/// The disk survives: every acknowledged write is there after each crash, also
+/// those that never reached the bucket.
+#[test]
+fn a_restart_on_the_same_disk_loses_nothing() {
+    let cluster = Cluster::new(3);
+    let mut a = cluster.boot("a", None);
+    a.create_ledger();
+    for batch in 0..3 {
+        a.insert_batch(batch, "w").expect("acknowledged");
+        a.kill9();
+        wait_lease_expiry(&cluster);
+        a = cluster.boot("a", None);
+        assert_eq!(
+            assert_exact_prefix(&a.ledger(), 0),
+            batch + 1,
+            "{}",
+            a.stderr()
+        );
+    }
+    a.kill9();
+    wait_lease_expiry(&cluster);
+    // Each start published what it found on the disk.
+    let b = cluster.boot("b", Some("a"));
+    assert_eq!(assert_exact_prefix(&b.ledger(), 0), 3);
+}
+
 /// A bucket that accepts writes whose If-Match / If-None-Match no longer
 /// hold (as OCI's S3-compatible API does) cannot fence a lease: boot fails.
 #[test]

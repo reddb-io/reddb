@@ -16,19 +16,21 @@ use super::snapshot_head::{
     decode_serverless_snapshot_head_json, encode_serverless_snapshot_head_json,
     ServerlessSnapshotHead,
 };
+use super::wal_archive::{parse_serverless_sha256_hex, serverless_sha256_hex};
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::layout;
 
 /// Ends the process at a named step, so that tests can restart from there.
 pub const SERVERLESS_LOCAL_CRASH_ENV: &str = "REDDB_FILE_SERVERLESS_LOCAL_CRASH_INJECT";
 /// Every step at which a replacement or a claim can be interrupted, in order.
-pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 10] = [
+pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 11] = [
     "downloaded",
     "replacement_noted",
     "sidecar_set_aside",
     "data_set_aside",
     "set_aside_noted",
     "sidecars_removed",
+    "sidecar_installed",
     "installed",
     "done",
     "claim_noted",
@@ -47,8 +49,27 @@ pub struct ServerlessLocalState {
     /// Size and time of the files at the clean stop. An older version that ran
     /// here since doesn't know this file, but it changes the data.
     pub stamp: Option<String>,
+    /// Where the archived write log of `copy_of` ends, if it has one.
+    pub stream: Option<ServerlessStreamPosition>,
     /// A replacement that has started and is not finished.
     pub replacing: Option<ServerlessReplacement>,
+}
+
+/// The end of an archived write log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerlessStreamPosition {
+    pub last_lsn: u64,
+    /// Digest that the next segment links to.
+    pub last_sha256: Option<[u8; 32]>,
+}
+
+/// A remote copy that is stored next to the local files and is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerlessIncoming {
+    /// The data file. Its other files, if any, are next to it, with the names
+    /// that belong to it.
+    pub data_path: PathBuf,
+    pub stream: Option<ServerlessStreamPosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +109,63 @@ pub fn serverless_local_state_path(data_path: &Path) -> PathBuf {
 /// Where the remote copy is stored until it is checked.
 pub fn serverless_incoming_path(data_path: &Path) -> PathBuf {
     named_sibling(data_path, ".lease-incoming")
+}
+
+/// The same for a copy with more than one file.
+pub fn serverless_incoming_dir(data_path: &Path) -> PathBuf {
+    named_sibling(data_path, ".lease-incoming-files")
+}
+
+/// Give the files of a copy in `dir` the names that belong to `data_path`: the
+/// server that made the copy can use another file name. Returns the data file.
+pub fn arrange_serverless_incoming(
+    dir: &Path,
+    copied_data: &Path,
+    data_path: &Path,
+) -> RdbFileResult<PathBuf> {
+    let from = layout::data_file_name(copied_data);
+    let to = layout::data_file_name(data_path);
+    if from != to {
+        rename_files(dir, &from, &to)?;
+    }
+    sync_tree(dir)?;
+    Ok(dir.join(to))
+}
+
+fn rename_files(dir: &Path, from: &str, to: &str) -> RdbFileResult<()> {
+    let stem = |name: &str| name.strip_suffix(".rdb").unwrap_or(name).to_string();
+    let (from_stem, to_stem) = (format!("{}.", stem(from)), format!("{}.", stem(to)));
+    let entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    for entry in entries {
+        let mut path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let renamed = match name.strip_prefix(from) {
+            Some(rest) => Some(format!("{to}{rest}")),
+            None => name
+                .strip_prefix(&from_stem)
+                .map(|rest| format!("{to_stem}{rest}")),
+        };
+        if let Some(renamed) = renamed {
+            let target = dir.join(renamed);
+            fs::rename(&path, &target)?;
+            path = target;
+        }
+        if path.is_dir() {
+            rename_files(&path, from, to)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_tree(path: &Path) -> RdbFileResult<()> {
+    if !path.is_dir() {
+        return sync_file(path);
+    }
+    for entry in fs::read_dir(path)? {
+        sync_tree(&entry?.path())?;
+    }
+    sync_dir(path);
+    Ok(())
 }
 
 fn named_sibling(data_path: &Path, suffix: &str) -> PathBuf {
@@ -139,11 +217,18 @@ impl ServerlessLocalState {
                 "complete": replacing.complete,
             })
         });
+        let stream = self.stream.map(|stream| {
+            json!({
+                "last_lsn": stream.last_lsn,
+                "last_sha256": stream.last_sha256.map(|sha| serverless_sha256_hex(&sha)),
+            })
+        });
         serde_json::to_vec(&json!({
             "database_key": self.database_key,
             "claims": self.claims,
             "copy_of": copy_of,
             "stamp": self.stamp,
+            "stream": stream,
             "replacing": replacing,
         }))
         .map_err(invalid)
@@ -166,6 +251,16 @@ impl ServerlessLocalState {
                 complete: replacing.get("complete")?.as_bool()?,
             }),
         };
+        // Without a usable position the files count as changed.
+        let stream = value.get("stream").and_then(|stream| {
+            Some(ServerlessStreamPosition {
+                last_lsn: stream.get("last_lsn")?.as_u64()?,
+                last_sha256: match stream.get("last_sha256")? {
+                    JsonValue::Null => None,
+                    sha => Some(parse_serverless_sha256_hex(sha.as_str()?).ok()?),
+                },
+            })
+        });
         Some(Self {
             database_key: text(value.get("database_key")?)?,
             claims: value
@@ -176,6 +271,7 @@ impl ServerlessLocalState {
                 .collect::<Option<_>>()?,
             copy_of,
             stamp: value.get("stamp").and_then(text),
+            stream,
             replacing,
         })
     }
@@ -243,20 +339,24 @@ pub fn choose_serverless_start(
             replays_log && !copied,
         );
     }
+    let reason = match state {
+        Some(_) => "another server has claimed the remote store since",
+        None => "nothing next to the local files tells whether they are newer",
+    };
     remote(
-        "another server has claimed the remote store since",
+        reason,
         !state.is_some_and(|state| state.has_nothing_of_its_own(data_path)),
         false,
     )
 }
 
-/// Put the checked copy at `serverless_incoming_path` in the place of the local
-/// files. Every step can be interrupted: the next call continues, and a former
+/// Put the checked copy `incoming` in the place of the local files. Every step can be interrupted: the next call continues, and a former
 /// file is only removed once it is in the set-aside folder.
 pub fn install_serverless_copy(
     data_path: &Path,
     state: &mut ServerlessLocalState,
     head: &ServerlessSnapshotHead,
+    incoming: &ServerlessIncoming,
     set_aside: Option<String>,
     replay_log: bool,
 ) -> RdbFileResult<Option<ServerlessSetAside>> {
@@ -303,14 +403,36 @@ pub fn install_serverless_copy(
         }
     }
     serverless_local_crash_point("sidecars_removed");
-    fs::rename(serverless_incoming_path(data_path), data_path)?;
+    let several_files = incoming.data_path != serverless_incoming_path(data_path);
+    if several_files {
+        // The data file goes last here too.
+        let from = incoming.data_path.parent().unwrap_or(Path::new(""));
+        let to = data_path.parent().unwrap_or(Path::new(""));
+        for path in sidecars(&incoming.data_path) {
+            if holds_files(&path) {
+                let target = to.join(path.strip_prefix(from).map_err(invalid)?);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                remove_path(&target)?;
+                fs::rename(&path, &target)?;
+                sync_dir_of(&target);
+            }
+        }
+        serverless_local_crash_point("sidecar_installed");
+    }
+    fs::rename(&incoming.data_path, data_path)?;
     sync_dir_of(data_path);
+    if several_files {
+        remove_path(&serverless_incoming_dir(data_path))?;
+    }
     serverless_local_crash_point("installed");
 
     state.database_key.clone_from(&head.database_key);
     state.claims.clear();
     state.copy_of = Some(head.clone());
     state.stamp = None;
+    state.stream = incoming.stream;
     state.replacing = None;
     state.store(data_path)?;
     serverless_local_crash_point("done");

@@ -535,9 +535,17 @@ impl RedDBRuntime {
         }
 
         if let Some(lease) = self.lease_lifecycle() {
+            // Once the lease has ended, a successor can have started before the
+            // last segments arrived.
+            let still_held = lease.is_held();
             let _ = lease.release();
-            if published_at == Some(self.inner.cdc.current_lsn()) {
-                lease.note_clean_stop();
+            match self.serverless_wal_archive() {
+                Some(archive) if still_held => archive.note_clean_stop(self),
+                Some(_) => {}
+                None if published_at == Some(self.inner.cdc.current_lsn()) => {
+                    lease.note_clean_stop();
+                }
+                None => {}
             }
         }
         let completed_ms = std::time::SystemTime::now()
