@@ -263,6 +263,59 @@ fn a_bare_condition_beside_documents_is_not_used_early() {
     }
 }
 
+/// Both tables have a `note`, and both have rows without one.
+#[test]
+fn a_condition_used_early_does_not_mix_the_columns_of_two_tables() {
+    let runtime = shop();
+    run(
+        &runtime,
+        "INSERT INTO orders (id, customer, total) VALUES (9001, 9000, 1), (9002, 42, 2)",
+    );
+    run(
+        &runtime,
+        "INSERT INTO orders (id, customer, total, note) VALUES (9003, 9000, 3, 'own')",
+    );
+    let from = "FROM orders o JOIN customers c ON o.customer = c.id";
+    for condition in [
+        "c.id IN (42, 9000)",
+        "name = 'n42' AND region IN ('r3', 'r9')",
+        "customer IN (42, 9000)",
+    ] {
+        let notes = |rest: &str| {
+            let sql = format!(
+                "SELECT o.id AS id, o.note AS o_note, c.note AS c_note {from} WHERE {condition} AND o.id > 9000{rest} ORDER BY o.id"
+            );
+            check(&runtime, &sql, Some(true));
+            let rows = runtime.execute_query(&sql).expect(&sql).result.records;
+            rows.iter()
+                .map(|row| {
+                    ["id", "o_note", "c_note"].map(|name| match row.get(name) {
+                        None | Some(reddb_types::Value::Null) => "-".to_string(),
+                        Some(value) => value.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notes(""),
+            [
+                ["9001", "-", "-"],
+                ["9002", "-", "x2"],
+                ["9003", "own", "-"]
+            ],
+            "{condition}"
+        );
+        assert_eq!(notes(" AND c.note IS NULL").len(), 2, "{condition}");
+        assert_eq!(notes(" AND o.note IS NULL").len(), 2, "{condition}");
+        assert_eq!(notes(" AND o.note = c.note").len(), 0, "{condition}");
+        check(
+            &runtime,
+            &format!("SELECT * {from} WHERE {condition} ORDER BY o.id"),
+            Some(true),
+        );
+    }
+}
+
 #[test]
 fn random_conditions_give_the_same_rows() {
     let runtime = shop();
