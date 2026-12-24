@@ -144,8 +144,28 @@ pub(super) fn try_evaluate_projection_function(
         {
             return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
         }
+        refuse_numeric_overflow(db, &expression, source)?;
     }
     super::join_filter::try_evaluate_scalar_function_with_db(db, name, arguments, source)
+}
+
+/// The scalar functions give `NULL` for a result that doesn't fit. Calculate it
+/// here first, where it is an error.
+fn refuse_numeric_overflow(
+    db: Option<&RedDB>,
+    expression: &Expr,
+    source: &UnifiedRecord,
+) -> crate::RedDBResult<()> {
+    match expression {
+        Expr::Literal { .. } | Expr::Column { .. } => Ok(()),
+        _ if reddb_engine::query::runtime::expression::only_calculates(expression) => {
+            try_evaluate_runtime_expr_with_db(db, expression, source, None, None).map(|_| ())
+        }
+        Expr::FunctionCall { args, .. } => args
+            .iter()
+            .try_for_each(|argument| refuse_numeric_overflow(db, argument, source)),
+        _ => Ok(()),
+    }
 }
 
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
@@ -295,6 +315,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 self, name, args,
             ),
         )
+    }
+    fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
+        Err(crate::RedDBError::Query(format!(
+            "numeric overflow in {operation}"
+        )))
     }
 }
 

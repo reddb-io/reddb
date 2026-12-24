@@ -1772,9 +1772,7 @@ pub(crate) fn project_runtime_join_record_with_db(
                 )))
             }
             Projection::Function(name, args) => {
-                super::super::join_filter::try_evaluate_scalar_function_with_db(
-                    db, name, args, source,
-                )?
+                super::super::expr_eval::try_evaluate_projection_function(db, name, args, source)?
             }
             Projection::All => None,
             Projection::Window { .. } => None,
@@ -3559,20 +3557,20 @@ fn evaluate_runtime_join_filter_leaf(
             // scope — join-scoped field references embed their own
             // table qualifier, so the walker resolves them via
             // resolve_runtime_field's qualified-column path.
-            let l = super::super::expr_eval::evaluate_runtime_expr_with_db(
+            let l = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                 db,
                 lhs,
                 record,
                 left_table_name,
                 left_table_alias,
-            );
-            let r = super::super::expr_eval::evaluate_runtime_expr_with_db(
+            )?;
+            let r = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                 db,
                 rhs,
                 record,
                 left_table_name,
                 left_table_alias,
-            );
+            )?;
             match (l, r) {
                 (Some(lv), Some(rv)) => {
                     let lv = literal_beside_number(lhs, lv, (rhs, &rv));
