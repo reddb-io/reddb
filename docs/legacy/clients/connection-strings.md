@@ -203,7 +203,16 @@ const db = await connect('grpc://reddb.example.com:5051?proto=spawn-grpc')
 | `rejectUnauthorized` | `true` / `false`        | Skip server cert verify (dev only) |
 | `token`              | string                  | Bearer / API-key token |
 | `apiKey`             | string                  | Alias for `token` |
-| `loginUrl`           | absolute URL            | Override `/auth/login` for username/password flow |
+| `loginUrl`           | URL with the path       | Where the client logs in with a user name and a password |
+
+**In JavaScript, a `red://` address with a user name and a password needs `loginUrl`,** because the
+client gets its token over HTTP. Encode it with `encodeURIComponent`:
+
+```text
+red://ann:secret@localhost:5050?loginUrl=http%3A%2F%2Flocalhost%3A5000%2Fauth%2Flogin
+```
+
+`http://` and `https://` addresses don't need it: the login goes to the same server and port.
 
 ## Server-side requirements
 
