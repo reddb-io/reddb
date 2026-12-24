@@ -489,6 +489,13 @@ pub(super) struct ValidatedRangeRows {
 const RANGE_REUSE_BYTES: usize = 64 * 1024;
 const DOCUMENT_RANGE_REUSE_BYTES: usize = 512 * 1024;
 
+/// A page may open several disjoint ranges. Count physical postings before
+/// suppressing old base versions and charge the entire last group of equal keys.
+struct PostingBudget {
+    limit: usize,
+    spent: usize,
+}
+
 /// What a range read without the publication lock found.
 enum Unfenced {
     /// The answer the fenced read gives too: the rows, or `None` when the
@@ -1870,9 +1877,11 @@ impl RuntimeBtreeIndex {
             not_selective,
             distinct,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lookup_with_rows(
         &self,
         range: &Range,
@@ -1881,6 +1890,7 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         mut reuse: Option<&mut Option<ValidatedRangeRows>>,
+        mut budget: Option<&mut PostingBudget>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         // No key lies between the bounds: no row matches, and an ordered map
         // refuses such a range.
@@ -1909,6 +1919,7 @@ impl RuntimeBtreeIndex {
                 not_selective,
                 distinct,
                 reuse.as_deref_mut(),
+                budget.as_deref_mut(),
             ) {
                 Err(StoreError::ReadLimitExceeded { required_bytes, .. })
                     if limit < ceiling && required_bytes <= ceiling =>
@@ -2100,6 +2111,7 @@ impl RuntimeBtreeIndex {
         wide: bool,
         not_selective: &std::cell::Cell<bool>,
         staged: &mut Option<ValidatedRangeRows>,
+        budget: Option<&mut PostingBudget>,
     ) -> Result<Unfenced, StoreError> {
         let generation = self.generation.load(Ordering::Acquire);
         let Some(index) = self.postings(store, manager, false) else {
@@ -2130,6 +2142,9 @@ impl RuntimeBtreeIndex {
             }
         }
         let candidates_max = candidates_max(manager.count(), wide);
+        let candidates_max = budget.as_ref().map_or(candidates_max, |b| {
+            candidates_max.min(b.limit.saturating_sub(b.spent))
+        });
         let mut candidates = Vec::new();
         {
             let mut cursor = index.ordered_range(
@@ -2153,6 +2168,7 @@ impl RuntimeBtreeIndex {
             }
         }
         drop(index);
+        let mut counted = candidates.len();
         {
             let overlay = self.overlay.read();
             if !overlay.scan_required.is_empty() {
@@ -2184,7 +2200,6 @@ impl RuntimeBtreeIndex {
                     return Ok(Unfenced::Done(None));
                 }
             }
-            let mut counted = candidates.len();
             candidates.retain(|entity_id| !overlay.touched.contains_key(entity_id));
             for (_, entity_ids) in overlay
                 .postings
@@ -2207,15 +2222,19 @@ impl RuntimeBtreeIndex {
         if self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
-        if candidates.len() > ids_max {
+        let cumulative = budget
+            .as_ref()
+            .map_or(candidates.len(), |b| b.spent.saturating_add(counted));
+        if cumulative > ids_max {
             // Ask for the memory before the rows are read, not halfway.
             return Err(StoreError::ReadLimitExceeded {
-                required_bytes: candidates.len() * std::mem::size_of::<EntityId>(),
+                required_bytes: cumulative.saturating_mul(std::mem::size_of::<EntityId>()),
                 limit_bytes: read_bytes_max,
             });
         }
         // Rows on the same page one after another, not in the order of the keys.
         candidates.sort_unstable();
+        let expected = candidates.len();
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
         // Charge both the vector slots and variable-sized data. If the cut
@@ -2290,6 +2309,14 @@ impl RuntimeBtreeIndex {
         if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
+        if let Some(budget) = budget {
+            // The next interval excludes this one. An out-of-range projection
+            // or duplicate means a posting cannot vouch for its row.
+            if ids.len() != expected || ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Ok(Unfenced::Done(None));
+            }
+            budget.spent += counted;
+        }
         Ok(Unfenced::Done(Some(ids)))
     }
 
@@ -2304,6 +2331,7 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
         reuse: Option<&mut Option<ValidatedRangeRows>>,
+        mut budget: Option<&mut PostingBudget>,
     ) -> Result<Option<HashCandidates>, StoreError> {
         let store = runtime.db().store();
         let manager = store
@@ -2349,6 +2377,7 @@ impl RuntimeBtreeIndex {
                     wide,
                     not_selective,
                     &mut staged,
+                    budget.as_deref_mut(),
                 )? {
                     Unfenced::Done(found) => {
                         return Ok(found.map(|mut found| {
@@ -2365,6 +2394,9 @@ impl RuntimeBtreeIndex {
                             HashCandidates::owned(found, Box::new(output))
                         }));
                     }
+                    // Never change generations or retry a doubtful row under
+                    // another fence halfway through an ordered page.
+                    Unfenced::Retry | Unfenced::Fenced if budget.is_some() => return Ok(None),
                     Unfenced::Retry => continue,
                     Unfenced::Fenced => break,
                 }
@@ -3509,6 +3541,7 @@ impl IndexStore {
                 reuse.as_deref_mut().filter(|_| {
                     provider.projection.is_document || matches!(filter, Filter::Between { .. })
                 }),
+                None,
             )? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}

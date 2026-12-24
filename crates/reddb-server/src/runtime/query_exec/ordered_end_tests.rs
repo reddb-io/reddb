@@ -1,6 +1,8 @@
+use crate::runtime::query_budget::RequestCancellation;
+use crate::storage::EntityId;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// Statements this thread answered from one end of an index.
@@ -25,6 +27,15 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
     let answer = runtime
         .execute_query(sql)
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    // Keep the actual scan counters separate from the forced reference read.
+    if !OFF.get() {
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                let stats = &answer.result.stats;
+                trace.segments = Some((stats.segments_scanned, stats.segments_total));
+            }
+        });
+    }
     let records = answer.result.records.iter();
     records
         .map(|record| (record.get("id").cloned(), record.get("at").cloned()))
@@ -375,4 +386,673 @@ fn every_tenant_gets_its_own_newest_rows() {
         });
         assert_eq!(highest.max(), Some(newest), "{org}");
     }
+}
+
+type AfterTwo = Box<dyn FnOnce(&super::OrderedEnd)>;
+
+#[derive(Default)]
+struct Trace {
+    // Only the optimized candidate path reports here. A subsequent full read
+    // is an intentional fallback, never counted as a repeated interval.
+    spent: Vec<usize>,
+    batches: Vec<Vec<EntityId>>,
+    hits: Vec<usize>,
+    segments: Option<(u64, u64)>,
+    dangling: bool,
+    growth: Vec<usize>,
+    deny_growth_at: Option<usize>,
+    after_two: Option<AfterTwo>,
+    invalidate_before_publish: bool,
+}
+
+thread_local! {
+    static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+}
+
+fn start(trace: Trace) {
+    TRACE.with(|slot| assert!(slot.replace(Some(trace)).is_none()));
+}
+
+fn finish() -> Trace {
+    TRACE.with(|slot| slot.take().expect("trace"))
+}
+
+pub(super) fn seen_growth_request(previous: usize, bytes: usize) -> usize {
+    TRACE.with_borrow_mut(|trace| {
+        let Some(trace) = trace else { return bytes };
+        trace.growth.push(previous);
+        if trace.deny_growth_at == Some(previous) {
+            // A live reservation cannot grow by this amount. Exercise the real
+            // refusal before try_reserve, without changing process-wide limits.
+            usize::MAX
+        } else {
+            bytes
+        }
+    })
+}
+
+pub(super) fn before_interval(ids: &mut [EntityId], spent: usize) {
+    TRACE.with_borrow_mut(|trace| {
+        let Some(trace) = trace else { return };
+        if trace.dangling && trace.batches.len() == 2 {
+            *ids.last_mut().expect("third interval") = EntityId::new(1_000_000_000);
+        }
+        trace.spent.push(spent);
+        trace.batches.push(ids.to_vec());
+    });
+}
+
+pub(super) fn after_interval(end: &super::OrderedEnd, hits: usize) {
+    let action = TRACE.with_borrow_mut(|trace| {
+        let trace = trace.as_mut()?;
+        trace.hits.push(hits);
+        if trace.hits.len() == 2 {
+            trace.after_two.take()
+        } else {
+            None
+        }
+    });
+    if let Some(action) = action {
+        action(end);
+    }
+}
+
+pub(super) fn before_publish(end: &super::OrderedEnd) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            if std::mem::take(&mut trace.invalidate_before_publish) {
+                end.invalidate_for_test();
+            }
+        }
+    });
+}
+
+fn assert_disjoint(trace: &Trace, spent: &[usize]) {
+    assert_eq!(trace.spent, spent);
+    let mut ids = std::collections::HashSet::new();
+    for batch in &trace.batches {
+        for id in batch {
+            assert!(ids.insert(*id), "revisited candidate {id:?}");
+        }
+    }
+}
+
+fn fixture(directory: &tempfile::TempDir, count: i64, key: impl Fn(i64) -> i64) -> RedDBRuntime {
+    populate(open(directory), count, key)
+}
+
+fn without_id_index(directory: &tempfile::TempDir, count: i64) -> RedDBRuntime {
+    let options =
+        RedDBOptions::persistent(directory.path().join("end.rdb")).with_auto_index_id(false);
+    populate(
+        RedDBRuntime::with_options(options).expect("runtime"),
+        count,
+        |id| id,
+    )
+}
+
+fn populate(mut db: RedDBRuntime, count: i64, key: impl Fn(i64) -> i64) -> RedDBRuntime {
+    db.stop_background_tasks_for_test();
+    run(&db, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&db, "CREATE TABLE t (id INTEGER, kind INTEGER, at INTEGER)");
+    run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
+    for begin in (1..=count).step_by(500) {
+        let values = (begin..=count.min(begin + 499))
+            .map(|id| {
+                let kind = i32::from(matches!(id, 1..=5 | 75 | 200 | 350 | 375..=392));
+                format!("({id}, {kind}, {})", key(id))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        run(
+            &db,
+            &format!("INSERT INTO t (id, kind, at) VALUES {values}"),
+        );
+    }
+    db.flush().expect("publish fixture");
+    db
+}
+
+const PAGE: &str = "SELECT id, at FROM t WHERE kind = 1 ORDER BY at ASC LIMIT 10 OFFSET 6";
+
+#[test]
+fn reverse_pages_stop_at_the_limit_with_and_without_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    db.stop_background_tasks_for_test();
+    run(&db, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&db, "CREATE TABLE orders (id INT PRIMARY KEY, created INT)");
+    run(&db, "CREATE INDEX orders_created ON orders (created)");
+    // Insertion order differs from index order. Build the oracle independently
+    // of both the candidate scan and the SQL sorter.
+    let mut orders: Vec<_> = (1..=4_000_i64)
+        .map(|id| (id, id * 7_919 % 100_000))
+        .collect();
+    for batch in orders.chunks(500) {
+        let values = batch
+            .iter()
+            .map(|(id, created)| format!("({id}, {created})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        run(
+            &db,
+            &format!("INSERT INTO orders (id, created) VALUES {values}"),
+        );
+    }
+    db.flush().unwrap();
+    orders.sort_unstable_by_key(|&(_, created)| std::cmp::Reverse(created));
+    let check = |sql: &str, bound: i64| {
+        let previous = READS.get();
+        start(Trace::default());
+        let answer = db.execute_query(sql).unwrap();
+        let trace = finish();
+        let expected: Vec<_> = orders
+            .iter()
+            .filter(|&&(_, created)| created < bound)
+            .take(10)
+            .map(|&(id, created)| (Value::Integer(id), Value::Integer(created)))
+            .collect();
+        let actual: Vec<_> = answer
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.get("id").unwrap().clone(),
+                    row.get("created").unwrap().clone(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(READS.get(), previous + 1, "{sql}");
+        assert_disjoint(&trace, &[10]);
+        assert_eq!(trace.hits, [10]);
+    };
+    check(
+        "SELECT id, created FROM orders ORDER BY created DESC LIMIT 10",
+        100_000,
+    );
+    for k in [0, 1, 7, 14, 199, 200, 201, 202] {
+        let bound = (k * 7_001 + 500) % 100_000;
+        let sql = format!(
+            "SELECT id, created FROM orders WHERE created < {bound} ORDER BY created DESC LIMIT 10"
+        );
+        check(&sql, bound);
+    }
+}
+
+#[test]
+fn reverse_cursor_keeps_the_entire_last_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 4_096, |id| match id {
+        4_080..=4_087 => 4_080,
+        _ => id,
+    });
+    let sql = "SELECT id, at FROM t WHERE at < 4096 ORDER BY at DESC LIMIT 10";
+    start(Trace::default());
+    let (page, used) = same(&db, sql, "cursor stops inside the last key");
+    let trace = finish();
+    assert!(used);
+    // Eight higher keys followed by the complete eight-row tie.
+    assert_disjoint(&trace, &[16]);
+    assert_eq!(trace.hits, [16]);
+    assert_eq!(page[8].0, Some(Value::Integer(4_080)));
+    assert_eq!(page[9].0, Some(Value::Integer(4_081)));
+}
+
+#[test]
+fn reverse_cursor_breaks_ties_by_scan_position_even_when_user_ids_decrease() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir);
+    db.stop_background_tasks_for_test();
+    run(&db, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&db, "CREATE TABLE t (id INTEGER, at INTEGER)");
+    run(&db, "CREATE INDEX t_at ON t (at) USING BTREE");
+    // The first two physical rows tie. Neither the smaller user ID nor the
+    // first posting encountered walking backwards determines the winner.
+    run(
+        &db,
+        "INSERT INTO t (id, at) VALUES (99, 8), (2, 8), (3, 9), (4, 7)",
+    );
+    let padding = (100..600)
+        .map(|id| format!("({id}, 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&db, &format!("INSERT INTO t (id, at) VALUES {padding}"));
+    db.flush().expect("publish fixture");
+
+    for (suffix, expected) in [("LIMIT 1", 99), ("LIMIT 1 OFFSET 1", 2)] {
+        let sql = format!("SELECT id, at FROM t WHERE at < 9 ORDER BY at DESC {suffix}");
+        start(Trace::default());
+        let (page, used) = same(&db, &sql, "physical order inside a reverse tie");
+        let trace = finish();
+        assert!(used);
+        assert_disjoint(&trace, &[2]);
+        assert_eq!(
+            page,
+            [(Some(Value::Integer(expected)), Some(Value::Integer(8)))]
+        );
+    }
+}
+
+#[test]
+fn reverse_page_invalidated_after_projection_is_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 4_096, |id| id);
+    let sql = "SELECT id, at FROM t WHERE at < 4096 ORDER BY at DESC LIMIT 10";
+    start(Trace {
+        invalidate_before_publish: true,
+        ..Trace::default()
+    });
+    let (page, used) = same(&db, sql, "generation changed after projection");
+    let trace = finish();
+    assert!(!trace.invalidate_before_publish);
+    assert!(!used);
+    assert_disjoint(&trace, &[10]);
+    assert_eq!(trace.hits, [10]);
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[0].0, Some(Value::Integer(4_095)));
+    assert_eq!(page[9].0, Some(Value::Integer(4_086)));
+}
+
+#[test]
+fn reverse_page_continues_when_a_disk_key_moved_out_of_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 4_096, |id| id);
+    run(&db, "UPDATE t SET at = 0 WHERE id = 4096");
+    start(Trace::default());
+    let (page, used) = same(&db, NEWEST, "superseded newest posting");
+    let trace = finish();
+    assert!(used);
+    assert_disjoint(&trace, &[10, 18]);
+    assert_eq!(trace.hits, [9, 8]);
+    let expected: Vec<_> = (4_086..=4_095)
+        .rev()
+        .map(|id| (Some(Value::Integer(id)), Some(Value::Integer(id))))
+        .collect();
+    assert_eq!(page, expected);
+}
+
+#[test]
+fn disjoint_row_75_tie_preserves_offset_in_both_directions() {
+    for sign in [1, -1] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture(&dir, 100_000, |id| {
+            sign * if (75..=374).contains(&id) { 75 } else { id }
+        });
+        let sql = if sign == 1 {
+            PAGE.to_string()
+        } else {
+            PAGE.replace("ASC", "DESC")
+        };
+        start(Trace::default());
+        let (page, used) = same(&db, &sql, "row 75");
+        let trace = finish();
+        assert!(used);
+        assert_disjoint(&trace, &[24, 374, 528]);
+        assert_eq!(trace.hits, [5, 3, 18]);
+        assert_eq!(
+            trace.batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [24, 350, 154]
+        );
+        let expected =
+            [200, 350, 375, 376, 377, 378, 379, 380, 381, 382].map(|id| Some(Value::Integer(id)));
+        assert_eq!(
+            page.into_iter().map(|row| row.0).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn disjoint_all_equal_cannot_bypass_the_posting_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 4_096, |_| 1);
+    start(Trace::default());
+    let (page, used) = same(&db, PAGE, "one oversized key");
+    let trace = finish();
+    assert!(!used);
+    assert_eq!(page.len(), 10);
+    assert_disjoint(&trace, &[]);
+}
+
+#[test]
+fn disjoint_full_overlay_tie_and_cumulative_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 36_000, |id| id);
+    let miss = "SELECT id, at FROM t WHERE kind = 5 ORDER BY at DESC LIMIT 10";
+    start(Trace::default());
+    let (page, used) = same(&db, miss, "empty residual on a reverse page");
+    let trace = finish();
+    assert!(page.is_empty() && !used);
+    assert_disjoint(&trace, &[18, 74, 522, 1034]);
+    assert_eq!(trace.hits, [0; 4]);
+    let absent = PAGE.replace("kind = 1", "kind = 7");
+    start(Trace::default());
+    assert!(!same(&db, &absent, "all four targets").1);
+    assert_disjoint(&finish(), &[24, 80, 528, 1040]);
+    let values = (40_001..=40_100)
+        .map(|id| format!("({id}, 0, 10)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &db,
+        &format!("INSERT INTO t (id, kind, at) VALUES {values}"),
+    );
+    start(Trace::default());
+    assert!(same(&db, PAGE, "overlay crosses both initial targets").1);
+    let trace = finish();
+    assert_disjoint(&trace, &[110, 528]);
+    assert_eq!(trace.hits, [5, 21]);
+    start(Trace::default());
+    let (page, used) = same(&db, &absent, "no matches");
+    let trace = finish();
+    assert!(page.is_empty() && !used);
+    assert_disjoint(&trace, &[110, 528, 1040]);
+    assert_eq!(trace.hits, [0, 0, 0]);
+}
+
+#[test]
+fn disjoint_limits_apply_to_the_whole_page_including_the_last_tie() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 20_000, |id| {
+        if (500..=650).contains(&id) {
+            500
+        } else {
+            id
+        }
+    });
+    // The last interval alone would fit (570 <= 625), but 650 would not.
+    start(Trace::default());
+    assert!(!same(&db, PAGE, "last group exceeds the remaining posting budget").1);
+    assert_disjoint(&finish(), &[24, 80]);
+
+    // Start at the opposite end. The last interval alone would fit the sort
+    // guard, yet 24 + 56 + 448 exceeds it. The full read sorts only 26 hits.
+    let reverse = PAGE.replace("ASC", "DESC");
+    run(
+        &db,
+        "SET CONFIG stream.executor.max_materialized_rows = 500",
+    );
+    start(Trace::default());
+    assert!(!same(&db, &reverse, "cumulative sort guard").1);
+    assert_disjoint(&finish(), &[24, 80]);
+}
+
+#[test]
+fn disjoint_nulls_and_strict_bounds_require_a_complete_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 16, |id| id);
+    let values = (17..=320)
+        .map(|id| format!("({id}, 1, NULL)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        &db,
+        &format!("INSERT INTO t (id, kind, at) VALUES {values}"),
+    );
+    let sql = "SELECT id, at FROM t WHERE kind = 1 ORDER BY at ASC NULLS LAST LIMIT 10";
+    start(Trace::default());
+    let (page, used) = same(&db, sql, "unread nulls after non-null keys");
+    let trace = finish();
+    assert!(!used);
+    assert_eq!(page.len(), 10);
+    assert_disjoint(&trace, &[16]);
+    assert_eq!(trace.hits, [5]);
+    assert!(!same(&db, &sql.replace("LAST", "FIRST"), "leading nulls").1);
+    // A nullable index with explicit NULL postings can conservatively refuse
+    // a homogeneous numeric range. Check the indexed bounds on a clean tree.
+    let clean_dir = tempfile::tempdir().unwrap();
+    let clean = fixture(&clean_dir, 512, |id| id);
+    let bounded = sql.replace("kind = 1", "kind = 1 AND at > 1 AND at < 5");
+    let (page, used) = same(&clean, &bounded, "strictly bounded");
+    assert!(used);
+    assert_eq!(
+        page.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        [2, 3, 4].map(|id| Some(Value::Integer(id)))
+    );
+}
+
+#[test]
+fn disjoint_dangling_id_or_retired_generation_discards_the_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 20_000, |id| id);
+    start(Trace {
+        dangling: true,
+        ..Trace::default()
+    });
+    assert!(!same(&db, PAGE, "missing ID during materialization").1);
+    let trace = finish();
+    assert_disjoint(&trace, &[24, 80, 528]);
+    assert_eq!(trace.hits, [5, 1, 0]);
+    start(Trace {
+        after_two: Some(Box::new(|end| end.invalidate_for_test())),
+        ..Trace::default()
+    });
+    assert!(!same(&db, PAGE, "checkpoint generation changed").1);
+    let trace = finish();
+    assert_disjoint(&trace, &[24, 80]);
+    assert_eq!(trace.hits, [5, 1]);
+}
+
+#[test]
+fn disjoint_write_after_two_intervals_preserves_the_statement_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 20_000, |id| id);
+    let before = rows(&db, PAGE);
+    let writer = db.clone();
+    let previous = READS.get();
+    start(Trace {
+        after_two: Some(Box::new(move |_| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                run(&writer, "INSERT INTO t (id, kind, at) VALUES (40000, 1, 0)");
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("writer committed");
+            worker.join().unwrap();
+        })),
+        ..Trace::default()
+    });
+    let page = rows(&db, PAGE);
+    let trace = finish();
+    assert_disjoint(&trace, &[24, 80]);
+    assert_eq!(trace.hits, [5, 1]);
+    assert_eq!(READS.get(), previous);
+    assert_eq!(page, before);
+    let (later, _) = same(&db, PAGE, "committed change on next statement");
+    assert_ne!(later, before);
+    assert_eq!(later[0].0, Some(Value::Integer(75)));
+}
+
+#[test]
+fn disjoint_cancellation_after_two_intervals_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir, 20_000, |id| id);
+    let token = RequestCancellation::new();
+    let guard = token.install();
+    start(Trace {
+        after_two: Some(Box::new(move |_| token.cancel())),
+        ..Trace::default()
+    });
+    let result = db.execute_query(PAGE);
+    drop(guard);
+    let trace = finish();
+    assert_disjoint(&trace, &[24, 80]);
+    let Err(error) = result else {
+        panic!("cancellation must escape")
+    };
+    let error = error.to_string();
+    assert!(error.contains("query_cancelled"), "{error}");
+}
+
+// A range on id also names the implicit HASH index. The ordered planner
+// requires a BTREE range for every competing index, so the default must
+// decline before the first interval. Check the plan and actual read separately.
+fn id_range_read(
+    db: &RedDBRuntime,
+    sql: &str,
+    auto_id: bool,
+    trace: Trace,
+) -> (Vec<(Option<Value>, Option<Value>)>, bool, Trace) {
+    use crate::runtime::index_store::IndexMethodKind::{BTree, Hash};
+
+    let indexes = db.index_store_ref();
+    let registry = indexes.list_indices("t");
+    let mut expected = vec![("t_at", "at", BTree)];
+    if auto_id {
+        expected.push(("idx_id", "id", Hash));
+    }
+    assert_eq!(registry.len(), expected.len(), "{registry:?}");
+    for (name, column, method) in expected {
+        assert!(
+            registry.iter().any(|index| {
+                index.name == name && index.columns == [column] && index.method == method
+            }),
+            "{registry:?}"
+        );
+    }
+
+    let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query
+    else {
+        panic!("expected a table query: {sql}");
+    };
+    let plan = super::plan(&db.db(), &query, indexes);
+    let planned = plan.as_ref().map(|(end, _)| end.index_name());
+    let full_reads = FULL_READS.get();
+    start(trace);
+    let (page, used) = same(db, sql, "id range");
+    let trace = finish();
+    let (scanned, total) = trace.segments.expect("actual query statistics");
+    let sizes = trace.batches.iter().map(Vec::len).collect::<Vec<_>>();
+    println!(
+        "{sql} registry={registry:?} plan={planned:?} used={used} segments={scanned}/{total} \
+         spent={:?} batches={sizes:?} hits={:?} growth={:?} page={page:?}",
+        trace.spent, trace.hits, trace.growth
+    );
+    assert_eq!(planned, (!auto_id).then_some("t_at"));
+    assert!(
+        FULL_READS.get() > full_reads,
+        "missing full-read control: {sql}"
+    );
+    if auto_id {
+        assert!(!used);
+        assert_disjoint(&trace, &[]);
+        assert!(trace.batches.is_empty() && trace.hits.is_empty() && trace.growth.is_empty());
+    }
+    (page, used, trace)
+}
+
+#[test]
+fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
+    use crate::storage::memory_pools::MemoryPool;
+
+    let sql = "SELECT id, at FROM t WHERE kind = 1 AND id >= 375 ORDER BY at ASC LIMIT 10";
+    let control = {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture(&dir, 20_000, |id| id);
+        let baseline = db.memory_accounting().used_bytes(MemoryPool::QueryBuffers);
+        // The same table can still use t_at when id is not in the predicate.
+        start(Trace::default());
+        assert!(same(&db, NEWEST, "default one interval").1);
+        let trace = finish();
+        assert_disjoint(&trace, &[10]);
+        assert!(trace.growth.is_empty());
+        assert_eq!(
+            db.memory_accounting().used_bytes(MemoryPool::QueryBuffers),
+            baseline
+        );
+        let control = id_range_read(&db, sql, true, Trace::default()).0;
+        assert_eq!(
+            db.memory_accounting().used_bytes(MemoryPool::QueryBuffers),
+            baseline
+        );
+        control
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = without_id_index(&dir, 20_000);
+    let charged = || db.memory_accounting().used_bytes(MemoryPool::QueryBuffers);
+    let baseline = charged();
+
+    start(Trace::default());
+    assert!(same(&db, NEWEST, "one interval").1);
+    let trace = finish();
+    assert_disjoint(&trace, &[10]);
+    assert!(trace.growth.is_empty());
+    assert_eq!(charged(), baseline);
+
+    let (expected, used, trace) = id_range_read(&db, sql, false, Trace::default());
+    assert_eq!(expected, control);
+    assert!(used);
+    assert_disjoint(&trace, &[18, 74, 522]);
+    assert_eq!(trace.hits, [0, 0, 18]);
+    assert_eq!(trace.growth, [18, 74]);
+    assert_eq!(
+        expected.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        (375..385)
+            .map(|id| Some(Value::Integer(id)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(charged(), baseline);
+
+    // Deny the third interval only, after the retained set grew successfully.
+    let (fallback, used, trace) = id_range_read(
+        &db,
+        sql,
+        false,
+        Trace {
+            deny_growth_at: Some(74),
+            ..Trace::default()
+        },
+    );
+    assert!(!used);
+    assert_disjoint(&trace, &[18, 74]);
+    assert_eq!(trace.hits, [0, 0]);
+    assert_eq!(trace.growth, [18, 74]);
+    assert_eq!(fallback, expected);
+    assert_eq!(charged(), baseline);
+}
+
+#[test]
+fn disjoint_touched_disk_posting_and_replacement_both_count() {
+    let consecutive = |first: i64| {
+        (first..first + 10)
+            .map(|id| (Some(Value::Integer(id)), Some(Value::Integer(id))))
+            .collect::<Vec<_>>()
+    };
+    let update = "UPDATE t SET at = 45 WHERE id = 46";
+    let sql = "SELECT id, at FROM t WHERE id >= 26 ORDER BY at ASC LIMIT 10 OFFSET 5";
+    let over = sql.replace("OFFSET 5", "OFFSET 6");
+    let (control, control_over) = {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture(&dir, 2_560, |id| id);
+        run(&db, update);
+        (
+            id_range_read(&db, sql, true, Trace::default()).0,
+            id_range_read(&db, &over, true, Trace::default()).0,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = without_id_index(&dir, 2_560);
+    run(&db, update);
+    // The table admits 80 postings. The replacement and its superseded
+    // disk entry both fall in the second interval. Only one is a candidate.
+    let (page, used, trace) = id_range_read(&db, sql, false, Trace::default());
+    assert_eq!(page, control);
+    assert_eq!(page, consecutive(31));
+    assert!(used);
+    assert_disjoint(&trace, &[23, 80]);
+    assert_eq!(trace.batches[0].len(), 23);
+    assert_eq!(trace.batches[1].len(), 56);
+    assert_eq!(trace.hits, [0, 54]);
+
+    // With one more offset row the last interval by itself would fit,
+    // but 24 earlier postings plus 57 raw postings exceed the limit.
+    let (page, used, trace) = id_range_read(&db, &over, false, Trace::default());
+    assert_eq!(page, control_over);
+    assert_eq!(page, consecutive(32));
+    assert!(!used);
+    assert_eq!(page.len(), 10);
+    assert_disjoint(&trace, &[24]);
 }

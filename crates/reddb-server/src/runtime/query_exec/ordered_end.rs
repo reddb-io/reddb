@@ -8,7 +8,10 @@ use super::super::index_store::IndexStore;
 use super::super::paged_btree_index::OrderedEnd;
 use super::*;
 use crate::catalog::CollectionModel;
-use crate::storage::query::planner::CanonicalPlanner;
+use crate::runtime::memory_admission::QueryBufferReservation;
+use crate::storage::query::planner::{CanonicalLogicalNode, CanonicalPlanner};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 /// A smaller table is read as fast as it is looked up.
 const ROWS_MIN: usize = 256;
@@ -98,6 +101,38 @@ pub(in crate::runtime) fn plan(
     Some((end, top))
 }
 
+fn seen_bytes(capacity: usize) -> usize {
+    capacity.saturating_mul(2 * std::mem::size_of::<EntityId>())
+}
+
+/// The first scan uses its usual temporary set. Only a continuation retains
+/// that set. Admit a replacement allocation while the old one is still live,
+/// then keep only the actual capacity charged.
+fn grow_seen(
+    seen: &mut HashSet<EntityId>,
+    additional: usize,
+    charge: &mut QueryBufferReservation,
+) -> bool {
+    let needed = seen.len().saturating_add(additional);
+    if needed <= seen.capacity() {
+        return true;
+    }
+    let Some(upper) = needed
+        .checked_next_power_of_two()
+        .and_then(|n| n.checked_mul(2))
+    else {
+        return false;
+    };
+    let bytes = seen_bytes(upper);
+    #[cfg(test)]
+    let bytes = tests::seen_growth_request(seen.len(), bytes);
+    if !charge.try_grow(bytes) || seen.try_reserve(additional).is_err() || seen.capacity() > upper {
+        return false;
+    }
+    charge.shrink_to(seen_bytes(seen.capacity()));
+    true
+}
+
 /// The answer, or `None` if the statement has to read as it did before.
 pub(super) fn try_read(
     db: &RedDB,
@@ -109,46 +144,178 @@ pub(super) fn try_read(
         tests::FULL_READS.with(|reads| reads.set(reads.get() + 1));
         return Ok(None);
     }
-    let Some((end, top)) = plan(db, query, indexes) else {
+    let Some((mut end, top)) = plan(db, query, indexes) else {
         return Ok(None);
     };
     let table_name = query.table.as_str();
-    let mut spare = SPARE_MIN;
+    let generation = indexes.indexed_mutation_generation_for(table_name);
+    let stable = || {
+        !indexes.indexed_mutation_active_for(table_name)
+            && generation == indexes.indexed_mutation_generation_for(table_name)
+    };
+    let plan = CanonicalPlanner::new(db).build_over_candidates(query, top);
+    let Some(input) = sort_input(&plan.root) else {
+        return Ok(None);
+    };
+    let rows_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    // Drop the set before releasing its charge, including on errors.
+    let mut seen_charge = None;
+    let seen = RefCell::new(HashSet::new());
+    let incomplete = Cell::new(false);
+    let mut accepted = Vec::new();
+    let mut reservations = Vec::new();
+    let mut admitted = 0;
+    let mut spare = if end.start_at_limit { 0 } else { SPARE_MIN };
     loop {
-        let Some(found) = end.read(top.saturating_add(spare)) else {
+        crate::runtime::query_budget::charge(0)?;
+        let target = top.saturating_add(spare);
+        let next = end.read(target);
+        crate::runtime::query_budget::charge(0)?;
+        let Some(found) = next else {
             return Ok(None);
         };
-        if crate::runtime::materialization_limit::guard(db, "sort", found.ids.len()).is_err() {
+        if !stable() || end.spent() > rows_max {
             return Ok(None);
         }
-        let plan = CanonicalPlanner::new(db).build_over_candidates(query, found.ids.len());
+        if let Some(charge) = &mut seen_charge {
+            if !grow_seen(&mut seen.borrow_mut(), found.ids.len(), charge) {
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        let found = {
+            let mut found = found;
+            tests::before_interval(found.ids.as_mut_slice(), end.spent());
+            found
+        };
         let context = table::RuntimeTableExecutionContext {
             query,
             table_name,
             table_alias: query.alias.as_deref().unwrap_or(table_name),
-            candidate_ids: Some(&*found.ids),
+            candidate_ids: Some(&found.ids),
         };
-        let records = table::execute_runtime_canonical_table_node(db, &plan.root, &context)?;
-        let full = query
-            .limit
-            .is_some_and(|limit| records.len() as u64 == limit);
-        if full || found.complete {
+        let mut fresh = table::execute_table_node_with_input(
+            db,
+            input,
+            &context,
+            Some(table::OrderedInput::Interval {
+                seen: &seen,
+                incomplete: &incomplete,
+            }),
+        )?;
+        #[cfg(test)]
+        tests::after_interval(&end, fresh.len());
+        crate::runtime::query_budget::charge(0)?;
+        if incomplete.get() || !end.current() || !stable() {
+            return Ok(None);
+        }
+        // One key group belongs to exactly one interval. Within a group the
+        // canonical scan still supplies physical ID order. Sort and apply the
+        // original window and projection once, only after obtaining enough rows.
+        let ready = accepted.len().saturating_add(fresh.len()) >= top || found.complete;
+        if !ready {
+            if found.exhausted {
+                return Ok(None);
+            }
+            // A boundary tie can cover one or more later targets.
+            loop {
+                if spare == SPARE_MAX {
+                    return Ok(None);
+                }
+                spare = (spare * SPARE_GROWTH).clamp(SPARE_MIN, SPARE_MAX);
+                if top.saturating_add(spare) > end.spent() {
+                    break;
+                }
+            }
+            if seen_charge.is_none() && !seen.borrow().is_empty() {
+                let Some(charge) = end.reserve(seen_bytes(seen.borrow().capacity())) else {
+                    return Ok(None);
+                };
+                seen_charge = Some(charge);
+            }
+        }
+        if !ready || !accepted.is_empty() {
+            // Hold the extra workspace admission across calls to the index.
+            // Each ID batch has its own shorter-lived lookup reservation.
+            let slots = accepted.len().saturating_add(fresh.len());
+            let bytes = accepted
+                .iter()
+                .chain(&fresh)
+                .map(UnifiedRecord::retained_heap_bytes)
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(slots.saturating_mul(std::mem::size_of::<UnifiedRecord>()));
+            if bytes > admitted {
+                let Some(charge) = end.reserve(bytes - admitted) else {
+                    return Ok(None);
+                };
+                reservations.push(charge);
+                admitted = bytes;
+            }
+            if accepted.try_reserve_exact(fresh.len()).is_err() {
+                return Ok(None);
+            }
+            accepted.append(&mut fresh);
+        } else {
+            accepted = fresh;
+        }
+        if ready {
+            let candidates = seen.borrow().len();
+            drop(seen);
+            drop(seen_charge);
+            let records = table::execute_table_node_with_input(
+                db,
+                &plan.root,
+                &context,
+                Some(table::OrderedInput::Filtered(Cell::new(accepted))),
+            )?;
+            #[cfg(test)]
+            tests::before_publish(&end);
+            crate::runtime::query_budget::charge(0)?;
+            if !end.current() || !stable() {
+                return Ok(None);
+            }
             if super::expression_residual::index_trace_enabled() {
                 eprintln!(
                     "ordered_end_lookup table={table_name} index={} candidates={}",
                     end.index_name(),
-                    found.ids.len()
+                    candidates
                 );
             }
             #[cfg(test)]
             tests::READS.with(|reads| reads.set(reads.get() + 1));
             return Ok(Some(records));
         }
-        if spare >= SPARE_MAX {
-            return Ok(None);
-        }
-        spare = (spare * SPARE_GROWTH).min(SPARE_MAX);
     }
+}
+
+/// Only the scan and optional WHERE are safe to run separately per interval.
+/// A future planner shape must opt in before this optimization can use it.
+fn sort_input(mut node: &CanonicalLogicalNode) -> Option<&CanonicalLogicalNode> {
+    while matches!(
+        node.operator.as_str(),
+        "projection" | "document_projection" | "limit" | "offset"
+    ) {
+        let [child] = node.children.as_slice() else {
+            return None;
+        };
+        node = child;
+    }
+    if !matches!(node.operator.as_str(), "sort" | "document_sort") {
+        return None;
+    }
+    let [input] = node.children.as_slice() else {
+        return None;
+    };
+    let scan = match input.operator.as_str() {
+        "filter" | "document_path_filter" => {
+            let [scan] = input.children.as_slice() else {
+                return None;
+            };
+            scan
+        }
+        _ => input,
+    };
+    (scan.operator == "index_seek" && scan.children.is_empty()).then_some(input)
 }
 
 #[cfg(test)]

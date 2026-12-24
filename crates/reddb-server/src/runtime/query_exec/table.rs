@@ -958,7 +958,7 @@ pub(super) fn indexed_table_records(
     limit: usize,
     matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
+    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches, None)
 }
 
 /// False when a walk of the table can stop early, at the `LIMIT`.
@@ -991,6 +991,7 @@ fn visit_index_candidates(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn indexed_table_records_from_rows(
     db: &RedDB,
     table: &str,
@@ -999,6 +1000,7 @@ fn indexed_table_records_from_rows(
     columns: &[String],
     limit: usize,
     mut matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
+    ordered: Option<&mut std::collections::HashSet<EntityId>>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     if limit == 0 {
         cluster_scatter_read_mark_enforced(table);
@@ -1006,6 +1008,9 @@ fn indexed_table_records_from_rows(
     }
     let store = db.store();
     let Some(manager) = store.get_collection(table) else {
+        if ordered.is_some() {
+            return Ok(None);
+        }
         cluster_scatter_read_mark_enforced(table);
         return Ok(Some(Vec::new()));
     };
@@ -1024,7 +1029,10 @@ fn indexed_table_records_from_rows(
     };
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
-    let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
+    let strict = ordered.is_some();
+    let mut local = std::collections::HashSet::new();
+    let seen_logical_ids = ordered.unwrap_or(&mut local);
+    let before = seen_logical_ids.len();
     let mut failure = None;
     let accepted_count = std::cell::Cell::new(0usize);
     let mut consume_visible = |position, entity: &UnifiedEntity| -> RedDBResult<bool> {
@@ -1172,6 +1180,11 @@ fn indexed_table_records_from_rows(
         })?;
         if let Some(error) = failure.take() {
             return Err(error);
+        }
+        // A missing, invisible or already consumed version cannot establish
+        // ordering. Resolving another version could cross the interval boundary.
+        if strict && seen_logical_ids.len() - before != entity_ids.len() {
+            return Ok(None);
         }
         unresolved.extend(
             found
@@ -2648,6 +2661,7 @@ fn execute_runtime_canonical_table_query_inner(
                             table_alias,
                         )
                     },
+                    None,
                 )
             };
             let mut records = read(
@@ -4359,8 +4373,28 @@ pub(crate) fn execute_runtime_canonical_table_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     context: &RuntimeTableExecutionContext<'_>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    execute_table_node_with_input(db, node, context, None)
+}
+
+/// Each interval runs the normal scan and residual. The final pass consumes
+/// their output once, preserving the original sort, window and projection.
+pub(super) enum OrderedInput<'a> {
+    Interval {
+        seen: &'a std::cell::RefCell<std::collections::HashSet<EntityId>>,
+        incomplete: &'a std::cell::Cell<bool>,
+    },
+    Filtered(std::cell::Cell<Vec<UnifiedRecord>>),
+}
+
+pub(super) fn execute_table_node_with_input(
+    db: &RedDB,
+    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    context: &RuntimeTableExecutionContext<'_>,
+    ordered: Option<OrderedInput<'_>>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
     reddb_engine::query::runtime::table_plan::execute_table_plan_with_host(
         &RuntimeTablePlanHost {
+            ordered,
             db,
             context,
             window_applied: std::cell::Cell::new(false),
@@ -4373,6 +4407,7 @@ pub(crate) fn execute_runtime_canonical_table_node(
 struct RuntimeTablePlanHost<'a, 'b> {
     db: &'a RedDB,
     context: &'a RuntimeTableExecutionContext<'b>,
+    ordered: Option<OrderedInput<'a>>,
     window_applied: std::cell::Cell<bool>,
 }
 impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePlanHost<'_, '_> {
@@ -4381,6 +4416,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         &self,
         _node: &crate::storage::query::planner::CanonicalLogicalNode,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
+        if let Some(OrderedInput::Filtered(records)) = &self.ordered {
+            return Ok(records.take());
+        }
         let db = self.db;
         let context = self.context;
         let effective_filter = super::bound_table_filter(db, context.query);
@@ -4414,6 +4452,23 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 columns = fields.into_iter().collect();
             } else {
                 columns.clear();
+            }
+            if let Some(OrderedInput::Interval { seen, incomplete }) = &self.ordered {
+                let rows = indexed_table_records_from_rows(
+                    db,
+                    context.table_name,
+                    ids,
+                    None,
+                    &columns,
+                    usize::MAX,
+                    |_| Ok(true),
+                    Some(&mut seen.borrow_mut()),
+                )?;
+                // Never append a full-table fallback to earlier intervals.
+                if rows.is_none() {
+                    incomplete.set(true);
+                }
+                return Ok(rows.unwrap_or_default());
             }
             if let Some(rows) =
                 indexed_table_records(db, context.table_name, ids, &columns, usize::MAX, |_| {
@@ -4680,7 +4735,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }
     fn try_filter_lookup(&self) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-        if self.context.candidate_ids.is_some() {
+        if self.ordered.is_some() || self.context.candidate_ids.is_some() {
             return Ok(None); // the filter must recheck every calendar candidate
         }
         let db = self.db;
@@ -4739,6 +4794,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         records: Vec<UnifiedRecord>,
         document_gate: bool,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
+        if matches!(&self.ordered, Some(OrderedInput::Filtered(_))) {
+            return Ok(records);
+        }
         let db = self.db;
         let context = self.context;
         let Some(filter) = super::bound_table_filter(db, context.query) else {
