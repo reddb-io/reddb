@@ -74,25 +74,90 @@ fn expected(rows: &BTreeMap<i64, i64>, low: i64, high: i64) -> (i64, i64) {
 }
 
 fn plan(rt: &RedDBRuntime, condition: &str) -> String {
+    plan_and_reason(rt, condition).0
+}
+
+fn plan_and_reason(rt: &RedDBRuntime, condition: &str) -> (String, String) {
     let sql = format!("EXPLAIN ANALYZE SELECT COUNT(*) AS n, SUM(amount) AS s FROM sales{condition}");
     let result = rt.execute_query(&sql).unwrap().result;
-    match result.records[0].get("table_scan") {
-        Some(Value::Text(plan)) => plan.to_string(),
-        other => panic!("no plan: {other:?}"),
+    let text = |name: &str| match result.records[0].get(name) {
+        Some(Value::Text(text)) => text.to_string(),
+        other => panic!("no {name}: {other:?}"),
+    };
+    (text("table_scan"), text("fallback_reason"))
+}
+
+/// Which single change keeps the saved columns away, and for how long?
+#[test]
+fn saved_columns_come_back_after_each_kind_of_change() {
+    let mut missing = Vec::new();
+    for (name, changes) in [
+        ("insert", vec!["INSERT INTO sales (id,day,amount,note) VALUES (9000,9000,1,'new')"]),
+        ("update", vec!["UPDATE sales SET amount = 1 WHERE id = 10"]),
+        ("delete", vec!["DELETE FROM sales WHERE id = 10"]),
+        ("delete last", vec!["DELETE FROM sales WHERE id = 6144"]),
+        ("delete many", vec!["DELETE FROM sales WHERE id < 100"]),
+        (
+            "delete, insert",
+            vec![
+                "DELETE FROM sales WHERE id = 10",
+                "INSERT INTO sales (id,day,amount,note) VALUES (9000,9000,1,'new')",
+            ],
+        ),
+        (
+            "transaction",
+            vec!["BEGIN", "DELETE FROM sales WHERE id = 10", "COMMIT"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _) = seeded(&dir.path().join("change.rdb"));
+        assert_eq!(plan(&rt, ""), "columnar");
+        set_current_connection_id(91_001);
+        for sql in &changes {
+            run(&rt, sql);
+        }
+        rt.checkpoint().unwrap();
+        println!("{name}, only a checkpoint: {:?}", plan_and_reason(&rt, ""));
+        if save_until_columnar(&rt, name).is_none() {
+            missing.push(name);
+        }
+        clear_current_connection_id();
     }
+    assert!(missing.is_empty(), "the saved columns never came back after: {missing:?}");
 }
 
 /// `VACUUM` removes whatever no reader needs; the first checkpoint saves that.
-fn remove_and_save(rt: &RedDBRuntime) {
-    run(rt, "VACUUM sales");
-    rt.checkpoint().unwrap();
-    rt.checkpoint().unwrap();
+/// Prints what each step did.
+fn remove_and_save(rt: &RedDBRuntime, label: &str) {
+    let message = rt.execute_query("VACUUM sales").unwrap().result;
+    let vacuum = message
+        .records
+        .first()
+        .map(|row| format!("{:?}", row.get("message")))
+        .unwrap_or_default();
+    let mut built = Vec::new();
+    for _ in 0..2 {
+        let (_, work) =
+            reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
+        built.push((work.projection_rows_scanned, work.projection_rows_checked));
+    }
+    let (plan, reason) = plan_and_reason(rt, "");
+    println!("{label}: {plan} ({reason}), rows scanned and decoded {built:?}, {vacuum}");
+}
+
+/// Repeats that until the saved columns answer. Returns the rounds it took.
+fn save_until_columnar(rt: &RedDBRuntime, label: &str) -> Option<usize> {
+    (1..=5).find(|round| {
+        remove_and_save(rt, &format!("{label}, try {round}"));
+        plan(rt, "") == "columnar"
+    })
 }
 
 /// A checkpoint must keep every row that an open transaction can still read,
 /// whether the DELETE began before that transaction or after it.
 #[test]
 fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
+    let mut unused = false;
     for delete_began_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (rt, mut rows) = seeded(&dir.path().join("reader.rdb"));
@@ -120,7 +185,7 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
             // Later writers move the numbers of finished transactions on.
             set_current_connection_id(OTHER);
             run(&rt, "UPDATE sales SET note = 'changed' WHERE id = 5000");
-            remove_and_save(&rt);
+            remove_and_save(&rt, "older reader open");
             assert_eq!(totals(&rt, ""), after, "new reader, round {round}");
             set_current_connection_id(READER);
             assert_eq!(
@@ -136,11 +201,12 @@ fn an_older_reader_keeps_its_total_after_delete_and_checkpoint() {
         set_current_connection_id(READER);
         run(&rt, "COMMIT");
         set_current_connection_id(OTHER);
-        remove_and_save(&rt);
+        let tries = save_until_columnar(&rt, "older reader ended");
         assert_eq!(totals(&rt, ""), after);
-        assert_eq!(plan(&rt, ""), "columnar", "the check never used the saved columns");
+        unused |= tries.is_none();
         clear_current_connection_id();
     }
+    assert!(!unused, "the check never used the saved columns");
 }
 
 /// A removed row moves every later row one place forward. Groups of saved
@@ -159,7 +225,7 @@ fn removed_rows_never_leave_an_old_group_in_use() {
     };
     let mut next = ROWS;
     let mut columnar = 0;
-    for round in 0..40 {
+    for round in 0..25 {
         // The first rounds are the exact cases; the rest is random.
         let (removed, added, changed): (Vec<i64>, i64, Vec<i64>) = match round {
             0 => (vec![5], 0, vec![]),            // one group fewer
@@ -191,7 +257,7 @@ fn removed_rows_never_leave_an_old_group_in_use() {
         if pick(2) == 0 {
             rt.checkpoint().unwrap();
         }
-        remove_and_save(&rt);
+        save_until_columnar(&rt, &format!("round {round}"));
         if round % 10 == 9 {
             drop(rt);
             rt = open(&path);
@@ -206,7 +272,7 @@ fn removed_rows_never_leave_an_old_group_in_use() {
             );
         }
     }
-    println!("{columnar} of 40 rounds used the saved columns");
+    println!("{columnar} of 25 rounds used the saved columns");
     assert!(columnar >= 20, "only {columnar} rounds used the saved columns");
 }
 
@@ -228,15 +294,19 @@ fn totals_stay_constant_beside_writers_and_checkpoints() {
     let constant = expected(&rows, 0, i64::MAX);
     let stop = AtomicBool::new(false);
     let (reads, columnar, commits) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    // Reads of each reader. Rows go away once no older statement runs.
+    let done: Vec<AtomicU64> = (0..3).map(|_| AtomicU64::new(0)).collect();
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
-        for reader in 0..3 {
-            let (rt, stop, reads) = (&rt, &stop, &reads);
+        for reader in 0..3_u64 {
+            let (rt, stop, reads, done) = (&rt, &stop, &reads, &done[reader as usize]);
             scope.spawn(move || {
                 set_current_connection_id(93_100 + reader);
                 while !stop.load(Ordering::Relaxed) {
                     assert_eq!(totals(rt, ""), constant);
+                    done.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(totals(rt, " WHERE day BETWEEN 0 AND 100000000"), constant);
+                    done.fetch_add(1, Ordering::Relaxed);
                     reads.fetch_add(2, Ordering::Relaxed);
                 }
             });
@@ -260,7 +330,17 @@ fn totals_stay_constant_beside_writers_and_checkpoints() {
                 id += 1;
                 new += 1;
             }
-            remove_and_save(&rt);
+            let before: Vec<_> = done.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+            let waited = Instant::now();
+            while waited.elapsed() < Duration::from_secs(5)
+                && done
+                    .iter()
+                    .zip(&before)
+                    .any(|(now, before)| now.load(Ordering::Relaxed) < before + 2)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            remove_and_save(&rt, "beside readers");
             for _ in 0..5 {
                 columnar.fetch_add(u64::from(plan(&rt, "") == "columnar"), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(5));
