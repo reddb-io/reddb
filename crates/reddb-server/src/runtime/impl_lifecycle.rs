@@ -1279,8 +1279,7 @@ impl RedDBRuntime {
                         &crate::json!({
                             "archive": crate::json!({
                                 "enabled": false,
-                                "retention_hours": 168,
-                                "prefix": reddb_file::backup_wal_prefix("")
+                                "retention_hours": 168
                             })
                         }),
                     );
