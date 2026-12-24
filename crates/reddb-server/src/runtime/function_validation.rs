@@ -171,7 +171,7 @@ fn validate_projections(projections: &[Projection]) -> RedDBResult<()> {
                 // The legacy projection representation encodes operators as calls.
                 if !matches!(
                     name,
-                    "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CONCAT" | "CAST" | "CASE"
+                    "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "||" | "CONCAT" | "CAST" | "CASE"
                 ) {
                     validate_callable(name)?;
                 }

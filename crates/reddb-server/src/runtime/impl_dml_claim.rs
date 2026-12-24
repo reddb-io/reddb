@@ -49,8 +49,15 @@ pub(super) fn evaluate_compound_update_assignment(
         ))
     })?;
     if matches!(lhs, Value::Null) {
+        let sign = match op {
+            BinOp::Sub => '-',
+            BinOp::Mul => '*',
+            BinOp::Div => '/',
+            BinOp::Mod => '%',
+            _ => '+',
+        };
         return Err(RedDBError::Query(format!(
-            "compound assignment requires non-null numeric field '{column}'"
+            "compound assignment requires non-null numeric field '{column}'. To count NULL as 0, write {column} = COALESCE({column}, 0) {sign} ..."
         )));
     }
     apply_compound_numeric_op(column, op, lhs, &rhs)

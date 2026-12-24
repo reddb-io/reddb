@@ -630,10 +630,14 @@ pub fn projection_to_expr(projection: &Projection) -> Option<(Expr, Option<Strin
                 };
                 return Some((lhs.clone(), alias));
             }
-            if let ("DIV", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
+            if let ("DIV" | "||", [lhs, rhs]) = (name.as_str(), args.as_slice()) {
                 return Some((
                     Expr::binop(
-                        BinOp::Div,
+                        if name == "DIV" {
+                            BinOp::Div
+                        } else {
+                            BinOp::Concat
+                        },
                         projection_to_expr(lhs)?.0,
                         projection_to_expr(rhs)?.0,
                     ),
@@ -1250,7 +1254,8 @@ fn projection_binop_name(op: BinOp) -> &'static str {
         BinOp::Mul => "MUL",
         BinOp::Div => "DIV",
         BinOp::Mod => "MOD",
-        BinOp::Concat => "CONCAT",
+        // The operator propagates NULL. The variadic CONCAT function skips it.
+        BinOp::Concat => "||",
         BinOp::Eq
         | BinOp::Ne
         | BinOp::Lt
@@ -2408,7 +2413,7 @@ mod tests {
             (BinOp::Sub, "SUB"),
             (BinOp::Div, "DIV"),
             (BinOp::Mod, "MOD"),
-            (BinOp::Concat, "CONCAT"),
+            (BinOp::Concat, "||"),
         ] {
             assert!(matches!(
                 expr_to_projection(&bin(op, col("lhs"), col("rhs"))),
