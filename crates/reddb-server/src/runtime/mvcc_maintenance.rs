@@ -697,10 +697,22 @@ mod tests {
         ] {
             run(&runtime, sql);
         }
-        run(
-            &runtime,
-            "INSERT INTO roads NODE (label, name) VALUES ('town-a', 'a'), ('town-b', 'b')",
-        );
+        // Reuse the same endpoints across checkpoints and restarts without
+        // depending on the in-memory graph label index.
+        let town = |name: &str| {
+            let inserted = run(
+                &runtime,
+                &format!(
+                    "INSERT INTO roads NODE (label, name) VALUES ('town-{name}', '{name}') RETURNING rid"
+                ),
+            );
+            inserted.result.records[0]
+                .get("rid")
+                .unwrap()
+                .display_string()
+        };
+        let (from_rid, to_rid) = (town("a"), town("b"));
+        assert_ne!(from_rid, to_rid);
         let vector = |id: usize| format!("([{},{},1,0.5],'v-{id}')", id % 97 + 1, id % 89 + 1);
         let load = |runtime: &RedDBRuntime, from: usize, to: usize| {
             let values =
@@ -715,10 +727,10 @@ mod tests {
                 runtime,
                 &format!("INSERT INTO people NODE (label, n) VALUES {nodes}"),
             );
-            let edges = values(&|id| format!("('e-{id}', 'town-a', 'town-b', 1.0)"));
+            let edges = values(&|id| format!("('e-{id}', {from_rid}, {to_rid}, 1.0)"));
             run(
                 runtime,
-                &format!("INSERT INTO roads EDGE (label, from, to, weight) VALUES {edges}"),
+                &format!("INSERT INTO roads EDGE (label, from_rid, to_rid, weight) VALUES {edges}"),
             );
             let points = values(&|id| format!("('idle', {id}, {})", 1_000 + id));
             run(
