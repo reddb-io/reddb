@@ -173,8 +173,11 @@ impl RedDBRuntime {
     ///   (1 read lock, 0 heap allocations).
     /// - `Some(Ok(Some(id)))` on a live MVCC conflict.
     /// - `Some(Err(err))` on storage/index error.
-    /// - `None` when the pocket became paged or missing and the caller should
-    ///   fall back to the general path.
+    /// - `None` when the caller must take the general path, which holds the
+    ///   exclusive constraint lock: the pocket became paged or missing, or it
+    ///   has the key but no version that reserves it. A point UPDATE runs
+    ///   beside this caller, so the version that replaced the ones seen here
+    ///   may be committed and not in the pocket yet.
     pub(crate) fn try_unique_conflict_for_single_pk_pocket(
         &self,
         collection: &str,
@@ -203,7 +206,13 @@ impl RedDBRuntime {
             .unique_indexes(collection)
             .into_iter()
             .find(|idx| matches_target(idx, Some(&target)))?;
-        Some(self.unique_key_conflict(&index, &key, None))
+        match self.unique_key_holder(&index, &key, None) {
+            // The stale entries stay: removing them would show an empty pocket
+            // to the next INSERT of this key.
+            Ok((None, _)) => None,
+            Ok((conflict, _)) => Some(Ok(conflict)),
+            Err(err) => Some(Err(err)),
+        }
     }
 
     /// Single-column value conflict probe for non-columnar single-row paths.
@@ -236,12 +245,35 @@ impl RedDBRuntime {
 
     /// A row other than `exclude` that reserves `key` in `index`. `exclude` is
     /// the version an UPDATE replaces: it never conflicts with its successor.
+    ///
+    /// The caller holds the exclusive constraint lock until the row it admits
+    /// is in the index.
     fn unique_key_conflict(
         &self,
         index: &RegisteredIndex,
         key: &[u8],
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
+        let (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
+        // Aborted/obsolete physical entries must not reject a replacement.
+        let pocket = index.hash_lookup_name();
+        for id in stale {
+            self.index_store_ref()
+                .hash
+                .remove(&index.collection, &pocket, key, id)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        Ok(conflict)
+    }
+
+    /// The row other than `exclude` that reserves `key` in `index`, and the
+    /// entries met before it whose versions reserve nothing any more.
+    fn unique_key_holder(
+        &self,
+        index: &RegisteredIndex,
+        key: &[u8],
+        exclude: Option<EntityId>,
+    ) -> RedDBResult<(Option<EntityId>, Vec<EntityId>)> {
         let store = self.db().store();
         let snapshots = self.snapshot_manager();
         let own_xids = self.own_transaction_xids();
@@ -269,7 +301,7 @@ impl RedDBRuntime {
                     true
                 })?;
             }
-            return Ok(conflict);
+            return Ok((conflict, Vec::new()));
         }
         let pocket = index.hash_lookup_name();
         let candidates = self
@@ -287,6 +319,7 @@ impl RedDBRuntime {
         let read_bytes_max = read_workspace
             .as_ref()
             .map_or(usize::MAX, |(_, limit)| *limit);
+        let mut stale = Vec::new();
         for id in candidates {
             if exclude == Some(id) {
                 continue;
@@ -299,18 +332,12 @@ impl RedDBRuntime {
                             index.name, entity.xmin
                         )));
                     }
-                    return Ok(Some(id));
+                    return Ok((Some(id), stale));
                 }
             }
-            // Aborted/obsolete physical entries must not reject a replacement.
-            // The collection constraint gate is held through this cleanup and
-            // the eventual insertion by all row mutation callers.
-            self.index_store_ref()
-                .hash
-                .remove(&index.collection, &pocket, key, id)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            stale.push(id);
         }
-        Ok(None)
+        Ok((None, stale))
     }
 
     /// A row in the disk base that reserves a declared `PRIMARY KEY`/`UNIQUE`
