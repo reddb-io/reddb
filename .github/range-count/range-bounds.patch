@@ -1,0 +1,20 @@
+Step 1 of 24-BD, against v1.62.26 (this file is identical on main 07c2099ac).
+Not compiled, not run. Tests to add are listed in README.md.
+
+--- a/crates/reddb-server/src/runtime/query_exec/table_scan.rs
++++ b/crates/reddb-server/src/runtime/query_exec/table_scan.rs
+@@ -65,7 +65,14 @@ fn bounds(f: &Filter) -> Option<(&FieldRef, i64, i64)> {
+                 CompareOp::Ne => return None,
+             };
+             Some((field, lo, hi))
+         }
++        // `x >= a AND x < b` is one range of one column. When the two sides
++        // exclude each other, `lo > hi` and no value matches.
++        Filter::And(left, right) => {
++            let (field, lo, hi) = bounds(left)?;
++            let (other, lo2, hi2) = bounds(right)?;
++            (field == other).then_some((field, lo.max(lo2), hi.min(hi2)))
++        }
+         _ => None,
+     }
+ }
