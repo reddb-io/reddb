@@ -218,7 +218,7 @@ impl RedDBRuntime {
                 if self.snapshot_manager().is_active(conflicting_xid)
                     && !self.own_transaction_xids().contains(&conflicting_xid)
                 {
-                    return Err(RedDBError::Query(format!(
+                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
@@ -595,8 +595,10 @@ impl RedDBRuntime {
             return self.execute_insert_batch_transaction(raw_query, query, false);
         }
         let identity = self.allocate_sql_identity_ranges(query)?;
-        self.with_graph_insert_for_dml(query, || {
-            self.execute_insert_inner(raw_query, query, false, &identity)
+        self.insert_after_key_owner(query, || {
+            self.with_graph_insert_for_dml(query, || {
+                self.execute_insert_inner(raw_query, query, false, &identity)
+            })
         })
     }
 
@@ -687,7 +689,7 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
+    pub(super) fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
         // Match effective_insert_rows, including INSERT SELECT after lowering.
         if query.value_exprs.is_empty() {
             query.values.len() > 1
@@ -701,7 +703,7 @@ impl RedDBRuntime {
             && Self::has_multiple_insert_rows(query)
     }
 
-    fn is_document_batch(&self, query: &InsertQuery) -> bool {
+    pub(super) fn is_document_batch(&self, query: &InsertQuery) -> bool {
         // The bare VALUES shorthand is resolved later by infer_unmarked_document_insert.
         Self::has_multiple_insert_rows(query)
             && (matches!(query.entity_type, InsertEntityType::Document)
@@ -1276,7 +1278,7 @@ impl RedDBRuntime {
                                 if self.snapshot_manager().is_active(conflicting_xid)
                                     && !self.own_transaction_xids().contains(&conflicting_xid)
                                 {
-                                    return Err(RedDBError::Query(format!(
+                                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                                     "serialization conflict: ON CONFLICT key in '{}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves",
                                     query.table
                                 )));
