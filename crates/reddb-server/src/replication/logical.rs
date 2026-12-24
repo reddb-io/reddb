@@ -2582,24 +2582,29 @@ mod tests {
 
         const ROWS: u64 = 40;
         let (db, path) = open_db();
-        let version = |lsn: u64, id: u64, row: u64, text: &str| {
-            let mut change = record(lsn, text.as_bytes());
-            let mut entity = UnifiedStore::deserialize_entity(
-                change.entity_bytes.as_ref().expect("payload"),
-                crate::api::REDDB_FORMAT_VERSION,
-            )
-            .expect("entity");
+        let version = |db: &RedDB, lsn: u64, id: u64, row: u64| {
+            // The API version predates logical row ids. Encode the change in
+            // the store's format, just as the primary does.
+            let mut entity = table_row_entity(row);
             entity.id = EntityId::new(id);
             entity.set_logical_id(EntityId::new(row));
-            change.entity_id = id;
-            change.entity_bytes = Some(UnifiedStore::serialize_entity(
+            entity.set_xmin(lsn);
+            entity.sequence_id = lsn;
+            let operation = if id == row {
+                ChangeOperation::Insert
+            } else {
+                ChangeOperation::Update
+            };
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                operation,
+                "users",
+                "row",
                 &entity,
-                crate::api::REDDB_FORMAT_VERSION,
-            ));
-            if id != row {
-                change.operation = ChangeOperation::Update;
-            }
-            change
+                db.store().format_version(),
+                None,
+            )
         };
         let live = |db: &RedDB| {
             let mut rows = Vec::new();
@@ -2618,7 +2623,7 @@ mod tests {
         };
         let apply = |db: &RedDB, applier: &LogicalChangeApplier, lsn: u64, id: u64, row: u64| {
             applier
-                .apply(db, &version(lsn, id, row, "x"), ApplyMode::Replica)
+                .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
                 .expect("apply");
         };
 
