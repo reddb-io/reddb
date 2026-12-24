@@ -1195,6 +1195,42 @@ mod tests {
         update_stops_for_two_inserts(false);
     }
 
+    /// Its key is after the saved ones, so the index can tell without the disk
+    /// that it is new. The `UPDATE` is where a slow disk would hold it.
+    #[test]
+    fn an_insert_of_a_new_key_does_not_wait_for_an_update_of_a_saved_table() {
+        let (_directory, runtime) = keyed_table(true);
+        let (committed, is_committed) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let writer = Arc::clone(&runtime);
+        let update = std::thread::spawn(move || {
+            UPDATE_COMMITTED.set(Some(Box::new(move || {
+                committed.send(()).expect("test waits");
+                let _ = may_go_on.recv_timeout(Duration::from_secs(60));
+            })));
+            writer.execute_query(NORMAL_UPDATE)
+        });
+        is_committed
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the UPDATE did not stop where this test needs it");
+        let writer = Arc::clone(&runtime);
+        let (inserted, is_inserted) = mpsc::channel();
+        let insert = std::thread::spawn(move || {
+            let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
+            let result = writer.execute_query_with_params(INSERT_KEYED, &row);
+            let _ = inserted.send(());
+            result.map(|result| result.affected_rows)
+        });
+        let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
+        go_on.send(()).expect("the UPDATE waits");
+        update.join().expect("update thread").expect("update");
+        assert_eq!(insert.join().expect("insert thread").expect("insert"), 1);
+        assert!(
+            in_between,
+            "the INSERT waited for the UPDATE of another row"
+        );
+    }
+
     #[test]
     fn inserts_beside_updates_of_a_saved_table_are_refused() {
         insert_stops_for_an_update(true, FAST_UPDATE, "runtime-dml-fast");
