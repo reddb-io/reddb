@@ -112,6 +112,30 @@ pub(crate) struct FastParamUpdatePlan {
     unmodified_secondary_cols: Vec<(String, usize)>,
 }
 
+/// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause.
+fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
+    insert.entity_type == reddb_rql::ast::InsertEntityType::Row
+        && insert.source.is_none()
+        && insert.on_conflict.is_none()
+        && insert.returning.is_none()
+        && insert.auto_embed.is_none()
+        && insert.ttl_ms.is_none()
+        && insert.expires_at_ms.is_none()
+        && insert.with_metadata.is_empty()
+        && !insert.columns.is_empty()
+        && !insert.value_exprs.is_empty()
+        && insert
+            .value_exprs
+            .iter()
+            .all(|row| row.len() == insert.columns.len())
+        && !super::red_schema::is_virtual_table(&insert.table)
+        && !super::is_system_schema_name(&insert.table)
+        && !insert
+            .columns
+            .iter()
+            .any(|column| super::impl_dml::resolve_sql_ttl_metadata_key(column).is_some())
+}
+
 pub(crate) struct FastParamInsertPlan {
     pub(crate) runtime_id: u64,
     pub(crate) table: String,
@@ -5497,40 +5521,11 @@ impl RedDBRuntime {
         let QueryExpr::Insert(insert) = parsed else {
             return None;
         };
-        if insert.entity_type != reddb_rql::ast::InsertEntityType::Row
-            || insert.source.is_some()
-            || insert.on_conflict.is_some()
-            || insert.returning.is_some()
-            || insert.auto_embed.is_some()
-            || insert.ttl_ms.is_some()
-            || insert.expires_at_ms.is_some()
-            || !insert.with_metadata.is_empty()
-            || insert.columns.is_empty()
-            || insert.value_exprs.is_empty()
-        {
+        if !is_plain_row_insert(&insert) {
             return None;
         }
         let col_count = insert.columns.len();
         let row_count = insert.value_exprs.len();
-        if insert
-            .value_exprs
-            .iter()
-            .any(|row_exprs| row_exprs.len() != col_count)
-        {
-            return None;
-        }
-        if super::red_schema::is_virtual_table(&insert.table)
-            || super::is_system_schema_name(&insert.table)
-        {
-            return None;
-        }
-        if insert
-            .columns
-            .iter()
-            .any(|col| super::impl_dml::resolve_sql_ttl_metadata_key(col).is_some())
-        {
-            return None;
-        }
 
         let mut cells = Vec::with_capacity(row_count.saturating_mul(col_count));
         let mut max_param_idx: Option<usize> = None;
@@ -5558,7 +5553,37 @@ impl RedDBRuntime {
             }
         }
         let expected_param_count = max_param_idx?.checked_add(1)?;
+        let plan = self.plain_insert_plan(&insert, ddl_epoch)?;
+        Some(plan.map(|plan| {
+            Arc::new(FastParamInsertPlan {
+                cells,
+                expected_param_count,
+                ..plan
+            })
+        }))
+    }
 
+    /// The plan of a one-row `INSERT` whose values are already known, if its
+    /// key alone can be locked. The caller checks the rights first.
+    pub(super) fn bound_row_insert_plan(
+        &self,
+        insert: &reddb_rql::ast::InsertQuery,
+    ) -> Option<FastParamInsertPlan> {
+        if insert.value_exprs.len() != 1 || !is_plain_row_insert(insert) {
+            return None;
+        }
+        self.plain_insert_plan(insert, self.ddl_epoch())?
+            .ok()
+            .filter(|plan| plan.single_pk_stripe.is_some())
+    }
+
+    /// What the table says about a plain `INSERT` into all its columns. The
+    /// plan has no cells. `Some(Err(()))` when the table may change right now.
+    fn plain_insert_plan(
+        &self,
+        insert: &reddb_rql::ast::InsertQuery,
+        ddl_epoch: u64,
+    ) -> Option<Result<FastParamInsertPlan, ()>> {
         // Check target table contract — if table hasn't been created yet, wait (`RetryLater`).
         let db = self.inner.db.snapshot();
         let Some(contract) = db.collection_contract_arc(&insert.table) else {
@@ -5664,21 +5689,21 @@ impl RedDBRuntime {
             return Some(Err(()));
         }
         let table_arc: Arc<str> = Arc::from(insert.table.as_str());
-        Some(Ok(Arc::new(FastParamInsertPlan {
+        Some(Ok(FastParamInsertPlan {
             runtime_id: self.runtime_cache_id(),
-            table: insert.table,
+            table: insert.table.clone(),
             table_arc,
             ddl_epoch,
-            column_names: Arc::new(insert.columns),
-            row_count,
-            cells,
-            expected_param_count,
+            column_names: Arc::new(insert.columns.clone()),
+            row_count: insert.value_exprs.len(),
+            cells: Vec::new(),
+            expected_param_count: 0,
             suppress_events: insert.suppress_events,
             single_pk_stripe,
             indexed_schema,
             indexed_slots,
             has_cached_indexed_slots,
-        })))
+        }))
     }
 
     pub(crate) fn invalidate_plan_cache(&self) {
