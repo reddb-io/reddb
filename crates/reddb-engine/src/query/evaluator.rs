@@ -218,7 +218,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "cast {from:?} -> {to:?} failed: {reason}")
             }
             EvalError::ArithmeticOverflow { op } => {
-                write!(f, "arithmetic overflow in {op:?}")
+                write!(f, "numeric overflow in {op:?}")
             }
             EvalError::DivisionByZero => write!(f, "division by zero"),
             EvalError::InvalidNumericResult { function, reason } => {
@@ -838,6 +838,15 @@ fn eval_cast(
         if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
             return Ok(Value::text(text));
         }
+    }
+    if let (Value::Float(_), DataType::Integer | DataType::BigInt) = (&v, target) {
+        return super::runtime::expression::runtime_cast(&v, target).map_err(|_| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason: "numeric overflow".to_string(),
+            }
+        });
     }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
