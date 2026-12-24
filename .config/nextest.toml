@@ -50,11 +50,11 @@ filter = 'test(massive_catalog_forces_meta_overflow_chain)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# They fill a whole vault, check every file of a database, or compare two write
-# paths: 64 to 98 s on a fast public runner, and past the 120 s ceiling on the
-# slower ones.
+# They fill a whole vault, check every file of a database, compare two write
+# paths, or compare thousands of vector searches with a full scan: 64 to 106 s
+# on a fast public runner, and past the 120 s ceiling on the slower ones.
 [[profile.default.overrides]]
-filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text) | test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown)'
+filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text) | test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown) | test(=runtime::access_rules::tests::a_grant_and_its_policy_are_saved_together) | test(/::b288_random_writes_match_a_full_scan_[1-4]$/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
@@ -118,7 +118,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 
 [[profile.ci.overrides]]
-filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text)'
+filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text) | test(=runtime::access_rules::tests::a_grant_and_its_policy_are_saved_together) | test(/::b288_random_writes_match_a_full_scan_[1-4]$/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 
