@@ -14,6 +14,39 @@ pub(crate) struct RowPublication {
     pub replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
     pub deletes: Vec<(String, EntityId)>,
     pub versioned_update: Option<VersionedRowPublication>,
+    /// Logs what the replicas need to know about these rows with the rows.
+    pub records: Option<Arc<dyn RowRecords>>,
+}
+
+/// A row that a publication stored or removed.
+pub(crate) struct PublishedRow {
+    pub collection: String,
+    pub id: EntityId,
+    pub stored: bool,
+}
+
+/// The rows of one publication, for the value that logs its records.
+pub(crate) type RecordedRows = (Arc<dyn RowRecords>, Vec<PublishedRow>);
+
+/// Puts rows and their records for the replicas into the log as one batch, so
+/// a crash keeps both or neither.
+pub(crate) trait RowRecords: Send + Sync {
+    /// Logs `actions` with the records of all `rows` of a group, and waits
+    /// until they are on disk. After an error none of them may be kept.
+    /// Returns the position of the last record. The caller holds
+    /// `vault_publication_lock`.
+    fn log(
+        &self,
+        actions: DeferredStoreWalActions,
+        rows: &[RecordedRows],
+    ) -> Result<u64, StoreError>;
+
+    /// Whether no replica may ever have only a part of the publication.
+    fn together(&self) -> bool;
+
+    /// The rows of this publication are stored. This can run on the thread of
+    /// another publication of the group, so it only notes them.
+    fn logged(&self, rows: Vec<PublishedRow>, last_lsn: u64);
 }
 
 /// An autocommit update uses the ordinary MVCC row installer inside the group.
@@ -575,9 +608,12 @@ impl UnifiedStore {
         }
         let capture = StoreWalCaptureGuard::begin(session);
         let mut durable_updates = Vec::new();
+        let mut recorded: Vec<RecordedRows> = Vec::new();
         let staged = (|| {
             for request in rows {
+                let mut published = request.records.is_some().then(Vec::new);
                 if let Some(update) = request.versioned_update {
+                    debug_assert!(published.is_none(), "an update has its own records");
                     inserted.push((update.collection.clone(), update.replacement.id));
                     self.install_versioned_table_row_update(
                         &update.collection,
@@ -593,6 +629,17 @@ impl UnifiedStore {
                         .ok_or_else(|| StoreError::CollectionNotFound(collection.clone()))?;
                     self.resident.entity_cache.remove(entity.id.raw());
                     manager.update_with_metadata(entity.clone(), metadata.as_ref())?;
+                    if let Some(published) = &mut published {
+                        // A replica stores a row that it has already only
+                        // after the old one is gone.
+                        for stored in [false, true] {
+                            published.push(PublishedRow {
+                                collection: collection.clone(),
+                                id: entity.id,
+                                stored,
+                            });
+                        }
+                    }
                     self.persist_entities_to_pager_wal_only(&collection, &[entity])?;
                     #[cfg(test)]
                     if std::env::var("REDDB_TEST_PAUSE_STAGED_UUID_ROW").as_ref() == Ok(&collection)
@@ -617,10 +664,29 @@ impl UnifiedStore {
                     if let Some(metadata) = metadata {
                         self.set_metadata(&collection, id, metadata)?;
                     }
+                    if let Some(published) = &mut published {
+                        published.push(PublishedRow {
+                            collection,
+                            id,
+                            stored: true,
+                        });
+                    }
                 }
                 for (collection, id) in request.deletes {
                     self.delete(&collection, id)?;
                     self.resident.context_index.remove_entity(id);
+                    if let Some(published) = &mut published {
+                        published.push(PublishedRow {
+                            collection,
+                            id,
+                            stored: false,
+                        });
+                    }
+                }
+                if let (Some(records), Some(published)) = (request.records, published) {
+                    if !published.is_empty() {
+                        recorded.push((records, published));
+                    }
                 }
             }
             Ok(())
@@ -639,7 +705,15 @@ impl UnifiedStore {
                 )));
             }
             if let Some(commit) = outbox_commit {
+                debug_assert!(recorded.is_empty(), "the caller logs these records");
                 return commit(actions);
+            }
+            if let Some((records, _)) = recorded.first() {
+                let last_lsn = records.log(actions, &recorded)?;
+                for (records, rows) in recorded {
+                    records.logged(rows, last_lsn);
+                }
+                return Ok(());
             }
             if let Some(commit) = self
                 .commit
@@ -747,10 +821,9 @@ mod tests {
                 prepare: Box::new(move |_, previous| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
-                        versioned_update: None,
-                        replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(2), None)],
                         deletes: vec![("keys".into(), original)],
+                        ..Default::default()
                     })
                 }),
                 bytes: 0,
@@ -770,10 +843,8 @@ mod tests {
                 prepare: Box::new(|_, previous| {
                     assert_eq!(previous.len(), 1, "rejected request has no plan");
                     Ok(RowPublication {
-                        versioned_update: None,
-                        replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(3), None)],
-                        deletes: Vec::new(),
+                        ..Default::default()
                     })
                 }),
                 bytes: 0,
@@ -820,10 +891,8 @@ mod tests {
                 prepare: Box::new(|_, previous| {
                     assert!(previous.is_empty());
                     Ok(RowPublication {
-                        versioned_update: None,
-                        replacements: Vec::new(),
                         inserts: vec![("keys".into(), row(7), None)],
-                        deletes: Vec::new(),
+                        ..Default::default()
                     })
                 }),
                 bytes: 0,
@@ -857,10 +926,8 @@ mod tests {
                 .map(|(key, result)| Request {
                     prepare: Box::new(move |_, _| {
                         Ok(RowPublication {
-                            versioned_update: None,
-                            replacements: Vec::new(),
                             inserts: vec![("keys".into(), row(key), None)],
-                            deletes: Vec::new(),
+                            ..Default::default()
                         })
                     }),
                     bytes: 0,
@@ -1012,10 +1079,9 @@ mod tests {
             .store(true, Ordering::Release);
         assert!(store
             .publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
                 inserts: vec![("keys".into(), row(3), None)],
                 deletes: vec![("keys".into(), first), ("keys".into(), second)],
+                ..Default::default()
             })
             .is_err());
         assert!(!UnifiedStore::deferred_store_wal_capture_active());

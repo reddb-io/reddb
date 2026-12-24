@@ -17,7 +17,7 @@ const OUTBOX_BINARY_MAGIC: &[u8; 4] = b"RBO1";
 // Members are hex-encoded inside the envelope and again by the JSON stream.
 // Leave room below the default 32 MiB gRPC message bound for both expansions.
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PENDING_RECORDS: usize = 65_536;
+pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
 
 /// In-memory index of durable primary outbox rows eliminating per-commit full
 /// scans of `OUTBOX_COLLECTION` and JSON re-decoding on the steady-state path.
@@ -2171,13 +2171,7 @@ impl RedDBRuntime {
         self.inner
             .logical_allocated_lsn
             .store(last, Ordering::Release);
-        COMMIT_RECEIPTS.with(|frames| {
-            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
-                if *runtime == Arc::as_ptr(&self.inner) as usize {
-                    *receipt = Some(last);
-                }
-            }
-        });
+        self.note_commit_receipt(last);
         let mut logged = LoggedRecords {
             last_lsn: last,
             outboxes,
@@ -2191,6 +2185,17 @@ impl RedDBRuntime {
             self.note_durable_records(&mut logged);
         }
         Ok(logged)
+    }
+
+    /// The running statement of this thread has its last record at `last`.
+    pub(super) fn note_commit_receipt(&self, last: u64) {
+        COMMIT_RECEIPTS.with(|frames| {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
+                if *runtime == Arc::as_ptr(&self.inner) as usize {
+                    *receipt = Some(last);
+                }
+            }
+        });
     }
 
     /// Waits until the batch is on disk and returns the position of its last
@@ -2438,13 +2443,7 @@ impl RedDBRuntime {
         self.inner
             .logical_allocated_lsn
             .store(last, Ordering::Release);
-        COMMIT_RECEIPTS.with(|frames| {
-            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
-                if *runtime == Arc::as_ptr(&self.inner) as usize {
-                    *receipt = Some(last);
-                }
-            }
-        });
+        self.note_commit_receipt(last);
         replication_crash_point("after_wal");
         // The source transaction's visibility has not been committed yet.
         // Projection and outbox retirement run only after MVCC finalization.

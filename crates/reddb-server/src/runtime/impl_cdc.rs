@@ -53,7 +53,7 @@ impl RedDBRuntime {
         Ok(Some(key))
     }
 
-    fn latest_metadata_for(
+    pub(super) fn latest_metadata_for(
         &self,
         collection: &str,
         entity_id: u64,

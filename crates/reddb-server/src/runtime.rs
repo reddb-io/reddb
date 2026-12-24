@@ -2347,6 +2347,7 @@ mod queue_policies;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
+mod queue_records;
 mod queue_transactions;
 pub(crate) mod queue_wait_registry;
 pub mod quota_bucket;

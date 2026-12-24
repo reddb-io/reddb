@@ -397,7 +397,7 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             .collect()
     };
     let mut wrong = Vec::new();
-    for (index, (name, setup, statement)) in STATEMENTS_AT_A_CRASH.iter().enumerate() {
+    for (name, setup, statement) in STATEMENTS_AT_A_CRASH {
         for point in ["before_wal", "after_wal", "after_projection"] {
             let directory = tempfile::tempdir().expect("temporary directory");
             let path = directory.path().join("primary.rdb");
@@ -426,7 +426,7 @@ fn a_statement_and_its_records_survive_a_crash_together() {
                 std::process::Command::new(std::env::current_exe().expect("test executable"))
                     .args(["--exact", "statement_crash_child", "--nocapture"])
                     .env("REDDB_STATEMENT_CRASH_PATH", &path)
-                    .env("REDDB_STATEMENT_CRASH_CASE", index.to_string())
+                    .env("REDDB_STATEMENT_CRASH_SQL", statement)
                     .env("REDDB_STATEMENT_CRASH_POINT", point)
                     .status()
                     .expect("crash child");
@@ -517,10 +517,7 @@ fn statement_crash_child() {
     let Ok(path) = std::env::var("REDDB_STATEMENT_CRASH_PATH") else {
         return;
     };
-    let case: usize = std::env::var("REDDB_STATEMENT_CRASH_CASE")
-        .expect("case")
-        .parse()
-        .expect("number of the case");
+    let sql = std::env::var("REDDB_STATEMENT_CRASH_SQL").expect("statement");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
@@ -530,10 +527,175 @@ fn statement_crash_child() {
     std::fs::write(marker, b"").expect("marker");
     let point = std::env::var("REDDB_STATEMENT_CRASH_POINT").expect("crash point");
     std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
-    runtime
-        .execute_query(STATEMENTS_AT_A_CRASH[case].2)
-        .expect("statement");
+    runtime.execute_query(&sql).expect("statement");
     panic!("expected crash point");
+}
+
+/// The rows of the queues `jobs` and `other`, and of their deliveries.
+#[cfg(debug_assertions)]
+fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
+    ["jobs", "other", "red.queue.meta"].map(|name| {
+        let store = runtime.db().store();
+        let Some(rows) = store.get_collection(name) else {
+            return Default::default();
+        };
+        rows.query_all(|_| true)
+            .into_iter()
+            .map(|row| row.id.raw())
+            .collect()
+    })
+}
+
+/// As for statements: after a crash, both servers have the change of a queue
+/// command, or neither has it (B-452).
+#[test]
+#[cfg(debug_assertions)]
+fn a_queue_command_and_its_records_survive_a_crash_together() {
+    let mut wrong = Vec::new();
+    for (name, command) in [
+        ("push", "QUEUE PUSH jobs 'new'"),
+        ("push with a key", "QUEUE PUSH jobs 'new' DEDUP 'k'"),
+        ("push of two", "QUEUE PUSH jobs BATCH ('new', 'newer')"),
+        ("pop", "QUEUE POP jobs COUNT 1"),
+        ("read", "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1"),
+        ("ack", "QUEUE ACK jobs GROUP workers '{delivered}'"),
+        ("group", "QUEUE GROUP CREATE jobs others"),
+        ("settings", "ALTER QUEUE jobs SET MAX_ATTEMPTS 7"),
+    ] {
+        for point in ["before_wal", "after_wal", "after_projection"] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = directory.path().join("primary.rdb");
+            let options =
+                RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+            let (before, command) = {
+                let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+                let run = |sql: &str| {
+                    primary
+                        .execute_query(sql)
+                        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                };
+                run("CREATE QUEUE other");
+                run("CREATE QUEUE jobs");
+                run("QUEUE GROUP CREATE jobs workers");
+                for message in ["one", "two", "three", "four"] {
+                    run(&format!("QUEUE PUSH jobs '{message}'"));
+                }
+                let delivered = run("QUEUE READ jobs GROUP workers CONSUMER w COUNT 1");
+                let delivered = delivered.result.records[0]
+                    .get("message_id")
+                    .and_then(|value| value.as_text())
+                    .expect("message id");
+                (
+                    queue_rows(&primary),
+                    command.replace("{delivered}", delivered),
+                )
+            };
+            let status =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", "statement_crash_child", "--nocapture"])
+                    .env("REDDB_STATEMENT_CRASH_PATH", &path)
+                    .env("REDDB_STATEMENT_CRASH_SQL", &command)
+                    .env("REDDB_STATEMENT_CRASH_POINT", point)
+                    .status()
+                    .expect("crash child");
+            assert_eq!(status.code(), Some(173), "{name}: crash at {point}");
+            assert!(
+                path.with_extension("running").exists(),
+                "{name}, {point}: the process stopped before the command"
+            );
+
+            let primary = RedDBRuntime::with_options(options.clone()).expect("recover");
+            let replica =
+                RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+            for record in logical_records(&primary) {
+                reddb_server::replication::logical::LogicalChangeApplier::apply_record(
+                    replica.db().as_ref(),
+                    &record,
+                    reddb_server::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply");
+            }
+            let (here, there) = (queue_rows(&primary), queue_rows(&replica));
+            if here != there {
+                wrong.push(format!(
+                    "{name}, {point}: primary {here:?}, replica {there:?}"
+                ));
+            }
+            let kept = here != before;
+            if kept != (point != "before_wal") {
+                wrong.push(format!(
+                    "{name}, {point}: the primary has the change: {kept}"
+                ));
+            }
+            if name == "push with a key" {
+                primary.execute_query(&command).expect("the same PUSH");
+                let messages = queue_rows(&primary)[0].len();
+                if messages != 5 {
+                    wrong.push(format!("{name}, {point}: {messages} messages, not 5"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// PUSHes that share one write still see each other.
+#[test]
+fn pushes_at_the_same_time_respect_their_key_and_the_size_of_the_queue() {
+    const CLIENTS: usize = 16;
+    for replication in [None, Some(ReplicationConfig::primary())] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut options = RedDBOptions::persistent(directory.path().join("queues.rdb"));
+        if let Some(replication) = replication {
+            options = options.with_replication(replication);
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime
+            .execute_query("CREATE QUEUE jobs")
+            .expect("first queue");
+        runtime
+            .execute_query("CREATE QUEUE small MAX_SIZE 5")
+            .expect("second queue");
+        let start = std::sync::Barrier::new(CLIENTS);
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..CLIENTS)
+                .map(|client| {
+                    let (runtime, start) = (&runtime, &start);
+                    scope.spawn(move || {
+                        set_current_connection_id(7_000 + client as u64);
+                        start.wait();
+                        let same_key = runtime
+                            .execute_query("QUEUE PUSH jobs 'once' DEDUP 'k'")
+                            .expect("PUSH with a key");
+                        let id = same_key.result.records[0]
+                            .get("message_id")
+                            .and_then(|value| value.as_text())
+                            .expect("message id")
+                            .to_string();
+                        let fits = runtime
+                            .execute_query(&format!("QUEUE PUSH small 'm{client}'"))
+                            .is_ok();
+                        clear_current_connection_id();
+                        (id, fits)
+                    })
+                })
+                .collect();
+            clients
+                .into_iter()
+                .map(|client| client.join().expect("client"))
+                .collect()
+        });
+        assert!(
+            answers.iter().all(|(id, _)| *id == answers[0].0),
+            "one message for one key: {answers:?}"
+        );
+        assert_eq!(answers.iter().filter(|(_, fits)| *fits).count(), 5);
+        let length = |queue: &str| {
+            let store = runtime.db().store();
+            store.get_collection(queue).expect("queue").count()
+        };
+        assert_eq!((length("jobs"), length("small")), (1, 5));
+    }
 }
 
 #[test]

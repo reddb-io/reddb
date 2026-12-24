@@ -6129,6 +6129,20 @@ impl UnifiedStore {
         DeferredFsyncScope { store: self, owned }
     }
 
+    /// Runs `f` outside the [`DeferredFsyncScope`] of this thread, so what it
+    /// logs is on disk when it returns. The leader of a group needs this: it
+    /// answers for the writes of other threads.
+    pub(crate) fn without_deferred_fsyncs<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Vec<DeferredGroupedFsync>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DEFERRED_GROUPED_FSYNCS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow_mut().take()));
+        f()
+    }
+
     pub(crate) fn complete_deferred_fsyncs(
         &self,
         pending: PendingDeferredFsyncs,
