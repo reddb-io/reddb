@@ -1238,9 +1238,61 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
             Value::Text(text) => reddb_types::coerce::cast_text_to_sql_json(&text),
             other => Err(format!("cannot cast {} to JSON", other.data_type())),
         },
-        Expr::Cast { inner, .. } => fold_expr_to_value(*inner),
+        Expr::Cast { inner, target, .. } => cast_constant(fold_expr_to_value(*inner)?, target),
         other => Err(format!("expression is not a foldable literal: {other:?}")),
     }
+}
+
+/// Why the constant of a `CAST` can't have the type. `None` for everything else.
+pub fn failed_constant_cast(expr: &Expr) -> Option<String> {
+    let Expr::Cast { inner, .. } = expr else {
+        return None;
+    };
+    failed_constant_cast(inner).or_else(|| {
+        fold_expr_to_value(inner.as_ref().clone()).ok()?;
+        fold_expr_to_value(expr.clone()).err()
+    })
+}
+
+fn cast_constant(value: Value, target: DataType) -> Result<Value, String> {
+    use DataType as DT;
+    let whole = matches!(target, DT::Integer | DT::BigInt | DT::UnsignedInteger);
+    let number = match (&value, target) {
+        (Value::Null, _) => return Ok(Value::Null),
+        (Value::Array(_), DT::Vector) => None,
+        // These need the column: its variants, its key, the type of its items.
+        (
+            Value::Secret(_)
+            | Value::Password(_)
+            | Value::Blob(_)
+            | Value::Json(_)
+            | Value::Array(_)
+            | Value::Vector(_),
+            _,
+        )
+        | (
+            _,
+            DT::Enum
+            | DT::Array
+            | DT::Secret
+            | DT::Password
+            | DT::TextZstd
+            | DT::BlobZstd
+            | DT::Nullable
+            | DT::Unknown,
+        ) => return Ok(value),
+        (Value::Timestamp(_) | Value::TimestampMs(_), DT::Text) => {
+            return Ok(reddb_types::coerce::sql_timestamp_text(&value).map_or(value, Value::text));
+        }
+        (Value::Integer(n), DT::Boolean) => return Ok(Value::Boolean(*n != 0)),
+        (Value::Boolean(yes), _) if whole => Some(Value::Integer(i64::from(*yes))),
+        // Cut off the fraction. The text of the number has no exponent.
+        (Value::Float(number), _) if whole => Some(Value::text(format!("{:.0}", number.trunc()))),
+        _ => None,
+    };
+    let number = number.as_ref().unwrap_or(&value);
+    reddb_types::coerce::coerce_via_catalog(number, number.data_type(), target, None)
+        .map_err(|reason| format!("cannot cast {value} to {target}: {reason}"))
 }
 
 fn projection_binop_name(op: BinOp) -> &'static str {
@@ -2268,7 +2320,7 @@ mod tests {
             span: Span::synthetic(),
         })
         .unwrap();
-        assert_eq!(casted, Value::Integer(5));
+        assert_eq!(casted, Value::text("5"));
 
         assert!(fold_expr_to_value(bin(BinOp::Add, col("age"), lit(Value::Integer(1)))).is_err());
         assert!(fold_expr_to_value(Expr::FunctionCall {
@@ -2277,6 +2329,69 @@ mod tests {
             span: Span::synthetic(),
         })
         .is_err());
+    }
+
+    #[test]
+    fn a_cast_converts_a_constant() {
+        let cast = |value: Value, target: DataType| Expr::Cast {
+            inner: Box::new(lit(value)),
+            target,
+            span: Span::synthetic(),
+        };
+        for (value, target, expected) in [
+            (Value::Null, DataType::Integer, Value::Null),
+            (Value::Float(2.9), DataType::Integer, Value::Integer(2)),
+            (Value::Float(-2.9), DataType::BigInt, Value::BigInt(-2)),
+            (Value::Float(-0.5), DataType::Integer, Value::Integer(0)),
+            (
+                Value::Float(1e18),
+                DataType::Integer,
+                Value::Integer(10i64.pow(18)),
+            ),
+            (Value::text("7"), DataType::Integer, Value::Integer(7)),
+            (Value::Integer(7), DataType::Float, Value::Float(7.0)),
+            (Value::Integer(7), DataType::Text, Value::text("7")),
+            (Value::Boolean(true), DataType::Integer, Value::Integer(1)),
+            (Value::Integer(2), DataType::Boolean, Value::Boolean(true)),
+            (
+                Value::text("1.5"),
+                DataType::Decimal,
+                Value::Decimal(15_000),
+            ),
+            (
+                Value::text("2024-01-01"),
+                DataType::Date,
+                Value::Date(19_723),
+            ),
+            (
+                Value::text("2024-01-01 00:00:01"),
+                DataType::Timestamp,
+                Value::Timestamp(1_704_067_201),
+            ),
+            (
+                Value::TimestampMs(0),
+                DataType::Text,
+                Value::text("1970-01-01 00:00:00+00"),
+            ),
+            (Value::text("red"), DataType::Enum, Value::text("red")),
+        ] {
+            let expr = cast(value, target);
+            assert_eq!(failed_constant_cast(&expr), None, "{expr:?}");
+            assert_eq!(fold_expr_to_value(expr.clone()), Ok(expected), "{expr:?}");
+        }
+        for (value, target) in [
+            (Value::text("x"), DataType::Integer),
+            (Value::text("2.9"), DataType::Integer),
+            (Value::Float(1e30), DataType::Integer),
+            (Value::Float(f64::NAN), DataType::Integer),
+            (Value::Float(-1.0), DataType::UnsignedInteger),
+            (Value::text("2024-13-01"), DataType::Date),
+        ] {
+            let expr = cast(value, target);
+            assert!(fold_expr_to_value(expr.clone()).is_err(), "{expr:?}");
+            assert!(failed_constant_cast(&expr).is_some(), "{expr:?}");
+        }
+        assert_eq!(failed_constant_cast(&col("age")), None);
     }
 
     #[test]
