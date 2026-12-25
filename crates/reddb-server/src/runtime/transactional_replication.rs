@@ -581,6 +581,77 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Whether replicas can get this many row versions, or this many bytes, of one
+    /// MERGE or RESET. It is not split: after a takeover in the middle, half of it
+    /// would stay (B-576).
+    pub(super) fn change_of_main_fits(
+        &self,
+        versions: usize,
+        bytes: Option<usize>,
+    ) -> RedDBResult<bool> {
+        let limit = crate::transport::grpc_wal_stream_budget().saturating_sub(96) / 2;
+        if versions <= MAX_PENDING_RECORDS && bytes.unwrap_or(0) <= limit {
+            return Ok(true);
+        }
+        let has_replicas = self
+            .primary_replication()
+            .is_some_and(|log| log.replica_count() > 0 || !log.slot_snapshots().is_empty());
+        if !has_replicas {
+            return Ok(false);
+        }
+        const MIB: usize = 1024 * 1024;
+        Err(RedDBError::InvalidOperation(match bytes {
+            Some(bytes) => format!(
+                "this changes {} MiB of `main` at once, and replicas can get at most {} MiB; go in smaller steps over the checkpoints in between, or raise REDDB_GRPC_MAX_MESSAGE_BYTES on every server",
+                bytes.div_ceil(MIB),
+                limit / MIB,
+            ),
+            None => format!(
+                "this changes {versions} row versions of `main` at once, and replicas can get at most {MAX_PENDING_RECORDS}; go in smaller steps over the checkpoints in between"
+            ),
+        }))
+    }
+
+    /// The one record with which replicas get a MERGE or RESET of `main`. `None`
+    /// if there is nothing to send, or nobody who needs it and it is too large.
+    pub(super) fn change_of_main(
+        &self,
+        records: Vec<ChangeRecord>,
+    ) -> RedDBResult<Option<ChangeRecord>> {
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let versions = records.len();
+        let envelope = ChangeRecord::for_transaction(0, crate::utils::now_unix_millis(), records)
+            .with_term(self.current_replication_term());
+        let bytes = envelope.encode_compact().len();
+        Ok(self
+            .change_of_main_fits(versions, Some(bytes))?
+            .then_some(envelope))
+    }
+
+    /// Stores the rows of a MERGE, RESET or CHECKPOINT and what the replicas get
+    /// as one batch, so a crash keeps both or neither.
+    pub(super) fn publish_change_of_main(
+        &self,
+        rows: crate::storage::unified::store::RowPublication,
+        for_replicas: Option<ChangeRecord>,
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        let Some(record) = for_replicas else {
+            store.publish_rows(rows)?;
+            return Ok(());
+        };
+        store.publish_rows_with_outbox(rows, |actions| {
+            self.persist_logical_outbox(vec![record], 0, actions)
+                .map_err(|error| crate::storage::StoreError::Internal(error.to_string()))
+        })?;
+        if let Err(error) = self.recover_transactional_replication() {
+            tracing::warn!(error = %error, "a stored change of main is not in the replication log yet");
+        }
+        Ok(())
+    }
+
     /// Stages the rows that one operation on a versioned queue stored and removed
     /// as one replica transaction, so that no replica holds half of it. The
     /// records are logged together with the rows.

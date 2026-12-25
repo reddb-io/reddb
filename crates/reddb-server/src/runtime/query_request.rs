@@ -820,7 +820,10 @@ impl<'a> QueryRequestExecutor<'a> {
                 .remove(&connection);
         }
         let result = result?;
-        let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
+        // Also a MERGE or RESET that replicas get.
+        let catalog_commit = (result.statement_type == "create"
+            || result.statement_type.starts_with("vcs_"))
+            && result.bookmark.is_some();
         if catalog_commit
             || (!still_in_transaction
                 && matches!(

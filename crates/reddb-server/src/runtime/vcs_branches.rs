@@ -638,30 +638,6 @@ pub(super) fn stage_metadata(
     Ok(())
 }
 
-/// Publish the data view and HEAD in one WAL batch. The caller holds the same
-/// publication fence used by readers when capturing a branch view.
-pub(super) fn publish_head(
-    store: &UnifiedStore,
-    connection: u64,
-    branch: &str,
-    commit: &Commit,
-    mut view: BranchReadView,
-) -> RedDBResult<()> {
-    let mut publication = crate::storage::unified::store::RowPublication::default();
-    // Later writes on the source cannot enter the adopted branch.
-    view.writer_epoch = store.next_entity_id().raw();
-    stage_head(
-        store,
-        &mut publication,
-        connection,
-        branch,
-        commit,
-        Some(&view),
-    )?;
-    store.publish_rows(publication)?;
-    Ok(())
-}
-
 pub(super) fn stage_head(
     store: &UnifiedStore,
     publication: &mut crate::storage::unified::store::RowPublication,
@@ -747,7 +723,9 @@ pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) 
             dirty = snapshot_sees_entity(&live, entity) != snapshot_sees_entity(&committed, entity);
             !dirty
         })?;
-        if dirty {
+        // MERGE and RESET give rows of `main` new versions for the replicas.
+        // Those differ from the commit, their content does not.
+        if dirty && !merge_data::same_content(runtime, &collection, [&live, &committed])? {
             return Err(RedDBError::InvalidOperation(format!(
                 "commit changes in `{collection}` before merging"
             )));

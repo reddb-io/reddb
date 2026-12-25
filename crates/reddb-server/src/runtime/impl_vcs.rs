@@ -1240,14 +1240,8 @@ impl RedDBRuntime {
             }
             branches::ensure_entity_history_supported(self)?;
             branches::ensure_clean(self, input.connection_id, &head_hash)?;
-            merge_data::plan(self, &head_hash, &head_hash, &from_hash, "head-change")?;
-            branches::publish_head(
-                store,
-                input.connection_id,
-                &head_branch,
-                &from_commit,
-                branches::commit_view(store, &from_hash)?,
-            )?;
+            let plan = merge_data::plan_head_change(self, input.connection_id, &from_hash)?;
+            merge_data::publish_head(self, input.connection_id, &head_branch, &from_commit, plan)?;
             return Ok(MergeOutcome {
                 merge_commit: Some(from_commit),
                 fast_forward: true,
@@ -1301,7 +1295,14 @@ impl RedDBRuntime {
 
         let merge_state_id = format!("ms:{}", &hash[..16]);
 
-        let plan = merge_data::plan(self, &lca, &head_hash, &from_hash, &merge_state_id)?;
+        let plan = merge_data::plan(
+            self,
+            input.connection_id,
+            &lca,
+            &head_hash,
+            &from_hash,
+            &merge_state_id,
+        )?;
         let conflicts = plan.conflicts.clone();
         if conflicts.is_empty() {
             let result = merge_data::publish_commit(
@@ -1547,14 +1548,8 @@ impl RedDBRuntime {
             }
             ResetMode::Hard => {
                 branches::ensure_entity_history_supported(self)?;
-                merge_data::validate_head_change(self, input.connection_id, &target_hash)?;
-                branches::publish_head(
-                    store,
-                    input.connection_id,
-                    &branch,
-                    &target_commit,
-                    branches::commit_view(store, &target_hash)?,
-                )
+                let plan = merge_data::plan_head_change(self, input.connection_id, &target_hash)?;
+                merge_data::publish_head(self, input.connection_id, &branch, &target_commit, plan)
             }
         }
     }
