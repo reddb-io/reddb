@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 /// Gaps between slices in which statements run.
 const GAPS: usize = 12;
+/// The gap before the slice that a kill at `exchange` meets.
+const EXCHANGE_AFTER: usize = 8;
 
 /// The statements, and the rows they leave. The parent of a killed process
 /// goes through the same ones without a store.
@@ -204,6 +206,7 @@ fn checkpoint_in_slices(path: &Path, kill: Option<&str>) -> BTreeMap<i64, i64> {
         Some("cut") => Some("cut"),
         _ => None,
     };
+    let exchange = kill == Some("exchange");
     let store = open(path);
     let mut workload = Workload {
         store: Some(store.clone()),
@@ -234,6 +237,9 @@ fn checkpoint_in_slices(path: &Path, kill: Option<&str>) -> BTreeMap<i64, i64> {
                     }
                 });
             });
+            if exchange && gap == EXCHANGE_AFTER {
+                arm_checkpoint_kill(Some("exchange"));
+            }
             if kill_gap == Some(gap) {
                 std::process::abort();
             }
@@ -659,6 +665,83 @@ fn no_slice_begins_while_a_reader_holds_a_tree() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// Rows that nobody changes are found over each of their keys, every time,
+/// while checkpoints write changes of their neighbours that split and merge
+/// the pages of the table and of its indexes.
+#[test]
+fn lookups_without_a_pause_beside_the_pages_of_checkpoints_find_every_row() {
+    const ROWS: i64 = 12_000;
+    const TURNS: i64 = 6;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("slices.rdb");
+    let store = open(&path);
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_payload ON scores (payload)");
+    workload.insert(0..ROWS);
+    store.checkpoint().expect("first checkpoint");
+    // Of 1,000 rows the first 50 stay as they are.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers = (0..3_i64)
+        .map(|k| {
+            let (store, stop) = (store.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut lookups = 0_i64;
+                while !stop.load(Ordering::Relaxed) {
+                    let n = lookups * 7 + k;
+                    let id = n % (ROWS / 1_000) * 1_000 + n / 12 % 50;
+                    let by = match k {
+                        0 | 1 => format!("id = {id}"),
+                        _ => format!("payload = 'payload-{id}'"),
+                    };
+                    let sql = format!("SELECT id, score FROM scores WHERE {by}");
+                    let found = store.execute_query(&sql).expect(&sql).result.records;
+                    let found = found
+                        .iter()
+                        .map(|row| (integer(row.get("id")), integer(row.get("score"))))
+                        .collect::<Vec<_>>();
+                    assert_eq!(found, [(id, id % 7)], "{sql}, lookup {lookups}");
+                    lookups += 1;
+                }
+                lookups
+            })
+        })
+        .collect::<Vec<_>>();
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    for turn in 0..TURNS {
+        for block in 0..ROWS / 1_000 {
+            let (first, end) = (block * 1_000 + 50, block * 1_000 + 1_000);
+            if (block + turn) % 2 == 0 {
+                workload.delete(first..end);
+            } else if turn > 0 {
+                // Deleted in the turn before.
+                workload.insert(first..end);
+            }
+            if (block + turn) % 2 == 1 {
+                workload.add(first..first + 300, 100);
+            }
+        }
+        store.checkpoint().expect("checkpoint beside lookups");
+        assert!(
+            readers.iter().all(|reader| !reader.is_finished()),
+            "a lookup failed in turn {turn}"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        assert!(reader.join().expect("lookups") > 0);
+    }
+    assert!(super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get()) > 0);
+    check(&store, &workload.rows, "after the last checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+    drop((store, workload.store.take()));
+    assert_file_is_clean(&path);
+    check(&open(&path), &workload.rows, "after a restart");
+}
+
 /// Run `between` on another thread in the gap after slice `at`.
 fn in_gap(at: usize, between: impl Fn() + Sync + 'static) {
     let mut gap = 0;
@@ -841,11 +924,13 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         ("2", false),
         ("4", false),
         ("9", false),
+        ("exchange", false),
         ("collections", false),
         ("published", false),
         ("cut", false),
         ("4", true),
         ("9", true),
+        ("exchange", true),
         ("collections", true),
     ] {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -871,7 +956,11 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
             rows: BTreeMap::new(),
         };
         committed.before_the_checkpoint();
-        for gap in 0..kill.parse::<usize>().map_or(GAPS, |gap| gap + 1) {
+        let gaps = match kill {
+            "exchange" => EXCHANGE_AFTER + 1,
+            _ => kill.parse::<usize>().map_or(GAPS, |gap| gap + 1),
+        };
+        for gap in 0..gaps {
             committed.between_slices(gap);
         }
         if torn {
