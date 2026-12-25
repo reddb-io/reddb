@@ -299,6 +299,14 @@ impl CheckpointWalBatch {
         batch
     }
 
+    /// Recovery cut an unfinished write off the end of the log after this
+    /// batch was read. See [`WalRowReferences::carry_past_tail_cut`].
+    pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
+        for row in &mut self.rows {
+            row.reference.generation = generation;
+        }
+    }
+
     /// A frame whose rows cannot be proven: forget what was known.
     pub(super) fn unknown() -> Self {
         Self {
