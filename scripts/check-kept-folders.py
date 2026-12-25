@@ -13,13 +13,13 @@ sys.modules["crash"] = crash
 spec.loader.exec_module(crash)
 
 
-def look(line):
+def look(line, cuts):
     """The rows of a database and what is wrong with them."""
     wrong = []
     items = crash.must(line, "SELECT * FROM item ORDER BY id")
     rows = crash.must(line, "SELECT id, owner, ver, v, note FROM item")
     checks = None
-    if not line.run("SELECT chk FROM item LIMIT 1").error:
+    if not cuts:
         checks = {int(key): int(chk) for key, chk in crash.must(line, "SELECT id, chk FROM item")}
     keys = [int(row[0]) for row in rows]
     if len(set(keys)) != len(keys) or len(items) != len(rows):
@@ -45,7 +45,7 @@ def look(line):
         if len(crash.must(line, f"SELECT ver FROM item WHERE id = {key}")) != 1:
             wrong.append(f"id {key} isn't found by its key")
     state = [sorted(map(tuple, rows))]
-    if not line.run("SELECT id FROM hot LIMIT 1").error:
+    if not cuts:
         balances = {int(k): int(b) for k, b in crash.must(line, "SELECT id, balance FROM hot")}
         want = {k: crash.START_BALANCE for k in range(crash.HOT)}
         ledger = crash.must(line, "SELECT id, src, dst, amount FROM ledger")
@@ -57,14 +57,14 @@ def look(line):
         state += [sorted(balances.items()), sorted(map(tuple, ledger)),
                   sorted(map(tuple, crash.must(line, "SELECT id, n FROM counter"))),
                   sorted(map(tuple, crash.must(line, "SELECT id, code, client FROM claim")))]
-    if not line.run("SELECT content FROM zeros LIMIT 1").error:
+    if cuts:
         state.append(sorted(map(tuple, crash.must(line, "SELECT content FROM zeros"))))
     return len(rows), hashlib.sha256(json.dumps(state).encode()).hexdigest()[:12], wrong
 
 
 def one(kept, name, binary, work):
     """(result, what was found) of one folder with one build."""
-    login = "login" in str(kept)
+    login, cuts = "login" in str(kept), "cuts" in str(kept)
     logs = work / "logs"
     logs.mkdir(parents=True)
     options = types.SimpleNamespace(binary=str(binary), env=[], preload=None)
@@ -81,9 +81,9 @@ def one(kept, name, binary, work):
             text = crash.COLOR.sub("", str(error))
             why = [l for l in text.split("\n") if "rror" in l or "invalid" in l or "refuse" in l]
             return "refused", " ".join(why)[-330:] or text[-330:]
-        count, state, wrong = look(line)
-        crash.must(line, "INSERT INTO item (id, owner, ver, v, note" + (", chk" if (work / "db").exists() and "cuts" not in str(kept) else "")
-                   + ") VALUES (900000001, 0, 1, 1, 'n900000001/1/'" + ("" if "cuts" in str(kept) else f", {crash.checksum(900000001, 1, 1)}") + ")")
+        count, state, wrong = look(line, cuts)
+        crash.must(line, "INSERT INTO item (id, owner, ver, v, note) VALUES (900000001, 0, 1, 1, 'n900000001/1/')" if cuts else
+                   f"INSERT INTO item (id, owner, ver, v, note, chk) VALUES (900000001, 0, 1, 1, 'n900000001/1/', {crash.checksum(900000001, 1, 1)})")
         status, text = crash.Http(server.http, server.token).post("/checkpoint", {})
         if status != 200:
             wrong.append(f"checkpoint: {status} {text[:200]}")
@@ -92,13 +92,13 @@ def one(kept, name, binary, work):
         server.launch()
         line = server.wait_ready()
         crash.must(line, "DELETE FROM item WHERE id = 900000001")
-        again = look(line)
+        again = look(line, cuts)
         wrong += again[2]
         if again[:2] != (count, state):
             wrong.append(f"after a checkpoint and a kill: {again[:2]}, before {(count, state)}")
         return ("rows wrong" if wrong else "ok"), f"{count} rows {state} " + "; ".join(wrong)[:600]
-    except (RuntimeError, crash.Lost) as error:
-        return "stopped", str(error)[-500:]
+    except (RuntimeError, TypeError, ValueError, crash.Lost) as error:
+        return "stopped", f"{type(error).__name__}: {str(error)[-500:]}"
     finally:
         server.end()
         shutil.rmtree(work / "db", ignore_errors=True)
