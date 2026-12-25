@@ -2,7 +2,8 @@
 //!
 //! One lookup holds bounded decode scratch and an admitted candidate allocation.
 //! It reads only matching digest postings plus resident changes; full raw keys
-//! are rechecked, so a digest collision cannot create a match. No posting map is
+//! are rechecked, so a digest collision cannot create a match. A stored key can
+//! start with the value itself, so that the tree has the order of the values. No posting map is
 //! hydrated on reopen. Missing generations use a fallible bounded physical scan.
 use super::index_store::{
     bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from_entity,
@@ -25,6 +26,8 @@ use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
 mod join;
+#[path = "paged_hash_key_order.rs"]
+mod key_order;
 pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 
 /// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
@@ -783,11 +786,16 @@ thread_local! {
     /// Lookups on this thread that had to walk the collection instead of
     /// using postings.
     static SCANNING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Indexes that this thread registers store hashes alone, as before
+    /// v1.62.28.
+    static HASHED_KEYS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct HashProjection {
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
+    /// Empty: the stored key is a hash alone.
+    key_order: Vec<key_order::KeyOrder>,
     key_bytes_max: usize,
     schema: Option<Arc<Vec<String>>>,
     pub(super) is_document: bool,
@@ -801,7 +809,9 @@ impl HashProjection {
         if let Some(digest) = self.forced_digest {
             return digest;
         }
-        Sha256::digest(key).into()
+        let mut stored: [u8; 32] = Sha256::digest(key).into();
+        key_order::put_in_front(&self.key_order, self.columns.len() > 1, key, &mut stored);
+        stored
     }
     fn field<'a>(
         &self,
@@ -2433,7 +2443,7 @@ impl RedDBRuntime {
         // tree published before still holds every row's key. Before an indexed
         // column was declared, `ty` was `None`, so its predecessor identity used
         // `uuid_keys = true` and omitted any not-yet-declared typed columns.
-        let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
+        let predecessors: Vec<_> = earlier_schemas(schema.as_deref().map(Vec::as_slice))
             .into_iter()
             .map(|earlier| {
                 let earlier_uuid_keys = uuid_keys
@@ -2467,9 +2477,32 @@ impl RedDBRuntime {
                 )
             })
             .collect();
+        // An index on disk keeps the keys it has: a new order would need every
+        // row again. Only an index that is not there yet gets the new one.
+        let mut key_order = key_order::of_columns(contract.as_deref(), &index.columns);
+        if store
+            .published_secondary_identity(&index.collection, storage_name)
+            .is_some_and(|published| published == identity || predecessors.contains(&published))
+        {
+            key_order.clear();
+        }
+        #[cfg(test)]
+        if HASHED_KEYS_ONLY.get() {
+            key_order.clear();
+        }
+        let (identity, predecessors) = if key_order.is_empty() {
+            (identity, predecessors)
+        } else {
+            let ordered = |hashed: &SecondaryIndexIdentity| key_order::identity(hashed, &key_order);
+            (
+                ordered(&identity),
+                predecessors.iter().map(ordered).collect(),
+            )
+        };
         let projection = Arc::new(HashProjection {
             uuid_columns,
             columns: index.columns.clone(),
+            key_order,
             key_bytes_max: usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
                 .unwrap_or(usize::MAX)
                 .max(1),
@@ -4353,6 +4386,7 @@ mod tests {
         let projection = Arc::new(HashProjection {
             uuid_columns: Arc::default(),
             columns: vec!["email".into()],
+            key_order: Vec::new(),
             key_bytes_max: 4 * 1024 * 1024,
             schema: store
                 .get_collection("hash_rows")
@@ -4415,6 +4449,7 @@ mod tests {
             &[],
             false,
         );
+        let identity = key_order::identity(&identity, &[key_order::KeyOrder::Text]);
         let native = store
             .secondary_index("hash_rows", "by_email", &identity)
             .expect("published native root");

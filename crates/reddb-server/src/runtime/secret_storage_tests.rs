@@ -92,6 +92,43 @@ fn matches(runtime: &RedDBRuntime, table: &str, predicate: &str) -> usize {
         .len()
 }
 
+/// An index stores the start of numbers, texts and ids as they are, and a hash
+/// alone of everything else.
+#[test]
+fn no_index_leaves_a_secret_in_plain_text() {
+    for paged in [true, false] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (runtime, _key) = open(dir.path(), paged);
+        for sql in [
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT)",
+            "CREATE INDEX notes_note ON notes (note) USING HASH",
+            "CREATE INDEX both_pw ON both_keyed (pw) USING HASH",
+            "CREATE INDEX both_tok ON both_keyed (tok) USING HASH",
+            "CREATE INDEX both_pair ON both_keyed (id, tok) USING HASH",
+            "INSERT INTO both_keyed (id, pw, tok) VALUES (1, PASSWORD('zq900secret'), SECRET('zq901secret'))",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        // A text column may refuse these. If it takes them, then not as text.
+        for sql in [
+            "INSERT INTO notes (id, note) VALUES (1, PASSWORD('zq902secret'))",
+            "INSERT INTO notes (id, note) VALUES (2, SECRET('zq903secret'))",
+        ] {
+            let _ = runtime.execute_query(sql);
+        }
+        let needles: Vec<_> = (900..904)
+            .map(|n| (format!("text {n}"), format!("zq{n}secret")))
+            .collect();
+        let mut wrong = Vec::new();
+        readable(dir.path(), "before a checkpoint", &needles, &mut wrong);
+        runtime.checkpoint().expect("checkpoint");
+        readable(dir.path(), "after a checkpoint", &needles, &mut wrong);
+        drop(runtime);
+        readable(dir.path(), "after the end", &needles, &mut wrong);
+        assert!(wrong.is_empty(), "paged {paged}: {wrong:#?}");
+    }
+}
+
 #[test]
 fn no_statement_leaves_a_secret_in_plain_text() {
     // `#` becomes a different text for each statement.
