@@ -2,6 +2,7 @@
 import pathlib, re, shutil, sys
 
 here, tree, limit = pathlib.Path(__file__).parent, pathlib.Path(sys.argv[1]), sys.argv[2]
+cheap = "cheap" in sys.argv[3:]
 engine = tree / "crates/reddb-engine/src/storage"
 server = tree / "crates/reddb-server/src"
 COUNT = "reddb_engine::storage::profile_counts"
@@ -138,3 +139,14 @@ if limit != "same":
         server / "runtime/impl_catalog_accessors.rs",
         [("resolved_bytes / 16).min(32 * 1024 * 1024)", f"resolved_bytes / 4).min({scale} * 32 * 1024 * 1024)")],
     )
+    if cheap:
+        # Start as soon as the list is long enough: no pause of 30 seconds
+        # after a checkpoint with many index entries, and no copy of the list
+        # every 5 ms to count it.
+        change(
+            store / "checkpoint_delta.rs",
+            [
+                ("const HEAVY_SORTED_DELTA_POSTINGS_MS: u64 = 200;", "const HEAVY_SORTED_DELTA_POSTINGS_MS: u64 = 3_600_000;"),
+                (".checkpoint_pending_rows(&name, &manager)", ".checkpoint_row_bound(&name, &manager)"),
+            ],
+        )
