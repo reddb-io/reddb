@@ -46,6 +46,28 @@ impl Drop for CheckpointPhase<'_> {
     }
 }
 
+/// Memory a checkpoint has no more use for. It is freed where this is dropped,
+/// unless a caller that made the preparation still holds the writers: it then
+/// does so itself, with `free_replaced_memory`.
+struct ReplacedMemory<'a> {
+    store: &'a UnifiedStore,
+    caller_frees: bool,
+    parts: Vec<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Drop for ReplacedMemory<'_> {
+    fn drop(&mut self) {
+        if self.caller_frees
+            && self
+                .store
+                .vault_publication_lock
+                .is_owned_by_current_thread()
+        {
+            self.store.replaced_memory.lock().append(&mut self.parts);
+        }
+    }
+}
+
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;
 use paced_primary::PreparedPrimary;
@@ -1859,6 +1881,7 @@ impl UnifiedStore {
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            replaced_memory: parking_lot::Mutex::default(),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),
@@ -2138,6 +2161,7 @@ impl UnifiedStore {
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            replaced_memory: parking_lot::Mutex::default(),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),
@@ -3632,6 +3656,18 @@ impl UnifiedStore {
         )
     }
 
+    /// Free what the last checkpoint replaced. For a caller of
+    /// `persist_checkpoint` that held the writers itself, once they run again.
+    pub(crate) fn free_replaced_memory(&self) {
+        let replaced = std::mem::take(&mut *self.replaced_memory.lock());
+        drop(replaced);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replaced_memory_kept(&self) -> usize {
+        self.replaced_memory.lock().len()
+    }
+
     fn persist_checkpoint_scoped(
         &self,
         runtime_snapshots_durable: bool,
@@ -3675,6 +3711,13 @@ impl UnifiedStore {
             None
         };
         let prepared = prepared.or(auto_prepared.as_ref());
+        // Declared before the lock, and so dropped after it: the memory of the
+        // rows this checkpoint writes out is freed when the writers run again.
+        let mut replaced = ReplacedMemory {
+            store: self,
+            caller_frees: prepared.is_some(),
+            parts: Vec::new(),
+        };
         let timing = CheckpointPhase::start("publication_lock", "");
         let _vault_guard = self.vault_publication_lock.lock();
         self.volume_deltas.begin_checkpoint_phase_accum();
@@ -4439,7 +4482,9 @@ impl UnifiedStore {
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
-        *self.checkpoint_versions.write() = checkpoint_versions;
+        let previous_versions =
+            std::mem::replace(&mut *self.checkpoint_versions.write(), checkpoint_versions);
+        replaced.parts.push(Box::new(previous_versions));
         // Every collection starts a new delta here, except those left
         // unpublished: their delta goes on.
         self.maintenance_spent
@@ -4447,10 +4492,12 @@ impl UnifiedStore {
             .retain(|name, _| deferred_for_readers.contains(name));
 
         if let Some((commit, epoch, boundary)) = checkpoint {
+            let timing = CheckpointPhase::start("ownership_finish", "");
             commit
                 .finish_page_ownership_epoch(self, epoch)
                 .map_err(StoreError::Io)?;
             ownership.active = false;
+            drop(timing);
             // A deferred collection's changes since its last publication are
             // in the WAL only. Cutting nothing keeps them there, and keeps
             // the WAL references of its delta valid: recovery replays the
@@ -4466,7 +4513,8 @@ impl UnifiedStore {
             }
         }
         if deferred_for_readers.is_empty() {
-            *self.checkpoint_durable_rows.write() = Default::default();
+            let rows = std::mem::take(&mut *self.checkpoint_durable_rows.write());
+            replaced.parts.push(Box::new(rows));
             self.note_deferral_state(0, 0);
         } else {
             let kept: std::collections::HashSet<&str> =
@@ -4497,6 +4545,7 @@ impl UnifiedStore {
                 {
                     if let Some(tree) = btree_indices.get(name) {
                         let _timing = CheckpointPhase::start("install_backing", name);
+                        replaced.parts.push(Box::new(manager.resident_segments()));
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
                             let keys = self.key_indices.read();
