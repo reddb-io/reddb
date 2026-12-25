@@ -4,51 +4,24 @@ on:
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_INCREMENTAL: 0
-  CARGO_TERM_COLOR: never
-  RUST_MIN_STACK: 8388608
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-  BASE: 0000000000000000000000000000000000000000
-  BESIDE: 0000000000000000000000000000000000000000
-  HEAD: b37f17eb13dfd2e0f5200ef2cc71e0e6a30c44f9
 defaults:
   run:
     shell: bash
 jobs:
-  tests:
-    name: Key ranges beside others, tests
+  kill:
+    name: Killed inside a pass, large UPDATEs too, turn ${{ matrix.turn }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 170
+    timeout-minutes: 90
+    strategy: { fail-fast: false, matrix: { turn: [1, 2, 3, 4] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: "clippy, rustfmt" }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: git checkout -q "$HEAD" && cargo fmt --all -- --check
-      - name: The tests of the slices, twice
-        if: ${{ !cancelled() }}
+      - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          for i in 1 2; do
-            cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new$i.txt 2>&1 || bad=1
-            grep -E -A8 "^test .*FAILED|panicked at|test result|^error" new$i.txt | cut -c1-600 | head -80
-          done
-          grep -E "^test " new1.txt | cut -c1-200
-          for t in a_pass_gives_back_the_log_references_of_its_rows a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit lookups_without_a_pause_beside_the_pages_of_checkpoints_find_every_row no_slice_begins_while_a_reader_holds_a_tree; do
-            grep -q "$t ... ok" new1.txt || bad=1
-          done
-          [ -z "${bad:-}" ]
-      - name: Control, the replaced rows freed while the writers wait
-        if: ${{ !cancelled() }}
-        run: |
-          S=crates/reddb-server/src/storage/unified/store
-          sed -i 's/^                            manager.keep_replaced_rows();$//' $S/impl_pages.rs; test "$(git diff --numstat -- $S/impl_pages.rs | cut -f2)" = 1
-          cargo test --locked -p reddb-io-server --lib -- a_pass_gives_back_the_log_references > old.txt 2>&1 || true
-          grep -E -A4 "panicked at|test result|^error" old.txt | cut -c1-300
-          git checkout -q -- $S
-          grep -q "test result: FAILED. 0 passed; 1 failed" old.txt
+          gh run download 51785541315 -R reddb-io/reddb -n red-all; chmod +x red-all; sha256sum red-all
+          gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-old; chmod +x red-old; ./red-old --version
+          python3 -u slices_kill_ranges.py ./red-all ./red-old
+      - if: ${{ failure() }}
+        run: ls -la /tmp/kill-* || true; tar czf kept.tgz /tmp/kill-* || true
+      - if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "kept-${{ matrix.turn }}", path: kept.tgz }
