@@ -1719,8 +1719,10 @@ fn answers_for_takeover(replication_factor: usize, copies: usize) -> usize {
 }
 
 /// The copies that may become the owner, with the epoch and number of their
-/// last row. `None` if too few copies answered, or if only a copy that can't
-/// become the owner has the newest rows.
+/// last row. `None` if too few copies answered. A copy that no owner has checked
+/// since its node started is the choice only if no other is as new. It syncs a
+/// row together with its position before it confirms the row, so with enough
+/// answers and none ahead of it, it has every confirmed row.
 fn newest_copies(
     answers: &[(NodeIdentity, CopyPosition)],
     needed: usize,
@@ -1732,12 +1734,18 @@ fn newest_copies(
     let known = answers.iter().all(|(_, copy)| copy.row_epoch.is_some());
     let place = |copy: &CopyPosition| (copy.row_epoch.filter(|_| known).unwrap_or(0), copy.lsn);
     let newest = answers.iter().map(|(_, copy)| place(copy)).max()?;
-    let candidates: Vec<_> = answers
-        .iter()
-        .filter(|(_, copy)| !copy.unchecked && place(copy) == newest)
-        .map(|(id, _)| id.clone())
-        .collect();
-    (!candidates.is_empty()).then_some((candidates, newest))
+    let as_new = |unchecked| {
+        answers
+            .iter()
+            .filter(|(_, copy)| copy.unchecked == unchecked && place(copy) == newest)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut candidates = as_new(false);
+    if candidates.is_empty() {
+        candidates = as_new(true);
+    }
+    Some((candidates, newest))
 }
 
 /// Where a range owner began to write in its epoch.
@@ -2947,6 +2955,9 @@ pub struct LiveClusterCoordinator {
     /// Guard preventing concurrent failover storms on the same dead peer.
     failover_in_progress: Mutex<BTreeSet<String>>,
     waiting_logged: Mutex<Option<Instant>>,
+    /// Copies of this node that a takeover has made the owner, with their end.
+    /// If no owner has checked them since the start, they still have to open.
+    taken_over: Mutex<BTreeMap<(String, u64), u16>>,
     /// Do not promote from a cached heartbeat during a coordinator-initiated reset.
     active_backfills: Mutex<BTreeSet<(String, String, u64)>>,
     /// Guard preventing overlapping background self-healing reconciliation passes.
@@ -3073,6 +3084,7 @@ impl LiveClusterCoordinator {
             fanout_sync_fences: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
             waiting_logged: Mutex::new(None),
+            taken_over: Mutex::new(BTreeMap::new()),
             active_backfills: Mutex::new(BTreeSet::new()),
             reconcile_in_progress: AtomicBool::new(false),
             repair_cursor: AtomicU64::new(0),
@@ -3220,12 +3232,11 @@ impl LiveClusterCoordinator {
                         range_id = wire.range_id, epoch = wire.ownership_epoch, ?position,
                         "mirror range position recovered");
                 }
-                self.snapshot_installs.begin(
-                    None,
+                self.snapshot_installs.begin_unchecked(
                     &wire.collection,
                     wire.range_id,
                     wire.slot_end,
-                )?;
+                );
             }
         }
         runtime.attach_cluster_coordinator(Arc::clone(self));
@@ -3859,6 +3870,11 @@ impl LiveClusterCoordinator {
                         self.managed.note_displacement(&coll_name);
                     }
                     let key = (coll_name, rid);
+                    if failover && previous == RangeRole::Replica && current == RangeRole::Owner {
+                        self.taken_over.lock().insert(key.clone(), range.slot_end);
+                    } else {
+                        self.taken_over.lock().remove(&key);
+                    }
                     if current != RangeRole::NoCopy {
                         evictions.remove(&key);
                         if let Some(old_epoch) = resume_from {
@@ -4130,9 +4146,10 @@ impl LiveClusterCoordinator {
         collection: &CollectionId,
         range_id: RangeId,
         epoch: OwnershipEpoch,
+        term: u64,
         lsn: u64,
     ) -> RedDBResult<()> {
-        if self.supervisor.has_valid_cluster_lease()
+        if self.supervisor.may_confirm(term)
             && self
                 .catalog
                 .read()
@@ -4146,7 +4163,7 @@ impl LiveClusterCoordinator {
         Err(RedDBError::CommitUncertain {
             lsn,
             detail: format!(
-                "the lease for {collection}/{range_id} ended before the write was confirmed"
+                "the result is unknown, because the lease for {collection}/{range_id} ended                  before the write was confirmed"
             ),
         })
     }
@@ -4955,8 +4972,8 @@ impl LiveClusterCoordinator {
             answers = *answers,
             needed = *needed,
             silent = ?silent,
-            "ranges wait for a new owner: too few copies answered, or the newest rows are on a \
-             copy that no owner has checked since its start"
+            "ranges wait for a new owner: too few copies answered to be sure that no confirmed \
+             write is missing"
         );
     }
 
@@ -5856,6 +5873,13 @@ impl LiveClusterCoordinator {
         for (idx, req) in batches.enumerate() {
             let req = req?;
             let is_final = req.snapshot_final;
+            // The first part removes the rows of the copy. Without a lease this
+            // owner may be replaced by that copy at any moment.
+            if range.owner() == &self.local_identity && !self.supervisor.has_valid_cluster_lease() {
+                return Err(RedDBError::ReadOnly(format!(
+                    "backfill {collection}/{range_id} on {target_node_id}: no lease"
+                )));
+            }
             let reply = self
                 .supervisor
                 .send_replicate_range_batch_rpc(target_grpc_addr, req, SNAPSHOT_CHUNK_TIMEOUT)
@@ -10358,6 +10382,7 @@ impl LiveClusterCoordinator {
             expected,
             new_records,
             pending_local_fsyncs,
+            term,
         ) = {
             // Capture `term` INSIDE `range_write_lock` so concurrent writers
             // during a supervisor election emit strictly monotonic `(term, lsn)`.
@@ -10503,6 +10528,7 @@ impl LiveClusterCoordinator {
                 expected,
                 new_records,
                 pending_local_fsyncs,
+                term,
             )
         };
         let waiting = needed_remote_acks > 0 && highest_range_lsn > 0;
@@ -10589,7 +10615,7 @@ impl LiveClusterCoordinator {
                     ),
                 });
             }
-            self.check_confirmation(coll_id, range_id, epoch, highest_range_lsn)?;
+            self.check_confirmation(coll_id, range_id, epoch, term, highest_range_lsn)?;
         }
 
         check_replication_coverage(needed_remote_acks, expected, new_records, highest_range_lsn)?;
@@ -14568,7 +14594,7 @@ impl LiveClusterCoordinator {
         )> = Vec::new();
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
-        let (inserted, pending_local_fsyncs) = {
+        let (inserted, pending_local_fsyncs, term) = {
             let term = self.supervisor.current_term().max(1);
             let fsync_scope = store_for_fsync.begin_deferred_fsync_scope();
             let before_cdc_lsn = runtime.cdc_current_lsn();
@@ -14720,7 +14746,7 @@ impl LiveClusterCoordinator {
                 }
             }
             let pending_local_fsyncs = fsync_scope.finish();
-            (inserted as u64, pending_local_fsyncs)
+            (inserted as u64, pending_local_fsyncs, term)
         };
         drop(guards);
 
@@ -14742,10 +14768,19 @@ impl LiveClusterCoordinator {
                             waiters, needed, Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), |_| {},
                         ).await;
                         if let Some(msg) = fenced_msg {
-                            return Err(RedDBError::ReadOnly(format!(
+                            let detail = format!(
                                 "range {coll}/{} fenced by hot-mirror replica: {msg}",
                                 range_id.value()
-                            )));
+                            );
+                            // A copy that stored the rows may be the next owner.
+                            return Err(if acks == 0 {
+                                RedDBError::ReadOnly(detail)
+                            } else {
+                                RedDBError::CommitUncertain {
+                                    lsn: highest_lsn,
+                                    detail,
+                                }
+                            });
                         }
                         if acks < needed {
                             return Err(RedDBError::CommitUncertain {
@@ -14756,7 +14791,7 @@ impl LiveClusterCoordinator {
                                 ),
                             });
                         }
-                        coord.check_confirmation(&id, range_id, epoch, highest_lsn)
+                        coord.check_confirmation(&id, range_id, epoch, term, highest_lsn)
                     });
                 }
                 while let Some(joined) = outer.join_next().await {
@@ -16869,7 +16904,49 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Open the copies that became the owner before any owner had checked them
+    /// after this node's start. The leader asked enough copies, and none is ahead.
+    fn open_unchecked_owners(&self, runtime: &RedDBRuntime) {
+        let taken_over = std::mem::take(&mut *self.taken_over.lock());
+        let store = runtime.db().store();
+        let path = runtime.db().options().data_path.clone();
+        for ((collection, range_id), slot_end) in taken_over {
+            if !self.range_install_incomplete(&collection, range_id) {
+                continue;
+            }
+            let mirror = self
+                .range_mirrors
+                .lock()
+                .get(&(collection.clone(), range_id))
+                .cloned();
+            let cursor = mirror.and_then(|mirror| {
+                let mut state = mirror.state.lock();
+                // A new base clears this mark before it removes a row.
+                state.resume_epoch?;
+                let cursor = store.range_cursor(&collection, range_id).ok()??;
+                state.resume_epoch = None;
+                state.resume_predecessor = None;
+                state.pending.clear();
+                state.snapshot = SnapshotInstall::Idle;
+                Some(cursor)
+            });
+            let Some(cursor) = cursor else {
+                tracing::error!(target: "reddb::cluster", %collection, range_id,
+                    "the new owner has only a part of the rows and stays closed");
+                continue;
+            };
+            self.restore_owner_range_cursor_state(&collection, range_id, cursor);
+            match self.finish_snapshot_install(path.as_deref(), &collection, range_id, slot_end) {
+                Ok(()) => tracing::info!(target: "reddb::cluster", %collection, range_id,
+                    lsn = cursor.lsn, "a restarted copy took over"),
+                Err(error) => tracing::error!(target: "reddb::cluster", %collection, range_id,
+                    %error, "the new owner can't open its copy"),
+            }
+        }
+    }
+
     fn recover_persisted_owner_cursors(&self, runtime: &RedDBRuntime) {
+        self.open_unchecked_owners(runtime);
         let owned: Vec<_> = self
             .catalog
             .read()

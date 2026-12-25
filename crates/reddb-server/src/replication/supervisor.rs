@@ -943,6 +943,20 @@ impl SupervisorNode {
             .is_some_and(|deadline| Instant::now() < deadline)
     }
 
+    /// Whether a write of `term` that the copies have stored may be confirmed
+    /// now. The lease of a later leader says nothing about it: in between,
+    /// another node may have been the owner.
+    pub(crate) fn may_confirm(&self, term: u64) -> bool {
+        if self.config.peers.is_empty() || !self.config.self_fence_on_quorum_loss {
+            return true;
+        }
+        let tracker = self.tracker.lock();
+        tracker
+            .cluster_lease_deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+            && self.adopted_term().is_none_or(|now| now <= term)
+    }
+
     pub fn peer_range_watermarks(&self) -> HashMap<(String, String, u64), (u64, u64)> {
         self.tracker
             .lock()
@@ -5025,6 +5039,42 @@ mod tests {
             ..Default::default()
         });
         assert!(answer.accepted && !node.has_valid_cluster_lease());
+    }
+
+    #[test]
+    fn the_lease_of_a_new_leader_confirms_no_older_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb"))).unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["b", "c"]
+                .map(|id| SupervisorPeer::data(id, &format!("http://{id}:5001")))
+                .to_vec(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(runtime, cfg);
+        let lead = |leader: &str, term| {
+            let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
+                leader_id: leader.into(),
+                term,
+                lease_duration_ms: 2_000,
+                ..Default::default()
+            });
+            assert!(answer.accepted);
+            node.tracker.lock().cluster_lease_deadline =
+                Some(Instant::now() + Duration::from_secs(60));
+        };
+        lead("b", 2);
+        assert!(node.may_confirm(2));
+        lead("c", 3);
+        assert!(node.has_valid_cluster_lease());
+        assert!(!node.may_confirm(2));
+        assert!(node.may_confirm(3));
+        node.tracker.lock().cluster_lease_deadline = None;
+        assert!(!node.may_confirm(3));
     }
 
     #[test]
