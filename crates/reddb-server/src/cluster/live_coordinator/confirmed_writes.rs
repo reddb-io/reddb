@@ -145,6 +145,7 @@ impl Cluster {
             );
             cfg.default_commit_policy = CommitPolicy::Quorum;
             cfg.failover_unreachable_ms = times.failover_ms;
+            cfg.repair_after_ms = Some(times.failover_ms.min(600));
             let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
             coord
                 .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
@@ -350,7 +351,7 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
 
         cluster.heartbeats.hold();
         cluster.writes.hold();
-        tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 100)).await;
+        tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
         cluster.sups[0].broadcast_heartbeat_once().await;
         for id in 21..=25 {
             // An owner without a lease refuses them.
