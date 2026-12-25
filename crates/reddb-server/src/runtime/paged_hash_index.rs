@@ -1807,7 +1807,9 @@ impl RuntimeHashIndex {
                 Skipped,
             }
             let resident = manager.get_with(*id, |entity| {
-                if position < untouched_published && entity.xmax != 0 {
+                if position < untouched_published
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+                {
                     Ok(ProbeOutcome::Fenced)
                 } else if matches(entity)? {
                     Ok(ProbeOutcome::Matched(entity.id))
@@ -1827,7 +1829,10 @@ impl RuntimeHashIndex {
                     .try_get(*id, read_bytes_max)
                     .map_err(storage_error)?
                 {
-                    Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                    Some(entity)
+                        if position < untouched_published
+                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
+                    {
                         return Ok(Unfenced::Fenced);
                     }
                     Some(entity) => {
@@ -2274,7 +2279,10 @@ impl RuntimeHashIndex {
                     // WAL recovery may retire a published row before its
                     // replacement reaches the overlay; that posting cannot
                     // speak for the key (same rule as the paged BTREE).
-                    Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                    Some(entity)
+                        if position < untouched_published
+                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
+                    {
                         authoritative = false;
                     }
                     Some(entity) => {
