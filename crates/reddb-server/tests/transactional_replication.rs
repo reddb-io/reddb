@@ -2009,3 +2009,199 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
         }
     }
 }
+
+/// Not for merging: which commands store their rows before the records for the
+/// replicas are logged?
+#[cfg(debug_assertions)]
+const AUDIT: &[(&str, &[&str], &[&str], &str)] = &[
+    ("kv put", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "KV PUT c.b = 'y'"),
+    ("kv put over", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "KV PUT c.a = 'y'"),
+    ("kv put expire", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "KV PUT c.b = 'y' EXPIRE 1 h"),
+    ("kv incr new", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "KV INCR c.n BY 1"),
+    ("kv incr", &["CREATE KV c"], &["KV INCR c.n BY 1"], "KV INCR c.n BY 1"),
+    ("kv cas", &["CREATE KV c"], &["KV PUT c.a = 1"], "KV CAS c.a EXPECT 1 SET 5"),
+    ("kv delete", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "KV DELETE c.a"),
+    ("insert kv", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "INSERT INTO c KV (key, value) VALUES ('b', 3)"),
+    ("insert kv two", &["CREATE KV c"], &["KV PUT c.a = 'x'"], "INSERT INTO c KV (key, value) VALUES ('b', 3), ('d', 4)"),
+    ("config put new", &["CREATE CONFIG c"], &["PUT CONFIG c a = 1"], "PUT CONFIG c b = 2"),
+    ("config put", &["CREATE CONFIG c"], &["PUT CONFIG c a = 1"], "PUT CONFIG c a = 2"),
+    ("config rotate", &["CREATE CONFIG c"], &["PUT CONFIG c a = 1"], "ROTATE CONFIG c a = 2"),
+    ("config delete", &["CREATE CONFIG c"], &["PUT CONFIG c a = 1"], "DELETE CONFIG c a"),
+    ("set config", &["CREATE TABLE c (id INT)"], &[], "SET CONFIG app.colour = 'red'"),
+    ("hll add", &["CREATE HLL c"], &["HLL ADD c 'a'"], "HLL ADD c 'b' 'd'"),
+    ("sketch add", &["CREATE SKETCH c"], &["SKETCH ADD c 'a'"], "SKETCH ADD c 'b' 3"),
+    ("filter add", &["CREATE FILTER c"], &["FILTER ADD c 'a'"], "FILTER ADD c 'b'"),
+    ("filter delete", &["CREATE FILTER c"], &["FILTER ADD c 'a'"], "FILTER DELETE c 'a'"),
+    ("node", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1)"], "INSERT INTO c NODE (label, n) VALUES ('b', 2)"),
+    ("nodes", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1)"], "INSERT INTO c NODE (label, n) VALUES ('b', 2), ('d', 3)"),
+    ("edge", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1), ('b', 2)"], "INSERT INTO c EDGE (label, from, to) VALUES ('knows', 'a', 'b')"),
+    ("node update", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1), ('b', 2)"], "UPDATE c NODES SET n = 7 WHERE label = 'a'"),
+    ("node delete", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1), ('b', 2)"], "DELETE FROM c WHERE label = 'a'"),
+    ("vector", &["CREATE VECTOR c DIM 2 METRIC cosine"], &["INSERT INTO c VECTOR (dense, content) VALUES ([1, 0], 'a')"], "INSERT INTO c VECTOR (dense, content) VALUES ([0, 1], 'b')"),
+    ("vectors", &["CREATE VECTOR c DIM 2 METRIC cosine"], &["INSERT INTO c VECTOR (dense, content) VALUES ([1, 0], 'a')"], "INSERT INTO c VECTOR (dense, content) VALUES ([0, 1], 'b'), ([1, 1], 'd')"),
+    ("vector delete", &["CREATE VECTOR c DIM 2 METRIC cosine"], &["INSERT INTO c VECTOR (dense, content) VALUES ([1, 0], 'a')"], "DELETE FROM c WHERE content = 'a'"),
+    ("document", &["CREATE DOCUMENT c"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "INSERT INTO c DOCUMENT VALUES ({id: 2, n: 1})"),
+    ("documents", &["CREATE DOCUMENT c"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "INSERT INTO c DOCUMENT VALUES ({id: 2, n: 1}), ({id: 3, n: 1})"),
+    ("document update", &["CREATE DOCUMENT c"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "UPDATE c SET n = 2 WHERE id = 1"),
+    ("document delete", &["CREATE DOCUMENT c"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "DELETE FROM c WHERE id = 1"),
+    ("points", &["CREATE TIMESERIES c RETENTION 90 d"], &["INSERT INTO c (metric, value, timestamp) VALUES ('m', 1.0, 1798162006000000000)"], "INSERT INTO c (metric, value, timestamp) VALUES ('m', 2.0, 1798162007000000000)"),
+    ("points two", &["CREATE TIMESERIES c RETENTION 90 d"], &["INSERT INTO c (metric, value, timestamp) VALUES ('m', 1.0, 1798162006000000000)"], "INSERT INTO c (metric, value, timestamp) VALUES ('m', 2.0, 1798162007000000000), ('m', 3.0, 1798162008000000000)"),
+    ("hypertable", &["CREATE HYPERTABLE c TIME_COLUMN ts CHUNK_INTERVAL '1h'"], &["INSERT INTO c (ts, n) VALUES (1798162006000000000, 1)"], "INSERT INTO c (ts, n) VALUES (1798162007000000000, 2)"),
+    ("upsert new", &["CREATE TABLE c (id INT PRIMARY KEY, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (2, 1) ON CONFLICT (id) DO UPDATE SET n = 9"),
+    ("upsert old", &["CREATE TABLE c (id INT PRIMARY KEY, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = 9"),
+    ("insert select", &["CREATE TABLE c (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) SELECT id, n FROM c"),
+    ("insert three", &["CREATE TABLE c (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (2, 1), (3, 1), (4, 1)"),
+    ("insert unique", &["CREATE TABLE c (id INT PRIMARY KEY, n INT UNIQUE)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (2, 2)"),
+    ("insert expires", &["CREATE TABLE c (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (2, 2) WITH EXPIRES AT 9999999999000"),
+    ("versioned insert", &["CREATE TABLE c (id INT, n INT)", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "INSERT INTO c (id, n) VALUES (2, 2)"),
+    ("versioned update", &["CREATE TABLE c (id INT, n INT)", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "UPDATE c SET n = 2 WHERE id = 1"),
+    ("versioned delete", &["CREATE TABLE c (id INT, n INT)", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "DELETE FROM c WHERE id = 1"),
+    ("versioned document", &["CREATE DOCUMENT c", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "INSERT INTO c DOCUMENT VALUES ({id: 2, n: 1})"),
+    ("merge into", &["CREATE TABLE c (id INT, n INT)", "CREATE TABLE d (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)", "INSERT INTO d (id, n) VALUES (1, 5), (2, 6)"], "MERGE INTO c USING d ON c.id = d.id WHEN MATCHED THEN UPDATE SET n = d.n WHEN NOT MATCHED THEN INSERT (id, n) VALUES (d.id, d.n)"),
+    ("cascade", &["CREATE TABLE d (id INT PRIMARY KEY)", "CREATE TABLE c (id INT, d INT REFERENCES d(id) ON DELETE CASCADE)"], &["INSERT INTO d (id) VALUES (1), (2)", "INSERT INTO c (id, d) VALUES (1, 1), (2, 2)"], "DELETE FROM d WHERE id = 1"),
+    ("truncate", &["CREATE TABLE c (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1), (2, 2)"], "TRUNCATE COLLECTION c"),
+    ("truncate queue", &["CREATE QUEUE c"], &["QUEUE PUSH c 'a'"], "TRUNCATE COLLECTION c"),
+    ("queue purge", &["CREATE QUEUE c"], &["QUEUE PUSH c 'a'"], "QUEUE PURGE c"),
+    ("queue push left", &["CREATE QUEUE c"], &["QUEUE PUSH c 'a'"], "QUEUE LPUSH c 'b'"),
+    ("queue nack", &["CREATE QUEUE d", "CREATE QUEUE c WITH DLQ d MAX_ATTEMPTS 1", "QUEUE GROUP CREATE c g"], &["QUEUE PUSH c 'a'", "QUEUE READ c GROUP g CONSUMER w COUNT 1"], "QUEUE NACK c GROUP g '{last:c}'"),
+    ("queue extend", &["CREATE QUEUE c", "QUEUE GROUP CREATE c g"], &["QUEUE PUSH c 'a'", "QUEUE READ c GROUP g CONSUMER w COUNT 1"], "QUEUE CLAIM c GROUP g CONSUMER v MIN_IDLE 0"),
+    ("tree insert", &["CREATE GRAPH c"], &["CREATE TREE t IN c ROOT LABEL top MAX_CHILDREN 9"], "TREE INSERT INTO c.t PARENT {first:c} LABEL leaf"),
+    ("tree delete", &["CREATE GRAPH c"], &["CREATE TREE t IN c ROOT LABEL top MAX_CHILDREN 9", "TREE INSERT INTO c.t PARENT {first:c} LABEL leaf"], "DELETE FROM c WHERE label = 'leaf'"),
+    ("create tree", &["CREATE GRAPH c"], &["INSERT INTO c NODE (label, n) VALUES ('a', 1)"], "CREATE TREE t IN c ROOT LABEL top MAX_CHILDREN 9"),
+    ("drop tree", &["CREATE GRAPH c"], &["CREATE TREE t IN c ROOT LABEL top MAX_CHILDREN 9"], "DROP TREE t IN c"),
+    ("refresh view", &["CREATE TABLE c (id INT, n INT)", "CREATE MATERIALIZED VIEW v AS SELECT id, n FROM c"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "REFRESH MATERIALIZED VIEW v"),
+];
+
+#[cfg(debug_assertions)]
+type Rows = std::collections::BTreeMap<String, std::collections::BTreeMap<u64, String>>;
+
+#[cfg(debug_assertions)]
+fn audit_rows(runtime: &RedDBRuntime) -> Rows {
+    let store = runtime.db().store();
+    let mut rows = Rows::new();
+    for name in store.list_collections() {
+        let system = name.starts_with("red.") && name != "red.queue.meta";
+        if system {
+            continue;
+        }
+        let Some(collection) = store.get_collection(&name) else {
+            continue;
+        };
+        let found: std::collections::BTreeMap<u64, String> = collection
+            .query_all(|row| row.xmax == 0)
+            .into_iter()
+            .map(|row| {
+                let mut text = format!("{:?}", row.data);
+                text.truncate(400);
+                (row.id.raw(), text)
+            })
+            .collect();
+        if !found.is_empty() {
+            rows.insert(name, found);
+        }
+    }
+    rows
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn audit_of_every_command() {
+    let mut lines = Vec::new();
+    for (name, setup, seed, command) in AUDIT {
+        for point in ["before_wal", "after_wal"] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = directory.path().join("primary.rdb");
+            let options =
+                RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+            let ready = (|| -> Result<(Rows, String), String> {
+                let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+                let fill = |sql: &str| {
+                    let mut sql = sql.to_string();
+                    for which in ["first", "last"] {
+                        let mark = format!("{{{which}:c}}");
+                        if sql.contains(&mark) {
+                            let rows = audit_rows(&primary);
+                            let ids: Vec<u64> = rows["c"].keys().copied().collect();
+                            let id = if which == "first" {
+                                ids[0]
+                            } else {
+                                ids[ids.len() - 1]
+                            };
+                            sql = sql.replace(&mark, &id.to_string());
+                        }
+                    }
+                    sql
+                };
+                for sql in setup.iter().chain(*seed) {
+                    let sql = fill(sql);
+                    primary
+                        .execute_query(&sql)
+                        .map_err(|error| format!("{sql}: {error}"))?;
+                }
+                Ok((audit_rows(&primary), fill(command)))
+            })();
+            let (before, command) = match ready {
+                Ok(ready) => ready,
+                Err(error) => {
+                    lines.push(format!("{name:20} {point:11} SETUP {error}"));
+                    continue;
+                }
+            };
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", "statement_crash_child", "--nocapture"])
+                    .env("REDDB_STATEMENT_CRASH_PATH", &path)
+                    .env("REDDB_STATEMENT_CRASH_SQL", &command)
+                    .env("REDDB_STATEMENT_CRASH_POINT", point)
+                    .output()
+                    .expect("crash child");
+            if output.status.code() != Some(173) {
+                let text = String::from_utf8_lossy(&output.stderr);
+                let why = text.lines().find(|line| {
+                    line.contains("statement: ") || line.contains("expected crash point")
+                });
+                lines.push(format!("{name:20} {point:11} NO CRASH {why:?}"));
+                continue;
+            }
+            let primary = RedDBRuntime::with_options(options.clone()).expect("recover");
+            let replica =
+                RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+            for sql in *setup {
+                let _ = replica.execute_query(sql);
+            }
+            let mut errors = Vec::new();
+            for record in logical_records(&primary) {
+                if let Err(error) =
+                    reddb_server::replication::logical::LogicalChangeApplier::apply_record(
+                        replica.db().as_ref(),
+                        &record,
+                        reddb_server::replication::logical::ApplyMode::Replica,
+                    )
+                {
+                    errors.push(error.to_string());
+                }
+            }
+            let (here, there) = (audit_rows(&primary), audit_rows(&replica));
+            let kept = here != before;
+            let ids = |rows: &Rows| -> Vec<(String, Vec<u64>)> {
+                rows.iter()
+                    .map(|(name, rows)| (name.clone(), rows.keys().copied().collect()))
+                    .collect()
+            };
+            let same = ids(&here) == ids(&there);
+            let verdict = match (point, kept, same) {
+                ("before_wal", false, true) | ("after_wal", true, true) => "ok",
+                ("before_wal", true, _) => "TWO WRITES",
+                _ => "look",
+            };
+            lines.push(format!(
+                "{name:20} {point:11} {verdict:10} kept {kept} same {same} data same {} errors {:?} here {:?} there {:?}",
+                here == there,
+                errors.first(),
+                if verdict == "ok" { Vec::new() } else { ids(&here) },
+                if verdict == "ok" { Vec::new() } else { ids(&there) },
+            ));
+        }
+    }
+    panic!("AUDIT\n{}", lines.join("\n"));
+}
