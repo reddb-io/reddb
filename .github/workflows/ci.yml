@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 4
+  CARGO_INCREMENTAL: 0
+  RUST_MIN_STACK: 8388608
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - name: Format
+        run: cargo fmt --all --check
+      - name: The new tests
+        run: cargo test --locked -p reddb-io-server --lib -- --nocapture --test-threads 2 the_rows_of_a_waiting_checkpoint a_checkpoint_by_volume_is_not_taken the_bound_on_pending_rows b129_vector_metadata b114c
+      - name: The same tests ten times
+        run: for n in $(seq 10); do cargo test --locked -p reddb-io-server --lib -- the_rows_of_a_waiting_checkpoint a_checkpoint_by_volume_is_not_taken 2>&1 | grep -E 'test result|panicked|counts in|no checkpoint' ; done
+      - name: Checkpoints and maintenance
+        if: always()
+        run: cargo test --locked -p reddb-io-server --lib -- --test-threads 4 checkpoint mvcc_maintenance memory_admission storage::unified::store
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all -- -D warnings
