@@ -35,6 +35,7 @@ jobs:
           grep -E -A8 "FAILED|panicked at|test result|^error" engine.txt | head -60
           cargo test --locked -p reddb-io-server --lib -- storage::wal:: store::commit:: > log.txt 2>&1
           grep -E -A8 "^test .*FAILED|panicked at|test result|^error" log.txt | cut -c1-500 | head -60
+          cargo test --locked -p reddb-io-server --lib -- --ignored --nocapture measure_the_validation 2>&1 | grep -E "VALIDATION|panicked at|test result|^error"
           P=crates/reddb-server/src/storage/unified/store
           sed -i 's/\.store(self\.wal_bytes(), Ordering::Release);/.store(0, Ordering::Release);/' $P/impl_pages.rs
           sed -i 's/let changed = rows\.partition_point(.*$/let changed = rows.len();/' $P/checkpoint_slices.rs; git diff --stat -- $P
