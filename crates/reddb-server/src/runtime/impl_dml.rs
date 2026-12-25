@@ -3299,7 +3299,18 @@ impl RedDBRuntime {
                 }
             }
         }
+        let b1016 = std::time::Instant::now();
         let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        let b1016_waited = b1016.elapsed().as_millis() as u64;
+        struct B1016(std::time::Instant, u64);
+        impl Drop for B1016 {
+            fn drop(&mut self) {
+                let held = self.0.elapsed().as_millis() as u64;
+                tracing::info!("B1016 gate waited_ms={} held_ms={held}", self.1);
+            }
+        }
+        // Dropped before the gate itself.
+        let _b1016 = B1016(std::time::Instant::now(), b1016_waited);
 
         // RETURNING wraps the inner executor and uses the touched-id
         // list the inner reports so the post-image reflects exactly
@@ -3638,6 +3649,7 @@ impl RedDBRuntime {
                     .lock_update_table_exclusive(&query.table),
             );
         }
+        let b1016_find = std::time::Instant::now();
         let mut touched_ids: Vec<EntityId> = Vec::new();
         let claim_cap = query.claim_limit.map(|limit| limit as usize);
         let limit_cap = claim_cap.or_else(|| query.limit.map(|limit| limit as usize));
@@ -3786,6 +3798,11 @@ impl RedDBRuntime {
             ));
         }
 
+        tracing::info!(
+            "B1016 find ms={} rows={}",
+            b1016_find.elapsed().as_millis() as u64,
+            ids_to_update.len()
+        );
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
@@ -3993,6 +4010,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
+        let b1016 = std::time::Instant::now();
         let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&query.table);
         let mut touched_ids = Vec::new();
@@ -4031,6 +4049,7 @@ impl RedDBRuntime {
             lock_entries.dedup_by(|left, right| left.0 == right.0);
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
+        let b1016_locked = b1016.elapsed().as_millis() as u64;
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
         let stored = StoredRows::of(&self.db(), &query.table);
@@ -4097,6 +4116,7 @@ impl RedDBRuntime {
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
+            let b1016_prepared = b1016.elapsed().as_millis() as u64;
             // A retryable conflict must precede the first durable chunk. All
             // row RMW and topology locks have already been acquired.
             let multi_chunk_autocommit = applied_chunk.len() > UPDATE_APPLY_CHUNK_SIZE
@@ -4104,6 +4124,13 @@ impl RedDBRuntime {
                     .iter()
                     .any(|item| item.autocommit_update.is_some());
             let _publication = multi_chunk_autocommit.then(|| store.vault_publication_lock.lock());
+            if applied_chunk.len() > 1 {
+                tracing::info!(
+                    "B1016 rows={} rows_locked_ms={b1016_locked} prepared_ms={b1016_prepared} fence_ms={}",
+                    applied_chunk.len(),
+                    b1016.elapsed().as_millis() as u64
+                );
+            }
             if multi_chunk_autocommit {
                 let manager = store
                     .get_collection(&query.table)
@@ -4142,10 +4169,17 @@ impl RedDBRuntime {
             }
             Ok(())
         })();
+        let b1016_written = b1016.elapsed().as_millis() as u64;
         // Earlier chunks may have been published when a later constraint
         // check fails. Finish their indexes and events before returning it.
         let published_mutations = &applied_chunk[..published];
         let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
+        if published > 1 {
+            tracing::info!(
+                "B1016 written_ms={b1016_written} indexed_ms={}",
+                b1016.elapsed().as_millis() as u64
+            );
+        }
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
