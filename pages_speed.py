@@ -6,7 +6,7 @@ temp = Path(os.environ["RUNNER_TEMP"])
 out = temp / "evidence"
 out.mkdir()
 fixture = (temp / "pages_speed.rs").read_bytes()
-commits = {"A": "6a5b091ff", "B": "81ddcacd10b63648d976eb11d9b0fb0bf8043f2b"}
+commits = {"A": "96f1109d4", "B": "786016ff8da70d183b4e46120dd2df7cad71c383"}
 path = Path("crates/reddb-server/tests/pages_speed.rs")
 for arm, sha in commits.items():
     subprocess.run(["git", "checkout", "-q", "--detach", sha], check=True)
@@ -19,7 +19,7 @@ for arm, sha in commits.items():
     shutil.copy2(exe[-1], temp / arm)
 shutil.copy2(temp / "A", temp / "C")
 
-rounds, answers = [], {}
+rounds, answers, means = [], {}, []
 for i in range(10):
     row = {}
     for arm in ("ABC", "CBA", "BCA", "ACB", "CAB")[i % 5]:
@@ -34,6 +34,7 @@ for i in range(10):
             if answers.setdefault(m["label"], m["rows"]) != m["rows"]:
                 raise SystemExit(f"WRONG ANSWER round {i} {arm} {m['label']}: {m['rows']} and {answers[m['label']]}")
         row[arm] = {m["label"]: statistics.median(m["ns"]) / 1e6 for m in found}
+        means.append((i, arm, {m["label"]: statistics.fmean(m["ns"]) / 1e6 for m in found}))
     rounds.append(row)
     (out / "rounds.json").write_text(json.dumps(dict(commits=commits, rounds=rounds), indent=1))
     print("round", i, {k: round(v["warm_rare"], 2) for k, v in row.items()}, flush=True)
@@ -49,4 +50,9 @@ for label in rounds[0]["A"]:
         ratio = [r[arm][label] / r["A"][label] for r in rounds]
         line += f"{middle(r[arm][label] for r in rounds):10.3f}{middle(ratio):8.3f}{span(ratio):>14}"
     print(line)
+print("mean of all samples of a round, then median over 10 rounds: change/main and noise/main")
+for label in rounds[0]["A"]:
+    if label.startswith("warm_"):
+        by = {(i, arm): m[label] for i, arm, m in means}
+        print(f"{label:28}" + "".join(f"{middle(by[i, arm] / by[i, 'A'] for i in range(10)):8.3f}" for arm in "BC"))
 print("All answers of main and the change are the same in every round.")
