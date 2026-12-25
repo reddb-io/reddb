@@ -1441,6 +1441,12 @@ impl MaintenanceSpend {
 /// segments had recorded by then. Counting reads every one of them, thousands
 /// on a busy collection, and reclaim asks at each turn with the publication
 /// fence held. What was recorded since bounds the rows that came since.
+#[cfg(test)]
+thread_local! {
+    /// How often this thread counted the rows of a delta.
+    static ROW_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct PendingRows {
     /// The checkpoint the count starts from.
     segments: Vec<(u64, u64)>,
@@ -1746,9 +1752,8 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows =
+                self.pending_rows_once_due(&name, &manager, due, DELTA_HANDOFF_HEADROOM_LIMIT)?;
             if !manager.backing_is_free() {
                 return None;
             }
@@ -2194,6 +2199,39 @@ impl UnifiedStore {
         rows
     }
 
+    /// The rows of the next delta, once they are `due`. The number is exact as
+    /// far as `due` and `critical` need it, and never below the rows.
+    ///
+    /// Counting copies the journal, and writers did it every few milliseconds
+    /// for as long as the mutations had reached `due` and no checkpoint had
+    /// begun: the longer the journal, the more each statement cost. Until that
+    /// checkpoint the rows only grow, by one a mutation at most. So the last
+    /// count and the mutations since tell when another one can matter.
+    fn pending_rows_once_due(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        due: usize,
+        critical: usize,
+    ) -> Option<usize> {
+        let mut all = self.maintenance_spent.lock();
+        let last = &mut all
+            .entry(collection.to_string())
+            .or_insert_with(MaintenanceSpend::new)
+            .pending;
+        let at_most = self
+            .checkpoint_pending_rows_at_most(collection, manager, last, false)
+            .filter(|&rows| rows >= due)?;
+        let counted = last.as_ref()?.rows?;
+        let settled = counted >= critical || (counted >= due && at_most < critical);
+        // Past its limit the journal may no longer reach the last checkpoint.
+        if settled && at_most <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+            return Some(at_most);
+        }
+        self.checkpoint_pending_rows_at_most(collection, manager, last, true)
+            .filter(|&rows| rows >= due)
+    }
+
     /// Distinct rows the next checkpoint's delta already has to write for
     /// `collection`; `None` when it cannot be a delta.
     fn checkpoint_pending_rows(
@@ -2201,6 +2239,8 @@ impl UnifiedStore {
         collection: &str,
         manager: &Arc<SegmentManager>,
     ) -> Option<usize> {
+        #[cfg(test)]
+        ROW_COUNTS.with(|counts| counts.set(counts.get() + 1));
         let (segments, deferred) = {
             let versions = self.checkpoint_versions.read();
             let previous = versions.get(collection)?;
@@ -3546,6 +3586,62 @@ mod tests {
         assert_eq!(reclaimed, 300);
         rt.checkpoint().unwrap();
         assert_eq!(pending(), 0);
+    }
+
+    /// While a checkpoint is due and cannot begin, here for a reader of the
+    /// table, writers copied the whole journal every few milliseconds.
+    #[test]
+    fn the_rows_of_a_waiting_checkpoint_are_seldom_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("counted.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_auto_checkpoint(0),
+        )
+        .unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE counted (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let load = |from: usize, to: usize, step: usize| {
+            for start in (from..to).step_by(step) {
+                let values: Vec<_> = (start..(start + step).min(to))
+                    .map(|id| format!("({id}, 0)"))
+                    .collect();
+                rt.execute_query(&format!(
+                    "INSERT INTO counted (id, n) VALUES {}",
+                    values.join(", ")
+                ))
+                .unwrap();
+                rt.db().store().reset_delta_sample_clock_for_test();
+            }
+        };
+        let large = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        load(0, large, 500);
+        rt.checkpoint().unwrap();
+
+        let store = rt.db().store();
+        let manager = store.get_collection("counted").unwrap();
+        let reader = manager
+            .checkpoint_backing_view(usize::MAX)
+            .expect("the table has rows on disk");
+        load(large, large + DELTA_CHECKPOINT_ROWS, 500);
+        ROW_COUNTS.with(|counts| counts.set(0));
+        let waiting = large + DELTA_CHECKPOINT_ROWS;
+        load(waiting, waiting + 3_000, 20);
+        let counts = ROW_COUNTS.with(|counts| counts.get());
+        assert!(
+            store.checkpoint_mutations("counted", &manager) >= DELTA_HANDOFF_HEADROOM_LIMIT as u64,
+            "a checkpoint was taken under the reader"
+        );
+        assert!(counts <= 15, "{counts} counts in 150 statements");
+
+        drop(reader);
+        load(waiting + 3_000, waiting + 3_020, 20);
+        assert!(
+            store.checkpoint_mutations("counted", &manager) < 1_000,
+            "no checkpoint once the reader had ended"
+        );
     }
 
     #[test]

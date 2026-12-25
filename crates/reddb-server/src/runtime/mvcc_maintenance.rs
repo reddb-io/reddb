@@ -1389,6 +1389,13 @@ mod tests {
         assert_eq!(copies(), Vec::<String>::new());
 
         drop(reader);
+        // Volume is looked at every few milliseconds, and this is one statement.
+        runtime
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .reset_delta_sample_clock_for_test();
         load(more, more + 500);
         assert!(
             checkpoints() - before >= 1,
