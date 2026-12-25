@@ -5774,7 +5774,10 @@ mod tests {
     fn embedded_conversion_keeps_source_on_invalid_contracts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("invalid.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .unwrap();
         runtime
             .db()
             .store()
