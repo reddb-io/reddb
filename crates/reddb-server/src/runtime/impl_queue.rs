@@ -1787,6 +1787,7 @@ impl RedDBRuntime {
         // As for event inserts, reserve resident/WAL payload overlap
         // before publishing either the message or its metadata.
         let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
+        self.check_memory_line(queue, bytes)?;
         let admission = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             "queue push",
@@ -2202,6 +2203,7 @@ impl RedDBRuntime {
                     entities.push(entity);
                 }
 
+                self.check_memory_line(queue, total_bytes)?;
                 let _admission = self.admit_non_evictable_growth(
                     crate::storage::memory_pools::MemoryPool::SegmentArena,
                     "queue push batch",

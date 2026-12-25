@@ -278,6 +278,9 @@ impl RedDBRuntime {
             }
         }
 
+        // A row that is in memory for good has its values in the bounds of its
+        // segment already. Only one that comes from disk can widen them.
+        let bounds_can_grow = store.config().resident_memory_bytes_max.is_some();
         // Finish every fallible source read before allocating a writer or
         // publishing a tombstone. A later read cannot turn into a partial delete.
         for &id in ids {
@@ -325,10 +328,13 @@ impl RedDBRuntime {
                 // Retained preimages, postimages and the resident replacement
                 // overlap through WAL publication. Keep their admission owned
                 // by the rollback journal, including a captured event callback.
+                let bounds = if bounds_can_grow {
+                    crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity)
+                } else {
+                    0
+                };
                 let bytes = crate::storage::unified::memory_size::entity_bytes(&entity)
-                    .saturating_add(
-                        crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity),
-                    )
+                    .saturating_add(bounds)
                     .saturating_mul(
                         3 + usize::from(capture_pre_images) + usize::from(capture_returning),
                     ) as u64;

@@ -116,6 +116,9 @@ pub(crate) fn map_runtime_error(err: &crate::api::RedDBError) -> (u16, String) {
         InvalidOperation(msg) if msg.starts_with("SignedWriteError:UnknownSigner") => 401,
         InvalidOperation(msg) if msg.starts_with("SignedWriteError:RevokedSigner") => 401,
         InvalidOperation(msg) if msg.starts_with("SignedWriteError:InvalidSignature") => 401,
+        InvalidOperation(msg) if msg.starts_with(crate::runtime::memory_line::AT_MEMORY_LIMIT) => {
+            507
+        }
         InvalidConfig(_) | InvalidOperation(_) => 400,
         Query(msg) if msg.starts_with("ask_provider_failover_exhausted:") => 503,
         Query(msg) if msg.starts_with("ask_primary_sync_unavailable:") => 503,
