@@ -28,7 +28,8 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: 3
           RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
         run: |
-          cargo build --locked --release --bin red
+          cargo fetch --locked && python3 probe/patch_locks.py
+          cargo build --release --bin red && git diff --stat Cargo.lock | cat
           cp target/release/red pkg/red-b891; ls -la pkg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
