@@ -992,6 +992,7 @@ impl SegmentManager {
                 self.next_segment_id.fetch_add(1, Ordering::SeqCst),
                 &self.collection,
             );
+            segment.set_change_watches(Arc::clone(&self.change_watches));
             if !self.config.track_checkpoint_mutations {
                 segment.set_track_checkpoint_mutations(false);
             }
