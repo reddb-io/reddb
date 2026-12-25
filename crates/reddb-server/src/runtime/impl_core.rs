@@ -142,6 +142,47 @@ pub(super) fn parse_for_binding(
     }
 }
 
+/// Whether `sql` has the words `AS OF`, with any space or comment between them.
+/// Only such a statement is worth parsing for an `AS OF`.
+fn may_have_as_of(sql: &str) -> bool {
+    let text = sql.as_bytes();
+    (2..text.len()).any(|at| {
+        let of = text[at..].get(..2);
+        if !of.is_some_and(|word| word.eq_ignore_ascii_case(b"of"))
+            || text
+                .get(at + 2)
+                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+        {
+            return false;
+        }
+        let before = text[..at].trim_ascii_end();
+        if before.ends_with(b"*/") {
+            return true;
+        }
+        let space = &text[before.len()..at];
+        let word = before.len().saturating_sub(2);
+        (!space.is_empty() && before[word..].eq_ignore_ascii_case(b"as"))
+            // A comment can end the line before.
+            || (space.contains(&b'\n')
+                && before
+                    .rsplit(|byte| *byte == b'\n')
+                    .next()
+                    .is_some_and(|line| line.windows(2).any(|two| two == b"--")))
+    })
+}
+
+/// Refuse a statement with an `AS OF` that would have no effect (B-478).
+pub(super) fn refuse_nested_as_of(sql: &str) -> RedDBResult<()> {
+    if !may_have_as_of(sql) {
+        return Ok(());
+    }
+    // The run of the statement reports its syntax errors.
+    let Ok(parsed) = reddb_rql::parser::parse(sql) else {
+        return Ok(());
+    };
+    nesting::check_versions(&parsed).map_err(RedDBError::Query)
+}
+
 /// Same as `peek_top_level_as_of` but also returns the table name
 /// targeted by the AS OF clause (when the FROM clause names a
 /// concrete table). `None` for the table slot means scalar SELECT
@@ -149,11 +190,7 @@ pub(super) fn parse_for_binding(
 pub(super) fn peek_top_level_as_of_with_table(
     sql: &str,
 ) -> Option<(crate::application::vcs::AsOfSpec, Option<String>)> {
-    if !sql
-        .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"as of"))
-    {
+    if !may_have_as_of(sql) {
         return None;
     }
     let parsed = reddb_rql::parser::parse(sql).ok()?;
