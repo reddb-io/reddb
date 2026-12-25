@@ -19,7 +19,7 @@ def client(k, q):
         sql = "INSERT INTO t (code, grp, amount, note) VALUES " + ",".join(f"({i}, {i % 50}, {i * 7919 % 1000003}, '{NOTE}')" for i in range(s, s + 500))
         t = time.time(); w.query(frame(sql)); out.append((time.time(), time.time() - t))
     q.put(out)
-for turn in range(4):
+for turn in range(int(os.environ.get("TURNS", 4))):
     for kind in kinds:
         for name, red in programs if turn % 2 == 0 else programs[::-1]:
             D = tempfile.mkdtemp(prefix="nokey-", dir="/tmp"); log = open(D + "/log", "ab"); env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=os.environ["BUDGET"])
@@ -50,5 +50,12 @@ for turn in range(4):
                 if "republishes a whole collection" in l or "whole collection is copied" in l:
                     r = re.search(r'reason="?([^"]*?)"?(?: \w+=|$)', l); r = r[1] if r else "?"; reasons[r] = reasons.get(r, 0) + 1
             print("LOAD", json.dumps(dict(program=name, rows_per_s_until_saved=round(rows / (saved - t0)), save_s=round(saved - end, 1), bytes_per_row_until_saved=round(all_bytes / rows), files_mib=files, kind=kind, turn=turn, rows_per_s=round(rows / (end - t0)), wait_p50_ms=round(lat[len(lat) // 2] * 1e3), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3), wait_max_s=round(lat[-1], 1), cpu_us_per_row=round(used * 1e6 / rows, 1), written_bytes_per_row=round(wrote / rows), peak_mib=top, right=bool(total) and int(total[1]) == rows, whole_copies=reasons, rows_per_s_every_5_s=slices)), flush=True)
-            if turn == 0: print("\n".join([l[:400] for l in text.splitlines() if "whole collection" in l][:3]), flush=True)
+            # Every copy of the table, and the five longest INSERTs with the second they began.
+            import datetime
+            for l in text.splitlines():
+                if "whole collection" in l and "collection=t " in l:
+                    at = datetime.datetime.fromisoformat(re.search(r"20[^ ]*Z", l)[0].replace("Z", "+00:00")).timestamp() - t0; n = re.search(r"rows=([0-9]+)", l)
+                    print(f"   COPY {name} at {at:.1f} s rows={n and n[1]} ahead={'ahead of' in l} {re.search('reason=.*', l)[0][:90]}")
+            for e, x in sorted(done, key=lambda y: -y[1])[:5]: print(f"   LONG {name} {x:.1f} s from {e - x - t0:.1f} to {e - t0:.1f} s")
+            sys.stdout.flush()
             p.kill(); p.wait(); shutil.rmtree(D, True)
