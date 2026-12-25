@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Record every write of a busy server, then cut the power at many moments of that one recording.
+
+  check-power-cuts.py --binary path/to/red [--cuts 150] [--seconds 40] [--seed n] [--must-find]
+
+The kernel's `dm-log-writes` stores each write and each flush of the disk in the order in which
+they ended. For a moment between two flushes, a real disk holds everything before the first of the
+two, and any part of what came after it. So one recording gives as many power cuts as we want,
+also the ones between the blocks of one write, which a kill can never show.
+
+16 clients write rows of their own, one statement after the other. After a cut the server has to
+start, and each client's rows have to be exactly what its first m statements leave, for an m that
+is not smaller than the number of answers it had before the cut.
+
+Needs Linux, root without a password and the module `dm-log-writes`.
+"""
+import argparse, collections, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
+
+spec = importlib.util.spec_from_file_location("crash", pathlib.Path(__file__).with_name("check-crash-safety.py"))
+crash = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(crash)
+Options = collections.namedtuple("Options", "binary env preload")
+Entry = collections.namedtuple("Entry", "sector count flags mark at")
+
+CLIENTS, SPAN, SECTOR = 16, 10_000_000, 512
+MAGIC, FLUSH, FUA, DISCARD, MARK = 0x6A736677736872, 1, 2, 4, 8
+SETUP = [
+    "CREATE TABLE item (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, ver INTEGER NOT NULL, v INTEGER NOT NULL, note TEXT NOT NULL)",
+    "CREATE INDEX item_owner ON item (owner) USING BTREE",
+    "CREATE VECTOR zeros DIM 1024 METRIC l2",
+]
+ZEROS = "[" + ", ".join(["0.0"] * 1024) + "]"
+
+
+# --------------------------------------------------------------------------- the clients
+
+def apply(rows, change):
+    for key, row in change.items():
+        if row is None:
+            rows.pop(key, None)
+        else:
+            rows[key] = row
+
+
+class Client(threading.Thread):
+    """`done` holds what each statement changes; the first `sure` of them have an answer."""
+
+    def __init__(self, number, seed):
+        super().__init__(daemon=True)
+        self.c, self.rng = number, random.Random(seed)
+        self.rows, self.done, self.sure, self.next, self.kinds, self.fault = {}, [], 0, 0, collections.Counter(), None
+
+    def again(self, port, stop):
+        """A thread runs once, so the state moves to a new one."""
+        new = Client(self.c, self.rng.random())
+        for name in ("rows", "done", "sure", "next", "kinds"):
+            setattr(new, name, getattr(self, name))
+        new.port, new.stop = port, stop
+        return new
+
+    def note(self, key, ver):
+        size = self.rng.choice([0, 30, 100, 500]) if self.rng.random() < 0.95 else self.rng.choice([3000, 20000])
+        return f"n{key}/{ver}/" + "x" * size
+
+    def fresh(self, count, ver):
+        keys = [self.c * SPAN + self.next + i for i in range(count)]
+        self.next += count
+        return {key: (ver, self.rng.randrange(1000), self.note(key, ver)) for key in keys}
+
+    def statement(self):
+        rng, ver = self.rng, len(self.done) + 1
+        choice = rng.random() if len(self.rows) > 20 else 0
+        if choice < 0.45:
+            change = self.fresh(1 if choice < 0.3 else rng.choice([3, 40, 40, 300]), ver)
+            return "insert" if len(change) == 1 else "insert many", ["INSERT INTO item (id, owner, ver, v, note) VALUES " + ", ".join(
+                f"({key}, {self.c}, {row[0]}, {row[1]}, '{row[2]}')" for key, row in change.items())], change
+        if choice < 0.50:
+            key = -(self.c * SPAN + self.next + 1)
+            self.next += 1
+            return "vector of zeros", [f"INSERT INTO zeros VECTOR (dense, content) VALUES ({ZEROS}, 'z{-key}')"], {key: (0, 0, "")}
+        mine = [key for key in self.rows if key >= 0]
+        if choice < 0.75:
+            key = rng.choice(mine)
+            row = (ver, rng.randrange(1000), self.note(key, ver))
+            return "update", [f"UPDATE item SET ver = {row[0]}, v = {row[1]}, note = '{row[2]}' WHERE id = {key}"], {key: row}
+        if choice < 0.82:
+            low = rng.randrange(1000)
+            change = {key: (ver, self.rows[key][1], self.rows[key][2]) for key in mine if low <= self.rows[key][1] < low + 60}
+            return "update many", [f"UPDATE item SET ver = {ver} WHERE owner = {self.c} AND v >= {low} AND v < {low + 60}"], change
+        if choice < 0.90:
+            two = rng.sample(mine, 2)
+            change = {key: (ver, rng.randrange(1000), self.rows[key][2]) for key in two} | self.fresh(2, ver)
+            return "transaction", ["BEGIN"] + [
+                f"UPDATE item SET ver = {ver}, v = {change[key][1]} WHERE id = {key}" for key in two] + [
+                f"INSERT INTO item (id, owner, ver, v, note) VALUES ({key}, {self.c}, {row[0]}, {row[1]}, '{row[2]}')"
+                for key, row in change.items() if key not in two] + ["COMMIT"], change
+        key = rng.choice(mine)
+        return "delete", [f"DELETE FROM item WHERE id = {key}"], {key: None}
+
+    def run(self):
+        try:
+            line = crash.Pg(self.port)
+            while not self.stop.is_set():
+                kind, texts, change = self.statement()
+                self.done.append(change)
+                for sql in texts:
+                    answer = line.run(sql)
+                    if answer.error:
+                        self.fault = f"{sql[:150]}: {answer.error}"
+                        return
+                apply(self.rows, change)
+                self.sure = len(self.done)
+                self.kinds[kind] += 1
+        except crash.Lost as error:
+            if not self.stop.is_set():
+                self.fault = f"lost: {error}"
+
+
+def read(line):
+    """What the server has: client -> {key: (ver, v, note)}."""
+    have = [{} for _ in range(CLIENTS)]
+    for key, ver, v, note in crash.must(line, "SELECT id, ver, v, note FROM item"):
+        have[int(key) // SPAN][int(key)] = (int(ver), int(v), note)
+    for (content,) in crash.must(line, "SELECT content FROM zeros"):
+        have[int(content[1:]) // SPAN][-int(content[1:])] = (0, 0, "")
+    return have
+
+
+def fits(done, have, least):
+    """The m whose first m statements leave exactly these rows, or None and what is nearest to it."""
+    rows, wrong = {}, set(have)
+
+    def look(key):
+        if rows.get(key) == have.get(key):
+            wrong.discard(key)
+        else:
+            wrong.add(key)
+    best = (len(wrong), 0)
+    for number in range(len(done) + 1):
+        if number:
+            apply(rows, done[number - 1])
+            for key in done[number - 1]:
+                look(key)
+        if not wrong and number >= least:
+            return number, None
+        best = min(best, (len(wrong), number))
+    return None, (f"no m from {least} to {len(done)} gives these {len(have)} rows; nearest: the first {best[1]} statements, "
+                  f"with {best[0]} rows different")
+
+
+# --------------------------------------------------------------------------- the recording
+
+class Recording:
+    def __init__(self, work, size):
+        self.work, self.size, self.name = work, size, f"cuts{os.getpid()}"
+        self.base, self.data, self.log, self.folder = work / "base.img", work / "data.img", work / "log.img", work / "disk"
+        self.folder.mkdir()
+        crash.root("truncate", "-s", "4G", str(self.base))
+        crash.root("chown", str(os.getuid()), str(self.base))
+        # Everything is there from the start, so that the kernel doesn't write tables on its own.
+        crash.root("mkfs.ext4", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard", str(self.base))
+        subprocess.run(["cp", "--sparse=always", self.base, self.data], check=True)
+        with open(self.log, "wb") as log:
+            log.truncate(size)
+        self.loops = [crash.root("losetup", "-f", "--show", str(path)).strip() for path in (self.data, self.log)]
+        sectors = crash.root("blockdev", "--getsz", self.loops[0]).strip()
+        crash.root("dmsetup", "create", self.name, "--table", f"0 {sectors} log-writes {self.loops[0]} {self.loops[1]}")
+        crash.root("mount", f"/dev/mapper/{self.name}", str(self.folder))
+        crash.root("chown", str(os.getuid()), str(self.folder))
+
+    def mark(self, text):
+        crash.root("dmsetup", "message", self.name, "0", "mark", text)
+
+    def end(self):
+        used = crash.root("dmsetup", "status", self.name).split()
+        crash.root("umount", str(self.folder))
+        crash.root("dmsetup", "remove", self.name)
+        for loop in self.loops:
+            crash.root("losetup", "-d", loop)
+        self.data.unlink()
+        return " ".join(used)
+
+    def entries(self):
+        found = []
+        with open(self.log, "rb") as log:
+            magic, version, count, sector = struct.unpack("<QQQI", log.read(28))
+            if magic != MAGIC or sector != SECTOR:
+                raise RuntimeError(f"unknown recording: {magic:x}, version {version}, blocks of {sector} bytes")
+            at = SECTOR
+            for _ in range(count):
+                log.seek(at)
+                head = log.read(SECTOR)
+                start, size, flags, extra = struct.unpack("<QQQQ", head[:32])
+                found.append(Entry(start, size, flags, head[32:32 + extra].decode() if flags & MARK else None, at + SECTOR))
+                at += SECTOR + (0 if flags & DISCARD else size * SECTOR)
+        return found
+
+
+class Player:
+    """The disk at one moment. Moments must come in order: `solid` only moves forward."""
+
+    def __init__(self, recording, entries, rng):
+        self.r, self.entries, self.rng, self.solid, self.at = recording, entries, rng, recording.base, 0
+        self.log = open(recording.log, "rb")
+
+    def write(self, image, entry, unit=None):
+        """With a unit, only some pieces of that size arrive. Returns how many didn't."""
+        if entry.flags & DISCARD or not entry.count:
+            return 0
+        self.log.seek(entry.at)
+        data = self.log.read(entry.count * SECTOR)
+        if unit is None:
+            image.seek(entry.sector * SECTOR)
+            image.write(data)
+            return 0
+        share, missing = self.rng.choice([0.1, 0.5, 0.9]), 0
+        for at in range(0, len(data), unit):
+            if self.rng.random() < share:
+                image.seek(entry.sector * SECTOR + at)
+                image.write(data[at:at + unit])
+            else:
+                missing += 1
+        return missing
+
+    def cut(self, last_flush, moment, unit, target):
+        with open(self.solid, "r+b") as image:
+            for entry in self.entries[self.at:last_flush + 1]:
+                self.write(image, entry)
+        self.at = max(self.at, last_flush + 1)
+        subprocess.run(["cp", "--sparse=always", self.solid, target], check=True)
+        parts = collections.Counter()
+        with open(target, "r+b") as image:
+            for entry in self.entries[last_flush + 1:moment]:
+                if entry.flags & (MARK | DISCARD) or not entry.count:
+                    continue
+                how = "whole" if entry.flags & FUA else self.rng.choice(["whole", "nothing", "torn", "torn"])
+                if how == "torn" and entry.count * SECTOR <= unit:
+                    how = self.rng.choice(["whole", "nothing"])
+                if how != "nothing":
+                    self.write(image, entry, unit if how == "torn" else None)
+                parts[how] += 1
+        return dict(parts)
+
+
+# --------------------------------------------------------------------------- the check
+
+class Main:
+    def __init__(self, o):
+        self.o, self.rng = o, random.Random(o.seed)
+        self.work = pathlib.Path(o.dir).resolve() / f"cuts-{o.seed}"
+        self.work.mkdir(parents=True)
+        self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
+        self.marks, self.kept = [[0] * CLIENTS], 0
+
+    def marking(self, recording, clients, stop):
+        """What has an answer now is on the disk at the mark that follows."""
+        while not stop.is_set():
+            self.marks.append([client.sure for client in clients])
+            recording.mark(str(len(self.marks) - 1))
+            time.sleep(0.002)
+
+    def record(self):
+        recording = Recording(self.work, self.o.log_gb << 30)
+        server = crash.Server(self.options, recording.folder / "db", self.work, "recorded")
+        clients = [Client(c, f"{self.o.seed}/{c}") for c in range(CLIENTS)]
+        for part in range(self.o.parts):
+            server.launch()
+            line = server.wait_ready()
+            if part == 0:
+                for sql in SETUP:
+                    crash.must(line, sql)
+                recording.mark("ready")
+            else:       # the statement without an answer: is it there or not?
+                for client, have in zip(clients, read(line)):
+                    number, why = fits(client.done, have, client.sure)
+                    if number is None:
+                        raise RuntimeError(f"after kill {part} without a power cut, client {client.c}: {why}")
+                    del client.done[number:]
+                    client.rows, client.sure = have, number
+            stop = threading.Event()
+            clients = [client.again(server.pg, stop) for client in clients]
+            marker = threading.Thread(target=self.marking, args=(recording, clients, stop))
+            for thread in [*clients, marker]:
+                thread.start()
+            end = time.monotonic() + self.o.seconds / self.o.parts
+            while time.monotonic() < end:
+                time.sleep(min(4, max(0.1, end - time.monotonic())))
+                if part % 2 == 0 and time.monotonic() < end:
+                    crash.Http(server.http).post("/checkpoint", {})
+            stop.set()
+            server.end()
+            for thread in [*clients, marker]:
+                thread.join(30)
+            faults = [client.fault for client in clients if client.fault and "lost" not in client.fault]
+            if faults:
+                raise RuntimeError(f"a client was refused: {faults[:3]}")
+        print("recorded:", recording.end(), flush=True)
+        kinds = sum((client.kinds for client in clients), collections.Counter())
+        print(f"{sum(client.sure for client in clients)} statements with an answer: {dict(kinds)}", flush=True)
+        return recording, clients
+
+    def moments(self, entries):
+        """(last flush, moment): half anywhere, half between the blocks of the larger waves."""
+        ready = next(i for i, entry in enumerate(entries) if entry.mark == "ready")
+        groups, begin = [], None
+        for i, entry in enumerate(entries):
+            if entry.flags & FLUSH:
+                if begin is not None and begin > ready and i > begin + 1:
+                    writes = [e for e in entries[begin + 1:i] if e.count and not e.flags & (MARK | DISCARD)]
+                    if writes:
+                        groups.append((begin, i, sum(e.count for e in writes)))
+                begin = i
+        large = [group for group in groups if group[2] > 1]
+        print(f"{len(entries)} entries, {len(groups)} groups of writes between two flushes, {len(large)} with more than one block", flush=True)
+        some = [self.rng.choice(groups if n % 2 else large) for n in range(self.o.cuts)]
+        return sorted((begin, end if self.rng.random() < 0.6 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
+
+    def keep(self, folder, logs):
+        self.kept += 1
+        if self.kept <= 3:
+            shutil.copytree(folder, logs / "db", ignore_dangling_symlinks=True)
+
+    def one(self, number, player, begin, moment, clients, folder, target):
+        unit = self.rng.choice([512, 4096])
+        parts = player.cut(begin, moment, unit, target)
+        seen = next((int(e.mark) for e in reversed(player.entries[:begin + 1]) if e.mark and e.mark.isdigit()), 0)
+        least = [0] * CLIENTS if self.o.no_floor else self.marks[seen]
+        found = {"cut": number, "after entry": begin, "to": moment, "pieces of": unit, "writes": parts, "answers before": sum(least)}
+        logs = self.work / f"cut{number}"
+        logs.mkdir()
+        try:
+            crash.root("mount", "-o", "loop", str(target), str(folder))
+        except RuntimeError as error:
+            return found | {"result": "file system", "why": str(error)}
+        server = None
+        try:
+            server = crash.Server(self.options, folder / f"other{number}", logs)
+            server.folder = folder / "db"
+            began = time.monotonic()
+            try:
+                server.launch()
+                line = server.wait_ready()
+            except RuntimeError as error:
+                self.keep(server.folder, logs)
+                return found | {"result": "refuses to start", "why": str(error)[-700:]}
+            found["start, s"] = round(time.monotonic() - began, 2)
+            wrong = []
+            for client, have in zip(clients, read(line)):
+                m, why = fits(client.done, have, least[client.c])
+                if m is None:
+                    wrong.append(f"client {client.c}: {why}")
+            said = [l for l in crash.COLOR.sub("", server.log.read_text(errors="replace")).split("\n") if " WARN " in l or " ERROR " in l]
+            if said:
+                found["log"] = said[0][:300]
+            if wrong:
+                self.keep(server.folder, logs)
+                return found | {"result": "wrong rows", "why": "; ".join(wrong)[:900]}
+            return found | {"result": "ok"}
+        finally:
+            if server:
+                server.end()
+            crash.root("umount", str(folder))
+
+    def run(self):
+        recording, clients = self.record()
+        entries = recording.entries()
+        player = Player(recording, entries, self.rng)
+        folder, target = self.work / "after", self.work / "cut.img"
+        folder.mkdir()
+        results, tally, words = [], collections.Counter(), collections.Counter()
+        limit = time.monotonic() + self.o.minutes * 60
+        for number, (begin, moment) in enumerate(self.moments(entries)):
+            found = self.one(number, player, begin, moment, clients, folder, target)
+            results.append(found)
+            tally[found["result"]] += 1
+            words[found.get("log", "")[28:110]] += 1
+            if found["result"] != "ok":
+                print("!!", json.dumps(found)[:1100], flush=True)
+            elif number % 25 == 0:
+                print(json.dumps(found)[:500], flush=True)
+            if tally["refuses to start"] + tally["wrong rows"] >= self.o.enough or time.monotonic() > limit:
+                print(f"stopped after {number + 1} cuts", flush=True)
+                break
+        for path in (recording.base, recording.log, target):
+            path.unlink(missing_ok=True)
+        (self.work / "result.json").write_text(json.dumps(results, indent=1))
+        print("first warning after a start:", dict(words.most_common(8)))
+        print("RESULT:", dict(tally), f"seed {self.o.seed}", flush=True)
+        bad = tally["refuses to start"] + tally["wrong rows"]
+        if self.o.must_find:
+            print("found, as it must" if bad else "NOT AS EXPECTED: nothing found")
+            return 0 if bad else 1
+        return 1 if bad or not tally["ok"] else 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--dir", default="out")
+    parser.add_argument("--cuts", type=int, default=150)
+    parser.add_argument("--seconds", type=int, default=40, help="how long the server is recorded")
+    parser.add_argument("--parts", type=int, default=3, help="the server is killed and started again between them")
+    parser.add_argument("--minutes", type=int, default=60, help="no new cut after that")
+    parser.add_argument("--log-gb", type=int, default=40, help="size of the sparse file for the recording")
+    parser.add_argument("--enough", type=int, default=12, help="stop after so many bad cuts")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("--no-floor", action="store_true", help="for a server that confirms before the flush")
+    parser.add_argument("--must-find", action="store_true")
+    options = parser.parse_args()
+    options.seed = options.seed if options.seed is not None else random.randrange(1 << 30)
+    sys.exit(Main(options).run())

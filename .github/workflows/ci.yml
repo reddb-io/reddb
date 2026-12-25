@@ -87,6 +87,10 @@ jobs:
             probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
+            cuts*|control-cuts*)     # one recording, many power cuts
+              sudo modprobe dm-log-writes || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-log-writes; }
+              case "$CASE" in control-*) more=(--must-find) ;; *) more=() ;; esac
+              exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
             flush-*)
               gcc -shared -fPIC -O1 -Wall -o flush-kill.so scripts/flush-kill.c
               exec python3 -u scripts/check-flush-at-start.py --binary bin/red --preload "$PWD/flush-kill.so" --case "${CASE#flush-}" --dir out ;;
@@ -102,7 +106,7 @@ jobs:
           python3 -u scripts/check-crash-safety.py "${options[@]}"
       - name: Pack what a problem left
         if: ${{ !cancelled() }}
-        run: tar -C out --exclude=disk.img --exclude=disk -czf out.tgz . && ls -l out.tgz
+        run: tar -C out --exclude='*.img' --exclude=disk -czf out.tgz . && ls -l out.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
