@@ -54,7 +54,8 @@ pub const LOGICAL_WAL_V3_HEADER_LEN: u64 = 4 + 1 + 8 + 8 + 8 + 8 + 4;
 pub const LOGICAL_WAL_CRC_LEN: u64 = 4;
 pub const LOGICAL_WAL_SEEK_INDEX_INTERVAL: u64 = 64;
 
-const MAX_PLAUSIBLE_PAYLOAD: usize = 256 * 1024 * 1024;
+/// Above this, a length is compared with the file before memory is reserved.
+const RESERVED_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalWalEntry {
@@ -414,10 +415,16 @@ fn read_u32(file: &mut File, field: &'static str, record_start: u64) -> Result<u
 }
 
 fn read_payload(file: &mut File, payload_len: usize, record_start: u64) -> Result<Vec<u8>, String> {
-    if payload_len > MAX_PLAUSIBLE_PAYLOAD {
-        return Err(format!(
-            "implausible payload_len {payload_len} at offset {record_start}"
-        ));
+    if payload_len > RESERVED_PAYLOAD_BYTES {
+        let left = file
+            .metadata()
+            .and_then(|file_now| Ok(file_now.len().saturating_sub(file.stream_position()?)))
+            .map_err(|err| format!("read payload at offset {record_start}: {err}"))?;
+        if payload_len as u64 > left {
+            return Err(format!(
+                "implausible payload_len {payload_len} at offset {record_start}: {left} bytes follow"
+            ));
+        }
     }
     let mut payload = vec![0u8; payload_len];
     file.read_exact(&mut payload).map_err(|err| {
@@ -693,7 +700,7 @@ mod tests {
         implausible.extend_from_slice(&0u64.to_le_bytes());
         implausible.extend_from_slice(&2u64.to_le_bytes());
         implausible.extend_from_slice(&3u64.to_le_bytes());
-        implausible.extend_from_slice(&(MAX_PLAUSIBLE_PAYLOAD as u32 + 1).to_le_bytes());
+        implausible.extend_from_slice(&(RESERVED_PAYLOAD_BYTES as u32 + 1).to_le_bytes());
         std::fs::write(&path, implausible).unwrap();
         let entries = read_and_repair_logical_wal_entries(&path).unwrap();
         assert_eq!(entries.len(), 1);

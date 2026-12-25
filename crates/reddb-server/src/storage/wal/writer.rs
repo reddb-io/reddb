@@ -1,6 +1,6 @@
-use super::record::WalRecord;
+use super::record::{WalRecord, WAL_DEFAULT_TERM};
 use reddb_file::{OpenMode, StdVfs, Vfs, VfsFile};
-use std::io::{self, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -155,6 +155,41 @@ impl<F: VfsFile> Drop for VfsBufWriter<F> {
     }
 }
 
+struct RawReader<'a, F: VfsFile>(&'a mut F);
+
+impl<F: VfsFile> Read for RawReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<F: VfsFile> Seek for RawReader<'_, F> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+/// What the opening of a V4 log found in it.
+struct ScannedLog {
+    /// Behind the last record.
+    records_end: u64,
+    /// Behind everything that could be read: marks can follow the last record.
+    end: u64,
+    last_wave_start: Option<u64>,
+    /// The log ends in a write that never finished. Recovery decides whether
+    /// it can be cut, see [`WalWriter::truncate_incomplete_tail`].
+    incomplete_tail: bool,
+    /// The last write is not complete, and only zeros stand in its place.
+    dropped_end: bool,
+}
+
+pub(crate) fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot write to the log {}: {error}", log.display()),
+    )
+}
+
 /// Whether a `fallocate` failure means "this filesystem can't preallocate"
 /// (tmpfs, overlayfs, many network filesystems) rather than a real I/O error.
 /// Those are soft failures that flip the feature off; anything else is left to
@@ -235,6 +270,8 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     prealloc_metadata_dirty: bool,
     /// True when this WAL uses V4 preallocated fixed-VDL zero-tailed storage.
     preallocated_v4: bool,
+    /// The header of the V4 log says that its first write begins with a mark.
+    header_marked: bool,
     /// Physical byte length already zero-filled and `sync_all()`'d on disk
     /// (so writes with `end <= synced_vdl_len` never extend EOF or NTFS VDL).
     synced_vdl_len: u64,
@@ -316,66 +353,44 @@ impl<V: Vfs> WalWriter<V> {
         Ok(())
     }
 
-    /// Scan an existing V4 WAL file through `raw` to locate its exact logical
-    /// append frontier (stopping at the first `0x00` tail sentinel or at an
-    /// incomplete torn tail frame).
-    fn scan_v4_logical_end(raw: &mut V::File, file_len: u64) -> io::Result<u64> {
-        struct RawReader<'a, F: VfsFile> {
-            file: &'a mut F,
-            count: u64,
-        }
-        impl<F: VfsFile> io::Read for RawReader<'_, F> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = self.file.read(buf)?;
-                self.count += n as u64;
-                Ok(n)
+    /// Read an existing V4 log through `raw` to find where it goes on: behind
+    /// its last mark or record, or in front of a write that never finished.
+    fn scan_v4(raw: &mut V::File, header: reddb_file::WalFileHeader) -> io::Result<ScannedLog> {
+        raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
+        let reader = io::BufReader::with_capacity(WAL_BUFFER_BYTES, RawReader(raw));
+        let mut frames = reddb_file::WalFrames::new(reader, header, WAL_DEFAULT_TERM);
+        let incomplete_tail = loop {
+            match frames.next() {
+                Some(Ok(_)) => {}
+                None => break false,
+                Some(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => break true,
+                Some(Err(error)) => return Err(error),
             }
-        }
+        };
+        Ok(ScannedLog {
+            records_end: frames.records_end(),
+            end: frames.position(),
+            last_wave_start: frames.last_wave_start(),
+            incomplete_tail,
+            dropped_end: !incomplete_tail && frames.last_wave_is_shorter(),
+        })
+    }
 
-        let mut position = reddb_file::WAL_FILE_HEADER_BYTES as u64;
-        raw.seek(SeekFrom::Start(position))?;
-        while position < file_len {
-            let mut reader = RawReader {
-                file: raw,
-                count: 0,
-            };
-            match WalRecord::read_with_format_version(&mut reader, reddb_file::WAL_FILE_VERSION_V4)
-            {
-                Ok(Some(_)) => {
-                    position += reader.count;
-                }
-                Ok(None) => {
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                    // Check whether this is a torn tail into zeroed space; if
-                    // so stop at `position` so recovery can truncate_incomplete_tail.
-                    raw.seek(SeekFrom::Start(position))?;
-                    let rem_len = usize::try_from(file_len.saturating_sub(position))
-                        .map_err(|_| io::Error::other("WAL tail exceeds addressable memory"))?;
-                    let mut tail = vec![0u8; rem_len];
-                    raw.read_exact(&mut tail)?;
-                    if let Some(last_nz) = tail.iter().rposition(|&b| b != 0) {
-                        let mut trimmed = io::Cursor::new(&tail[..=last_nz]);
-                        if matches!(
-                            WalRecord::read_with_format_version(
-                                &mut trimmed,
-                                reddb_file::WAL_FILE_VERSION,
-                            ),
-                            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
-                        ) {
-                            break;
-                        }
-                    }
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            }
+    /// Write `[start, end)` again with the same bytes. After a failed flush the
+    /// system can forget that it still holds data the disk never got, and the
+    /// next flush then succeeds without it.
+    fn write_again(raw: &mut V::File, start: u64, end: u64) -> io::Result<()> {
+        let mut part = vec![0u8; (end - start).min(1024 * 1024) as usize];
+        let mut at = start;
+        while at < end {
+            let length = (end - at).min(part.len() as u64) as usize;
+            raw.seek(SeekFrom::Start(at))?;
+            raw.read_exact(&mut part[..length])?;
+            raw.seek(SeekFrom::Start(at))?;
+            raw.write_all(&part[..length])?;
+            at += length as u64;
         }
-        Ok(position)
+        Ok(())
     }
 
     fn open_impl(
@@ -398,7 +413,14 @@ impl<V: Vfs> WalWriter<V> {
             OpenMode::create_keep()
         };
         let mut raw = vfs.open(path, mode)?;
-        let existing_len = raw.file_len()?;
+        let mut existing_len = raw.file_len()?;
+        let header = reddb_file::read_wal_file_header(&mut RawReader(&mut raw))?;
+        if header.is_none() && existing_len > 0 {
+            // A power cut while the log was made or emptied: nothing is in it.
+            raw.set_len(0)?;
+            existing_len = 0;
+        }
+        raw.seek(SeekFrom::Start(0))?;
         let nocow_applied =
             if existing_len == 0 && fs_profile.kind == reddb_file::FsKind::Btrfs && prefer_v4 {
                 raw.try_disable_cow()
@@ -419,45 +441,55 @@ impl<V: Vfs> WalWriter<V> {
             raw = vfs.open(path, OpenMode::create_keep())?;
         }
 
-        let (current_lsn, preallocated_v4, synced_vdl_len) = if existing_len == 0 {
-            if prefer_v4 {
-                raw.write_all(&reddb_file::encode_wal_file_header_v4())?;
-                let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
-                Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
-                if !fs_profile.is_volatile {
-                    raw.sync_all()?;
-                }
-                raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
-                (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
-            } else {
-                raw.write_all(&reddb_file::encode_wal_file_header())?;
-                if !fs_profile.is_volatile {
-                    raw.sync_all()?;
-                }
-                (
-                    reddb_file::WAL_FILE_HEADER_BYTES as u64,
-                    false,
-                    reddb_file::WAL_FILE_HEADER_BYTES as u64,
-                )
-            }
-        } else if existing_len >= reddb_file::WAL_FILE_HEADER_BYTES as u64 {
-            let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-            raw.seek(SeekFrom::Start(0))?;
-            raw.read_exact(&mut header)?;
-            let decoded = reddb_file::decode_wal_file_header(&header)?;
+        let mut header_marked = false;
+        let mut scanned = None;
+        let (current_lsn, preallocated_v4, synced_vdl_len) = if let Some(decoded) = header {
             if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
                 // Reopening after a small or interrupted checkpoint must not need
                 // free space: growth waits until an append actually needs it.
-                let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
+                header_marked = decoded.marked;
+                let found = Self::scan_v4(&mut raw, decoded)?;
+                if let Some(start) = found.last_wave_start.filter(|_| !fs_profile.is_volatile) {
+                    Self::write_again(&mut raw, start, found.end)
+                        .map_err(|error| refused_at_a_start(path, &error))?;
+                }
+                let logical_end = if found.incomplete_tail {
+                    found.records_end
+                } else {
+                    found.end
+                };
                 raw.seek(SeekFrom::Start(logical_end))?;
+                scanned = Some(found);
                 (logical_end, true, existing_len)
             } else {
                 let end = raw.seek(SeekFrom::End(0))?;
                 (end, false, end)
             }
+        } else if prefer_v4 {
+            header_marked = true;
+            raw.write_all(&reddb_file::encode_marked_wal_file_header())?;
+            // Before the zeros: the disk could get only those in a power cut,
+            // and zeros in place of the header are damage.
+            if !fs_profile.is_volatile {
+                raw.sync_all()?;
+            }
+            let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
+            Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
+            if !fs_profile.is_volatile {
+                raw.sync_all()?;
+            }
+            raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
+            (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
         } else {
-            let end = raw.seek(SeekFrom::End(0))?;
-            (end, false, end)
+            raw.write_all(&reddb_file::encode_wal_file_header())?;
+            if !fs_profile.is_volatile {
+                raw.sync_all()?;
+            }
+            (
+                reddb_file::WAL_FILE_HEADER_BYTES as u64,
+                false,
+                reddb_file::WAL_FILE_HEADER_BYTES as u64,
+            )
         };
 
         // A process killed between a write and its flush leaves records that only
@@ -465,7 +497,8 @@ impl<V: Vfs> WalWriter<V> {
         // them, but a write-through append flushes only its own range: a power cut
         // would then leave a hole in front of records that were confirmed.
         if existing_len > 0 && !fs_profile.is_volatile {
-            raw.sync_all()?;
+            raw.sync_all()
+                .map_err(|error| refused_at_a_start(path, &error))?;
         }
 
         let sync_handle = Arc::new(raw.try_clone()?);
@@ -501,6 +534,7 @@ impl<V: Vfs> WalWriter<V> {
             prealloc_supported: !preallocated_v4 && fs_profile.supports_fallocate,
             prealloc_metadata_dirty: false,
             preallocated_v4,
+            header_marked,
             synced_vdl_len,
             fs_profile,
             vfs,
@@ -515,7 +549,77 @@ impl<V: Vfs> WalWriter<V> {
         if !preallocated_v4 {
             writer.ensure_preallocated()?;
         }
+        if let Some(found) = scanned.filter(|found| !found.incomplete_tail) {
+            writer
+                .close_scanned_log(&found)
+                .map_err(|error| refused_at_a_start(path, &error))?;
+        }
         Ok(writer)
+    }
+
+    /// Make the next write to an existing log one whose loss can be told from
+    /// damage: behind a mark, or as the first one of a marked log.
+    fn close_scanned_log(&mut self, found: &ScannedLog) -> io::Result<()> {
+        let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        if found.dropped_end {
+            tracing::warn!(
+                path = %self.path.display(),
+                byte = found.records_end,
+                "the last write to the log never finished; its end is dropped"
+            );
+        }
+        if found.records_end > header_len {
+            // It must not need free space: a start has to work on a full disk.
+            // Behind a dropped end there is no other way: the next write would
+            // be judged by the mark of the write that was cut.
+            return self.mark_end(found.dropped_end);
+        }
+        if found.end > header_len {
+            // Nothing but marks: an empty log.
+            return self.truncate();
+        }
+        if !self.header_marked {
+            let mut result = self.write_marked_header();
+            if result.is_ok() && !self.fs_profile.is_volatile {
+                result = self.file.get_ref().sync_all();
+            }
+            self.file.record_write_result(result)?;
+        }
+        Ok(())
+    }
+
+    /// Only an empty log can get this header. The caller flushes it.
+    fn write_marked_header(&mut self) -> io::Result<()> {
+        let raw = self.file.get_mut();
+        raw.seek(SeekFrom::Start(0))?;
+        raw.write_all(&reddb_file::encode_marked_wal_file_header())?;
+        raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
+        self.header_marked = true;
+        Ok(())
+    }
+
+    /// Write and flush a mark of its own behind the last record of a V4 log.
+    /// Without it the next write is judged by the mark of an earlier write
+    /// that was cut, or by none. An empty log gets none. If the reserve is
+    /// full and must not grow, the log stays as it is.
+    pub(crate) fn mark_end(&mut self, grow: bool) -> io::Result<()> {
+        let start = self.current_lsn;
+        let end = start + reddb_file::WAL_WAVE_MARK_BYTES as u64;
+        if !self.preallocated_v4
+            || start <= reddb_file::WAL_FILE_HEADER_BYTES as u64
+            || (!grow && end > self.synced_vdl_len)
+        {
+            return Ok(());
+        }
+        let mut mark = [0u8; reddb_file::WAL_WAVE_MARK_BYTES];
+        reddb_file::complete_wal_wave_mark(&mut mark, start)?;
+        self.append_bytes_and_sync(&mark)?;
+        Ok(())
+    }
+
+    /// Whether every write to this log has to begin with a mark.
+    pub(crate) fn takes_marks(&self) -> bool {
+        self.preallocated_v4
     }
 
     /// Return the probed filesystem profile for this WAL file.
@@ -837,12 +941,21 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Callers have flushed and authorized removal of everything after `valid_lsn`.
     /// Persist the cut before restoring the zero reserve. Zeroing in place can
-    /// leave a durable sentinel followed by old records if interrupted.
+    /// leave a durable sentinel followed by old records if interrupted. A cut
+    /// inside of a block can do the same: the disk can get the zeroed rest of
+    /// the block before the new length. Behind `valid_lsn` that only hits a
+    /// write that never finished, but an empty log is cut to nothing instead,
+    /// and gets a new header.
     fn truncate_v4_to(&mut self, valid_lsn: u64, target: u64) -> io::Result<()> {
+        let empty = valid_lsn == reddb_file::WAL_FILE_HEADER_BYTES as u64;
         let result = self
             .file
             .get_ref()
-            .set_len(valid_lsn)
+            .set_len(if empty { 0 } else { valid_lsn })
+            .and_then(|_| match empty {
+                true => self.write_marked_header(),
+                false => Ok(()),
+            })
             .and_then(|_| self.file.get_ref().sync_all())
             .and_then(|_| self.extend_v4(valid_lsn, target, valid_lsn));
         // After a failed cut or extension the old append position is unsafe.
@@ -855,7 +968,8 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Drop an ordinary record that recovery proved was interrupted at EOF.
     /// The caller must validate ownership state before invoking this method.
-    pub(crate) fn truncate_incomplete_tail(&mut self, valid_lsn: u64) -> io::Result<()> {
+    #[doc(hidden)]
+    pub fn truncate_incomplete_tail(&mut self, valid_lsn: u64) -> io::Result<()> {
         if valid_lsn < reddb_file::WAL_FILE_HEADER_BYTES as u64 || valid_lsn > self.current_lsn {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1847,7 +1961,7 @@ mod tests {
             assert_eq!(writer.current_lsn(), 8);
             assert_eq!(WalReader::open(&path).expect("reader").iter().count(), 0);
             let raw = std::fs::read(&path).expect("read truncated v4");
-            assert_eq!(&raw[..8], &reddb_file::encode_wal_file_header_v4());
+            assert_eq!(&raw[..8], &reddb_file::encode_marked_wal_file_header());
             assert!(
                 raw[8..].iter().all(|&b| b == 0),
                 "truncate must zero every byte past header"
@@ -1863,6 +1977,57 @@ mod tests {
             .map(|r| r.expect("post-truncate record").1)
             .collect();
         assert_eq!(after_trunc, vec![WalRecord::Begin { tx_id: 42 }]);
+    }
+
+    /// Behind the log stand zeros, so a damaged length finds enough bytes, and
+    /// without the zeros it looks like a write that a crash cut off.
+    #[test]
+    fn v4_damaged_length_with_commits_behind_it_is_no_torn_tail() {
+        use super::super::reader::WalReader;
+        let (_guard, path) = temp_wal("v4_damaged_length");
+        let action = reddb_file::encode_store_wal_action_frame(
+            &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
+                collection: "t".into(),
+                record: vec![7; 100],
+            },
+        )
+        .expect("encode");
+        let mut second = 0;
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("open v4");
+            for tx_id in 1..=5u64 {
+                if tx_id == 2 {
+                    second = writer.current_lsn();
+                }
+                let actions = vec![action.clone()];
+                writer
+                    .append(&WalRecord::TxCommitBatch { tx_id, actions })
+                    .expect("append");
+            }
+            writer.sync().expect("sync");
+        }
+        let log = std::fs::read(&path).expect("read log");
+        // Type, term, ownership, transaction and count stand before it.
+        let length_at = second as usize + 1 + 8 + 8 + 8 + 4;
+        let right = action.len() as u32;
+        assert_eq!(log[length_at..length_at + 4], right.to_le_bytes());
+        for length in [right + 1, 2_000, log.len() as u32 / 2, 300 << 20, u32::MAX] {
+            let mut damaged = log.clone();
+            damaged[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
+            std::fs::write(&path, &damaged).expect("write damaged log");
+            let mut records = WalReader::open(&path).expect("reader").iter();
+            assert!(records.next().expect("first commit").is_ok());
+            let error = records.next().expect("second commit").unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{length}: {error}"
+            );
+            assert!(
+                error.to_string().contains(&format!("at byte {second}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -484,6 +484,8 @@ pub(crate) struct WalAppendQueue {
     /// the `wal_buffers` pool). Cache-line padded so readers sampling memory
     /// accounting never contend or false-share with enqueuers.
     queued_bytes: CachePaddedAtomicU64,
+    /// Every wave begins with a mark, see `reddb_file::wal_waves`.
+    marks: bool,
 }
 
 struct DrainedWalWave {
@@ -506,18 +508,45 @@ impl DrainedWalWave {
 
 struct WalQueueState {
     next_lsn: u64,
+    /// Bytes of all marks since the log was opened.
+    mark_bytes: u64,
+    /// Empty, or a wave with the space for its mark in front.
     staging_buf: Vec<u8>,
     batch_count: usize,
     min_tx_id: u64,
     max_tx_id: u64,
 }
 
+impl WalQueueState {
+    /// Leave space for the mark if the next record is the first of its wave.
+    fn begin_wave(&mut self, marks: bool) -> u64 {
+        if !marks || !self.staging_buf.is_empty() {
+            return 0;
+        }
+        self.staging_buf.resize(reddb_file::WAL_WAVE_MARK_BYTES, 0);
+        let length = reddb_file::WAL_WAVE_MARK_BYTES as u64;
+        self.next_lsn += length;
+        self.mark_bytes += length;
+        length
+    }
+
+    /// Take back a record that could not be encoded, and the space for the
+    /// mark if it was the first of its wave.
+    fn undo_record(&mut self, before_len: usize, mark_len: u64) {
+        self.staging_buf.truncate(before_len - mark_len as usize);
+        self.next_lsn -= mark_len;
+        self.mark_bytes -= mark_len;
+    }
+}
+
 impl WalAppendQueue {
-    fn new(initial_lsn: u64) -> Self {
+    fn new(initial_lsn: u64, marks: bool) -> Self {
         Self {
+            marks,
             epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
+                mark_bytes: 0,
                 staging_buf: Vec::with_capacity(PING_PONG_INITIAL_CAPACITY),
                 batch_count: 0,
                 min_tx_id: 0,
@@ -535,6 +564,7 @@ impl WalAppendQueue {
     fn enqueue_bytes(&self, bytes: &[u8], tx_id: u64) -> u64 {
         let len = bytes.len() as u64;
         let mut state = self.pending.lock();
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         state.next_lsn = start_lsn + len;
         state.staging_buf.extend_from_slice(bytes);
@@ -546,7 +576,8 @@ impl WalAppendQueue {
             state.max_tx_id = state.max_tx_id.max(tx_id);
         }
         drop(state);
-        self.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + len, Ordering::Relaxed);
         start_lsn + len
     }
 
@@ -566,6 +597,7 @@ impl WalAppendQueue {
         use super::checkpoint_wal::CheckpointWalBatch;
         let mut state = self.pending.lock();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
         // Frame directly into the contiguous ping-pong staging buffer even when
@@ -579,7 +611,7 @@ impl WalAppendQueue {
             crate::storage::wal::record::WAL_DEFAULT_TERM,
             &mut state.staging_buf,
         ) {
-            state.staging_buf.truncate(before_len);
+            state.undo_record(before_len, mark_len);
             return Err(err);
         }
         let frame_len = (state.staging_buf.len() - before_len) as u64;
@@ -591,7 +623,8 @@ impl WalAppendQueue {
         }
         state.max_tx_id = state.max_tx_id.max(tx_id);
         drop(state);
-        self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
         let mut references = if retain {
             CheckpointWalBatch::from_encoded_actions(
                 frame_len as usize,
@@ -620,6 +653,7 @@ impl WalAppendQueue {
         use super::checkpoint_wal::CheckpointWalBatch;
         let mut state = self.pending.lock();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
         let primary_offset = match reddb_file::encode_preframed_tx_commit_batch_into(
@@ -631,7 +665,7 @@ impl WalAppendQueue {
         ) {
             Ok(offset) => offset,
             Err(err) => {
-                state.staging_buf.truncate(before_len);
+                state.undo_record(before_len, mark_len);
                 return Err(err);
             }
         };
@@ -644,7 +678,8 @@ impl WalAppendQueue {
         }
         state.max_tx_id = state.max_tx_id.max(tx_id);
         drop(state);
-        self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
         let references = if retain {
             let action_offset_in_wal =
                 start_lsn
@@ -704,6 +739,10 @@ impl WalAppendQueue {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 Some(queued.saturating_sub(drained_len))
             });
+        if self.marks {
+            reddb_file::complete_wal_wave_mark(&mut swap_buf, start_lsn)
+                .expect("an empty commit can always be encoded");
+        }
         DrainedWalWave {
             start_lsn,
             bytes: swap_buf,
@@ -829,6 +868,8 @@ pub(super) struct CheckpointWalBoundary {
     lane_count: usize,
     lane_ends: [u64; reddb_file::MAX_WAL_LANES],
     ownership_bytes: u64,
+    /// Bytes of the marks of lane 0 up to its end.
+    mark_bytes: u64,
 }
 
 impl CheckpointWalBoundary {
@@ -1079,8 +1120,8 @@ impl StoreCommitCoordinator {
         let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
+        let queue = Arc::new(WalAppendQueue::new(initial_current_lsn, wal.takes_marks()));
         let wal = Arc::new(WalMutex::new(wal));
-        let queue = Arc::new(WalAppendQueue::new(initial_current_lsn));
         let state = Arc::new((
             CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
             CommitStateCondvar::new(),
@@ -1599,7 +1640,7 @@ impl StoreCommitCoordinator {
             let mut cursor = LaneTailCursor {
                 lane: lane.lane_id as u8,
                 durable_lsn,
-                iter: reader.iter(),
+                iter: reader.iter_until(durable_lsn),
                 peeked: None,
             };
             cursor.advance(after_tx_id, watermark)?;
@@ -2417,10 +2458,21 @@ impl StoreCommitCoordinator {
         if lane_id == 0 {
             self.wal_generation.fetch_add(1, Ordering::AcqRel);
         }
-        wal.truncate_incomplete_tail(valid_lsn)?;
+        let refused = |error: io::Error| {
+            crate::storage::wal::writer::refused_at_a_start(&lane.wal_path, &error)
+        };
+        wal.truncate_incomplete_tail(valid_lsn).map_err(refused)?;
+        tracing::warn!(
+            path = %lane.wal_path.display(),
+            byte = valid_lsn,
+            "the last write to the log never finished; the log was cut in front of it"
+        );
+        // The next write must not be judged by the mark of the one that was cut.
+        wal.mark_end(true).map_err(refused)?;
         let durable = wal.durable_lsn();
+        let current = wal.current_lsn();
         drop(wal);
-        lane.queue.reset(valid_lsn);
+        lane.queue.reset(current);
 
         let (state_lock, cond) = &*lane.state;
         let mut state = state_lock.lock();
@@ -2456,14 +2508,20 @@ impl StoreCommitCoordinator {
             _epochs.push(lane.queue.epoch.write());
         }
         let mut lane_ends = [0u64; reddb_file::MAX_WAL_LANES];
+        let mut mark_bytes = 0;
         for (idx, lane) in self.lanes.iter().enumerate() {
-            lane_ends[idx] = lane.queue.pending.lock().next_lsn;
+            let state = lane.queue.pending.lock();
+            lane_ends[idx] = state.next_lsn;
+            if idx == 0 {
+                mark_bytes = state.mark_bytes;
+            }
         }
         CheckpointWalBoundary {
             generation: self.wal_generation.load(Ordering::Acquire),
             lane_count: self.lanes.len(),
             lane_ends,
             ownership_bytes: self.ownership_bytes.load(Ordering::Relaxed),
+            mark_bytes,
         }
     }
 
@@ -2565,11 +2623,14 @@ impl StoreCommitCoordinator {
         let retain_runtime =
             !runtime_snapshots_durable && self.runtime_wal_state.load(Ordering::Acquire) == 2;
         // Only completed ownership records can be discarded past the boundary.
-        // They were validated above. Every other frame belongs to a later write.
+        // They were validated above. Every other frame belongs to a later write,
+        // apart from the marks of the waves.
+        let marks = primary.queue.pending.lock().mark_bytes - boundary.mark_bytes;
         let ownership_end = self
             .ownership_bytes
             .load(Ordering::Relaxed)
             .checked_sub(boundary.ownership_bytes)
+            .and_then(|bytes| bytes.checked_add(marks))
             .and_then(|bytes| boundary.primary_end().checked_add(bytes));
         let mut any_rewrite = retain_runtime || ownership_end != Some(wal.current_lsn());
         if any_rewrite {
@@ -2724,6 +2785,8 @@ impl StoreCommitCoordinator {
                 }
             }
             drop(source);
+            // The marks that were copied do not count at another place.
+            retained.mark_end(true)?;
             retained.sync()?;
             retained.rename_to(lane_path)?;
             *wal = retained;
@@ -2776,8 +2839,6 @@ impl StoreCommitCoordinator {
                 drop(temp_file);
                 WalWriter::open(&temporary)?
             };
-            let mut previous = None;
-            let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
             let mut copy_frame = |start: u64, end: u64| -> io::Result<()> {
                 source.seek(SeekFrom::Start(start))?;
@@ -2793,11 +2854,10 @@ impl StoreCommitCoordinator {
                 }
                 Ok(())
             };
-            for item in WalReader::open(&self.wal_path)?.iter() {
+            // This leaves the marks out: they do not count at another place.
+            let mut records = WalReader::open(&self.wal_path)?.iter();
+            while let Some(item) = records.next() {
                 let (offset, record) = item?;
-                if let Some((start, true)) = previous.take() {
-                    copy_frame(start, offset)?;
-                }
                 let runtime = matches!(
                     record,
                     WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
@@ -2809,12 +2869,12 @@ impl StoreCommitCoordinator {
                             WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
                         ));
                 has_runtime |= runtime && keep;
-                previous = Some((offset, keep));
-            }
-            if let Some((start, true)) = previous {
-                copy_frame(start, end)?;
+                if keep {
+                    copy_frame(offset, records.next_record_lsn())?;
+                }
             }
             drop(source);
+            retained.mark_end(true)?;
             retained.sync()?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
@@ -6919,7 +6979,7 @@ mod tests {
                 let after_bytes = std::fs::read(&path).unwrap();
                 assert!(
                     after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
-                        == reddb_file::encode_wal_file_header_v4()
+                        == reddb_file::encode_marked_wal_file_header()
                         && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
                             .iter()
                             .all(|&b| b == 0)
@@ -7742,7 +7802,12 @@ mod tests {
                 reopened.truncate().is_err(),
                 "reopen must rediscover ownership records"
             );
-            assert_eq!(std::fs::read(&path).expect("preserved WAL"), before);
+            use crate::storage::wal::reader::log_up_to_its_last_record;
+            let after = std::fs::read(&path).expect("preserved WAL");
+            assert_eq!(
+                log_up_to_its_last_record(&after),
+                log_up_to_its_last_record(&before)
+            );
         }
     }
 

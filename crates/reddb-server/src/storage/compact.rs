@@ -550,9 +550,9 @@ fn wal_has_records(path: &Path) -> Result<bool> {
     if file_len <= f::WAL_FILE_HEADER_BYTES as u64 {
         return Ok(false);
     }
-    let mut header = [0u8; f::WAL_FILE_HEADER_BYTES];
-    file.read_exact(&mut header)?;
-    let decoded = f::decode_wal_file_header(&header)?;
+    let Some(decoded) = f::read_wal_file_header(&mut file)? else {
+        return Ok(false);
+    };
     wal_file_has_pending_records_after_header(&mut file, file_len, decoded.version)
 }
 

@@ -486,9 +486,10 @@ mod tests {
                         "{fault}: {}",
                         String::from_utf8_lossy(&output.stderr)
                     );
-                    assert_eq!(
-                        std::fs::read(&wal_path).expect("retained undo WAL"),
-                        wal,
+                    use crate::storage::wal::reader::log_up_to_its_last_record;
+                    let retained = std::fs::read(&wal_path).expect("retained undo WAL");
+                    assert!(
+                        log_up_to_its_last_record(&retained) == log_up_to_its_last_record(&wal),
                         "failed undo must not consume its before-images"
                     );
                 }
