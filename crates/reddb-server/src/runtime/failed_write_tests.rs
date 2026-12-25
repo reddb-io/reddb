@@ -249,6 +249,12 @@ fn a_point_in_time_takes_only_a_number() {
     let run = |sql: &str| runtime.execute_query(sql);
     run("CREATE TIMESERIES t").expect("series");
     run("CREATE TABLE f (value FLOAT)").expect("table");
+    // A time series refuses DELETE.
+    let empty = || {
+        run("DROP TIMESERIES t").expect("drop");
+        run("CREATE TIMESERIES t").expect("series");
+        run("DELETE FROM f").expect("empty");
+    };
     let stored = |table: &str| {
         let rows = run(&format!("SELECT value FROM {table}")).expect("rows");
         let rows = rows.result.records;
@@ -274,9 +280,7 @@ fn a_point_in_time_takes_only_a_number() {
         "[1, 2]",
         "{a: 1}",
     ] {
-        for table in ["t", "f"] {
-            run(&format!("DELETE FROM {table}")).expect("empty");
-        }
+        empty();
         let point = format!("INSERT INTO t (metric, value) VALUES ('load', {value})");
         let row = format!("INSERT INTO f (value) VALUES ({value})");
         let (point, row) = (run(&point).map(|_| ()), run(&row).map(|_| ()));
@@ -288,7 +292,7 @@ fn a_point_in_time_takes_only_a_number() {
         }
     }
     // NULL is no number either. Only a point that names no value counts as 1.
-    run("DELETE FROM t").expect("empty");
+    empty();
     let error = run("INSERT INTO t (metric, value) VALUES ('load', NULL)").map(|_| ());
     let error = error.expect_err("NULL").to_string();
     assert!(error.contains("metric 'load'"), "{error}");
