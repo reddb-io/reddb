@@ -1344,6 +1344,67 @@ impl<'a> KvAtomicOps<'a> {
         Ok((true, current))
     }
 
+    /// Replace the value of `key` by what `change` makes of it, while no other
+    /// writer of the key runs. All else that the key has stays: its tags and
+    /// the end of its lifetime. `None` if there is no such key. An error of
+    /// `change` leaves the key as it is.
+    pub(crate) fn change<E>(
+        &self,
+        collection: &str,
+        key: &str,
+        change: impl FnOnce(&Value) -> Result<Value, E>,
+    ) -> RedDBResult<Option<Result<crate::storage::EntityId, E>>> {
+        let model = CollectionModel::KV;
+        reject_red_config_kv(collection)?;
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
+        let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
+        let _rmw_guard = rmw_lock.lock();
+        let _latest = self.read_latest()?;
+        let store = self.runtime.db().store();
+        let versioned = self.is_versioned_collection(model, collection)?;
+        let in_txn = self.runtime.current_xid().is_some();
+        let _publication = (versioned || in_txn).then(|| store.vault_publication_lock.lock());
+
+        let Some((value, id)) = self.runtime.get_kv(collection, key)? else {
+            return Ok(None);
+        };
+        let value = match change(&value) {
+            Ok(value) => value,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let tags = self.try_tags_for_key(collection, key)?;
+        let mut metadata = store
+            .try_get_metadata(collection, id, usize::MAX)?
+            .unwrap_or_default();
+        // A lifetime without its end counts from the start of the row, and the
+        // new row starts now.
+        let end = store.get(collection, id).and_then(|row| {
+            reddb_engine::storage::manager::metadata_expiry_deadline_ms(&row, &metadata)
+        });
+        if let Some(end) = end {
+            metadata.set("_expires_at", MetadataValue::Timestamp(end));
+        }
+        metadata.remove("_kv_tags");
+        let (_, id) = self.with_kv_txn_wal_capture(|| {
+            self.set_with_tags_and_metadata_unlocked(
+                model,
+                collection,
+                key,
+                value,
+                None,
+                &tags,
+                false,
+                metadata.fields.into_iter().collect(),
+            )
+        })?;
+        Ok(Some(Ok(id)))
+    }
+
     pub fn invalidate_tags(&self, collection: &str, tags: &[String]) -> RedDBResult<usize> {
         reject_red_config_kv(collection)?;
         self.runtime

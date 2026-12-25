@@ -355,7 +355,7 @@ KV patch (`/kvs/{key}`) requires the stored value to be a JSON object or array
 (or a `Value::Json` blob produced by `PUT /kvs/{key}` with an object/array
 `value`). Scalar KV values (integer, boolean, text, null) reject nested
 patches with a `KV_VALUE_NOT_JSON` error so Red UI can route to the
-replace-whole-value workflow.
+replace-whole-value workflow. The key keeps its tags and its lifetime.
 
 #### Structured error envelope
 
