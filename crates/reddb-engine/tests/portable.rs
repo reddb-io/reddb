@@ -351,108 +351,62 @@ fn unjournaled_trunk_rewrite_io_failures_preserve_remaining_ownership() {
     }
 }
 
-// B-982: one protected write takes a whole group, and a stop at any point of
-// it leaves every page either free or with the caller, never both.
+// B-1000: a held page is never free and never forgotten, whatever is published.
 #[test]
-fn free_pages_taken_as_a_group_never_become_free_again_after_a_crash() {
+fn held_pages_are_listed_until_their_owner_is_known() {
     use reddb_engine::storage::{
         page::PageType,
         pager::{NoWal, Pager, PagerConfig},
     };
-    let open = |file, create| {
-        Pager::open_owned(
-            file,
-            "free-group.rdb".into(),
-            PagerConfig::default(),
-            NoWal,
-            create,
-        )
-        .expect("open allocator fixture")
-    };
-    let seed = open(pager::MemoryFile::default(), true);
-    let ids: std::collections::HashSet<u32> = (0..32)
+    let config = PagerConfig::default();
+    let pager = Pager::open_owned(
+        pager::MemoryFile::default(),
+        "held.rdb".into(),
+        config,
+        NoWal,
+        true,
+    )
+    .expect("pager");
+    let new: Vec<u32> = (0..6)
         .map(|_| {
-            seed.allocate_page(PageType::BTreeLeaf)
-                .expect("seed page")
+            pager
+                .allocate_page(PageType::ColumnBlock)
+                .unwrap()
                 .page_id()
         })
         .collect();
-    seed.sync().expect("publish allocations");
-    seed.free_retired_pages(&ids.iter().copied().collect::<Vec<_>>())
-        .expect("free seed pages");
-    seed.sync().expect("publish free trunk");
-    let baseline = seed.page_count().expect("page count");
-    let image = seed
-        .with_file(|file| file.durable.borrow().clone())
-        .expect("durable seed");
-    let syncs = |group: Option<usize>| {
-        let pager = open(pager::MemoryFile::from_bytes(image.clone()), false);
-        pager
-            .with_file(|file| file.operations.borrow_mut().clear())
-            .expect("reset operations");
-        if let Some(wanted) = group {
-            let taken = pager.take_free_pages(wanted).expect("a group");
-            assert_eq!(taken.len(), wanted);
-        } else {
-            pager.allocate_page(PageType::BTreeLeaf).expect("one page");
-        }
-        pager
-            .with_file(|file| {
-                file.operations
-                    .borrow()
-                    .iter()
-                    .filter(|operation| **operation == pager::Operation::Sync)
-                    .count()
-            })
-            .expect("count syncs")
-    };
-    assert!(syncs(None) > 0);
-    assert_eq!(
-        syncs(Some(20)),
-        syncs(None),
-        "a group costs one page's syncs"
-    );
+    pager.hold_pages(&new).expect_err("not enabled");
+    pager.enable_deferred_reclamation().unwrap();
+    pager.hold_pages(&new[..5]).unwrap();
+    pager.hold_pages(&new[4..]).expect_err("held twice");
+    pager
+        .hold_pages(&[new[5], new[5]])
+        .expect_err("named twice");
+    pager.hold_pages(&[u32::MAX]).expect_err("outside the file");
+    let deferred = || pager.deferred_reclamation_pages().unwrap();
+    assert_eq!(deferred(), (new[..5].to_vec(), Vec::new()));
 
-    for wanted in [1, 20, 31, 32, 40] {
-        for fail_at in 1..=24 {
-            let attempt = open(pager::MemoryFile::from_bytes(image.clone()), false);
-            attempt
-                .with_file(|file| {
-                    file.operations.borrow_mut().clear();
-                    file.fail_at = Some(fail_at);
-                })
-                .expect("inject I/O failure");
-            let taken = attempt.take_free_pages(wanted).ok();
-            if let Some(taken) = &taken {
-                assert_eq!(taken.len(), wanted.min(ids.len()));
-                assert!(taken.iter().all(|id| ids.contains(id)));
-            }
-            let crash = attempt
-                .with_file(|file| file.durable.borrow().clone())
-                .expect("crash image");
-            let recovered = open(pager::MemoryFile::from_bytes(crash), false);
-            let mut reused = std::collections::HashSet::new();
-            loop {
-                let id = recovered
-                    .allocate_page(PageType::BTreeLeaf)
-                    .expect("recovery allocation")
-                    .page_id();
-                if id >= baseline {
-                    break;
-                }
-                assert!(ids.contains(&id), "unexpected free page {id}");
-                assert!(
-                    !taken.as_ref().is_some_and(|taken| taken.contains(&id)),
-                    "page {id} is free again, {wanted} wanted, failure at {fail_at}"
-                );
-                assert!(reused.insert(id), "page {id} was handed out twice");
-            }
-            assert!(
-                reused.len() >= ids.len() - wanted.min(ids.len()),
-                "lost pages that nobody took, {wanted} wanted, failure at {fail_at}"
-            );
-        }
-    }
+    // A catalog that lists them doesn't end the hold.
+    pager.complete_deferred_publication(&new[..5], &[]).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), new[..5]);
+    pager.name_pages(&new[..2]).unwrap();
+    pager.release_pages(&new[2..5]).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), Vec::<u32>::new());
+    assert_eq!(deferred(), (new[2..5].to_vec(), new[2..5].to_vec()));
+    // Nobody holds them any more, so this names nothing.
+    pager.name_pages(&new[2..5]).unwrap();
+    assert_eq!(deferred().0, new[2..5]);
+    pager
+        .complete_deferred_publication(&[], &new[2..5])
+        .unwrap();
+    assert_eq!(deferred(), (Vec::new(), Vec::new()));
+
+    let mut free = pager.reserve_free_pages(9).unwrap();
+    free.sort_unstable();
+    assert_eq!(free, new[2..5]);
+    // The next start asks the rows about everything that was listed.
+    pager.restore_deferred_reclamation(&free).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), free);
 }
 
 #[test]

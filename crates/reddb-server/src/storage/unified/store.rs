@@ -562,6 +562,8 @@ struct RetiredBTree {
 /// Key of the record with every collection declaration.
 pub(crate) const PHYSICAL_METADATA_KEY: &str = "physical";
 
+mod block_pages;
+pub(crate) use block_pages::{block_page_range, BlockPages};
 mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
