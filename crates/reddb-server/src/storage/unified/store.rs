@@ -490,6 +490,9 @@ pub struct UnifiedStore {
     /// A checkpoint writes its pages while writers run, see
     /// `persist_checkpoint_releasing`.
     late_pages: std::sync::atomic::AtomicBool,
+    /// Bytes at the start of the WAL that the checkpoint which writes its
+    /// pages while writers run will cut when it ends. Zero without one.
+    wal_cut_ahead: AtomicU64,
     /// True after a whole-database `VACUUM FULL` finishes with zero free pages
     /// and zero retired/deferred pages; cleared by any subsequent non-compact
     /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.

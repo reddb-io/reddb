@@ -280,6 +280,42 @@ fn statements_between_the_slices_of_a_checkpoint_see_what_was_committed() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// A load only adds rows. The checkpoint prepares them while the load goes on,
+/// for less than their slices cost.
+#[test]
+fn a_load_is_not_written_in_slices() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("slices.rdb");
+    let store = open(&path);
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_score ON scores (score)");
+    workload.insert(0..20_000);
+    store.checkpoint().expect("first checkpoint");
+    take_republished_collections();
+    let slices = || super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get());
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    workload.insert(20_000..24_000);
+    // Fewer than the checkpoint writes with the writers stopped.
+    workload.add(100..200, 100);
+    store.checkpoint().expect("checkpoint of a load");
+    assert_eq!(slices(), 0);
+    check(&store, &workload.rows, "after the load");
+    workload.insert(24_000..26_000);
+    workload.add(1_000..3_000, 100);
+    store.checkpoint().expect("checkpoint of changes");
+    assert!(slices() > 0);
+    check(&store, &workload.rows, "after the changes");
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    store.graceful_shutdown(false).expect("shutdown");
+    drop((store, workload.store.take()));
+    assert_file_is_clean(&path);
+    check(&open(&path), &workload.rows, "after a restart");
+}
+
 /// More rows change than one delta takes, half of them behind the slices.
 /// Nobody waits for the checkpoint: the rows behind it are the next delta.
 #[test]

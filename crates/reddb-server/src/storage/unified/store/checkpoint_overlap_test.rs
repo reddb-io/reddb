@@ -545,16 +545,30 @@ fn sparse_catalog_recovery(
 /// known after the cut has moved them.
 #[test]
 fn writers_go_on_while_a_checkpoint_writes_its_pages() {
-    writers_go_on(false);
+    writers_go_on(Meanwhile::Writes);
 }
 
 /// The next checkpoint waits for those pages without holding the writers.
 #[test]
 fn writers_go_on_while_the_next_checkpoint_waits() {
-    writers_go_on(true);
+    writers_go_on(Meanwhile::NextCheckpoint);
 }
 
-fn writers_go_on(next_waits: bool) {
+/// The WAL is cut last. As long as it is uncut, its length asked for one more
+/// checkpoint, taken by a statement that then held every other writer.
+#[test]
+fn a_long_log_asks_for_no_second_checkpoint_while_the_first_one_ends() {
+    writers_go_on(Meanwhile::LongLog);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Writes,
+    NextCheckpoint,
+    LongLog,
+}
+
+fn writers_go_on(meanwhile: Meanwhile) {
     const ROWS: usize = 40_000;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("late.rdb");
@@ -647,12 +661,19 @@ fn writers_go_on(next_waits: bool) {
             .recv_timeout(Duration::from_secs(60))
             .expect("the checkpoint writes its pages");
         let (update, db) = (&update, &db);
-        if next_waits {
+        if meanwhile == Meanwhile::NextCheckpoint {
             scope.spawn(move || db.checkpoint_for_volume_delta(|| {}).expect("next"));
             thread::sleep(Duration::from_millis(500));
         }
         let (written, answered) = mpsc::channel();
         scope.spawn(move || {
+            if meanwhile == Meanwhile::LongLog {
+                let store = db.db().store();
+                let log = store.wal_bytes();
+                assert!(log > 4_096, "{log} bytes");
+                super::checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test(log / 2);
+                store.reset_delta_sample_clock_for_test();
+            }
             update(0, 5_000);
             update(200, 5_200);
             db.execute_query(&format!("INSERT INTO late (id, n) VALUES ({ROWS}, 5300)"))

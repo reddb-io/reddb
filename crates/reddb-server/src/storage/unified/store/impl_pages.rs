@@ -1986,6 +1986,7 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             late_pages: std::sync::atomic::AtomicBool::new(false),
+            wal_cut_ahead: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
@@ -2267,6 +2268,7 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             late_pages: std::sync::atomic::AtomicBool::new(false),
+            wal_cut_ahead: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
@@ -4881,6 +4883,15 @@ impl UnifiedStore {
         // Ends before the ownership lock does, whatever ends it.
         let late_pages = LatePages(&self.late_pages);
         late_pages.0.store(true, Ordering::Release);
+        struct CutAhead<'a>(&'a AtomicU64);
+        impl Drop for CutAhead<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Release);
+            }
+        }
+        let _cut_ahead = CutAhead(&self.wal_cut_ahead);
+        self.wal_cut_ahead
+            .store(self.wal_bytes(), Ordering::Release);
         drop(vault_guard);
         release();
         let writing = std::time::Instant::now();

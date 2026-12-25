@@ -802,7 +802,7 @@ impl crate::RedDBRuntime {
                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
             )
             && self.reader_deferral_available()
-            && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
+            && store.unsaved_wal_bytes() < store.reader_deferral_wal_bytes_max()
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
@@ -850,10 +850,21 @@ impl crate::RedDBRuntime {
                         }
                         return Ok(());
                     }
-                    if !trigger.headroom_critical {
+                    // The worker is about to end a checkpoint, and takes the
+                    // next one with the writers running for most of it.
+                    let ending = store.checkpoint_ends_behind_writers();
+                    if ending || !trigger.headroom_critical {
                         match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(&store)) {
                             Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
-                                Ok(()) => return Ok(()),
+                                Ok(()) => {
+                                    if ending {
+                                        store.pace_in_flight_volume_deltas(
+                                            touches,
+                                            std::time::Duration::from_secs(10),
+                                        );
+                                    }
+                                    return Ok(());
+                                }
                                 Err(returned_handoff) => {
                                     drop(returned_handoff);
                                     store.note_volume_delta_inline_fallback();
@@ -873,9 +884,19 @@ impl crate::RedDBRuntime {
                     outgrowing = Some(trigger);
                     store.note_volume_delta_inline_fallback();
                 }
+            } else if outgrowing.as_ref().is_some_and(|trigger| trigger.copies) {
+                // A copy would hold every writer, and it is not urgent.
+                return Ok(());
             } else {
                 store.note_volume_delta_inline_fallback();
             }
+        }
+        if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
+            // Under the publication lock this would stop every other writer.
+            store.wait_for_late_pages();
         }
         let lock_wait_started = std::time::Instant::now();
         let _publication = if memory

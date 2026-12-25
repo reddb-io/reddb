@@ -1574,6 +1574,8 @@ pub(crate) struct VolumeCheckpointTrigger<'a> {
     pub first_publication: bool,
     pub pending_rows: usize,
     pub headroom_critical: bool,
+    /// Nobody knows which rows changed: the checkpoint copies the collection.
+    pub copies: bool,
     started: bool,
     handed_off: bool,
 }
@@ -1914,7 +1916,7 @@ impl UnifiedStore {
         let ref_limit = self.row_references_planned();
         let references_handoff_due = ref_bytes >= (ref_limit / 32) * 21;
         let references_critical = ref_bytes >= (ref_limit / 4) * 3;
-        let wal_bytes = self.wal_bytes();
+        let wal_bytes = self.unsaved_wal_bytes();
         let wal_deferral_half = self.reader_deferral_wal_bytes_max() / 2;
         let segment_bytes = self.segment_memory_bytes();
         let heavy_sorted_cooldown = self.volume_deltas.heavy_sorted_cooldown_active();
@@ -1951,6 +1953,7 @@ impl UnifiedStore {
                         first_publication: true,
                         pending_rows: 0,
                         headroom_critical: false,
+                        copies: false,
                         started: false,
                         handed_off: false,
                     });
@@ -2065,9 +2068,8 @@ impl UnifiedStore {
             // WAL is long, and leave the copy to the background worker.
             let unknown_is_due =
                 mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half;
-            let pending_rows = self
-                .pending_rows_once_due(&name, &manager, due, room.writers_wait)
-                .unwrap_or(if unknown_is_due { due } else { 0 });
+            let known_rows = self.pending_rows_once_due(&name, &manager, due, room.writers_wait);
+            let pending_rows = known_rows.unwrap_or(if unknown_is_due { due } else { 0 });
             if pending_rows < due {
                 return None;
             }
@@ -2087,6 +2089,7 @@ impl UnifiedStore {
                 first_publication: false,
                 pending_rows,
                 headroom_critical,
+                copies: known_rows.is_none(),
                 started: false,
                 handed_off: false,
             })
@@ -2111,7 +2114,7 @@ impl UnifiedStore {
         }
         // A store that keeps all rows in memory takes no checkpoint by volume.
         self.config.resident_memory_bytes_max?;
-        let wal_bytes = self.wal_bytes();
+        let wal_bytes = self.unsaved_wal_bytes();
         let asked_at = self.log_checkpoint_wal_bytes.load(Ordering::Relaxed);
         // Shorter than when the last checkpoint was asked for: it was cut.
         let uncut = if wal_bytes < asked_at { 0 } else { asked_at };
@@ -2155,6 +2158,7 @@ impl UnifiedStore {
             first_publication: false,
             pending_rows: 0,
             headroom_critical: false,
+            copies: false,
             started: false,
             handed_off: false,
         })
@@ -3280,6 +3284,23 @@ impl UnifiedStore {
     /// Bytes in the WAL file now, the records not yet cut by a checkpoint.
     pub(crate) fn wal_bytes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| commit.wal_len())
+    }
+
+    /// Bytes in the WAL that no checkpoint has saved. One that writes its
+    /// pages while writers run cuts the WAL last: until then a long WAL asked
+    /// for a second checkpoint, which held every writer until the first ended.
+    pub(crate) fn unsaved_wal_bytes(&self) -> u64 {
+        let ahead = self
+            .wal_cut_ahead
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.wal_bytes().saturating_sub(ahead)
+    }
+
+    /// Whether a checkpoint has released the writers and not ended yet.
+    pub(crate) fn checkpoint_ends_behind_writers(&self) -> bool {
+        self.wal_cut_ahead
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
     }
 
     /// The WAL size past which nothing is deferred; see

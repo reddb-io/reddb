@@ -314,7 +314,13 @@ impl UnifiedStore {
         rows.extend(manager.backing_removed_rows());
         rows.sort_unstable();
         rows.dedup();
-        if rows.len() < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
+        // Rows behind the last one of the base are prepared while writers run,
+        // and go in many at a time. A slice of them costs four times as much.
+        let trees = self.btree_indices.read();
+        let last = trees.get(name)?.last_key().ok()??;
+        drop(trees);
+        let changed = rows.partition_point(|id| id.raw().to_be_bytes()[..] <= last[..]);
+        if changed < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
             return None;
         }
         let revisions = manager.checkpoint_revisions();
