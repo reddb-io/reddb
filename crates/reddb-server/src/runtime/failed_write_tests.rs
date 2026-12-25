@@ -193,6 +193,30 @@ fn a_write_that_the_log_refuses_changes_nothing() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The rows before a wrong one are not stored either.
+#[test]
+fn a_wrong_row_stops_the_whole_insert() {
+    let cases = [
+        (
+            "CREATE TIMESERIES t",
+            "INSERT INTO t (metric, value, timestamp) VALUES ('a', 5, 1000), ('b', 'x', 2000)",
+        ),
+        (
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO sent",
+            "INSERT INTO t (id, n) VALUES (1, 5), (1, 6)",
+        ),
+    ];
+    for role in ["single server", "primary"] {
+        for (setup, insert) in cases {
+            let (_directory, runtime) = open(role);
+            runtime.execute_query(setup).expect(setup);
+            assert!(runtime.execute_query(insert).is_err(), "{role}: {insert}");
+            let rows = runtime.execute_query("SELECT * FROM t").expect("rows");
+            assert_eq!(rows.result.records.len(), 0, "{role}: {insert}");
+        }
+    }
+}
+
 /// A log can refuse one write and accept the next one.
 #[test]
 fn a_refused_insert_can_be_repeated() {

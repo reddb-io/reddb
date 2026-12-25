@@ -903,12 +903,20 @@ impl RedDBRuntime {
             mut actions,
             mut graph_writer,
         } = capture.finish();
-        let inserted = actions.take_inserted();
         if result.is_err() && (deletions.has_pending() || graph_writer.is_some()) {
-            self.remove_refused_rows(inserted);
+            self.remove_refused_rows(actions.take_inserted());
             self.flush_deferred_cache_invalidation();
             return result;
         }
+        let inserted = if result.is_ok() {
+            actions.take_inserted()
+        } else {
+            // What else the statement changed stands in memory and needs its
+            // log record; its rows can go.
+            let series = super::impl_timeseries::TIMESERIES_SERIES_COLLECTION;
+            self.remove_refused_rows(actions.leave_out_inserted(series));
+            Vec::new()
+        };
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner

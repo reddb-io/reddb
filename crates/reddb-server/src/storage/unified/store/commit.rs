@@ -352,6 +352,39 @@ impl DeferredStoreWalActions {
         std::mem::take(&mut self.inserted)
     }
 
+    /// Leave out the rows that a failed statement added and return them. The
+    /// rows of `keep` stay.
+    pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
+        let mut inserted = self.take_inserted();
+        inserted.retain(|(collection, _)| collection != keep);
+        let mut added = std::collections::HashMap::<&str, std::collections::HashSet<u64>>::new();
+        for (collection, ids) in &inserted {
+            let ids = ids.iter().map(|id| id.raw());
+            added.entry(collection).or_default().extend(ids);
+        }
+        let is_added = |collection: &str, record: &[u8]| {
+            let id = StoreCommitCoordinator::record_entity_id(record);
+            added
+                .get(collection)
+                .zip(id)
+                .is_some_and(|(ids, id)| ids.contains(&id))
+        };
+        self.actions.retain_mut(|action| match action {
+            StoreWalAction::UpsertEntityRecord { collection, record } => {
+                !is_added(collection, record)
+            }
+            StoreWalAction::BulkUpsertEntityRecords {
+                collection,
+                records,
+            } => {
+                records.retain(|record| !is_added(collection, record));
+                !records.is_empty()
+            }
+            _ => true,
+        });
+        inserted
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.actions.extend(other.actions);
     }
