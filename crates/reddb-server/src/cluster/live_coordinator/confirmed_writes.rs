@@ -236,11 +236,15 @@ impl Cluster {
 
     /// Wait until the three nodes hold the same rows and stay that way.
     async fn settle(&self) -> bool {
+        self.settle_nodes(&[0, 1, 2]).await
+    }
+
+    async fn settle_nodes(&self, nodes: &[usize]) -> bool {
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut quiet = 0;
         while Instant::now() < deadline {
-            let first = self.ids(0);
-            if first == self.ids(1) && first == self.ids(2) {
+            let first = self.ids(nodes[0]);
+            if nodes[1..].iter().all(|node| self.ids(*node) == first) {
                 quiet += 1;
                 if quiet == 5 {
                     return true;
@@ -290,9 +294,8 @@ fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
         .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
 }
 
-/// The times of a cluster with the aggressive profile and without
-/// `REDDB_CLUSTER_VOTERS`: `CONFIRMED_WRITE_TIMES` is `old` for the defaults up
-/// to v1.62.30, and anything else for the defaults after that.
+/// The times of a cluster without `REDDB_CLUSTER_VOTERS`, chosen with
+/// `CONFIRMED_WRITE_TIMES`.
 #[derive(Clone, Copy)]
 struct Times {
     lease_ms: u64,
@@ -302,12 +305,17 @@ struct Times {
 
 impl Times {
     fn from_env() -> Self {
-        let (lease_ms, margin_ms, failover_ms) =
-            if std::env::var("CONFIRMED_WRITE_TIMES").as_deref() == Ok("old") {
-                (15_000, 10_000, 600)
-            } else {
-                (5_000, 2_500, 7_500)
-            };
+        let times = std::env::var("CONFIRMED_WRITE_TIMES").unwrap_or_default();
+        let (lease_ms, margin_ms, failover_ms) = match times.as_str() {
+            // The aggressive profile up to v1.62.30.
+            "old" => (15_000, 10_000, 600),
+            // The same with a `REDDB_CLUSTER_FAILOVER_MS` above the lease.
+            "long" => (15_000, 10_000, 25_000),
+            // The default profile after v1.62.30.
+            "balanced" => (10_000, 5_000, 15_000),
+            // The aggressive profile after v1.62.30.
+            _ => (5_000, 2_500, 7_500),
+        };
         Self {
             lease_ms,
             margin_ms,
@@ -386,6 +394,48 @@ async fn a_new_owner_heard_again_has_every_confirmed_write() {
     assert_eq!(owner_replaced_after_a_write(true).await, 0);
 }
 
+/// Eight clients that write to one node all the time.
+struct Load {
+    stop: Arc<AtomicBool>,
+    clients: Vec<tokio::task::JoinHandle<(Vec<i64>, Vec<String>)>>,
+}
+
+impl Load {
+    fn start(coord: &Arc<LiveClusterCoordinator>) -> Self {
+        let next = Arc::new(AtomicI64::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = |_| {
+            let (coord, next, stop) = (Arc::clone(coord), Arc::clone(&next), Arc::clone(&stop));
+            tokio::task::spawn_blocking(move || {
+                let (mut confirmed, mut refused) = (Vec::new(), Vec::new());
+                while !stop.load(Ordering::Acquire) {
+                    let id = next.fetch_add(1, Ordering::Relaxed);
+                    match insert(&coord, id) {
+                        Ok(()) => confirmed.push(id),
+                        Err(error) => refused.push(error.to_string()),
+                    }
+                }
+                (confirmed, refused)
+            })
+        };
+        let clients = (0..8).map(client).collect();
+        Self { stop, clients }
+    }
+
+    /// The ids that were confirmed, and the errors of the others.
+    async fn stop(self) -> (BTreeSet<i64>, Vec<String>) {
+        self.stop.store(true, Ordering::Release);
+        let mut confirmed = BTreeSet::new();
+        let mut refused = Vec::new();
+        for client in self.clients {
+            let (ok, not_ok) = client.await.unwrap();
+            confirmed.extend(ok);
+            refused.extend(not_ok);
+        }
+        (confirmed, refused)
+    }
+}
+
 /// Nothing is forced here except one late heartbeat to a healthy owner that
 /// goes on writing to both mirrors for eight clients.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -394,42 +444,18 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
     for round in 1..=rounds() {
         let cluster = Cluster::start().await;
         cluster.start_loops();
-        let next = Arc::new(AtomicI64::new(1));
-        let stop = Arc::new(AtomicBool::new(false));
-        let clients: Vec<_> = (0..8)
-            .map(|_| {
-                let coord = Arc::clone(&cluster.coords[2]);
-                let (next, stop) = (Arc::clone(&next), Arc::clone(&stop));
-                tokio::task::spawn_blocking(move || {
-                    let (mut confirmed, mut refused) = (Vec::new(), Vec::new());
-                    while !stop.load(Ordering::Acquire) {
-                        let id = next.fetch_add(1, Ordering::Relaxed);
-                        match insert(&coord, id) {
-                            Ok(()) => confirmed.push(id),
-                            Err(error) => refused.push(error.to_string()),
-                        }
-                    }
-                    (confirmed, refused)
-                })
-            })
-            .collect();
+        let load = Load::start(&cluster.coords[2]);
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         cluster.heartbeats.hold();
         let held = Instant::now();
-        while cluster.owner().1 == 1 && held.elapsed() < Duration::from_secs(20) {
+        let longest = Duration::from_millis(Times::from_env().failover_ms + 10_000);
+        while cluster.owner().1 == 1 && held.elapsed() < longest {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let held_ms = held.elapsed().as_millis();
         cluster.heartbeats.release();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        stop.store(true, Ordering::Release);
-        let mut confirmed = BTreeSet::new();
-        let mut refused = Vec::new();
-        for client in clients {
-            let (ok, not_ok) = client.await.unwrap();
-            confirmed.extend(ok);
-            refused.extend(not_ok);
-        }
+        let (confirmed, refused) = load.stop().await;
         let (owner, epoch) = cluster.owner();
         let settled = cluster.settle().await;
         let missing = cluster.missing(&confirmed);
@@ -445,4 +471,93 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
     }
     println!("SUM load: {lost} rounds lost confirmed rows");
     assert_eq!(lost, 0);
+}
+
+/// The owner dies under load, and its last writes reached only `n2`. The two
+/// others must go on with every confirmed row and end with equal copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start().await;
+        cluster.start_loops();
+        let load = Load::start(&cluster.coords[2]);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        cluster.writes.hold();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cluster.heartbeats.hold();
+        cluster.sups[2].stop();
+        let died = Instant::now();
+        let (mut confirmed, _) = load.stop().await;
+        cluster.servers[2].abort();
+
+        // Clients go on at another node until it takes a write again.
+        let limit = Duration::from_millis(Times::from_env().failover_ms + 60_000);
+        let mut closed_ms = None;
+        let mut id = 1_000_000;
+        while closed_ms.is_none() && died.elapsed() < limit {
+            let coord = Arc::clone(&cluster.coords[0]);
+            let answer = tokio::task::spawn_blocking(move || insert(&coord, id)).await;
+            if answer.unwrap().is_ok() {
+                confirmed.insert(id);
+                closed_ms = Some(died.elapsed().as_millis());
+            }
+            id += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (owner, epoch) = cluster.owner();
+        let equal = cluster.settle_nodes(&[0, 1]).await;
+        let [n1, n2, _] = cluster.missing(&confirmed);
+        println!(
+            "ROUND {round} dead closed_ms={closed_ms:?} owner={owner} epoch={epoch} \
+             confirmed={} equal={equal} rows={:?} missing={:?}",
+            confirmed.len(),
+            [cluster.ids(0).len(), cluster.ids(1).len()],
+            [&n1, &n2],
+        );
+        bad += usize::from(closed_ms.is_none() || !equal || !n1.is_empty() || !n2.is_empty());
+        cluster.stop().await;
+    }
+    println!("SUM dead: {bad} rounds lost rows or ended with different copies");
+    assert_eq!(bad, 0);
+}
+
+/// `CONFIRMED_WRITE_MINUTES` of writes on a machine with more work than cores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
+    let minutes = std::env::var("CONFIRMED_WRITE_MINUTES")
+        .ok()
+        .and_then(|n| n.parse::<f64>().ok())
+        .unwrap_or(0.1);
+    let cluster = Cluster::start().await;
+    cluster.start_loops();
+    let busy = Arc::new(AtomicBool::new(true));
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let workers: Vec<_> = (0..cores * 2)
+        .map(|_| {
+            let busy = Arc::clone(&busy);
+            std::thread::spawn(move || {
+                while busy.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    let load = Load::start(&cluster.coords[2]);
+    tokio::time::sleep(Duration::from_secs_f64(minutes * 60.0)).await;
+    let (confirmed, refused) = load.stop().await;
+    busy.store(false, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let (owner, epoch) = cluster.owner();
+    println!(
+        "ROUND 1 healthy minutes={minutes} owner={owner} epoch={epoch} confirmed={} \
+         refused={} first_refused={:?}",
+        confirmed.len(),
+        refused.len(),
+        refused.first(),
+    );
+    cluster.stop().await;
+    assert_eq!((epoch, refused.len()), (1, 0));
 }
