@@ -110,9 +110,12 @@ impl FreeList {
         self.total_free
     }
 
-    /// A tail ID was durably removed without detaching the trunk into memory.
-    pub(crate) fn note_durable_trunk_allocation(&mut self, remaining_in_trunk: u32) {
-        self.total_free = self.total_free.saturating_sub(1).max(remaining_in_trunk);
+    /// Tail IDs were durably removed without detaching the trunk into memory.
+    pub(crate) fn note_durable_trunk_allocation(&mut self, removed: u32, remaining_in_trunk: u32) {
+        self.total_free = self
+            .total_free
+            .saturating_sub(removed)
+            .max(remaining_in_trunk);
     }
 
     /// Check if freelist is empty

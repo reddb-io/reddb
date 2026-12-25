@@ -16,6 +16,9 @@ const GROUP_BUFFER: usize = 2 << 20;
 const MAX_FRAMES: usize = 32768;
 const MAX_FRAME_BYTES: usize = BATCH_SIZE * 20;
 const MAX_MANIFEST_BYTES: usize = 8 << 20;
+// Blocks written together. The pager's lock is held for one such group.
+const WRITE_GROUP: usize = 64;
+const WRITE_GROUP_BYTES: usize = 1 << 20;
 const VALID: u32 = u32::MAX;
 const EXACT: u64 = 1 << 53;
 
@@ -235,6 +238,40 @@ pub(crate) fn verify_table_projection(
     Ok(())
 }
 
+/// Blocks of new frames that have no page yet: their frame says page 0.
+#[derive(Default)]
+struct Unwritten {
+    // Column and position in that column, in the order of `blocks`.
+    frames: Vec<(usize, usize)>,
+    blocks: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Unwritten {
+    fn push(&mut self, column: usize, frame: usize, block: Vec<u8>) {
+        self.bytes += block.len();
+        self.frames.push((column, frame));
+        self.blocks.push(block);
+    }
+
+    fn is_full(&self) -> bool {
+        self.blocks.len() >= WRITE_GROUP || self.bytes >= WRITE_GROUP_BYTES
+    }
+
+    fn write(&mut self, db: &RedDB, columns: &mut [Column]) -> Option<()> {
+        if self.blocks.is_empty() {
+            return Some(());
+        }
+        let locations = db.write_column_block_pages(&self.blocks).ok()?;
+        for ((column, frame), location) in self.frames.drain(..).zip(locations) {
+            columns[column].frames[frame].page = location.page_id;
+        }
+        self.blocks.clear();
+        self.bytes = 0;
+        Some(())
+    }
+}
+
 #[derive(Default)]
 struct Buffer {
     values: Vec<u8>,
@@ -265,7 +302,7 @@ impl Buffer {
         Some(())
     }
 
-    fn emit(&mut self, db: &RedDB, col: &mut Column) -> Option<()> {
+    fn emit(&mut self, col: &mut Column) -> Option<Vec<u8>> {
         let (min, max) = self.range.take().unwrap_or_default();
         let bytes = write_column_block(
             col.frames.len() as u64,
@@ -293,10 +330,9 @@ impl Buffer {
         if bytes.len() > MAX_FRAME_BYTES {
             return None;
         }
-        let loc = db.write_column_block_page(&bytes).ok()?;
         col.frames.push(ProjectionFrame {
-            page: loc.page_id,
-            len: loc.length,
+            page: 0,
+            len: u32::try_from(bytes.len()).ok()?,
             hash: blake3::hash(&bytes).to_hex().to_string(),
             min,
             max,
@@ -307,7 +343,7 @@ impl Buffer {
         self.values.clear();
         self.valid.clear();
         self.nulls = 0;
-        Some(())
+        Some(bytes)
     }
 }
 
@@ -362,7 +398,10 @@ impl RedDBRuntime {
                 continue;
             };
             let Some(_scratch) = self.try_reserve_query_buffer(
-                GROUP_BUFFER + columns.len() * MAX_FRAME_BYTES + frames * 1024,
+                GROUP_BUFFER
+                    + WRITE_GROUP_BYTES
+                    + (columns.len() + 1) * MAX_FRAME_BYTES
+                    + frames * 1024,
             ) else {
                 continue;
             };
@@ -539,6 +578,7 @@ impl Manifest {
         bind_schema(&mut seed, contract);
         let mut buffers: Vec<Buffer> = self.columns.iter().map(|_| Buffer::default()).collect();
         let mut pending = Vec::with_capacity(BATCH_SIZE);
+        let mut unwritten = Unwritten::default();
         let mut reused = false;
         for group in 0..self.rows.div_ceil(BATCH_SIZE) {
             let rows = (self.rows - group * BATCH_SIZE).min(BATCH_SIZE);
@@ -595,10 +635,15 @@ impl Manifest {
             }
             *budget = budget.checked_sub(self.columns.len())?;
             self.decode_pending(manager, &mut buffers, &mut pending, version, limit)?;
-            for (buf, col) in buffers.iter_mut().zip(&mut self.columns) {
-                buf.emit(db, col)?;
+            for (column, buffer) in buffers.iter_mut().enumerate() {
+                let block = buffer.emit(&mut self.columns[column])?;
+                unwritten.push(column, group, block);
+                if unwritten.is_full() {
+                    unwritten.write(db, &mut self.columns)?;
+                }
             }
         }
+        unwritten.write(db, &mut self.columns)?;
         if let Some(mut scan) = cursor {
             if scan.peek_id().ok()?.is_some() {
                 return None;
@@ -678,7 +723,7 @@ impl Manifest {
             .columns
             .iter()
             .flat_map(|c| &c.frames)
-            .filter(|f| !f.reused)
+            .filter(|f| !f.reused && f.page != 0)
         {
             for page in frame.page..frame.page + frame.pages() as u32 {
                 let _ = pager.free_page(page);
