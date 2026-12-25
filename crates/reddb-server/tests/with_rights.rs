@@ -277,23 +277,105 @@ async fn with_gives_what_a_subquery_in_from_gives() {
         for tail in ["", " WHERE id > 0", " LIMIT 5"] {
             let with = format!("WITH {name} AS ({inner}) SELECT {outer} FROM {name}{tail}");
             let from = format!("SELECT {outer} FROM ({inner}) {name}{tail}");
-            let with_answers = server.everywhere(&with).await;
-            let from_answers = server.everywhere(&from).await;
-            for ((over, seen), (_, expected)) in with_answers.iter().zip(&from_answers) {
-                let context = format!("{over}: {with}\n{seen:?}\n{expected:?}");
-                match shown {
-                    Some(shown) => {
-                        assert_eq!(seen, expected, "{context}");
-                        let seen = seen.as_ref().expect(&context);
-                        assert_eq!(seen.len(), 1, "{context}");
-                        assert!(seen[0].contains(shown), "{context}");
-                        for hidden in ["raise", "4711", "9000", "77"] {
-                            assert!(!seen[0].contains(hidden), "{context}");
-                        }
-                    }
-                    None => assert!(refused(seen) && refused(expected), "{context}"),
+            compare(&server, &with, &from, shown).await;
+        }
+    }
+}
+
+/// Both queries give one row with `shown`, or both are refused if it is `None`.
+async fn compare(server: &Server, with: &str, from: &str, shown: Option<&str>) {
+    let with_answers = server.everywhere(with).await;
+    let from_answers = server.everywhere(from).await;
+    for ((over, seen), (_, expected)) in with_answers.iter().zip(&from_answers) {
+        let context = format!("{over}: {with}\n{seen:?}\n{expected:?}");
+        match shown {
+            Some(shown) => {
+                assert_eq!(seen, expected, "{context}");
+                let seen = seen.as_ref().expect(&context);
+                assert_eq!(seen.len(), 1, "{context}");
+                assert!(seen[0].contains(shown), "{context}");
+                for hidden in ["raise", "4711", "9000", "77"] {
+                    assert!(!seen[0].contains(hidden), "{context}");
                 }
             }
+            None => assert!(refused(seen) && refused(expected), "{context}"),
+        }
+    }
+}
+
+/// The new names of a column list change no right, policy or mask (B-436).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_list_gives_what_aliases_in_from_give() {
+    let server = Server::start().await;
+    // The `WITH` up to its query, that query, the same with aliases, and what
+    // the outer query reads. The first new name is always that of the ID.
+    for (list, inner, aliased, outer, shown) in [
+        (
+            "q (a, b)",
+            "SELECT id, phrase FROM letters",
+            "SELECT id AS a, phrase AS b FROM letters",
+            "b",
+            Some("hello"),
+        ),
+        (
+            "q (a, b)",
+            "SELECT id, pin FROM card",
+            "SELECT id AS a, pin AS b FROM card",
+            "b",
+            Some(""),
+        ),
+        // The masked column gets the name of another one.
+        (
+            "q (pin, id)",
+            "SELECT id, pin FROM card",
+            "SELECT id AS pin, pin AS id FROM card",
+            "id",
+            Some(""),
+        ),
+        (
+            "q (a, b)",
+            "SELECT id, name FROM people",
+            "SELECT id AS a, name AS b FROM people",
+            "b",
+            Some("ann"),
+        ),
+        (
+            "q (a, b)",
+            "SELECT id, salary FROM people",
+            "SELECT id AS a, salary AS b FROM people",
+            "b",
+            None,
+        ),
+        // The denied column gets the name of an allowed one.
+        (
+            "q (id, name)",
+            "SELECT id, salary FROM people",
+            "SELECT id AS id, salary AS name FROM people",
+            "name",
+            None,
+        ),
+        (
+            "q (a)",
+            "SELECT id FROM secrets",
+            "SELECT id AS a FROM secrets",
+            "a",
+            None,
+        ),
+        // The name of a table that the user may not read.
+        (
+            "secrets (a, b)",
+            "SELECT id, phrase FROM letters",
+            "SELECT id AS a, phrase AS b FROM letters",
+            "b",
+            Some("hello"),
+        ),
+    ] {
+        let (name, columns) = list.split_once(" (").expect("a column list");
+        let id = columns.split([',', ')']).next().expect("the first name");
+        for tail in [String::new(), format!(" WHERE {id} > 0"), " LIMIT 5".into()] {
+            let with = format!("WITH {list} AS ({inner}) SELECT {outer} FROM {name}{tail}");
+            let from = format!("SELECT {outer} FROM ({aliased}) {name}{tail}");
+            compare(&server, &with, &from, shown).await;
         }
     }
 }
@@ -303,18 +385,25 @@ async fn with_before_a_write_needs_the_rights_of_the_write_and_of_the_query() {
     let server = Server::start().await;
     let own = "WITH q AS (SELECT id FROM letters)";
     let foreign = "WITH q AS (SELECT id FROM secrets)";
-    let sql = format!("{own} INSERT INTO target (id) SELECT id FROM q");
-    for (over, answer) in server.everywhere(&sql).await {
-        assert!(answer.is_ok(), "{over}: {answer:?}");
+    let foreign_list = "WITH q (a) AS (SELECT id FROM secrets)";
+    for sql in [
+        format!("{own} INSERT INTO target (id) SELECT id FROM q"),
+        "WITH q (a) AS (SELECT id FROM letters) INSERT INTO target (id) SELECT a FROM q".into(),
+    ] {
+        for (over, answer) in server.everywhere(&sql).await {
+            assert!(answer.is_ok(), "{over}: {sql}: {answer:?}");
+        }
     }
-    // One row from each connection, and never the letter that a policy hides.
+    // One row from each request, and never the letter that a policy hides.
     let stored = server.ids("target");
-    assert_eq!(stored.len(), 3, "{stored:?}");
+    assert_eq!(stored.len(), 6, "{stored:?}");
     assert!(stored.iter().all(|id| id.contains('2')), "{stored:?}");
 
     let secrets = server.ids("secrets");
     for sql in [
         format!("{foreign} INSERT INTO target (id) SELECT id FROM q"),
+        format!("{foreign_list} INSERT INTO target (id) SELECT a FROM q"),
+        format!("{foreign_list} DELETE FROM target WHERE id < (SELECT MAX(a) FROM q)"),
         format!("{foreign} UPDATE target SET id = 5 WHERE id > (SELECT MIN(id) FROM q) - 100"),
         format!("{foreign} DELETE FROM target WHERE id < (SELECT MAX(id) FROM q)"),
         format!("{own} INSERT INTO secrets (id) SELECT id FROM q"),
