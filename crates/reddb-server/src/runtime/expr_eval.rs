@@ -1890,8 +1890,12 @@ impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for Native
         match name {
             "PG_ADVISORY_LOCK" => {
                 let key = value_as_i64(args.first()?)?;
-                crate::auth::locks::global()
-                    .acquire(key, crate::runtime::impl_core::current_connection_id());
+                // Without the lock, the statement fails at its next check.
+                crate::auth::locks::global().acquire(
+                    key,
+                    crate::runtime::impl_core::current_connection_id(),
+                    || crate::runtime::query_budget::charge(0).is_ok(),
+                );
                 Some(Value::Null)
             }
             "PG_TRY_ADVISORY_LOCK" => {
