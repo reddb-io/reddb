@@ -474,6 +474,7 @@ impl RedDBRuntime {
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
+            .map(OpenXid::for_bookkeeping)
         {
             let mut pending = self.inner.pending_logical_records.lock();
             let entry = pending.entry(current_connection_id()).or_default();
@@ -729,6 +730,7 @@ impl RedDBRuntime {
         if let Some(xid) = self
             .current_xid()
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
+            .map(OpenXid::for_bookkeeping)
         {
             return self
                 .inner
@@ -760,7 +762,8 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let xid = self
             .current_xid()
-            .expect("transactional delete has a writer");
+            .expect("transactional delete has a writer")
+            .for_bookkeeping();
         let mut record = ChangeRecord {
             term: self.current_replication_term(),
             lsn: 0,
