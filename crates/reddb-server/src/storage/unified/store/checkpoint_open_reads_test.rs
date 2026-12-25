@@ -121,6 +121,57 @@ fn a_point_read_does_not_wait_for_a_save() {
     );
 }
 
+/// Two places, and two writers that had them before they came to the save.
+#[test]
+fn writers_that_wait_for_a_save_leave_their_places_to_reads() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let runtime = open(&directory.path().join("places.rdb"));
+    runtime.configure_execution_admission(2, 4, 30_000);
+    load(&runtime, "scores", 6_000);
+    rows(&runtime, "SELECT id, score FROM scores WHERE id = 1");
+    runtime.checkpoint().expect("first save");
+    runtime
+        .execute_query("UPDATE scores SET score = 1 WHERE id < 100")
+        .expect("change rows");
+
+    let writers = Arc::new(Mutex::new(Vec::new()));
+    let free = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (writers, free, runtime) = (Arc::clone(&writers), Arc::clone(&free), runtime.clone());
+        move || {
+            let places = runtime.execution_admission();
+            for id in [1_000, 2_000] {
+                let place = places.try_acquire_classified(true).expect("a place");
+                let runtime = runtime.clone();
+                let writer = std::thread::spawn(move || {
+                    let _place = place.enter();
+                    let sql = format!("UPDATE scores SET score = 2 WHERE id = {id}");
+                    runtime.execute_query(&sql).expect("a write after the save");
+                });
+                writers.lock().expect("writers").push(writer);
+            }
+            let began = std::time::Instant::now();
+            while began.elapsed() < LIMIT && !free.load(Ordering::Acquire) {
+                // Both at once: each writer has lent its own.
+                let reads = [(); 2].map(|()| places.try_acquire_work(true, false));
+                free.store(reads.iter().all(Option::is_some), Ordering::Release);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    set_checkpoint_hook(hook);
+    runtime.checkpoint().expect("save beside writers");
+    for writer in writers.lock().expect("writers").drain(..) {
+        writer.join().expect("a writer");
+    }
+    assert!(free.load(Ordering::Acquire), "a writer kept its place");
+    assert_eq!(runtime.execution_admission().active(), 0);
+    for (id, score) in [(1_000, 2), (2_000, 2), (50, 1), (3_000, 0)] {
+        let sql = format!("SELECT id, score FROM scores WHERE id = {id}");
+        assert_eq!(rows(&runtime, &sql), [(id, score)]);
+    }
+}
+
 /// Sealing replaces and frees nodes of the proof a lookup checks its pages
 /// against. A lookup stands between two pages of an index then.
 #[test]

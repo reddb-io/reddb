@@ -130,6 +130,11 @@ impl Default for PgWireConfig {
 pub(super) fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     let running = SESSION.try_with(Session::begin).ok();
+    let _place = SESSION
+        .try_with(Session::place)
+        .ok()
+        .flatten()
+        .map(crate::transport::execution_admission::PlaceInUse::enter_shared);
     let _scope = running.as_ref().map(|query| query.token.install());
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
@@ -192,6 +197,7 @@ async fn acquire_pg_pre_auth(
 
 async fn acquire_pg_transaction(
     runtime: &RedDBRuntime,
+    writes: bool,
 ) -> Result<Option<crate::transport::execution_admission::TransactionPermit>, &'static str> {
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
@@ -199,6 +205,10 @@ async fn acquire_pg_transaction(
     let gate = admission.transaction_gate();
     if !gate.is_enabled() {
         return Ok(None);
+    }
+    // Before it takes a part in what reads need too.
+    if writes && admission.writers_are_held() {
+        drop(acquire_pg_execution(runtime, true, true).await?);
     }
     if let Some(permit) = gate.try_acquire() {
         return Ok(Some(permit));
@@ -221,16 +231,17 @@ async fn acquire_pg_transaction(
 async fn acquire_pg_execution(
     runtime: &RedDBRuntime,
     latency_sensitive: bool,
+    writes: bool,
 ) -> Result<crate::transport::execution_admission::ExecutionPermit, &'static str> {
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
     let admission = runtime.execution_admission();
-    if let Some(permit) = admission.try_acquire_classified(latency_sensitive) {
+    if let Some(permit) = admission.try_acquire_work(latency_sensitive, writes) {
         return Ok(permit);
     }
     match tokio::time::timeout(
         runtime.execution_queue_timeout(),
-        admission.acquire_classified(latency_sensitive),
+        admission.acquire_work(latency_sensitive, writes),
     )
     .await
     {
@@ -253,7 +264,7 @@ async fn acquire_pg_execution(
 /// drain through the socket.
 struct ExecutionResponseWriter<'a, S> {
     inner: &'a mut S,
-    permit: Option<crate::transport::execution_admission::ExecutionPermit>,
+    permit: Option<Arc<crate::transport::execution_admission::ExecutionPermit>>,
 }
 
 impl<'a, S> ExecutionResponseWriter<'a, S> {
@@ -261,6 +272,10 @@ impl<'a, S> ExecutionResponseWriter<'a, S> {
         inner: &'a mut S,
         permit: Option<crate::transport::execution_admission::ExecutionPermit>,
     ) -> Self {
+        let permit = permit.map(Arc::new);
+        if let Some(permit) = &permit {
+            let _ = SESSION.try_with(|session| session.set_place(permit));
+        }
         Self { inner, permit }
     }
 }
@@ -903,13 +918,21 @@ where
             }
         }
 
+        let writes = crate::transport::execution_admission::sql_writes_rows(match &frame {
+            FrontendMessage::Query(sql) => sql.as_bytes(),
+            FrontendMessage::Execute(msg) => portals
+                .get(&msg.portal)
+                .map_or(&[][..], |portal| portal.plan.text.as_bytes()),
+            _ => &[],
+        });
+
         // Acquire transaction-grain admission *before* taking an execution slot
         // so queued transactions wait on the cheap FIFO gate rather than pinning
         // engine workers. Statements inside an already-open transaction reuse
         // `active_txn_permit` so active transactions can always finish/COMMIT.
         let mut stmt_txn_permit =
             if pg_frame_requires_execution(&frame) && active_txn_permit.is_none() {
-                match acquire_pg_transaction(&runtime).await {
+                match acquire_pg_transaction(&runtime, writes).await {
                     Ok(permit) => permit,
                     Err(message) => {
                         send_error(&mut stream, "53000", message).await?;
@@ -940,7 +963,7 @@ where
                 FrontendMessage::Query(sql)
                     if crate::server::is_trivial_scalar_sql(sql)
             );
-            match acquire_pg_execution(&runtime, latency_sensitive).await {
+            match acquire_pg_execution(&runtime, latency_sensitive, writes).await {
                 Ok(permit) => Some(permit),
                 Err(message) => {
                     // SQLSTATE 53000 = insufficient_resources. Keep the stable

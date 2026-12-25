@@ -19,6 +19,15 @@ pub(crate) fn is_trivial_scalar_query(body: &[u8]) -> bool {
     extract_query_request(body).is_ok_and(|request| is_trivial_scalar_sql(&request.query))
 }
 
+/// Whether a query request changes rows, by the first word of its statement.
+pub(crate) fn query_writes_rows(body: &[u8]) -> bool {
+    use crate::transport::execution_admission::sql_writes_rows;
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return sql_writes_rows(body);
+    }
+    extract_query_request(body).is_ok_and(|request| sql_writes_rows(request.query.as_bytes()))
+}
+
 pub(crate) fn is_trivial_scalar_sql(sql: &str) -> bool {
     let normalized = sql.trim().trim_end_matches(';').trim();
     let mut tokens = normalized.split_ascii_whitespace();
