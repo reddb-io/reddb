@@ -124,22 +124,14 @@ field that you search often at the top level of the document.
 
 ## Keep transactions short
 
-**End each transaction with `COMMIT` or `ROLLBACK`.** While a transaction is open, even an idle
-or read-only one, queries on other connections can't use indexes and read the whole table. The
-results stay right. With 200,000 rows:
-
-| On another connection | Nothing open | One idle `BEGIN` |
-|---|--:|--:|
-| One row through an index | 0.15 ms | 588 ms |
-| `SELECT ... LIMIT 1` | 0.40 ms | 160 ms |
-| `UPDATE` of one value | 0.42 ms | 564 ms |
-
-Give a connection back to the pool only after `COMMIT` or `ROLLBACK`, also after an error.
-
-**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+**Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every
 `UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
 transaction only where several changes belong together. Check whether your framework or ORM opens
 a transaction for every request.
+
+**End each transaction with `COMMIT` or `ROLLBACK`, also after an error.** While a transaction is
+open, queries on other connections can't use the indexes of the tables that it has changed. Other
+tables aren't affected. Give a connection back to the pool only after `COMMIT` or `ROLLBACK`.
 
 ## Writes
 

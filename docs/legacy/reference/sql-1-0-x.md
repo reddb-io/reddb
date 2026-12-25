@@ -78,6 +78,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | CTEs | `WITH active AS (SELECT * FROM users WHERE active = true) SELECT * FROM active` | supported |
 | CTEs with a column list | `WITH v (user_id) AS (SELECT user_id FROM orders) SELECT u.id FROM users u JOIN v ON v.user_id = u.id` | supported; a [`JOIN` needs the list](limitations.md#known-issues) |
 | Subquery in `FROM` | `SELECT q.id FROM (SELECT id, age FROM users) q WHERE q.age > 21` | supported |
+| Subquery in a `JOIN` | `SELECT u.id, o.n FROM users u LEFT JOIN (SELECT user_id, COUNT(*) AS n FROM orders GROUP BY user_id) o ON o.user_id = u.id` | supported |
 | Time travel `AS OF` | `SELECT * FROM orders AS OF TAG 'v1.0'` | supported |
 
 `ON` of an inner join takes the same conditions as `WHERE`. When none of them
@@ -88,8 +89,10 @@ single `column = column` comparison and refuses a value.
 
 With a join, `WHERE`, the select list and the `ON` of an inner join take `IN (SELECT ...)`,
 `NOT IN (SELECT ...)` and a comparison with a single value, such as
-`o.total > (SELECT AVG(total) FROM orders)`. `EXISTS` is a syntax error there, and so
-is a subquery on the right side of the `JOIN`.
+`o.total > (SELECT AVG(total) FROM orders)`. `EXISTS` is a syntax error there.
+
+A subquery in a `JOIN` needs a name. To read the columns of the table before it, write
+`CROSS JOIN LATERAL (SELECT ...) q` or `LEFT JOIN LATERAL (SELECT ...) q ON TRUE`.
 
 A column list after a `WITH` name must have as many names as its `SELECT` has columns, and
 that `SELECT` can't be `SELECT *`.
@@ -112,7 +115,7 @@ that `SELECT` can't be `SELECT *`.
 | `DELETE FROM ... WHERE ...` | `DELETE FROM users WHERE rid = $1` | supported |
 | `DELETE ... RETURNING * / cols` | `DELETE FROM users WHERE rid = $1 RETURNING *` | supported |
 | `RETURNING <expr>` | `INSERT INTO users (id) VALUES (1) RETURNING id + 1` | not yet: `NOT_YET_SUPPORTED` |
-| `TRUNCATE <model> <name>` | `TRUNCATE TABLE users` | supported |
+| `TRUNCATE <model> <name>` | `TRUNCATE TABLE users` | supported; inside a transaction only `TRUNCATE QUEUE` |
 
 ## DDL and Catalog
 

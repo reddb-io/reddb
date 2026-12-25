@@ -37,6 +37,24 @@ created can't be started with `--role primary`. Its rows aren't lost.
 See [how to move them to a primary](../reference/limitations.md#known-issues),
 "A database created by a single server can't be started as a primary".
 
+### Memory of the primary
+
+A primary keeps all rows and indexes in memory. With a memory limit, for example of a container,
+it accepts new rows, updates and new indexes until it uses 85% of the limit. Then it refuses them
+with `the server is at its memory limit`, over HTTP with status `507`. Reads, `DELETE`,
+`TRUNCATE`, `DROP` and `VACUUM` still work. Delete rows and run `VACUUM`, or raise the limit. When
+there is memory again, the primary accepts new rows without a restart.
+
+`/metrics` shows the state:
+
+| Metric | Meaning |
+|---|---|
+| `reddb_resource_memory_real_bytes` | memory in use |
+| `reddb_resource_memory_limit_bytes` | the limit |
+| `reddb_resource_memory_write_line_bytes` | new rows are refused from here on |
+| `reddb_resource_memory_writes_refused` | `1` while new rows are refused |
+| `reddb_resource_memory_restart_bytes` | memory that the next start may need |
+
 ### Before you start a new replica
 
 The new replica gets the database in pieces, so its size isn't limited by the size of one

@@ -32,6 +32,10 @@ indexes. `DROP` removes the collection, its contract, and collection-scoped
 indexes. `IF EXISTS` makes missing targets a no-op success for both `DROP` and
 `TRUNCATE`.
 
+Both remove the data at once, so they are errors
+[inside a transaction](./transactions.md#statements-outside-a-transaction). Only `TRUNCATE QUEUE`
+works there.
+
 ## Coverage
 
 | Model (+ Profile) | DROP | TRUNCATE | CREATE | ALTER |

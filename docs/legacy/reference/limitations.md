@@ -19,7 +19,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Persistent binary index formats | In progress | Being hardened |
 | Streaming query results | Not supported | Full result sets only |
 | PG wire binary result format | Not supported | `Parse`/`Bind` extended query is supported; result rows are emitted in text format. |
-| Subqueries in a `JOIN` | Limited | `FROM (SELECT ...) q JOIN users u ON ...` works. A subquery on the right side of the `JOIN`, and `EXISTS` in its `WHERE`, are syntax errors. Use a [view](../query/views.md) or a `WITH` name with a column list there, and `IN` instead of `EXISTS`. |
+| Subqueries in a `JOIN` | Limited | `FROM (SELECT ...) q JOIN users u ON ...` and `JOIN (SELECT ...) q ON ...` work. `EXISTS` in the `WHERE` of a `JOIN` is a syntax error. Use `IN` instead. |
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
@@ -205,14 +205,14 @@ DELETE FROM orders WHERE id IN (2, 3);
 - **On a primary, a transaction with more than about 4 MiB of changes fails** with
   `transaction replication buffer limit exceeded`, and changes nothing. Run `ROLLBACK`,
   and split the change into smaller transactions.
-- **While a transaction is open, queries don't use indexes.** The results
-  are right, but on large tables the queries are much slower:
-  - **Inside `BEGIN ... COMMIT`,** every `SELECT` and every `UPDATE` with a `WHERE` reads the
-    whole table. Run single statements without `BEGIN`, and use a transaction only where several
-    changes belong together. Check whether your framework or ORM opens a transaction for every
-    request.
-  - **On all other connections,** queries read the whole table too, as long as the transaction is
-    open, even if it is idle. End each one soon with `COMMIT` or `ROLLBACK`.
+- **Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every `UPDATE` with
+  a `WHERE` reads the whole table. The results are right, but on large tables the queries are
+  much slower. Run single statements without `BEGIN`, and use a transaction only where several
+  changes belong together. Check whether your framework or ORM opens a transaction for every
+  request.
+
+  On other connections, this affects only queries on the tables that an open transaction has
+  changed. End each transaction soon with `COMMIT` or `ROLLBACK`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** on a server that isn't a
   primary. Once the table is on disk, each new row reads the whole table. With about 39,000
   rows, an `INSERT` of 500 rows took more than 20 seconds. In a table with a million rows, an
@@ -391,10 +391,6 @@ DELETE FROM orders WHERE id IN (2, 3);
   **Write the name exactly as in `FROM`,** here `orders.status` or `o.status`. Running a
   `SELECT` with `Orders.status` first is not a safe check: on a table, it can show no rows,
   and the `DELETE` still removes all of them.
-- **`CREATE INDEX` with the name of an existing index on the table replaces that index,
-  without an error.** When the old one was `UNIQUE`, the table accepts duplicates from then
-  on. Use a new name for every index, or `CREATE INDEX IF NOT EXISTS`, which leaves the old
-  index as it is. `SHOW INDEXES ON users` lists the names.
 - **A column, alias or index name in another case is taken as a new name, without an error.
   A `UNIQUE` index then accepts duplicates.** In a table `users` with the columns `email` and `n`:
 
@@ -452,20 +448,13 @@ DELETE FROM orders WHERE id IN (2, 3);
       SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS r FROM runs) q
     ORDER BY r LIMIT 1)
   ```
-- **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row.**
-  There is no error, and
-  `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
-  `RANK()` and `SUM(...) OVER`. Run the window function in a subquery,
-  as the first table of the `JOIN`:
+- **A window function in the select list of a `JOIN` is an error.** Write the `JOIN` in a
+  subquery and the window function around it:
 
   ```sql
-  SELECT q.id, q.r, d.name
-  FROM (SELECT id, dept, ROW_NUMBER() OVER (ORDER BY id) AS r FROM emp) q
-  JOIN dep d ON d.id = q.dept
+  SELECT q.id, q.name, ROW_NUMBER() OVER (ORDER BY q.id) AS r
+  FROM (SELECT e.id AS id, d.name AS name FROM emp e JOIN dep d ON d.id = e.dept) q
   ```
-
-  The function then counts the rows of `emp` before the `JOIN`. If the `JOIN` leaves
-  rows out or repeats them, the numbers have gaps or repeat too.
 - **In a subquery on documents, write the table name in front of each column,** such as
   `docs.name`. A name without a table is read from the
   documents, even when only the outer table has that column. The subquery then finds
