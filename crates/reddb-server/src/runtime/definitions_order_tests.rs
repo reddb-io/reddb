@@ -269,3 +269,52 @@ fn a_rollback_beside_rows_of_others(pages: bool) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
 }
+
+/// The log of one file without pages has a fixed size. When it is full, the
+/// file gets a snapshot, and the definition that found it full is in there.
+#[test]
+fn a_full_log_loses_no_definition_in_a_file_without_pages() {
+    let directory = tempfile::tempdir().expect("directory");
+    let files = directory.path().join("server");
+    std::fs::create_dir(&files).expect("directory");
+    let rt = open(&files.join("full.rdb"), false);
+    let snapshots = || rt.db().store().embedded_wal_overflow_checkpoint_count();
+    let columns = |rt: &RedDBRuntime, table: &str| {
+        let contract = rt.db().collection_contract(table);
+        contract.map(|contract| contract.declared_columns.len())
+    };
+    run(&rt, 1, "CREATE TABLE filled (id INTEGER)");
+    run(&rt, 1, "INSERT INTO filled (id) VALUES (1)");
+    let mut found_full = [0, 0];
+    for number in 0..2_000 {
+        for (kind, table, sql) in [
+            (
+                0,
+                format!("t{number}"),
+                format!("CREATE TABLE t{number} (id INTEGER, name TEXT NOT NULL)"),
+            ),
+            (
+                1,
+                "filled".to_string(),
+                format!("ALTER TABLE filled ADD COLUMN c{number} INTEGER DEFAULT 1"),
+            ),
+        ] {
+            let before = snapshots();
+            run(&rt, 1, &sql);
+            if snapshots() == before {
+                continue;
+            }
+            found_full[kind] += 1;
+            let killed = directory.path().join(format!("killed_{kind}_{number}"));
+            copy(&files, &killed);
+            let again = open(&killed.join("full.rdb"), false);
+            let expected = columns(&rt, &table);
+            assert!(expected.is_some(), "{sql}");
+            assert_eq!(columns(&again, &table), expected, "{sql}");
+        }
+        if found_full.iter().all(|times| *times > 0) {
+            return;
+        }
+    }
+    panic!("the log was full {found_full:?} times");
+}

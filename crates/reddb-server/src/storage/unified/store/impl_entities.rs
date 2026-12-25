@@ -1059,13 +1059,29 @@ impl UnifiedStore {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         let _publication = self.vault_publication_lock.lock();
-        Self::outside_deferred_capture(|| {
-            self.finish_paged_write([StoreWalAction::SetAuxMetadata {
-                bytes: bytes.clone(),
-            }])
-        })?;
+        let action = StoreWalAction::SetAuxMetadata {
+            bytes: bytes.clone(),
+        };
+        self.with_aux_metadata(bytes, || {
+            Self::outside_deferred_capture(|| self.finish_paged_write([action]))
+        })
+    }
+
+    /// The new bytes are in memory before `write` puts them into the log. A
+    /// full log ends with a snapshot of the memory instead of the entry, which
+    /// then has to have them. The caller holds the publication lock.
+    fn with_aux_metadata(
+        &self,
+        bytes: Vec<u8>,
+        write: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let before = self.resident.aux_metadata();
         self.resident.set_aux_metadata(bytes);
-        Ok(())
+        let written = write();
+        if written.is_err() {
+            self.resident.set_aux_metadata(before);
+        }
+        written
     }
 
     pub(crate) fn publish_aux_metadata_and_rows(
@@ -1080,9 +1096,7 @@ impl UnifiedStore {
         actions.push(StoreWalAction::SetAuxMetadata {
             bytes: bytes.clone(),
         });
-        self.publish_control_rows(rows, actions)?;
-        self.resident.set_aux_metadata(bytes);
-        Ok(())
+        self.with_aux_metadata(bytes, || self.publish_control_rows(rows, actions))
     }
 
     /// Read the opaque store-level auxiliary metadata blob. Empty when unset.
