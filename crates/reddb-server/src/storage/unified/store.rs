@@ -578,6 +578,7 @@ pub(crate) const PHYSICAL_METADATA_KEY: &str = "physical";
 mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
+mod checkpoint_exchange;
 mod checkpoint_slices;
 #[cfg(test)]
 mod checkpoint_slices_test;
