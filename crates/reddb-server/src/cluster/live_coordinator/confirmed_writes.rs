@@ -120,18 +120,19 @@ impl Cluster {
             if i == 2 {
                 members[0] = cluster.writes.url.clone();
             }
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    NODES[i],
-                    &urls[i],
-                    (0..3)
-                        .map(|n| SupervisorPeer::data(NODES[n], &voters[n]))
-                        .collect(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
+            let times = Times::from_env();
+            let mut sup_cfg = SupervisorConfig::from_failover_profile(
+                NODES[i],
+                &urls[i],
+                (0..3)
+                    .map(|n| SupervisorPeer::data(NODES[n], &voters[n]))
+                    .collect(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            sup_cfg.lease_window_ms = times.lease_ms;
+            sup_cfg.lease_safety_margin_ms = times.margin_ms;
+            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
             let mut cfg = ClusterConfig::new(
                 "confirmed-writes",
                 NODES[i],
@@ -143,6 +144,7 @@ impl Cluster {
                     .collect(),
             );
             cfg.default_commit_policy = CommitPolicy::Quorum;
+            cfg.failover_unreachable_ms = times.failover_ms;
             let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
             coord
                 .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
@@ -288,6 +290,32 @@ fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
         .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
 }
 
+/// The times of a cluster with the aggressive profile and without
+/// `REDDB_CLUSTER_VOTERS`: `CONFIRMED_WRITE_TIMES` is `old` for the defaults up
+/// to v1.62.30, and anything else for the defaults after that.
+#[derive(Clone, Copy)]
+struct Times {
+    lease_ms: u64,
+    margin_ms: u64,
+    failover_ms: u64,
+}
+
+impl Times {
+    fn from_env() -> Self {
+        let (lease_ms, margin_ms, failover_ms) =
+            if std::env::var("CONFIRMED_WRITE_TIMES").as_deref() == Ok("old") {
+                (15_000, 10_000, 600)
+            } else {
+                (5_000, 2_500, 7_500)
+            };
+        Self {
+            lease_ms,
+            margin_ms,
+            failover_ms,
+        }
+    }
+}
+
 fn rounds() -> usize {
     std::env::var("CONFIRMED_WRITE_ROUNDS")
         .ok()
@@ -314,11 +342,13 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
 
         cluster.heartbeats.hold();
         cluster.writes.hold();
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 100)).await;
         cluster.sups[0].broadcast_heartbeat_once().await;
         for id in 21..=25 {
-            cluster.insert(id).await.unwrap();
-            confirmed.insert(id);
+            // An owner without a lease refuses them.
+            if cluster.insert(id).await.is_ok() {
+                confirmed.insert(id);
+            }
         }
         if heard_again {
             cluster.sups[0].broadcast_heartbeat_once().await;
@@ -386,7 +416,7 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         cluster.heartbeats.hold();
         let held = Instant::now();
-        while cluster.owner().1 == 1 && held.elapsed() < Duration::from_secs(8) {
+        while cluster.owner().1 == 1 && held.elapsed() < Duration::from_secs(20) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let held_ms = held.elapsed().as_millis();
