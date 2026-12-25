@@ -282,10 +282,9 @@ SELECT * FROM events AS OF TIMESTAMP 1710000000000;
 SELECT * FROM t AS OF SNAPSHOT 42;
 ```
 
-> [!WARNING]
-> **Don't write `AS OF` inside a subquery or a `WITH` query.** It is ignored there, so a
-> `DELETE` can remove rows that it should keep. See the
-> [known issue](../reference/limitations.md#known-issues).
+`AS OF` works only in a `SELECT` that reads one table directly. In a subquery, a `WITH`
+query, a `UNION`, a view or `INSERT ... SELECT` it is an error: see
+[Known Issues](../reference/limitations.md#known-issues).
 
 Grammar:
 
@@ -313,7 +312,8 @@ Grammar:
   `CurrentSnapshotGuard` is installed for the scope of the
   statement. Nested subqueries that don't declare their own
   `AS OF` inherit the installed snapshot — they see the same
-  historical state.
+  historical state. A nested `AS OF` that names another version is an
+  error.
 - Unknown commits / branches / tags raise `NotFound`.
 - Malformed `AS OF` (e.g. `AS OF COMMIT 42` instead of a string
   literal) raises a parse error.
