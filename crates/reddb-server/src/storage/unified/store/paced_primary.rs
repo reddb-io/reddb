@@ -3537,6 +3537,8 @@ mod tests {
             const GROWN: i64 = 7_000;
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("many.rdb");
+            // Otherwise they all wait for a long log.
+            super::super::checkpoint_delta::save_by_deltas_only_for_test(true);
             let small: Vec<String> = (0..8).map(|n| format!("small_{n}")).collect();
             let mut rows = LARGE;
             {

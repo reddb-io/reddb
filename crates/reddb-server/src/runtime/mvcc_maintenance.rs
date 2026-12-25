@@ -723,11 +723,20 @@ mod tests {
     /// again: its log grew until memory ended it.
     #[test]
     fn a_table_that_grew_past_the_list_of_changed_rows_is_saved_again() {
+        one_save_at_the_limit_of_the_log(12_500);
+    }
+
+    /// Its changes fit in deltas, and one came every ten thousand rows.
+    #[test]
+    fn a_table_is_saved_once_when_the_log_is_at_its_limit() {
+        one_save_at_the_limit_of_the_log(40_000);
+    }
+
+    fn one_save_at_the_limit_of_the_log(first: usize) {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         use crate::storage::unified::store::{
             set_reader_deferral_wal_bytes_max_for_test, MAINTENANCE_PACED_FROM_ROWS,
         };
-        const FIRST: usize = 12_500;
         let directory = tempfile::tempdir().unwrap();
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("grown.rdb"))
@@ -755,25 +764,24 @@ mod tests {
             total += rows;
             total
         };
-        insert(FIRST);
+        insert(first);
         runtime.checkpoint().unwrap();
         let copies = store.paced_primary_telemetry().cut_accepted;
-        // The copy is due from half of this on.
         const LOG: u64 = 4 * 1024 * 1024;
         set_reader_deferral_wal_bytes_max_for_test(LOG);
 
-        let past = (MAINTENANCE_PACED_FROM_ROWS as usize).max(FIRST + CHECKPOINT_MUTATIONS_MAX);
+        let past = (MAINTENANCE_PACED_FROM_ROWS as usize).max(first + CHECKPOINT_MUTATIONS_MAX);
         let mut log = 0;
         let mut saved_at = None;
         let mut large_since = None;
         while saved_at.is_none() {
-            let rows = insert(if large_since.is_none() { 500 } else { 10 });
+            let rows = insert(if log < LOG { 500 } else { 10 });
             let now = store.wal_bytes();
             if now < log / 2 {
                 saved_at = Some(rows);
             }
             log = log.max(now);
-            if rows > past + 1_000 {
+            if rows > past && log >= LOG {
                 let since = *large_since.get_or_insert_with(std::time::Instant::now);
                 assert!(
                     since.elapsed() < std::time::Duration::from_secs(60),
@@ -784,9 +792,12 @@ mod tests {
         }
         set_reader_deferral_wal_bytes_max_for_test(0);
         eprintln!("saved at {saved_at:?} rows, {log} bytes of log, longest statement {longest:?}");
-        assert!(log >= LOG / 2, "copied with {log} bytes of log");
+        assert!(log >= LOG, "copied with {log} bytes of log");
         let paced = store.paced_primary_telemetry();
-        assert!(paced.cut_accepted > copies, "not beside the writers: {paced:?}");
+        assert!(
+            paced.cut_accepted > copies,
+            "not beside the writers: {paced:?}"
+        );
         let result = runtime
             .execute_query("SELECT COUNT(*) AS n FROM grown")
             .unwrap();
