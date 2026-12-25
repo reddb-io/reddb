@@ -362,7 +362,7 @@ impl RedDBRuntime {
                     let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
-                    self.inner.probabilistic.replayed_names.lock().clear();
+                    self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
                     if !already_owned {
                         store.record_publication_lock_timings(

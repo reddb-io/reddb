@@ -462,6 +462,38 @@ impl UnifiedStore {
         map.remove(Self::canonical_collection(collection))
     }
 
+    /// A stored row holds the whole state of its sketch, so changes before it
+    /// in the log must not be added to it again.
+    pub(super) fn forget_sketch_changes_before(
+        &self,
+        action: &StoreWalAction,
+    ) -> Result<(), StoreError> {
+        let (collection, records) = match action {
+            StoreWalAction::UpsertEntityRecord { collection, record } => {
+                (collection, std::slice::from_ref(record))
+            }
+            StoreWalAction::BulkUpsertEntityRecords {
+                collection,
+                records,
+            } => (collection, records.as_slice()),
+            _ => return Ok(()),
+        };
+        if collection != crate::runtime::SKETCHES_STATE_COLLECTION {
+            return Ok(());
+        }
+        let mut changes = self.replayed_probabilistic_deltas.lock();
+        for record in records {
+            if changes.is_empty() {
+                break;
+            }
+            let (row, _) = Self::deserialize_entity_record(record, self.format_version())?;
+            if let Some((kind, name)) = crate::runtime::sketch_of_state_row(&row) {
+                changes.retain(|change| change.0 != kind || change.2 != name);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn take_replayed_probabilistic_deltas(&self) -> Vec<(u8, u8, String, Vec<Vec<u8>>)> {
         let mut deltas = self.replayed_probabilistic_deltas.lock();
         std::mem::take(&mut *deltas)

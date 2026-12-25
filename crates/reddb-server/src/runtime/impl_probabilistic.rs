@@ -38,6 +38,31 @@ fn prob_kind_tag_for_wal_kind(kind: u8) -> Option<&'static str> {
         _ => None,
     }
 }
+
+fn prob_wal_kind_for_tag(tag: &str) -> Option<u8> {
+    [
+        PROB_WAL_KIND_HLL,
+        PROB_WAL_KIND_SKETCH,
+        PROB_WAL_KIND_FILTER,
+    ]
+    .into_iter()
+    .find(|kind| prob_kind_tag_for_wal_kind(*kind) == Some(tag))
+}
+
+/// The sketch whose whole state `entity` holds, a row of
+/// [`SKETCHES_STATE_COLLECTION`].
+pub(crate) fn sketch_of_state_row(entity: &UnifiedEntity) -> Option<(u8, String)> {
+    let EntityData::Row(row) = &entity.data else {
+        return None;
+    };
+    let (Some(Value::Text(name)), Some(Value::Text(tag))) =
+        (row.get_field("key"), row.get_field(PROB_STATE_KIND_FIELD))
+    else {
+        return None;
+    };
+    Some((prob_wal_kind_for_tag(tag)?, name.to_string()))
+}
+
 const PROB_ENCODING_RAW_V1: &str = "raw-v1";
 const PROB_WAL_KIND_HLL: u8 = 1;
 const PROB_WAL_KIND_SKETCH: u8 = 2;
@@ -149,6 +174,7 @@ impl RedDBRuntime {
                         entry.name
                     )));
                 };
+                self.mark_sketch_unsaved(PROB_WAL_KIND_HLL, &entry.name);
                 hlls.insert(entry.name, hll);
             }
         }
@@ -174,6 +200,7 @@ impl RedDBRuntime {
                             entry.name
                         ))
                     })?;
+                self.mark_sketch_unsaved(PROB_WAL_KIND_SKETCH, &entry.name);
                 sketches.insert(entry.name, sketch);
             }
         }
@@ -198,6 +225,7 @@ impl RedDBRuntime {
                         entry.name
                     ))
                 })?;
+                self.mark_sketch_unsaved(PROB_WAL_KIND_FILTER, &entry.name);
                 filters.insert(entry.name, filter);
             }
         }
@@ -205,10 +233,8 @@ impl RedDBRuntime {
         // 2. Load authoritative state from each probabilistic structure's own
         //    collection (`<name>`), overriding any legacy `red.config` fallback.
         self.load_probabilistic_collection_states()?;
-        // 3. Apply standalone post-checkpoint probabilistic WAL deltas on top
-        //    of the collection base. In cluster mode, mutations persist directly
-        //    into the replicated collection and never write local probabilistic
-        //    WAL deltas, so this is a no-op there.
+        // 3. Apply what the log holds beyond the stored rows. In a cluster and
+        //    on a primary every change writes the row, so there is nothing.
         self.apply_replayed_probabilistic_deltas()?;
         Ok(())
     }
@@ -265,6 +291,7 @@ impl RedDBRuntime {
             })?;
             for (name, (_, kind, payload)) in latest_by_name {
                 self.install_probabilistic_state(&kind, &name, payload.as_deref());
+                self.mark_sketch_saved(&kind, &name);
                 stored.insert(name);
             }
         }
@@ -313,6 +340,9 @@ impl RedDBRuntime {
             })?;
             if let Some((_, kind, bytes)) = latest {
                 self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
+                if let Some(kind) = prob_wal_kind_for_tag(&kind) {
+                    self.mark_sketch_unsaved(kind, &coll.name);
+                }
             }
         }
         Ok(())
@@ -749,23 +779,27 @@ impl RedDBRuntime {
     }
 
     fn drop_probabilistic_collection_state(&self, kind_tag: &str, name: &str) -> RedDBResult<()> {
-        if self.has_cluster_coordinator() || self.primary_replication().is_some() {
+        if self.sketch_changes_write_the_row() {
             // Write a monotonic tombstone row so RF=3 mirrors / replicas drop
             // the sketch from memory cleanly via `sync_replicated_aux_state`.
             self.write_sketch_state_row(kind_tag, name, None)
         } else {
-            self.delete_sketch_state_rows(name)?;
+            let (rows, _) = self.sketch_state_rows(name)?;
+            self.remove_sketch_rows(SKETCHES_STATE_COLLECTION, &rows)?;
+            self.mark_sketch_saved(kind_tag, name);
             Ok(())
         }
     }
 
-    fn delete_sketch_state_rows(&self, name: &str) -> RedDBResult<u64> {
+    /// The rows of one sketch and the highest version among them. More than
+    /// one is left when a server is killed while it replaces a row.
+    fn sketch_state_rows(&self, name: &str) -> RedDBResult<(Vec<EntityId>, u64)> {
         let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) else {
-            return Ok(0);
-        };
-        let mut old_ids = Vec::new();
+        let mut ids = Vec::new();
         let mut max_version = 0u64;
+        let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) else {
+            return Ok((ids, max_version));
+        };
         manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(row) = &entity.data {
                 if row.get_field(PROB_STATE_KIND_FIELD).is_some()
@@ -777,13 +811,12 @@ impl RedDBRuntime {
                         _ => 0,
                     };
                     max_version = max_version.max(version);
-                    old_ids.push(entity.id);
+                    ids.push(entity.id);
                 }
             }
             true
         })?;
-        self.remove_sketch_rows(SKETCHES_STATE_COLLECTION, &old_ids)?;
-        Ok(max_version)
+        Ok((ids, max_version))
     }
 
     fn remove_sketch_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
@@ -792,6 +825,9 @@ impl RedDBRuntime {
         self.announce_removed_rows(collection, kind, &removed, records)
     }
 
+    /// Stores the whole state of a sketch, `None` once it is dropped. The new
+    /// row is there before the old one goes: whenever the server is killed, one
+    /// of them is left, and of two the higher version counts.
     fn write_sketch_state_row(
         &self,
         kind_tag: &str,
@@ -799,7 +835,7 @@ impl RedDBRuntime {
         bytes: Option<&[u8]>,
     ) -> RedDBResult<()> {
         self.ensure_sketches_state_collection()?;
-        let max_version = self.delete_sketch_state_rows(name)?;
+        let (old_rows, max_version) = self.sketch_state_rows(name)?;
         let next_version = max_version.saturating_add(1);
         let store = self.inner.db.snapshot().store();
         let value_field = match bytes {
@@ -840,7 +876,8 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))
         })?;
         self.announce_new_row(collection, kind, id, records)?;
-        Ok(())
+        self.mark_sketch_saved(kind_tag, name);
+        self.remove_sketch_rows(collection, &old_rows)
     }
 
     /// Remove any legacy `probabilistic.*` row from `red.config` if an upgraded
@@ -851,6 +888,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Writes the row of every sketch that changed since its row was written.
     pub(crate) fn persist_probabilistic_snapshots(&self) -> RedDBResult<()> {
         // In cluster mode every probabilistic mutation is already persisted
         // atomically to its own replicated collection on the range owner and
@@ -859,89 +897,73 @@ impl RedDBRuntime {
         if self.has_cluster_coordinator() {
             return Ok(());
         }
-        let replayed_names = self.inner.probabilistic.replayed_names.lock().clone();
-        for (kind, name) in replayed_names {
-            let (prefix, present) = match kind {
-                PROB_WAL_KIND_HLL => (
-                    PROB_HLL_STATE_PREFIX,
-                    self.inner.probabilistic.hlls.read().contains_key(&name),
-                ),
-                PROB_WAL_KIND_SKETCH => (
-                    PROB_SKETCH_STATE_PREFIX,
-                    self.inner.probabilistic.sketches.read().contains_key(&name),
-                ),
-                PROB_WAL_KIND_FILTER => (
-                    PROB_FILTER_STATE_PREFIX,
-                    self.inner.probabilistic.filters.read().contains_key(&name),
-                ),
-                _ => {
-                    return Err(RedDBError::Internal(
-                        "unknown probabilistic WAL kind".into(),
-                    ))
-                }
-            };
-            if !present {
-                self.append_probabilistic_drop_delta(kind, &name)?;
-                if let Some(kind_tag) = prob_kind_tag_for_wal_kind(kind) {
-                    let _ = self.drop_probabilistic_collection_state(kind_tag, &name);
-                }
-                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
-            }
+        let unsaved = self.inner.probabilistic.unsaved.lock().clone();
+        for (kind, name) in unsaved {
+            self.save_sketch(kind, &name)?;
         }
-        let hll_snapshots: Vec<(String, Vec<u8>)> = {
-            let hlls =
-                probabilistic_read(&self.inner.probabilistic.hlls, "probabilistic HLL store");
-            hlls.iter()
-                .map(|(name, hll)| (name.clone(), hll.as_bytes().to_vec()))
-                .collect()
+        Ok(())
+    }
+
+    fn save_sketch(&self, kind: u8, name: &str) -> RedDBResult<()> {
+        let state = &self.inner.probabilistic;
+        let (prefix, bytes) = match kind {
+            PROB_WAL_KIND_HLL => (
+                PROB_HLL_STATE_PREFIX,
+                state.hlls.read().get(name).map(|h| h.as_bytes().to_vec()),
+            ),
+            PROB_WAL_KIND_SKETCH => (
+                PROB_SKETCH_STATE_PREFIX,
+                state.sketches.read().get(name).map(|s| s.as_bytes()),
+            ),
+            PROB_WAL_KIND_FILTER => (
+                PROB_FILTER_STATE_PREFIX,
+                state.filters.read().get(name).map(|f| f.as_bytes()),
+            ),
+            _ => {
+                return Err(RedDBError::Internal(
+                    "unknown probabilistic WAL kind".into(),
+                ))
+            }
         };
-        for (name, bytes) in hll_snapshots {
-            self.append_probabilistic_snapshot_delta(PROB_WAL_KIND_HLL, &name, bytes.clone())?;
+        if let Some(bytes) = bytes {
+            self.append_probabilistic_snapshot_delta(kind, name, bytes.clone())?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_PROBABILISTIC_SNAPSHOT_WAL").is_some() {
                 std::process::exit(213);
             }
-            self.persist_probabilistic_collection_state("hll", &name, &bytes)?;
-            self.cleanup_legacy_probabilistic_config_key(PROB_HLL_STATE_PREFIX, &name)?;
+            self.persist_probabilistic_blob(prefix, name, &bytes)?;
+            self.cleanup_legacy_probabilistic_config_key(prefix, name)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_PROBABILISTIC_SNAPSHOT_BLOB").is_some() {
                 std::process::exit(214);
             }
+        } else {
+            self.append_probabilistic_drop_delta(kind, name)?;
+            if let Some(tag) = prob_kind_tag_for_wal_kind(kind) {
+                self.drop_probabilistic_collection_state(tag, name)?;
+            }
+            self.cleanup_legacy_probabilistic_config_key(prefix, name)?;
         }
-
-        let sketch_snapshots: Vec<(String, Vec<u8>)> = {
-            let sketches = probabilistic_read(
-                &self.inner.probabilistic.sketches,
-                "probabilistic sketch store",
-            );
-            sketches
-                .iter()
-                .map(|(name, sketch)| (name.clone(), sketch.as_bytes()))
-                .collect()
-        };
-        for (name, bytes) in sketch_snapshots {
-            self.append_probabilistic_snapshot_delta(PROB_WAL_KIND_SKETCH, &name, bytes.clone())?;
-            self.persist_probabilistic_collection_state("sketch", &name, &bytes)?;
-            self.cleanup_legacy_probabilistic_config_key(PROB_SKETCH_STATE_PREFIX, &name)?;
-        }
-
-        let filter_snapshots: Vec<(String, Vec<u8>)> = {
-            let filters = probabilistic_read(
-                &self.inner.probabilistic.filters,
-                "probabilistic filter store",
-            );
-            filters
-                .iter()
-                .map(|(name, filter)| (name.clone(), filter.as_bytes()))
-                .collect()
-        };
-        for (name, bytes) in filter_snapshots {
-            self.append_probabilistic_snapshot_delta(PROB_WAL_KIND_FILTER, &name, bytes.clone())?;
-            self.persist_probabilistic_collection_state("filter", &name, &bytes)?;
-            self.cleanup_legacy_probabilistic_config_key(PROB_FILTER_STATE_PREFIX, &name)?;
-        }
-
         Ok(())
+    }
+
+    fn mark_sketch_unsaved(&self, kind: u8, name: &str) {
+        let mut unsaved = self.inner.probabilistic.unsaved.lock();
+        unsaved.insert((kind, name.to_string()));
+    }
+
+    fn mark_sketch_saved(&self, tag: &str, name: &str) {
+        if let Some(kind) = prob_wal_kind_for_tag(tag) {
+            let mut unsaved = self.inner.probabilistic.unsaved.lock();
+            unsaved.remove(&(kind, name.to_string()));
+        }
+    }
+
+    /// In a cluster and on a primary every change of a sketch stores its whole
+    /// state in a row, which the other servers get. A single server stores the
+    /// change alone in its log, and the row at the next checkpoint.
+    fn sketch_changes_write_the_row(&self) -> bool {
+        self.primary_replication().is_some() || self.has_cluster_coordinator()
     }
 
     fn append_probabilistic_add_delta(
@@ -982,11 +1004,9 @@ impl RedDBRuntime {
         name: &str,
         operands: Vec<Vec<u8>>,
     ) -> RedDBResult<()> {
-        // In cluster mode every probabilistic mutation is persisted directly to
-        // its own replicated collection in the engine WAL and quorum-replicated
-        // across mirrors. Skipping the node-local probabilistic delta WAL avoids
-        // stale local WAL snapshots rewinding newer replicated state on reboot.
-        if self.has_cluster_coordinator() {
+        // The row holds the change already. With both in the log, the next
+        // start would count it twice.
+        if self.sketch_changes_write_the_row() {
             return Ok(());
         }
         self.inner
@@ -994,7 +1014,11 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .append_probabilistic_delta_record(kind, operation, name, operands)
-            .map_err(|err| RedDBError::Internal(format!("append probabilistic WAL delta: {err}")))
+            .map_err(|err| {
+                RedDBError::Internal(format!("append probabilistic WAL delta: {err}"))
+            })?;
+        self.mark_sketch_unsaved(kind, name);
+        Ok(())
     }
 
     fn apply_replayed_probabilistic_deltas(&self) -> RedDBResult<()> {
@@ -1033,9 +1057,14 @@ impl RedDBRuntime {
                 }
             };
             if matches!(operation, PROB_WAL_OP_ADD | PROB_WAL_OP_DELETE) && !present {
-                return Err(RedDBError::Internal(format!(
-                    "probabilistic WAL mutation has no base state for '{name}'"
-                )));
+                // Older versions removed the row of a sketch before they wrote
+                // the new one. One lost sketch must not keep all the rest away.
+                tracing::error!(
+                    sketch = %name,
+                    kind = prob_kind_tag_for_wal_kind(kind).unwrap_or("unknown"),
+                    "a change in the log belongs to a sketch that is not stored; the change is left out"
+                );
+                continue;
             }
             if operation == PROB_WAL_OP_DROP && !operands.is_empty() {
                 return Err(RedDBError::Internal(
@@ -1060,11 +1089,7 @@ impl RedDBRuntime {
                     ));
                 }
             }
-            self.inner
-                .probabilistic
-                .replayed_names
-                .lock()
-                .insert((kind, name));
+            self.inner.probabilistic.unsaved.lock().insert((kind, name));
         }
         Ok(())
     }
@@ -1087,47 +1112,7 @@ impl RedDBRuntime {
             touched.insert((kind, name));
         }
         for (kind, name) in touched {
-            let (prefix, bytes) = match kind {
-                PROB_WAL_KIND_HLL => (
-                    PROB_HLL_STATE_PREFIX,
-                    self.inner
-                        .probabilistic
-                        .hlls
-                        .read()
-                        .get(&name)
-                        .map(|h| h.as_bytes().to_vec()),
-                ),
-                PROB_WAL_KIND_SKETCH => (
-                    PROB_SKETCH_STATE_PREFIX,
-                    self.inner
-                        .probabilistic
-                        .sketches
-                        .read()
-                        .get(&name)
-                        .map(|s| s.as_bytes()),
-                ),
-                PROB_WAL_KIND_FILTER => (
-                    PROB_FILTER_STATE_PREFIX,
-                    self.inner
-                        .probabilistic
-                        .filters
-                        .read()
-                        .get(&name)
-                        .map(|f| f.as_bytes()),
-                ),
-                _ => unreachable!("kind validated above"),
-            };
-            if let Some(bytes) = bytes {
-                self.append_probabilistic_snapshot_delta(kind, &name, bytes.clone())?;
-                self.persist_probabilistic_blob(prefix, &name, &bytes)?;
-                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
-            } else {
-                self.append_probabilistic_drop_delta(kind, &name)?;
-                if let Some(kind_tag) = prob_kind_tag_for_wal_kind(kind) {
-                    let _ = self.drop_probabilistic_collection_state(kind_tag, &name);
-                }
-                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
-            }
+            self.save_sketch(kind, &name)?;
         }
         Ok(())
     }
@@ -1451,7 +1436,7 @@ impl RedDBRuntime {
                             .map(|element| element.as_bytes().to_vec())
                             .collect(),
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
+                    if self.sketch_changes_write_the_row() {
                         self.persist_probabilistic_blob(
                             PROB_HLL_STATE_PREFIX,
                             name,
@@ -1636,12 +1621,12 @@ impl RedDBRuntime {
                     return Err(RedDBError::NotFound(format!("HLL '{}' not found", name)));
                 }
                 state
-                    .replayed_names
+                    .unsaved
                     .lock()
                     .insert((PROB_WAL_KIND_HLL, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_collection_state("hll", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_HLL, name)?;
+                    self.drop_probabilistic_collection_state("hll", name)?;
                     self.cleanup_legacy_probabilistic_config_key(PROB_HLL_STATE_PREFIX, name)?;
                     self.invalidate_result_cache();
                 }
@@ -1738,7 +1723,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec(), count.to_le_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
+                    if self.sketch_changes_write_the_row() {
                         self.persist_probabilistic_blob(
                             PROB_SKETCH_STATE_PREFIX,
                             name,
@@ -1868,12 +1853,12 @@ impl RedDBRuntime {
                     return Err(RedDBError::NotFound(format!("SKETCH '{}' not found", name)));
                 }
                 state
-                    .replayed_names
+                    .unsaved
                     .lock()
                     .insert((PROB_WAL_KIND_SKETCH, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_collection_state("sketch", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_SKETCH, name)?;
+                    self.drop_probabilistic_collection_state("sketch", name)?;
                     self.cleanup_legacy_probabilistic_config_key(PROB_SKETCH_STATE_PREFIX, name)?;
                     self.invalidate_result_cache();
                 }
@@ -1958,7 +1943,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
+                    if self.sketch_changes_write_the_row() {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,
                             name,
@@ -2006,7 +1991,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
+                    if self.sketch_changes_write_the_row() {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,
                             name,
@@ -2090,12 +2075,12 @@ impl RedDBRuntime {
                     return Err(RedDBError::NotFound(format!("FILTER '{}' not found", name)));
                 }
                 state
-                    .replayed_names
+                    .unsaved
                     .lock()
                     .insert((PROB_WAL_KIND_FILTER, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_collection_state("filter", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_FILTER, name)?;
+                    self.drop_probabilistic_collection_state("filter", name)?;
                     self.cleanup_legacy_probabilistic_config_key(PROB_FILTER_STATE_PREFIX, name)?;
                     self.invalidate_result_cache();
                 }
@@ -2495,6 +2480,144 @@ mod recovery_tests {
                 runtime.checkpoint().expect("recovered checkpoint");
                 runtime.graceful_shutdown(false).expect("shutdown");
             }
+        }
+    }
+
+    fn answers(runtime: &RedDBRuntime) -> [String; 3] {
+        [
+            ("SKETCH COUNT frequencies 'red'", "estimate"),
+            ("HLL COUNT visitors", "count"),
+            ("FILTER CHECK seen 'carol'", "exists"),
+        ]
+        .map(|(question, column)| {
+            let answer = runtime.execute_query(question).expect(question);
+            let value = answer.result.records[0].get(column).expect(column);
+            value.display_string()
+        })
+    }
+
+    fn run_all(runtime: &RedDBRuntime, statements: &[&str]) {
+        for sql in statements {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    }
+
+    const CREATE_ALL: &[&str] = &[
+        "CREATE SKETCH frequencies",
+        "CREATE HLL visitors",
+        "CREATE FILTER seen",
+    ];
+
+    /// Servers that stop without a checkpoint, first on their own and then as a
+    /// primary, where each change stores the whole sketch.
+    #[test]
+    fn a_change_counts_once_after_a_kill() {
+        let primary = crate::replication::ReplicationConfig::primary;
+        let single = crate::replication::ReplicationConfig::standalone;
+        for [first, second] in [
+            [primary(), primary()],
+            [single(), primary()],
+            [primary(), single()],
+            [single(), single()],
+        ] {
+            let what = format!("{:?}, then {:?}", first.role, second.role);
+            let directory = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+            let open = |replication: &crate::replication::ReplicationConfig| {
+                let options = options.clone().with_replication(replication.clone());
+                RedDBRuntime::with_options(options)
+                    .unwrap_or_else(|error| panic!("{what}: {error}"))
+            };
+            let runtime = open(&first);
+            run_all(&runtime, CREATE_ALL);
+            run_all(&runtime, &["SKETCH ADD frequencies 'red' 1"]);
+            runtime.checkpoint().expect("checkpoint");
+            run_all(
+                &runtime,
+                &[
+                    "SKETCH ADD frequencies 'red' 1",
+                    "HLL ADD visitors 'alice' 'bob'",
+                    "FILTER ADD seen 'carol'",
+                    "FILTER ADD seen 'carol'",
+                ],
+            );
+            drop(runtime);
+            let runtime = open(&second);
+            assert_eq!(answers(&runtime), ["2", "2", "true"], "{what}");
+            run_all(
+                &runtime,
+                &[
+                    "SKETCH ADD frequencies 'red' 1",
+                    "HLL ADD visitors 'carol'",
+                    "FILTER DELETE seen 'carol'",
+                ],
+            );
+            assert_eq!(answers(&runtime), ["3", "3", "true"], "{what}");
+            drop(runtime);
+            let runtime = open(&second);
+            assert_eq!(answers(&runtime), ["3", "3", "true"], "{what}");
+            run_all(
+                &runtime,
+                &["FILTER DELETE seen 'carol'", "DROP HLL visitors"],
+            );
+            drop(runtime);
+            let runtime = open(&first);
+            assert!(
+                runtime.execute_query("HLL COUNT visitors").is_err(),
+                "{what}"
+            );
+            run_all(&runtime, &["CREATE HLL visitors"]);
+            assert_eq!(answers(&runtime), ["3", "0", "false"], "{what}");
+        }
+    }
+
+    /// What older versions leave in the log: a change next to the row that has
+    /// it, and a change of a sketch whose row was removed to be written again.
+    #[test]
+    fn logs_of_older_versions_start_and_count_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        run_all(&runtime, CREATE_ALL);
+        runtime.checkpoint().expect("checkpoint");
+        run_all(&runtime, &["SKETCH ADD frequencies 'red' 3"]);
+        let sketch = {
+            let sketches = runtime.inner.probabilistic.sketches.read();
+            sketches["frequencies"].as_bytes()
+        };
+        runtime
+            .persist_probabilistic_collection_state("sketch", "frequencies", &sketch)
+            .expect("row");
+        let (rows, _) = runtime.sketch_state_rows("visitors").expect("rows");
+        assert_eq!(rows.len(), 1);
+        run_all(&runtime, &["HLL ADD visitors 'alice'"]);
+        runtime
+            .remove_sketch_rows(super::SKETCHES_STATE_COLLECTION, &rows)
+            .expect("remove");
+        drop(runtime);
+
+        let runtime = RedDBRuntime::with_options(options).expect("start");
+        assert!(runtime.execute_query("HLL COUNT visitors").is_err());
+        run_all(&runtime, &["CREATE HLL visitors"]);
+        assert_eq!(answers(&runtime), ["3", "0", "false"]);
+    }
+
+    #[test]
+    fn a_checkpoint_leaves_unchanged_sketches_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        run_all(&runtime, CREATE_ALL);
+        run_all(&runtime, &["SKETCH ADD frequencies 'red' 1"]);
+        let version = |name| runtime.sketch_state_rows(name).expect("rows");
+        let (changed, unchanged) = (version("frequencies"), version("seen"));
+        for _ in 0..2 {
+            runtime.checkpoint().expect("checkpoint");
+            assert_eq!(version("seen"), unchanged);
+            let (rows, saved) = version("frequencies");
+            assert_eq!((rows.len(), saved), (1, changed.1 + 1));
         }
     }
 

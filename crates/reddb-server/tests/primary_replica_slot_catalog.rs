@@ -506,6 +506,11 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         .execute_query("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')")
         .expect("insert after promotion");
     let head_lsn = runtime.primary_logical_head_lsn();
+    runtime
+        .primary_replication()
+        .expect("primary")
+        .sync_durable_projections()
+        .expect("the records reach the files");
     let promoted_segment = reddb_file::PrimaryReplicaWalSegment::read_from_path(
         promoted_plan.wal_segment_path(head_lsn),
     )

@@ -3322,6 +3322,9 @@ impl StoreCommitCoordinator {
                         let payload_bytes = payload.len() as u64;
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
+                        store.forget_sketch_changes_before(&action).map_err(|err| {
+                            io::Error::other(format!("failed to replay store wal action: {err}"))
+                        })?;
                         match action {
                             StoreWalAction::BulkUpsertEntityRecords {
                                 collection,
@@ -3750,6 +3753,9 @@ impl StoreCommitCoordinator {
             for payload in actions {
                 let action = StoreWalAction::decode(&payload)?;
                 applied = true;
+                store.forget_sketch_changes_before(&action).map_err(|err| {
+                    io::Error::other(format!("failed to replay store wal action: {err}"))
+                })?;
                 store.apply_replayed_action(&action, false).map_err(|err| {
                     io::Error::other(format!("failed to replay store wal action: {err}"))
                 })?;
