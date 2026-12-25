@@ -1245,6 +1245,8 @@ impl crate::RedDBRuntime {
                 cut_aborted_identity_or_state = paced.cut_aborted_identity_or_state,
                 cut_aborted_uncommitted_xmin = paced.cut_aborted_uncommitted_xmin,
                 final_cut_lock_hold_us_max = paced.final_cut_lock_hold_us_max,
+                final_cut_rows = paced.final_cut_rows,
+                catchup_ended_early = paced.catchup_ended_early.unwrap_or("no"),
                 watermark_drains = fp.watermark_drains,
                 last_fallback_reason = paced.last_fallback_reason.unwrap_or("none"),
                 "off-lock first publication completed"

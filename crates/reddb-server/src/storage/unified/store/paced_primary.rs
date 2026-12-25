@@ -36,11 +36,10 @@ const MAX_OFF_LOCK_CATCHUP_PASSES: usize = 5;
 /// Changed-ID tail size considered small enough to finish directly inside the
 /// final publication cut without another off-lock pass.
 const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
-/// Maximum changed-ID tail allowed to hand off directly to the final cut when
-/// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
-/// of discarding the staged tree and forcing a full synchronous rebuild.
-const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+/// Changed rows the final cut takes with the writers held when off-lock
+/// catch-up doesn't converge. Without the staged tree the cut writes these rows
+/// too, and all staged ones with them. The limit is for the memory of the cut.
+const FINAL_CUT_ROWS_MAX: usize = super::super::checkpoint_delta::FIRST_PUB_MAX_DRAINED_IDS / 2;
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
 /// collection so sustained write overload hands off or aborts promptly.
 /// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
@@ -67,6 +66,10 @@ pub(crate) struct PacedPrimaryTelemetry {
     pub cut_aborted_identity_or_state: u64,
     pub cut_aborted_uncommitted_xmin: u64,
     pub final_cut_lock_hold_us_max: u64,
+    /// Changed rows the last final cut found.
+    pub final_cut_rows: u64,
+    /// Why the last off-lock catch-up ended before its tail was short.
+    pub catchup_ended_early: Option<&'static str>,
     pub last_fallback_reason: Option<&'static str>,
 }
 
@@ -159,6 +162,8 @@ pub(super) struct PreparedCollection {
     snapshot_deferred_rows: Vec<EntityId>,
     snapshot_untracked_visibility_revision: u64,
     staged_entity_count: u64,
+    /// Bytes of a row off-lock catch-up wrote, on average. Zero before it did.
+    caught_up_row_bytes: usize,
     _staging_first_pub_guard: Option<super::super::checkpoint_delta::StagingFirstPublicationGuard>,
 }
 
@@ -540,7 +545,7 @@ impl PreparedCollection {
     /// Returns `Ok(None)` (fail closed to full synchronous rebuild) only if
     /// segment consolidation/overflow invalidated mutation tracking, the
     /// backing changed concurrently, a row references a hidden graph record,
-    /// or more than `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
+    /// or more rows changed since the last pass than [`Self::fits_final_cut`].
     pub(super) fn catch_up_in_checkpoint(
         &self,
         store: &UnifiedStore,
@@ -599,12 +604,13 @@ impl PreparedCollection {
         {
             let mut t = store.paced_primary_telemetry.lock();
             t.max_changed_ids = t.max_changed_ids.max(delta_ids.len() as u64);
+            t.final_cut_rows = delta_ids.len() as u64;
         }
-        if delta_ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+        if !self.fits_final_cut(store, delta_ids.len()) {
             record_cut_hold();
             let mut t = store.paced_primary_telemetry.lock();
             t.cut_aborted_delta_limit += 1;
-            t.last_fallback_reason = Some("delta exceeded CHECKPOINT_MUTATIONS_MAX at final cut");
+            t.last_fallback_reason = Some("too many changed rows at final cut");
             return Ok(None);
         }
 
@@ -940,6 +946,24 @@ impl PreparedCollection {
         }))
     }
 
+    /// Whether the final cut may take `rows` changed rows in one piece. Up to a
+    /// full journal always; more only if their size is known and they fit into
+    /// the memory a delta may use.
+    fn fits_final_cut(&self, store: &UnifiedStore, rows: usize) -> bool {
+        if rows <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+            return true;
+        }
+        let limits = store.posting_limits();
+        let indexes = self
+            .key_index
+            .as_ref()
+            .map_or(0, |keys| keys.secondary.len() + usize::from(keys.indexed));
+        rows <= FINAL_CUT_ROWS_MAX
+            && self.caught_up_row_bytes > 0
+            && rows.saturating_mul(self.caught_up_row_bytes) <= limits.bytes
+            && rows.saturating_mul(indexes) <= limits.entries
+    }
+
     /// Bounded live-migration multi-pass catch-up executed completely outside
     /// the final publication fence (`M-14` Stage 1).
     ///
@@ -956,8 +980,10 @@ impl PreparedCollection {
         batch_byte_limit: usize,
         read_limit: usize,
     ) -> Result<bool, StoreError> {
+        store.paced_primary_telemetry.lock().catchup_ended_early = None;
         let mut work_elapsed = std::time::Duration::ZERO;
         let mut cumulative_bytes = 0usize;
+        let mut cumulative_rows = 0usize;
         let mut prev_delta_len = usize::MAX;
         let dense_rows = store.dense_checkpoint_rows(&self.collection);
         let decode_limit = 1024 * 1024;
@@ -1038,22 +1064,24 @@ impl PreparedCollection {
                         Some("off-lock catch-up exceeded mutation tracking ceiling");
                     return Ok(false);
                 }
-                if work_elapsed >= OFF_LOCK_CATCHUP_TIME_BUDGET
-                    || cumulative_bytes >= OFF_LOCK_CATCHUP_BYTES_BUDGET
-                    || (pass >= 2 && delta_len >= prev_delta_len)
-                {
-                    if delta_len <= OFF_LOCK_FINAL_CUT_HANDOFF_MAX {
-                        // Tail already fits cleanly within half of
-                        // `CHECKPOINT_MUTATIONS_MAX`: hand off directly to
-                        // `catch_up_in_checkpoint` instead of discarding the
-                        // staged tree and triggering a full synchronous rebuild.
-                        return Ok(true);
-                    }
+                let ended_early = if work_elapsed >= OFF_LOCK_CATCHUP_TIME_BUDGET {
+                    Some("off-lock catch-up took too long")
+                } else if cumulative_bytes >= OFF_LOCK_CATCHUP_BYTES_BUDGET {
+                    Some("off-lock catch-up wrote too many bytes")
+                } else if pass >= 2 && delta_len >= prev_delta_len {
+                    Some("writers were as fast as off-lock catch-up")
+                } else {
+                    None
+                };
+                if let Some(reason) = ended_early {
+                    let fits = self.fits_final_cut(store, delta_len);
                     let mut t = store.paced_primary_telemetry.lock();
-                    t.cut_aborted_pass_budget += 1;
-                    t.last_fallback_reason =
-                        Some("off-lock catch-up exceeded time/byte/convergence budget");
-                    return Ok(false);
+                    t.catchup_ended_early = Some(reason);
+                    if !fits {
+                        t.cut_aborted_pass_budget += 1;
+                        t.last_fallback_reason = Some(reason);
+                    }
+                    return Ok(fits);
                 }
                 let next_revisions = manager.checkpoint_revisions();
                 // Atomically commit the drain accumulator to `next_revisions`
@@ -1300,6 +1328,8 @@ impl PreparedCollection {
             drop(probe);
 
             cumulative_bytes = cumulative_bytes.saturating_add(pass_encoded_bytes);
+            cumulative_rows = cumulative_rows.saturating_add(upserts.len());
+            self.caught_up_row_bytes = cumulative_bytes.div_ceil(cumulative_rows.max(1));
             if cumulative_bytes > OFF_LOCK_CATCHUP_BYTES_BUDGET {
                 let mut t = store.paced_primary_telemetry.lock();
                 t.cut_aborted_pass_budget += 1;
@@ -1359,7 +1389,7 @@ impl PreparedCollection {
         }
 
         // After exhausting MAX_OFF_LOCK_CATCHUP_PASSES, verify the remaining
-        // tail still fits within CHECKPOINT_MUTATIONS_MAX before handing off.
+        // tail still fits into the final cut before handing off.
         let _publication = store.vault_publication_lock.lock();
         let Some(mutated_ids) = (match &self._staging_first_pub_guard {
             Some(guard) => guard
@@ -1378,14 +1408,14 @@ impl PreparedCollection {
             let mut t = store.paced_primary_telemetry.lock();
             t.max_changed_ids = t.max_changed_ids.max(remaining as u64);
         }
-        if remaining > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
-            let mut t = store.paced_primary_telemetry.lock();
+        let fits = self.fits_final_cut(store, remaining);
+        let mut t = store.paced_primary_telemetry.lock();
+        t.catchup_ended_early = Some("off-lock catch-up used all its passes");
+        if !fits {
             t.cut_aborted_pass_budget += 1;
-            t.last_fallback_reason =
-                Some("writers outran MAX_OFF_LOCK_CATCHUP_PASSES before final cut");
-            return Ok(false);
+            t.last_fallback_reason = t.catchup_ended_early;
         }
-        Ok(true)
+        Ok(fits)
     }
 }
 
@@ -1895,6 +1925,7 @@ impl UnifiedStore {
             snapshot_deferred_rows,
             snapshot_untracked_visibility_revision: t0_untracked_visibility_revision,
             staged_entity_count,
+            caught_up_row_bytes: 0,
             _staging_first_pub_guard: candidate._staging_first_pub_guard,
         };
 
@@ -3376,6 +3407,107 @@ mod tests {
             drop(reopened);
 
             assert_scrub_clean(&path, "m14 stage1 multi-pass off-lock catch-up");
+        });
+    }
+
+    /// The rows written during a pass don't get fewer from pass to pass when the
+    /// writers are as fast as the copy. The prepared table was thrown away then,
+    /// and the checkpoint wrote all of it again with the writers held (B-1170).
+    #[test]
+    fn a_first_save_keeps_its_prepared_table_beside_fast_writers() {
+        run_with_server_stack(|| {
+            const FIRST: i64 = 33_000;
+            const DURING: [i64; 3] = [9_000, 18_000, 20_000];
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("fast_writers.rdb");
+            let written: i64 = FIRST + DURING.iter().sum::<i64>();
+            {
+                let rt = open_disk_runtime(&path);
+                rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)")
+                    .expect("create table");
+                rt.execute_query("CREATE INDEX idx_t_grp ON t (grp)")
+                    .expect("create index");
+                insert_rows(&rt, "t", 0..FIRST);
+
+                let writer = rt.clone();
+                let hook = set_catchup_pass_hook(move |collection, pass| {
+                    if collection != "t" || pass >= DURING.len() {
+                        return;
+                    }
+                    let start = FIRST + DURING[..pass].iter().sum::<i64>();
+                    let rt = writer.clone();
+                    // A client has a thread of its own: only then is the
+                    // journal of changed rows emptied before it is full.
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn(move || {
+                            insert_rows(&rt, "t", start..start + DURING[pass]);
+                            for sql in [
+                                format!("UPDATE t SET grp = {} WHERE id < 5", 100 + pass),
+                                format!("UPDATE t SET grp = 200 WHERE id = {start}"),
+                                format!("DELETE FROM t WHERE id = {}", start + 1),
+                                format!("DELETE FROM t WHERE id = {}", 10 + pass),
+                            ] {
+                                rt.execute_query(&sql).expect(&sql);
+                            }
+                        })
+                        .expect("spawn")
+                        .join()
+                        .expect("writer");
+                });
+                let store = rt.db().store();
+                let prepared = store
+                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .expect("prepare");
+                drop(hook);
+                let told = store.paced_primary_telemetry();
+                let prepared =
+                    prepared.unwrap_or_else(|| panic!("the prepared table is gone: {told:?}"));
+                assert_eq!(
+                    told.catchup_ended_early,
+                    Some("writers were as fast as off-lock catch-up"),
+                    "{told:?}"
+                );
+
+                super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
+                store
+                    .persist_checkpoint(
+                        false,
+                        Some(&prepared),
+                        super::super::checkpoint_delta::ReaderDeferral::Never,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .expect("checkpoint");
+                let copied = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
+                assert!(copied < 500, "the whole table was written again: {copied}");
+                let told = store.paced_primary_telemetry();
+                assert_eq!(told.cut_accepted, 1, "{told:?}");
+                assert!(told.final_cut_rows >= DURING[2] as u64, "{told:?}");
+            }
+
+            let rt = open_disk_runtime(&path);
+            let count = |condition: &str| {
+                let sql = format!("SELECT COUNT(*) AS c FROM t WHERE {condition}");
+                let answer = rt.execute_query(&sql).expect(&sql);
+                match answer.result.records[0].get("c") {
+                    Some(Value::Integer(count)) => *count,
+                    other => panic!("{sql}: {other:?}"),
+                }
+            };
+            assert_eq!(count("id >= 0"), written - 6);
+            assert_eq!(count("grp = 102"), 5, "the last change of the first rows");
+            assert_eq!(count("grp = 100") + count("grp = 101"), 0, "older changes");
+            assert_eq!(count("grp = 200"), 3);
+            for pass in 0..DURING.len() {
+                let start = FIRST + DURING[..pass].iter().sum::<i64>();
+                assert_eq!(count(&format!("id = {}", start + 1)), 0);
+                assert_eq!(count(&format!("id = {}", start + 2)), 1);
+            }
+            assert_eq!(count(&format!("id = {}", written - 1)), 1);
+            rt.checkpoint().expect("checkpoint after the restart");
+            drop(rt);
+            assert_scrub_clean(&path, "a first save beside fast writers");
         });
     }
 
