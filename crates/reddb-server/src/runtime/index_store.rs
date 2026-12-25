@@ -3036,6 +3036,19 @@ impl IndexStore {
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
     }
 
+    #[cfg(test)]
+    pub(crate) fn admit_checkpoint_within(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<CheckpointAdmission> {
+        self.checkpoint_gate.admit_checkpoint(wait)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_closed_the_gate(&self) -> bool {
+        self.checkpoint_gate.state.lock().checkpoint
+    }
+
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
         let admission = self.admit_mutation();
         let state = self.collection_mutation_state(collection);

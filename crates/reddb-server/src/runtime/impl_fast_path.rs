@@ -4803,6 +4803,11 @@ impl RedDBRuntime {
             }
         }
         let logical_id = target_logical?;
+        // Before the row lock, as in every other UPDATE and DELETE. With the
+        // row locked first, a statement already inside the gate can wait for
+        // this row while this one waits at the gate for the checkpoint, and
+        // the checkpoint waits for that statement until its time runs out.
+        let _admission = idx_store.admit_mutation();
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
 
@@ -6047,6 +6052,74 @@ mod tests {
         }
         assert_eq!(by_plan.get("pro"), Some(&2));
         assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    /// Two updates of one row and a checkpoint: none waits until a time runs
+    /// out. The first update is logged and not committed when the second one
+    /// waits for its row and the checkpoint for both.
+    #[test]
+    fn a_checkpoint_does_not_wait_in_a_circle_with_two_updates_of_a_row() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE hot (id BIGINT PRIMARY KEY, n BIGINT)")
+            .expect("create");
+        rt.execute_query("INSERT INTO hot (id, n) VALUES (1, 0)")
+            .expect("seed");
+        let index_store = rt.index_store_ref();
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed() < LONG, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).expect("test waits");
+                    let _ = may_go_on.recv_timeout(LONG);
+                })));
+                rt.execute_query_with_params(
+                    "UPDATE hot SET n = n + 1 WHERE id = $1",
+                    &[Value::BigInt(1)],
+                )
+            });
+            is_logged
+                .recv_timeout(LONG)
+                .expect("the first update took the one-row way");
+            let second = scope
+                .spawn(|| rt.execute_query("UPDATE hot SET n = n + 10 WHERE id = 1 AND n >= 0"));
+            wait_for("the second update marks the table", &|| {
+                index_store.indexed_mutation_active_for("hot")
+            });
+            // Shorter than an update waits at the gate, so a circle fails here.
+            let checkpoint = scope.spawn(|| {
+                index_store
+                    .admit_checkpoint_within(std::time::Duration::from_secs(3))
+                    .is_some()
+            });
+            wait_for("the checkpoint closes the gate", &|| {
+                index_store.checkpoint_closed_the_gate()
+            });
+            go_on.send(()).expect("the first update waits");
+            assert!(
+                checkpoint.join().expect("checkpoint"),
+                "the checkpoint waited for updates that waited for it"
+            );
+            first.join().expect("first").expect("first update");
+            second.join().expect("second").expect("second update");
+        });
+        let found = rt
+            .execute_query("SELECT n FROM hot WHERE id = 1")
+            .expect("read");
+        let n = found.result.records[0].get("n");
+        assert!(
+            matches!(n, Some(Value::BigInt(11) | Value::Integer(11))),
+            "no update is lost: {n:?}"
+        );
     }
 
     #[test]
