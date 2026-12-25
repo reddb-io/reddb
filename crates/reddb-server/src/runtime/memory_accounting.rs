@@ -23,8 +23,8 @@
 //! before allocation and return it after the last owner drops. Never overwrite
 //! that pool with a sampled estimate.
 //!
-//! While there is plenty of room, an admission takes the last count instead of
-//! a new one: see [`RedDBRuntime::last_count_will_do`].
+//! While an admission fits for sure, it takes the last count instead of a new
+//! one: see [`RedDBRuntime::last_count_will_do`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,8 @@ pub(super) struct LastCount {
     began: AtomicU64,
     /// How many counts have begun.
     counts: AtomicU64,
+    /// The caches at the last count: the only pools that grow without booking.
+    caches: AtomicU64,
 }
 
 impl Default for LastCount {
@@ -49,6 +51,7 @@ impl Default for LastCount {
             epoch: Instant::now(),
             began: AtomicU64::new(0),
             counts: AtomicU64::new(0),
+            caches: AtomicU64::new(0),
         }
     }
 }
@@ -66,34 +69,90 @@ impl LastCount {
 
 impl RedDBRuntime {
     /// Whether an admission of `bytes` may use the last count of the pools.
-    /// Only while a quarter of the budget stays free, and never in a small
-    /// container: near the limit every admission counts, as it always did.
+    /// A count visits every table, so its price grows with their number. It is
+    /// needed for a refusal, not for what fits anyway.
     ///
     /// What an old count can miss is little. Buffers of answers and the growth
     /// of writes are booked at once, before they are allocated, and what a
     /// write booked stays until a count has seen its rows. Only the caches grow
     /// without booking, each up to its share. So one caller counts again every
     /// 10 ms while the others go on, and all wait once 100 ms have passed.
+    ///
+    /// With less than a quarter of the budget free, the growth of the caches
+    /// since that count is added, a sixteenth stays free for what a reader
+    /// builds beside a table, and all wait after 20 ms. What does not fit then
+    /// is counted exactly.
     pub(super) fn last_count_will_do(&self, bytes: u64) -> bool {
         const COUNT_AGAIN: Duration = Duration::from_millis(10);
         const TOO_OLD: Duration = Duration::from_millis(100);
-        if !self.memory_accounting().has_plenty_of_room(bytes) {
-            return false;
-        }
+        const TOO_OLD_WITH_LITTLE_ROOM: Duration = Duration::from_millis(20);
         let last = &self.inner.memory_count;
+        let accounting = self.memory_accounting();
+        let fits = || {
+            if accounting.has_plenty_of_room(bytes) {
+                return Some(TOO_OLD);
+            }
+            let caches = last.caches.load(Ordering::Acquire);
+            let grown = self.cache_bytes().saturating_sub(caches);
+            accounting
+                .has_room_for_sure(bytes.saturating_add(grown))
+                .then_some(TOO_OLD_WITH_LITTLE_ROOM)
+        };
+        let Some(too_old) = fits() else {
+            return false;
+        };
         if last.is_younger_than(COUNT_AGAIN) {
             return true;
         }
-        if !last.is_younger_than(TOO_OLD) {
+        if !last.is_younger_than(too_old) {
             return false;
         }
         if let Some(_counting) = last.counting.try_lock() {
             if !last.is_younger_than(COUNT_AGAIN) {
                 self.count_memory();
-                return self.memory_accounting().has_plenty_of_room(bytes);
+                return fits().is_some();
             }
         }
         true
+    }
+
+    /// The pools that grow without booking. Reads counters only.
+    fn cache_bytes(&self) -> u64 {
+        let db = self.db();
+        let store = db.store();
+        [
+            store.page_cache_bytes_in_use(),
+            self.result_blob_cache().ram_bytes_in_use(),
+            store.wal_buffer_bytes_in_use(),
+            db.hypertables().clock_proof_bytes_in_use(),
+            db.doc_bitmap_cache_bytes_in_use(),
+            db.vector_sq8_cache_bytes_in_use(),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    /// Bytes of the rows in memory, for the decision to write them out before
+    /// `limit` is reached. Counts every table only when the rows of the last
+    /// count and all that is booked since could reach it.
+    pub(super) fn segment_bytes_below(&self, limit: u64, growth: u64) -> u64 {
+        if self.last_count_will_do(growth) {
+            let booked = self.inner.memory_reservations.lock().reserved_bytes;
+            let most = self
+                .memory_accounting()
+                .used_bytes(MemoryPool::SegmentArena)
+                .saturating_add(booked);
+            if most.saturating_add(growth) < limit {
+                return most;
+            }
+        }
+        self.db().store().segment_memory_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_growth_for_test(&self) -> u64 {
+        let caches = self.inner.memory_count.caches.load(Ordering::Acquire);
+        self.cache_bytes().saturating_sub(caches)
     }
 
     /// Nobody can count until the answer is dropped. The last count stays
@@ -187,6 +246,7 @@ impl RedDBRuntime {
             reservations.completed_bytes
         };
         let fingerprint_before = self.accounting_state_fingerprint();
+        last.caches.store(self.cache_bytes(), Ordering::Release);
         let accounting = self.memory_accounting();
         let store = self.db().store();
 

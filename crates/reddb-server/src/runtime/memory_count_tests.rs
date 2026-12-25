@@ -1,5 +1,5 @@
-//! With plenty of room, reads and writes book their memory without counting
-//! the pools and without waiting for whoever counts them. Near the limit every
+//! While they fit for sure, reads and writes book their memory without counting
+//! the pools and without waiting for whoever counts them. At the limit every
 //! admission counts, and nothing is booked past the limit.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -100,14 +100,121 @@ fn callers_that_wait_together_share_a_count() {
     );
 }
 
+/// Servers with little memory are always near their limit, also with many tables.
 #[test]
-fn near_the_limit_every_admission_counts() {
-    // A small container is always near its limit.
-    for (budget, used) in [(GIB, GIB / 10 * 9), (GIB / 4, 0)] {
+fn with_little_room_a_count_still_lasts_a_moment() {
+    for (budget, used) in [(GIB, GIB / 100 * 85), (GIB / 4, GIB / 4 / 100 * 85)] {
         let runtime = runtime(budget);
-        let _held = runtime
-            .try_reserve_memory_growth(used.max(1))
-            .expect("used");
+        let _held = runtime.try_reserve_memory_growth(used).expect("used");
+        let (before, began) = (counts(&runtime), Instant::now());
+        for _ in 0..5_000 {
+            drop(runtime.try_reserve_query_buffer(ANSWER).expect("a buffer"));
+            drop(runtime.try_reserve_memory_growth(100).expect("a write"));
+        }
+        let allowed = began.elapsed().as_millis() as usize / 10 + 2;
+        let counted = counts(&runtime) - before;
+        assert!(counted <= allowed, "{counted} counts, allowed {allowed}");
+    }
+}
+
+/// What an admission takes for used is never less than what is used.
+#[test]
+fn the_last_count_with_all_bookings_hides_nothing() {
+    let runtime = runtime(GIB);
+    for sql in [
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, note TEXT)",
+        "CREATE INDEX wide_grp ON wide (grp) USING HASH",
+        "CREATE INDEX wide_note ON wide (note) USING BTREE",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let real = || {
+        let (db, store) = (runtime.db(), runtime.db().store());
+        store.segment_memory_bytes()
+            + runtime.index_store_ref().memory_bytes()
+            + store.page_cache_bytes_in_use()
+            + runtime.result_blob_cache().ram_bytes_in_use()
+            + store.wal_buffer_bytes_in_use()
+            + db.hypertables().clock_proof_bytes_in_use()
+            + db.doc_bitmap_cache_bytes_in_use()
+            + db.vector_sq8_cache_bytes_in_use()
+    };
+    runtime.refresh_memory_accounting();
+    let (mut dice, mut next, mut hidden) = (7u64, 0u64, Vec::new());
+    for step in 0..400 {
+        dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let (what, id) = (dice >> 60, (dice >> 20) % next.max(1));
+        let sql = match what {
+            0..=8 => {
+                let rows: Vec<String> = (0..1 + (dice >> 40) % 40)
+                    .map(|_| {
+                        next += 1;
+                        format!(
+                            "({next}, {}, '{}')",
+                            next % 9,
+                            "n".repeat((dice >> 50) as usize % 300)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "INSERT INTO wide (id, grp, note) VALUES {}",
+                    rows.join(", ")
+                )
+            }
+            9..=12 => format!(
+                "UPDATE wide SET note = '{step} {}', grp = {step} WHERE id = {id}",
+                "u".repeat(200)
+            ),
+            13 => format!("DELETE FROM wide WHERE id = {id}"),
+            _ => format!("SELECT * FROM wide WHERE id = {id}"),
+        };
+        runtime.execute_query(&sql).expect(&sql);
+        let known = runtime.memory_accounting().admission_committed_bytes()
+            + runtime.cache_growth_for_test();
+        if known < real() {
+            hidden.push((
+                step,
+                sql.chars().take(40).collect::<String>(),
+                real() - known,
+            ));
+        }
+        if step % 50 == 49 {
+            runtime.refresh_memory_accounting();
+        }
+    }
+    assert!(hidden.is_empty(), "{} of 400: {hidden:?}", hidden.len());
+}
+
+/// The rows of a COMMIT count, whether they are in the last count or booked.
+#[test]
+fn the_rows_in_memory_are_never_taken_for_fewer() {
+    let runtime = runtime(GIB);
+    let rows = || runtime.db().store().segment_memory_bytes();
+    for step in 0..60 {
+        let sql = format!(
+            "INSERT INTO t (id, n) VALUES {}",
+            (0..50)
+                .map(|k| format!("({}, {k})", 2 + step * 50 + k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        runtime.execute_query(&sql).expect("rows");
+        assert!(runtime.segment_bytes_below(GIB, 0) >= rows(), "step {step}");
+        // A limit that the bookings could reach is compared with the exact number.
+        assert_eq!(
+            runtime.segment_bytes_below(rows(), 0),
+            rows(),
+            "step {step}"
+        );
+    }
+}
+
+#[test]
+fn at_the_limit_every_admission_counts() {
+    for budget in [GIB, GIB / 4] {
+        let used = budget / 100 * 96;
+        let runtime = runtime(budget);
+        let _held = runtime.try_reserve_memory_growth(used).expect("used");
         let before = counts(&runtime);
         for _ in 0..10 {
             drop(runtime.try_reserve_query_buffer_for_result(ANSWER));
