@@ -1139,6 +1139,23 @@ pub(crate) mod tests {
         kill_at_every_point_of_the_move(true);
     }
 
+    /// Where each write to a log ends.
+    fn ends_of_writes(log: &[u8]) -> Vec<usize> {
+        let mut reader = std::io::Cursor::new(log);
+        let header = reddb_file::read_wal_file_header(&mut reader)
+            .expect("read the header")
+            .expect("a header");
+        let mut frames = reddb_file::WalFrames::new(reader, header, 1);
+        let mut ends = Vec::new();
+        while let Some(record) = frames.next() {
+            record.expect("a whole log");
+            ends.extend(frames.last_wave_end().map(|end| end as usize));
+        }
+        ends.dedup();
+        assert!(!ends.is_empty(), "the log has no marked write");
+        ends
+    }
+
     fn kill_at_every_point_of_the_move(newer_rows: bool) {
         let assert_moved_once = if newer_rows {
             assert_access_rules_moved_once
@@ -1196,6 +1213,17 @@ pub(crate) mod tests {
             assert!(checkpoint || appended, "settings only in the replaced log");
             let mut cuts: Vec<usize> = (start..end).step_by(((end - start) / 150).max(1)).collect();
             cuts.push(end);
+            // With only the last one to three bytes of a write missing, and
+            // zeros behind it, the log counts as damaged (see
+            // `reddb_file::wal_waves`). No kill and no power cut ends a write
+            // there, so cut in front of its checksum instead.
+            for write_end in ends_of_writes(&new_log) {
+                for cut in &mut cuts {
+                    if (write_end - 3..write_end).contains(cut) {
+                        *cut = write_end - 4;
+                    }
+                }
+            }
             if !appended {
                 cuts.push(0);
             }
