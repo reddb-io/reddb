@@ -2412,9 +2412,9 @@ pub(crate) mod materialization_limit;
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
-pub(crate) mod memory_line;
 #[cfg(test)]
 mod memory_count_tests;
+pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
 pub(crate) mod mutation;
 #[cfg(test)]
