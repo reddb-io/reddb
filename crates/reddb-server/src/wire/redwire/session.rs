@@ -1372,13 +1372,7 @@ where
                                     &base_op_ctx,
                                     role,
                                     read_only,
-                                    || {
-                                        try_run_fast_point_select_inline(
-                                            runtime.as_ref(),
-                                            &frame,
-                                            RedDBRuntime::try_fast_point_select_inline,
-                                        )
-                                    },
+                                    || try_run_fast_point_select_inline(runtime.as_ref(), &frame),
                                 )
                             } else {
                                 None
@@ -1726,11 +1720,7 @@ where
                         .clone()
                         .map(|cancellation| cancellation.install());
                     execute_with_redwire_session_context(&base_op_ctx, role, read_only, || {
-                        try_run_fast_point_select_inline(
-                            runtime.as_ref(),
-                            &frame,
-                            RedDBRuntime::try_point_read_from_memory,
-                        )
+                        try_run_fast_point_select_inline(runtime.as_ref(), &frame)
                     })
                 };
                 if let Some(hit) = hit {
@@ -3336,16 +3326,11 @@ fn redwire_io_err(err: reddb_wire::redwire::RedWireIoError) -> io::Error {
 fn try_run_fast_point_select_inline(
     runtime: &RedDBRuntime,
     frame: &Frame,
-    read: fn(
-        &RedDBRuntime,
-        &str,
-        &[reddb_types::Value],
-    ) -> Option<crate::api::RedDBResult<crate::runtime::RuntimeQueryResult>>,
 ) -> Option<QueryResponse> {
     match frame.kind {
         MessageKind::Query => {
             let sql = std::str::from_utf8(&frame.payload).ok()?;
-            let result = read(runtime, sql, &[])?;
+            let result = runtime.try_fast_point_select_inline(sql, &[])?;
             if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
                 return Some(QueryResponse::Frame(
                     reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
@@ -3378,7 +3363,7 @@ fn try_run_fast_point_select_inline(
                 });
             }
             let binary_result = request.options.binary_result;
-            let result = read(runtime, &request.sql, &params)?;
+            let result = runtime.try_fast_point_select_inline(&request.sql, &params)?;
             if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
                 return Some(QueryResponse::Frame(
                     reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
