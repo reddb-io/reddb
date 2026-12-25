@@ -1,5 +1,11 @@
 # @reddb-io/sdk
 
+## 1.62.29
+
+### Patch Changes
+
+- 4354f24: A killed primary that was writing to a `SKETCH`, an `HLL` or a `FILTER` starts again, and their changes count once. A `FILTER` that refuses an element because it is full keeps all the others. (B-974, B-975, B-981)
+
 ## 1.62.28
 
 ### Patch Changes
