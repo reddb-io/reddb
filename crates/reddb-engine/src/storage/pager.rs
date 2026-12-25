@@ -243,14 +243,15 @@ pub trait WalBarrier {
         Ok(())
     }
 
-    /// Called for a page freed while reclamation is deferred. Recovery acts
+    /// Called for pages the next generation no longer needs: those freed while
+    /// reclamation is deferred, and those its catalog releases. Recovery acts
     /// on a retirement only once its generation is published, and nothing is
     /// published before `flush_page_ownership`. So until
-    /// `generation_published` a host may only queue this record; from then on
-    /// it must be durable before returning, or a crash leaves the page owned
+    /// `generation_published` a host may only queue these records; from then on
+    /// they must be durable before returning, or a crash leaves the pages owned
     /// by nobody.
-    fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
-        self.retire_pages(&[page_id])
+    fn retire_deferred_pages(&self, pages: &[u32]) -> std::io::Result<()> {
+        self.retire_pages(pages)
     }
 
     /// Called before the manifest reference of a new generation is written.
@@ -2081,7 +2082,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             // The host waits for this record only once the generation is
             // published: see `WalBarrier::retire_deferred_page`.
-            self.record_ownership(|wal| wal.retire_deferred_page(page_id))?;
+            self.record_ownership(|wal| wal.retire_deferred_pages(&[page_id]))?;
             // Keep dirty forwarding/empty nodes until publication. An
             // incidental flush must leave the previous root traversable.
             deferred.pending.insert(page_id);
@@ -2187,7 +2188,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
 
-    /// Record the pages whose catalog ownership is about to be retired.
+    /// Record the pages whose catalog ownership is about to be retired. The
+    /// record is durable once the generation is published, not on return: the
+    /// writers stand still here, and waited 0.2 to 0.4 seconds for the disk.
     pub fn record_retirement_intent(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -2204,7 +2207,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 "invalid retirement intent".into(),
             ));
         }
-        self.record_ownership(|wal| wal.retire_pages(pages))
+        self.record_ownership(|wal| wal.retire_deferred_pages(pages))
     }
 
     /// Return a fully validated, unpublished tree generation in one allocator
