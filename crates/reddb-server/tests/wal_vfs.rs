@@ -25,6 +25,8 @@ struct RecordingVfs {
 #[derive(Debug, Default)]
 struct State {
     bytes: Vec<u8>,
+    /// What a power cut leaves behind.
+    on_disk: Vec<u8>,
     events: Vec<Event>,
     write_budget: Option<usize>,
     sync_full: bool,
@@ -83,6 +85,11 @@ impl VfsFile for RecordingFile {
         let new_len = state.bytes.len().max(end);
         state.bytes.resize(new_len, 0);
         state.bytes[position..end].copy_from_slice(&bytes[..count]);
+        if self.write_through {
+            let disk_len = state.on_disk.len().max(end);
+            state.on_disk.resize(disk_len, 0);
+            state.on_disk[position..end].copy_from_slice(&bytes[..count]);
+        }
         state.events.push(Event::Write(bytes[..count].to_vec()));
         self.position = end as u64;
         if count != bytes.len() {
@@ -126,11 +133,12 @@ impl VfsFile for RecordingFile {
                 "disk full at sync",
             ));
         }
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .expect("recording VFS lock should not be poisoned")
-            .events
-            .push(Event::Sync);
+            .expect("recording VFS lock should not be poisoned");
+        state.on_disk = state.bytes.clone();
+        state.events.push(Event::Sync);
         Ok(())
     }
 }
@@ -229,6 +237,76 @@ fn wal_append_and_sync_use_the_injected_vfs_in_order() {
             Event::Sync,
         ]
     );
+}
+
+/// A kill between the write of a record and its flush, a start, a confirmed
+/// record, a power cut: everything the start read must still be there.
+#[test]
+fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
+    for write_through in [false, true] {
+        let vfs = RecordingVfs {
+            write_through,
+            ..RecordingVfs::default()
+        };
+        let first = WalRecord::Commit { tx_id: 1 };
+        let killed = WalRecord::TxCommitBatch {
+            tx_id: 2,
+            actions: vec![vec![7; 40 * 1024]],
+        };
+        let confirmed = WalRecord::Commit { tx_id: 3 };
+
+        let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+        writer.append(&first).unwrap();
+        writer.sync().unwrap();
+        let end = usize::try_from(writer.current_lsn()).unwrap();
+        drop(writer);
+        // The process was killed after its write: the system's memory has the
+        // record, the disk does not.
+        let killed_bytes = killed.encode();
+        vfs.state.lock().unwrap().bytes[end..end + killed_bytes.len()]
+            .copy_from_slice(&killed_bytes);
+
+        let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+        assert_eq!(
+            writer.current_lsn(),
+            (end + killed_bytes.len()) as u64,
+            "the start reads the record of the killed process"
+        );
+        assert_eq!(writer.durable_lsn(), writer.current_lsn());
+        writer.append(&confirmed).unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+        std::fs::write(&path, &vfs.state.lock().unwrap().on_disk).unwrap();
+        let records = WalReader::open(&path)
+            .unwrap()
+            .iter()
+            .map(|record| record.map(|(_, record)| record))
+            .collect::<io::Result<Vec<_>>>()
+            .expect("the log after the power cut has no hole");
+        assert_eq!(
+            records,
+            [first, killed, confirmed],
+            "write-through: {write_through}"
+        );
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_flushed_at_a_start_is_not_opened() {
+    let vfs = RecordingVfs::default();
+    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+    writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+
+    vfs.state.lock().unwrap().sync_full = true;
+    let error = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
+        .err()
+        .expect("records whose flush failed must not count as durable");
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
 
 #[test]
