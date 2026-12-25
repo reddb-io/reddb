@@ -1657,6 +1657,10 @@ impl UnifiedStore {
                         postings.merge_preverified_added(&index.tree, sec_slot, &superseded);
                     }
                 }
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_THE_TREES_CHANGE.take() {
+                    hook();
+                }
                 // A lookup that began before this delta may have come for an
                 // index tree since they were counted. No other one can: the
                 // base has a new revision, and the map of the trees is locked.
@@ -1669,10 +1673,6 @@ impl UnifiedStore {
                     return super::checkpoint_delta::declined_by_reader(
                         "a reader holds an index tree",
                     );
-                }
-                #[cfg(test)]
-                if let Some(hook) = BEFORE_THE_TREES_CHANGE.take() {
-                    hook();
                 }
                 let projecting = std::time::Instant::now();
                 let applied = self.apply_sparse_checkpoint_tree_with(
