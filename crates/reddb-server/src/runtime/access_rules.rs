@@ -835,7 +835,7 @@ fn created_at(db: &RedDB, name: &str) -> Option<ChangeRecordJsonValue> {
     Some(u64::try_from(created).unwrap_or(u64::MAX).into())
 }
 
-fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()> {
+pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()> {
     let store = db.store();
     let internal = |error: String| RedDBError::Internal(error);
     materialized_view::remove_by_name(&store, name)?;
@@ -986,6 +986,9 @@ fn apply_definition(
                     *chunk_ns,
                 );
                 spec.default_ttl_ns = *ttl_ns;
+                spec.chunks_complete = store
+                    .get_collection(table)
+                    .is_none_or(|manager| manager.count() == 0);
                 db.hypertables().register(spec);
                 db.persist_metadata()
                     .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -2063,6 +2066,24 @@ mod tests {
             assert_eq!(spec.time_column, original.time_column);
             assert_eq!(spec.chunk_interval_ns, original.chunk_interval_ns);
             assert_eq!(spec.default_ttl_ns, original.default_ttl_ns);
+            assert!(spec.chunks_complete);
+        }
+        let now = crate::utils::now_unix_nanos();
+        let yesterday = now - 86_400_000_000_000;
+        run(&format!(
+            "INSERT INTO ticks (metric, value, timestamp) VALUES ('m', 1, {yesterday}), ('m', 2, {now})"
+        ));
+        run(&format!(
+            "INSERT INTO readings (ts, v) VALUES ({yesterday}, 1), ({now}, 2)"
+        ));
+        for name in ["ticks", "readings"] {
+            let chunks = |runtime: &RedDBRuntime| {
+                let chunks = runtime.db().hypertables().show_chunks(name);
+                let starts = chunks.iter().map(|chunk| chunk.id.start_ns);
+                starts.collect::<Vec<_>>()
+            };
+            assert_eq!(chunks(&primary).len(), 2, "{name}");
+            assert_eq!(chunks(&replica), chunks(&primary), "{name}");
         }
         run("INSERT INTO book (id, v) VALUES (1, 'a')");
         run("DROP TABLE readings");

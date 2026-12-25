@@ -16,6 +16,7 @@ pub const CASES: &[(&str, fn())] = &[
         "catalog_stored_expression_admission",
         stored_expression_admission,
     ),
+    ("catalog_stored_expression_types", stored_expression_types),
     (
         "catalog_immutable_cache_and_invalidation",
         immutable_cache_and_invalidation,
@@ -185,6 +186,37 @@ fn legacy_defaults_and_corruption() {
             "typed failure for retired model {retired}"
         );
     }
+
+    // A whole catalog opens without its old sketch declarations, and a refusal
+    // names every collection that needs work.
+    let named = |name: &str, model: &str| {
+        let mut value = collection_contract_to_json(&contract());
+        value["name"] = reddb_types::json::Value::String(name.into());
+        value["declared_model"] = reddb_types::json::Value::String(model.into());
+        value
+    };
+    let blob = |items: Vec<reddb_types::json::Value>| {
+        reddb_types::json::Value::Array(items)
+            .to_string_compact()
+            .into_bytes()
+    };
+    let restored = deserialize_collection_contracts(&blob(vec![
+        named("visitors", "hll"),
+        named("people", "table"),
+        named("hits", "sketch"),
+        named("seen", "filter"),
+    ]))
+    .expect("catalog with old sketches");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].name, "people");
+    let error = deserialize_collection_contracts(&blob(vec![
+        named("one", "mixed"),
+        named("people", "table"),
+        named("two", "mixed"),
+    ]))
+    .expect_err("mixed collections");
+    assert!(is_collection_contract_decode_error(&error));
+    assert!(error.to_string().contains("one, two"), "{error}");
 }
 
 fn schema_resolution() {
@@ -307,6 +339,23 @@ pub fn verify_snapshot(bytes: &[u8]) -> u32 {
     assert_eq!(collection_contract_to_persisted(&contracts[0]), persisted());
     validate_contract_expressions(&contracts[0]).expect("schema survives restart");
     1
+}
+
+/// An older version gave `ROUND` with two arguments no type, so it accepted the
+/// `CASE` below. The database must still open.
+fn stored_expression_types() {
+    let mut price = column("price");
+    price.data_type = "float".into();
+    price.sql_type = None;
+    let mut label = column("label");
+    label.data_type = "text".into();
+    label.sql_type = None;
+    label.generated = Some("CASE WHEN price > 1.5 THEN ROUND(price, 2) ELSE 'low' END".into());
+    let mut table = persisted();
+    table.context_index_fields.clear();
+    table.declared_columns = vec![price, label];
+    let opened = collection_contract_from_persisted(table).expect("a stored table opens");
+    validate_contract_expressions(&opened).expect_err("refused for a new table");
 }
 
 fn snapshot_recovery() {

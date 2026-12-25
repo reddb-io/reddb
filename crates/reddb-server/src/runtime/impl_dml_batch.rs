@@ -13,6 +13,14 @@ use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
+#[cfg(test)]
+thread_local! {
+    /// Called once when an update of this thread is committed and the indexes
+    /// don't know its new version yet. Unlike a hook of the index store, it
+    /// leaves the fast way of other statements on.
+    pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
@@ -590,6 +598,10 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::StoragePublished,
             );
         }
+        #[cfg(test)]
+        if let Some(pause) = UPDATE_COMMITTED.take() {
+            pause();
+        }
         Ok(())
     }
 
@@ -618,6 +630,11 @@ impl RedDBRuntime {
         {
             return Ok(false);
         }
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &self.db(),
+            &item.collection,
+            [&item.entity],
+        );
         let runtime = self.clone();
         let commit = Arc::clone(update);
         let publication = VersionedRowPublication {

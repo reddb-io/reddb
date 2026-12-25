@@ -2202,7 +2202,8 @@ fn execute_runtime_canonical_table_query_inner(
     // non-hypertable collections fall through untouched: the pruner keeps
     // every chunk conservatively, so `kept` is non-empty and the scan
     // proceeds as before.
-    if let Some(spec) = db.hypertables().get(&query.table) {
+    let spec = db.hypertables().get(&query.table);
+    if let Some(spec) = spec.filter(|spec| spec.chunks_complete) {
         let chunks = db.hypertables().show_chunks(&query.table);
         if !chunks.is_empty() {
             let kept = crate::storage::query::planner::hypertable_pruning::prune_hypertable_chunks(
@@ -3708,7 +3709,10 @@ fn execute_runtime_canonical_table_query_inner(
                                 snapshot.as_ref(),
                                 usize::MAX,
                                 explicit_limit.is_none(),
-                                !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
+                                !scatter_scoped
+                                    && super::document_scan::can_use_borrowed_document_scan(
+                                        db, &manager, query, table_name,
+                                    ),
                                 None,
                                 visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
@@ -6411,7 +6415,7 @@ mod tests {
             .execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0")
             .expect_err("WHERE integer overflow must propagate");
         assert!(
-            overflow.to_string().contains("arithmetic overflow"),
+            overflow.to_string().contains("numeric overflow"),
             "unexpected overflow error: {overflow}"
         );
 

@@ -2905,7 +2905,9 @@ impl RedDBRuntime {
         entity.set_xmin(writer_xid);
         self.stamp_vcs_creation(collection, &mut entity)?;
 
-        let store = self.inner.db.snapshot().store();
+        let db = self.inner.db.snapshot();
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
+        let store = db.store();
         let id = store
             .insert_auto(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -4231,8 +4233,8 @@ impl RedDBRuntime {
     }
 
     /// Whether `expr` has no value because one of its operands is `NULL`. It
-    /// also has none after an overflow, a division by zero or with a wrong
-    /// type, and a name that is no column is an error.
+    /// also has none after a division by zero or with a wrong type, and a name
+    /// that is no column is an error.
     fn has_null_operand(
         &self,
         table: &str,
