@@ -149,7 +149,15 @@ mod tests {
             format!("{:?}", catalog.operational_indexes),
             "operational after {step}"
         );
+        let counted = db.catalog_snapshot().stats_by_collection;
         for collection in &catalog.collections {
+            let manager = db.store().get_collection(&collection.name).expect("one");
+            let mut links = 0;
+            manager.for_each_entity(|entity| {
+                links += entity.cross_refs().len();
+                true
+            });
+            assert_eq!(counted[&collection.name].cross_refs, links, "after {step}");
             assert_eq!(
                 db.collection_model(&collection.name),
                 Some(collection.declared_model.unwrap_or(collection.model)),
@@ -243,5 +251,8 @@ mod tests {
             run(&runtime, &[sql]);
             assert_eq!(take_observed_entities_for_test(), 0, "{sql}");
         }
+        take_observed_entities_for_test();
+        runtime.checkpoint().expect("checkpoint");
+        assert_eq!(take_observed_entities_for_test(), 0, "a checkpoint");
     }
 }

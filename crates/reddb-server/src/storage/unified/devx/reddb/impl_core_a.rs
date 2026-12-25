@@ -2016,18 +2016,14 @@ impl RedDB {
         for name in self.store.list_collections() {
             if let Some(manager) = self.store.get_collection(&name) {
                 let manager_stats = manager.stats();
-                let mut cross_refs = 0;
-                manager.for_each_entity(|entity| {
-                    #[cfg(test)]
-                    crate::catalog::note_observed_entity_for_test();
-                    cross_refs += entity.cross_refs().len();
-                    true
-                });
+                let summary = manager.resident_summary();
+                #[cfg(test)]
+                crate::catalog::note_observed_entities_for_test(summary.visited);
                 stats_by_collection.insert(
                     name,
                     CollectionStats {
                         entities: manager_stats.total_entities,
-                        cross_refs,
+                        cross_refs: summary.cross_refs,
                         segments: manager_stats.growing_count
                             + manager_stats.sealed_count
                             + manager_stats.archived_count,
