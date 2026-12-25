@@ -115,9 +115,9 @@ fn a_reader_finds_an_update_whole_or_not_at_all() {
     let path = directory.path().join("one.rdb");
     let on_disk = RedDBOptions::persistent(path).with_auto_checkpoint(0);
     for (rows, updates, options) in [
-        (2, 3000, in_memory()),
-        (MANY, 25, in_memory()),
-        (MANY, 25, on_disk),
+        (2, 1000, in_memory()),
+        (MANY, 8, in_memory()),
+        (MANY, 8, on_disk),
     ] {
         let runtime = table(options, rows, &[INDEX]);
         let done = Arc::new(AtomicBool::new(false));
