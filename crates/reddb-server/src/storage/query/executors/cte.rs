@@ -29,7 +29,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::unified::{ExecutionError, UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::{
-    CteDefinition, Expr, Filter, Projection, QueryExpr, QueryWithCte, SelectItem, TableSource,
+    CteDefinition, Expr, FieldRef, Filter, Projection, QueryExpr, QueryWithCte, SelectItem,
+    TableSource,
+};
+use reddb_rql::sql_lowering::{
+    attach_projection_alias, render_expr_label, select_item_to_projection,
 };
 use reddb_types::Value;
 
@@ -604,6 +608,8 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
                 term: Box::new(term),
             });
             body = QueryExpr::Table(table);
+        } else if !cte.columns.is_empty() && values_or_recursive_source(&body).is_none() {
+            body = renamed_columns(&cte.name, body, &cte.columns)?;
         }
         resolved.insert(cte.name.clone(), body);
     }
@@ -611,6 +617,116 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
     let mut outer = query.query;
     rewrite(&mut outer, &resolved);
     Ok(outer)
+}
+
+/// The relations that carry the column list of their CTE themselves.
+fn values_or_recursive_source(body: &QueryExpr) -> Option<&TableSource> {
+    match body {
+        QueryExpr::Table(table) => table.source.as_ref().filter(|source| {
+            matches!(
+                source,
+                TableSource::Values { .. } | TableSource::Recursive { .. }
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// Table name of the query that gives a CTE body the names of its column list.
+const RENAMED: &str = "__subq_columns";
+
+/// `WITH name (columns) AS (body)`: select each column of the body under the
+/// name at its position in the list.
+fn renamed_columns(
+    name: &str,
+    mut body: QueryExpr,
+    columns: &[String],
+) -> Result<QueryExpr, ExecutionError> {
+    let given = name_outputs(&mut body).ok_or_else(|| {
+        ExecutionError::new(format!(
+            "WITH {name} (…) needs a SELECT that names its columns instead of *"
+        ))
+    })?;
+    if columns.len() > given.len() {
+        return Err(ExecutionError::new(format!(
+            "WITH {name} names {} columns, but its SELECT has {}",
+            columns.len(),
+            given.len()
+        )));
+    }
+    let mut table = reddb_rql::ast::TableQuery::new(RENAMED);
+    table.select_items = given
+        .into_iter()
+        .enumerate()
+        .map(|(index, (output, label))| SelectItem::Expr {
+            expr: Expr::col(FieldRef::TableColumn {
+                table: String::new(),
+                column: output,
+            }),
+            alias: Some(columns.get(index).cloned().unwrap_or(label)),
+        })
+        .collect();
+    table.columns = table
+        .select_items
+        .iter()
+        .filter_map(select_item_to_projection)
+        .collect();
+    table.source = Some(TableSource::Subquery(Box::new(body)));
+    Ok(QueryExpr::Table(table))
+}
+
+/// Give every output of a SELECT a name. An output that has none gets one that
+/// its other clauses can't mean. Returns the names in the result and those the
+/// outputs had. `None` when the SELECT has a `*`.
+fn name_outputs(query: &mut QueryExpr) -> Option<Vec<(String, String)>> {
+    let (items, projections) = match query {
+        QueryExpr::Table(table) => match &mut table.source {
+            // The left side names the columns.
+            Some(TableSource::SetOperation { left, .. }) if table.select_items.is_empty() => {
+                return name_outputs(left);
+            }
+            _ => (&mut table.select_items, &mut table.columns),
+        },
+        QueryExpr::Join(join) => (&mut join.return_items, &mut join.return_),
+        _ => return None,
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let same_length = items.len() == projections.len();
+    let mut names = Vec::with_capacity(items.len());
+    for (index, item) in items.iter_mut().enumerate() {
+        let SelectItem::Expr { expr, alias } = item else {
+            return None;
+        };
+        let label = render_expr_label(expr);
+        let output = match (&*alias, &*expr) {
+            (Some(alias), _) => alias.clone(),
+            (
+                None,
+                Expr::Column {
+                    field: FieldRef::TableColumn { table, column },
+                    ..
+                },
+            ) if table.is_empty() => column.clone(),
+            _ => {
+                let output = format!("__cte_column_{index}");
+                *alias = Some(output.clone());
+                if same_length {
+                    let projection = std::mem::replace(&mut projections[index], Projection::All);
+                    projections[index] = attach_projection_alias(projection, alias.clone());
+                }
+                output
+            }
+        };
+        let label = if output.starts_with("__cte_column_") {
+            label
+        } else {
+            output.clone()
+        };
+        names.push((output, label));
+    }
+    Some(names)
 }
 
 /// Walk a `QueryExpr` and replace any table reference whose name
@@ -644,17 +760,18 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
 
             if let Some(name) = lookup_name {
                 if let Some(body) = ctes.get(&name) {
-                    if let QueryExpr::Table(values_query) = body {
-                        if let Some(
-                            source @ (TableSource::Values { .. } | TableSource::Recursive { .. }),
-                        ) = &values_query.source
-                        {
-                            tq.alias.get_or_insert_with(|| name.clone());
-                            tq.table = format!("__subq_{name}");
-                            tq.source = Some(source.clone());
-                            rewrite_table_query_parts(tq, ctes);
-                            return;
+                    let source = match body {
+                        QueryExpr::Table(renamed) if renamed.table == RENAMED => {
+                            Some(TableSource::Subquery(Box::new(body.clone())))
                         }
+                        _ => values_or_recursive_source(body).cloned(),
+                    };
+                    if let Some(source) = source {
+                        tq.alias.get_or_insert_with(|| name.clone());
+                        tq.table = format!("__subq_{name}");
+                        tq.source = Some(source);
+                        rewrite_table_query_parts(tq, ctes);
+                        return;
                     }
                     let outer_has_constraints = tq.filter.is_some()
                         || tq.where_expr.is_some()

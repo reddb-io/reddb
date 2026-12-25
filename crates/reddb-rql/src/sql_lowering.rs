@@ -1566,7 +1566,7 @@ fn compare_op_to_binop(op: CompareOp) -> BinOp {
     }
 }
 
-fn attach_projection_alias(proj: Projection, alias: Option<String>) -> Projection {
+pub fn attach_projection_alias(proj: Projection, alias: Option<String>) -> Projection {
     let Some(alias) = alias else { return proj };
     match proj {
         Projection::Field(f, _) => Projection::Field(f, Some(alias)),
