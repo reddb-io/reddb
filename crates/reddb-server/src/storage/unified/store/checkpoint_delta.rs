@@ -659,6 +659,9 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     /// What statements that asked for room did, for a test that fails.
     #[cfg(test)]
     room_events: parking_lot::Mutex<Vec<String>>,
+    /// Rows a checkpoint is planned for in a test, or zero.
+    #[cfg(test)]
+    planned_rows: std::sync::atomic::AtomicUsize,
 }
 
 impl VolumeDeltaTelemetry {
@@ -1756,8 +1759,7 @@ impl UnifiedStore {
     /// for, and when it has to begin for that. The other half of the rows it
     /// can write is for the statements that run when writers begin to wait.
     fn delta_room(&self, collection: &str, manager: &Arc<SegmentManager>) -> DeltaRoom {
-        let rows = (self.delta_rows_most(collection) / 2)
-            .min(delta_rows_planned(self.config.memory_budget_bytes));
+        let rows = (self.delta_rows_most(collection) / 2).min(self.delta_rows_planned());
         let near = rows.min(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED);
         if rows > near && self.rows_changed_since_checkpoint(collection, manager) {
             return DeltaRoom::of(near);
@@ -2555,6 +2557,29 @@ impl UnifiedStore {
         });
     }
 
+    /// [`delta_rows_planned`] with the memory of this store.
+    fn delta_rows_planned(&self) -> usize {
+        #[cfg(test)]
+        {
+            let planned = &self.volume_deltas.planned_rows;
+            let rows = planned.load(std::sync::atomic::Ordering::Relaxed);
+            if rows > 0 {
+                return rows;
+            }
+        }
+        delta_rows_planned(self.config.memory_budget_bytes)
+    }
+
+    /// Checkpoints by volume are planned for as many rows as on a store with
+    /// little memory, whatever this one has.
+    #[cfg(test)]
+    pub(crate) fn plan_near_checkpoints_for_test(&self) {
+        self.volume_deltas.planned_rows.store(
+            crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// The next checkpoint of `collection` can write about this many rows, as
     /// if the entries of its indexes were long.
     #[cfg(test)]
@@ -3177,10 +3202,8 @@ impl UnifiedStore {
 
     /// Bytes of WAL references from which a checkpoint by volume is due.
     fn row_references_planned(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(
-            delta_rows_planned(self.config.memory_budget_bytes)
-                * ROW_REFERENCES_PLANNED_BYTES_PER_ROW,
-        )
+        (self.checkpoint_rows_budget() / 2)
+            .max(self.delta_rows_planned() * ROW_REFERENCES_PLANNED_BYTES_PER_ROW)
     }
 
     /// Bytes of WAL references kept for the next delta.
@@ -3640,8 +3663,7 @@ impl UnifiedStore {
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, false);
         let verified_budget = self.checkpoint_rows_budget();
         // 8 MiB for the smallest plan.
-        let projected_bytes_max =
-            delta_rows_planned(self.config.memory_budget_bytes) * PROJECTED_BYTES_PER_ROW;
+        let projected_bytes_max = self.delta_rows_planned() * PROJECTED_BYTES_PER_ROW;
         let mut verified_bytes = 0_usize;
         let mut upserts = Vec::with_capacity(ids.len());
         let mut inserts_only = true;
@@ -4439,6 +4461,7 @@ mod tests {
             let mut rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
             rt.stop_background_tasks_for_test();
             let store = rt.db().store();
+            store.plan_near_checkpoints_for_test();
             store.create_collection(name).unwrap();
             for start in (0..BASE).step_by(512) {
                 let rows = (start..(start + 512).min(BASE))
