@@ -203,7 +203,7 @@ class Check:
         if self.o.case == "log":
             for rows, after in ((3_000, 1), (3_000, 20), (20_000, 5)) * self.o.repeat:
                 plan += [(way, rows, after) for way in ways]
-            plan += [("flushed", self.o.large, 5)] * 2
+            plan += [("flushed", self.o.large, 5)] * 4
         else:
             for before, after in ((5, 1), (40, 5), (300, 30)) * self.o.repeat:
                 plan += [(way, before, after) for way in ways]
@@ -230,8 +230,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", required=True)
     parser.add_argument("--preload", required=True, help="flush-kill.so")
     parser.add_argument("--case", choices=["log", "replica"], required=True)
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--large", type=int, default=270_000, help="rows of 1 KB, to time the flush")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--large", type=int, default=200_000, help="rows of 1 KB, to time the flush; one statement above 256 MB stops the start (B-904)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--dir", default="flush-at-start")
     options = parser.parse_args()

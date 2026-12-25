@@ -638,11 +638,18 @@ def worker(pipe, stop):
 
 # --------------------------------------------------------------------------- the servers
 
+GIVEN = set()     # a second server may not get a port of the first one
+
+
 def free_ports(count):
-    sockets = [socket.socket() for _ in range(count)]
-    for s in sockets:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in sockets]
+    ports, sockets = [], []
+    while len(ports) < count:
+        sockets.append(socket.socket())
+        sockets[-1].bind(("127.0.0.1", 0))
+        port = sockets[-1].getsockname()[1]
+        if port not in GIVEN:
+            GIVEN.add(port)
+            ports.append(port)
     for s in sockets:
         s.close()
     return ports
