@@ -652,7 +652,8 @@ impl RedDB {
         }
         #[cfg(test)]
         if FAIL_HEADER_AT_START.take() {
-            crate::storage::engine::pager::test_fail_next_pager_write(None, 0);
+            let pager = self.store.pager().expect("pager");
+            pager.faults.fail_next_write(None, 0);
         }
         if let Err(error) = self.persist_native_physical_header(metadata) {
             let writes_refused = self.store.ensure_pager_writeback_available().is_err();

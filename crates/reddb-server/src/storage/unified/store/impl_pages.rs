@@ -498,7 +498,7 @@ fn switch_paged_catalog(
     pager.write_page(root, page)?;
     #[cfg(test)]
     if let Ok(prefix) = std::env::var("REDDB_TEST_CATALOG_HOME_IO_PREFIX") {
-        crate::storage::engine::pager::test_fail_next_pager_write(
+        pager.faults.fail_next_write(
             Some(u64::from(root) * crate::storage::engine::PAGE_SIZE as u64),
             prefix.parse().expect("catalog home prefix"),
         );
