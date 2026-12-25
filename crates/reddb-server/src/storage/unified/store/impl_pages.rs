@@ -305,6 +305,34 @@ pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + 'static) {
     assert!(CHECKPOINT_HOOK.replace(Some(Box::new(hook))).is_none());
 }
 
+/// The collections whose replaced rows a checkpoint still has to free. Frees
+/// them however the checkpoint ends.
+struct ReplacedRows(Vec<Arc<SegmentManager>>);
+
+impl ReplacedRows {
+    fn free(&mut self) -> usize {
+        self.0
+            .drain(..)
+            .map(|manager| manager.free_replaced_rows())
+            .sum()
+    }
+}
+
+impl Drop for ReplacedRows {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For each checkpoint that let its writers go on before it wrote its
+    /// pages: the segments freed after that, and whether the thread still held
+    /// the writers back.
+    pub(super) static REPLACED_ROWS_FREED: std::cell::RefCell<Vec<(usize, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl UnifiedStore {
     /// Forget what the last checkpoint published of `collection`, as a store
     /// just opened may not know it: the next checkpoint cannot defer it.
@@ -4726,6 +4754,9 @@ impl UnifiedStore {
             drop(ownership_guard);
             None
         };
+        // The rows that the new bases replace are freed after the writers went
+        // on: for all rows of a large delta that alone took 65 to 200 ms.
+        let mut replaced_rows = ReplacedRows(Vec::new());
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
             for (name, manager) in collections.iter() {
@@ -4735,6 +4766,10 @@ impl UnifiedStore {
                 {
                     if let Some(tree) = btree_indices.get(name) {
                         let _timing = CheckpointPhase::start("install_backing", name);
+                        if release.is_some() {
+                            manager.keep_replaced_rows();
+                            replaced_rows.0.push(Arc::clone(manager));
+                        }
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
                             let keys = self.key_indices.read();
@@ -4922,6 +4957,12 @@ impl UnifiedStore {
             .store(self.wal_bytes(), Ordering::Release);
         drop(vault_guard);
         release();
+        #[cfg(test)]
+        REPLACED_ROWS_FREED.with(|freed| {
+            let held = self.vault_publication_lock.is_owned_by_current_thread();
+            freed.borrow_mut().push((replaced_rows.free(), held));
+        });
+        drop(replaced_rows);
         let writing = std::time::Instant::now();
         // Commits need the disk too: leave it to them for a part of the time.
         let pages_written = pager

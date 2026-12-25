@@ -420,6 +420,7 @@ fn a_pass_gives_back_the_log_references_of_its_rows() {
     };
     super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     take_republished_collections();
+    super::impl_pages::REPLACED_ROWS_FREED.with(|freed| freed.borrow_mut().clear());
     store.checkpoint().expect("checkpoint in slices");
     super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
     let seen = seen.lock().expect("references").clone();
@@ -437,6 +438,12 @@ fn a_pass_gives_back_the_log_references_of_its_rows() {
         *score += 7_000;
     }
     store.checkpoint().expect("the checkpoint after it");
+    // The rows in memory are freed when nobody waits for it.
+    let freed = super::impl_pages::REPLACED_ROWS_FREED.with(|freed| freed.borrow().clone());
+    assert!(
+        freed.iter().any(|(segments, _)| *segments > 0) && freed.iter().all(|(_, held)| !held),
+        "{freed:?}"
+    );
     assert_eq!(take_republished_collections(), Vec::<String>::new());
     check(&store, &workload.rows, "after the checkpoint");
     store.graceful_shutdown(false).expect("shutdown");
