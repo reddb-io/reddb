@@ -2923,7 +2923,7 @@ impl RedDBRuntime {
                 "payload",
             ],
         );
-        let index_fields = fields.clone();
+        let mut index_fields = fields.clone();
         let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
             &metric, &tags, &fields,
         );
@@ -2940,6 +2940,18 @@ impl RedDBRuntime {
             .into_iter()
             .flat_map(|index| index.columns)
             .collect::<Vec<_>>();
+        // A point keeps these outside its other fields.
+        for column in &indexed_columns {
+            let own = match column.as_str() {
+                "metric" => Value::text(metric.as_str()),
+                "timestamp_ns" | "timestamp" | "time" => Value::UnsignedInteger(timestamp_ns),
+                "value" => Value::Float(value),
+                _ => continue,
+            };
+            if !index_fields.iter().any(|(name, _)| name == column) {
+                index_fields.push((column.clone(), own));
+            }
+        }
         let _index_reservation = if indexed_columns.is_empty() {
             None
         } else {
