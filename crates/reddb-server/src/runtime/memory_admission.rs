@@ -780,6 +780,9 @@ impl crate::RedDBRuntime {
         boundary: CheckpointBoundary,
         explicit_scope: Option<WritePaceScope<'_>>,
     ) -> RedDBResult<()> {
+        if saves_are_held() {
+            return Ok(());
+        }
         let store = self.inner.db.snapshot().store();
         if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -5113,4 +5116,21 @@ mod tests {
             false,
         );
     }
+}
+
+/// Only for a measuring build: no statement starts a save while the file that
+/// `RED_MEASURE_HOLD_SAVES` names exists. Looked up ten times a second.
+fn saves_are_held() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        if let Some(path) = std::env::var_os("RED_MEASURE_HOLD_SAVES") {
+            std::thread::spawn(move || loop {
+                HELD.store(std::path::Path::new(&path).exists(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            });
+        }
+    });
+    HELD.load(Ordering::Relaxed)
 }
