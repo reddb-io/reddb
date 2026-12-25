@@ -529,6 +529,56 @@ fn a_commit_does_not_wait_for_the_commit_of_other_rows() {
     }
 }
 
+/// The records of four clients are in the log when its flush fails. Each of
+/// them gets an error, and none of the four is there then or after a kill.
+#[test]
+fn a_failed_flush_reaches_every_client_behind_it() {
+    let clients = [1_u64, 2, 3, 4];
+    let (directory, runtime) = prepared(TRANSACTION);
+    ok(&runtime, 1, "ROLLBACK");
+    for client in clients {
+        let id = 10 + client;
+        ok(&runtime, client, "BEGIN");
+        let sql = format!("INSERT INTO d (id, v) VALUES ({id}, 'new')");
+        ok(&runtime, client, &sql);
+    }
+    ok(&runtime, 2, "UPDATE d SET v = 'new' WHERE id = 2");
+    ok(&runtime, 3, "DELETE FROM d WHERE id = 3");
+    let (reached, is_reached) = mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hook_gate = Arc::clone(&gate);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |_, now| {
+            if now == WaitingForDisk {
+                let _ = reached.send(());
+                let open = hook_gate.0.lock().expect("gate");
+                let _ = hook_gate.1.wait_timeout_while(open, LONG, |open| !*open);
+            }
+        })));
+    std::thread::scope(|scope| {
+        let runtime = &runtime;
+        let commits = clients.map(|client| scope.spawn(move || run(runtime, client, "COMMIT")));
+        for _ in clients {
+            is_reached.recv_timeout(LONG).expect("all four wait");
+        }
+        runtime.db().store().test_fail_wal_flush_after(0);
+        *gate.0.lock().expect("gate") = true;
+        gate.1.notify_all();
+        for commit in commits {
+            let answer = commit.join().expect("client");
+            assert!(answer.is_err(), "{answer:?}");
+        }
+    });
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
+    assert!(!runtime.snapshot_manager().any_confirming());
+    for runtime in [&runtime, &killed(directory.path()).1] {
+        assert_rows(runtime, TRANSACTION, 0, "after the failed flush");
+        assert_eq!(ok(runtime, 9, "SELECT id FROM d"), 3);
+    }
+}
+
 #[test]
 fn definition_commands_wait_for_a_commit() {
     for (sql, left) in [
