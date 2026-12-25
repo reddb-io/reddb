@@ -493,6 +493,13 @@ impl FlatRowHeader {
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
 pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
+#[cfg(test)]
+thread_local! {
+    /// Journals this thread read row by row.
+    pub(crate) static CHECKPOINT_JOURNALS_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Stable append-only positions, bounded when a scan opens the segment. VACUUM
 /// moves rows: `layout` tells whether the positions still mean the same rows.
 pub struct SegmentScanCursor {
@@ -1119,6 +1126,8 @@ impl GrowingSegment {
         if revision < self.checkpoint_mutation_floor || revision > self.checkpoint_revision {
             return None;
         }
+        #[cfg(test)]
+        CHECKPOINT_JOURNALS_READ.with(|count| count.set(count.get() + 1));
         let mut ids = Vec::new();
         // The journal is in revision order, so skip what is already known.
         let known = self

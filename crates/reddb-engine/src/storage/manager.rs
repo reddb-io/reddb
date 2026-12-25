@@ -3572,23 +3572,35 @@ impl SegmentManager {
         if previous.len() != before.len() {
             return None;
         }
+        // Ask every journal whether it reaches back before any of them is read.
+        // The growing segment comes first and may hold thousands of rows. Next
+        // to a sealed one whose journal is exhausted they were collected for
+        // nothing, by a statement every few milliseconds and for each table,
+        // until the server did little else.
         let mut retained_sources = 0;
-        let mut changed = std::collections::BTreeSet::new();
         for segment in growing.iter().chain(sealed.iter()) {
             let segment = segment.read();
             let revision = previous.get(&segment.id()).copied();
             retained_sources += usize::from(revision.is_some());
+            segment.checkpoint_row_bound(revision.unwrap_or(0))?;
+        }
+        // Consolidation or removal can hide changes from an old source. Keep
+        // conservative full validation whenever a previous identity is absent.
+        if retained_sources != previous.len() {
+            return None;
+        }
+        let mut changed = std::collections::BTreeSet::new();
+        for segment in growing.iter().chain(sealed.iter()) {
+            let segment = segment.read();
             // A new segment must account for its entire history from revision
-            // zero. Missing or exhausted journals still reject the fast path.
-            let revision = revision.unwrap_or(0);
+            // zero. A journal exhausted since the question still ends here.
+            let revision = previous.get(&segment.id()).copied().unwrap_or(0);
             changed.extend(segment.checkpoint_mutations_since(revision)?);
             if changed.len() > super::segment::CHECKPOINT_MUTATIONS_MAX {
                 return None;
             }
         }
-        // Consolidation or removal can hide changes from an old source. Keep
-        // conservative full validation whenever a previous identity is absent.
-        (retained_sources == previous.len()).then(|| changed.into_iter().collect())
+        Some(changed.into_iter().collect())
     }
 
     #[doc(hidden)]
@@ -8188,6 +8200,47 @@ mod tests {
         assert_eq!(manager.stats().consolidation.segments_merged, 4);
         assert_eq!(manager.stats().consolidation.tombstones_reclaimed, 0);
         assert_eq!(live_ids(&manager), before);
+    }
+
+    #[test]
+    fn no_journal_is_read_when_one_of_them_does_not_reach_back() {
+        use crate::storage::segment::{CHECKPOINT_JOURNALS_READ, CHECKPOINT_MUTATIONS_MAX};
+
+        let read = || CHECKPOINT_JOURNALS_READ.with(|count| count.replace(0));
+        let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
+        let known = seal_bulk_segment(&manager, 1);
+        let before = manager.checkpoint_revisions();
+        // One changed row in a new segment: only its journal has to be read.
+        let row = |n: u64| {
+            UnifiedEntity::table_row(
+                manager.next_entity_id(),
+                "users",
+                n,
+                vec![Value::Integer(n as i64)],
+            )
+        };
+        let new = manager.insert(row(2)).expect("insert");
+        read();
+        assert_eq!(
+            manager.checkpoint_mutations_since(&before),
+            Some(vec![new]),
+            "the sealed row {known:?} did not change"
+        );
+        assert_eq!(read(), 1);
+
+        // The first segment now changed more rows than its journal keeps.
+        let manager = consolidating_manager(CONSOLIDATION_ENTITIES_PER_TICK);
+        let first = manager.insert(row(1)).expect("insert");
+        let before = manager.checkpoint_revisions();
+        for n in 0..=CHECKPOINT_MUTATIONS_MAX as u64 {
+            manager.insert(row(n + 2)).expect("insert");
+        }
+        manager.force_seal().expect("seal");
+        manager.insert(row(1)).expect("insert");
+        assert_eq!(manager.checkpoint_revisions().len(), 2, "{first:?}");
+        read();
+        assert_eq!(manager.checkpoint_mutations_since(&before), None);
+        assert_eq!(read(), 0, "the growing segment was read for nothing");
     }
 
     #[test]
