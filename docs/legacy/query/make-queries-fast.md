@@ -134,14 +134,13 @@ field that you search often at the top level of the document.
 
 ## Keep transactions short
 
-**Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every
-`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
-transaction only where several changes belong together. Check whether your framework or ORM opens
-a transaction for every request.
+**End each transaction with `COMMIT` or `ROLLBACK`, also after an error.** If an open transaction
+has changed more than about 8,000 rows of a table, queries on other connections read the whole
+table until it ends. Other tables aren't affected. Give a connection back to the pool only after
+`COMMIT` or `ROLLBACK`.
 
-**End each transaction with `COMMIT` or `ROLLBACK`, also after an error.** While a transaction is
-open, queries on other connections can't use the indexes of the tables that it has changed. Other
-tables aren't affected. Give a connection back to the pool only after `COMMIT` or `ROLLBACK`.
+**Use `SERIALIZABLE` only where you need it.** Queries inside `BEGIN ... COMMIT` use the same
+indexes as outside. With `BEGIN ISOLATION LEVEL SERIALIZABLE` they read the whole table.
 
 ## Writes
 

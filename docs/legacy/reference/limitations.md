@@ -190,14 +190,13 @@ DELETE FROM orders WHERE id IN (2, 3);
 - **On a primary, a transaction with more than about 4 MiB of changes fails** with
   `transaction replication buffer limit exceeded`, and changes nothing. Run `ROLLBACK`,
   and split the change into smaller transactions.
-- **Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every `UPDATE` with
-  a `WHERE` reads the whole table. The results are right, but on large tables the queries are
-  much slower. Run single statements without `BEGIN`, and use a transaction only where several
-  changes belong together. Check whether your framework or ORM opens a transaction for every
-  request.
+- **With `BEGIN ISOLATION LEVEL SERIALIZABLE`, queries don't use indexes.** Every `SELECT` and
+  every `UPDATE` with a `WHERE` reads the whole table. The results are right, but on large tables
+  the queries are much slower. A plain `BEGIN` uses the indexes.
 
-  On other connections, this affects only queries on the tables that an open transaction has
-  changed. End each transaction soon with `COMMIT` or `ROLLBACK`.
+  If an open transaction has changed more than about 8,000 rows of a table, queries on other
+  connections read the whole table until it ends. End each transaction soon with `COMMIT` or
+  `ROLLBACK`.
 - **`INSERT` into a large table with a `UNIQUE` column is slow** on a server that isn't a
   primary. Once the table is on disk, each new row reads the whole table. With about 39,000
   rows, an `INSERT` of 500 rows took more than 20 seconds. In a table with a million rows, an

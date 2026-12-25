@@ -102,8 +102,9 @@ DROP INDEX IF EXISTS idx_email ON users
 
 ## Indexes and transactions
 
-**Inside `BEGIN ... COMMIT`, queries don't use indexes.** Run single statements without
-`BEGIN`. [Keep transactions short](./make-queries-fast.md#keep-transactions-short)
+Queries inside `BEGIN ... COMMIT` use the same indexes as outside. With
+`BEGIN ISOLATION LEVEL SERIALIZABLE` they read the whole table.
+[Keep transactions short](./make-queries-fast.md#keep-transactions-short)
 
 ## See Also
 
