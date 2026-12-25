@@ -29,7 +29,7 @@ number again. With --old a third of the folders are first opened by that older v
 
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
-import argparse, collections, copy, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
+import argparse, collections, copy, importlib.util, json, os, pathlib, random, shutil, signal, struct, subprocess, sys, threading, time
 
 spec = importlib.util.spec_from_file_location("crash", pathlib.Path(__file__).with_name("check-crash-safety.py"))
 crash = importlib.util.module_from_spec(spec)
@@ -640,6 +640,7 @@ class Main:
         found["starts"] = [name for name, _ in starts]
         for name, options in starts:
             server, result, why = self.opened(options, folder, logs, clients, least, name)
+            how = signal.SIGKILL
             try:
                 if result != "ok":
                     self.keep(server.folder, logs)
@@ -649,8 +650,9 @@ class Main:
                     if status != 200:
                         self.keep(server.folder, logs)
                         return found | {"result": "no save", "why": str(text)[:700]}
+                    how = signal.SIGTERM  # scrub-paged reads only a file that was closed
             finally:
-                server.end()
+                server.end(how)
         done = subprocess.run([self.options.binary, "scrub-paged", "--source", str(folder / "db" / "data.rdb"), "--json"],
                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
         try:
