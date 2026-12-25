@@ -1056,7 +1056,44 @@ impl PrimaryQueueStore {
                 }
             }
         }
+        self.drop_finished_acks_later(queue, &mut seed);
         hot.seed_pending(queue, seed);
+    }
+
+    /// Single ACKs at or before the progress of their group are finished: the
+    /// ACK that took them into the progress couldn't delete those of its own
+    /// publication. Hand them to the next ACK, which deletes the old progress.
+    fn drop_finished_acks_later(
+        &self,
+        queue: &str,
+        seed: &mut super::queue_hot_index::PendingSeed,
+    ) {
+        if seed.acked_by_group.is_empty() || seed.group_offsets.is_empty() {
+            return;
+        }
+        let store = self.store();
+        let mut progress: HashMap<String, (u64, MessageId)> = HashMap::new();
+        for (group, position, message_id, _) in &seed.group_offsets {
+            let last = progress.entry(group.clone()).or_default();
+            *last = (*last).max((*position, *message_id));
+        }
+        let group_offsets = &mut seed.group_offsets;
+        seed.acked_by_group.retain(|(group, message_id, row)| {
+            let Some(&last) = progress.get(group) else {
+                return true;
+            };
+            let position = store
+                .get(queue, EntityId::new(*message_id))
+                .and_then(|message| match message.kind {
+                    EntityKind::QueueMessage { position, .. } => Some(position),
+                    _ => None,
+                });
+            let finished = position.is_some_and(|position| (position, *message_id) <= last);
+            if finished {
+                group_offsets.push((group.clone(), last.0, last.1, *row));
+            }
+            !finished
+        });
     }
 
     fn ensure_ready_seeded(&self, queue: &str) {
@@ -7228,5 +7265,67 @@ mod tests {
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(total as u64))
         );
+    }
+
+    /// Read and acknowledge the only message that `group` has left.
+    fn take_one(rt: &RedDBRuntime, queue: &str, group: &str) {
+        let read = rt
+            .execute_query(&format!("QUEUE READ {queue} GROUP {group} CONSUMER c"))
+            .expect("read");
+        assert_eq!(read.result.records.len(), 1, "{queue} {group}");
+        let Some(Value::Text(id)) = read.result.records[0].get("message_id") else {
+            panic!("no message ID: {:?}", read.result.records);
+        };
+        rt.execute_query(&format!("QUEUE ACK {queue} BATCH GROUP {group} ('{id}')"))
+            .expect("ack");
+    }
+
+    /// The server forgets which records the next ACK has to delete, for example
+    /// at a restart. It finds them again, and keeps those that still count.
+    #[test]
+    fn single_acks_behind_the_progress_are_deleted_after_a_reload() {
+        for lease in ["DURABLE", "VOLATILE"] {
+            let rt = boot();
+            for sql in [
+                format!("CREATE QUEUE q FANOUT LEASE_DURABILITY {lease}").as_str(),
+                "QUEUE GROUP CREATE q g",
+                "QUEUE GROUP CREATE q other",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            for text in ["1", "2", "3"] {
+                rt.execute_query(&format!("QUEUE PUSH q '{text}'"))
+                    .expect("push");
+                take_one(&rt, "q", "g");
+            }
+            let ps = PrimaryQueueStore::new(rt.clone());
+            let ids: Vec<MessageId> = ps
+                .committed_messages("q")
+                .0
+                .iter()
+                .map(|message| message.id.raw())
+                .collect();
+            assert_eq!(ids.len(), 3);
+            for (group, message_id) in [("g", ids[0]), ("g", ids[2]), ("other", ids[1])] {
+                ps.insert_meta_row(HashMap::from([
+                    ("kind".into(), Value::text(KIND_ACKED_LC)),
+                    ("queue".into(), Value::text("q")),
+                    ("group".into(), Value::text(group)),
+                    ("message_id".into(), Value::UnsignedInteger(message_id)),
+                ]))
+                .expect("record");
+            }
+            rt.queue_hot_index().invalidate_queue("q");
+
+            rt.execute_query("QUEUE PUSH q '4'").expect("push");
+            take_one(&rt, "q", "g");
+            let left = |group| ps.subject_rows(KIND_ACKED_LC, "q", Some(group), None).len();
+            assert_eq!(left("g"), 0, "{lease}");
+            assert_eq!(left("other"), 1, "{lease}: it still counts");
+            let read = rt
+                .execute_query("QUEUE READ q GROUP other CONSUMER c COUNT 10")
+                .expect("read");
+            assert_eq!(read.result.records.len(), 3, "{lease}: 1, 3 and 4");
+        }
     }
 }
