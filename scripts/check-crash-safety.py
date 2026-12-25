@@ -2,7 +2,7 @@
 """Kill one finished `red` program under heavy load, start it again and compare
 every answer it gave with the rows it has.
 
-  check-crash-safety.py --binary path/to/red [--case plain|login|replica|power] [--kills 100] [--seed n]
+  check-crash-safety.py --binary path/to/red [--case name] [--kills 100] [--seed n]
 
 48 clients write into the same tables: INSERT, UPDATE and DELETE of one and of several
 rows, transactions, refused statements, races for the same UNIQUE value. More
@@ -12,7 +12,8 @@ clients read meanwhile. After each kill:
   - what a reader has seen isn't gone;
   - keys are unique, sums and each index agree with the table;
   - a replica has the same rows as its primary.
-`power` also throws away what the program hadn't forced to the disk. It needs root
+`big` has 200,000 rows and 8 clients, so that kills fall into long checkpoints.
+`power` and `big-power` also throw away what the program hadn't forced to the disk. They need root
 and a Linux kernel with device-mapper. The other cases only end the process, so a
 missing fsync stays unnoticed there.
 Nothing is built, and only servers started here are stopped.
@@ -35,7 +36,7 @@ import threading
 import time
 
 PASSWORD = "made-up-password-1"
-CLIENTS, WORKERS = 48, 8
+CLIENTS, WORKERS, BIG = 48, 8, 0         # `big` has fewer clients and BIG rows from the start
 STYLES = ("text", "params", "prepared", "http")
 HOT, COUNTERS, START_BALANCE = 16, 8, 1_000_000
 SPAN = 100_000              # keys of one client
@@ -215,7 +216,9 @@ def checksum(key, ver, v):
 
 
 def new_client(number):
-    return {"c": number, "rows": {}, "gone": {}, "ver": 1, "next": 0, "serial": 0}
+    """`least` and `most`: how many rows this client keeps in `item`."""
+    return {"c": number, "rows": {}, "gone": {}, "ver": 1, "next": 0, "serial": 0,
+            "least": 40 if not BIG else BIG // CLIENTS * 9 // 10, "most": 260 if not BIG else BIG // CLIENTS * 3 // 2}
 
 
 class Run:
@@ -224,6 +227,7 @@ class Run:
     def __init__(self, state):
         self.state, self.doubt, self.problems = state, None, []
         self.ledger, self.claims, self.counted = {}, {}, collections.Counter()
+        self.times = collections.defaultdict(list)
         self.done, self.refused, self.last = collections.Counter(), collections.Counter(), collections.deque(maxlen=12)
 
 
@@ -266,6 +270,7 @@ class Client(threading.Thread):
             self.r.last.append([round(started, 4), sql[:160], str(params)[:120], "no answer"])
             raise
         self.r.last.append([round(started, 4), sql[:160], str(params)[:120], answer.error or answer.tag or answer.count])
+        self.r.times[" ".join(sql.split()[:3])].append(time.monotonic() - started)
         return answer
 
     # one statement: (kind, sql, params, changes, expected count)
@@ -274,12 +279,12 @@ class Client(threading.Thread):
         state["ver"] += 1
         ver = state["ver"] * sign
         choice = rng.random()
-        if len(rows) < 40:
+        if len(rows) < state["least"]:
             choice *= 0.38
-        elif len(rows) > 260:
+        elif len(rows) > state["most"]:
             choice = 0.38 + choice * 0.62
         if choice < 0.38:
-            count = 1 if choice < 0.27 else rng.choice([2, 3, 10, 40]) if rng.random() < 0.95 else 300
+            count = 1 if choice < 0.27 else rng.choice([10, 100, 400] if BIG else [2, 3, 10, 40, 40, 300])
             keys = []
             while len(keys) < count:
                 key = rng.choice(list(state["gone"])) if state["gone"] and count < 5 and rng.random() < 0.4 else None
@@ -307,7 +312,7 @@ class Client(threading.Thread):
             return ("update", "UPDATE item SET ver = $1, v = $2, chk = $3 WHERE id = $4",
                     [ver, v, checksum(key, ver, v), key], {key: (ver, v, rows[key][2])}, 1)
         low = rng.randrange(1000)
-        high = low + rng.choice([20, 100, 400])
+        high = low + rng.choice([1, 3, 10] if BIG else [20, 100, 400])
         hit = [key for key, row in rows.items() if low <= row[1] < high]
         if choice < 0.82:
             changes = {key: (ver, rows[key][1] + 1, rows[key][2]) for key in hit}
@@ -386,10 +391,10 @@ class Client(threading.Thread):
             want = {key: rows[key]}
             answer = self.ask("SELECT id, ver, v, note, chk FROM item WHERE id = $1", [key], True)
         else:
-            low = self.rng.randrange(1000)
-            want = {key: row for key, row in rows.items() if low <= row[1] < low + 200}
+            low, width = self.rng.randrange(1000), 2 if BIG else 200
+            want = {key: row for key, row in rows.items() if low <= row[1] < low + width}
             answer = self.ask("SELECT id, ver, v, note, chk FROM item WHERE owner = $1 AND v >= $2 AND v < $3",
-                              [self.c, low, low + 200], True)
+                              [self.c, low, low + width], True)
         if answer.error:
             self.refusal("read", answer.error)
             return
@@ -548,9 +553,9 @@ class Reader(threading.Thread):
         else:
             low = self.rng.randrange(1000)
             owner = self.rng.randrange(CLIENTS)
-            by_owner = choice < 0.75
+            by_owner, width = choice < 0.75 and not BIG, 2 if BIG else 15
             answer = (line.run("SELECT id, ver, v, chk, owner FROM item WHERE owner = $1", [owner]) if by_owner else
-                      line.run("SELECT id, ver, v, chk, owner FROM item WHERE v >= $1 AND v < $2", [low, low + 15]))
+                      line.run("SELECT id, ver, v, chk, owner FROM item WHERE v >= $1 AND v < $2", [low, low + width]))
             rows = [list(map(int, row)) for row in answer.rows]
             if len({row[0] for row in rows}) != len(rows):
                 twice = {key for key, n in collections.Counter(row[0] for row in rows).items() if n > 1}
@@ -560,7 +565,7 @@ class Reader(threading.Thread):
                     self.problem("unconfirmed row", f"key {key} shows version {ver}, which no client ever committed")
                 elif chk != checksum(key, ver, v):
                     self.problem("mixed row", f"key {key} shows values of two versions: {ver}, {v}, {chk}")
-                if (who != owner) if by_owner else not low <= v < low + 15:
+                if (who != owner) if by_owner else not low <= v < low + width:
                     self.problem("wrong row", f"key {key} doesn't match the condition: owner {who}, v {v}")
                 if ver > self.seen.get(key, 0):
                     self.seen[key] = ver
@@ -579,6 +584,14 @@ def connect(target, style):
             if time.monotonic() > end or not alive(target["pid"]):
                 raise
             time.sleep(0.02)
+
+
+def cpu_seconds(pid):
+    try:
+        fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return 0.0
 
 
 def alive(pid):
@@ -688,6 +701,8 @@ class Server:
         self.http, self.grpc, self.wire, self.pg = free_ports(4)
         self.process, self.token = None, None
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_", "RUST_LOG"))}
+        self.env["RUST_LOG"] = "info,reddb::checkpoint=debug"
+        self.started_at = 0
         for pair in options.env:
             key, value = pair.split("=", 1)
             self.env[key] = value
@@ -695,12 +710,18 @@ class Server:
             self.env["LD_PRELOAD"] = str(pathlib.Path(options.preload).resolve())
         if login:
             self.env.update({"REDDB_USERNAME": "root", "REDDB_PASSWORD": PASSWORD, "REDDB_BOOTSTRAP_PRESET": "production",
-                             "REDDB_BOOTSTRAP_CERT_OUT": str(logs / f"{name}.cert")})
+                             "REDDB_BOOTSTRAP_CERT_OUT": str(logs / f"{name}.cert"),
+                             # All clients log in at once with one name, after every start.
+                             "REDDB_AUTH_LOGIN_PRINCIPAL_BURST": "100000", "REDDB_AUTH_LOGIN_SCRAM_BURST": "100000"})
 
     def launch(self):
+        written = self.env.get("REDDB_BOOTSTRAP_CERT_OUT")
+        if written and os.path.exists(written):
+            self.env["REDDB_CERTIFICATE_FILE"] = self.env.pop("REDDB_BOOTSTRAP_CERT_OUT")
         with open(self.log, "ab") as log:
             log.write(b"\n==== start\n")
             log.flush()
+            self.started_at = log.tell()
             self.process = subprocess.Popen(
                 [self.options.binary, "server", "--path", str(self.folder / "data.rdb"),
                  "--http-bind", f"127.0.0.1:{self.http}", "--grpc-bind", f"127.0.0.1:{self.grpc}",
@@ -730,6 +751,23 @@ class Server:
             time.sleep(0.03)
         raise RuntimeError(f"the {self.name} isn't ready after {seconds} s: {why}; {self.tail()}")
 
+    def phases(self, at=0):
+        """What the checkpoints have logged since: (phase, milliseconds)."""
+        with open(self.log, "rb") as log:
+            log.seek(at)
+            return [(line.split('phase="')[1].split('"')[0], int(line.split("elapsed_ms=")[1].split()[0]))
+                    for line in log.read().decode(errors="replace").split("\n")[:-1]
+                    if "checkpoint progress" in line and 'phase="' in line and "elapsed_ms=" in line]
+
+    def usual_checkpoint(self):
+        took = [ms for phase, ms in self.phases() if phase == "complete"][-5:]
+        return max(took, default=300) / 1000
+
+    def killed_inside(self):
+        """The phase of the checkpoint that the kill has interrupted, if any."""
+        last = (self.phases(self.started_at) or [("complete", 0)])[-1][0]
+        return None if last == "complete" else last
+
     def tail(self):
         return self.log.read_text(errors="replace")[-1500:]
 
@@ -755,9 +793,9 @@ def ints(rows):
     return [tuple(None if x is None else int(float(x)) for x in row) for row in rows]
 
 
-def must(line, sql, params=None):
+def must(line, sql, params=None, prepare=False):
     try:
-        answer = line.run(sql, params)
+        answer = line.run(sql, params, prepare)
     except Lost as error:
         raise RuntimeError(f"no answer to {sql[:120]}: {error}")
     if answer.error:
@@ -772,7 +810,20 @@ class Epoch:
         self.main = main
         self.states = [new_client(c) for c in range(CLIENTS)]
         self.ledger, self.claims, self.counters = {}, {}, {k: 0 for k in range(COUNTERS)}
-        self.markers = 0
+        self.markers, self.before = 0, {}
+
+    def fill(self, line):
+        """The rows that `big` has before the first kill."""
+        rows = []
+        for state in self.states:
+            for number in range(1, BIG // CLIENTS + 1):
+                key, v = (state["c"] + 1) * SPAN + number, self.main.rng.randrange(1000)
+                state["rows"][key] = (1, v, f"n{key}/1/" + "x" * self.main.rng.choice([0, 20, 60, 200]))
+                rows.append(f"({key}, {state['c']}, 1, {v}, '{state['rows'][key][2]}', {checksum(key, 1, v)})")
+            state["next"] = BIG // CLIENTS
+        self.main.rng.shuffle(rows)
+        for at in range(0, len(rows), 1000):
+            must(line, "INSERT INTO item (id, owner, ver, v, note, chk) VALUES " + ", ".join(rows[at:at + 1000]))
 
     def compare(self, line, runs, readers):
         """The rows after a start against all answers of the round before."""
@@ -902,7 +953,7 @@ class Epoch:
         rng = self.main.rng
 
         def same(sql, want, params):
-            have = sorted(int(row[0]) for row in must(line, sql, params))
+            have = sorted(int(row[0]) for row in must(line, sql, params, True))
             if have != sorted(want):
                 missing, extra = sorted(set(want) - set(have))[:8], sorted(set(have) - set(want))[:8]
                 twice = [key for key, n in collections.Counter(have).items() if n > 1][:8]
@@ -912,21 +963,31 @@ class Epoch:
         for key, row in table.items():
             owners[key // SPAN - 1].append(key)
             notes[row[2]].append(key)
-        for owner in range(CLIENTS):
-            same("SELECT id FROM item WHERE owner = $1", owners[owner], [owner])
+        # Every row through the ordered index, in pieces, and a few other ranges.
+        by_v = collections.defaultdict(list)
+        for key, row in table.items():
+            by_v[row[1]].append(key)
+        ranges = [(low, low + 40) for low in range(0, max(by_v, default=0) + 1, 40)]
         for _ in range(4 if few else 12):
             low = rng.randrange(1010)
-            high = low + rng.choice([1, 5, 60, 500])
-            same("SELECT id FROM item WHERE v >= $1 AND v < $2",
-                 [key for key, row in table.items() if low <= row[1] < high], [low, high])
-        keys = list(table)
-        for key in rng.sample(keys, min(len(keys), 20 if few else 80)):
+            ranges.append((low, low + rng.choice([1, 5, 60, 500])))
+        for low, high in ranges:
+            same("SELECT id FROM item WHERE v >= $1 AND v < $2", [key for v in range(low, high) for key in by_v.get(v, ())], [low, high])
+        # By the primary key: what the last round has changed, and some of the others.
+        keys, changed = list(table), [key for key, row in table.items() if self.before.get(key) != row]
+        for key in {*rng.sample(changed, min(len(changed), 50 if few else 3000)), *rng.sample(keys, min(len(keys), 20 if few else 200))}:
             same("SELECT id FROM item WHERE id = $1", [key], [key])
-        for key in rng.sample(keys, min(len(keys), 8 if few else 30)):
-            same("SELECT id FROM item WHERE note = $1", notes[table[key][2]], [table[key][2]])
         gone = [key for state in self.states for key in state["gone"] if key not in table]
-        for key in rng.sample(gone, min(len(gone), 8 if few else 40)):
+        now = [key for key in self.before if key not in table]
+        for key in {*rng.sample(now, min(len(now), 50 if few else 1000)), *rng.sample(gone, min(len(gone), 8 if few else 100))}:
             same("SELECT id FROM item WHERE id = $1", [], [key])
+        if not few:
+            self.before = table
+        if not BIG:
+            for owner in range(CLIENTS):
+                same("SELECT id FROM item WHERE owner = $1", owners[owner], [owner])
+            for key in rng.sample(keys, min(len(keys), 8 if few else 30)):
+                same("SELECT id FROM item WHERE note = $1", notes[table[key][2]], [table[key][2]])
         values = sorted(row[1] for row in table.values())
         have = ints(must(line, "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM item"))[0]
         if values and have != (len(values), sum(values), values[0], values[-1]):
@@ -986,6 +1047,8 @@ class Main:
         self.options, self.rng = options, random.Random(options.seed)
         self.problems, self.total, self.refused = [], collections.Counter(), collections.Counter()
         self.kills, self.round, self.starts, self.catch_up, self.reads = collections.Counter(), 0, [], [], 0
+        self.times, self.busy, self.inside = collections.defaultdict(list), [], collections.Counter()
+        self.big = options.case.startswith("big")
         self.work, self.broken = pathlib.Path(options.dir).resolve() / f"run-{options.case}-{options.seed}", False
         self.work.mkdir(parents=True)
         self.stop = multiprocessing.Event()
@@ -994,26 +1057,30 @@ class Main:
             here, there = multiprocessing.Pipe()
             multiprocessing.Process(target=worker, args=(there, self.stop), daemon=True).start()
             self.pipes.append(here)
-        self.disk = Disk(self.work) if options.case == "power" else None
+        self.disk = Disk(self.work) if options.case.endswith("power") else None
 
     def problem(self, kind, text):
         self.problems.append({"kind": kind, "round": self.round, "text": text})
         if sum(p["kind"] == kind for p in self.problems) <= 5:
             print(f"!! round {self.round}: {kind}: {text}", flush=True)
 
-    def load(self, epoch, target, seconds, kill):
+    def load(self, epoch, server, seconds, kill):
         """All clients work until `kill` ends the server, or until they are told to stop."""
         self.stop.clear()
+        target = server.target()
+        started, cpu = time.monotonic(), cpu_seconds(target["pid"])
         share = CLIENTS // WORKERS
         for i, pipe in enumerate(self.pipes):
             pipe.send((target, epoch.states[i * share:(i + 1) * share], f"{self.options.seed}/{self.round}"))
-        if self.rng.random() < 0.4:
-            # So that the end often falls into a checkpoint.
-            time.sleep(seconds * 0.8)
+        time.sleep(seconds)
+        if self.rng.random() < (0.65 if self.big else 0.4):
+            # So that the end falls into a checkpoint. Others start by themselves.
+            at, end = server.log.stat().st_size, time.monotonic() + 15
             threading.Thread(target=self.checkpoint, args=(target,), daemon=True).start()
-            time.sleep(self.rng.uniform(0, 0.25))
-        else:
-            time.sleep(seconds)
+            while not server.phases(at) and time.monotonic() < end:
+                time.sleep(0.002)
+            time.sleep(self.rng.uniform(0, server.usual_checkpoint()))
+        self.busy.append((cpu_seconds(target["pid"]) - cpu) / (time.monotonic() - started))
         failed = None
         try:
             kill()
@@ -1033,6 +1100,8 @@ class Main:
             for problem in run.problems:
                 self.problem(problem["kind"], json.dumps(problem))
             self.total.update(run.done)
+            for name, times in run.times.items():
+                self.times[name] += times
             self.refused.update(run.refused)
             done += sum(run.done.values())
         for _, _, problems, reads in readers:
@@ -1087,7 +1156,13 @@ class Main:
             server.launch()
             line = server.wait_ready()
             for sql in SCHEMA:
-                must(line, sql)
+                if not (self.big and ("item_owner" in sql or "item_note" in sql)):
+                    must(line, sql)
+            if self.big:
+                started = time.monotonic()
+                epoch.fill(line)
+                self.checkpoint(server.target())
+                print(f"{BIG} rows in {time.monotonic() - started:.1f} s, last checkpoint {server.usual_checkpoint():.2f} s", flush=True)
             if number == 0:
                 for sql in ("SELECT id FROM item WHERE owner = 5", "SELECT id FROM item WHERE v >= 5 AND v < 9",
                             "SELECT id FROM item WHERE id = 5", "SELECT id FROM item WHERE note = 'a'"):
@@ -1122,7 +1197,7 @@ class Main:
                 shutil.rmtree(base, ignore_errors=True)
 
     def one_round(self, epoch, server, replica, line):
-        seconds = self.rng.uniform(0.15, 2.5) if self.rng.random() < 0.9 else 6
+        seconds = self.rng.uniform(0.15, 4 if self.big else 2.5) if self.rng.random() < 0.9 else 6
         how = self.rng.random()
         victims = [server] if not replica or how < 0.6 else [replica] if how < 0.8 else [server, replica]
         clean = not replica and how > 0.95
@@ -1132,12 +1207,17 @@ class Main:
             if server not in victims:
                 self.stop.set()
             for victim in victims:
+                if victim.process.poll() is not None:
+                    self.problem("ended by itself", f"the {victim.name}, with {victim.process.returncode}: {victim.tail()}")
                 victim.end(signal.SIGTERM if clean else signal.SIGKILL)
             self.cut()
             self.kills[name] += 1
 
         line.close()
-        runs, readers, done = self.load(epoch, server.target(), seconds, kill)
+        runs, readers, done = self.load(epoch, server, seconds, kill)
+        phase = server.killed_inside() if server in victims and not clean else None
+        if phase:
+            self.inside[phase] += 1
         line = self.start(server) if server in victims else server.wait_ready()
         table = epoch.compare(line, runs, readers)
         epoch.still_unique(line, table)
@@ -1145,9 +1225,9 @@ class Main:
             if replica in victims:
                 self.start(replica).close()
             epoch.compare_replica(line, replica)
-        print(f"round {self.round}: {seconds:.1f} s, {done} confirmed, {sum(1 for run in runs if run.doubt)} changes without "
-              f"an answer, {len(table)} items, start {self.starts[-1] if self.starts else 0:.2f} s, {name}, "
-              f"{len(self.problems)} problems", flush=True)
+        print(f"round {self.round}: {seconds:.1f} s, {done} confirmed, server on {self.busy[-1]:.1f} cores, {sum(1 for run in runs if run.doubt)} changes without "
+              f"an answer, {len(table)} items, start {self.starts[-1] if self.starts else 0:.2f} s, {name}"
+              f"{', inside a checkpoint: ' + phase if phase else ''}, {len(self.problems)} problems", flush=True)
         return line
 
     def killed(self):
@@ -1170,7 +1250,11 @@ class Main:
         starts = sorted(self.starts)
         result = {"seed": o.seed, "case": o.case, "databases": number, "rounds": self.round, "kills": dict(self.kills),
                   "minutes": round((time.monotonic() - started) / 60, 1),
+                  "kills inside a checkpoint, by phase": dict(self.inside),
                   "confirmed": dict(self.total.most_common()), "reads by others": self.reads,
+                  "milliseconds: median, 95%, longest, number": {
+                      name: [*(round(times[int(len(times) * part)] * 1000, 1) for part in (0.5, 0.95)), round(times[-1] * 1000, 1), len(times)]
+                      for name, times in sorted((name, sorted(times)) for name, times in self.times.items())},
                   "refused": dict(self.refused.most_common(25)),
                   "start seconds": {"median": round(starts[len(starts) // 2], 2), "longest": round(starts[-1], 2)} if starts else {},
                   "replica behind, longest seconds": round(max(self.catch_up), 2) if self.catch_up else None,
@@ -1184,17 +1268,21 @@ class Main:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
-    parser.add_argument("--case", choices=["plain", "login", "replica", "power"], default="plain")
+    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power"], default="plain")
     parser.add_argument("--kills", type=int, default=100)
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
     parser.add_argument("--dir", default="crash-safety")
     parser.add_argument("--env", action="append", default=[], help="NAME=value for the server")
     parser.add_argument("--preload", help="a library that the server loads first, to check this check")
+    parser.add_argument("--rows", type=int, default=200_000, help="rows of `big` before the first kill")
     parser.add_argument("--enough", type=int, default=10, help="stop after this many rounds with a problem")
     parser.add_argument("--must-find", action="store_true",
                         help="succeed only if a confirmed change got lost: proof that this check finds it")
     options = parser.parse_args()
     options.binary = str(pathlib.Path(options.binary).resolve())
+    if options.case.startswith("big"):
+        global CLIENTS, WORKERS, BIG
+        CLIENTS, WORKERS, BIG = 8, 4, options.rows
     problems = Main(options).run()
     if options.must_find:
         found = any(p["kind"] in ("confirmed row lost", "rows differ", "counter", "stopped") for p in problems)

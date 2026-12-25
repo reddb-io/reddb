@@ -67,7 +67,7 @@ jobs:
           options=(--binary bin/red --kills "$KILLS" --dir out)
           [ -z "$SEED" ] || options+=(--seed "$SEED")
           case "$CASE" in
-            power*|*no-fsync) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
+            *power|*no-fsync) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
           esac
           case "$CASE" in
             control-async) options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1) ;;
@@ -75,7 +75,7 @@ jobs:
               printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c
               gcc -shared -fPIC -o no-fsync.so no.c
               options+=(--case power --preload no-fsync.so --must-find --enough 1) ;;
-            *) options+=(--case "${CASE%%-*}") ;;
+            *) options+=(--case "$CASE") ;;
           esac
           python3 -u scripts/check-crash-safety.py "${options[@]}"
       - name: Pack what a problem left
