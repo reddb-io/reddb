@@ -358,6 +358,36 @@ mod tests {
         assert_eq!(total(&runtime, "a"), "15600");
     }
 
+    /// A table with more changes than its list holds is copied whole. So is
+    /// one that was never saved, which is where the most versions were kept.
+    #[test]
+    fn a_save_that_copies_a_table_writes_no_replaced_version() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_saved_tables(directory.path());
+        runtime
+            .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, n INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO fresh (id, n) VALUES (1, 0), (2, 0)")
+            .expect("rows");
+        for _ in 0..30 {
+            runtime
+                .execute_query("UPDATE fresh SET n = n + 1")
+                .expect("change");
+        }
+        // 3,000 rows and 18,000 new versions: the list has room for 16,384.
+        for value in 1..=6 {
+            runtime
+                .execute_query(&format!("UPDATE a SET n = {value}"))
+                .expect("change");
+        }
+        runtime.checkpoint().expect("save");
+        assert_eq!(versions(&runtime, "a"), 3_000);
+        assert_eq!(versions(&runtime, "fresh"), 2);
+        assert_eq!(total(&runtime, "a"), "18000");
+        assert_eq!(total(&runtime, "fresh"), "60");
+    }
+
     /// Without the worker, and with it when memory is short, a statement
     /// takes the save itself. These saves wrote every replaced version, and
     /// the file grew with each `UPDATE`.

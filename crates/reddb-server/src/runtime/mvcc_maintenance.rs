@@ -688,7 +688,16 @@ mod tests {
                 ))
                 .unwrap();
         }
+        // A save of today removes them. A transaction that ended later, or a
+        // file of an older version, leaves them written.
+        let autovacuum = "runtime.mvcc.autovacuum.enabled";
+        runtime
+            .execute_query(&format!("SET CONFIG {autovacuum} = false"))
+            .unwrap();
         runtime.checkpoint().unwrap();
+        runtime
+            .execute_query(&format!("SET CONFIG {autovacuum} = true"))
+            .unwrap();
         take_republished_collections();
 
         let store = runtime.db().store();
@@ -2202,6 +2211,11 @@ mod tests {
         // Scheduling is part of this fixture: no sleeps or races against the
         // periodic worker. Every cycle drives the same bounded production GC.
         drop(runtime.background_tasks.take());
+        // Otherwise the save removes the old versions, and this is about those
+        // that one has written.
+        runtime
+            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .unwrap();
         runtime
             .execute_query("CREATE TABLE churn_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();

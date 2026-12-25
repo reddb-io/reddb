@@ -3,6 +3,7 @@ use super::*;
 use crate::storage::engine::BTreeCursor;
 use crate::storage::transaction::SnapshotManager;
 use crate::storage::unified::manager::PhysicalScanCursor;
+use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
 use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDARY_KEY_BYTES_MAX};
 
 /// How many of a checkpoint's rows one hold of the publication fence looks at
@@ -665,8 +666,13 @@ impl UnifiedStore {
     /// when it is removed. Removed first, one checkpoint does both. The rows
     /// are in the checkpoint's list already, so this doesn't make it longer.
     ///
+    /// A collection that changed more rows than that list holds, or was never
+    /// saved, is copied whole. All of its rows in memory are looked at then:
+    /// the copy would write every replaced version of them, and only the slow
+    /// walk of the background cleanup would find these again.
+    ///
     /// With `writers_stopped` the caller holds the publication lock and
-    /// everybody waits for it: one log record for each collection, and a scan
+    /// everybody waits for it: as few log records as possible, and a scan
     /// isn't waited for and keeps its versions.
     pub(crate) fn remove_dead_versions_before_checkpoint(
         &self,
@@ -685,14 +691,28 @@ impl UnifiedStore {
             .read()
             .get(collection)
             .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
+        let mut whole = changed.is_none().then(|| manager.physical_scan_cursor());
         let changed = changed.unwrap_or_default();
         let (slice, walk_wait) = if writers_stopped {
-            (changed.len().max(1), STOPPED_WRITERS_WALK_WAIT)
+            (CHECKPOINT_MUTATIONS_MAX, STOPPED_WRITERS_WALK_WAIT)
         } else {
             (CHECKPOINT_ROWS_PER_SLICE, MAINTENANCE_WALK_WAIT)
         };
+        let mut listed = changed.chunks(slice);
         let mut removed = 0;
-        for ids in changed.chunks(slice) {
+        loop {
+            let scanned;
+            let ids = match &mut whole {
+                Some(scan) if scan.finished() => break,
+                Some(scan) => {
+                    scanned = next_rows(&manager, scan, slice);
+                    &scanned[..]
+                }
+                None => match listed.next() {
+                    Some(ids) => ids,
+                    None => break,
+                },
+            };
             let Some(publication) = self.maintenance_fence() else {
                 break;
             };
@@ -732,6 +752,20 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX)
             .clamp(16 * 1024, 16 * 1024 * 1024)
     }
+}
+
+/// The next rows of a scan, about `count` of them.
+fn next_rows(
+    manager: &SegmentManager,
+    scan: &mut PhysicalScanCursor,
+    count: usize,
+) -> Vec<EntityId> {
+    let mut work_left = count;
+    let mut ids = Vec::new();
+    while work_left > 0 && !scan.finished() {
+        ids.extend(manager.physical_scan_batch(scan, &mut work_left));
+    }
+    ids
 }
 
 /// Kinds whose ended versions the cleanup removes. Not nodes and edges: an

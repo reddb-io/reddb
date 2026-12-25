@@ -466,7 +466,9 @@ mod tests {
         };
         let share = MAINTENANCE_ROWS_PER_CHECKPOINT as u64;
         let (_directory, runtime) = ledger_on_disk("ledger-paced.rdb", |runtime| {
-            for n in 0..MAINTENANCE_PACED_FROM_ROWS + 100 {
+            // The save removes the first share for good. The ledger must be
+            // large enough to be paced after it, too.
+            for n in 0..MAINTENANCE_PACED_FROM_ROWS + share + 100 {
                 insert_event(runtime, &format!("stale-{n}"), 8 * 86_400);
             }
             insert_event(runtime, "fresh", 3_600);
