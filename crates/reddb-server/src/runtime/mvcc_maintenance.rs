@@ -186,6 +186,10 @@ impl RedDBRuntime {
                 self.mvcc_vacuum_cutoff_xid_for(collection)
                     .map_err(|error| StoreError::Serialization(error.to_string()))
             },
+            |collection, rows| {
+                self.index_store_ref()
+                    .paged_btree_forget_rows(collection, rows)
+            },
         ) {
             Ok(removed) => tracing::debug!(
                 collection,
@@ -256,6 +260,10 @@ impl RedDBRuntime {
             |collection| {
                 self.mvcc_vacuum_cutoff_xid_for(collection)
                     .map_err(|error| StoreError::Serialization(error.to_string()))
+            },
+            |collection, rows| {
+                self.index_store_ref()
+                    .paged_btree_forget_rows(collection, rows)
             },
             scan_budget,
             reclaim_budget,
