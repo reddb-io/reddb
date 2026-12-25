@@ -356,6 +356,10 @@ message ClusterRangeBatchRequest {
   bool snapshot_final = 10;
   // Owner range LSN watermark captured atomically when the snapshot began.
   uint64 snapshot_watermark_lsn = 11;
+  // Where the epoch of this owner began: the first position it wrote, and the
+  // epoch of the position before it. Zero when the owner doesn't know.
+  uint64 epoch_first_lsn = 12;
+  uint64 previous_epoch = 13;
 }
 
 message ClusterRangeBatchReply {
@@ -374,6 +378,10 @@ message ClusterRangeStreamFrame {
   string owner_id = 6;
   // Compact framed binary `RDCB` batch (optionally zstd-compressed).
   bytes change_records_binary = 7;
+  // Where the epoch of this owner began: the first position it wrote, and the
+  // epoch of the position before it. Zero when the owner doesn't know.
+  uint64 epoch_first_lsn = 8;
+  uint64 previous_epoch = 9;
 }
 
 message ClusterRangeStreamAck {
