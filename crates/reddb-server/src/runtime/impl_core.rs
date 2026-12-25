@@ -553,15 +553,57 @@ impl RedDBRuntime {
         query: &str,
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
+        self.execute_prepared(query, expr, None)
+    }
+
+    /// [`Self::execute_prepared_query`] for a statement whose `$1` … are
+    /// `values`. One row by its key takes the same short way as over
+    /// [`Self::execute_query_with_params`]. `None`: `query` alone doesn't say
+    /// what `expr` does, so only `expr` may run.
+    pub(super) fn execute_prepared(
+        &self,
+        query: &str,
+        expr: QueryExpr,
+        values: Option<&[Value]>,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
         let result = self.with_definitions(|| {
             self.in_statement_scope(query, |query| {
+                if let Some(result) = values.and_then(|values| self.take_short_way(query, values)) {
+                    return result;
+                }
                 self.execute_bound_query_expr_in_frame(query, expr)
             })
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
+    }
+
+    /// Run a statement on one row, or an `INSERT` of a few, without its frame.
+    /// `None`: it needs the long way. Each short way checks who asks, the
+    /// table, and what else runs.
+    fn take_short_way(
+        &self,
+        query: &str,
+        values: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if values.is_empty() {
+            let in_transaction = self
+                .inner
+                .transaction_state
+                .in_transaction(current_connection_id());
+            if in_transaction || self.inner.query_audit.has_rules() {
+                return None;
+            }
+            return self
+                .try_fast_literal_indexed_lookup(query)
+                .or_else(|| self.try_fast_literal_batch_insert(query))
+                .or_else(|| self.try_fast_literal_point_update(query));
+        }
+        self.try_fast_param_indexed_lookup(query, values)
+            .or_else(|| self.try_fast_param_insert(query, values))
+            .or_else(|| self.try_fast_param_update(query, values))
     }
 
     /// Run a statement in the scope that its `WITHIN` prefix names, for this
@@ -675,24 +717,9 @@ impl RedDBRuntime {
                 if let Some(result) = self.try_fast_entity_lookup(query) {
                     return result;
                 }
-                if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
-                    return result;
-                }
-                if let Some(result) = self.try_fast_literal_batch_insert(query) {
-                    return result;
-                }
-                if let Some(result) = self.try_fast_literal_point_update(query) {
-                    return result;
-                }
             }
         }
-        if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
-            return result;
-        }
-        if let Some(result) = self.try_fast_param_insert(query, params) {
-            return result;
-        }
-        if let Some(result) = self.try_fast_param_update(query, params) {
+        if let Some(result) = self.take_short_way(query, params) {
             return result;
         }
         let (parsed, vectors) = self.parameterized_query_ast(query)?;
