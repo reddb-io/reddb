@@ -4890,6 +4890,33 @@ impl UnifiedStore {
         &self,
         collection: &str,
     ) -> super::publication_fence::PublicationFenceGuard<'_> {
+        static OF_ONE_TABLE: AtomicU64 = AtomicU64::new(0);
+        static OF_THE_STORE: AtomicU64 = AtomicU64::new(0);
+        let guard = self.lock_publication_for_collection_uncounted(collection);
+        let count = if guard.is_exclusive() {
+            &OF_THE_STORE
+        } else {
+            &OF_ONE_TABLE
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static PRINTER: std::sync::Once = std::sync::Once::new();
+        PRINTER.call_once(|| {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                eprintln!(
+                    "FENCE {} {}",
+                    OF_ONE_TABLE.load(Ordering::Relaxed),
+                    OF_THE_STORE.load(Ordering::Relaxed)
+                );
+            });
+        });
+        guard
+    }
+
+    fn lock_publication_for_collection_uncounted(
+        &self,
+        collection: &str,
+    ) -> super::publication_fence::PublicationFenceGuard<'_> {
         let collection = Self::canonical_collection(collection);
         if self
             .vault_publication_lock
