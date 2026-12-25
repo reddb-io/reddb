@@ -67,7 +67,7 @@ class State:
 
 
 class Client(threading.Thread):
-    KINDS = {"INSERT": 40, "DELETE": 20, "MOVE": 25, "REBALANCE": 8, "CREATE": 4, "DROP": 3}
+    KINDS = {"INSERT": 40, "DELETE": 20, "MOVE": 25, "REBALANCE": 8, "CREATE": 6, "DROP": 5}
 
     def __init__(self, state, port, seed, stop, transaction):
         super().__init__(daemon=True)
@@ -115,9 +115,9 @@ class Client(threading.Thread):
         kind = rng.choices(list(self.KINDS), list(self.KINDS.values()))[0]
         if not trees or (kind == "CREATE" and len(trees) < 3):
             tree = Tree(self.s.graph, self.s.next("t"), self.s.next("root"))
-            rows = self.send("CREATE", f"CREATE TREE {tree.name} IN {tree.graph} ROOT LABEL '{tree.root}' MAX_CHILDREN {LIMIT}", None, tree)
-            if rows:
-                tree.ids[tree.root] = int(rows[0][2])
+            # The answer to CREATE has no rows here.
+            if self.send("CREATE", f"CREATE TREE {tree.name} IN {tree.graph} ROOT LABEL '{tree.root}' MAX_CHILDREN {LIMIT}", None, tree) is not None:
+                tree.ids[tree.root] = int(base.must(self.line, f"SELECT rid FROM {tree.graph} WHERE label = '{tree.root}'")[0][0])
             return
         old = rng.choice(trees)
         tree, where, nodes = copy.deepcopy(old), f"{old.graph}.{old.name}", list(old.shape())
