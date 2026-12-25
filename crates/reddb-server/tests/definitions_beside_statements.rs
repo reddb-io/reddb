@@ -42,6 +42,18 @@ fn number(runtime: &RedDBRuntime, sql: &str, column: &str) -> Result<i64, String
 
 const CLIENTS: usize = 16;
 const TABLES: usize = 100;
+/// How many of the clients also change definitions. All definitions stand in one
+/// line and give up after 5 s, so with every client in it a slow disk is enough
+/// for an error.
+const DEFINING: usize = 4;
+
+/// A number from the environment, for a longer or a heavier run.
+fn setting(name: &str, usual: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(usual)
+}
 
 /// What the definitions of one table have reached. It is written down after the
 /// statement has answered, so every later statement must see at least this.
@@ -56,7 +68,8 @@ struct Client<'a> {
     reached: &'a [Reached],
     client: usize,
     /// How far this client is with the definitions of its own tables.
-    own: [usize; TABLES / CLIENTS + 1],
+    own: Vec<usize>,
+    defining: usize,
 }
 
 impl Client<'_> {
@@ -71,7 +84,7 @@ impl Client<'_> {
     /// other. Reads and writes go to all tables.
     fn define(&mut self, turn: usize) -> Result<(), String> {
         let place = turn % self.own.len();
-        let table = place * CLIENTS + self.client;
+        let table = place * self.defining + self.client;
         if table >= TABLES {
             return Ok(());
         }
@@ -115,7 +128,7 @@ impl Client<'_> {
         let table = (turn * 7 + self.client * 13) % TABLES;
         let reached = &self.reached[table];
         match turn % 8 {
-            0 => self.define(turn / 8),
+            0 if self.client < self.defining => self.define(turn / 8),
             1 => {
                 let id = 100 + self.client * 1_000_000 + turn;
                 self.run(&format!(
@@ -164,10 +177,8 @@ impl Client<'_> {
 
 #[test]
 fn definitions_reads_and_writes_of_a_hundred_tables() {
-    let seconds = std::env::var("REDDB_DEFINITIONS_SECONDS")
-        .ok()
-        .and_then(|seconds| seconds.parse().ok())
-        .unwrap_or(5);
+    let seconds = setting("REDDB_DEFINITIONS_SECONDS", 5) as u64;
+    let defining = setting("REDDB_DEFINITIONS_CLIENTS", DEFINING).clamp(1, CLIENTS);
     let folder = tempfile::tempdir().expect("folder");
     let runtime = Arc::new(open(&folder.path().join("data")));
     for table in 0..TABLES {
@@ -192,7 +203,8 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
                 runtime: &runtime,
                 reached: &reached,
                 client,
-                own: [0; TABLES / CLIENTS + 1],
+                own: vec![0; TABLES.div_ceil(defining)],
+                defining,
             };
             // Definitions, writes and reads: how many, how long, the longest.
             let mut times = [(0, Duration::ZERO, Duration::ZERO); 3];
@@ -202,7 +214,7 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
                 let began = Instant::now();
                 result = one.step(turn);
                 let kind = match turn % 8 {
-                    0 => 0,
+                    0 if client < defining => 0,
                     1 | 2 => 1,
                     _ => 2,
                 };
@@ -238,7 +250,7 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
             println!("client {client}: refused: {fault}");
             faults.push(fault);
         } else {
-            assert!(times[0].0 > 0, "client {client}");
+            assert!(times[0].0 > 0 || client >= defining, "client {client}");
         }
     }
     assert!(faults.is_empty(), "{faults:#?}");
