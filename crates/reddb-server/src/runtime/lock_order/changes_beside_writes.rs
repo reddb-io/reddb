@@ -553,9 +553,13 @@ fn a_long_read_does_not_stop_definitions_of_other_tables() {
         runtime.execute_query(statement).expect(statement);
     }
     let read = |tag: usize| {
-        let pattern = "%a".repeat(12);
+        // 64 patterns that match no row: a long read of a small table.
+        let filter: Vec<String> = (0..64)
+            .map(|k| format!("note LIKE '{}%b{k}'", "%a".repeat(12)))
+            .collect();
         let sql = format!(
-            "SELECT COUNT(*) AS n FROM long WHERE note LIKE '{pattern}%b' AND id <> -{tag}"
+            "SELECT COUNT(*) AS n FROM long WHERE ({}) AND id <> -{tag}",
+            filter.join(" OR ")
         );
         let began = std::time::Instant::now();
         runtime.execute_query(&sql).expect("read");
@@ -573,10 +577,10 @@ fn a_long_read_does_not_stop_definitions_of_other_tables() {
             runtime.execute_query(&insert).expect("rows");
         }
         rows += grow;
-        assert!(rows < 2_000_000, "no read is long enough, {took:?}");
         took = read(rows);
+        println!("{rows} rows, a read of {took:?}");
+        assert!(rows < 300_000, "no read is long enough");
     }
-    println!("{rows} rows, a read of {took:?}");
     std::thread::scope(|scope| {
         let long = scope.spawn(|| read(1));
         std::thread::sleep(Duration::from_millis(500));
