@@ -2652,8 +2652,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         if !synced {
-            let file = self.file_write()?;
-            file.sync_all()?;
+            if let Err(error) = self.file_write()?.sync_all() {
+                // The system may drop the pages it could not write, and the
+                // next sync then succeeds without them.
+                self.writeback_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(error.into());
+            }
         }
 
         Ok(())
