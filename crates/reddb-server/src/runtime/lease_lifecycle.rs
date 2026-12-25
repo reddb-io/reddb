@@ -147,10 +147,10 @@ impl LeaseLifecycle {
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
         // Refuse a TTL that can't work before the store has the lease.
         self.request_deadline()?;
-        let term = (self.current_term)();
         // If a failed try arrived, the next one finds this holder.
         let acquired = try_again(is_backend_error, || {
             let asked_at = Instant::now();
+            let term = (self.current_term)();
             self.store
                 .try_acquire_for_term(&self.database_key, &self.holder_id, self.ttl_ms, term)
                 .map(|lease| (lease, asked_at))
