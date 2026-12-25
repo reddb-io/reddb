@@ -372,8 +372,6 @@ Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in
 > **Tree commands stop working after a restart** with the default or the `embedded` storage
 > preset. No data is lost. After each start, run two `UPDATE` statements before you use a
 > tree. See the [known issue](../reference/limitations.md#known-issues).
->
-> **`ROLLBACK` does not undo tree commands.** Run them outside a transaction.
 
 Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
 

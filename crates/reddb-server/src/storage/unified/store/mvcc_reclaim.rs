@@ -474,10 +474,8 @@ impl UnifiedStore {
                 scan_left -= batch_scanned;
                 slice_scanned += batch_scanned;
                 manager.for_each_id(&ids, |_, entity| {
-                    if matches!(
-                        entity.kind,
-                        EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                    ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                    if has_versions(&entity.kind)
+                        && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
                         reclaim.push(entity.id);
                     }
@@ -598,10 +596,8 @@ impl UnifiedStore {
                             decoded_bytes = decoded_bytes.saturating_add(
                                 crate::storage::unified::memory_size::entity_bytes(&entity),
                             );
-                            if matches!(
-                                entity.kind,
-                                EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                            ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                            if has_versions(&entity.kind)
+                                && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                             {
                                 reclaim.push(id);
                             }
@@ -705,6 +701,17 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX)
             .clamp(16 * 1024, 16 * 1024 * 1024)
     }
+}
+
+/// Kinds whose rows can stay after a transaction deleted them, or was undone.
+fn has_versions(kind: &EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::TableRow { .. }
+            | EntityKind::QueueMessage { .. }
+            | EntityKind::GraphNode(_)
+            | EntityKind::GraphEdge(_)
+    )
 }
 
 fn reclaimable(snapshots: &SnapshotManager, cutoff: u64, xmin: u64, xmax: u64) -> bool {

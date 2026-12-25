@@ -80,14 +80,17 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    pub fn tree_definition(
+    /// Every definition with this name. There is more than one while a
+    /// transaction that dropped a tree and made it again can still go back.
+    pub fn tree_definitions_named(
         &self,
         collection: &str,
         name: &str,
-    ) -> Option<crate::physical::PhysicalTreeDefinition> {
-        self.tree_definitions()
-            .into_iter()
-            .find(|definition| definition.collection == collection && definition.name == name)
+    ) -> Vec<crate::physical::PhysicalTreeDefinition> {
+        let mut definitions = self.tree_definitions();
+        definitions
+            .retain(|definition| definition.collection == collection && definition.name == name);
+        definitions
     }
 
     pub fn save_tree_definition(
@@ -96,7 +99,9 @@ impl RedDB {
     ) -> Result<crate::physical::PhysicalTreeDefinition, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             if let Some(existing) = metadata.tree_definitions.iter_mut().find(|existing| {
-                existing.collection == definition.collection && existing.name == definition.name
+                existing.collection == definition.collection
+                    && existing.name == definition.name
+                    && existing.root_id == definition.root_id
             }) {
                 *existing = definition.clone();
             } else {
@@ -113,15 +118,16 @@ impl RedDB {
 
     pub fn remove_tree_definition(
         &self,
-        collection: &str,
-        name: &str,
+        removed: &crate::physical::PhysicalTreeDefinition,
     ) -> Result<Option<crate::physical::PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             metadata
                 .tree_definitions
                 .iter()
                 .position(|definition| {
-                    definition.collection == collection && definition.name == name
+                    definition.collection == removed.collection
+                        && definition.name == removed.name
+                        && definition.root_id == removed.root_id
                 })
                 .map(|index| metadata.tree_definitions.remove(index))
         })
