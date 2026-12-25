@@ -950,7 +950,7 @@ impl RedDBRuntime {
         // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(&query.name)
-            .map(|manager| manager.query_all(|_| true).len() as u64)
+            .map(|manager| count_rows(&manager))
             .unwrap_or(0);
         crate::runtime::mutation::emit_collection_dropped_event_for_collection(
             self,
@@ -2591,6 +2591,7 @@ impl RedDBRuntime {
                 );
                 true
             });
+            self.check_memory_line(&query.table, growth_bytes)?;
             let _reservation = self.admit_non_evictable_growth(
                 crate::storage::memory_pools::MemoryPool::IndexMemory,
                 &format!("create index {}", query.name),
@@ -2719,13 +2720,15 @@ impl RedDBRuntime {
             }
         }
 
+        let growth_bytes = crate::runtime::memory_admission::estimate_index_growth_for_entities(
+            &entity_fields,
+            &query.columns,
+        );
+        self.check_memory_line(&query.table, growth_bytes)?;
         let _reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::IndexMemory,
             &format!("create index {}", query.name),
-            crate::runtime::memory_admission::estimate_index_growth_for_entities(
-                &entity_fields,
-                &query.columns,
-            ),
+            growth_bytes,
         )?;
 
         super::index_store::check_path_columns(&query.columns).map_err(RedDBError::Internal)?;
@@ -3252,24 +3255,31 @@ impl RedDBRuntime {
             return Ok(0);
         };
         let mut ids = Vec::new();
-        let mut remove_from_indexes = |entity: &crate::storage::UnifiedEntity| {
-            let fields = entity_index_fields(&entity.data);
+        let remove_from_indexes = |id, fields: Vec<(String, Value)>| {
             self.inner
                 .index_store
-                .index_entity_delete(name, entity.id, &fields)
-                .map_err(RedDBError::Internal)?;
-            ids.push(entity.id);
-            Ok::<_, RedDBError>(())
+                .index_entity_delete(name, id, &fields)
+                .map_err(RedDBError::Internal)
         };
         // A checkpoint moves rows to disk, where `query_all` doesn't look.
         // Read those one at a time: the collection may not fit in memory.
         if let Some(rows) = manager.try_paged_physical_cursor()? {
             for row in rows {
-                remove_from_indexes(&row?.0)?;
+                let entity = row?.0;
+                remove_from_indexes(entity.id, entity_index_fields(&entity.data))?;
+                ids.push(entity.id);
             }
         } else {
-            for entity in manager.query_all(|_| true) {
-                remove_from_indexes(&entity)?;
+            // One row at a time: a copy of all of them may not fit in memory
+            // either, and TRUNCATE is what helps a server at its limit.
+            manager.for_each_entity(|entity| {
+                ids.push(entity.id);
+                true
+            });
+            for &id in &ids {
+                if let Some(fields) = manager.get_with(id, |row| entity_index_fields(&row.data)) {
+                    remove_from_indexes(id, fields)?;
+                }
             }
         }
         if ids.is_empty() {
@@ -3298,7 +3308,7 @@ impl RedDBRuntime {
         // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(name)
-            .map(|manager| manager.query_all(|_| true).len() as u64)
+            .map(|manager| count_rows(&manager))
             .unwrap_or(0);
         crate::runtime::mutation::emit_collection_dropped_event_for_collection(
             self,
@@ -3376,6 +3386,16 @@ pub(crate) fn is_system_schema_name(name: &str) -> bool {
         // collection with this name would be unreachable and would trip the
         // retired-collection alarm.
         || crate::runtime::impl_kv::is_retired_config_alias(name)
+}
+
+/// The rows in memory, without a copy: DROP helps a server at its limit.
+fn count_rows(manager: &crate::storage::SegmentManager) -> u64 {
+    let mut rows = 0;
+    manager.for_each_entity(|_| {
+        rows += 1;
+        true
+    });
+    rows
 }
 
 fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {
