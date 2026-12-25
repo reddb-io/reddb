@@ -263,9 +263,14 @@ fn the_page_cache_gives_back_what_is_missing_and_no_more() {
     let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
     let runtime = open();
     run(&runtime, "CREATE TABLE t (id INTEGER, txt TEXT)");
-    for first in (0..6_000).step_by(500) {
-        let rows: Vec<_> = (first..first + 500)
-            .map(|id| format!("({id}, '{id}{}')", "x".repeat(2_000)))
+    // A text that a page can't make much smaller.
+    let text = |id: u32| -> String {
+        let word = |n| (id * 250 + n).wrapping_mul(2_654_435_761);
+        (0..250).map(|n| format!("{:08x}", word(n))).collect()
+    };
+    for first in (0..6_000).step_by(400) {
+        let rows: Vec<_> = (first..first + 400)
+            .map(|id| format!("({id}, '{}')", text(id)))
             .collect();
         run(
             &runtime,
@@ -275,7 +280,11 @@ fn the_page_cache_gives_back_what_is_missing_and_no_more() {
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
     let runtime = open();
-    assert_eq!(count(&runtime, "t"), 6_000);
+    let read_all = || {
+        let found = runtime.execute_query("SELECT id FROM t WHERE txt <> ''");
+        found.expect("read").result.records.len()
+    };
+    assert_eq!(read_all(), 6_000);
     let store = runtime.db().store();
     let pager = store.pager().expect("pager");
     let (before, target) = (store.page_cache_bytes_in_use(), pager.cache_target());
@@ -285,7 +294,7 @@ fn the_page_cache_gives_back_what_is_missing_and_no_more() {
     assert!(after <= before - before / 2, "{after} of {before}");
     assert!(after >= before / 5, "{after} of {before}: too much");
     assert_eq!(pager.cache_target(), target, "it may grow again");
-    assert_eq!(count(&runtime, "t"), 6_000);
+    assert_eq!(read_all(), 6_000);
 }
 
 #[test]
