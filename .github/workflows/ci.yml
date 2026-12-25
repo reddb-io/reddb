@@ -10,76 +10,17 @@ env:
   RUST_MIN_STACK: 8388608
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
-  crash:
-    name: Slices, crash tests
+  where:
+    name: Slices, where writers stand still (${{ matrix.clients }} clients)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new.txt 2>&1
-          grep -E -A8 "^test |panicked at|test result|^error" new.txt | grep -v duration_ms | cut -c1-500 | head -120
-          for i in 1 2 3; do cargo test --locked -p reddb-io-server --lib -- checkpoint_slices 2>&1 | grep "test result\|FAILED" | cut -c1-300 | sed "s/^/again $i: /"; done
-          grep -q "test result: ok" new.txt
-  wide:
-    name: Slices, checkpoint tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission control_events_retention backing > wide.txt 2>&1
-          grep -E -A6 "^test .*FAILED|panicked at|test result|^error" wide.txt | grep -v duration_ms | cut -c1-500 | head -200
-          cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings 2>&1 | grep -E -A12 "^(error|warning)|Finished" | head -80
-          grep -q "test result: ok" wide.txt
-  build:
-    name: Slices, build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --bin red
-          cp target/release/red ./red-slices; sha256sum red-slices
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-slices, path: red-slices }
-  kill:
-    name: Slices, killed inside a pass
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    needs: [build]
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
+        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
         run: |
           set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          gh release download v1.62.26 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-old; chmod +x red-old; ./red-old --version
-          python3 -u slices_kill.py ./red-slices ./red-old
+          sudo apt-get update -q > /dev/null; sudo apt-get install -y gdb > /dev/null
+          gh run download 51743516692 -R reddb-io/reddb -n red-slices; chmod +x red-slices
+          python3 -u slices_stall.py p64slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536 p16slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p64late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=65536
