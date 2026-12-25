@@ -876,13 +876,19 @@ async fn after_a_restart_of_all_nodes_a_copy_replaces_a_dead_owner() {
 /// restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cluster_of_one_server_writes_before_and_after_a_restart() {
+    let past_the_lease = Duration::from_millis(Times::from_env().lease_ms + 2_000);
     let mut cluster = Cluster::start_with(None, &[], Some(1)).await;
     cluster.log_the_table().await;
+    cluster.start_loops();
     let mut confirmed = BTreeSet::new();
     for id in 1..=20 {
         cluster.insert(id).await.unwrap();
         confirmed.insert(id);
     }
+    // No other server renews its lease.
+    tokio::time::sleep(past_the_lease).await;
+    cluster.insert(21).await.unwrap();
+    confirmed.insert(21);
     cluster.restart(&[0]).await;
     cluster.start_loops();
     let closed_ms = cluster
@@ -890,6 +896,12 @@ async fn a_cluster_of_one_server_writes_before_and_after_a_restart() {
         .await;
     println!("ROUND 1 one_server closed_ms={closed_ms:?}");
     assert!(closed_ms.is_some());
+    tokio::time::sleep(past_the_lease).await;
+    let again_ms = cluster
+        .write_until_confirmed(0, 2_000, &mut confirmed)
+        .await;
+    println!("ROUND 1 one_server again_ms={again_ms:?}");
+    assert!(again_ms.is_some_and(|ms| ms < 1_000));
     assert_eq!(cluster.ids(0), confirmed);
     assert_eq!(cluster.owner(), ("n1".into(), 1));
     cluster.stop().await;
