@@ -18,7 +18,8 @@ jobs:
         include:
           - { n: v26, ref: v1.62.26 }
           - { n: head, ref: c2660dad7 }
-          - { n: journal, ref: c2660dad7 }
+          - { n: combined, ref: e66d707af }
+          - { n: journal, ref: "618331180" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -32,7 +33,6 @@ jobs:
         run: |
           set -euo pipefail
           git checkout -q ${{ matrix.ref }}
-          if [ ${{ matrix.n }} = journal ]; then git -c user.name=ci -c user.email=ci@example.invalid cherry-pick 01435f4e3 607a1db2f 9d4bbfa74; git log --oneline -4 | cat; fi
           git log -1 --format=%H; cargo build --locked --profile release-fast --bin red
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "red-${{ matrix.n }}", path: target/release-fast/red, retention-days: 14 }
@@ -47,7 +47,7 @@ jobs:
         include:
           - { rows: 1000000, gib: 1, turns: 5 }
           - { rows: 1000000, gib: 2, turns: 5 }
-          - { rows: 300000, gib: 2, turns: 14 }
+          - { rows: 300000, gib: 2, turns: 12 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Load
@@ -57,7 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in v26 head journal; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 3 ]
+          for n in v26 head combined journal; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 4 ]
           lscpu | grep "Model name"; free -m | head -2
-          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u loads_saved.py ${{ matrix.rows }} key v26=./red-v26 head=./red-head journal=./red-journal
+          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u loads_saved.py ${{ matrix.rows }} key v26=./red-v26 head=./red-head combined=./red-combined journal=./red-journal
