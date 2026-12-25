@@ -2,27 +2,13 @@
 
 **Stop the server and copy its whole data folder.** This works for every kind
 of database, with and without a vault. An online backup only works for some
-setups, and a restore to a chosen time doesn't work yet. Both are explained
+setups, and only a primary can go back to any chosen time. Both are explained
 below.
 
 > [!WARNING]
 > Never copy only the `.rdb` file. The newest rows can be in the files next to
 > it. A copy without them can open normally and have fewer rows, without an
 > error.
-
-> [!WARNING]
-> **Do you make online backups with `RED_BACKEND=fs` or `nfs`? Your older backups can be
-> in the wrong folder.** With a path like `RED_FS_PATH=/mnt/backups/reddb`, only the newest
-> backup arrives there. All the others are in the folder where the server was started, often
-> on the same disk as the database. The answer still says `"uploaded": true`.
-> With our Docker image, the wrong folder is on the data volume.
-> [Check your online backups](#check-where-your-online-backups-are) now.
-
-> [!WARNING]
-> **`RED_BACKUP_INTERVAL_SECS` has no effect.** If you relied on it, you have no regular
-> backups. Check the date of your newest `.snapshot` file, and
-> [turn on regular online backups](#make-online-backups-regularly) or copy the stopped server
-> regularly.
 
 ## Make a backup
 
@@ -117,7 +103,6 @@ This example uses a folder on another disk or machine as the remote store:
 ```bash
 export RED_BACKEND=fs
 export RED_FS_PATH=/mnt/backups/reddb
-export REDDB_LOCAL_BACKEND_ROOT=/
 red server --path /var/lib/reddb/data.rdb --storage-preset embedded \
   --http --http-bind 127.0.0.1:5000
 curl -X POST http://127.0.0.1:5000/admin/backup
@@ -125,14 +110,10 @@ curl -X POST http://127.0.0.1:5000/admin/backup
 
 **Check that the answer has `"uploaded": true`.** Without a remote store the
 answer is `"ok": true` with `"uploaded": false`, and no copy has left the
-server. From v1.62.24, the request fails if the store in `RED_BACKEND` can't be
-used. Earlier versions also answered `"ok": true` then.
+server. The request fails if the store in `RED_BACKEND` can't be used. `uploaded_to`
+names the snapshot file, with its full path for `fs` and `nfs`.
 
-**On Linux and macOS, always set `REDDB_LOCAL_BACKEND_ROOT=/` with an absolute
-`RED_FS_PATH`.** Without it, the backups go to the wrong folder. On Windows, a path with a
-drive letter, such as `D:\backups`, goes to the right folder. Don't set the variable to `/`
-there: the server then doesn't start. After the first backup, look for a file that ends in
-`.snapshot`:
+After the first backup, look for a file that ends in `.snapshot`:
 
 ```bash
 ls /mnt/backups/reddb/clusters/dev/snapshots
@@ -147,7 +128,6 @@ folder. Run `sudo systemctl edit reddb`, add these lines, and restart the server
 ReadWritePaths=/mnt/backups/reddb
 Environment=RED_BACKEND=fs
 Environment=RED_FS_PATH=/mnt/backups/reddb
-Environment=REDDB_LOCAL_BACKEND_ROOT=/
 ```
 
 The refused setups answer with status 500 and `online backup of paged or
@@ -158,72 +138,37 @@ Use a stopped copy there.
 with the Cargo feature `backend-s3`. The official builds support `fs`, `nfs` and
 `http`.
 
-### Check where your online backups are
-
-This concerns every server with `RED_BACKEND=fs` or `nfs` and an absolute `RED_FS_PATH`, if
-`REDDB_LOCAL_BACKEND_ROOT` isn't set. In this example, `RED_FS_PATH` is
-`/mnt/backups/reddb`, and the server was started in `/var/lib/reddb`.
-
-1. **Look for the snapshots:** `ls /mnt/backups/reddb/clusters/dev/snapshots`. If the folder
-   is missing or the last backup isn't in it, your server is affected. A file `data.rdb` in
-   `/mnt/backups/reddb/clusters/dev` doesn't prove the opposite: it is a copy of the newest
-   backup only, and each backup replaces it.
-2. **Find the other backups.** They are in the start folder, followed by the whole path of
-   `RED_FS_PATH`: `/var/lib/reddb/mnt/backups/reddb`. With our Docker image, that is
-   `/data` and the path, for example `/data/backups`. With our systemd unit, the start folder
-   is the data folder. If you don't know it, search for the files:
-   `find / -name '*.snapshot' 2>/dev/null`.
-3. **Copy them to a safe place,** on another disk or machine, before you change anything:
-
-   ```bash
-   cp -a /var/lib/reddb/mnt/backups/reddb /safe/place/reddb-online-backups
-   ```
-
-4. Stop the server. Copy the same files to the right folder, so that you can list and restore
-   them together with the new ones:
-
-   ```bash
-   cp -a /var/lib/reddb/mnt/backups/reddb/. /mnt/backups/reddb/
-   ```
-
-5. Set `REDDB_LOCAL_BACKEND_ROOT=/` and start the server.
-6. Make a backup, and check that a new file is in
-   `/mnt/backups/reddb/clusters/dev/snapshots`. Delete the files in the start folder only
-   after that.
-
 ### Make online backups regularly
 
 The server can repeat the online backup by itself, but only in a setup where an online backup
-works. **First make one with `POST /admin/backup` and check where it is.** Then turn on one
-backup a day (86400 seconds):
+works. **First make one with `POST /admin/backup`.** Then turn on one backup a day (86400
+seconds), and say how many to keep:
 
 ```bash
-curl -X PUT http://127.0.0.1:5000/config/backup.enabled -d '{"value": true}'
-curl -X PUT http://127.0.0.1:5000/config/backup.interval_secs -d '{"value": 86400}'
+export RED_BACKUP_INTERVAL_SECS=86400
+export RED_BACKUP_RETENTION_COUNT=14
 ```
 
-**Restart the server after that.** The settings have no effect before. Then
-`curl http://127.0.0.1:5000/backup/status` must show `"running":true` and
+**Set both.** The interval alone does nothing, because each backup is a full copy. Without
+these two variables, you can set the schedule while the server runs. It takes effect at once:
+
+```sql
+SET CONFIG backup.retention_count = 14;
+SET CONFIG backup.interval_secs = 86400;
+SET CONFIG backup.enabled = true;
+```
+
+Then `curl http://127.0.0.1:5000/backup/status` must show `"running":true` and
 `"interval_secs":86400`.
 
-- **The first backup is made one whole interval after the start.** Each restart begins the
-  wait again. A server that restarts every night never makes a daily backup this way: call
-  `POST /admin/backup` from your own job instead.
-- **Choose a time without updates.** The interval counts from the start of the server. If that
-  isn't exact enough, pause the updates and call `POST /admin/backup` from your own job.
-- **Watch `total_failures` in `/backup/status`.** A failed backup is counted there, and the
-  server tries again only after the next interval.
-- **The server never removes old backups, and each one is a full copy.** They fill the disk if
-  you don't delete them. Use your own daily job. This one keeps the newest 14:
-
-  ```bash
-  cd /mnt/backups/reddb/clusters/dev/snapshots &&
-    ls -t *.snapshot | tail -n +15 |
-    while read -r f; do rm -- "$f" "$f.manifest.json"; done
-  ```
-
-The environment variable `RED_BACKUP_INTERVAL_SECS` has no effect.
-`SET CONFIG backup.interval_secs` doesn't change the interval either: use `PUT /config`.
+- **The next backup is due one interval after the newest one in the store,** also after a
+  restart.
+- **Choose a time without updates.** If the interval isn't exact enough for that, pause the
+  updates and call `POST /admin/backup` from your own job.
+- **Watch `total_failures` in `/backup/status`.** The log says why a backup failed.
+- **Only backups that the schedule made are removed,** and only after the new one could be read
+  back. Backups made by hand stay until you delete them.
+- **Without `backup.retention_count`, all backups are kept.** They can fill the disk.
 
 ### Restore an online backup
 
@@ -238,28 +183,38 @@ red pitr-restore --snapshot-prefix /mnt/backups/reddb/clusters/dev/snapshots \
 ```
 
 `--target-time 0` takes the newest backup. A server with an empty data folder
-can also fetch the newest backup itself when it starts with
+can also fetch the newest state itself when it starts with
 `RED_AUTO_RESTORE=true` and the same store settings.
+
+A server also uploads its whole database, as `data.rdb`, with every checkpoint and when it
+stops. A server with an empty data folder takes that file if it is newer than the newest online
+backup.
+
+If the two come from different databases, nobody can say which one is newer, and the server doesn't
+start. This can also happen after a promotion or after `red compact`, until the next online backup.
+Choose one for the next start:
+
+- **The file of the last checkpoint:** `RED_AUTO_RESTORE=false`.
+- **The newest online backup:** `RED_RESTORE_TO_TIMESTAMP=9999999999999`.
+
+Remove the setting after the start, and make a new online backup.
 
 ### Which moments you can go back to
 
-Everything written after the newest backup is lost with the server's disk.
+Everything written after the newest online backup or checkpoint is lost with the server's disk.
 
 A single server can only go back to the moment of a backup. If you ask for a time
 between two backups, you get the earlier one.
 
-A primary also stores its replication log with every backup. From v1.62.27 on, it can go
+A primary also stores its replication log with every backup. It can go
 back to any moment between its first and its newest backup, with `--target-time` in
 milliseconds since 1970. It has to be a primary that can make an online backup, so one with
 the `embedded` preset and without a vault.
 
-Backups of older versions can't do this. They stored the log in another place: a `wal`
-folder where the server was started, or `wal/` at the top of the bucket.
-
 ### If a part of the backup is missing
 
-From v1.62.27 on, a restore stops with an error if the newest backup or the end of the
-replication log is missing. Before, it restored older data and reported success.
+A restore stops with an error if the newest backup or the end of the replication log is
+missing.
 
 1. Look for the missing files first. The error names what is missing.
 2. To restore what is left, add `--allow-incomplete` to `red pitr-restore`. A server that
@@ -271,14 +226,14 @@ That happens when the description of the newest backup, `manifests/head.json`, i
 when a single server has no backup of the chosen time. Compare the newest rows with what you
 expect.
 
-A server that restores itself at the start now also stops if a backup is there but can't be
-restored. Before, it could start with less data, or with an empty database.
+A server that restores itself at the start also stops if a backup is there but can't be
+restored.
 
 The [archive for serverless databases](../deployment/serverless.md) is separate.
 It brings a database back to its latest state, not to a chosen time.
 
 ## `red dump` is not a backup
 
-It exports rows only, without table definitions, indexes, users, secrets, `TTL` and
-`RETENTION`. See
-[CLI logical JSON export](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md).
+It exports rows and the definitions of their tables, without users, rights, views
+and secrets. See
+[CLI logical JSON export](cli-logical-export.md).

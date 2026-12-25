@@ -18,7 +18,7 @@ use crate::physical::{
     SnapshotDescriptor,
 };
 use crate::serde_json::Value as JsonValue;
-use crate::storage::engine::pathfinding::{AStar, BellmanFord, Dijkstra, BFS, DFS};
+use crate::storage::engine::pathfinding::{BellmanFord, DFS};
 use crate::storage::engine::{
     BetweennessCentrality, ClosenessCentrality, ClusteringCoefficient, ConnectedComponents,
     CycleDetector, DegreeCentrality, EigenvectorCentrality, GraphStore, IvfConfig, IvfIndex,
@@ -32,9 +32,8 @@ use crate::storage::query::planner::{
 };
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::unified::dsl::{
-    apply_filters, cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp,
-    FilterValue as DslFilterValue, MatchComponents, QueryResult as DslQueryResult, ScoredMatch,
-    TextSearchBuilder,
+    cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp, FilterValue as DslFilterValue,
+    MatchComponents, QueryResult as DslQueryResult, ScoredMatch, TextSearchBuilder,
 };
 use crate::storage::unified::store::{
     NativeCatalogSummary, NativeManifestSummary, NativePhysicalState, NativeRecoverySummary,
@@ -654,6 +653,34 @@ pub struct RuntimeQueryExplain {
     pub cte_materializations: Vec<String>,
 }
 
+impl RuntimeQueryExplain {
+    /// Drop the estimates: they come from the number of stored rows. Answers
+    /// show them as `null`.
+    fn leave_out_estimates(&mut self) {
+        fn of_node(node: &mut crate::storage::query::planner::CanonicalLogicalNode) {
+            node.estimated_rows = f64::NAN;
+            node.estimated_selectivity = f64::NAN;
+            node.operator_cost = f64::NAN;
+            node.details.retain(|name, _| !name.starts_with("chunks_"));
+            node.children.iter_mut().for_each(of_node);
+        }
+        let cost = &mut self.plan_cost;
+        for number in [
+            &mut cost.cpu,
+            &mut cost.io,
+            &mut cost.network,
+            &mut cost.memory,
+            &mut cost.startup_cost,
+            &mut cost.total,
+            &mut self.estimated_rows,
+            &mut self.estimated_selectivity,
+        ] {
+            *number = f64::NAN;
+        }
+        of_node(&mut self.logical_plan.root);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeIvfMatch {
     pub entity_id: u64,
@@ -1194,6 +1221,28 @@ impl RmwLockTable {
         )
     }
 
+    /// Take the locks of several keys. All writers of more than one key or row
+    /// take them in the order of these names, so none waits for the other.
+    fn lock_all<'k>(
+        &self,
+        collection: &str,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Vec<OwnedRmwRowLockGuard> {
+        // `lock_for` gives "row:7" and "row:07" the same lock.
+        let mut names: Vec<std::borrow::Cow<'k, str>> = keys
+            .map(|key| match key.strip_prefix("row:").map(str::parse) {
+                Some(Ok(id)) => Self::row_key(crate::storage::EntityId::new(id)).into(),
+                _ => key.into(),
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .iter()
+            .map(|name| self.lock_for(collection, name).lock_owned())
+            .collect()
+    }
+
     fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
         if let Some(rest) = key.strip_prefix("row:") {
             if let Ok(id) = rest.parse::<u64>() {
@@ -1441,6 +1490,9 @@ struct RuntimeInner {
     /// survive a restart. Persistence is a Phase 3 follow-up.
     views: parking_lot::RwLock<HashMap<String, Arc<reddb_rql::ast::CreateViewQuery>>>,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
+    /// Views whose collection may have the contract of a table by mistake, and
+    /// whose rows nobody has looked at yet.
+    altered_views: parking_lot::Mutex<HashSet<String>>,
     /// Per-collection retention sweeper state (issue #584 slice 12).
     /// Tracks `last_sweep_at_ms`, row/segment retirement totals, and
     /// the latest pending-rows estimate that feeds `red.retention`.
@@ -1545,16 +1597,28 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
+    /// Per-connection keys written by an open transaction, as `(xid,
+    /// collection, key)`. COMMIT looks for rows that others stored for them.
+    pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,
     >,
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
+    pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
+    /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
+    /// Held while logged records go into the log for the replicas, after the
+    /// two locks above if a thread needs them too. A writer that only logs its
+    /// rows holds `vault_publication_lock` and must not wait for this one.
+    logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// Rows of running statements that are logged and get their change event
+    /// afterwards. See `cdc_lsn_to_keep`.
+    changes_to_announce: std::sync::atomic::AtomicU64,
     pending_outbox_cv: parking_lot::Condvar,
     outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
     /// Transaction-scoped table UPDATE CLAIM ownership.
@@ -2125,6 +2189,7 @@ pub mod audit_query;
 pub mod authorized_search;
 pub(crate) mod authz;
 pub(crate) use authz::denied_columns::DENIED_COLUMN;
+pub(crate) use authz::privilege::ASK_ADMINISTRATOR;
 mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
@@ -2156,6 +2221,8 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 pub(crate) mod fast_hash;
+#[cfg(test)]
+mod geo_index_tests;
 mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
@@ -2175,8 +2242,11 @@ mod impl_sql_set_operations;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
+#[cfg(test)]
+mod entity_events_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2192,6 +2262,7 @@ mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
+mod insert_wait;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2219,7 +2290,10 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
-mod transactional_replication;
+mod transaction_changes;
+#[cfg(test)]
+mod transaction_events_tests;
+pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
@@ -2235,6 +2309,8 @@ mod foreign_key;
 mod function_access;
 mod graph_contract;
 mod hybrid_search;
+pub(crate) use hybrid_search::search_field_value;
+pub(crate) use record_search::StoredRows;
 mod impl_index_integrity;
 mod impl_scrub;
 pub use impl_index_integrity::IndexIntegrityFinding;
@@ -2250,6 +2326,7 @@ pub(crate) use table_projection::{key as table_projection_key, verify_table_proj
 mod impl_tree;
 mod impl_vcs;
 mod index_columns;
+mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
@@ -2276,9 +2353,9 @@ mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
-mod index_intersection_memory;
-#[cfg(test)]
 mod index_columns_tests;
+#[cfg(test)]
+mod index_intersection_memory;
 #[cfg(test)]
 mod index_limit_tests;
 #[cfg(test)]
@@ -2287,6 +2364,7 @@ pub mod integrity_tombstone;
 mod join_filter;
 mod join_own_columns;
 mod keyed_spine;
+pub(crate) mod keyword_columns;
 mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
@@ -2314,9 +2392,11 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
+mod nested_from;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;
@@ -2327,6 +2407,8 @@ mod page_integrity_faults;
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
+#[cfg(test)]
+mod session_policy_index_tests;
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
@@ -2340,6 +2422,9 @@ pub mod query_request;
 pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
+#[cfg(test)]
+mod queue_progress_tests;
+mod queue_records;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
@@ -2351,7 +2436,9 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
-pub(crate) use red_schema::{render_filter_for_catalog, set_collection_tenant};
+pub(crate) use red_schema::{
+    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
+};
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
@@ -2372,18 +2459,23 @@ pub mod signed_writes_kind;
 pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
+mod statement_values;
+#[cfg(test)]
+mod statement_values_tests;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_definition;
 mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
+#[cfg(test)]
+mod undone_writers_tests;
 mod unique_index_admission;
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
-mod where_subquery;
+pub(crate) mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

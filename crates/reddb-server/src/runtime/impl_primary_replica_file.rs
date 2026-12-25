@@ -21,6 +21,40 @@ const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
 const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
 const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Why a replica could not get a new copy of its primary's database.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+pub(crate) enum NewCopyError {
+    /// The copy has this version, and only a newer release can read it.
+    NeedsUpdate(u32),
+    /// The connection to the primary failed.
+    Interrupted(String),
+    Failed(RedDBError),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Display for NewCopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsUpdate(version) => write!(
+                f,
+                "this replica needs an update: the copy from the primary has version {version}, \
+                 which this server cannot read. It has stopped copying and keeps its old rows. \
+                 Install the version of the primary on this server"
+            ),
+            Self::Interrupted(err) => write!(f, "replication snapshot: {err}"),
+            Self::Failed(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<RedDBError> for NewCopyError {
+    fn from(err: RedDBError) -> Self {
+        Self::Failed(err)
+    }
+}
+
 /// Compact 56-byte immutable pointer stored in `replication.relay.pending.<id>`
 /// when Stage 1 has already durably `sync_data()`'d raw `RRW1` records into
 /// `wal_stage.bin` (`B-36`). Eliminates O(N^2) growing `ReplicaRelayLogSegment`
@@ -1284,12 +1318,33 @@ impl RedDBRuntime {
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
 
+    /// Fetch the primary's whole database and prepare it for the switch.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn stage_primary_replica_rebootstrap_from_snapshot(
         &self,
         client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
         chunk_bytes: usize,
-    ) -> RedDBResult<Option<u64>> {
+    ) -> Result<Option<u64>, NewCopyError> {
+        let staged = self.fetch_and_stage_new_copy(client, chunk_bytes).await;
+        // The pieces of an interrupted transfer are used again. After any other
+        // failure they would only take space, perhaps on a full disk.
+        if matches!(
+            staged,
+            Err(NewCopyError::NeedsUpdate(_) | NewCopyError::Failed(_))
+        ) {
+            if let Some(data_path) = self.db().options().data_path.as_ref() {
+                reddb_file::discard_unusable_rebootstrap_copy(data_path);
+            }
+        }
+        staged
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn fetch_and_stage_new_copy(
+        &self,
+        client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
+        chunk_bytes: usize,
+    ) -> Result<Option<u64>, NewCopyError> {
         let Some(parts_root) = self.replica_rebootstrap_staging_root() else {
             return Ok(None);
         };
@@ -1368,7 +1423,7 @@ impl RedDBRuntime {
             let response = client
                 .replication_snapshot(request)
                 .await
-                .map_err(|err| RedDBError::Internal(format!("replication snapshot: {err}")))?;
+                .map_err(|err| NewCopyError::Interrupted(err.to_string()))?;
             let payload = reddb_wire::replication::BaseBackupChunk::decode_json(
                 response.into_inner().payload.as_bytes(),
             )
@@ -1384,11 +1439,18 @@ impl RedDBRuntime {
                             "replication snapshot did not include basebackup payload".into(),
                         )
                     })?;
+            // The first piece tells, so don't fetch the others for nothing.
+            if let (0, Ok(Some(part))) = (staged.snapshot_offset, payload.basebackup_chunk_part()) {
+                if let Some(version) = reddb_file::version_of_newer_copy(part.bytes) {
+                    return Err(NewCopyError::NeedsUpdate(version));
+                }
+            }
             if let Some(existing) = &manifest {
                 if existing != &staged.manifest {
                     return Err(RedDBError::Internal(
                         "replication snapshot basebackup manifest changed while downloading".into(),
-                    ));
+                    )
+                    .into());
                 }
             } else {
                 manifest = Some(staged.manifest.clone());

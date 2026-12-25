@@ -24,6 +24,8 @@ pub(super) mod indexed_scan;
 mod join;
 mod json_writers;
 pub(super) mod lateral;
+#[cfg(test)]
+mod named_columns_tests;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
@@ -35,6 +37,7 @@ mod vector;
 // `pub(crate)` is needed for the two helpers because wire/listener.rs
 // reaches them via `crate::runtime::query_exec::X` (cross-module path,
 // not just super-path).
+pub(crate) use expression_residual::before_session_tests;
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
 #[cfg(test)]
 pub(crate) use helpers::evaluate_entity_filter;
@@ -42,13 +45,16 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter_result_with_db,
     evaluate_entity_filter_with_db, evaluate_vector_filter, extract_entity_id_from_filter,
     extract_select_column_names, extract_zone_predicates, hash_in_lookup_by_key,
-    hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
+    hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields, names_nested_field,
+    resolve_entity_document_path, resolve_entity_field, stored_text, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
+#[cfg(test)]
+pub(crate) use {aggregate::INDEXED_AGGREGATES, expression_residual::EXPRESSION_RESIDUAL_READS};
 
 // Private imports used by functions still in query_exec.rs.
 use aggregate::has_aggregate_projections;
@@ -239,6 +245,9 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
+        // Only a collection can be read by `rid`. The rows of a subquery have
+        // the name of no collection.
+        && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
     {
         // `deep.rid = N` is a condition on a field of the document.
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)
@@ -262,7 +271,15 @@ fn execute_runtime_table_query_materialized_with_exists(
                 // entity-id path; the bare-`from_entity` materialiser
                 // only emits the lean envelope, so an explicitly named
                 // column would otherwise come back missing.
-                let explicit_cols = extract_select_column_names(&effective_projections);
+                // A new name or a path inside a value is not in the row itself.
+                let document_path =
+                    table::runtime_projections_use_document_path(&effective_projections, query);
+                // A path starts at its object, so it needs the whole row.
+                let explicit_cols = if document_path {
+                    Vec::new()
+                } else {
+                    extract_select_column_names(&effective_projections)
+                };
                 let whole_row = selects_whole_row(&effective_projections);
                 let mut records: Vec<UnifiedRecord> = if explicit_cols.is_empty() {
                     runtime_table_record_from_entity(entity)
@@ -276,9 +293,6 @@ fn execute_runtime_table_query_materialized_with_exists(
                     .into_iter()
                     .collect()
                 };
-                // A new name or a path inside a value is not in the row itself.
-                let document_path =
-                    table::runtime_projections_use_document_path(&effective_projections, query);
                 if document_path
                     || (explicit_cols.is_empty() && !whole_row)
                     || effective_projections.iter().any(|projection| {
@@ -320,7 +334,12 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     // The table scan applies its own pagination. Feed DISTINCT the entire
     // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    let unpaginated = if query.distinct
+    // A window function sees every row too.
+    let needs_all_rows = query.distinct
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }));
+    let unpaginated = if needs_all_rows
         && query.limit != Some(0)
         && (query.limit.is_some() || query.offset.is_some())
     {
@@ -368,6 +387,8 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+    }
+    if needs_all_rows {
         if let Some(offset) = query.offset {
             let offset = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -423,7 +444,18 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
     let mut hide_tenant = !universal && hides_tenant(&query.table);
     let mut hidden_tenants: HashMap<String, bool> = HashMap::new();
     // The rows of a scan mostly share one list of names: look at it once.
-    let mut checked: Option<(Arc<Vec<Arc<str>>>, Vec<(usize, usize)>)> = None;
+    struct Checked {
+        names: Arc<Vec<Arc<str>>>,
+        aliases: Vec<(usize, usize)>,
+        lost: Option<Lost>,
+    }
+    /// The places that a row of this `kind` loses, and the layout after that.
+    struct Lost {
+        kind: (usize, Value),
+        places: Vec<usize>,
+        rest: Arc<Vec<Arc<str>>>,
+    }
+    let mut checked: Option<Checked> = None;
     for record in records {
         if universal {
             hide_tenant = match record.get("rcollection") {
@@ -438,14 +470,23 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
             .is_none_or(HashMap::is_empty)
             .then(|| record.columnar_schema().cloned())
             .flatten();
-        if let (Some(names), Some((known, aliases)), false) = (&shared, &checked, hide_tenant) {
+        if let (Some(names), Some(known), false) = (&shared, &checked, hide_tenant) {
             let values = record.schema_values();
-            if Arc::ptr_eq(names, known)
-                && aliases
+            if Arc::ptr_eq(names, &known.names)
+                && values.len() == names.len()
+                && known
+                    .aliases
                     .iter()
                     .all(|(alias, own)| values.get(*alias) == values.get(*own))
             {
-                continue;
+                match &known.lost {
+                    None => continue,
+                    Some(lost) if values.get(lost.kind.0) == Some(&lost.kind.1) => {
+                        record.drop_places(&lost.places, &lost.rest);
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -487,14 +528,37 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
         for name in &unnamed {
             record.remove_column(name);
         }
-        if let (Some(names), true) = (shared, unnamed.is_empty()) {
+        if let Some(names) = shared.filter(|_| !hide_tenant) {
             let place = |name: &str| names.iter().rposition(|known| &**known == name);
+            let lost = if unnamed.is_empty() {
+                None
+            } else {
+                let mut places: Vec<_> = unnamed.iter().filter_map(|name| place(name)).collect();
+                places.sort_unstable_by(|a, b| b.cmp(a));
+                places.dedup();
+                let kind = place("rkind").zip(kind.map(Value::text));
+                let rest = record.columnar_schema().cloned();
+                match (kind, rest) {
+                    (Some(kind), Some(rest))
+                        if places.len() == unnamed.len()
+                            && rest.len() + places.len() == names.len()
+                            && record.schema_values().len() == rest.len() =>
+                    {
+                        Some(Lost { kind, places, rest })
+                    }
+                    _ => continue,
+                }
+            };
             let aliases = ALIASES
                 .iter()
                 .filter(|(alias, _)| !named(alias))
                 .filter_map(|(alias, own)| Some((place(alias)?, place(own)?)))
                 .collect();
-            checked = Some((names, aliases));
+            checked = Some(Checked {
+                names,
+                aliases,
+                lost,
+            });
         }
     }
 }
@@ -571,7 +635,7 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
                 return;
             }
             if let Expr::FunctionCall { name, .. } = expr {
-                if !is_projection_function(name) {
+                if !reddb_rql::known_functions::is_function(name) {
                     unknown = Some(name.to_ascii_lowercase());
                 }
             }
@@ -581,47 +645,6 @@ fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
         }
     }
     Ok(())
-}
-
-fn is_projection_function(name: &str) -> bool {
-    if matches!(
-        name,
-        reddb_rql::sql_lowering::AGGREGATE_FILTER | reddb_rql::sql_lowering::ARRAY_AGG_DISTINCT
-    ) || reddb_rql::sql_lowering::array_agg_order(name).is_some()
-        || reddb_types::sql_array::is_array_function(name)
-        || reddb_rql::sql_lowering::is_sql_json_function(name)
-        || reddb_rql::sql_lowering::is_sql_temporal_function(name)
-        || reddb_types::function_catalog::FUNCTION_CATALOG
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(name))
-    {
-        return true;
-    }
-
-    let name = name.to_ascii_uppercase();
-    reddb_engine::query::runtime::aggregation::is_aggregate_function(&name)
-        // Legacy scalar dispatch and native contextual calls outside the signature catalog.
-        || matches!(
-            name.as_str(),
-            "ADD" | "SUB" | "MUL" | "DIV" | "MOD" | "CASE" | "CAST"
-                | "CURRENT_TIME" | "USER" | "GEO_DISTANCE_VINCENTY" | "GEO_MIDPOINT"
-                | "__COLLATE_C" | "LIKE" | "ILIKE" | "ENDS_WITH"
-                | "CRON_OCCURRENCES" | "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
-                | "PG_ADVISORY_LOCK" | "PG_TRY_ADVISORY_LOCK"
-                | "PG_ADVISORY_UNLOCK" | "PG_ADVISORY_UNLOCK_ALL"
-                | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
-                | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
-                | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
-                | "TS_ADAPTIVE_STATS" | "TS_ADAPTIVE_RESET" | "TS_ADAPTIVE_WINDOW"
-                | "TS_HLL_MERGE_EVAL"
-                | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
-                | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
-                | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
-                | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
-                | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
-                | "HLL_COUNT" | "TDIGEST_QUANTILE"
-                | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
-        )
 }
 
 /// Collapse duplicate rows for a `SELECT DISTINCT` projection (issue
@@ -940,7 +963,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
-                return Ok(runtime.execute_query_expr(expr.clone())?.result.records);
+                let mut side = table.clone();
+                super::view_select::name_columns(&mut side, true);
+                let side = QueryExpr::Table(side);
+                return Ok(runtime.execute_query_expr(side)?.result.records);
             }
             let table_name = table.table.as_str();
             let table_alias = table.alias.as_deref().unwrap_or(table_name);

@@ -163,10 +163,20 @@ impl RedDBRuntime {
             }
             Err(resolve_err) => {
                 let probe = ColumnAccessRequest::select(table.table.clone(), Vec::<String>::new());
-                let principal = UserId::from_parts(frame.effective_scope(), username);
-                let ctx = runtime_iam_context(role, frame.effective_scope());
+                let scope = frame.effective_scope();
+                let principal = UserId::from_parts(scope, username);
+                let ctx = runtime_iam_context(role, scope);
                 let outcome = auth_store.check_column_projection_authz(&principal, &probe, &ctx);
-                if outcome.allowed() || legacy_role_fallback_allows(&auth_store, role, &outcome) {
+                if outcome.allowed()
+                    || role_opens_columns(
+                        &auth_store,
+                        username,
+                        role,
+                        scope,
+                        &table.table,
+                        &outcome,
+                    )
+                {
                     return Err(resolve_err);
                 }
                 return Err(RedDBError::Query(format!(
@@ -498,7 +508,8 @@ fn check_select_columns(
     let principal = UserId::from_parts(tenant, username);
     let ctx = runtime_iam_context(role, tenant);
     let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
-    if outcome.allowed() || legacy_role_fallback_allows(auth_store, role, &outcome) {
+    if outcome.allowed() || role_opens_columns(auth_store, username, role, tenant, table, &outcome)
+    {
         return Ok(());
     }
     if let Some(denied) = outcome.first_denied_column() {
@@ -512,28 +523,26 @@ fn check_select_columns(
     )))
 }
 
-/// In `LegacyRbac` mode the primary privilege gate lets a principal with no
-/// matching policy through on its role (`legacy_rbac_decision`); the column
-/// gate had no such fallback, so the moment any policy existed — the
-/// admin's own allow-all is enough — every read-role principal was denied
-/// on column projection while the statement gate had just allowed it.
-/// Mirror the fallback: a `DefaultDeny` table with no explicit column
-/// `Deny` is allowed exactly when the role would be. `PolicyOnly` mode is
-/// untouched.
-fn legacy_role_fallback_allows(
+/// The check of the table lets a user whom no policy names through on the role.
+/// The columns follow it, unless a policy denies one of them.
+fn role_opens_columns(
     auth_store: &crate::auth::store::AuthStore,
+    username: &str,
     role: crate::auth::Role,
+    tenant: Option<&str>,
+    table: &str,
     outcome: &crate::auth::column_policy_gate::ColumnPolicyOutcome,
 ) -> bool {
-    use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
     use crate::auth::policies::Decision;
-    matches!(
-        auth_store.enforcement_mode(),
-        PolicyEnforcementMode::LegacyRbac
-    ) && matches!(outcome.table_decision, Decision::DefaultDeny)
+    let ctx = crate::auth::privileges::AuthzContext {
+        principal: username,
+        effective_role: role,
+        tenant,
+    };
+    matches!(outcome.table_decision, Decision::DefaultDeny)
         && outcome
             .columns
             .iter()
             .all(|column| !matches!(column.raw_decision, Decision::Deny { .. }))
-        && legacy_rbac_decision(role, "select")
+        && auth_store.role_opens_table(&ctx, table)
 }

@@ -168,12 +168,14 @@ impl RedDBRuntime {
         &self,
         descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
     ) -> RedDBResult<()> {
-        let parsed = reddb_rql::parser::parse(&descriptor.source_sql).map_err(|err| {
-            RedDBError::Query(format!(
-                "failed to re-parse materialized-view source for {}: {err}",
-                descriptor.name
-            ))
-        })?;
+        // One with an unknown function from an earlier version still loads.
+        let (parsed, _) =
+            reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
+                RedDBError::Query(format!(
+                    "failed to re-parse materialized-view source for {}: {err}",
+                    descriptor.name
+                ))
+            })?;
         let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
             return Err(RedDBError::Query(format!(
                 "materialized-view source for {} did not re-parse as CREATE VIEW",
@@ -200,6 +202,7 @@ impl RedDBRuntime {
             retention_duration_ms: descriptor.retention_duration_ms,
         };
         self.inner.materialized_views.write().register(def);
+        self.note_altered_view(&view_name);
         self.ensure_materialized_view_backing(&view_name)
             .map_err(|err| {
                 RedDBError::Query(format!(
@@ -245,10 +248,11 @@ impl RedDBRuntime {
 
     pub(crate) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
+        let column = self.tenant_column_name(table, column);
         self.inner
             .tenant_tables
             .write()
-            .insert(table.to_string(), column.to_string());
+            .insert(table.to_string(), column.clone());
 
         // Build the policy: col = CURRENT_TENANT()
         // Uses CompareExpr so the comparison happens at runtime against
@@ -258,7 +262,7 @@ impl RedDBRuntime {
         let lhs = Expr::Column {
             field: FieldRef::TableColumn {
                 table: table.to_string(),
-                column: column.to_string(),
+                column,
             },
             span: Span::synthetic(),
         };
@@ -314,16 +318,20 @@ impl RedDBRuntime {
         if column.contains('.') {
             return;
         }
+        let column = &self.tenant_column_name(table, column);
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
         let index_name = format!("__tenant_idx_{table}");
         let registry = self.inner.index_store.list_indices(table);
-        if registry.iter().any(|idx| idx.name == index_name) {
-            return;
+        if let Some(index) = registry.iter().find(|idx| idx.name == index_name) {
+            if index.columns.first() == Some(column) {
+                return;
+            }
+            self.inner.index_store.drop_index(&index_name, table);
         }
         if registry
             .iter()
-            .any(|idx| idx.columns.first().map(|c| c.as_str()) == Some(column))
+            .any(|idx| idx.columns.first() == Some(column) && idx.name != index_name)
         {
             return;
         }

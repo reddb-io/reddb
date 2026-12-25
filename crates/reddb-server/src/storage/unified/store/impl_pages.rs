@@ -806,19 +806,16 @@ impl UnifiedStore {
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
     ) -> Result<(Arc<BTree>, Option<u64>), StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
-        if let Some((base, overlay)) = manager.backing_overlay(&mut encode) {
-            use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
-            let merged = MergedCollection::new(base.as_ref(), overlay);
-            let mut cursor = merged.cursor()?;
+        if manager.has_backing() {
             let mut builder = CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
-            while let Some(record) = cursor.next_record(
-                usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
-                    .unwrap_or(usize::MAX),
-            )? {
-                builder.push((record.id.raw().to_be_bytes().to_vec(), record.bytes))?;
+            let limit = usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
+                .unwrap_or(usize::MAX);
+            if manager.visit_base_and_changes(limit, &mut encode, |id, bytes| {
+                builder.push((id.raw().to_be_bytes().to_vec(), bytes))
+            })? {
+                builder.flush()?;
+                return Ok((builder.tree, Some(builder.count)));
             }
-            builder.flush()?;
-            return Ok((builder.tree, Some(builder.count)));
         }
         let mut cursor = previous
             .map(|tree| tree.cursor_first())
@@ -1550,6 +1547,17 @@ impl UnifiedStore {
         self.flush_paged_registry_with(|| Ok(()))
     }
 
+    /// End the ownership epoch of a checkpoint in preparation, so that the
+    /// caller can begin its own. That checkpoint then writes its large rows
+    /// itself. Call it with the publication lock and before taking the pager's
+    /// ownership lock.
+    pub(super) fn end_prewrite_epoch(&self) -> Result<(), StoreError> {
+        if self.volume_deltas.is_prewrite_idle() {
+            return Ok(());
+        }
+        self.flush_paged_registry()
+    }
+
     pub(super) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
@@ -1561,8 +1569,11 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
-        let _ownership_guard = pager.lock_ownership_mutations();
+        // First the preparation, then the lock: it takes the lock for every
+        // page it writes, and would wait for this thread while this thread
+        // waits for it. The publication lock keeps another from starting.
         let reclaimed_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
+        let _ownership_guard = pager.lock_ownership_mutations();
         struct RegistryPublication<'a> {
             pager: &'a Pager,
             active: bool,
@@ -3649,11 +3660,12 @@ impl UnifiedStore {
                 )));
             }
         };
+        // In this order: a preparation takes the lock for every page it writes.
+        let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
+        let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         // Prevent unrelated allocations or frees from being attributed to
         // this checkpoint's ownership epoch.
-        let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
         let ownership_guard = pager.lock_ownership_mutations();
-        let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         drop(timing);
 
         struct InterruptedOwnership<'a> {

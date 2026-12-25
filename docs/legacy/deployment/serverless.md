@@ -52,7 +52,7 @@ gauge that tooling can read out of `/admin/status` or `/metrics`.
 | `RED_MAX_DB_SIZE_BYTES` | Primary DB file size (enforced on write; above it an `INSERT` answers 507) | `reddb_limit_db_size_bytes` |
 | `RED_MAX_CONNECTIONS` | Concurrent connections per binary listener (RedWire, PG-wire); `REDDB_WIRE_MAX_CONNECTIONS` overrides it for the wire listeners only | `reddb_limit_connections` |
 | `RED_MAX_QPS` | Advertised per-instance QPS budget. Exported as a gauge for autoscalers; not enforced by the server — use `RED_MAX_QPS_PER_CALLER` for enforcement | `reddb_limit_qps` |
-| `RED_MAX_QPS_PER_CALLER` | Per-caller token-bucket QPS (keyed by `bearer:<sha256-prefix>` or `anon`); `RED_QPS_BURST` sets the burst | `reddb_quota_rejected_total{principal}` |
+| `RED_MAX_QPS_PER_CALLER` | Per-caller token-bucket QPS over HTTP, gRPC, PostgreSQL and RedWire (keyed by `bearer:<sha256-prefix>`, `user:<sha256-prefix>` or `anon`); `RED_QPS_BURST` sets the burst | `reddb_quota_rejected_total{principal}` |
 | `RED_MAX_BATCH_SIZE` | Rows per bulk DML batch (enforced; above it an `INSERT` answers 413) | `reddb_limit_batch_size` |
 | `RED_MAX_MEMORY_MB` | Soft RSS budget in MiB; honoured against the cgroup memory hint when present | `reddb_limit_memory_bytes` |
 | `RED_MAX_QUERY_DURATION_MS` | Cooperative materialized-read deadline at work checkpoints | — |
@@ -168,9 +168,9 @@ curl -X POST http://127.0.0.1:5000/tick \
 `/tick` is equivalent to `/serverless/reclaim` for serverless reclaim
 semantics. Call both while no updates are running, or leave out `checkpoint`.
 
-With `--require-auth`, these routes need a login: add
-`-H "Authorization: Bearer $TOKEN"`. Without it, anyone who can reach the server
-can call them.
+On a server with users, these routes need a login, also without `--require-auth`:
+add `-H "Authorization: Bearer $TOKEN"`. On a server started without
+authentication, anyone who can reach it can call them.
 
 ### Dynamic read-only toggle
 
@@ -251,9 +251,9 @@ hydration, boot fails and must restart from the newer head. An old writer can
 finish uploading a payload after takeover, but cannot replace a head claimed by
 its successor.
 
-**Local files or remote copy (head format 1).** The remote copy is as new as the
-last checkpoint, flush or clean stop, so the local disk can hold newer confirmed
-rows. Every claim has a random id, stored in `HEAD.json` and in
+**Local files or remote copy.** The remote copy is as new as the last checkpoint,
+flush or clean stop, or a few seconds old with `RED_SERVERLESS_WAL_ARCHIVE=true`.
+So the local disk can hold newer confirmed rows. Every claim has a random id, stored in `HEAD.json` and in
 `<data>.lease.json` next to the data file. At a start:
 
 - **Nobody else has claimed the store since:** the server uses its local files.
@@ -271,7 +271,8 @@ folder can't be written:
 
 - **`embedded` or no preset:** the start stops and the local files stay as they
   are.
-- **`serverless`:** the server starts with the remote copy in a temporary folder.
+- **`serverless`, and every start with `RED_SERVERLESS_WAL_ARCHIVE=true`:** the
+  server starts with the remote copy in a temporary folder.
   Confirmed rows that were never published are then not shown, but they stay in
   the data folder. The line on standard error says so, and so do
   `newer_rows_not_shown` in `GET /admin/status` and
@@ -330,11 +331,18 @@ hour at 300 s. To save requests, set `RED_LEASE_TTL_SECS=300`. The trade-off: af
 crash (not a graceful shutdown), a successor waits up to the TTL before it can take
 over.
 
-**Restore.** A booting node reads `HEAD.json`, downloads the generation
-into an isolated cache, verifies every file's size and digest, lists the WAL
+**Restart on the same disk.** The local files are used if nobody else has claimed
+the store, as described above. After a clean stop the archive continues where it
+ended, and nothing is uploaded or downloaded. After a crash the local files can be
+newer than the archive, so the start first uploads them as a new generation. This
+takes as long as uploading the whole database. The line on standard error also
+says how old the remote copy is.
+
+**Restore.** Otherwise a booting node reads `HEAD.json`, downloads the generation
+to a folder next to the data file, verifies every file's size and digest, lists the WAL
 segments owned by each epoch after the generation's stream LSN, and appends
-their frames to the restored WAL in order. Normal crash recovery replays them
-when the store opens. Restore fails closed — the node refuses to boot — on a
+their frames to the restored WAL in order. Then it moves the files to their place.
+Normal crash recovery replays the frames when the store opens. Restore fails closed — the node refuses to boot — on a
 missing middle segment (gap), a checksum mismatch, a broken digest link, a
 segment from a foreign epoch, or a generation file that does not match its
 manifest. A segment missing from the very end of the stream cannot be told

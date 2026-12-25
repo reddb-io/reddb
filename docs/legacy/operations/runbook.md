@@ -137,8 +137,7 @@ curl -X POST http://<host>:<port>/admin/backup \
   -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 ```
 
-Check that the answer has `"uploaded": true`. With a folder as the store, also
-[check where your online backups are](backup.md#check-where-your-online-backups-are).
+Check that the answer has `"uploaded": true`.
 
 ### Restore an online backup
 
@@ -157,10 +156,6 @@ You promote a replica by hand.
 > [!WARNING]
 > **Rows that only the old primary had are not on the promoted server.** Copy the
 > folder of the old primary before you empty it (step 4).
->
-> **After a crash of the primary, a replica can also have old or deleted rows,** and its
-> status doesn't show it. If the primary can start again, build the replicas again before
-> you promote one. See the [known issue](../reference/limitations.md#known-issues).
 
 ### Promote a replica
 
@@ -239,8 +234,7 @@ the replica. With a login, start every server with `--vault --require-auth` and
    away, and start it without `RED_LEASE_REQUIRED`. Keep your other options, such as
    the bind addresses.
 
-   Use v1.62.27 or later on every server. With an older version, only a small database can
-   be copied. See
+   See
    [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
    ```bash
@@ -398,7 +392,7 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 | Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). Investigate primary integrity. |
 | Replica `apply_health == stalled_gap` | The replica has stopped and can miss confirmed changes. The primary keeps them all. | **Don't promote this replica.** Make sure that the primary has free disk space, restart the primary, then build every replica again from an empty folder, in this order. See [the steps](../deployment/replication.md#a-replica-reports-stalled_gap). |
 | `429 rate limited` from `/admin/*` | Per-caller quota exhausted. | Inspect `reddb_quota_rejected_total{principal=…}`; raise `RED_MAX_QPS_PER_CALLER` or shed load. |
-| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Make [online backups](backup.md#make-online-backups-regularly) more often, so that fewer WAL segments are replayed. `RED_BACKUP_INTERVAL_SECS` has no effect. |
+| Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Make [online backups](backup.md#make-online-backups-regularly) more often, so that fewer WAL segments are replayed. |
 
 ---
 

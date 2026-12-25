@@ -651,7 +651,7 @@ impl PreparedCollection {
         let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<EntityId> = Vec::new();
         let mut entity_count_delta: i128 = 0;
-        let mut postings = PostingPlan::default();
+        let mut postings = PostingPlan::new(store.posting_limits());
         let mut probe = self.tree.sorted_probe();
         let decode_limit = 1024 * 1024;
 
@@ -1078,7 +1078,7 @@ impl PreparedCollection {
             let mut next_deferred_rows: Vec<EntityId> = Vec::new();
             let mut entity_count_delta: i128 = 0;
             let mut pass_encoded_bytes = 0usize;
-            let mut postings = PostingPlan::default();
+            let mut postings = PostingPlan::new(store.posting_limits());
             let mut probe = self.tree.sorted_probe();
             let format_version = self.version;
 
@@ -1890,6 +1890,7 @@ impl UnifiedStore {
         // an unrelated group-commit fsync.
         commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.vault_publication_lock.lock();
+        self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;
@@ -1982,6 +1983,7 @@ impl UnifiedStore {
         let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.vault_publication_lock.lock();
+        self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;

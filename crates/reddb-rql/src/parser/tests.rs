@@ -1408,6 +1408,14 @@ fn test_parse_table_join_variants_and_from_subquery() {
     assert_eq!(join.join_type, JoinType::FullOuter);
     assert!(join.filter.is_some());
 
+    // B-626: a query that begins with FROM refused parameters here.
+    let query = parse("FROM ANY LIMIT $1 OFFSET $2").unwrap();
+    let QueryExpr::Table(table) = query else {
+        panic!("Expected TableQuery");
+    };
+    assert_eq!((table.limit, table.limit_param), (None, Some(0)));
+    assert_eq!((table.offset, table.offset_param), (None, Some(1)));
+
     let query = parse("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2").unwrap();
     let QueryExpr::Join(join) = query else {
         panic!("Expected JoinQuery");
@@ -6075,7 +6083,15 @@ fn test_parse_migration_forms() {
     assert_eq!(migration.depends_on, vec!["m0", "m1"]);
     assert_eq!(migration.batch_size, Some(500));
     assert!(migration.no_rollback);
-    assert_eq!(migration.body, "CREATE TABLE accounts ( id INTEGER )");
+    assert_eq!(migration.body, "CREATE TABLE accounts (id INTEGER)");
+
+    let query =
+        parse("CREATE MIGRATION m AS  UPDATE t SET a = 'it''s; b', n = 2.0 -- last'").unwrap();
+    assert!(matches!(
+        query,
+        QueryExpr::CreateMigration(migration)
+            if migration.body == "UPDATE t SET a = 'it''s; b', n = 2.0"
+    ));
 
     let query = parse("APPLY MIGRATION * FOR TENANT tenant1").unwrap();
     assert!(matches!(
@@ -6110,7 +6126,7 @@ fn test_parse_migration_forms() {
                 && migration.depends_on.is_empty()
                 && migration.batch_size.is_none()
                 && !migration.no_rollback
-                && migration.body == "CREATE INDEX idx ON accounts ( id )"
+                && migration.body == "CREATE INDEX idx ON accounts (id)"
     ));
 
     let err = parse("CREATE MIGRATION m4 BATCH 0 ROWS AS UPDATE accounts SET done = true")

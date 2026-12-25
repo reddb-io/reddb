@@ -78,16 +78,14 @@ Env vars are in-memory only — re-read every boot, never written to
 
 ### Mounted config file
 
-Don't use the file `/etc/reddb/config.json` for the settings on this page. A new database stores
-its own defaults for them at its first start, and the file doesn't replace a stored value. See
-[Known Issues](../reference/limitations.md#known-issues).
+The file `/etc/reddb/config.json` sets these settings for a new database, at its first start. It
+doesn't replace a stored value later.
 
 ### SET CONFIG at runtime
 
 The classic path — writes directly into `red.config`, persists across
 restarts, lowest priority vs env but higher than matrix default. `durability.mode` is
-an exception: don't change it this way, because
-[confirmed rows can be lost](../reference/limitations.md#known-issues).
+an exception: [it lasts only until the next restart](../reference/limitations.md#known-issues).
 
 ```sql
 SET CONFIG storage.bulk_insert.max_buffered_rows = 2000;
@@ -99,8 +97,8 @@ SHOW CONFIG storage.bulk_insert.max_buffered_rows;
 Highest wins:
 
 1. `REDDB_<KEY>` env var (in-memory, per-boot)
-2. Stored value: `SET CONFIG`, or the default that the database stored at its first start
-3. `/etc/reddb/config.json`, only for a setting that isn't stored yet
+2. Stored value: `SET CONFIG`, or the value of the first start
+3. `/etc/reddb/config.json`, at the first start or for a setting that isn't stored yet
 4. Built-in default
 
 ## Baseline reference

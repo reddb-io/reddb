@@ -2155,6 +2155,32 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     );
     let _ = writeln!(
         body,
+        "# HELP reddb_elastic_sql_projection_checked_snapshot_scans_total Cumulative projection scans that checked the transactions of every row version."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_checked_snapshot_scans_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_checked_snapshot_scans_total {}",
+        proj.checked_snapshot_scans
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_aborted_range_scans_total Cumulative checked projection scans where only a rolled back transaction was in the way."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_aborted_range_scans_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_aborted_range_scans_total {}",
+        proj.aborted_range_scans
+    );
+    let _ = writeln!(
+        body,
         "# HELP reddb_elastic_sql_projection_repairs_total Cumulative incremental journal repairs applied to cached SQL projections."
     );
     let _ = writeln!(

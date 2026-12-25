@@ -202,18 +202,22 @@ pub(crate) fn create_api_key_for(
 }
 
 /// List users (password hashes are redacted). Only a platform admin chooses
-/// the tenant; every other caller sees their own.
+/// the tenant; every other caller sees their own. Nobody sees users without a
+/// login while the store is enabled.
 pub(crate) fn list_users_for(
     auth_store: &AuthStore,
     caller: &AccountCaller,
     tenant: Option<Option<&str>>,
-) -> Vec<User> {
-    auth_store.list_users_scoped(match caller {
+) -> Result<Vec<User>, AccountRefusal> {
+    Ok(auth_store.list_users_scoped(match caller {
         AccountCaller::Operator => tenant,
         AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
         AccountCaller::Request(Some(c)) => Some(c.id.tenant.as_deref()),
+        AccountCaller::Request(None) if auth_store.is_enabled() => {
+            return Err((401, "authentication required".to_string()));
+        }
         AccountCaller::Request(None) => None,
-    })
+    }))
 }
 
 /// Look up the caller behind an `Authorization: Bearer ...` header.
@@ -718,7 +722,10 @@ impl RedDBServer {
             Some(t) => Some(Some(t)),
         };
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
-        let users = list_users_for(auth_store, &caller, tenant);
+        let users = match list_users_for(auth_store, &caller, tenant) {
+            Ok(users) => users,
+            Err((status, message)) => return json_error(status, message),
+        };
         let user_values: Vec<JsonValue> = users
             .iter()
             .map(|u| {
@@ -924,8 +931,11 @@ impl RedDBServer {
 
     /// POST /auth/change-password
     ///
-    /// Changes a user's password.
+    /// Changes a user's password. Every user may change their own.
     /// Body: `{ "username": "alice", "old_password": "old", "new_password": "new" }`
+    ///
+    /// The name means a user of the caller's tenant. Only a caller without a
+    /// tenant can name another one, with `tenant_id`.
     pub(crate) fn handle_auth_change_password(
         &self,
         headers: &BTreeMap<String, String>,
@@ -954,13 +964,22 @@ impl RedDBServer {
             None => return json_error(400, "missing 'new_password' field"),
         };
 
+        let named = match account_tenant(&payload) {
+            Ok(tenant) => tenant,
+            Err((status, message)) => return json_error(status, message),
+        };
+
         let caller = resolve_auth_caller(self, headers);
-        let target = UserId::platform(username.clone());
-        let changes_other_user = caller
+        let tenant = caller
             .as_ref()
-            .map(|caller| caller.id != target)
-            .unwrap_or(false);
-        if changes_other_user {
+            .and_then(|caller| caller.id.tenant.clone())
+            .or(named);
+        let target = UserId::from_parts(tenant.as_deref(), &username);
+        if let Some(other) = caller.as_ref().filter(|caller| caller.id != target) {
+            // The request itself is open to the role `read`.
+            if !other.role.can_write() {
+                return json_error(403, format!("role `read` cannot change user:{target}"));
+            }
             if let Some(response) = authorize_user_lifecycle_mutation(
                 auth_store,
                 caller.as_ref(),
@@ -971,7 +990,12 @@ impl RedDBServer {
             }
         }
 
-        match auth_store.change_password(&username, &old_password, &new_password) {
+        match auth_store.change_password_in_tenant(
+            tenant.as_deref(),
+            &username,
+            &old_password,
+            &new_password,
+        ) {
             Ok(()) => json_ok("password changed"),
             Err(err) => json_error(400, err.to_string()),
         }
@@ -1085,8 +1109,8 @@ impl RedDBServer {
     ///   * Tenant-scoped principal: exactly their own tenant.
     ///   * Authenticated platform-scoped non-admin: only the platform
     ///     entry (`id: null`).
-    ///   * Auth disabled / no token (when allowed): platform admin
-    ///     treatment — every visible tenant.
+    ///   * Auth disabled: platform admin treatment — every visible tenant.
+    ///     With auth enabled, a call without a login is refused.
     pub(crate) fn handle_auth_list_tenants(
         &self,
         headers: &BTreeMap<String, String>,
@@ -1097,7 +1121,7 @@ impl RedDBServer {
         };
 
         let caller = resolve_auth_caller(self, headers);
-        if caller.is_none() && auth_store.is_enabled() && auth_store.config().require_auth {
+        if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
         }
 
@@ -1137,8 +1161,7 @@ impl RedDBServer {
                 None => vec![None],
             },
             None => {
-                // Auth disabled (or require_auth off and no token) —
-                // mirror platform-admin visibility.
+                // Auth disabled — mirror platform-admin visibility.
                 let mut out: Vec<Option<String>> = Vec::new();
                 if platform_seen {
                     out.push(None);
@@ -1202,7 +1225,7 @@ impl RedDBServer {
         };
 
         let caller = resolve_auth_caller(self, headers);
-        if caller.is_none() && auth_store.is_enabled() && auth_store.config().require_auth {
+        if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
         }
 

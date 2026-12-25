@@ -69,58 +69,93 @@ pub fn compare_by_type(left: &Value, right: &Value) -> Option<Option<Ordering>> 
     }
 }
 
+/// How a column of a type compares with text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextRule {
+    /// The text is read as a value of the type. Text that is no such value
+    /// equals none of them, and a write refuses it.
+    Value,
+    /// The column holds text in one spelling, such as `br` as `BR`. Any other
+    /// text can still be compared with it, as in `email < 'm'`.
+    OneSpelling,
+    /// The column holds text.
+    Text,
+    /// Other rules come first: an ENUM compares by the names of its values, and
+    /// a SECRET after it is decrypted.
+    Before,
+    /// No column has this type.
+    NoColumn,
+}
+
+/// The rule of every type. There is no `_` here, so that a new type gets one:
+/// without it, `=` finds no row and `<>` selects all (B-402, B-804).
+fn text_rule(target: DataType) -> TextRule {
+    match target {
+        DataType::Integer
+        | DataType::UnsignedInteger
+        | DataType::BigInt
+        | DataType::Float
+        | DataType::Decimal
+        | DataType::DecimalText
+        | DataType::Money
+        | DataType::Date
+        | DataType::Time
+        | DataType::Timestamp
+        | DataType::TimestampMs
+        | DataType::Duration
+        | DataType::Temperature
+        | DataType::Cron
+        | DataType::Semver
+        | DataType::Phone
+        | DataType::Port
+        | DataType::Ipv4
+        | DataType::Ipv6
+        | DataType::IpAddr
+        | DataType::Cidr
+        | DataType::Subnet
+        | DataType::Latitude
+        | DataType::Longitude
+        | DataType::Boolean
+        | DataType::Uuid
+        | DataType::Blob
+        | DataType::Color
+        | DataType::ColorAlpha
+        | DataType::PageRef
+        | DataType::Vector
+        | DataType::Json
+        // An INSERT accepts no text for these two either.
+        | DataType::Array
+        | DataType::Password => TextRule::Value,
+        DataType::Email
+        | DataType::Url
+        | DataType::MacAddr
+        | DataType::GeoPoint
+        | DataType::Country2
+        | DataType::Country3
+        | DataType::Lang2
+        | DataType::Lang5
+        | DataType::Currency
+        | DataType::AssetCode
+        | DataType::RowRef
+        | DataType::VectorRef
+        | DataType::DocRef
+        // An index has a key of its own for these, not the one of the text.
+        | DataType::NodeRef
+        | DataType::EdgeRef
+        | DataType::TableRef
+        | DataType::KeyRef => TextRule::OneSpelling,
+        DataType::Text => TextRule::Text,
+        DataType::Enum | DataType::Secret => TextRule::Before,
+        DataType::Unknown | DataType::Nullable | DataType::TextZstd | DataType::BlobZstd => {
+            TextRule::NoColumn
+        }
+    }
+}
+
 /// Whether a column of this type compares with text by reading the text as a
 /// value of the type.
 fn reads_text(target: DataType) -> bool {
-    matches!(
-        target,
-        DataType::Integer
-            | DataType::UnsignedInteger
-            | DataType::BigInt
-            | DataType::Float
-            | DataType::Decimal
-            | DataType::DecimalText
-            | DataType::Money
-            | DataType::Date
-            | DataType::Time
-            | DataType::Timestamp
-            | DataType::TimestampMs
-            | DataType::Duration
-            | DataType::Temperature
-            | DataType::Semver
-            | DataType::Phone
-            | DataType::Port
-            | DataType::Ipv4
-            | DataType::Ipv6
-            | DataType::IpAddr
-            | DataType::Cidr
-            | DataType::Subnet
-            | DataType::Latitude
-            | DataType::Longitude
-            | DataType::Boolean
-            | DataType::Uuid
-            | DataType::Blob
-            | DataType::Color
-            | DataType::ColorAlpha
-    )
-}
-
-/// Whether a column of this type holds text in one spelling, such as `br` as
-/// `BR`. Any other text can still be compared with it, as in `email < 'm'`.
-fn has_one_spelling(target: DataType) -> bool {
-    matches!(
-        target,
-        DataType::Email
-            | DataType::Url
-            | DataType::MacAddr
-            | DataType::GeoPoint
-            | DataType::Country2
-            | DataType::Country3
-            | DataType::Lang2
-            | DataType::Lang5
-            | DataType::Currency
-            | DataType::AssetCode
-    )
+    text_rule(target) == TextRule::Value
 }
 
 /// Read text as an INSERT into a column of this type would. Where the type
@@ -129,11 +164,12 @@ fn has_one_spelling(target: DataType) -> bool {
 ///
 /// Text without a time zone is UTC, and a date alone is its midnight.
 pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
-    if target == DataType::Blob || has_one_spelling(target) {
-        return crate::coerce::coerce(text, target, None).ok();
-    }
-    if !reads_text(target) {
-        return None;
+    match text_rule(target) {
+        TextRule::Value if target != DataType::Blob => {}
+        TextRule::Value | TextRule::OneSpelling => {
+            return crate::coerce::coerce(text, target, None).ok();
+        }
+        TextRule::Text | TextRule::Before | TextRule::NoColumn => return None,
     }
     let text = text.trim();
     let read = |target| crate::coerce::coerce(text, target, None).ok();
@@ -144,6 +180,7 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
             matches!(value, Value::Float(number) if number.is_finite())
         }),
         DataType::DecimalText => read(target).or_else(|| read(DataType::Decimal)),
+        DataType::Time => read(target).or_else(|| time_beside_a_column(text)),
         DataType::Integer
         | DataType::UnsignedInteger
         | DataType::BigInt
@@ -151,7 +188,37 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
         | DataType::Port
         | DataType::Latitude
         | DataType::Longitude => read(target).or_else(|| read(DataType::DecimalText)),
+        // An answer shows page 7 as `page:7`.
+        DataType::PageRef => {
+            let page = text.strip_prefix("page:").unwrap_or(text);
+            crate::coerce::coerce(page, target, None).ok()
+        }
+        DataType::Json => crate::coerce::cast_text_to_sql_json(text).ok(),
         _ => read(target),
+    }
+}
+
+/// Text next to this value, as a value of its type.
+fn text_beside(value: &Value, text: &str) -> Option<Value> {
+    match value {
+        // Text without a time zone has the one of the row.
+        Value::Cron(rule) => crate::CronSchedule::parse(text.trim(), rule.index_fields().0)
+            .ok()
+            .map(|rule| Value::Cron(rule.into())),
+        value => text_as_type(text, value.data_type()),
+    }
+}
+
+/// Read a list as an INSERT into a column of this type would: `[1, 2]` next to
+/// a VECTOR or a JSON column. A driver can send it as JSON.
+pub fn list_as_type(list: &Value, target: DataType) -> Option<Value> {
+    match (target, list) {
+        (DataType::Vector, Value::Array(_)) => text_as_type(&list.display_string(), target),
+        (DataType::Vector, Value::Json(bytes)) => {
+            text_as_type(std::str::from_utf8(bytes).ok()?, target)
+        }
+        (DataType::Json, Value::Array(items)) => crate::coerce::list_to_sql_json(items),
+        _ => None,
     }
 }
 
@@ -160,9 +227,11 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
 /// currency.
 pub fn is_unreadable(literal: &Value, target: DataType) -> bool {
     match literal {
-        // `10:00:00.5` is no TIME, but its text sorts among the others.
-        Value::Text(text) => {
-            target != DataType::Time && reads_text(target) && text_as_type(text, target).is_none()
+        Value::Text(text) => reads_text(target) && text_as_type(text, target).is_none(),
+        Value::Array(_) | Value::Vector(_) | Value::Json(_)
+            if matches!(target, DataType::Vector | DataType::Json | DataType::Array) =>
+        {
+            literal.data_type() != target && list_as_type(literal, target).is_none()
         }
         number => {
             let compares_with_numbers = matches!(
@@ -238,12 +307,32 @@ pub fn shared_number(value: &Value, target: DataType) -> Option<f64> {
         DataType::Date => Value::Date(0),
         DataType::Timestamp => Value::Timestamp(0),
         DataType::TimestampMs => Value::TimestampMs(0),
-        _ => return numeric_value_text(value)?.parse().ok(),
+        _ => return number_text(value)?.parse().ok(),
     };
     nanoseconds(value, &other).map(|moment| moment as f64)
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+/// A time that an INSERT refuses, but that has a place among the others: the
+/// end of the day, and a time with milliseconds.
+fn time_beside_a_column(text: &str) -> Option<Value> {
+    if matches!(text, "24:00" | "24:00:00") {
+        return Some(Value::Time(DAY_MS as u32));
+    }
+    let (seconds, fraction) = text.split_once('.')?;
+    let fraction = fraction.trim_end_matches('0');
+    let is_whole = seconds.matches(':').count() == 2;
+    if !is_whole || fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let Ok(Value::Time(start)) = crate::coerce::coerce(seconds, DataType::Time, None) else {
+        return None;
+    };
+    Some(Value::Time(
+        start + format!("{fraction:0<3}").parse::<u32>().ok()?,
+    ))
+}
 
 fn moment(text: &str, target: DataType) -> Option<Value> {
     if target != DataType::Date {
@@ -282,11 +371,12 @@ fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
     {
         return None;
     }
-    match text_as_type(text, target) {
+    match text_beside(typed, text) {
         Some(parsed) => Some(
             compare_typed(typed, &parsed).unwrap_or_else(|| partial_compare_values(typed, &parsed)),
         ),
-        None if target == DataType::Time => None,
+        // A field of a document can hold JSON next to text that is none.
+        None if target == DataType::Json => None,
         None => Some(None),
     }
 }
@@ -329,6 +419,30 @@ fn compare_typed(left: &Value, right: &Value) -> Option<Option<Ordering>> {
         }
         (Value::Subnet(left, left_mask), Value::Subnet(right, right_mask)) => {
             (left, left_mask).cmp(&(right, right_mask))
+        }
+        (Value::Cron(left), Value::Cron(right)) => left.as_str().cmp(right.as_str()),
+        (Value::PageRef(left), Value::PageRef(right)) => left.cmp(right),
+        // The order of the index keys: `t:9` comes before `t:10`.
+        (Value::RowRef(left, left_id), Value::RowRef(right, right_id))
+        | (Value::VectorRef(left, left_id), Value::VectorRef(right, right_id))
+        | (Value::DocRef(left, left_id), Value::DocRef(right, right_id)) => {
+            (left, left_id).cmp(&(right, right_id))
+        }
+        (Value::KeyRef(left), Value::KeyRef(right)) => left.cmp(right),
+        (Value::Json(left), Value::Json(right)) => left.cmp(right),
+        // These are equal or not, and have no order. Every PASSWORD is shown as
+        // the same text.
+        (Value::Vector(_), Value::Vector(_)) | (Value::Password(_), Value::Password(_)) => {
+            return Some((left == right).then_some(Ordering::Equal));
+        }
+        (Value::Vector(_), Value::Array(_) | Value::Json(_))
+        | (Value::Json(_), Value::Array(_)) => {
+            let list = list_as_type(right, left.data_type());
+            return Some(list.and_then(|list| compare_typed(left, &list).flatten()));
+        }
+        (Value::Array(_) | Value::Json(_), Value::Vector(_))
+        | (Value::Array(_), Value::Json(_)) => {
+            return compare_typed(right, left).map(|order| order.map(Ordering::reverse));
         }
         _ => {
             return compare_moments(left, right)
@@ -423,14 +537,22 @@ fn unit_next_to(other: &Value, size: u64, literal: bool) -> i128 {
 }
 
 fn compare_numbers(left: &Value, right: &Value) -> Option<Option<Ordering>> {
-    let text = |value: &Value| match value {
+    Some(compare_decimal_text(
+        &number_text(left)?,
+        &number_text(right)?,
+    ))
+}
+
+/// The number that a value is, also as the value of another type.
+fn number_text(value: &Value) -> Option<String> {
+    match value {
         Value::Port(number) => Some(number.to_string()),
+        Value::PageRef(number) => Some(number.to_string()),
         Value::Latitude(micro) | Value::Longitude(micro) => {
             Some(format_scaled_i64(i64::from(*micro), 6))
         }
         other => numeric_value_text(other),
-    };
-    Some(compare_decimal_text(&text(left)?, &text(right)?))
+    }
 }
 
 fn numeric_value_text(value: &Value) -> Option<String> {
@@ -772,6 +894,9 @@ mod tests {
             (Value::Latitude(9_500_000), Value::Float(10.0), Less),
             (Value::Ipv4(0x0900_0001), text("50.0.0.1"), Less),
             (Value::Time(36_000_000), text("9:00"), Greater),
+            (Value::Time(36_000_000), text("10:00:00.5"), Less),
+            (Value::Time(36_000_000), text("10:00:00.000"), Equal),
+            (Value::Time(36_000_000), text("24:00:00"), Less),
         ] {
             let order = compare_by_type(&left, &right);
             assert_eq!(order, Some(Some(expected)), "{left:?} and {right:?}");
@@ -786,6 +911,7 @@ mod tests {
             (Value::Date(day), text("yesterday")),
             (Value::Decimal(1), text("cheap")),
             (Value::Decimal(1), text("")),
+            (Value::Time(1), text("not a time")),
             (Value::money("USD", 1, 0), Value::money("BRL", 1, 0)),
         ] {
             assert_eq!(
@@ -796,7 +922,6 @@ mod tests {
         }
         for (left, right) in [
             (Value::Integer(9), text("50")),
-            (Value::Time(36_000_000), text("10:00:00.5")),
             (text("a"), text("b")),
             (Value::Boolean(true), text("true")),
             (Value::Null, Value::Date(day)),
@@ -894,6 +1019,11 @@ mod tests {
             ("many", DataType::Integer),
             ("NaN", DataType::Float),
             ("50", DataType::Money),
+            ("noon", DataType::Time),
+            ("", DataType::Time),
+            ("25:00:00", DataType::Time),
+            ("10:00.5", DataType::Time),
+            ("10:00:00.1234", DataType::Time),
         ] {
             assert!(
                 is_unreadable(&Value::text(text), target),
@@ -902,6 +1032,224 @@ mod tests {
         }
         assert!(!is_unreadable(&Value::text("10:00:00.5"), DataType::Time));
         assert!(!is_unreadable(&Value::text("anything"), DataType::Text));
+    }
+
+    /// The text of two values of each type, and text that is none of them. Not
+    /// every type refuses text. `None`: no text is a value of the type.
+    fn samples(target: DataType) -> Option<([&'static str; 2], Option<&'static str>)> {
+        Some(match target {
+            DataType::Integer | DataType::BigInt => (["9", "10"], Some("many")),
+            DataType::UnsignedInteger => (["9", "10"], Some("many")),
+            DataType::Float => (["9.5", "10"], Some("many")),
+            DataType::Decimal | DataType::DecimalText => (["9.50", "10"], Some("many")),
+            DataType::Money => (["USD 9", "USD 10"], Some("9")),
+            DataType::Date => (["2025-06-01", "2025-06-02"], Some("today")),
+            DataType::Time => (["09:00:00", "10:30:00"], None),
+            DataType::Timestamp | DataType::TimestampMs => (
+                ["2025-06-01T00:00:00Z", "2025-06-02T00:00:00Z"],
+                Some("today"),
+            ),
+            DataType::Duration => (["9", "10"], Some("long")),
+            DataType::Temperature => (["9 C", "10 C"], Some("warm")),
+            DataType::Cron => (["0 6 * * 1", "0 6 * * 2"], Some("every Monday")),
+            DataType::Semver => (["1.9.0", "1.10.0"], Some("new")),
+            DataType::Phone => (["+5511999990001", "+5511999990002"], Some("home")),
+            DataType::Port => (["80", "443"], Some("http")),
+            DataType::Ipv4 | DataType::IpAddr => (["10.0.0.9", "10.0.0.10"], Some("here")),
+            DataType::Ipv6 => (["2001:db8::9", "2001:db8::a"], Some("here")),
+            DataType::Cidr | DataType::Subnet => (["10.1.0.0/16", "10.2.0.0/16"], Some("here")),
+            DataType::Latitude | DataType::Longitude => (["9.5", "10.5"], Some("here")),
+            DataType::Boolean => (["false", "true"], Some("perhaps")),
+            DataType::Uuid => (
+                [
+                    "00000000-0000-4000-8000-000000000001",
+                    "00000000-0000-4000-8000-000000000002",
+                ],
+                Some("first"),
+            ),
+            DataType::Blob => (["a", "b"], None),
+            DataType::Color => (["#00ff00", "#ff0000"], Some("red")),
+            DataType::ColorAlpha => (["#00ff0080", "#ff000080"], Some("red")),
+            DataType::PageRef => (["9", "page:10"], Some("first")),
+            DataType::Vector => (["[1, 2]", "[1, 3]"], Some("near")),
+            DataType::Json => (["{\"a\": 1}", "{\"a\": 2}"], Some("a")),
+            DataType::Email => (["a@x.com", "b@x.com"], None),
+            DataType::Url => (["https://a.com", "https://b.com"], None),
+            DataType::MacAddr => (["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], None),
+            DataType::GeoPoint => (["9.5,1", "10.5,1"], None),
+            DataType::Country2 => (["br", "US"], None),
+            DataType::Country3 => (["BRA", "USA"], None),
+            DataType::Lang2 => (["en", "pt"], None),
+            DataType::Lang5 => (["en-US", "pt-BR"], None),
+            DataType::Currency | DataType::AssetCode => (["BRL", "USD"], None),
+            DataType::RowRef | DataType::VectorRef | DataType::DocRef => (["t#9", "t#10"], None),
+            DataType::Text
+            | DataType::NodeRef
+            | DataType::EdgeRef
+            | DataType::TableRef
+            | DataType::KeyRef => (["a:9", "b:1"], None),
+            DataType::Array
+            | DataType::Password
+            | DataType::Enum
+            | DataType::Secret
+            | DataType::Unknown
+            | DataType::Nullable
+            | DataType::TextZstd
+            | DataType::BlobZstd => return None,
+        })
+    }
+
+    /// `=` found no row and `<>` selected all of them for each type without a
+    /// rule, so that a `DELETE` emptied the table (B-402, B-804).
+    #[test]
+    fn every_type_has_a_rule_for_text() {
+        let stored = |text: &str, target: DataType| {
+            let text = text.strip_prefix("page:").unwrap_or(text);
+            match target {
+                DataType::Json => crate::coerce::cast_text_to_sql_json(text),
+                _ => crate::coerce::coerce(text, target, None),
+            }
+            .unwrap_or_else(|error| panic!("{text} as {target}: {error}"))
+        };
+        let mut types = 0;
+        for target in (0..=u8::MAX).filter_map(DataType::from_byte) {
+            types += 1;
+            let Some((texts, other)) = samples(target) else {
+                let unreadable = matches!(target, DataType::Array | DataType::Password);
+                assert_eq!(
+                    is_unreadable(&Value::text("a"), target),
+                    unreadable,
+                    "{target}"
+                );
+                continue;
+            };
+            let values = texts.map(|text| stored(text, target));
+            assert_ne!(values[0], values[1], "{target}");
+            // A range over an index, new or stored by an older version, finds
+            // the rows that the comparison finds.
+            let [low, high] = [&values[0], &values[1]].map(value_to_canonical_key);
+            if let (Some(low), Some(high), Some(Some(order))) =
+                (low, high, compare_by_type(&values[0], &values[1]))
+            {
+                assert_eq!(order, low.cmp(&high), "{target}, order of the index");
+            }
+            for (value, own) in values.iter().zip(0..2) {
+                for (text, position) in texts.iter().zip(0..2) {
+                    let what = format!("{value:?} and '{text}'");
+                    assert!(!is_unreadable(&Value::text(*text), target), "{what}");
+                    let is_equal = Some(Some(Ordering::Equal));
+                    match text_rule(target) {
+                        TextRule::Value | TextRule::OneSpelling => {
+                            let read = text_as_type(text, target).expect(&what);
+                            let order = compare_by_type(value, &read)
+                                .or_else(|| Some(partial_compare_values(value, &read)));
+                            // Types with one spelling compare as that text.
+                            let is_same = order == is_equal || *value == read;
+                            assert_eq!(is_same, own == position, "{what}, read");
+                        }
+                        TextRule::Text | TextRule::Before | TextRule::NoColumn => {
+                            assert_eq!(text_as_type(text, target), None, "{what}");
+                        }
+                    }
+                    // The caller compares plain numbers and booleans itself, and
+                    // the types that hold text.
+                    if let Some(order) = compare_by_type(value, &Value::text(*text)) {
+                        assert_eq!(order == Some(Ordering::Equal), own == position, "{what}");
+                    }
+                }
+            }
+            if let Some(other) = other {
+                assert!(is_unreadable(&Value::text(other), target), "{target}");
+                let order = compare_by_type(&values[0], &Value::text(other));
+                assert!(matches!(order, None | Some(None)), "{target}: {order:?}");
+            }
+        }
+        assert_eq!(types, 57);
+    }
+
+    #[test]
+    fn a_list_is_read_as_the_type_of_the_column() {
+        use Ordering::Equal;
+        let list = |numbers: &[i64]| {
+            Value::Array(
+                numbers
+                    .iter()
+                    .map(|number| Value::Integer(*number))
+                    .collect(),
+            )
+        };
+        let json = |text: &str| Value::Json(text.as_bytes().to_vec());
+        let vector = Value::Vector(vec![1.0, 2.0]);
+        for (stored, other, order) in [
+            (vector.clone(), list(&[1, 2]), Some(Equal)),
+            (vector.clone(), list(&[1, 3]), None),
+            (vector.clone(), json("[1,2]"), Some(Equal)),
+            (vector.clone(), json("{}"), None),
+            (vector.clone(), Value::text("[1.0,2]"), Some(Equal)),
+            (vector.clone(), Value::Integer(1), None),
+            (json("[1,2]"), list(&[1, 2]), Some(Equal)),
+            (json("{\"a\":1}"), Value::text("{ \"a\" : 1 }"), Some(Equal)),
+        ] {
+            assert_eq!(compare_by_type(&stored, &other), Some(order), "{other:?}");
+            assert_eq!(compare_by_type(&other, &stored), Some(order), "{other:?}");
+        }
+        for (literal, target, refused) in [
+            (list(&[1, 2]), DataType::Vector, false),
+            (Value::Array(vec![Value::text("a")]), DataType::Vector, true),
+            (json("{}"), DataType::Vector, true),
+            (Value::Integer(1), DataType::Vector, true),
+            (list(&[1, 2]), DataType::Json, false),
+            (vector, DataType::Json, true),
+            (json("[1]"), DataType::Array, true),
+            (list(&[1]), DataType::Array, false),
+        ] {
+            assert_eq!(is_unreadable(&literal, target), refused, "{literal:?}");
+        }
+    }
+
+    #[test]
+    fn references_and_schedules_compare_by_their_values() {
+        use Ordering::*;
+        let rule =
+            |text: &str| Value::Cron(crate::CronSchedule::parse(text, "UTC").unwrap().into());
+        let row = |id| Value::RowRef("t".into(), id);
+        let password = |hash: &str| Value::Password(hash.into());
+        for (left, right, order) in [
+            (Value::PageRef(9), Value::PageRef(10), Some(Less)),
+            (Value::PageRef(9), Value::Integer(9), Some(Equal)),
+            (Value::PageRef(9), Value::text("page:9"), Some(Equal)),
+            (row(9), row(10), Some(Less)),
+            // The zone of the row counts, unless the text names one.
+            (
+                rule("0 6 * * 1 [America/New_York]"),
+                Value::text("0 6 * * 1"),
+                Some(Equal),
+            ),
+            (
+                rule("0 6 * * 1 [America/New_York]"),
+                Value::text("0 6 * * 1 [UTC]"),
+                Some(Less),
+            ),
+            (password("a"), password("a"), Some(Equal)),
+            (password("a"), password("b"), None),
+            (password("a"), Value::text("***"), None),
+        ] {
+            assert_eq!(compare_by_type(&left, &right), Some(order), "{right:?}");
+        }
+        // A join of two such columns finds the same number on both sides.
+        for (value, target) in [
+            (Value::PageRef(443), DataType::PageRef),
+            (Value::Port(443), DataType::Port),
+            (Value::Latitude(443_000_000), DataType::Latitude),
+        ] {
+            for other in [Value::Integer(443), Value::text("443")] {
+                assert_eq!(
+                    shared_number(&value, target),
+                    shared_number(&other, target),
+                    "{other:?} and {target}"
+                );
+            }
+        }
     }
 
     #[test]

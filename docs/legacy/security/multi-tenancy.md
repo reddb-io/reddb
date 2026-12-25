@@ -129,8 +129,9 @@ INSERT INTO events (id) VALUES (1);
 INSERT INTO events (id, meta) VALUES (2, '{"trace_id": "abc"}');
 -- stored: {"trace_id": "abc", "tenant": "acme"}
 
--- user provides the full path → trusted, no overwrite (admin
--- bulk-load from CSV on behalf of multiple tenants)
+-- bulk load for several tenants, on a server without login: no active
+-- tenant, and every row names its own
+RESET TENANT;
 INSERT INTO events (id, meta) VALUES (3, '{"tenant": "globex"}');
 ```
 
@@ -147,9 +148,12 @@ SET TENANT 'acme';
 INSERT INTO users (id, email) VALUES (1, 'a@b');
 -- stored as (1, 'a@b', 'acme')
 
--- on a server without login: name the column to target another tenant
+-- on a server without login: clear the tenant, then name another one
+RESET TENANT;
 INSERT INTO users (id, email, tenant_id) VALUES (2, 'x@y', 'globex');
 ```
+
+While a tenant is active, a row that names another tenant is refused.
 
 With login, an administrator without a tenant can't insert this way: row-level
 security refuses the row. Insert it as a user of that tenant.

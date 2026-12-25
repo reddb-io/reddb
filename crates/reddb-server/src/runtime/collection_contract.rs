@@ -69,6 +69,7 @@ impl CollectionContractGate {
         table: &str,
         kind: MutationKind,
     ) -> RedDBResult<()> {
+        runtime.refuse_write_to_a_view(table)?;
         runtime.check_legacy_uuid_writable(table)?;
         if let Some(sketch_kind) = runtime.sketch_kind_for(table) {
             return Err(RedDBError::InvalidOperation(format!(

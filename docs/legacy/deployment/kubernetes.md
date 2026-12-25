@@ -95,9 +95,8 @@ not be treated as full production multi-writer serving yet.
 
 In this mode the chart also sets `REDDB_SUPERVISOR_PEERS`. For a primary with
 replicas, that variable [can lose confirmed rows](../reference/limitations.md#known-issues)
-in a failover. We tested cluster mode only briefly: one run on v1.62.23 and one on a
-test build of v1.62.24, each with one member cut off and later restarted. No confirmed
-row was lost. We ran the servers directly, not on Kubernetes. We didn't test a member
+in a failover. We tested cluster mode only briefly, with one member cut off and later
+restarted. No confirmed row was lost. We ran the servers directly, not on Kubernetes. We didn't test a member
 that starts while it is cut off, or several failures at once. The chart doesn't set the
 variable in `primary-replica` mode, so don't add it there.
 
@@ -113,10 +112,8 @@ config:
 ```
 
 The file mounts at `/etc/reddb/config.json`, and `REDDB_CONFIG_FILE` points to
-it. RedDB only writes settings that are not stored yet. A new database stores
-its own default for most settings, so **the file doesn't set most of them**.
-Don't use it for backups, the log or the durability:
-[see what to use instead](../reference/limitations.md#known-issues).
+it. It sets the values of a new database at its first start. Later it only fills
+in settings that are not stored yet, and the log names the others.
 
 Set the log level with `config.logLevel`, and the format with an option:
 

@@ -28,15 +28,15 @@ use std::thread;
 use std::time::Instant;
 
 use crate::api::{RedDBError, RedDBResult};
-use crate::replication::lease::{LeaseStore, WriterLease};
+use crate::replication::lease::{LeaseError, LeaseStore, WriterLease};
 use crate::replication::ReplicationRole;
 use crate::runtime::lease_files;
 use crate::runtime::lease_lifecycle::{ClaimHook, LeaseLifecycle, MarkDraining};
 use crate::runtime::lease_timer_wheel::LeaseTimerWheel;
 use crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore;
 use crate::runtime::serverless_wal_archive::{
-    archive_enabled, restore_generation, RestoredStream, ServerlessArchiveConfig,
-    ServerlessWalArchive,
+    archive_enabled, first_free_lsn, last_archived_lsn, restore_generation, RestoredStream,
+    ServerlessArchiveConfig, ServerlessWalArchive,
 };
 use crate::runtime::RedDBRuntime;
 use crate::storage::unified::store::WalArchiveTap;
@@ -45,7 +45,8 @@ pub struct LeaseBootPlan {
     store: Arc<LeaseStore>,
     backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
     snapshot_publication: Option<Arc<SnapshotPublicationStore>>,
-    /// Generation restored before the runtime opened (generation heads).
+    /// Where the archived write log continues (generation heads). `None` when
+    /// the local files are newer: they are published as a new generation.
     restored: Option<RestoredStream>,
     holder_id: String,
     database_key: String,
@@ -114,7 +115,7 @@ fn prepare_lease_loop(
     if snapshot_publication.is_some() {
         verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
     }
-    if wait_for_folder && snapshot_publication.is_some() && !archive_enabled() {
+    if wait_for_folder && snapshot_publication.is_some() {
         // The lease of a killed process lasts as long, so nothing is slower.
         lease_files::wait_for_folder(
             &options.resolved_path(reddb_file::default_database_path()),
@@ -128,52 +129,27 @@ fn prepare_lease_loop(
         .transpose()
         .map_err(|err| RedDBError::Internal(err.to_string()))?
         .flatten();
-    let generation_head = snapshot_publication
-        .as_ref()
-        .and_then(|publication| publication.observed_head())
-        .filter(|head| head.generation.is_some());
     let mut restored = None;
-    if let Some(head) = generation_head {
-        if !archive_enabled() {
-            return Err(RedDBError::InvalidOperation(
-                "the serverless head points at a physical generation; \
-                 RED_SERVERLESS_WAL_ARCHIVE=false cannot hydrate it"
-                    .into(),
-            ));
-        }
-        // Rebuild the generation and its archived WAL in an isolated cache;
-        // normal crash recovery replays the WAL when the runtime opens it.
-        let cache = crate::api::RedDBOptions::temporary();
-        let dir = cache
-            .data_path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .ok_or_else(|| RedDBError::Internal("temporary cache has no directory".into()))?
-            .to_path_buf();
-        let stream = restore_generation(backend.as_ref(), &head, &dir).map_err(|err| {
-            RedDBError::Internal(format!("serverless generation restore failed: {err}"))
-        })?;
-        tracing::info!(
-            target: "reddb::serverless::archive",
-            generation_wal_lsn = stream.generation_wal_lsn,
-            restored_lsn = stream.last_lsn,
-            segments = stream.segments_replayed,
-            frames = stream.frames_replayed,
-            bytes = stream.bytes_downloaded,
-            duration_ms = stream.duration.as_millis() as u64,
-            "serverless generation restored"
-        );
-        options.data_path = Some(stream.data_path.clone());
-        options.metadata.insert(
-            crate::api::EPHEMERAL_RUNTIME_METADATA_KEY.into(),
-            "true".into(),
-        );
-        options.remote_bootstrap_key = None;
-        restored = Some(stream);
-    } else if let Some(publication) = &snapshot_publication {
+    if let Some(publication) = &snapshot_publication {
         let local = options.resolved_path(reddb_file::default_database_path());
         let remembers = match (publication.observed_head(), options.remote_backend.clone()) {
-            (Some(head), Some(remote)) => use_data_folder(options, remote.as_ref(), &head, &local)?,
+            (Some(head), _) if head.generation.is_some() => {
+                if !archive_enabled() {
+                    return Err(RedDBError::InvalidOperation(
+                        "the serverless head points at a physical generation; \
+                         RED_SERVERLESS_WAL_ARCHIVE=false cannot hydrate it"
+                            .into(),
+                    ));
+                }
+                let copy = lease_files::RemoteCopy::Generation(backend.as_ref());
+                let (remembers, stream) = use_data_folder(options, copy, &head, &local)?;
+                restored = stream;
+                remembers
+            }
+            (Some(head), Some(remote)) => {
+                let copy = lease_files::RemoteCopy::Snapshot(remote.as_ref());
+                use_data_folder(options, copy, &head, &local)?.0
+            }
             _ => {
                 lease_files::refuse_unfinished(&local).map_err(RedDBError::InvalidOperation)?;
                 true
@@ -203,23 +179,53 @@ fn prepare_lease_loop(
 /// store. `false` when this start runs in a temporary folder.
 fn use_data_folder(
     options: &mut crate::api::RedDBOptions,
-    remote: &dyn crate::storage::backend::RemoteBackend,
+    copy: lease_files::RemoteCopy<'_>,
     head: &reddb_file::ServerlessSnapshotHead,
     local: &std::path::Path,
-) -> RedDBResult<bool> {
-    let embedded =
-        options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded;
-    match lease_files::prepare_data_folder(remote, head, local, embedded, embedded) {
-        Ok(()) => {
+) -> RedDBResult<(bool, Option<RestoredStream>)> {
+    // A single file can only be opened in its place. A generation never holds
+    // one, and it brings its own write log.
+    let single_file = options.storage_profile.deploy_profile
+        == crate::storage::DeployProfile::Embedded
+        && matches!(copy, lease_files::RemoteCopy::Snapshot(_));
+    match lease_files::prepare_data_folder(copy, head, local, single_file, single_file) {
+        Ok(stream) => {
             options.remote_bootstrap_key = None;
-            Ok(true)
+            if let Some(stream) = &stream {
+                log_restored(stream);
+            }
+            Ok((true, stream))
         }
-        Err(lease_files::Refused::Folder { why, newer_rows }) if !embedded => {
+        Err(lease_files::Refused::Folder { why, newer_rows }) if !single_file => {
             // The copy is loaded into an empty folder, so no old write log can
             // be replayed over it. The data folder doesn't learn of this claim:
             // its next start sees that somebody else has claimed the store.
             let cache = crate::api::RedDBOptions::in_memory();
-            options.data_path = cache.data_path;
+            let stream = match copy {
+                lease_files::RemoteCopy::Snapshot(_) => {
+                    options.data_path = cache.data_path;
+                    None
+                }
+                lease_files::RemoteCopy::Generation(backend) => {
+                    let dir = cache
+                        .data_path
+                        .as_deref()
+                        .and_then(std::path::Path::parent)
+                        .ok_or_else(|| {
+                            RedDBError::Internal("temporary cache has no directory".into())
+                        })?;
+                    let stream = restore_generation(backend, head, dir).map_err(|err| {
+                        let _ = std::fs::remove_dir_all(dir);
+                        RedDBError::Internal(format!(
+                            "serverless generation restore failed: {err}; before that: {why}"
+                        ))
+                    })?;
+                    log_restored(&stream);
+                    options.data_path = Some(stream.data_path.clone());
+                    options.remote_bootstrap_key = None;
+                    Some(stream)
+                }
+            };
             options.metadata.insert(
                 crate::api::EPHEMERAL_RUNTIME_METADATA_KEY.into(),
                 "true".into(),
@@ -241,12 +247,25 @@ fn use_data_folder(
                 "started with the remote copy '{}' in a temporary folder: {why}{waiting}",
                 head.snapshot_key
             ));
-            Ok(false)
+            Ok((false, stream))
         }
         Err(lease_files::Refused::Folder { why, .. } | lease_files::Refused::Start(why)) => {
             Err(RedDBError::Internal(why))
         }
     }
+}
+
+fn log_restored(stream: &RestoredStream) {
+    tracing::info!(
+        target: "reddb::serverless::archive",
+        generation_wal_lsn = stream.generation_wal_lsn,
+        restored_lsn = stream.last_lsn,
+        segments = stream.segments_replayed,
+        frames = stream.frames_replayed,
+        bytes = stream.bytes_downloaded,
+        duration_ms = stream.duration.as_millis() as u64,
+        "serverless generation restored"
+    );
 }
 
 /// Try to start the writer-lease lifecycle if the operator opted in.
@@ -279,11 +298,14 @@ pub fn start_prepared_lease_loop(
         return Ok(());
     };
     // Paged stores publish physical generations plus the archived WAL. A
-    // restored generation head always continues in that mode.
-    if plan.snapshot_publication.is_some()
-        && (plan.restored.is_some() || (archive_enabled() && runtime.db().is_paged()))
-    {
-        return start_generation_lease_loop(runtime, plan);
+    // generation head always continues in that mode.
+    if let Some(publication) = &plan.snapshot_publication {
+        let has_generation = publication
+            .observed_head()
+            .is_some_and(|head| head.generation.is_some());
+        if has_generation || (archive_enabled() && runtime.db().is_paged()) {
+            return start_generation_lease_loop(runtime, plan);
+        }
     }
     // Existing heads are claimed without re-uploading or re-checkpointing the
     // hydrated database. Only migration to the first head needs a payload.
@@ -345,14 +367,30 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         .snapshot_publication
         .clone()
         .ok_or_else(|| RedDBError::Internal("generation mode needs a publication store".into()))?;
+    if plan.restored.is_none() {
+        // Don't upload a whole database for a claim that can't succeed yet.
+        let now_ms = crate::utils::now_unix_millis();
+        if let Ok(Some(current)) = plan.store.current(&plan.database_key) {
+            if !current.is_expired(now_ms) && current.holder_id != plan.holder_id {
+                return Err(RedDBError::Internal(format!(
+                    "acquire writer lease: {}",
+                    LeaseError::Held { current, now_ms }
+                )));
+            }
+        }
+    }
     let epoch = publication
         .next_claim_epoch()
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    let (start_lsn, prev_sha) = plan
-        .restored
-        .as_ref()
-        .map(|restored| (restored.last_lsn + 1, restored.last_sha256))
-        .unwrap_or((1, None));
+    let (start_lsn, prev_sha) = match &plan.restored {
+        Some(restored) => (restored.last_lsn + 1, restored.last_sha256),
+        None => {
+            let head = publication.observed_head();
+            let start = first_free_lsn(plan.backend.as_ref(), &plan.database_key, head.as_ref())
+                .map_err(RedDBError::Internal)?;
+            (start, None)
+        }
+    };
     let config = ServerlessArchiveConfig::from_env();
     let tap = Arc::new(WalArchiveTap::new(
         epoch,
@@ -371,11 +409,13 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         tap,
         epoch,
         config,
+        start_lsn,
         plan.restored.as_ref(),
     ));
     // A head without a generation (first boot, or a single-file head being
-    // migrated) gets one before the claim. It is uploaded before the lease
-    // is taken so no object-store transfer runs under the lease lock.
+    // migrated) gets one before the claim, and so does one whose archive is
+    // behind the local files. It is uploaded before the lease is taken so no
+    // object-store transfer runs under the lease lock.
     let initial = if plan.restored.is_none() {
         Some(
             archive
@@ -402,15 +442,9 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
     let claim_publication = Arc::clone(&publication);
     let claim: ClaimHook = Arc::new(move |lease| {
         if let Some(epoch) = previous_epoch {
-            let prefix = reddb_file::serverless_wal_epoch_prefix(&claim_database, epoch);
-            let late = claim_backend
-                .list(&prefix)
-                .map_err(|err| format!("re-list {prefix} before claiming: {err}"))?
-                .into_iter()
-                .filter_map(|key| reddb_file::parse_serverless_wal_segment_key(&key))
-                .filter(|(segment_epoch, _, last)| *segment_epoch == epoch && *last >= start_lsn)
-                .map(|(_, _, last)| last)
-                .max();
+            let late = last_archived_lsn(claim_backend.as_ref(), &claim_database, epoch)
+                .map_err(|err| format!("before claiming: {err}"))?
+                .filter(|last| *last >= start_lsn);
             if let Some(last) = late {
                 return Err(format!(
                     "the previous writer archived WAL through stream LSN {last} after this boot \

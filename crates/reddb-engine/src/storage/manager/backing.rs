@@ -241,6 +241,26 @@ impl PinnedBackingView<'_> {
         result.transpose()
     }
 
+    /// Read only the columns of `spec` from one physical base record. The
+    /// caller decodes the whole record on `NeedFullDecode`.
+    pub fn project_base_record<'p>(
+        &self,
+        id: EntityId,
+        payload: &'p BorrowedRecordPayload<'p>,
+        limit_bytes: usize,
+        spec: &GroupAggProjectionSpec<'_>,
+        vocab_cache: &mut LeafVocabCache,
+    ) -> Result<ProjectedRowOutcome<'p>, StoreError> {
+        project_borrowed_entity_record(
+            payload,
+            id,
+            self.backing.format_version,
+            limit_bytes.min(self.backing.read_bytes_max),
+            spec,
+            vocab_cache,
+        )
+    }
+
     /// Decode one physical base record with budget enforcement and restore any
     /// collection-owned row schema, matching `try_for_each_backed_entity`.
     pub fn decode_base_record(
@@ -3198,33 +3218,82 @@ impl SegmentManager {
         }
     }
 
-    pub fn backing_overlay(
+    /// Visit every row of the collection by ID: those of the base, and instead
+    /// of them the changed ones in memory. Only one changed row is encoded at a
+    /// time, however many there are. A row that `encode` leaves out stays as
+    /// the base has it. The host keeps writers out; `false` means no base.
+    pub fn visit_base_and_changes(
         &self,
+        limit_bytes: usize,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
+        mut visit: impl FnMut(EntityId, Vec<u8>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let (source, removed) = {
+            let backing = self.backing.read();
+            let Some(backing) = backing.as_ref() else {
+                return Ok(false);
+            };
+            (Arc::clone(&backing.source), backing.removed.clone())
+        };
+        let mut base = source.cursor()?;
+        let mut visit_base =
+            |before: Option<EntityId>,
+             visit: &mut dyn FnMut(EntityId, Vec<u8>) -> Result<(), StoreError>|
+             -> Result<(), StoreError> {
+                while let Some(id) = base.peek_id()? {
+                    if before.is_some_and(|before| id >= before) {
+                        // The changed row takes its place.
+                        if before == Some(id) {
+                            base.skip_record()?;
+                        }
+                        break;
+                    }
+                    if removed.contains(&id) {
+                        base.skip_record()?;
+                    } else if let Some(record) = base.next_record(limit_bytes)? {
+                        visit(record.id, record.bytes)?;
+                    }
+                }
+                Ok(())
+            };
+        let (segments, order) = self.rows_in_id_order();
+        for same_id in order.chunk_by(|left, right| left.0 == right.0) {
+            let mut changed = None;
+            for &(id, source) in same_id {
+                let segment = segments[source].read();
+                let Some(entity) = segment.get(id) else {
+                    return Err(StoreError::Internal(format!(
+                        "row {} left memory while its collection was copied",
+                        id.raw()
+                    )));
+                };
+                changed = encode(entity, segment.get_metadata(id)).or(changed);
+            }
+            if let Some(bytes) = changed {
+                let id = same_id[0].0;
+                visit_base(Some(id), &mut visit)?;
+                visit(id, bytes)?;
+            }
+        }
+        visit_base(None, &mut visit)?;
+        Ok(true)
+    }
+
+    /// Encodes every changed row at once. Copy a collection with
+    /// [`visit_base_and_changes`](Self::visit_base_and_changes).
+    pub fn current_backing_overlay(
+        &self,
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
         let backing = self.backing.read();
         let backing = backing.as_ref()?;
         let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
         self.for_each_entity_with_metadata(|entity, metadata| {
-            if let Some(bytes) = encode(entity, metadata) {
-                overlay.insert(entity.id, Some(Arc::from(bytes)));
-            }
+            let bytes =
+                serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version);
+            overlay.insert(entity.id, Some(Arc::from(bytes)));
             true
         });
         Some((Arc::clone(&backing.source), Arc::new(overlay)))
-    }
-
-    pub fn current_backing_overlay(
-        &self,
-    ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
-        let version = self.backing.read().as_ref()?.format_version;
-        self.backing_overlay(|entity, metadata| {
-            Some(serialize_paged_entity_record(
-                entity,
-                metadata.as_ref(),
-                version,
-            ))
-        })
     }
 
     fn current_backing_key_overlay(

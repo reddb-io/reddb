@@ -65,7 +65,8 @@ impl KvAtomicOps<'_> {
         }
         entity.ensure_table_logical_id();
         let manager = self.runtime.snapshot_manager();
-        let transaction_xid = self.runtime.current_xid();
+        // `prepare_pending_vault_writes` stores the rows and reports the change.
+        let transaction_xid = self.runtime.current_xid().map(OpenXid::for_bookkeeping);
         let writer_xid = transaction_xid.unwrap_or_else(|| manager.begin());
         entity.set_xmin(writer_xid);
         let mut write = PendingVaultWrite {
@@ -241,6 +242,8 @@ impl RedDBRuntime {
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let result = (|| {
             for (index, mut write) in writes.into_iter().enumerate() {
+                self.snapshot_manager()
+                    .will_change(context.xid, &write.collection);
                 write.entity.set_xmin(context.xid);
                 // Track partial application too: an insert can fail after its
                 // in-memory update and still needs removing on commit failure.
@@ -368,6 +371,9 @@ impl RedDBRuntime {
             .get_mut(&connection_id)
         {
             events.retain(|(xid, _)| *xid < writer_xid);
+        }
+        if let Some(keys) = self.inner.pending_kv_keys.write().get_mut(&connection_id) {
+            keys.retain(|(xid, _, _)| *xid < writer_xid);
         }
     }
 }

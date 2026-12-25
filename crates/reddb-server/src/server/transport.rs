@@ -355,6 +355,14 @@ mod transport_tests {
             (403, column),
             "a refused column is named, so the caller can leave it out"
         );
+        let shared = format!(
+            "permission denied: `t` has row policies or tenancy{}",
+            crate::runtime::ASK_ADMINISTRATOR
+        );
+        assert_eq!(
+            map_runtime_error(&RedDBError::Query(shared.clone())),
+            (403, shared)
+        );
         assert_eq!(
             map_runtime_error(&RedDBError::Query(
                 "parser input says denied by IAM policy".into()

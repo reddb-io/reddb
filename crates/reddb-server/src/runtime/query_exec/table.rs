@@ -12,8 +12,8 @@
 //! explicit imports from sibling helpers/indexed_scan submodules.
 
 use super::helpers::{
-    extract_all_eq_candidates, extract_index_candidate, extract_select_column_names,
-    extract_zone_predicates,
+    extract_all_eq_candidates, extract_select_column_names, extract_zone_predicates,
+    find_equality_index,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -21,9 +21,8 @@ use super::indexed_scan::{
 };
 use super::*;
 use crate::runtime::record_search::StoredRows;
-use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
-use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
@@ -973,9 +972,29 @@ fn visit_index_candidates(
             }
         }
     } else {
-        manager.try_for_each_id(ids, usize::MAX, visit)?;
+        // Neighbours in the index are often in the same page.
+        if ids.is_sorted() {
+            manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
+        } else {
+            manager.try_for_each_id(ids, usize::MAX, visit)?;
+        }
     }
     Ok(())
+}
+
+/// The rows that these index entries belong to. An entry whose version is gone
+/// stands for the row with its own id.
+fn rows_of_entries(
+    manager: &crate::storage::unified::SegmentManager,
+    ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+) -> RedDBResult<roaring::RoaringTreemap> {
+    let mut wanted: roaring::RoaringTreemap = ids.iter().map(|id| id.raw()).collect();
+    visit_index_candidates(manager, ids, rows, |_, entity| {
+        wanted.insert(entity.logical_id().raw());
+        true
+    })?;
+    Ok(wanted)
 }
 
 fn indexed_table_records_from_rows(
@@ -1011,6 +1030,7 @@ fn indexed_table_records_from_rows(
         None
     };
     let resolver = TableRowMvccReadResolver::current_statement();
+    let mut other_versions = OtherRowVersions::new(&resolver, &store, table);
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
     let mut failure = None;
@@ -1116,7 +1136,17 @@ fn indexed_table_records_from_rows(
             }
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
-                let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+                let entity = other_versions.resolve(logical_id, |walks| {
+                    // The limit may need only a few entries: look a little
+                    // ahead, and further with each walk.
+                    let ahead = 1024usize.saturating_mul(8usize.saturating_pow(walks));
+                    let end = position.saturating_add(ahead).min(entity_ids.len());
+                    rows_of_entries(
+                        &manager,
+                        &entity_ids[position..end],
+                        rows.map(|rows| &rows[position..end]),
+                    )
+                })?;
                 if entity.is_none() && !found {
                     return Ok(None);
                 }
@@ -1168,11 +1198,17 @@ fn indexed_table_records_from_rows(
                 .map(|(position, _)| (position, entity_ids[position], true)),
         );
         unresolved.sort_unstable_by_key(|(position, _, _)| *position);
-        for (position, logical_id, missing_posting) in unresolved {
+        for &(position, logical_id, missing_posting) in &unresolved {
             if seen_logical_ids.contains(&logical_id) {
                 continue;
             }
-            let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+            let entity = other_versions.resolve(logical_id, |_| {
+                Ok(unresolved
+                    .iter()
+                    .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                    .map(|(_, row, _)| row.raw())
+                    .collect())
+            })?;
             if entity.is_none() && missing_posting {
                 return Ok(None);
             }
@@ -1389,20 +1425,25 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     })
 }
 
+/// Which rows a geo predicate is tested on.
 #[derive(Clone, Copy)]
-struct GeoDistancePredicate<'a> {
-    column: &'a str,
-    center_lat: f64,
-    center_lon: f64,
-    radius_km: f64,
+enum GeoRows {
+    /// Load each candidate.
+    ById,
+    /// Walk the table past the other rows: cheaper when there are few others.
+    Candidates,
+    /// The whole table.
+    All,
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it. The whole filter tests each.
 fn execute_geo_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     effective_projections: &[Projection],
-    candidate_ids: &std::collections::HashSet<u64>,
+    candidates: &[EntityId],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let manager = db
         .store()
@@ -1413,56 +1454,111 @@ fn execute_geo_candidate_scan(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let stored = StoredRows::of(db, table_name);
     let schema = manager.column_schema();
+    let compiled =
+        super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias);
+    // The normal plan sorts, and reads the paths inside a document. It gets the
+    // ids of the rows that match. Without that each row is read once.
+    let needs_plan = !query.order_by.is_empty()
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }))
+        || runtime_projections_use_document_path(effective_projections, query);
     let mut records = Vec::new();
-    crate::runtime::function_budget::try_scan(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-        |entity| {
-            if !candidate_ids.contains(&entity.id.raw()) {
-                return true;
-            }
-            if !db.entity_visible_at_read(&query.table, entity) {
-                return true;
-            }
-            let hydrated = stored.read(entity);
-            if !cluster_scatter_read_accepts(
-                table_name,
-                hydrated.as_ref(),
-                schema.as_deref().map(Vec::as_slice),
-            ) {
-                return true;
-            }
-            let hydrated = crate::runtime::masking::mask_entity_cow(
-                table_name,
-                hydrated,
-                schema.as_deref().map(Vec::as_slice),
-            );
-            let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                return true;
-            };
-            let Ok(Some(complete)) = super::helpers::with_vector_metadata(db, &record, table_name)
-            else {
-                return true;
-            };
-            if super::super::join_filter::evaluate_runtime_filter_with_db(
-                Some(db),
-                &complete,
-                filter,
-                Some(table_name),
-                Some(table_alias),
-            ) {
-                records.push(record);
-            }
-            true
-        },
-    )?;
+    let mut matches = Vec::new();
+    let mut scan = |rows: GeoRows| {
+        records.clear();
+        matches.clear();
+        crate::runtime::function_budget::try_scan(
+            |visit| match rows {
+                GeoRows::ById => {
+                    manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
+                        !crate::storage::unified::SegmentManager::scan_entity_visible(
+                            snapshot.as_ref(),
+                            entity,
+                        ) || visit(entity)
+                    })
+                }
+                GeoRows::Candidates | GeoRows::All => {
+                    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
+                }
+            },
+            |entity| {
+                if matches!(rows, GeoRows::Candidates)
+                    && candidates.binary_search(&entity.id).is_err()
+                {
+                    return true;
+                }
+                if !db.entity_visible_at_read(&query.table, entity) {
+                    return true;
+                }
+                let hydrated = stored.read(entity);
+                if !cluster_scatter_read_accepts(
+                    table_name,
+                    hydrated.as_ref(),
+                    schema.as_deref().map(Vec::as_slice),
+                ) {
+                    return true;
+                }
+                let hydrated = crate::runtime::masking::mask_entity_cow(
+                    table_name,
+                    hydrated,
+                    schema.as_deref().map(Vec::as_slice),
+                );
+                // Most candidates that do not match need no record. Only the
+                // full filter, below, knows the metadata of a vector.
+                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
+                    && matches!(
+                        compiled.try_evaluate(hydrated.as_ref()),
+                        Ok(super::CompiledEntityFilterDecision::Reject)
+                    )
+                {
+                    return true;
+                }
+                if needs_plan {
+                    matches.push(entity.id);
+                    return true;
+                }
+                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
+                    return true;
+                };
+                let Ok(Some(complete)) =
+                    super::helpers::with_vector_metadata(db, &record, table_name)
+                else {
+                    return true;
+                };
+                if super::super::join_filter::evaluate_runtime_filter_with_db(
+                    Some(db),
+                    &complete,
+                    filter,
+                    Some(table_name),
+                    Some(table_alias),
+                ) {
+                    records.push(record);
+                }
+                true
+            },
+        )
+    };
+    if candidates.len().saturating_mul(4) < manager.count() {
+        scan(GeoRows::ById)?;
+    } else {
+        scan(GeoRows::Candidates)?;
+    }
+    // A change since the snapshot can have moved a row away from its cell.
+    if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
+        scan(GeoRows::All)?;
+    }
 
-    crate::runtime::window_phase::apply(
-        Some(db),
-        &mut records,
-        effective_projections,
-        Some(table_name),
-        Some(table_alias),
-    )?;
+    if needs_plan {
+        let plan = CanonicalPlanner::new(db).build_over_candidates(query, matches.len());
+        let context = RuntimeTableExecutionContext {
+            query,
+            table_name,
+            table_alias,
+            candidate_ids: Some(&matches),
+        };
+        return execute_runtime_canonical_table_node(db, &plan.root, &context);
+    }
 
     let mut records = records
         .iter()
@@ -1479,16 +1575,6 @@ fn execute_geo_candidate_scan(
         })
         .collect::<RedDBResult<Vec<_>>>()?;
 
-    if !query.order_by.is_empty() {
-        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-        super::super::join_filter::try_sort_records_by_order_by_with_db(
-            Some(db),
-            &mut records,
-            &query.order_by,
-            Some(table_name),
-            Some(table_alias),
-        )?;
-    }
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset < records.len() {
@@ -1503,196 +1589,6 @@ fn execute_geo_candidate_scan(
 
     cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
-}
-
-/// Candidate ids for any geo predicate in `filter` that an H3 index can
-/// prune: `GEO_DISTANCE(col, lat, lon) < r` and
-/// `GEO_WITHIN(col, POLYGON(...))`. The returned set is a *superset* of
-/// the matching rows — the full WHERE expression still runs over every
-/// candidate, so the index only ever removes work, never answers.
-fn geo_h3_candidate_ids(
-    filter: &Filter,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    match filter {
-        Filter::CompareExpr { lhs, op, rhs } => {
-            if let Some(predicate) = geo_distance_predicate(lhs, *op, rhs)
-                .or_else(|| geo_distance_predicate(rhs, flipped_compare_op_for_geo(*op), lhs))
-            {
-                return geo_distance_predicate_candidate_ids(predicate, table, idx_store);
-            }
-            let predicate = geo_within_truth_test(lhs, *op, rhs)
-                .or_else(|| geo_within_truth_test(rhs, flipped_compare_op_for_geo(*op), lhs))?;
-            geo_within_predicate_candidate_ids(&predicate, table, idx_store)
-        }
-        Filter::And(left, right) => {
-            let left_ids = geo_h3_candidate_ids(left, table, idx_store);
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store);
-            match (left_ids, right_ids) {
-                (Some(mut left), Some(right)) => {
-                    left.retain(|id| right.contains(id));
-                    Some(left)
-                }
-                (Some(ids), None) | (None, Some(ids)) => Some(ids),
-                (None, None) => None,
-            }
-        }
-        Filter::Or(left, right) => {
-            let mut left_ids = geo_h3_candidate_ids(left, table, idx_store)?;
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store)?;
-            left_ids.extend(right_ids);
-            Some(left_ids)
-        }
-        Filter::Not(_) => None,
-        _ => None,
-    }
-}
-
-fn geo_distance_predicate<'a>(
-    lhs: &'a Expr,
-    op: CompareOp,
-    rhs: &'a Expr,
-) -> Option<GeoDistancePredicate<'a>> {
-    if !matches!(op, CompareOp::Lt | CompareOp::Le) {
-        return None;
-    }
-    let radius_km = literal_f64(rhs)?;
-    if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-        return None;
-    }
-    let Expr::FunctionCall { name, args, .. } = lhs else {
-        return None;
-    };
-    if !(name.eq_ignore_ascii_case("GEO_DISTANCE") || name.eq_ignore_ascii_case("HAVERSINE")) {
-        return None;
-    }
-    let [Expr::Column { field, .. }, lat, lon] = args.as_slice() else {
-        return None;
-    };
-    let column = match field {
-        FieldRef::TableColumn { column, .. } => column.as_str(),
-        _ => return None,
-    };
-    Some(GeoDistancePredicate {
-        column,
-        center_lat: literal_f64(lat)?,
-        center_lon: literal_f64(lon)?,
-        radius_km,
-    })
-}
-
-fn literal_f64(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Literal {
-            value: Value::Float(value),
-            ..
-        } => Some(*value),
-        Expr::Literal {
-            value: Value::Integer(value),
-            ..
-        } => Some(*value as f64),
-        Expr::Literal {
-            value: Value::UnsignedInteger(value),
-            ..
-        } => Some(*value as f64),
-        _ => None,
-    }
-}
-
-fn flipped_compare_op_for_geo(op: CompareOp) -> CompareOp {
-    match op {
-        CompareOp::Eq => CompareOp::Eq,
-        CompareOp::Ne => CompareOp::Ne,
-        CompareOp::Lt => CompareOp::Gt,
-        CompareOp::Le => CompareOp::Ge,
-        CompareOp::Gt => CompareOp::Lt,
-        CompareOp::Ge => CompareOp::Le,
-    }
-}
-
-fn geo_distance_predicate_candidate_ids(
-    predicate: GeoDistancePredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = h3_cover_cells_for_geo_predicate(
-        predicate.center_lat,
-        predicate.center_lon,
-        predicate.radius_km,
-        resolution,
-    );
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// Candidate ids for `GEO_WITHIN(col, POLYGON(...))`, taken from the same
-/// H3 polyfill cover the `SEARCH SPATIAL WITHIN POLYGON` verb uses. A
-/// polygon whose cover exceeds the shared cap yields `None`, sending the
-/// query down the exact full scan.
-fn geo_within_predicate_candidate_ids(
-    predicate: &GeoWithinPredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = crate::geo::h3::polygon_to_cover_cells(
-        &predicate.vertices,
-        resolution,
-        crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-    )?;
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// The resolution of the H3 index registered on `(table, column)`, if any.
-fn h3_index_resolution(
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<u8> {
-    match idx_store.find_index_for_column(table, column)?.method {
-        super::index_store::IndexMethodKind::H3 { resolution } => Some(resolution),
-        _ => None,
-    }
-}
-
-/// Entity ids stored under `cells` in the column's disk B-tree index.
-fn h3_cell_candidate_ids(
-    cells: &[u64],
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    if cells.is_empty() {
-        return None;
-    }
-    let keys: Vec<_> = cells
-        .iter()
-        .filter_map(|cell| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*cell)))
-        .collect();
-    if keys.is_empty() {
-        return None;
-    }
-    let ids = idx_store
-        .sorted
-        .in_lookup_limited(table, column, &keys, usize::MAX)?;
-    Some(ids.into_iter().map(|id| id.raw()).collect())
-}
-
-pub(crate) fn h3_cover_cells_for_geo_predicate(
-    lat: f64,
-    lon: f64,
-    radius_km: f64,
-    resolution: u8,
-) -> Vec<u64> {
-    let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-    if cell == 0 {
-        return Vec::new();
-    }
-    let Some(k) = crate::geo::h3::radius_cover_ring(radius_km, resolution) else {
-        return Vec::new();
-    };
-    crate::geo::h3::grid_disk(cell, k)
 }
 
 /// How long a statement keeps looking for a moment without writers of its
@@ -1728,15 +1624,16 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
     }
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
+    let mut writers_ended = true;
     loop {
         if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
             return result;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= deadline || !writers_ended {
             break;
         }
-        snapshot
+        writers_ended = snapshot
             .manager
             .await_real_writers_of(&query.table, deadline - now);
         snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
@@ -1780,7 +1677,15 @@ fn try_indexed_table_query(
     {
         return None;
     }
+    #[cfg(test)]
+    index_store.mutation_test_hook(
+        &query.table,
+        crate::runtime::MutationTestPhase::IndexedReadChecked,
+    );
     let result = execute_runtime_canonical_table_query_inner(db, query, Some(index_store));
+    // The writers come last. An open transaction reports its first change of
+    // the table before it touches an index entry (`write_xid`), so a change
+    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot_index_is_stale(&snapshot, &query.table)
@@ -1806,10 +1711,108 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     if let Some(result) = try_indexed_table_query(db, query, index_store, snapshot.clone()) {
         return result;
     }
+    if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
+        return result;
+    }
     // The indexes cannot answer for this snapshot: read the collection.
     snapshot.requires_index_fallback = true;
     let _guard = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
     execute_runtime_canonical_table_query_inner(db, query, Some(index_store))
+}
+
+/// The rows of a geo predicate, through the H3 index of its column. The read
+/// above gives up on every function call, because it may have to repeat it.
+/// The conditions here can be repeated, and the rest of the statement runs
+/// once. `None` if the index can't answer for this snapshot.
+fn try_geo_index_query(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    use super::index_store::IndexMethodKind;
+
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if !index_store
+        .list_indices(table)
+        .iter()
+        .any(|index| matches!(index.method, IndexMethodKind::H3 { .. }))
+        || is_universal_query_source(table)
+        || !matches!(
+            query.source,
+            None | Some(reddb_rql::ast::TableSource::Name(_))
+        )
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || query.having.is_some()
+        || query.having_expr.is_some()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(snapshot, table)
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    if !tests_only_points(&filter)
+        || crate::runtime::masking::filter_references_masked_column(
+            table,
+            query.alias.as_deref(),
+            &filter,
+        )
+    {
+        return None;
+    }
+    // Any hidden writers change other collections, as in the read above.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+    if index_store.indexed_mutation_active_for(table)
+        || !index_store.await_insert_publications(table, Some(&snapshot.snapshot))
+        || snapshot_index_is_stale(snapshot, table)
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let candidates = runtime.existing_h3_filter_candidate_ids(table, alias, &filter)?;
+    if cluster_scatter_read_scoped(table) {
+        cluster_scatter_read_reset(table);
+    }
+    Some(execute_geo_candidate_scan(
+        db,
+        query,
+        &filter,
+        &effective_table_projections(query),
+        &candidates,
+    ))
+}
+
+/// Whether the only functions in `filter` test a point against a circle or a
+/// polygon. They cannot fail, and a second test of a row changes nothing.
+fn tests_only_points(filter: &Filter) -> bool {
+    fn plain(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal { .. } | Expr::Column { .. } => true,
+            Expr::UnaryOp { operand, .. } => plain(operand),
+            Expr::FunctionCall { name, args, .. } => {
+                ["GEO_DISTANCE", "HAVERSINE", "GEO_WITHIN", "POLYGON"]
+                    .iter()
+                    .any(|geo| name.eq_ignore_ascii_case(geo))
+                    && args.iter().all(plain)
+            }
+            _ => false,
+        }
+    }
+    match filter {
+        Filter::CompareExpr { lhs, rhs, .. } => plain(lhs) && plain(rhs),
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            tests_only_points(left) && tests_only_points(right)
+        }
+        Filter::Not(inner) => tests_only_points(inner),
+        _ => true,
+    }
 }
 
 const UNIVERSAL_SCAN_ONCE_ENV: &str = "REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE";
@@ -2091,6 +2094,61 @@ fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Fi
     })
 }
 
+/// The steps after WHERE for rows that no collection holds.
+fn finish_derived_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    mut records: Vec<UnifiedRecord>,
+    projections: &[Projection],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let alias = query.alias.as_deref();
+    // A window sees every row, so it runs before OFFSET and LIMIT.
+    crate::runtime::window_phase::apply(Some(db), &mut records, projections, alias, alias)?;
+    if !query.order_by.is_empty() {
+        // Issue #769 — the ORDER BY buffer is materialized in
+        // full before sorting; cap it.
+        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+        let name = alias.unwrap_or(&query.table);
+        let order_by =
+            resolve_order_by_projection_aliases(&query.order_by, projections, name, name);
+        materialize_order_by_computed_keys(
+            db,
+            &mut records,
+            &order_by,
+            projections,
+            name,
+            name,
+            false,
+            false,
+        );
+        super::super::join_filter::try_sort_or_top_k_records_with_db(
+            Some(db),
+            &mut records,
+            &order_by,
+            query.offset,
+            query.limit,
+            alias,
+            alias,
+        )?;
+    }
+    records
+        .iter()
+        .skip(query.offset.unwrap_or(0) as usize)
+        .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
+        .map(|record| {
+            project_runtime_record_with_db(
+                Some(db),
+                record,
+                projections,
+                alias,
+                alias,
+                false,
+                false,
+            )
+        })
+        .collect()
+}
+
 fn execute_runtime_canonical_table_query_inner(
     db: &RedDB,
     query: &TableQuery,
@@ -2148,33 +2206,7 @@ fn execute_runtime_canonical_table_query_inner(
             }
             records.push(record);
         }
-        if !query.order_by.is_empty() {
-            super::super::join_filter::try_sort_or_top_k_records_with_db(
-                Some(db),
-                &mut records,
-                &query.order_by,
-                query.offset,
-                query.limit,
-                alias,
-                alias,
-            )?;
-        }
-        return records
-            .iter()
-            .skip(query.offset.unwrap_or(0) as usize)
-            .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
-            .map(|record| {
-                project_runtime_record_with_db(
-                    Some(db),
-                    record,
-                    &effective_projections,
-                    alias,
-                    alias,
-                    false,
-                    false,
-                )
-            })
-            .collect();
+        return finish_derived_rows(db, query, records, &effective_projections);
     }
 
     // Hypertable chunk pruning (PRD #850, Phase 0): when this table is a
@@ -2222,9 +2254,20 @@ fn execute_runtime_canonical_table_query_inner(
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
                 // Run it like the same statement on its own: the table scan
                 // alone skips GROUP BY, aggregates and DISTINCT.
-                let mut records =
-                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
-                        .records;
+                let result =
+                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?;
+                let mut records = result.records;
+                // A group also holds its key under the name of the table's column.
+                if !inner_table.group_by_exprs.is_empty() {
+                    let names = result.columns.iter().map(|name| name.as_str().into());
+                    let schema = std::sync::Arc::new(names.collect::<Vec<std::sync::Arc<str>>>());
+                    for record in &mut records {
+                        let value = |name: &String| record.get(name).cloned();
+                        let values = result.columns.iter().map(value);
+                        let values = values.map(|value| value.unwrap_or(Value::Null)).collect();
+                        *record = UnifiedRecord::with_schema(schema.clone(), values);
+                    }
+                }
 
                 // Outer WHERE: re-evaluate the legacy filter walker
                 // against each materialised record. The alias is the
@@ -2244,60 +2287,7 @@ fn execute_runtime_canonical_table_query_inner(
                     })?;
                 }
 
-                // Outer ORDER BY: sort the materialised records
-                // using the same comparator as the normal table
-                // path. Expression-shaped sort keys run through
-                // expr_eval, bare columns through resolve_field.
-                if !query.order_by.is_empty() {
-                    // Issue #769 — the ORDER BY buffer is materialized in
-                    // full before sorting; cap it.
-                    crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-                    super::super::join_filter::try_sort_or_top_k_records_with_db(
-                        Some(db),
-                        &mut records,
-                        &query.order_by,
-                        query.offset,
-                        query.limit,
-                        outer_alias,
-                        outer_alias,
-                    )?;
-                }
-
-                // Outer OFFSET / LIMIT.
-                if let Some(offset) = query.offset {
-                    let offset = offset as usize;
-                    if offset >= records.len() {
-                        records.clear();
-                    } else {
-                        records.drain(..offset);
-                    }
-                }
-                if let Some(limit) = query.limit {
-                    records.truncate(limit as usize);
-                }
-
-                crate::runtime::window_phase::apply(
-                    Some(db),
-                    &mut records,
-                    &effective_projections,
-                    None,
-                    outer_alias,
-                )?;
-
-                return records
-                    .iter()
-                    .map(|record| {
-                        project_runtime_record_with_db(
-                            Some(db),
-                            record,
-                            &effective_projections,
-                            None,
-                            outer_alias,
-                            false,
-                            false,
-                        )
-                    })
-                    .collect();
+                return finish_derived_rows(db, query, records, &effective_projections);
             }
             other => {
                 return Err(RedDBError::Query(format!(
@@ -2447,21 +2437,35 @@ fn execute_runtime_canonical_table_query_inner(
     // `WHERE GEO_WITHIN(col, POLYGON(...))` the same polyfill cover as SEARCH
     // SPATIAL WITHIN POLYGON. The full WHERE expression is still evaluated
     // after candidate pruning, so the index remains a pure optimization.
-    if let (false, Some(idx_store), Some(ref filter)) =
+    if let (false, Some(_), Some(ref filter)) =
         (requires_mvcc_index_fallback, index_store, &effective_filter)
     {
         if !is_universal_query_source(&query.table) {
-            if let Some(candidate_ids) = geo_h3_candidate_ids(filter, &query.table, idx_store) {
+            let candidates = db
+                .runtime
+                .get()
+                .and_then(|runtime| runtime.upgrade())
+                .and_then(|runtime| {
+                    runtime.existing_h3_filter_candidate_ids(
+                        &query.table,
+                        query.alias.as_deref().unwrap_or(&query.table),
+                        filter,
+                    )
+                });
+            if let Some(candidates) = candidates {
                 return execute_geo_candidate_scan(
                     db,
                     query,
                     filter,
                     &effective_projections,
-                    &candidate_ids,
+                    &candidates,
                 );
             }
         }
     }
+
+    // Two paths below ask for it; a statement looks it up at most once.
+    let equality_index = std::cell::OnceCell::new();
 
     // ── INDEX-ASSISTED PATH: sorted (BTREE) index for BETWEEN / >/>= ──
     //
@@ -2500,15 +2504,8 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        // The provider restricts comparison reuse to document indexes.
-        let reuse_rows = matches!(
-            filter,
-            Filter::Between { .. }
-                | Filter::Compare {
-                    op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
-                    ..
-                }
-        );
+        // The lookup reads each row to check its entry. A few rows stay in
+        // memory for the answer, so that they are not read twice.
         let mut validated = None;
         // The keys of an index on `n` are not in the order of `deep.n`.
         let alias = query.alias.as_deref().unwrap_or(&query.table);
@@ -2525,7 +2522,7 @@ fn execute_runtime_canonical_table_query_inner(
             &query.table,
             lookup_filter,
             key_order,
-            reuse_rows.then_some(&mut validated),
+            Some(&mut validated),
         )?;
         let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
@@ -2540,21 +2537,18 @@ fn execute_runtime_canonical_table_query_inner(
             ),
         };
         // An equality index, below, names fewer rows than a wide range.
-        let equality_column = match filter {
+        let has_equality_index = || match filter {
             Filter::In {
                 field: FieldRef::TableColumn { column, .. },
                 ..
-            } => Some(column.clone()),
-            _ => extract_index_candidate(filter).map(|(column, _)| column),
+            } => idx_store
+                .find_hash_index_for_column(&query.table, column)
+                .is_some(),
+            _ => equality_index
+                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+                .is_some(),
         };
-        if sorted_res.is_none()
-            && needs_every_row(query)
-            && equality_column.is_none_or(|column| {
-                idx_store
-                    .find_hash_index_for_column(&query.table, &column)
-                    .is_none()
-            })
-        {
+        if sorted_res.is_none() && needs_every_row(query) && !has_equality_index() {
             sorted_res = idx_store.paged_btree_wide_lookup(&query.table, lookup_filter)?;
             lookup_limit = None;
         }
@@ -2820,15 +2814,18 @@ fn execute_runtime_canonical_table_query_inner(
         extract_all_eq_candidates(filter, &mut eq_candidates);
         // Avoid allocating candidate metadata for predicates without resident
         // postings. Each lookup below rechecks the backing after this hint.
-        eq_candidates.retain(|(column, _, _)| {
-            idx_store
-                .find_hash_index_for_column(&query.table, column)
-                .is_some_and(|index| {
-                    !idx_store
-                        .hash
-                        .is_paged(&query.table, &index.hash_lookup_name())
-                })
-        });
+        // One equality has nothing to intersect with.
+        if eq_candidates.len() >= 2 {
+            eq_candidates.retain(|(column, _, _)| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, column)
+                    .is_some_and(|index| {
+                        !idx_store
+                            .hash
+                            .is_paged(&query.table, &index.hash_lookup_name())
+                    })
+            });
+        }
 
         if eq_candidates.len() >= 2 {
             let metadata_bytes = eq_candidates
@@ -2981,111 +2978,105 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        if let Some((column, value_bytes)) = extract_index_candidate(filter) {
-            if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &column) {
-                cluster_scatter_read_record_hash_probe(&query.table);
-                let generation = idx_store.indexed_mutation_generation_for(&query.table);
-                let entity_ids = idx_store
-                    .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("hash index lookup failed: {err}"))
-                    })?;
-                // No row has the key: answer now instead of walking the
-                // collection to find nothing. UPDATE and DELETE already take
-                // the index at its word, under the same mutation guard.
-                if entity_ids.is_empty()
-                    && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
-                    && !idx_store.indexed_mutation_active_for(&query.table)
-                    && generation == idx_store.indexed_mutation_generation_for(&query.table)
-                {
+        if let Some((value_bytes, idx)) =
+            equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+        {
+            cluster_scatter_read_record_hash_probe(&query.table);
+            let generation = idx_store.indexed_mutation_generation_for(&query.table);
+            let entity_ids = idx_store
+                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
+                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+            // No row has the key: answer now instead of walking the
+            // collection to find nothing. UPDATE and DELETE already take
+            // the index at its word, under the same mutation guard.
+            if entity_ids.is_empty()
+                && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
+                && !idx_store.indexed_mutation_active_for(&query.table)
+                && generation == idx_store.indexed_mutation_generation_for(&query.table)
+            {
+                cluster_scatter_read_mark_enforced(&query.table);
+                return Ok(Vec::new());
+            }
+            if !entity_ids.is_empty() {
+                if query.limit == Some(0) {
                     cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
-                if !entity_ids.is_empty() {
-                    if query.limit == Some(0) {
-                        cluster_scatter_read_mark_enforced(&query.table);
-                        return Ok(Vec::new());
-                    }
-                    let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
-                        .unwrap_or(usize::MAX);
+                let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                    .unwrap_or(usize::MAX);
 
-                    // A sequential scan may fill an unordered window sooner than
-                    // the index when many candidates also need a residual filter.
-                    let is_simple_eq = matches!(
-                        effective_filter.as_ref(),
-                        Some(Filter::Compare {
-                            op: CompareOp::Eq,
-                            ..
-                        })
-                    );
-                    if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
-                        // Compile and re-apply the FULL filter.
-                        // The hash lookup extracted only one equality predicate from the AND tree
-                        // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
-                        // dropped without this step, producing wrong row counts.
-                        //
-                        // Use compile_with_schema when the collection schema is available so that
-                        // user column accesses use O(1) index lookup (RowFieldFast) instead of
-                        // O(n) linear search (RowField) — matters for 50K+ candidate sets.
-                        let table_name = query.table.as_str();
-                        let table_alias = query.alias.as_deref().unwrap_or(table_name);
-                        let schema_arc = db
-                            .store()
-                            .get_collection(table_name)
-                            .and_then(|m| m.column_schema());
-                        let compiled_filter = effective_filter.as_ref().map(|f| {
-                            match schema_arc
-                        .as_ref()
-                    {
+                // A sequential scan may fill an unordered window sooner than
+                // the index when many candidates also need a residual filter.
+                let is_simple_eq = matches!(
+                    effective_filter.as_ref(),
+                    Some(Filter::Compare {
+                        op: CompareOp::Eq,
+                        ..
+                    })
+                );
+                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
+                    // Compile and re-apply the FULL filter.
+                    // The hash lookup extracted only one equality predicate from the AND tree
+                    // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
+                    // dropped without this step, producing wrong row counts.
+                    //
+                    // Use compile_with_schema when the collection schema is available so that
+                    // user column accesses use O(1) index lookup (RowFieldFast) instead of
+                    // O(n) linear search (RowField) — matters for 50K+ candidate sets.
+                    let table_name = query.table.as_str();
+                    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                    let schema_arc = db
+                        .store()
+                        .get_collection(table_name)
+                        .and_then(|m| m.column_schema());
+                    let compiled_filter = match schema_arc.as_ref() {
                         Some(schema) => {
                             super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                                f,
+                                filter,
                                 table_name,
                                 table_alias,
                                 schema.as_ref(),
                             )
                         }
                         None => super::filter_compiled::CompiledEntityFilter::compile(
-                            f,
+                            filter,
                             table_name,
                             table_alias,
                         ),
-                    }
-                        });
-                        let mut explicit_cols = extract_select_column_names(&effective_projections);
-                        let has_added_order_by_columns =
-                            append_order_by_columns(&mut explicit_cols, query);
-                        let Some(records) = indexed_table_records(
-                            db,
-                            &query.table,
-                            &entity_ids,
-                            &explicit_cols,
-                            limit,
-                            |entity| {
-                                optional_compiled_entity_filter_matches(
-                                    db,
-                                    compiled_filter.as_ref(),
-                                    entity,
-                                    effective_filter.as_ref(),
-                                    table_name,
-                                    table_alias,
-                                )
-                            },
-                        )?
-                        else {
-                            return execute_runtime_canonical_table_query_inner(db, query, None);
-                        };
-                        return finish_ordered_index_records(
-                            db,
-                            query,
-                            &effective_projections,
-                            false,
-                            records,
-                            table_name,
-                            table_alias,
-                            has_added_order_by_columns,
-                        );
-                    }
+                    };
+                    let mut explicit_cols = extract_select_column_names(&effective_projections);
+                    let has_added_order_by_columns =
+                        append_order_by_columns(&mut explicit_cols, query);
+                    let Some(records) = indexed_table_records(
+                        db,
+                        &query.table,
+                        &entity_ids,
+                        &explicit_cols,
+                        limit,
+                        |entity| {
+                            optional_compiled_entity_filter_matches(
+                                db,
+                                Some(&compiled_filter),
+                                entity,
+                                Some(filter),
+                                table_name,
+                                table_alias,
+                            )
+                        },
+                    )?
+                    else {
+                        return execute_runtime_canonical_table_query_inner(db, query, None);
+                    };
+                    return finish_ordered_index_records(
+                        db,
+                        query,
+                        &effective_projections,
+                        false,
+                        records,
+                        table_name,
+                        table_alias,
+                        has_added_order_by_columns,
+                    );
                 }
             }
         } else if let Filter::In {
@@ -4474,11 +4465,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE and ORDER BY
-                // before applying aliases. Keep its source fields available.
+                // The canonical parent still evaluates WHERE, ORDER BY and window
+                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
-                        matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
+                        matches!(
+                            p,
+                            Projection::Alias(_, _)
+                                | Projection::Field(_, Some(_))
+                                | Projection::Window { .. }
+                        )
                     })
                 {
                     Vec::new()
@@ -5870,6 +5866,66 @@ mod tests {
     }
 
     #[test]
+    fn index_entries_of_deleted_rows_cost_one_walk_for_all() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        let runtime = rt();
+        exec(
+            &runtime,
+            "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
+        );
+        exec(&runtime, "CREATE TABLE gone (id INTEGER, v INTEGER)");
+        exec(&runtime, "CREATE INDEX gone_v ON gone (v) USING BTREE");
+        let rows: Vec<String> = (0..600).map(|id| format!("({id}, {id})")).collect();
+        exec(
+            &runtime,
+            &format!("INSERT INTO gone (id, v) VALUES {}", rows.join(", ")),
+        );
+        // Two entries for one row, and both versions have ended.
+        exec(&runtime, "UPDATE gone SET v = v + 1000 WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id >= 200 AND id < 400");
+        // These rows live on under a value that one of the reads leaves out.
+        exec(
+            &runtime,
+            "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
+        );
+        // What a start does: every stored version gets an entry.
+        runtime
+            .rebuild_runtime_indexes_for_table("gone")
+            .expect("rebuild");
+        let read = |sql: &str| {
+            runtime.invalidate_result_cache();
+            ROW_VERSION_WALKS.with(|walks| walks.set(0));
+            let result = runtime.execute_query(sql).expect("read");
+            let mut ids: Vec<i64> = result
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("id") {
+                    Some(Value::Integer(id)) => *id,
+                    other => panic!("id: {other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            (ids, ROW_VERSION_WALKS.with(|walks| walks.get()))
+        };
+        let live: Vec<i64> = (400..600).collect();
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000");
+        assert_eq!(ids, live);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 1500");
+        assert_eq!(ids, live[100..]);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 1000 AND v < 2000");
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000 LIMIT 150");
+        assert_eq!(ids.len(), 150);
+        assert!(ids.iter().all(|id| live.contains(id)), "{ids:?}");
+        assert!((1..=2).contains(&walks), "{walks} walks");
+    }
+
+    #[test]
     fn indexed_queries_follow_stale_mvcc_postings_to_the_visible_head() {
         let runtime = rt();
         for (table, method) in [("stale_hash", "HASH"), ("stale_btree", "BTREE")] {
@@ -6267,7 +6323,8 @@ mod tests {
             panic!("table query")
         };
         let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
-        let (column, bytes) = super::extract_index_candidate(&filter).expect("index candidate");
+        let (column, bytes) =
+            super::super::helpers::extract_index_candidate(&filter).expect("index candidate");
         assert_eq!(column, "seq");
         for reopen in [false, true] {
             let runtime =
@@ -6889,6 +6946,88 @@ mod tests {
     }
 
     #[test]
+    fn b700_an_open_transaction_blocks_only_the_indexes_of_tables_it_changed() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INT, marker TEXT)",
+            "CREATE TABLE others (id INT, marker TEXT)",
+            "INSERT INTO items (id, marker) VALUES (1, 'match'), (2, 'none')",
+            "INSERT INTO others (id, marker) VALUES (1, 'match')",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_001);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let sql = "SELECT * FROM items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_index = |context: &crate::runtime::impl_core::SnapshotContext| {
+            super::try_indexed_table_query(&db, &query, store, context.clone())
+                .map(|rows| rows.unwrap().len())
+        };
+        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+
+        transaction("BEGIN");
+        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+
+        // The change comes after the snapshot and before the read.
+        let earlier = snapshot();
+        transaction("SAVEPOINT s");
+        transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), None);
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("ROLLBACK TO SAVEPOINT s");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+
+        // The change comes while the read runs.
+        let running = snapshot();
+        let change = std::sync::Mutex::new(Some(transaction.clone()));
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" && phase == crate::runtime::MutationTestPhase::IndexedReadChecked {
+                if let Some(transaction) = change.lock().unwrap().take() {
+                    transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+                }
+            }
+        }));
+        assert_eq!(by_index(&running.0), None);
+        *store.mutation_hook.lock() = None;
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("COMMIT");
+        assert_eq!(rows(), 0);
+        assert_eq!(by_index(&snapshot().0), Some(0));
+        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
+    }
+
+    #[test]
     fn b127_universal_filters_match_direct_reads_across_checkpoint_and_vacuum() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("universal.rdb");
@@ -7070,6 +7209,49 @@ mod tests {
             "travelers",
             &payload_fields
         ));
+    }
+
+    #[test]
+    fn a_statement_searches_the_index_of_its_equality_once() {
+        use crate::runtime::index_store::HASH_INDEX_SEARCHES;
+
+        let rt = rt();
+        exec(
+            &rt,
+            "CREATE TABLE searched_once (code INTEGER, item TEXT, note TEXT)",
+        );
+        exec(
+            &rt,
+            "INSERT INTO searched_once (code, item, note) VALUES
+                (1, 'a', 'x'), (2, 'b', 'x'), (2, 'c', 'y')",
+        );
+        exec(
+            &rt,
+            "CREATE INDEX searched_once_code ON searched_once (code) USING HASH",
+        );
+        for (condition, rows) in [
+            ("code = 2", 2),
+            ("code = 2 LIMIT 1", 1),
+            ("code = 9", 0),
+            ("code = 2 AND note > 'x'", 1),
+            // Without an index the answer "there is none" is kept too.
+            ("item = 'b'", 1),
+        ] {
+            let sql = format!("SELECT item FROM searched_once WHERE {condition}");
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("parse").query
+            else {
+                panic!("table query")
+            };
+            HASH_INDEX_SEARCHES.set(0);
+            let records = super::execute_runtime_canonical_table_query_indexed(
+                &rt.db(),
+                &query,
+                Some(rt.index_store_ref()),
+            )
+            .expect(&sql);
+            assert_eq!(records.len(), rows, "{sql}");
+            assert_eq!(HASH_INDEX_SEARCHES.get(), 1, "{sql}");
+        }
     }
 
     #[test]

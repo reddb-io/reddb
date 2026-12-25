@@ -13,7 +13,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,15 +38,11 @@ fn red_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
+#[path = "../../support/free_port.rs"]
+mod free_port;
+
 fn free_ports(count: usize) -> Vec<u16> {
-    let mut listeners = Vec::with_capacity(count);
-    for _ in 0..count {
-        listeners.push(TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"));
-    }
-    listeners
-        .iter()
-        .map(|l| l.local_addr().expect("local addr").port())
-        .collect()
+    (0..count).map(|_| free_port::free_port()).collect()
 }
 
 struct ChildGuard {

@@ -93,15 +93,23 @@ Full-text search across collections:
 SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
-It searches the text columns of tables, the text of vectors, and the labels and
-text properties of graphs. It doesn't look inside the JSON of documents yet. It
-reads every row of the collections in `IN`, so it takes longer on large ones.
+It searches the text columns of tables, the text in documents and JSON columns at
+any depth, the text of vectors, and the labels and text properties of graphs. It
+reads every row of the collections in `IN`, so it takes longer on large ones. Up to
+v1.62.26, it doesn't look inside documents and JSON columns.
+
+A word also matches inside a longer one: `learn` finds `learning`.
 
 ### With Fuzzy Matching
 
 ```sql
 SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 ```
+
+With `FUZZY`, a word may have wrong, missing or extra letters: one in a word of 4 to 7
+letters, two in a longer one, none in a shorter one. Rows with the words exactly as you
+wrote them come before those with similar words. The search takes longer. Up to v1.62.26,
+`FUZZY` has no effect here.
 
 ## SEARCH HYBRID
 
@@ -138,10 +146,11 @@ Structured lookup via a declared global index:
 SEARCH INDEX passport VALUE 'AB1234567' COLLECTION people LIMIT $1
 ```
 
-Exact match by default. Use `FUZZY` for approximate lookups:
+By default, the whole value that you search must match. With `FUZZY`, one of its words is
+enough, and rows with more of the words come first. Here `FUZZY` doesn't find misspelled words:
 
 ```sql
-SEARCH INDEX passport VALUE 'AB1234567' LIMIT $1 FUZZY
+SEARCH INDEX author VALUE 'Ana Silva' LIMIT $1 FUZZY
 ```
 
 ## SEARCH CONTEXT
@@ -161,11 +170,6 @@ SEARCH CONTEXT '<query>' [FIELD <field>] [COLLECTION <col>] [DEPTH <n>] [LIMIT $
 | `COLLECTION col` | No | Scope the search to a specific collection |
 | `DEPTH n` | No | Graph traversal depth (default 1, max 3) |
 | `LIMIT n` | No | Maximum results per structure type (default 25) |
-
-> [!WARNING]
-> After a checkpoint or a restart, `DEPTH` can leave out connected nodes. To read the
-> neighbours of a node, use `GRAPH NEIGHBORHOOD`. See the
-> [known issue](../reference/limitations.md#known-issues).
 
 ### Examples
 
@@ -435,8 +439,7 @@ curl -X POST http://127.0.0.1:5000/ai/credentials \
 
 ## SET CONFIG / SHOW CONFIG
 
-Manage runtime configuration directly from the query engine. Most changes take effect without a restart. Scheduled backups need one: see
-[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
+Manage runtime configuration directly from the query engine. Most changes take effect without a restart.
 
 ### SET CONFIG
 
@@ -492,10 +495,15 @@ curl -X POST http://127.0.0.1:5000/text/search \
   -d '{
     "query": "machine learning",
     "collections": ["docs"],
+    "fields": ["title", "author.name"],
     "limit": 10,
     "fuzzy": true
   }'
 ```
+
+`fields` limits the search to the text of these columns, properties or paths in documents.
+Without it, the search covers all of them. A name that none of the searched rows has is an
+error. Up to v1.62.26, `fields` has no effect.
 
 ### Hybrid Search
 

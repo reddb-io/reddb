@@ -8,7 +8,7 @@
 
 use crate::types::{Value, DECIMAL_SCALE};
 
-const OUT_OF_RANGE: &str = "ROUND: the result is out of range";
+pub const OUT_OF_RANGE: &str = "ROUND: the result is out of range";
 
 /// `None` leaves the call to the caller: another function, or a call with one
 /// argument that is not a `DECIMAL`.

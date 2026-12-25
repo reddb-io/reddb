@@ -64,10 +64,8 @@ curl -X POST http://127.0.0.1:5000/auth/users \
 CREATE USER alice PASSWORD 'secret' ROLE read;
 ```
 
-> [!WARNING]
-> `red auth bootstrap` and `red auth create-user` don't create an account on a
-> server. In v1.62.23 both only print their help text, and they still exit with
-> code 0. Use the commands above instead.
+`red auth create-user --user alice --password secret --role read --token <admin-token>`
+sends the same request.
 
 The `role` field is still required by older auth paths and remains useful
 before policies exist. Treat it as bootstrap posture, not as the long-term
@@ -193,8 +191,7 @@ POST /admin/policies/simulate
 
 ## Changing Passwords
 
-Over HTTP, send the old and the new password. In v1.62.23, this request needs a
-token with the `write` or `admin` role:
+Every user can change their own password over HTTP. Send the old and the new one:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/auth/change-password \

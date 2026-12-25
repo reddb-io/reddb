@@ -1229,7 +1229,15 @@ async fn http_health_ready(State(router): State<Arc<StatelessRouterNode>>) -> Re
     }
 }
 
-async fn http_cluster_topology(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+async fn http_cluster_topology(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    // It names every sharded collection, so it needs the same login as a data node.
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
     match router.topology_snapshot() {
         Some(reply) => (StatusCode::OK, json_body(topology_reply_to_json(&reply))).into_response(),
         None => (
@@ -2349,6 +2357,25 @@ mod tests {
         .await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(mirror_forwards.lock().len(), forwarded);
+        for (value, wanted) in [
+            (Some("Bearer invalid".to_string()), StatusCode::UNAUTHORIZED),
+            (Some(format!("Bearer {token}")), StatusCode::OK),
+            // This data node doesn't require a login.
+            (None, StatusCode::OK),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = &value {
+                headers.insert("authorization", value.parse().unwrap());
+            }
+            let answer =
+                http_cluster_topology(State(router.clone()), headers, Default::default()).await;
+            assert_eq!(answer.status(), wanted);
+        }
+        // What a data node answers without a token when it requires a login.
+        assert!(matches!(
+            Caller::from_whoami(&json!({"authenticated": false, "denied": true}), false),
+            Err(StatelessRouterError::Unauthorized)
+        ));
 
         // A topology update removes the only healthy mirror. The next
         // read-only request must fail without dialing the primary.

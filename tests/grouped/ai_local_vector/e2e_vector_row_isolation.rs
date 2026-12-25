@@ -168,11 +168,9 @@ fn vector_rls_analysis_preserves_active_transaction_and_excludes_private_scoring
         .expect("analyze");
     let stats = result.result.stats.vector.expect("vector counters");
     assert_eq!(stats.rows_returned, 1);
-    assert_eq!(stats.rls_rejected, 64);
-    assert_eq!(
-        stats.exact_distance_evaluations, 1,
-        "private vectors must not reach exact scoring"
-    );
+    // These would tell Alice how many vectors the policy hides.
+    assert_eq!(stats.rls_rejected, 0);
+    assert_eq!(stats.exact_distance_evaluations, 0);
     clear_current_auth_identity();
     runtime
         .execute_query("ROLLBACK")

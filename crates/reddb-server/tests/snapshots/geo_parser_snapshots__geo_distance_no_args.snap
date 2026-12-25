@@ -2,5 +2,6 @@
 source: crates/reddb-server/tests/geo_parser_snapshots.rs
 expression: "fmt_parse_error(\"SELECT GEO_DISTANCE() FROM t\")"
 ---
-UNEXPECTED OK
 input: "SELECT GEO_DISTANCE() FROM t"
+kind:  FunctionCall
+error: function geo_distance takes 2 to 4 arguments, not 0

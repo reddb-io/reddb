@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 use reddb::api::RedDBOptions;
 use reddb::wire::redwire::{
-    decode_frame, encode_frame, start_redwire_listener, Frame, MessageKind, RedWireConfig,
-    REDWIRE_MAGIC,
+    decode_frame, encode_frame, start_redwire_listener_on, Frame, MessageKind, REDWIRE_MAGIC,
 };
 use reddb::RedDBRuntime;
 
@@ -41,22 +40,17 @@ async fn start_server_with_runtime(
         .await
         .expect("bind redwire");
     let addr = listener.local_addr().expect("local_addr");
-    drop(listener);
 
     runtime
         .execute_query("CREATE TABLE sink (id INTEGER, name TEXT)")
         .expect("create");
 
-    let cfg = RedWireConfig {
-        bind_addr: addr.to_string(),
-        auth_store: None,
-        oauth: None,
-    };
     let rt = Arc::clone(&runtime);
     tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, rt).await;
+        start_redwire_listener_on(listener, rt)
+            .await
+            .expect("RedWire server");
     });
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     (addr, runtime)
 }
 

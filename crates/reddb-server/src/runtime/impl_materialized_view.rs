@@ -859,6 +859,35 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// A write to a view would land in a collection that `SELECT` never shows,
+    /// or in rows that the next refresh replaces.
+    ///
+    /// An older version could store a materialized view over a table that
+    /// existed first. `SELECT` reads that table, so it stays writable.
+    pub(crate) fn refuse_write_to_a_view(&self, name: &str) -> RedDBResult<()> {
+        let materialized = match self.inner.views.read().get(name) {
+            Some(view) => view.materialized,
+            None => return Ok(()),
+        };
+        if super::retention_sweeper::is_retention_delete(name) {
+            return Ok(());
+        }
+        self.restore_contract_of_a_view(name)?;
+        if materialized
+            && self
+                .inner
+                .db
+                .snapshot()
+                .collection_contract_arc(name)
+                .is_some_and(|contract| !may_be_made_for_a_view(&contract))
+        {
+            return Ok(());
+        }
+        Err(RedDBError::InvalidOperation(format!(
+            "{name} is a view and takes no writes; write to the collections it reads"
+        )))
+    }
+
     /// Whether the collection `name` was made for a materialized view, so that
     /// a refresh may replace its rows and `DROP` may delete it.
     ///
@@ -869,7 +898,6 @@ impl RedDBRuntime {
     /// contract. In doubt it is a table: a view that is not refreshed is
     /// better than lost rows.
     pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
-        use crate::catalog::CollectionModel;
         use crate::runtime::continuous_materialized_view::view_ownership;
 
         let db = self.inner.db.snapshot();
@@ -877,12 +905,12 @@ impl RedDBRuntime {
         if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
             return Ok(false);
         }
+        self.restore_contract_of_a_view(name)?;
         let contract = db.collection_contract_arc(name);
-        if contract.as_ref().is_some_and(|contract| {
-            contract.origin != crate::physical::ContractOrigin::Implicit
-                || contract.declared_model != CollectionModel::TABLE
-                || contract.table_def.is_some()
-        }) {
+        if contract
+            .as_ref()
+            .is_some_and(|contract| !may_be_made_for_a_view(contract))
+        {
             return Ok(false);
         }
         let Some(manager) = store.get_collection(name) else {
@@ -900,6 +928,120 @@ impl RedDBRuntime {
             })
             .map_err(|err| RedDBError::Internal(format!("read the rows of view {name}: {err}")))?;
         Ok(!older_row)
+    }
+
+    /// Whether the collection `name` still has the contract it got when it was
+    /// made for a materialized view. `ALTER TABLE` has to keep it that way.
+    pub(super) fn has_contract_of_a_view(&self, name: &str) -> RedDBResult<bool> {
+        use crate::runtime::continuous_materialized_view::view_ownership;
+
+        let db = self.inner.db.snapshot();
+        Ok(db
+            .collection_contract_arc(name)
+            .is_some_and(|contract| may_be_made_for_a_view(&contract))
+            && !view_ownership(db.store().as_ref(), Some(&[name]))?.is_empty())
+    }
+
+    /// Make the collection of `view` again if somebody dropped it as a table.
+    pub(super) fn restore_backing_of_a_view(
+        &self,
+        name: &str,
+        view: &Arc<reddb_rql::ast::CreateViewQuery>,
+    ) -> RedDBResult<()> {
+        let db = self.inner.db.snapshot();
+        if db.store().get_collection(name).is_some() && db.collection_contract_arc(name).is_some() {
+            return Ok(());
+        }
+        // `DROP MATERIALIZED VIEW` removes the view first and the collection
+        // after that. One made for a view that is gone would keep its name.
+        // `CREATE MATERIALIZED VIEW` writes with the lock of the views held, so
+        // that one comes before the locks of the store.
+        let views = self.inner.views.read();
+        if views
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, view))
+        {
+            self.ensure_materialized_view_backing(name)?;
+        }
+        Ok(())
+    }
+
+    /// When a view is loaded: note whether [`Self::restore_contract_of_a_view`]
+    /// has to look at it.
+    pub(super) fn note_altered_view(&self, name: &str) {
+        let db = self.inner.db.snapshot();
+        // Version 1 was never altered.
+        let altered = !db.options().read_only
+            && db.collection_contract(name).is_some_and(|mut contract| {
+                contract.table_def.take().is_some()
+                    && contract.version > 1
+                    && may_be_made_for_a_view(&contract)
+            });
+        if altered {
+            self.inner.altered_views.lock().insert(name.to_string());
+        }
+    }
+
+    /// In older versions any `ALTER TABLE` on a materialized view gave its
+    /// collection the contract of a table made by its first `INSERT`, and the
+    /// view was never refreshed again. Give it back the contract of a view.
+    ///
+    /// This reads the rows, so it waits for the first refresh, write or `DROP`
+    /// after a start, and does it once.
+    ///
+    /// `CREATE MATERIALIZED VIEW` saves the definition and makes the contract
+    /// right after it, so a contract from any other time is the one of a
+    /// table. The rows must be those of a refresh as well: stored without a
+    /// transaction and newer than the definition. A bulk insert can store such
+    /// rows too, so they are not enough. In doubt it stays a table.
+    fn restore_contract_of_a_view(&self, name: &str) -> RedDBResult<()> {
+        if self.inner.altered_views.lock().contains(name) {
+            self.restore_contract_by_rows(name)?;
+            self.inner.altered_views.lock().remove(name);
+        }
+        Ok(())
+    }
+
+    fn restore_contract_by_rows(&self, name: &str) -> RedDBResult<()> {
+        use crate::runtime::continuous_materialized_view::definition_saved_at;
+
+        let db = self.inner.db.snapshot();
+        let Some(mut contract) = db.collection_contract(name) else {
+            return Ok(());
+        };
+        // It can have changed since the start.
+        if contract.table_def.take().is_none() || !may_be_made_for_a_view(&contract) {
+            return Ok(());
+        }
+        let store = db.store();
+        let Some((definition, saved_at)) = definition_saved_at(store.as_ref(), name)? else {
+            return Ok(());
+        };
+        let made_at = contract.created_at_unix_ms / 1_000;
+        let saved_at = u128::from(saved_at);
+        if made_at != saved_at && made_at != saved_at + 1 {
+            return Ok(());
+        }
+        let mut other_row = false;
+        if let Some(manager) = store.get_collection(name) {
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    other_row = entity.xmin != 0
+                        || entity.xmax != 0
+                        || entity.logical_id().raw() <= definition.raw();
+                    !other_row
+                })
+                .map_err(|err| {
+                    RedDBError::Internal(format!("read the rows of view {name}: {err}"))
+                })?;
+        }
+        if other_row {
+            return Ok(());
+        }
+        contract.version = contract.version.saturating_add(1);
+        db.save_collection_contract(contract)
+            .map(|_| ())
+            .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
     /// Called under the view lock, before a definition is stored. The rows a
@@ -1057,10 +1199,17 @@ impl RedDBRuntime {
     }
 }
 
+/// Whether `contract` is like the one of `ensure_materialized_view_backing`.
+fn may_be_made_for_a_view(contract: &crate::physical::CollectionContract) -> bool {
+    contract.origin == crate::physical::ContractOrigin::Implicit
+        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+        && contract.table_def.is_none()
+}
+
 /// Why a view over a table that existed first is not refreshed.
 pub(super) fn rows_of_a_table(name: &str) -> String {
     format!(
-        "materialized view {name} has the name of a collection that existed first, and a refresh would replace its rows; DROP MATERIALIZED VIEW {name} removes the view and keeps the collection"
+        "materialized view {name} has the name of a collection that existed first or got rows of its own, and a refresh would replace its rows; DROP MATERIALIZED VIEW {name} removes the view and keeps the collection; to delete those rows and have the view, use DROP TABLE {name} after that and create the view again"
     )
 }
 

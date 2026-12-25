@@ -399,10 +399,17 @@ impl RedDB {
 
     fn resolve_remote_bootstrap_key(
         options: &RedDBOptions,
+        prefer_last_copy: bool,
     ) -> Result<Option<String>, crate::storage::backend::BackendError> {
         let Some(backend) = &options.remote_backend else {
             return Ok(options.remote_key.clone());
         };
+        // Every online backup uploads this file first, so it is never older.
+        if let Some(key) = options.remote_key.as_ref().filter(|_| prefer_last_copy) {
+            if backend.exists(key)? {
+                return Ok(Some(key.clone()));
+            }
+        }
         let head_key = Self::remote_head_key(options);
         if let Some(head) = crate::storage::wal::load_backup_head(backend.as_ref(), &head_key)? {
             return Ok(Some(head.snapshot_key));
@@ -692,6 +699,7 @@ impl RedDB {
                         wal_prefix,
                     )
                     .with_head_key(options.default_backup_head_key())
+                    .with_last_copy(options.remote_key.clone())
                     .allow_incomplete(allow_incomplete);
                     // Only a store without a usable backup may fall back to the single
                     // file. After any other error that would be older data without a word.
@@ -743,8 +751,9 @@ impl RedDB {
                 }
 
                 if !restored_via_pitr {
-                    let remote_key = Self::resolve_remote_bootstrap_key(options)
-                        .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
+                    let remote_key =
+                        Self::resolve_remote_bootstrap_key(options, !auto_restore_requested)
+                            .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
                     if let Some(key) = remote_key {
                         // Download from remote to local cache
                         match backend.download(&key, &local_path) {
@@ -1215,6 +1224,15 @@ impl RedDB {
     /// shutdown / checkpoint paths where the runtime decides whether
     /// the remote upload is allowed (lease, dry-run, read-only).
     pub fn flush_local_only(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.flush_local_only_with(Default::default())
+    }
+
+    /// `flush_local_only`, which may leave a collection a reader holds where
+    /// the previous checkpoint published it.
+    pub(crate) fn flush_local_only_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Ok(());
         }
@@ -1235,7 +1253,7 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, Default::default(), None)?;
+        self.flush_local_data(false, None, deferral, None)?;
         self.finish_local_flush()
     }
 

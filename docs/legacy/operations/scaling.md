@@ -79,7 +79,7 @@ Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. 
 
 Don't copy the primary's data folder to make a replica: deleted rows can come back on it, without an error.
 
-1. Use v1.62.27 or later on both servers. With an older version, only a small database can be copied. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+1. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 2. Provision the volume. Check that the primary has free disk space for a second copy of the database in the system's folder for temporary files.
 3. Set the role and the address of the primary, with the options or with the variables:
 
@@ -91,7 +91,8 @@ Don't copy the primary's data folder to make a replica: deleted rows can come ba
    ```
 
    Other names, such as `RED_REPLICATION_MODE` or `RED_PRIMARY_ADDR`, are ignored: the
-   server then starts alone, with an empty database, and accepts writes.
+   server then starts alone, with an empty database, and accepts writes. It
+   names these two in a warning when it starts.
 4. Boot with an empty folder. Watch `replica.apply_health` in `/admin/status` until it says `healthy`. If the field is missing, the server isn't a replica.
 5. Add to the read load balancer once it is `healthy` and `lag_seconds < threshold`.
 

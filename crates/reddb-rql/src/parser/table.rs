@@ -255,7 +255,7 @@ fn is_scalar_function(name: &str) -> bool {
     )
 }
 
-pub(super) fn is_aggregate_function(name: &str) -> bool {
+pub(crate) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"
@@ -950,7 +950,7 @@ impl<'a> Parser<'a> {
                 join.return_items = return_items;
                 join.return_ = return_;
             }
-            return Ok(expr);
+            return self.with_checked_selects(expr);
         }
 
         // SESSIONIZE BY <ident> GAP <duration> [ORDER BY <ident>]

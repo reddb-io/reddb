@@ -10,10 +10,6 @@ description says otherwise. New columns may be added according to the evolution
 rules in [ADR 0011](../../../.red/adr/0011-red-schema-stability-policy.md); protocol
 translation remains adapter-owned per [ADR 0010](../../../.red/adr/0010-wire-adapters-translate-never-duplicate.md).
 
-> [!WARNING]
-> After a restart, some of these views are empty or incomplete, although the data is
-> complete. See the [known issue](limitations.md#known-issues).
-
 Implemented relations:
 
 | Relation          | Primary shortcut commands |

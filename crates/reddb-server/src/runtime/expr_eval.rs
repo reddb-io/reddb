@@ -17,8 +17,11 @@
 //!   to Expr for scalar projection bodies.
 
 use super::authz::privilege::semantic_cache_scope;
-use super::function_access::{check_function_access, is_checked};
+use super::function_access::{
+    check_function_access, is_checked, readable_names, sweepable_hypertables,
+};
 use super::join_filter::resolve_runtime_field;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::storage::query::unified::UnifiedRecord;
@@ -116,6 +119,8 @@ pub(super) fn evaluate_runtime_expr_with_db(
             record,
             table_name,
             table_alias,
+            in_condition: false,
+            wrong_type: Cell::new(false),
         },
         expr,
     )
@@ -233,15 +238,95 @@ pub(super) fn try_evaluate_runtime_expr_with_db(
             record,
             table_name,
             table_alias,
+            in_condition: false,
+            wrong_type: Cell::new(false),
         },
         expr,
     )
+}
+
+/// The name and the alias of a table.
+pub(super) type TableNames<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// The value of an expression in a condition over `tables`, of which the first
+/// names the columns without a table. `None` means unknown: a NULL, a column
+/// that the row doesn't have, or a document field of a wrong type. Anything
+/// else that can't be evaluated is an error, so that NOT around it doesn't
+/// accept every row.
+pub(super) fn try_evaluate_condition_expr_with_db(
+    db: Option<&RedDB>,
+    expr: &Expr,
+    record: &UnifiedRecord,
+    tables: &[TableNames],
+) -> crate::RedDBResult<Option<Value>> {
+    let (table_name, table_alias) = tables.first().copied().unwrap_or_default();
+    let host = NativeExpressionHost {
+        db,
+        record,
+        table_name,
+        table_alias,
+        in_condition: true,
+        wrong_type: Cell::new(false),
+    };
+    let value =
+        reddb_engine::query::runtime::expression::try_evaluate_runtime_expr_with_host(&host, expr);
+    if value.is_err() && host.wrong_type.get() && has_odd_value(db, expr, record, tables) {
+        return Ok(None);
+    }
+    value
+}
+
+/// Whether a wrong type in `expr` can come from a stored value whose type
+/// nobody declared: a document field, or a field inside a JSON column. One such
+/// row must not stop a statement over the whole collection.
+pub(super) fn has_odd_value(
+    db: Option<&RedDB>,
+    expr: &Expr,
+    record: &UnifiedRecord,
+    tables: &[TableNames],
+) -> bool {
+    let Some(db) = db else {
+        return false;
+    };
+    let mut odd = false;
+    reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+        let Expr::Column { field, .. } = part else {
+            return;
+        };
+        let has_value = tables.iter().any(|(name, alias)| {
+            resolve_runtime_field(record, field, *name, *alias)
+                .is_some_and(|value| !value.is_null())
+        });
+        let is_declared = || {
+            tables.iter().any(|(name, alias)| {
+                let name = name.unwrap_or_default();
+                super::text_comparison::ColumnTypes::new(db, name, alias.unwrap_or(name))
+                    .get(field)
+                    .is_some_and(|declared| declared != reddb_types::DataType::Json)
+            })
+        };
+        odd |= has_value && !is_declared();
+    });
+    odd && reddb_engine::query::runtime::expression::constants_can_fit(expr)
 }
 
 impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     for NativeExpressionHost<'_>
 {
     type Error = crate::RedDBError;
+    fn unevaluated(
+        &self,
+        by_value: bool,
+        what: std::fmt::Arguments<'_>,
+    ) -> crate::RedDBResult<Option<Value>> {
+        if self.in_condition {
+            self.wrong_type.set(by_value);
+            return Err(crate::RedDBError::Query(format!(
+                "a condition cannot be evaluated: {what}"
+            )));
+        }
+        Ok(None)
+    }
     fn secret_query_input(&self, value: Value) -> crate::RedDBResult<Option<Value>> {
         super::execution_context::try_secret_query_input(value).map_err(Into::into)
     }
@@ -283,7 +368,10 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         if reddb_types::sql_array::is_array_function(name) {
             return reddb_types::sql_array::evaluate_array_function(name, args)
                 .map(Some)
-                .map_err(|message| crate::RedDBError::Query(message.into()));
+                .map_err(|message| {
+                    self.wrong_type.set(true);
+                    crate::RedDBError::Query(message.into())
+                });
         }
         if name == "CRON_OCCURRENCES" {
             return Err(crate::RedDBError::Query(
@@ -301,7 +389,10 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             use crate::storage::query::evaluator::EvalError;
             return match reddb_engine::query::runtime::text::regexp_like(args) {
                 Ok(Some(value)) => Ok(Some(value)),
-                Ok(None) => Err(EvalError::RegexArgumentType),
+                Ok(None) => {
+                    self.wrong_type.set(true);
+                    Err(EvalError::RegexArgumentType)
+                }
                 Err(_) => Err(EvalError::InvalidRegularExpression),
             }
             .map_err(|error| crate::RedDBError::Query(error.to_string()));
@@ -313,9 +404,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             return embed_text(text, args.get(1)).map(Some);
         }
         if let Some(result) = reddb_types::rounding::evaluate(name, args) {
-            return result
-                .map(Some)
-                .map_err(|message| crate::RedDBError::Query(message.into()));
+            return result.map(Some).map_err(|message| {
+                self.wrong_type
+                    .set(message != reddb_types::rounding::OUT_OF_RANGE);
+                crate::RedDBError::Query(message.into())
+            });
         }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
@@ -326,6 +419,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         }
         if let Some(function) = ConditionalFunction::from_name(name) {
             return function.evaluate(args).map(Some).ok_or_else(|| {
+                self.wrong_type.set(true);
                 let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
                 crate::RedDBError::Query(format!(
                     "{name} cannot compare arguments of types {argument_types:?}",
@@ -413,6 +507,9 @@ struct NativeExpressionHost<'a> {
     record: &'a UnifiedRecord,
     table_name: Option<&'a str>,
     table_alias: Option<&'a str>,
+    in_condition: bool,
+    /// Whether the error is that a value has a wrong type.
+    wrong_type: Cell<bool>,
 }
 impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
     fn secret_query_input(&self, value: Value) -> Option<Value> {
@@ -538,8 +635,15 @@ pub(super) fn try_dispatch_checked_function(
 ) -> crate::RedDBResult<Option<Value>> {
     check_function_access(db, name, args)?;
     let value = match name {
-        "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
+        "TS_ADAPTIVE_WINDOW" | "TS_ADAPTIVE_RESET" => dispatch_ts_adaptive_function(db, name, args),
         "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
+        "HYPERTABLE_PRUNE_CHUNKS" => dispatch_hypertable_prune(db, args),
+        "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" => dispatch_introspection_function(db, name)
+            .map(|names| readable_names(db, name, names))
+            .transpose()?,
+        "CA_LIST" => dispatch_ca_function(db, name, args)
+            .map(|names| readable_names(db, name, names))
+            .transpose()?,
         name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
         name => dispatch_hypertable_retention(db, name, args),
     };
@@ -690,7 +794,7 @@ fn special_default_expr_value(
     }
 }
 
-fn expr_path_text(expr: &Expr) -> Option<String> {
+pub(super) fn expr_path_text(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Column { field, .. } => field_ref_path_text(field),
         Expr::Literal { value, .. } => literal_path_text(value),
@@ -830,6 +934,9 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
 /// lookup as `ASK` and `AUTO EMBED`, and reports every failure: a stored `NULL`
 /// would look like a row without text. Empty text has no embedding.
 pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDBResult<Value> {
+    if let Some(embedding) = super::execution_context::kept_embedding(text, provider) {
+        return Ok(embedding);
+    }
     let text = match text {
         Value::Null => return Ok(Value::Null),
         Value::Text(text) => text.to_string(),
@@ -1021,7 +1128,11 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0)
             });
-        let dropped = registry.sweep_all_expired(now_ns).len();
+        let dropped: usize = sweepable_hypertables(db)
+            .ok()?
+            .iter()
+            .map(|table| registry.sweep_expired(table, now_ns).len())
+            .sum();
         return Some(Value::Integer(dropped as i64));
     }
 
@@ -1890,8 +2001,12 @@ impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for Native
         match name {
             "PG_ADVISORY_LOCK" => {
                 let key = value_as_i64(args.first()?)?;
-                crate::auth::locks::global()
-                    .acquire(key, crate::runtime::impl_core::current_connection_id());
+                // Without the lock, the statement fails at its next check.
+                crate::auth::locks::global().acquire(
+                    key,
+                    crate::runtime::impl_core::current_connection_id(),
+                    || crate::runtime::query_budget::charge(0).is_ok(),
+                );
                 Some(Value::Null)
             }
             "PG_TRY_ADVISORY_LOCK" => {
@@ -1996,11 +2111,13 @@ impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for Native
                 let hash: &str = match stored {
                     Value::Password(hash) => hash.as_str(),
                     Value::Text(hash) => hash.as_ref(),
-                    _ => return Some(Value::Boolean(false)),
+                    Value::Null => return Some(Value::Boolean(false)),
+                    _ => return None,
                 };
                 let plain: &str = match candidate {
                     Value::Text(plain) => plain.as_ref(),
-                    _ => return Some(Value::Boolean(false)),
+                    Value::Null => return Some(Value::Boolean(false)),
+                    _ => return None,
                 };
                 Some(Value::Boolean(crate::auth::store::verify_password(
                     plain, hash,

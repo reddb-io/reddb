@@ -194,6 +194,37 @@ impl RedDBRuntime {
             && self.lease_lifecycle().is_none()
     }
 
+    /// The last checkpoint of a planned stop. Clients are still connected, so
+    /// a statement can hold a large table. The stop waits for it for a moment,
+    /// before it holds the writers. A table that is still read then stays where
+    /// the previous checkpoint published it, with its changes in the WAL, and
+    /// the next start replays them. Copying the whole table instead kept a stop
+    /// waiting for minutes (B-810). With a snapshot of the data file to follow,
+    /// every change must be in that file, and the table is copied as before.
+    pub(super) fn flush_local_for_shutdown(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let (deferral, patience) = if self.reader_deferral_available() {
+            (
+                crate::storage::unified::store::ReaderDeferral::Allowed,
+                crate::storage::unified::store::DEFERRING_READER_PATIENCE,
+            )
+        } else {
+            (Default::default(), CHECKPOINT_READER_PATIENCE)
+        };
+        let db = self.db();
+        db.store().await_readers_of_changed_collections(patience);
+        let _admission = self.index_store_ref().admit_checkpoint();
+        db.flush_local_only_with(deferral)?;
+        let deferred = db.store().checkpoint_deferred_collections();
+        if !deferred.is_empty() {
+            tracing::info!(
+                target: "reddb::lifecycle",
+                collections = ?deferred,
+                "the stop left the changes of tables that are still read in the WAL; the next start replays them"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
         self.checkpoint_local_with(Default::default(), None)
     }
@@ -742,6 +773,39 @@ impl RedDBRuntime {
         super::authz::privilege::caller_is_platform_admin()
     }
 
+    /// Drop the counts of collections of which the caller reads only a part of
+    /// the rows, and the totals that hold them.
+    pub(crate) fn leave_out_row_counts(&self, catalog: &mut CatalogModelSnapshot) {
+        use crate::catalog::COUNT_LEFT_OUT;
+        for item in &mut catalog.collections {
+            if !super::rls_injection::caller_reads_a_part(self, &item.name) {
+                continue;
+            }
+            item.entities = COUNT_LEFT_OUT;
+            item.cross_refs = COUNT_LEFT_OUT;
+            if let Some(stats) = catalog.summary.stats_by_collection.get_mut(&item.name) {
+                stats.entities = COUNT_LEFT_OUT;
+                stats.cross_refs = COUNT_LEFT_OUT;
+            }
+            catalog.summary.total_entities = COUNT_LEFT_OUT;
+        }
+        self.leave_out_index_counts(&mut catalog.declared_indexes);
+        self.leave_out_index_counts(&mut catalog.operational_indexes);
+    }
+
+    /// The same for the entries of indexes.
+    pub(crate) fn leave_out_index_counts(&self, indexes: &mut [crate::PhysicalIndexState]) {
+        for index in indexes {
+            if index
+                .collection
+                .as_deref()
+                .is_some_and(|name| super::rls_injection::caller_reads_a_part(self, name))
+            {
+                index.entries = crate::catalog::COUNT_LEFT_OUT;
+            }
+        }
+    }
+
     /// [`Self::catalog`] limited to what the current caller may read, with the
     /// totals of that part.
     pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
@@ -752,6 +816,7 @@ impl RedDBRuntime {
         let total = catalog.collections.len();
         self.retain_listable(&mut catalog.collections, |item| Some(item.name.as_str()));
         if catalog.collections.len() == total {
+            self.leave_out_row_counts(&mut catalog);
             return catalog;
         }
         let visible = catalog
@@ -826,6 +891,7 @@ impl RedDBRuntime {
         catalog.executable_analytics_job_count = jobs.iter().filter(|item| item.executable).count();
         catalog.analytics_jobs_requiring_rerun_count =
             jobs.iter().filter(|item| item.requires_rerun).count();
+        self.leave_out_row_counts(&mut catalog);
         catalog
     }
 
@@ -951,6 +1017,17 @@ impl RedDBRuntime {
 
     pub fn analytics_job_attention(&self) -> Vec<CatalogAnalyticsJobStatus> {
         crate::catalog::analytics_job_attention(&self.catalog_for_caller())
+    }
+
+    /// [`Self::stats`] for the current caller: the totals of all tenants are
+    /// left out for a caller who belongs to one.
+    pub(crate) fn stats_for_caller(&self) -> RuntimeStats {
+        let mut stats = self.stats();
+        if super::authz::privilege::caller_has_tenant() {
+            stats.store.total_entities = crate::catalog::COUNT_LEFT_OUT;
+            stats.store.cross_ref_count = crate::catalog::COUNT_LEFT_OUT;
+        }
+        stats
     }
 
     pub fn stats(&self) -> RuntimeStats {
