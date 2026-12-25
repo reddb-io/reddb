@@ -1343,8 +1343,7 @@ mod tests {
                 .unwrap();
         }
         runtime.checkpoint().unwrap();
-        // More rows in one statement than a delta takes (an update journals
-        // two versions a row): a copy either way.
+        // More changes than the journal holds: a copy either way.
         let rows = CHECKPOINT_ROWS_PLANNED / 2 + 256;
         let outgrow = |payload: &str| {
             take_republished_collections();
@@ -1353,6 +1352,9 @@ mod tests {
                     "UPDATE held SET payload = '{payload}' WHERE id < {rows}"
                 ))
                 .unwrap();
+            let store = runtime.inner.db.snapshot().store();
+            let manager = store.get_collection("held").unwrap();
+            manager.forget_checkpoint_mutations();
         };
         let copies = || -> Vec<String> {
             take_republished_collections()

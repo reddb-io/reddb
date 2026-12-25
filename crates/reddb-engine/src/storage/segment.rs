@@ -1101,6 +1101,13 @@ impl GrowingSegment {
             .push_back((self.checkpoint_revision, id));
     }
 
+    /// Drops the journal, as more changes than it holds do.
+    pub(crate) fn forget_checkpoint_mutations(&mut self) {
+        self.checkpoint_mutations.clear();
+        self.checkpoint_latest_mutations.clear();
+        self.checkpoint_mutation_floor = self.checkpoint_revision;
+    }
+
     /// Constant-time bound for pacing. Only a fully covered suffix can use
     /// the journal cardinality. Entries predating the cut can overcount it.
     pub(crate) fn checkpoint_row_bound(&self, revision: u64) -> Option<usize> {

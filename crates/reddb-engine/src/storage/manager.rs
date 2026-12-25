@@ -3428,6 +3428,17 @@ impl SegmentManager {
         Some(scan)
     }
 
+    /// For tests: the next checkpoint finds the journal too short, as after
+    /// more changes than `CHECKPOINT_MUTATIONS_MAX`.
+    #[doc(hidden)]
+    pub fn forget_checkpoint_mutations(&self) {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        for segment in growing.iter().chain(sealed.iter()) {
+            segment.write().forget_checkpoint_mutations();
+        }
+    }
+
     /// Segment identities and mutation counters, sampled without scanning rows.
     #[doc(hidden)]
     pub fn checkpoint_revisions(&self) -> Vec<(u64, u64)> {
