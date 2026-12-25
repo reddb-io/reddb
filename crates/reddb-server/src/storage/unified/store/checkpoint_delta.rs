@@ -140,8 +140,9 @@ const COPY_WORTH_ONE_CHANGE_IN: u64 = 16;
 /// copy of all of them writes at most this many rows for each change the WAL
 /// holds by then. Deltas have to come every ten thousand changes, each with
 /// the writers waiting: 51 of them in a minute of one-row INSERTs, and a third
-/// fewer INSERTs.
-const COPIED_ROWS_FOR_A_CHANGE_MAX: u64 = 2;
+/// fewer INSERTs. In 16 tables of 260,000 rows they left the writers a fifth of
+/// their speed, and copies with two rows for a change four fifths of it.
+const COPIED_ROWS_FOR_A_CHANGE_MAX: u64 = 4;
 /// Rows a checkpoint copies with the writers waiting, all its collections
 /// together: about 80 milliseconds. Past that the background worker copies
 /// them ahead. Each of 16 collections of 32,700 rows was short enough by
