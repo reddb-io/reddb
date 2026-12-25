@@ -973,7 +973,6 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
                         .iter()
                         .map(|tree| tree.upgrade().expect("a published index"))
                         .collect();
-                    took.send(()).expect("the delta waits");
                     let entries = || {
                         let mut entries = Vec::new();
                         for tree in &trees {
@@ -985,6 +984,8 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
                         entries
                     };
                     let first = entries();
+                    // Not before: the change could be over by the first reading.
+                    took.send(()).expect("the delta waits");
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     first == entries()
                 });
