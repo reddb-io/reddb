@@ -170,10 +170,10 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             .execute_query("UPDATE records SET payload = 'committed' WHERE id = 1")
             .expect("confirmed MVCC update");
         std::env::set_var(
-            if phase == "before" {
-                "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION"
-            } else {
-                "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION"
+            match phase.as_str() {
+                "prepared" => "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PREPARATION",
+                "before" => "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION",
+                _ => "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION",
             },
             "1",
         );
@@ -182,16 +182,17 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             .expect("injected process exit");
         panic!("catalog publication crash was not reached");
     }
-    for phase in ["before", "after", "one-slot"] {
+    for phase in ["prepared", "before", "after", "one-slot"] {
         let directory = tempfile::tempdir().expect("isolated publication fault");
         let path = directory.path().join("catalog-publication.rdb");
         seed(&path);
         let previous = reference(&path);
-        run_child(
-            &path,
-            if phase == "after" { "after" } else { "before" },
-            if phase == "after" { 198 } else { 197 },
-        );
+        let (point, code) = match phase {
+            "prepared" => ("prepared", 181),
+            "after" => ("after", 198),
+            _ => ("before", 197),
+        };
+        run_child(&path, point, code);
         if phase == "one-slot" {
             let selected = publish_one_slot(&path);
             run_child(&path, "recover-release", 187);
@@ -212,7 +213,7 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             bytes[newest.copy_index * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE] ^= 1;
             std::fs::write(&path, bytes).expect("damage newest slot after another crash");
         }
-        if phase == "before" {
+        if matches!(phase, "prepared" | "before") {
             assert_eq!(reference(&path), previous);
         } else {
             assert_ne!(reference(&path), previous);
