@@ -65,6 +65,9 @@ for before in ("replica from the start", "replica after the nodes", "replica aft
     print(edges(server, 24, 1)); compare("edges of 24 clients again")
     print("checkpoint", kinds.Line(server.http).request("POST", "/checkpoint", {})[0]); compare("after a checkpoint of the primary")
     print(edges(server, 24, 1)); compare("edges after it")
+    print("checkpoint", kinds.Line(server.http).request("POST", "/checkpoint", {})[0])
+    server.end(); server.launch(); server.wait_ready().close(); compare("after a kill behind a checkpoint")
+    print("B-976, nodes from the file:", edges(server, 24, 1)); compare("edges of 24 clients to nodes from the file")
     replica.end(); replica.launch(); replica.wait_ready().close(); compare("after a kill of the replica")
     server.end(); replica.end()
 
