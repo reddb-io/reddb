@@ -394,6 +394,15 @@ thread_local! {
     static FAST_POINT_LOOKUP_DOC_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How many statements of one runtime took each short way, on any thread.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ShortWays {
+    pub(super) updates: std::sync::atomic::AtomicU64,
+    pub(super) inserts: std::sync::atomic::AtomicU64,
+    pub(super) reads: std::sync::atomic::AtomicU64,
+}
+
 #[cfg(test)]
 pub(crate) fn reset_fast_param_insert_test_counters() {
     FAST_PARAM_INSERT_HITS.with(|c| c.set(0));
@@ -474,6 +483,49 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
     template.push_str(before_num);
     template.push_str(" $1");
     Some((template, Value::Integer(n)))
+}
+
+/// `n = 5, note = 'x'` with the values taken out: `n = $2, note = $3`, and the
+/// values. `None` for everything but plain names with whole numbers or simple
+/// strings, which the parser has to read.
+fn split_set_literals(set_clause: &str) -> Option<(String, Vec<Value>)> {
+    let mut template = String::with_capacity(set_clause.len() + 8);
+    let mut values = Vec::new();
+    let mut rest = set_clause.trim_start();
+    loop {
+        let (column, after) = rest.split_once('=')?;
+        if !is_plain_rql_ident(column.trim_end()) {
+            return None;
+        }
+        let after = after.trim_start();
+        let (value, after) = if let Some(text) = after.strip_prefix('\'') {
+            let (text, after) = text.split_once('\'')?;
+            // `''` is a quote inside of the string.
+            if text.contains('\\') || after.starts_with('\'') {
+                return None;
+            }
+            (Value::text(text), after)
+        } else {
+            let end = after
+                .find(|c: char| c == ',' || c.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            let (number, after) = after.split_at(end);
+            if number.starts_with('+') {
+                return None;
+            }
+            (Value::Integer(number.parse().ok()?), after)
+        };
+        values.push(value);
+        template.push_str(column.trim_end());
+        // `$1` is the key.
+        template.push_str(&format!(" = ${}", values.len() + 1));
+        let after = after.trim_start();
+        if after.is_empty() {
+            return Some((template, values));
+        }
+        rest = after.strip_prefix(',')?.trim_start();
+        template.push_str(", ");
+    }
 }
 
 /// Split an autocommit SQL literal `IN` lookup of the form
@@ -3144,6 +3196,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            let reads = &self.inner.short_ways.reads;
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if plan.is_document() {
                 FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -4365,14 +4419,26 @@ impl RedDBRuntime {
             )));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
-        // Only intercept ad-hoc literal updates whose SET RHS is a constant
-        // arithmetic delta (`col = col +/- k`, e.g. `balance = balance + 1`),
-        // so ad-hoc statements with varying SET literals (`SET balance = 7000
-        // WHERE id = 7`) don't thrash `fast_param_update_cache` and instead
-        // share one normalized entry in `query_cache`.
         let set_pos = template.to_ascii_uppercase().find(" SET ")?;
         let where_pos = template.to_ascii_uppercase().rfind(" WHERE ")?;
         let set_clause = template.get(set_pos + 5..where_pos)?;
+        // The plan belongs to the text, so the values leave it: one plan for
+        // `SET n = 5` and `SET n = 6`.
+        if let Some((assignments, values)) = split_set_literals(set_clause) {
+            let sql = format!(
+                "{}{assignments}{}",
+                &template[..set_pos + 5],
+                &template[where_pos..]
+            );
+            let plan = self.resolve_fast_param_update_plan(&sql)?;
+            let params: Vec<Value> = std::iter::once(literal_val).chain(values).collect();
+            if plan.expected_param_count != params.len() {
+                return None;
+            }
+            return self.execute_fast_param_update_plan(query, &plan, &params);
+        }
+        // Of the others only `col = col +/- k`. A plan for every other text
+        // would push the useful ones out of the cache.
         if !set_clause.contains('+') && !set_clause.contains('-') {
             return None;
         }
@@ -5216,7 +5282,6 @@ impl RedDBRuntime {
             "row",
             None,
         );
-        self.invalidate_result_cache_for_table(&plan.table);
         self.note_table_write_with_ranges(&plan.table, true);
         // Last: the row is stored, also when no replica answers in time.
         if let Some(records) = records {
@@ -5227,6 +5292,11 @@ impl RedDBRuntime {
         #[cfg(test)]
         FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
 
+        #[cfg(test)]
+        self.inner
+            .short_ways
+            .updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
             1,
@@ -5484,6 +5554,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            let inserts = &self.inner.short_ways.inserts;
+            inserts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if in_tx {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5645,6 +5717,11 @@ impl RedDBRuntime {
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
         match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
             Ok(inserted) => {
+                #[cfg(test)]
+                self.inner
+                    .short_ways
+                    .inserts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if inserted > 0 {
                     self.note_table_write(&table);
                 }
@@ -6740,19 +6817,20 @@ mod tests {
         });
         assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
 
+        // The short way does not need the shared plan. It does not read parentheses.
         // Repeated normalized UPDATEs with different BIGINT PK literals must populate
         // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
         // path does not mutate `hits`, so verify the normalized shape entry exists
         // and carries `parameter_count == 2` across all 10 varying literal updates).
         for id in 1..=10i64 {
             rt.execute_query(&format!(
-                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                "UPDATE accounts SET balance = {} WHERE (id = {id})",
                 id * 1000
             ))
             .expect("update");
         }
         let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
-            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+            "UPDATE accounts SET balance = 7000 WHERE (id = 7)",
         );
         assert_eq!(binds.len(), 2);
         let cache = rt.inner.query_cache.read();
