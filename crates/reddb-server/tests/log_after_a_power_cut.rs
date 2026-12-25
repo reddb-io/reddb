@@ -40,7 +40,8 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// Where the records of a log begin, where its last write begins, and its end.
+/// Where the records of a log begin, and where the write of its last row begins
+/// and ends.
 fn records(log: &Path) -> (Vec<u64>, u64, u64) {
     let file = std::fs::File::open(log).expect("log");
     let mut reader = BufReader::new(file);
@@ -48,16 +49,19 @@ fn records(log: &Path) -> (Vec<u64>, u64, u64) {
     reader.read_exact(&mut header).expect("header");
     let header = reddb_file::decode_wal_file_header(&header).expect("header");
     let mut frames = WalFrames::new(reader, header, 1);
-    let mut starts = Vec::new();
+    let (mut starts, mut last_row) = (Vec::new(), (0, 0));
     while let Some(frame) = frames.next() {
         starts.push(frame.expect("record").0);
+        let write = frames.last_wave_start().unwrap_or_default();
+        if frames.position() - write > (5 * BLOCK) as u64 {
+            last_row = (write, frames.position());
+        }
     }
-    let last = frames.last_wave_start().unwrap_or_default();
-    (starts, last, frames.position())
+    (starts, last_row.0, last_row.1)
 }
 
 /// A server that stored `ROWS` rows, each with a commit of its own of several
-/// blocks, and was killed. Returns the log that has them.
+/// blocks, and was killed right behind the last one. Returns its log.
 fn killed_server(folder: &Path) -> PathBuf {
     let running = folder.with_extension("running");
     std::fs::create_dir_all(&running).expect("folder");
@@ -84,7 +88,14 @@ fn killed_server(folder: &Path) -> PathBuf {
         .filter(|lane| lane.exists())
         .map(|lane| (records(&lane).0.len(), lane))
         .collect();
-    lanes.into_iter().max().expect("a log").1
+    let log = lanes.into_iter().max().expect("a log").1;
+    // The server can write something of its own behind the row.
+    let (_, start, end) = records(&log);
+    assert!(start > 0, "no row in the log");
+    let mut bytes = std::fs::read(&log).expect("log");
+    bytes[end as usize..].fill(0);
+    std::fs::write(&log, bytes).expect("log");
+    log
 }
 
 /// Any block of the last write can be missing. Nobody was told that this write
@@ -92,19 +103,8 @@ fn killed_server(folder: &Path) -> PathBuf {
 #[test]
 fn a_write_that_never_finished_does_not_stop_the_start() {
     let directory = tempfile::tempdir().expect("directory");
-    // The server can write something of its own behind the last row.
-    let mut lengths = Vec::new();
-    let (folder, log) = loop {
-        assert!(lengths.len() < 20, "no log ends with a row: {lengths:?}");
-        let number = lengths.len();
-        let folder = directory.path().join(format!("server-{number}"));
-        let log = killed_server(&folder);
-        let (_, last, end) = records(&log);
-        if end - last > (5 * BLOCK) as u64 {
-            break (folder, log);
-        }
-        lengths.push(end - last);
-    };
+    let folder = directory.path().join("server");
+    let log = killed_server(&folder);
     let name = log.file_name().expect("name");
     let (starts, last, end) = records(&log);
     assert!(
