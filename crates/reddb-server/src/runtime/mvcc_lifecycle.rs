@@ -1141,7 +1141,7 @@ impl RedDBRuntime {
     ///
     /// A failure undoes every row. Items that keep no versions change in place
     /// and can't be undone: their blocks are logged one by one.
-    pub(crate) fn store_update_as_one(
+    pub(super) fn store_update_as_one(
         &self,
         applied: super::update_rows::RowsToStore,
         stored: &std::cell::Cell<usize>,
