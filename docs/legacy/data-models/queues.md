@@ -182,6 +182,9 @@ QUEUE PUSH tasks {"job":"reminder"} DELAY 30s
 QUEUE PUSH tasks {"job":"reminder"} AVAILABLE AT 1735689600000
 ```
 
+On a `FANOUT` queue, once a group has finished a message, `LPUSH` puts the message behind the
+others, and every group gets it.
+
 #### Delayed availability vs. TTL
 
 `DELAY` / `AVAILABLE AT` and `WITH TTL` (on `CREATE QUEUE`) are

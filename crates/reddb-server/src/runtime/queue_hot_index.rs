@@ -7,7 +7,8 @@
 //! - Every entry starts unseeded (`None`) and lazily hydrates from storage on
 //!   first autocommit main-branch access.
 //! - Explicit transactions, VCS branches, deferred WAL capture, and RLS-enabled
-//!   queues bypass the cache; transaction commit/rollback and cold mutations
+//!   queues bypass the cache, but take their positions here too, unless they
+//!   work on a branch. Transaction commit/rollback and cold mutations
 //!   (`ALTER`, `DROP`, `PURGE`, `MOVE`, `NACK`, `CLAIM`, `POP`, failed WAL
 //!   publications) invalidate the affected queue immediately.
 //! - Memory footprint is strictly bounded by the boot-time `HardwareEnvelope`
@@ -29,6 +30,10 @@ use super::impl_queue::{QueueRuntimeConfig, QUEUE_POSITION_CENTER};
 
 const GIB: u64 = 1 << 30;
 
+/// How many earlier ACKs one ACK takes into the progress of its group. After a
+/// long transaction there can be very many; the next ACKs take the rest.
+const ABSORBED_PER_ACK: usize = 4_096;
+
 /// Cached copy of a durable `queue_pending_lc` row in `red.queue.meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct HotPendingEntry {
@@ -46,6 +51,7 @@ pub(crate) struct HotPendingEntry {
 struct PositionBounds {
     min_pos: u64,
     max_pos: u64,
+    /// No position is in use yet: both bounds are the first one to give out.
     has_any: bool,
     /// Resident entity count observed at last seed/update; if `manager.count()`
     /// grows unexpectedly (e.g. a raw storage bypass insert), re-seed.
@@ -82,6 +88,26 @@ impl PositionBounds {
             stale: false,
         }
     }
+
+    /// A group never gets a message at or before the position that it has
+    /// finished, so new messages come after it.
+    fn after_progress(mut self, finished: u64) -> Self {
+        if self.has_any {
+            self.max_pos = self.max_pos.max(finished);
+        } else {
+            self.max_pos = self.max_pos.max(finished.saturating_add(1));
+            self.min_pos = self.max_pos;
+        }
+        self
+    }
+}
+
+/// What the store knows about the positions of a queue.
+pub(crate) struct StoredPositions {
+    /// Lowest and highest position of the stored messages.
+    pub messages: Option<(u64, u64)>,
+    /// Highest position that a consumer group has finished, if it was read.
+    pub finished: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -95,6 +121,9 @@ struct ReadyOrderCache {
     has_delayed: bool,
     /// True if any message in the queue may carry an ordering `key` metadata.
     has_ordering_keys: bool,
+    /// Lowest position that an open transaction is removing. `entries` doesn't
+    /// have it, and after ROLLBACK the message is there again.
+    leaving_from: Option<u64>,
 }
 
 /// Per-group O(1) contiguous committed offset watermark for Fanout queues.
@@ -293,18 +322,35 @@ struct QueueHotState {
     /// that has not yet completed `record_pushed`. Prevents Fanout reads and
     /// O(1) watermark advances from racing ahead of an earlier concurrent push.
     pending_pushes: BTreeMap<u64, u32>,
+    /// Lowest position that each open transaction, by connection, has pushed.
+    /// Nobody else sees these messages before COMMIT, so the progress of a group
+    /// stops in front of them. Reads go on.
+    open_pushes: HashMap<u64, u64>,
+    /// `positions` comes after the stored progress of every group.
+    progress_known: bool,
 }
 
 impl QueueHotState {
     /// Forgets everything that is read from the store again. What only running
-    /// pushes know stays.
+    /// pushes and open transactions know stays.
     fn clear(&mut self) {
         self.forget_positions();
         *self = Self {
             positions: self.positions,
             pending_pushes: std::mem::take(&mut self.pending_pushes),
+            open_pushes: std::mem::take(&mut self.open_pushes),
+            progress_known: self.progress_known,
             ..Self::default()
         };
+    }
+
+    /// The progress of a group ends before this position: a message there is
+    /// missing in `ready`, and the group must still get it.
+    fn progress_limit(&self) -> Option<u64> {
+        let running = self.pending_pushes.first_key_value().map(|(&pos, _)| pos);
+        let open = self.open_pushes.values().copied().min();
+        let leaving = self.ready.as_ref().and_then(|ready| ready.leaving_from);
+        running.into_iter().chain(open).chain(leaving).min()
     }
 
     fn forget_positions(&mut self) {
@@ -403,6 +449,9 @@ impl QueueHotIndex {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             state.pending = None;
+            // Another server can have advanced a group.
+            state.progress_known = false;
+            state.forget_positions();
         }
     }
 
@@ -424,12 +473,23 @@ impl QueueHotIndex {
         }
     }
 
+    /// Drop the cached ready order of `queue`, after a push whose position comes
+    /// from [`Self::reserve_positions`].
+    pub(crate) fn reload_ready(&self, queue: &str) {
+        self.volatile.invalidate_queue(queue);
+        if let Some(slot) = self.queues.read().get(queue).cloned() {
+            slot.lock().ready = None;
+        }
+    }
+
     /// Drop all cached queues (e.g. snapshot restore / drop).
     pub(crate) fn invalidate_all(&self) {
         self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
         for slot in slots {
-            slot.lock().clear();
+            let mut state = slot.lock();
+            state.clear();
+            state.progress_known = false;
         }
     }
 
@@ -452,13 +512,24 @@ impl QueueHotIndex {
         }
     }
 
-    /// Flush and invalidate every queue touched by `conn_id`'s transaction.
+    /// Flush and invalidate every queue touched by `conn_id`'s transaction. Every
+    /// end of a transaction comes here.
     pub(crate) fn flush_txn_dirty(&self, conn_id: u64) {
+        if !self.txn_dirty_queues.read().contains_key(&conn_id) {
+            return;
+        }
         let Some(queues) = self.txn_dirty_queues.write().remove(&conn_id) else {
             return;
         };
         for queue in queues {
-            self.invalidate_queue(&queue);
+            self.volatile.invalidate_queue(&queue);
+            if let Some(slot) = self.queues.read().get(&queue).cloned() {
+                // At once: a group may only go past the messages when the next
+                // read finds them.
+                let mut state = slot.lock();
+                state.clear();
+                state.open_pushes.remove(&conn_id);
+            }
         }
     }
 
@@ -509,16 +580,24 @@ impl QueueHotIndex {
     /// initial seed. Returns the starting position for element 0:
     /// - `QueueSide::Right`: positions are `start, start + 1, ..., start + count - 1`.
     /// - `QueueSide::Left`: positions are `start, start - 1, ..., start - (count - 1)`.
+    ///
+    /// `transaction` is the connection whose open transaction pushes: see
+    /// [`Self::flush_txn_dirty`]. `seed_bounds` gets whether it must read the
+    /// progress of the groups too.
     pub(crate) fn reserve_positions(
         &self,
         store: &UnifiedStore,
         queue: &str,
         side: QueueSide,
         count: usize,
-        seed_bounds: impl FnOnce() -> Result<Option<(u64, u64)>, crate::RedDBError>,
+        transaction: Option<u64>,
+        seed_bounds: impl FnOnce(bool) -> Result<StoredPositions, crate::RedDBError>,
     ) -> Result<(Vec<u64>, Option<PushPositionGuard>), crate::RedDBError> {
         if count == 0 {
             return Ok((Vec::new(), None));
+        }
+        if let Some(connection) = transaction {
+            self.mark_txn_dirty(connection, queue);
         }
         let current_resident = store.get_collection(queue).map_or(0, |m| m.count());
         let slot = self.slot(queue);
@@ -532,21 +611,27 @@ impl QueueHotIndex {
             Some(bounds) => bounds,
             None => {
                 // Reading the store can wait for a writer that needs this lock.
+                let read_progress = !state.progress_known;
                 drop(state);
-                let stored = seed_bounds()?;
+                let StoredPositions { messages, finished } = seed_bounds(read_progress)?;
                 state = slot.lock();
+                state.progress_known |= read_progress;
                 let (min_pos, max_pos) =
-                    stored.unwrap_or((QUEUE_POSITION_CENTER, QUEUE_POSITION_CENTER));
+                    messages.unwrap_or((QUEUE_POSITION_CENTER, QUEUE_POSITION_CENTER));
                 let stored = PositionBounds {
                     min_pos,
                     max_pos,
-                    has_any: stored.is_some(),
+                    has_any: messages.is_some(),
                     observed_count: current_resident,
                     stale: false,
                 };
-                match state.positions {
+                let known = match state.positions {
                     Some(reserved) => reserved.with_stored(stored),
                     None => stored,
+                };
+                match finished {
+                    Some(finished) => known.after_progress(finished),
+                    None => known,
                 }
             }
         };
@@ -557,9 +642,7 @@ impl QueueHotIndex {
         for _ in 0..count {
             let pos = if !bounds.has_any {
                 bounds.has_any = true;
-                bounds.min_pos = QUEUE_POSITION_CENTER;
-                bounds.max_pos = QUEUE_POSITION_CENTER;
-                QUEUE_POSITION_CENTER
+                bounds.max_pos
             } else {
                 match side {
                     QueueSide::Right => {
@@ -580,6 +663,10 @@ impl QueueHotIndex {
             .saturating_add(count);
         let min_pos = out.iter().copied().min().expect("count > 0");
         *state.pending_pushes.entry(min_pos).or_insert(0) += 1;
+        if let Some(connection) = transaction {
+            let lowest = state.open_pushes.entry(connection).or_insert(min_pos);
+            *lowest = min_pos.min(*lowest);
+        }
         drop(state);
         Ok((out, Some(PushPositionGuard { slot, min_pos })))
     }
@@ -660,6 +747,7 @@ impl QueueHotIndex {
         complete: bool,
         has_delayed: bool,
         has_ordering_keys: bool,
+        leaving_from: Option<u64>,
     ) {
         let slot = self.slot(queue);
         let mut entries = BTreeMap::new();
@@ -680,6 +768,7 @@ impl QueueHotIndex {
             complete: is_complete,
             has_delayed,
             has_ordering_keys,
+            leaving_from,
         });
     }
 
@@ -1059,7 +1148,7 @@ impl QueueHotIndex {
             Some(wm) => Bound::Excluded(wm),
             None => Bound::Unbounded,
         };
-        let push_frontier = state.pending_pushes.first_key_value().map(|(&pos, _)| pos);
+        let progress_limit = state.progress_limit();
         let mut advanced_wm: Option<(u64, MessageId)> = None;
         let mut absorbed_new: HashSet<MessageId> = HashSet::new();
         let mut absorbed_old: Vec<MessageId> = Vec::new();
@@ -1068,7 +1157,9 @@ impl QueueHotIndex {
             .range((start_bound, Bound::Unbounded))
             .map(|(k, _)| k)
         {
-            if push_frontier.is_some_and(|f| pos >= f) {
+            if progress_limit.is_some_and(|limit| pos >= limit)
+                || absorbed_old.len() >= ABSORBED_PER_ACK
+            {
                 break;
             }
             if new_set.contains(&id) {
@@ -1319,6 +1410,7 @@ mod tests {
             true,
             false,
             false,
+            None,
         );
         hot.seed_pending(
             "orders",
@@ -1347,7 +1439,7 @@ mod tests {
         assert_eq!(hot.max_ready_entries_per_queue(), 4_096);
 
         let items: Vec<(u64, u64)> = (1..=5_000).map(|i| (i, i)).collect();
-        hot.seed_ready("bigq", items, true, false, false);
+        hot.seed_ready("bigq", items, true, false, false, None);
         hot.seed_pending("bigq", PendingSeed::default());
 
         // Mark all 4,096 cached entries reserved to verify needs_refill fires.
@@ -1362,7 +1454,7 @@ mod tests {
     #[test]
     fn ack_and_invalidate_clear_deadlines_and_ready_entries() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
-        hot.seed_ready("q", vec![(1, 1), (2, 2)], true, false, false);
+        hot.seed_ready("q", vec![(1, 1), (2, 2)], true, false, false, None);
         hot.seed_pending("q", PendingSeed::default());
 
         let p1 = sample_pending("q", "g", 1, "d1", 100);
@@ -1386,9 +1478,12 @@ mod tests {
         side: QueueSide,
         meanwhile: impl FnOnce(),
     ) -> u64 {
-        hot.reserve_positions(store, "q", side, 1, || {
+        hot.reserve_positions(store, "q", side, 1, None, |_| {
             meanwhile();
-            Ok(Some((10, 20)))
+            Ok(StoredPositions {
+                messages: Some((10, 20)),
+                finished: None,
+            })
         })
         .expect("position")
         .0[0]
@@ -1452,6 +1547,46 @@ mod tests {
             assert_eq!(push_position(&hot, &store, QueueSide::Left, || {}), 9);
             clear(&hot);
             assert_eq!(push_position(&hot, &store, QueueSide::Left, || {}), 8);
+        }
+    }
+
+    /// After a long transaction there can be very many single ACKs. One ACK takes
+    /// only a part of them, and the next ones the rest.
+    #[test]
+    fn one_ack_takes_a_part_of_many_earlier_ones() {
+        let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
+        let last = 2 * ABSORBED_PER_ACK as u64 + 10;
+        let messages = (1..=last).map(|id| (id, id)).collect();
+        hot.seed_ready("q", messages, true, false, false, None);
+        let acked = (2..=last)
+            .map(|id| ("g".to_string(), id, EntityId::new(100_000 + id)))
+            .collect();
+        hot.seed_pending(
+            "q",
+            PendingSeed {
+                acked_by_group: acked,
+                ..Default::default()
+            },
+        );
+        let mut progress = 1;
+        for expected in [ABSORBED_PER_ACK, ABSORBED_PER_ACK, 9] {
+            let plan = hot
+                .plan_fanout_ack_watermark("q", "g", &[1], &HashSet::new(), &HashSet::new())
+                .expect("plan");
+            assert_eq!(plan.absorbed_acked_ids.len(), expected);
+            progress += expected as u64;
+            assert_eq!(plan.new_watermark, Some((progress, progress)));
+            assert!(plan.residual_acked_ids.is_empty());
+            hot.apply_fanout_watermark_ack(
+                "q",
+                "g",
+                &[],
+                plan.new_watermark,
+                None,
+                &[],
+                &plan.absorbed_acked_ids,
+                &[],
+            );
         }
     }
 

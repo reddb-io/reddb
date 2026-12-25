@@ -2366,6 +2366,8 @@ pub mod query_request;
 pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
+#[cfg(test)]
+mod queue_progress_tests;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
