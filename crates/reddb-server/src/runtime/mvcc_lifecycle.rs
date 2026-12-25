@@ -263,6 +263,10 @@ thread_local! {
     pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// A commit looks at no more versions that others closed than this before it
+/// walks the collection instead.
+const CLOSED_VERSIONS_CHECKED: usize = 1_024;
+
 /// Resident versions by collection and logical row.
 type WrittenRowVersions =
     HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
@@ -1254,13 +1258,29 @@ impl RedDBRuntime {
     /// and logical row, from one walk of each collection. A walk for each
     /// written row made the commit of n rows cost n walks of the collection,
     /// each copying every row it passed.
+    ///
+    /// A collection where nobody else touched the written rows since
+    /// `snapshot` is left out: none of their versions can conflict, and a walk
+    /// costs the more the longer the last checkpoint is ago.
     fn written_row_versions<'a>(
         &self,
-        written: impl Iterator<Item = (&'a str, crate::storage::unified::entity::EntityId)>,
+        written: impl Iterator<
+            Item = (
+                &'a str,
+                crate::storage::unified::entity::EntityId,
+                Option<u64>,
+            ),
+        >,
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> WrittenRowVersions {
         let mut rows = HashMap::<&str, HashSet<crate::storage::unified::entity::EntityId>>::new();
-        for (collection, logical_id) in written {
+        let mut on_branches = HashSet::new();
+        for (collection, logical_id, branch_epoch) in written {
             rows.entry(collection).or_default().insert(logical_id);
+            if branch_epoch.is_some() {
+                on_branches.insert(collection);
+            }
         }
         let store = self.inner.db.snapshot().store();
         let mut versions = WrittenRowVersions::new();
@@ -1268,6 +1288,11 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
+            if !on_branches.contains(collection)
+                && self.no_other_writer_closed(collection, &manager, &rows, snapshot, own_xids)
+            {
+                continue;
+            }
             #[cfg(test)]
             COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
             let of_collection = versions.entry(collection.to_string()).or_default();
@@ -1284,6 +1309,38 @@ impl RedDBRuntime {
             }
         }
         versions
+    }
+
+    /// Whether it is certain that nobody but `own_xids` closed a version of
+    /// one of the logical `rows` of the table `collection` since `snapshot`.
+    ///
+    /// Whoever makes a new version of a row closes the one before it, and the
+    /// snapshot manager lists what is closed in a table. `false` if the list
+    /// does not reach back that far, a writer did not list its changes or one
+    /// of the versions is no longer in memory.
+    fn no_other_writer_closed(
+        &self,
+        collection: &str,
+        manager: &crate::storage::SegmentManager,
+        rows: &HashSet<crate::storage::unified::entity::EntityId>,
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+    ) -> bool {
+        self.db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            })
+            && self
+                .snapshot_manager()
+                .closed_since(snapshot, own_xids, collection, CLOSED_VERSIONS_CHECKED)
+                .is_some_and(|closed| {
+                    closed.into_iter().all(|id| {
+                        manager
+                            .get_with(id, |version| version.logical_id())
+                            .is_some_and(|row| !rows.contains(&row))
+                    })
+                })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1389,12 +1446,14 @@ impl RedDBRuntime {
         let versions = self.written_row_versions(
             versioned_updates
                 .iter()
-                .map(|update| (update.0.as_str(), update.1))
+                .map(|update| (update.0.as_str(), update.1, update.7))
                 .chain(
                     tombstones
                         .iter()
-                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
+                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1, tombstone.6)),
                 ),
+            snapshot,
+            own_xids,
         );
         for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
             versioned_updates
