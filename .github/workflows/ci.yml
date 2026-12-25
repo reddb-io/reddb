@@ -154,3 +154,30 @@ jobs:
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all -- -D warnings 2>&1 | tail -40
+  lint:
+    name: Both commits without lint errors
+    if: ${{ inputs.part == 'lint' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with: { components: "clippy, rustfmt" }
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all -- -D warnings 2>&1 | tail -60
+      - name: The short tests of the door
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p reddb-io-server --lib -- runtime::scan_door 2>&1 | tail -15
+      - name: The first commit alone
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout -q c3674db8d~1 -- crates
+          git diff --cached --stat c3674db8d~1 -- crates
+          rm -f $(git diff --name-only --diff-filter=A c3674db8d~1 c3674db8d -- crates)
+          cargo clippy --locked --all -- -D warnings 2>&1 | tail -60
