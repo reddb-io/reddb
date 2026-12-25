@@ -78,6 +78,9 @@ mod http_handler_metrics;
 #[path = "graph_analytics/http_query_grimms_graph.rs"]
 mod http_query_grimms_graph;
 
+#[path = "cli_transport/port_zero.rs"]
+mod port_zero;
+
 #[path = "redwire_protocol/postgres_wire_extended.rs"]
 mod postgres_wire_extended;
 
