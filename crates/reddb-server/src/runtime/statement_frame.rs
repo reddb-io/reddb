@@ -3104,12 +3104,8 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let blocker_rt = rt.clone();
         let blocker = std::thread::spawn(move || {
-            let store = blocker_rt.db().store();
-            let _publication = store.vault_publication_lock.lock();
-            let topology = blocker_rt
-                .index_store_ref()
-                .collection_topology_lock("busy_pub");
-            let _topology_guard = topology.write();
+            let locks = blocker_rt.locks_to_change("busy_pub");
+            let _locks = locks.lock();
             ready_tx.send(()).expect("signal ready");
             let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });

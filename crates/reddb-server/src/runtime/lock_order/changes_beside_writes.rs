@@ -188,7 +188,8 @@ fn run(cases: &[Case]) {
         let changes = std::thread::spawn(move || {
             crate::runtime::mvcc::set_current_connection_id(2_000);
             for round in 0..ROUNDS {
-                execute(&runtime, create);
+                // Without the collection an INSERT creates it.
+                sql(&runtime, create);
                 std::thread::sleep(Duration::from_millis(30));
                 sql(&runtime, change);
                 execute(
