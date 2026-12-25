@@ -100,6 +100,7 @@ pub use metadata::{
     Metadata, MetadataFilter as UnifiedMetadataFilter, MetadataStorage, MetadataType,
     MetadataValue, RefTarget, TypedColumn,
 };
+pub(crate) use reddb_engine::storage::change_watch::ChangeWatch;
 pub use segment::{
     ColZone, SegmentConfig, SegmentError, SegmentId, SegmentState, SegmentStats, UnifiedSegment,
     ZoneColPred, ZoneColPredKind,

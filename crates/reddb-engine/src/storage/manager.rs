@@ -801,6 +801,7 @@ pub struct SegmentManager {
     row_update_gate: Arc<RwLock<()>>,
     /// Collection name
     collection: String,
+    change_watches: Arc<super::change_watch::ChangeWatches>,
     /// Configuration
     config: ManagerConfig,
     /// Next segment ID counter
@@ -919,6 +920,7 @@ impl SegmentManager {
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),
+            change_watches: Default::default(),
             config,
             next_segment_id: AtomicU64::new(1),
             next_entity_id: CachePadded::new(AtomicU64::new(1)),
@@ -1570,6 +1572,7 @@ impl SegmentManager {
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
         let mut segment = GrowingSegment::new(id, &self.collection);
+        segment.set_change_watches(Arc::clone(&self.change_watches));
         if !self.config.track_checkpoint_mutations {
             segment.set_track_checkpoint_mutations(false);
         }
@@ -2627,7 +2630,7 @@ impl SegmentManager {
                 }
                 if touched {
                     if overflow {
-                        growing.mark_checkpoint_mutations_overflow();
+                        growing.mark_checkpoint_mutations_overflow(ids);
                     }
                     growing.finish_xmax_batch();
                 }
@@ -3520,6 +3523,12 @@ impl SegmentManager {
                 .count_rows_for_snapshot(snapshot, &mut scan)?;
         }
         Some(scan)
+    }
+
+    /// Collect the rows that change from now on, `max` of them at most.
+    #[doc(hidden)]
+    pub fn watch_changes(&self, max: usize) -> super::change_watch::ChangeWatch {
+        self.change_watches.watch(max)
     }
 
     /// Segment identities and mutation counters, sampled without scanning rows.
@@ -5063,6 +5072,7 @@ impl SegmentManager {
 
         let merged_id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
         let mut merged = GrowingSegment::new(merged_id, &self.collection);
+        merged.set_change_watches(Arc::clone(&self.change_watches));
         if !self.config.track_checkpoint_mutations {
             merged.set_track_checkpoint_mutations(false);
         }
