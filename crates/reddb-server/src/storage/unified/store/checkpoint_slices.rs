@@ -56,17 +56,6 @@ const PASSES_MAX: usize = 16;
 /// others were written.
 const ROUNDS_MAX: usize = 4;
 
-// Nothing builds one any more: goes with its uses before the pull request.
-#[allow(dead_code)]
-/// The part of a delta that one call writes.
-#[derive(Clone, Copy)]
-pub(super) struct DeltaSlice<'a> {
-    /// Ascending, and none of them changed since the delta was listed.
-    pub(super) rows: &'a [EntityId],
-    /// Rows of the base before this slice.
-    pub(super) base_rows: u64,
-}
-
 /// A delta as it was when its slices began.
 pub(super) struct ListedDelta {
     previous_segments: Vec<(u64, u64)>,
