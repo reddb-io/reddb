@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  turn:
-    name: Definitions beside reads
+  clippy:
+    name: Definitions Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -22,6 +22,8 @@ jobs:
           ref: d2105b0e0185c130ddaaba22e2598a4736e7f259
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -33,40 +35,6 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Three rounds
+      - name: Clippy
         if: always()
-        run: set -o pipefail; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(views_defined_twice_at_once) | test(a_waiting_definition) | test(b187_a_replaced) | test(lock_manager)' 2>&1 | grep -aE 'client [0-9]|waits of|reads in|reads of the same|PASS|FAIL|TIMEOUT|panicked|Summary' || exit 1; done
-  before:
-    name: Definitions with the old locks
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: d2105b0e0185c130ddaaba22e2598a4736e7f259
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Old locks
-        if: always()
-        run: sed -i '/&& !self.read_held_back(position, request)$/d' crates/reddb-server/src/runtime/lock_manager.rs; git diff --stat | cat; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(views_defined_twice_at_once) | test(a_waiting_definition) | test(b187_a_replaced) | test(lock_manager)' 2>&1 | grep -aE 'client [0-9]|waits of|reads in|reads of the same|PASS|FAIL|TIMEOUT|panicked|Summary'; done; true
+        run: cargo clippy --locked --all -- -D warnings
