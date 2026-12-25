@@ -2812,6 +2812,149 @@ mod tests {
         assert_trees_complete(&runtime, "keyed");
     }
 
+    /// Two values of different types can have the same raw key, and then share
+    /// their stored bytes in both forms.
+    #[test]
+    fn values_of_two_types_with_the_same_bytes_stay_apart() {
+        let pairs = [
+            ("'abcdefgh'", i64::from_le_bytes(*b"abcdefgh").to_string()),
+            ("1.5", (1.5f64.to_bits() as i64).to_string()),
+        ];
+        let outcome = |checkpoint: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = open_keyed(&directory);
+            let mut seen = Vec::new();
+            for sql in [
+                "CREATE DOCUMENT plain_docs",
+                "CREATE INDEX plain_v ON plain_docs (v) USING HASH",
+                "CREATE DOCUMENT unique_docs",
+                "CREATE UNIQUE INDEX unique_v ON unique_docs (v) USING HASH",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            let insert = |docs: &str, value: &str| {
+                let value = value.replace('\'', "\"");
+                runtime.execute_query(&format!(
+                    "INSERT INTO {docs} DOCUMENT VALUES ({{\"v\":{value}}})"
+                ))
+            };
+            for (one, other) in &pairs {
+                for value in [*one, other.as_str()] {
+                    insert("plain_docs", value).unwrap();
+                    seen.push(format!(
+                        "UNIQUE {value}: {:?}",
+                        insert("unique_docs", value)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    ));
+                    assert!(insert("unique_docs", value).is_err(), "{value} twice");
+                    if checkpoint {
+                        runtime.checkpoint().unwrap();
+                    }
+                }
+            }
+            for (one, other) in &pairs {
+                for value in [*one, other.as_str()] {
+                    let condition = format!("v = {value}");
+                    seen.push(format!(
+                        "read {value}: {}",
+                        rows_where(&runtime, "plain_docs", &condition)
+                    ));
+                }
+                let delete = format!("DELETE FROM plain_docs WHERE v = {one}");
+                seen.push(format!(
+                    "{delete}: {}",
+                    runtime.execute_query(&delete).unwrap().affected_rows
+                ));
+                for value in [*one, other.as_str()] {
+                    let left = rows_where(&runtime, "plain_docs", &format!("v = {value}"));
+                    seen.push(format!("left {value}: {left}"));
+                }
+            }
+            seen
+        };
+        for checkpoint in [false, true] {
+            let digests = with_digests_only(|| outcome(checkpoint));
+            let in_order = outcome(checkpoint);
+            println!("checkpoint={checkpoint} {in_order:#?}");
+            assert_eq!(in_order, digests);
+            for line in in_order {
+                let expected = match line.split_once(' ').unwrap().0 {
+                    "UNIQUE" => line.ends_with("Ok(())"),
+                    "read" | "DELETE" => line.ends_with(": 1"),
+                    _ if pairs.iter().any(|(one, _)| line.contains(one)) => line.ends_with(": 0"),
+                    _ => line.ends_with(": 1"),
+                };
+                assert!(expected, "checkpoint={checkpoint} {line}");
+            }
+        }
+    }
+
+    /// The same 16 bytes as a UUID, as a text and as a reference to a node,
+    /// whose raw key is its debug text.
+    #[test]
+    fn a_uuid_a_text_and_a_reference_of_the_same_16_bytes_are_found() {
+        let text = r#"NodeRef("node1")"#;
+        assert_eq!(text.len(), 16);
+        let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let uuid = [
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        ]
+        .join("-");
+        let columns = [
+            ("uid", "UUID", uuid.as_str()),
+            ("word", "TEXT", text),
+            ("node", "NODEREF", "node1"),
+        ];
+        let outcome = |checkpoint: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut runtime = open_keyed(&directory);
+            let mut seen = Vec::new();
+            runtime
+                .execute_query("CREATE TABLE same16 (n INTEGER, uid UUID, word TEXT, node NODEREF)")
+                .unwrap();
+            for (n, (column, _, value)) in columns.iter().enumerate() {
+                let index =
+                    format!("CREATE UNIQUE INDEX one_{column} ON same16 ({column}) USING HASH");
+                runtime.execute_query(&index).expect(&index);
+                let sql = format!("INSERT INTO same16 (n, {column}) VALUES ({n}, '{value}')");
+                runtime.execute_query(&sql).expect(&sql);
+                assert!(runtime.execute_query(&sql).is_err(), "{sql} twice");
+            }
+            if checkpoint {
+                runtime.checkpoint().unwrap();
+                assert_trees_complete(&runtime, "same16");
+                drop(runtime);
+                runtime = open_keyed(&directory);
+            }
+            for (n, (column, kind, value)) in columns.iter().enumerate() {
+                let condition = format!("{column} = CAST('{value}' AS {kind})");
+                let sql = format!("INSERT INTO same16 (n, {column}) VALUES (9, '{value}')");
+                assert!(runtime.execute_query(&sql).is_err(), "{sql} twice");
+                seen.push(rows_where(&runtime, "same16", &condition));
+                seen.push(rows_where(
+                    &runtime,
+                    "same16",
+                    &format!("{condition} AND n = {n}"),
+                ));
+                let delete = format!("DELETE FROM same16 WHERE {condition}");
+                let deleted = runtime.execute_query(&delete).expect(&delete);
+                seen.push(deleted.affected_rows as usize);
+                seen.push(rows_where(&runtime, "same16", "n >= 0"));
+            }
+            seen
+        };
+        for checkpoint in [false, true] {
+            let digests = with_digests_only(|| outcome(checkpoint));
+            assert_eq!(outcome(checkpoint), digests);
+            assert_eq!(digests, [1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 0]);
+        }
+    }
+
     /// Changing the form of a tree means building it again from the whole
     /// table, at the first checkpoint after an upgrade.
     #[test]
