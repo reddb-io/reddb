@@ -1372,6 +1372,80 @@ mod tests {
         cleanup(&path);
     }
 
+    fn leaf(id: u32, version: u64) -> Page {
+        let mut page = Page::new(PageType::BTreeLeaf, id);
+        page.content_mut()[..8].copy_from_slice(&version.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn a_failed_final_sync_stops_later_writes() {
+        let _override = cow_atomic_write_override(true);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pager = Pager::open(
+            directory.path().join("data.rdb"),
+            PagerConfig {
+                double_write: false,
+                ..Default::default()
+            },
+        )
+        .expect("pager");
+        let id = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(id, leaf(id, 1)).expect("write");
+        pager.sync().expect("publish");
+
+        // There is no double write here, which has a sync of its own.
+        // Only the page is dirty now, so the sync at the end is the only one.
+        pager.write_page(id, leaf(id, 2)).expect("write");
+        test_fail_pager_sync_after(0);
+        let error = pager.sync().expect_err("the injected failure is reported");
+        assert!(error.to_string().contains("injected pager"), "{error}");
+
+        // The system may have dropped the page: a sync that succeeds now would
+        // confirm a page that is not on disk.
+        assert!(pager.check_writeback_available().is_err());
+        assert!(pager.write_page(id, leaf(id, 3)).is_err());
+        assert!(pager.sync().is_err());
+    }
+
+    #[test]
+    fn a_failed_header_sync_stops_later_writes() {
+        let _override = cow_atomic_write_override(true);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pager = Pager::open(
+            directory.path().join("data.rdb"),
+            PagerConfig {
+                double_write: false,
+                ..Default::default()
+            },
+        )
+        .expect("pager");
+        let first = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(first, leaf(first, 1)).expect("write");
+        pager.sync().expect("publish");
+
+        // A new page changes the header too. Its sync comes after the page and
+        // is the only one, so it stands for both.
+        let second = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(second, leaf(second, 2)).expect("write");
+        test_fail_pager_sync_after(0);
+        let error = pager.sync().expect_err("the injected failure is reported");
+        assert!(error.to_string().contains("injected pager"), "{error}");
+
+        assert!(pager.check_writeback_available().is_err());
+        assert!(pager.write_page(second, leaf(second, 3)).is_err());
+        assert!(pager.sync().is_err());
+    }
+
     #[test]
     fn double_write_false_on_cow_recovers_from_in_file_dwb_zone() {
         let _override = cow_atomic_write_override(true);
