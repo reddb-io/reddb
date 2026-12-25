@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 9120564da92f63f7ca693d94ec5192b1fec7ffb6
+          ref: 78fa5f5040e8ec336b78730fccaa636d8a058a88
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,7 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test columnar_sql -E 'kind(test) + test(/timeseries|time_block|hypertable|chunk_list|columnar|aggregate|projection|checkpoint/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  --test cluster_queue_subscribe_e2e --test cold_control_events --test control_events_config --test control_events_policy --test control_events_user --test event_filters --test pg_wire_tls_smoke --test primitive_wire_compat --test queue_ack_nack_wire_compat_transport --test queue_delayed_messages --test queue_extend_lease --test queue_extend_other_leases --test queue_failed_delivery_crash --test queue_parser --test queue_parser_snapshots --test queue_policy_descriptor --test queue_read_wait_cap_and_txn --test queue_read_wait_grpc_smoke --test queue_read_wait_http_smoke --test queue_read_wait_pg_wire_smoke --test queue_read_wait_redwire_smoke --test queue_read_wait_runtime --test queue_read_wait_telemetry --test queue_retry_policy --test queue_shaped_claim_lifecycle --test queue_transaction_recovery --test row_policy_messages --test transactional_replication -E 'kind(test) + test(/queue|event|insert_admission|mvcc|transaction|replica|cdc|row_publication|commit|pg_wire|postgres|::pg/)'
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
