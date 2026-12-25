@@ -1584,9 +1584,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         &self,
         keys: std::ops::RangeInclusive<i64>,
     ) -> Result<Option<HashCandidates>, HashIndexError> {
-        let Some(key_count) =
-            crate::storage::unified::hash_index::bounded_integer_range_size(&keys)
-        else {
+        let Some(key_count) = crate::storage::unified::hash_index::integer_range_size(&keys) else {
             return Ok(None);
         };
         let inner = self
@@ -2684,6 +2682,16 @@ mod tests {
             100
         );
         assert!(visits.load(Ordering::Relaxed) > 0, "broad range scans");
+        visits.store(0, Ordering::Relaxed);
+        assert_eq!(
+            affected("DELETE FROM range_rows WHERE id BETWEEN -104 AND -100"),
+            3
+        );
+        assert_eq!(visits.load(Ordering::Relaxed), 0, "DELETE uses postings");
+        assert_eq!(
+            affected("DELETE FROM range_rows WHERE id BETWEEN -104 AND -100"),
+            0
+        );
         runtime
             .execute_query("ALTER TABLE range_rows ADD COLUMN note TEXT")
             .expect("schema-on-read ALTER");
@@ -2696,6 +2704,90 @@ mod tests {
             visits.load(Ordering::Relaxed) > 0,
             "revised contracts use the scan"
         );
+    }
+
+    /// The length of a range that is found over its keys follows the size of
+    /// the table, for an UPDATE and for a DELETE.
+    #[test]
+    fn a_range_is_found_over_its_keys_when_the_table_is_much_larger() {
+        use crate::runtime::index_store::MutationTestPhase;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().expect("range fixture");
+        let options = RedDBOptions::persistent(directory.path().join("long.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query("CREATE TABLE long_rows (id INTEGER PRIMARY KEY, n INTEGER)")
+            .expect("table");
+        for start in (0..16_000).step_by(1_000) {
+            let rows = (start..start + 1_000)
+                .map(|id| format!("({id},0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            seed.execute_query(&format!("INSERT INTO long_rows (id, n) VALUES {rows}"))
+                .expect("rows");
+        }
+        seed.flush().expect("checkpoint");
+        drop(seed);
+
+        let runtime = RedDBRuntime::with_options(options).expect("cold runtime");
+        let visits = Arc::new(AtomicUsize::new(0));
+        let scanned = Arc::clone(&visits);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "long_rows"
+                    && matches!(phase, MutationTestPhase::DmlTargetScanCandidate)
+                {
+                    scanned.fetch_add(1, Ordering::Relaxed);
+                }
+            })));
+        // Affected rows, and whether the statement walked the table.
+        let run = |sql: &str| {
+            visits.store(0, Ordering::Relaxed);
+            let rows = runtime.execute_query(sql).expect(sql).affected_rows;
+            (rows, visits.load(Ordering::Relaxed) > 0)
+        };
+        assert_eq!(
+            run("UPDATE long_rows SET n = n + 1 WHERE id >= 1000 AND id < 1400"),
+            (400, false)
+        );
+        // Too many keys for a table of this size.
+        assert_eq!(
+            run("UPDATE long_rows SET n = n + 1 WHERE id >= 1000 AND id < 2000"),
+            (1_000, true)
+        );
+        // Rows that were changed twice, together with rows changed once.
+        assert_eq!(
+            run("DELETE FROM long_rows WHERE id BETWEEN 1300 AND 1699"),
+            (400, false)
+        );
+        // Half of these keys have no row any more.
+        assert_eq!(
+            run("DELETE FROM long_rows WHERE id BETWEEN 1100 AND 1499"),
+            (200, false)
+        );
+        let left = runtime
+            .execute_query("SELECT id, n FROM long_rows ORDER BY id")
+            .expect("rows that are left")
+            .result
+            .records
+            .iter()
+            .map(|record| match (record.get("id"), record.get("n")) {
+                (Some(Value::Integer(id)), Some(Value::Integer(n))) => (*id, *n),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let expected = (0..16_000)
+            .filter(|id| !(1_100..1_700).contains(id))
+            .map(|id| match id {
+                1_000..1_100 => (id, 2),
+                1_700..2_000 => (id, 1),
+                _ => (id, 0),
+            })
+            .collect::<Vec<_>>();
+        assert!(left == expected, "{} rows are left", left.len());
     }
 
     /// `IN` in an UPDATE or DELETE finds its rows through a HASH index on disk,
