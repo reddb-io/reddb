@@ -791,6 +791,8 @@ impl VolumeDeltaCoordinator {
             state.staging_first_pubs.len(),
             std::sync::atomic::Ordering::Release,
         );
+        // See `may_be_copied`.
+        self.changed.notify_all();
         staging_id
     }
 
@@ -1035,7 +1037,17 @@ impl VolumeDeltaCoordinator {
     }
 
     fn is_copied(&self, collection: &str) -> bool {
-        self.state.lock().copied.contains(collection)
+        Self::may_be_copied(&self.state.lock(), collection)
+    }
+
+    /// Whether the checkpoint on its way copies the collection. Beside a copy
+    /// of any other one it does that too, once there is no room for more
+    /// changes: it looks again before it holds the writers. Nobody waits for
+    /// room then: with 16 collections of 380,000 rows, 15 of them were copied
+    /// for 28 seconds, and soon every connection waited for the last one.
+    fn may_be_copied(state: &VolumeDeltaTracker, collection: &str) -> bool {
+        state.copied.contains(collection)
+            || (state.in_flight.contains(collection) && !state.staging_first_pubs.is_empty())
     }
 
     pub(super) fn note_entry_bytes(&self, collection: &str, entry_bytes: Option<usize>) {
@@ -1341,14 +1353,17 @@ impl VolumeDeltaCoordinator {
     /// Briefly pace foreground writers when an off-lock volume delta is in
     /// flight and pending rows approach `CHECKPOINT_MUTATIONS_MAX`.
     pub(crate) fn wait_while_in_flight(&self, collection: &str, max_wait: std::time::Duration) {
+        let waits = |state: &VolumeDeltaTracker| {
+            state.in_flight.contains(collection) && !Self::may_be_copied(state, collection)
+        };
         let mut state = self.state.lock();
-        if !state.in_flight.contains(collection) {
+        if !waits(&state) {
             return;
         }
         state.telemetry.handoff_headroom_waits += 1;
         let started = std::time::Instant::now();
         let deadline = started + max_wait;
-        while state.in_flight.contains(collection) {
+        while waits(&state) {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
@@ -4468,6 +4483,48 @@ mod tests {
         assert!(pace.turn(1, now).is_zero());
         // It ends by itself.
         assert!(new().turn(1, now + PACE_KEPT).is_zero());
+    }
+
+    /// A checkpoint copies some collections before it writes the changes of
+    /// another. Statements on that one waited until all of it was done.
+    #[test]
+    fn nobody_waits_for_room_beside_a_copy() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("beside.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(64 * 1024 * 1024),
+        )
+        .unwrap();
+        rt.stop_background_tasks_for_test();
+        for name in ["saved", "copied"] {
+            rt.execute_query(&format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY)"))
+                .unwrap();
+        }
+        let store = rt.db().store();
+        let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
+        let _checkpoint = store.claim_volume_delta_handoff_for_test("saved").unwrap();
+        let (before, started) = (waits(), Instant::now());
+        // Alone it is waited for.
+        store.wait_for_in_flight_volume_delta("saved", Duration::from_millis(20));
+        assert_eq!(waits(), before + 1);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        let manager = store.get_collection("copied").unwrap();
+        std::thread::scope(|scope| {
+            let statement = scope.spawn(|| {
+                store.wait_for_in_flight_volume_delta("saved", Duration::from_secs(120));
+            });
+            while waits() < before + 2 {
+                std::thread::yield_now();
+            }
+            let _copy = store.claim_staging_first_publication("copied", &manager);
+            statement.join().unwrap();
+            // Nor does one that comes later.
+            store.wait_for_in_flight_volume_delta("saved", Duration::from_secs(120));
+            assert_eq!(waits(), before + 2);
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     /// Reclaim is told its share from the bound while the bound allows it: one
