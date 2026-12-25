@@ -63,11 +63,11 @@ struct TreePostingBucket<'a> {
     sorted: bool,
 }
 
-#[derive(Default)]
 pub(super) struct PostingPlan<'a> {
     buckets: Vec<TreePostingBucket<'a>>,
     change_count: usize,
     payload_bytes: usize,
+    limits: super::checkpoint_delta::PostingLimits,
 }
 
 #[derive(Default)]
@@ -105,6 +105,26 @@ fn is_strictly_past_tree_tail<T>(
 }
 
 impl<'a> PostingPlan<'a> {
+    pub(super) fn new(limits: super::checkpoint_delta::PostingLimits) -> Self {
+        Self {
+            buckets: Vec::new(),
+            change_count: 0,
+            payload_bytes: 0,
+            limits,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.change_count
+            .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
+            .saturating_add(self.payload_bytes)
+    }
+
+    /// What one entry of this plan takes, on average.
+    pub(super) fn entry_bytes(&self) -> Option<usize> {
+        self.retained_bytes().checked_div(self.change_count)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.change_count == 0
     }
@@ -139,25 +159,21 @@ impl<'a> PostingPlan<'a> {
         if before == after {
             return Ok(true);
         }
-        if self.change_count >= super::checkpoint_delta::POSTING_CHANGES_MAX {
+        if self.change_count >= self.limits.entries {
             return Ok(super::checkpoint_delta::refused(
-                "more than 131072 index entries changed",
+                "more index entries changed than a delta takes",
             ));
         }
         self.payload_bytes = self
             .payload_bytes
             .saturating_add(before.as_ref().map_or(0, Vec::capacity))
             .saturating_add(after.as_ref().map_or(0, Vec::capacity));
-        let next_changes = self.change_count + 1;
-        let retained = next_changes
-            .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
-            .saturating_add(self.payload_bytes);
-        if retained > 16 * 1024 * 1024 {
+        self.change_count += 1;
+        if self.retained_bytes() > self.limits.bytes {
             return Ok(super::checkpoint_delta::refused(
-                "the changed index entries exceed 16 MiB",
+                "the changed index entries take more memory than a delta may",
             ));
         }
-        self.change_count = next_changes;
         let bucket = self.bucket_mut(tree);
         if let Some(key) = before {
             bucket.removed.push(key);
@@ -1353,18 +1369,17 @@ impl UnifiedStore {
                             .collect();
                         // Bound projection work separately from retained memory. Visibility
                         // and equality keys are usually much shorter than the codec maximum.
+                        let limits = self.posting_limits();
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
                         let max_changes =
                             crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-                        if ids.len() > max_changes
-                            || posting_count > super::checkpoint_delta::POSTING_CHANGES_MAX
-                        {
+                        if ids.len() > max_changes || posting_count > limits.entries {
                             return super::checkpoint_delta::declined(
                                 "too many changed rows or index entries for a delta",
                             );
                         }
                         let mut data_deletes = Vec::new();
-                        let mut postings = PostingPlan::default();
+                        let mut postings = PostingPlan::new(limits);
                         // `ids` ascend, and so do their keys: one leaf answers
                         // for the rows that follow it. Any append-only insert
                         // strictly above `base_max_id` has no published predecessor.
@@ -1596,6 +1611,8 @@ impl UnifiedStore {
                                         | PublishedImage::Row => secondary_after[idx_pos].take(),
                                     };
                                     if !postings.add(&index.tree, before, after)? {
+                                        self.volume_deltas
+                                            .note_entry_bytes(collection, postings.entry_bytes());
                                         return super::checkpoint_delta::declined(
                                             "an index refused the change",
                                         );
@@ -1609,6 +1626,9 @@ impl UnifiedStore {
                                 "an index entry does not match its row",
                             );
                         }
+                        // The entries merged below were not measured.
+                        self.volume_deltas
+                            .note_entry_bytes(collection, postings.entry_bytes());
                         if let Some((mut pre_postings, superseded)) = preverified_postings {
                             let mut slots = pre_postings.drain(..);
                             if let Some(key_slot) = slots.next() {
