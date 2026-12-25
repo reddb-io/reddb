@@ -3156,7 +3156,7 @@ impl SegmentManager {
             // This row was already included in persisted backing cardinality,
             // so adopting it directly without incrementing `total_entities_atomic`
             // preserves exact count parity with `materialize_backing_entity` + `update`.
-            segment.adopt_dirty_entity(entity, known_backed_metadata);
+            segment.adopt_changed_row(entity, known_backed_metadata);
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
             Ok(())
         })?;

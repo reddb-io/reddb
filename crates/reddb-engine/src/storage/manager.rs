@@ -2616,7 +2616,7 @@ impl SegmentManager {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
-                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let overflow = ids.len() > super::segment::CHECKPOINT_ROWS_PLANNED;
                 let mut touched = false;
                 for &id in ids {
                     if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {
@@ -3522,6 +3522,17 @@ impl SegmentManager {
         Some(scan)
     }
 
+    /// For tests: the next checkpoint finds the journal too short, as after
+    /// more changes than `CHECKPOINT_MUTATIONS_MAX`.
+    #[doc(hidden)]
+    pub fn forget_checkpoint_mutations(&self) {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        for segment in growing.iter().chain(sealed.iter()) {
+            segment.write().forget_checkpoint_mutations();
+        }
+    }
+
     /// Segment identities and mutation counters, sampled without scanning rows.
     #[doc(hidden)]
     pub fn checkpoint_revisions(&self) -> Vec<(u64, u64)> {
@@ -3535,6 +3546,25 @@ impl SegmentManager {
                 (segment.id(), segment.checkpoint_revision())
             })
             .collect()
+    }
+
+    /// Whether an `UPDATE` or a `DELETE` touched the table after the revisions
+    /// `before`. A table that only got new rows answers no.
+    #[doc(hidden)]
+    pub fn rows_changed_since(&self, before: &[(u64, u64)]) -> bool {
+        // Rows of the base that were removed are in no segment.
+        if self.backing_removed_count() > 0 {
+            return true;
+        }
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        growing.iter().chain(sealed.iter()).any(|segment| {
+            let segment = segment.read();
+            let revision = before
+                .iter()
+                .find_map(|&(id, revision)| (id == segment.id()).then_some(revision));
+            segment.rows_changed_since(revision.unwrap_or(0))
+        })
     }
 
     /// Conservative foreground pacing estimate, with no row scans. An ID in

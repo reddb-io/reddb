@@ -36,7 +36,7 @@ const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
 /// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
 /// of discarding the staged tree and forcing a full synchronous rebuild.
 const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
 /// collection so sustained write overload hands off or aborts promptly.
 /// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
@@ -2631,7 +2631,7 @@ mod tests {
         run_with_server_stack(|| {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("multi.rdb");
-            let rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
+            let rows = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED as i64 + 512;
 
             {
                 let rt = open_disk_runtime(&path);
@@ -2646,6 +2646,10 @@ mod tests {
                 }
 
                 let store = rt.db().store();
+                for tbl in ["multi_a", "multi_b"] {
+                    let manager = store.get_collection(tbl).expect("table");
+                    manager.forget_checkpoint_mutations();
+                }
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
                     .expect("prepare multi")
@@ -2936,7 +2940,7 @@ mod tests {
 
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("mvcc_staged.rdb");
-            let base_rows = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 512;
+            let base_rows = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED as i64 + 512;
 
             {
                 let rt = open_disk_runtime(&path);
@@ -2973,6 +2977,8 @@ mod tests {
 
                 // Stage off-lock while both Conn 1 and Conn 2 are uncommitted.
                 let store = rt.db().store();
+                let manager = store.get_collection("mvcc_t").expect("table");
+                manager.forget_checkpoint_mutations();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
                     .expect("stage")
@@ -3267,7 +3273,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("m14_stage1_overflow.rdb");
             let initial_rows = 33_000i64;
-            let burst_rows = 17_000i64; // > CHECKPOINT_MUTATIONS_MAX (16,384) in a single interval!
+            let burst_rows = 17_000i64;
 
             {
                 let rt = open_disk_runtime(&path);
@@ -3285,6 +3291,9 @@ mod tests {
                             "overflow_tbl",
                             initial_rows..initial_rows + burst_rows,
                         );
+                        // As if they were more than the journal holds.
+                        let manager = rt_hook.db().store().get_collection(collection);
+                        manager.expect("table").forget_checkpoint_mutations();
                     }
                 });
 
@@ -3295,7 +3304,7 @@ mod tests {
                 drop(hook);
                 assert!(
                     prepared.is_none(),
-                    "single 17,000-ID interval must fail closed instead of publishing partial tree"
+                    "an interval longer than the journal must fail closed instead of publishing partial tree"
                 );
                 let tel = store.paced_primary_telemetry();
                 assert!(
