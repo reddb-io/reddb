@@ -538,7 +538,7 @@ fn preceding_offset_value<H: WindowHost>(
 }
 
 fn sum_over_frame(src: &[Value], indices: &[usize]) -> Value {
-    let mut i_sum: i64 = 0;
+    let mut i_sum: i128 = 0;
     let mut f_sum: f64 = 0.0;
     let mut any_float = false;
     let mut any_nonnull = false;
@@ -547,12 +547,12 @@ fn sum_over_frame(src: &[Value], indices: &[usize]) -> Value {
             Value::Null => {}
             Value::Integer(v) | Value::BigInt(v) => {
                 any_nonnull = true;
-                i_sum = i_sum.saturating_add(*v);
+                i_sum += i128::from(*v);
                 f_sum += *v as f64;
             }
             Value::UnsignedInteger(v) => {
                 any_nonnull = true;
-                i_sum = i_sum.saturating_add(*v as i64);
+                i_sum += i128::from(*v);
                 f_sum += *v as f64;
             }
             Value::Float(v) => {
@@ -565,10 +565,8 @@ fn sum_over_frame(src: &[Value], indices: &[usize]) -> Value {
     }
     if !any_nonnull {
         Value::Null
-    } else if any_float {
-        Value::Float(f_sum)
     } else {
-        Value::Integer(i_sum)
+        super::aggregation::exact_sum_to_value(f_sum, i_sum, any_float)
     }
 }
 

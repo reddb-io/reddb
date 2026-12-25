@@ -168,26 +168,11 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 _ => Some(Value::Null),
             }
         }
-        "ROUND" => {
-            let val = resolve_scalar_arg(args, 0, source)?;
-            match val {
-                Value::Float(f) => Some(Value::Float(f.round())),
-                other => Some(other),
-            }
-        }
-        "FLOOR" => {
-            let val = resolve_scalar_arg(args, 0, source)?;
-            match val {
-                Value::Float(f) => Some(Value::Float(f.floor())),
-                other => Some(other),
-            }
-        }
-        "CEIL" => {
-            let val = resolve_scalar_arg(args, 0, source)?;
-            match val {
-                Value::Float(f) => Some(Value::Float(f.ceil())),
-                other => Some(other),
-            }
+        "ROUND" | "FLOOR" | "CEIL" => {
+            let values = (0..args.len())
+                .map(|index| resolve_scalar_arg(args, index, source))
+                .collect::<Option<Vec<_>>>()?;
+            super::value_functions::round_value(func_name, &values)
         }
         "COALESCE" => {
             for (i, _) in args.iter().enumerate() {

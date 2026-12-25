@@ -13,6 +13,14 @@ use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
+#[cfg(test)]
+thread_local! {
+    /// Called once when an update of this thread is committed and the indexes
+    /// don't know its new version yet. Unlike a hook of the index store, it
+    /// leaves the fast way of other statements on.
+    pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
@@ -105,6 +113,7 @@ impl RedDBRuntime {
         });
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
+        let stored = super::record_search::StoredRows::of(&self.db(), collection);
 
         // For maintenance, the SQL predicate only selects candidate IDs.
         // The locked row must still pass its TTL or retention deadline check.
@@ -177,7 +186,7 @@ impl RedDBRuntime {
                         return false;
                     }
                     if let Some(compiled) = compiled_delete_filter.as_ref() {
-                        match compiled.try_evaluate(entity) {
+                        match compiled.try_evaluate(&stored.read(entity)) {
                             Ok(super::query_exec::CompiledEntityFilterDecision::Match) => {
                                 matched_ids.push(entity.id);
                             }
@@ -285,7 +294,7 @@ impl RedDBRuntime {
                 };
                 let filter_matched = if let Some(ref compiled) = compiled_delete_filter {
                     compiled
-                        .try_evaluate(&entity)?
+                        .try_evaluate(&stored.read(&entity))?
                         .try_resolve_with_fallback(|| {
                             self.delete_candidate_matches_filter(collection, &entity, filter)
                         })?
@@ -343,7 +352,9 @@ impl RedDBRuntime {
                     )?;
                     physical_returning.insert(
                         id,
-                        super::record_search::runtime_any_record_from_entity_ref(&entity),
+                        super::record_search::runtime_any_record_from_entity_ref(
+                            &stored.read(&entity),
+                        ),
                     );
                 }
                 physical_delete_ids.push(id);
@@ -385,11 +396,9 @@ impl RedDBRuntime {
                 }
             };
             if capture_returning {
-                returned.extend(
-                    entities
-                        .iter()
-                        .filter_map(super::record_search::runtime_any_record_from_entity_ref),
-                );
+                returned.extend(entities.iter().filter_map(|entity| {
+                    super::record_search::runtime_any_record_from_entity_ref(&stored.read(entity))
+                }));
             }
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
@@ -590,6 +599,10 @@ impl RedDBRuntime {
                 super::index_store::MutationTestPhase::StoragePublished,
             );
         }
+        #[cfg(test)]
+        if let Some(pause) = UPDATE_COMMITTED.take() {
+            pause();
+        }
         Ok(())
     }
 
@@ -618,6 +631,11 @@ impl RedDBRuntime {
         {
             return Ok(false);
         }
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &self.db(),
+            &item.collection,
+            [&item.entity],
+        );
         let runtime = self.clone();
         let commit = Arc::clone(update);
         let publication = VersionedRowPublication {

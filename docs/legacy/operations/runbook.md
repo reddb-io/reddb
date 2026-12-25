@@ -227,32 +227,24 @@ the replica. With a login, start every server with `--vault --require-auth` and
 
    ```bash
    RED_REPLICATION_TERM=2 \
-   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
    RED_LEASE_REQUIRED=true \
    RED_LEASE_HOLDER_ID=promoter-runbook \
    red server --role primary --path /data/reddb.rdb
    ```
 
    Keep the same backend, remote key and lease prefix, and your other usual options.
-   `REDDB_GRPC_MAX_MESSAGE_BYTES` is for step 7: without it, a server with an empty
-   folder can't start when there are about 10 MB of rows or more. See
-   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
 7. **Start every other server with an empty folder and the new term.** This means
    the old primary and all other replicas. Stop the server, move its old folder
    away, and start it without `RED_LEASE_REQUIRED`. Keep your other options, such as
    the bind addresses.
 
-   **Start one server at a time, and only with up to 700 MB of rows.** For each one, the
-   new primary needs free memory of about 11 times the size of the rows. See
+   Use v1.62.27 or later on every server. With an older version, only a small database can
+   be copied. See
    [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-
-   **With more than 700 MB of rows,** the promoted server runs alone until this is fixed.
-   We have no tested way to add a replica.
 
    ```bash
    RED_REPLICATION_TERM=2 \
-   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
    red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
    ```
 

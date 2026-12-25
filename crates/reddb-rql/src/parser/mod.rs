@@ -147,6 +147,13 @@ pub struct Parser<'a> {
     /// Joins and set operations on the way to the current token, against
     /// [`MAX_CHAINED_JOINS`].
     pub(crate) chained_joins: usize,
+    /// Parameters of the vector search that is being read.
+    pub(crate) vector_params: VectorParameters,
+    /// Filled only by the binding parser. Ordinary callers never receive
+    /// a vector with missing values.
+    vector_bindings: Option<Vec<VectorParameters>>,
+    /// Values read so far in the filter of that search.
+    pub(crate) vector_filter_values: usize,
     /// Tracks placeholder style used so far in this statement.
     /// Mixing `$N` and `?` in one statement is a parse error
     /// (PRD #351 / issue #354).
@@ -212,6 +219,9 @@ impl<'a> Parser<'a> {
             current,
             depth: DepthCounter::new(limits.max_depth),
             chained_joins: 0,
+            vector_params: VectorParameters::default(),
+            vector_bindings: None,
+            vector_filter_values: 0,
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
             tokens_consumed: 0,
@@ -659,6 +669,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The parameter at this place, or `None` when a value follows.
+    pub(crate) fn optional_param_slot(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<usize>, ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            self.parse_param_slot(field).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Parse a question-style positional placeholder. Bare `?` slots are
     /// assigned left-to-right. Immediate `?N` slots use the explicit
     /// 1-based index, matching `$N` without changing the placeholder
@@ -844,6 +866,61 @@ pub fn parse_event_filter(text: &str) -> Result<Filter, ParseError> {
         "unexpected text after the condition",
         parser.position(),
     ))
+}
+
+/// The parameters (`$1`, `?`) of a vector search, as zero-based indices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VectorParameters {
+    /// `SIMILAR TO $1`
+    pub vector: Option<usize>,
+    /// `LIMIT $1` or `K = $1`
+    pub limit: Option<usize>,
+    /// `THRESHOLD $1`
+    pub threshold: Option<usize>,
+    /// `WHERE field = $1`: the position of the value among the values of the
+    /// filter, counted from the left, and its parameter.
+    pub filter: Vec<(usize, usize)>,
+}
+
+impl VectorParameters {
+    /// Every parameter that is used.
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        [self.vector, self.limit, self.threshold]
+            .into_iter()
+            .flatten()
+            .chain(self.filter.iter().map(|(_, index)| *index))
+    }
+}
+
+/// Parameter slots for vector searches, in the order the parser finishes
+/// them (inner queries first). Keep these with the unbound plan, never with
+/// the public, executable VectorQuery.
+#[derive(Debug, Clone, Default)]
+pub struct VectorBindings(Option<std::sync::Arc<[VectorParameters]>>);
+
+impl VectorBindings {
+    pub fn searches(&self) -> &[VectorParameters] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.searches().iter().flat_map(VectorParameters::indices)
+    }
+}
+
+/// Parse a template for the parameter binder. The ordinary parse entry point
+/// rejects unbound vector operands instead of returning a partial search.
+pub fn parse_for_binding(input: &str) -> Result<(QueryWithCte, VectorBindings), ParseError> {
+    let mut parser = Parser::new(input)?;
+    parser.vector_bindings = Some(Vec::new());
+    let query = parser.parse_with_cte()?;
+    let searches = parser.vector_bindings.take().unwrap_or_default();
+    let bindings = if searches.iter().any(|s| s.indices().next().is_some()) {
+        VectorBindings(Some(searches.into()))
+    } else {
+        VectorBindings::default()
+    };
+    Ok((query, bindings))
 }
 
 /// Parse for the PostgreSQL temporary relation namespace. Preserve quoted
