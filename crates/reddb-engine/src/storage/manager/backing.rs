@@ -1231,9 +1231,7 @@ impl SegmentManager {
             return None;
         }
         // Another handle can stay for long.
-        if Arc::get_mut(&mut backing.source).is_none() {
-            return None;
-        }
+        Arc::get_mut(&mut backing.source)?;
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
         if let Some((root_page, total_entities)) = published {

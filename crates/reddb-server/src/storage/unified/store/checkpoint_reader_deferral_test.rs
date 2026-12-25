@@ -145,8 +145,32 @@ impl HeldScan {
         Self { release, thread }
     }
 
-    /// A scan that stops on the first row it visits, resident or not, holding
-    /// the collection's base lock (and, on a resident row, a segment lock).
+    /// A reader that holds the base's lock itself, which a scan does only while
+    /// it begins. Installing a copy waits for it.
+    fn start_locked(runtime: &RedDBRuntime, table: &str) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("read table");
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            manager
+                .try_with_pinned_backing(|_| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .expect("reader")
+                .expect("the table must have a base");
+        });
+        entered_rx.recv().expect("the reader began");
+        Self { release, thread }
+    }
+
+    /// A scan that stops on the first row it visits, resident or not, pinning
+    /// the collection's base (and, on a resident row, holding a segment lock).
     fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime
             .db()
@@ -1517,7 +1541,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     });
     // `late` has no base yet; a scan of it keeps its first base from being
     // installed. A reader of `copied` arrives once the copy is made, before
-    // its base is locked for installation.
+    // its base is locked for installation: the copy is installed beside it.
     // Held until the checkpoint returns: one that ended during the wait for
     // the scans of `ratings` and `side` let the first base be installed.
     let late_scan =
@@ -1526,7 +1550,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         let reader = runtime.clone();
         set_checkpoint_hook(move || {
             // Every row of `copied` changed and is resident: the scan stops
-            // on the first one, holding the base's lock all the same.
+            // on the first one and keeps the old base for itself.
             HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon();
         });
     }
@@ -1534,7 +1558,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     if let Some(scan) = late_scan {
         scan.release();
     }
-    expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
+    expect_deferred(deferred, &["ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
 
     // More changes, then an operator's checkpoint while both scans still run.
@@ -2546,7 +2570,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        // Leave unchanged rows on disk for HeldScan to pin.
+        // Leave unchanged rows on disk for the reader to hold.
         load(&runtime, table, 0, CHANGED * 2);
     }
     runtime.checkpoint().expect("baseline checkpoint");
@@ -2573,7 +2597,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     }
     let scans: Vec<HeldScan> = tables
         .iter()
-        .map(|table| HeldScan::start_on(&runtime, table, None))
+        .map(|table| HeldScan::start_locked(&runtime, table))
         .collect();
     // Three checkpoints that leave the WAL uncut make the next one due. They
     // wait half a second in all for readers; the rest of their time is the
