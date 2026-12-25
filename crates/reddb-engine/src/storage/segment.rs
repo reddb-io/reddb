@@ -492,8 +492,14 @@ impl FlatRowHeader {
     }
 }
 
+/// Changed rows a checkpoint by volume is planned for. It starts at half of
+/// them, and writers wait for it shortly before they are reached.
+pub const CHECKPOINT_ROWS_PLANNED: usize = 16_384;
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
-pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
+/// Statements that were already running when writers began to wait still add
+/// their rows. Without room for them the next checkpoint does not know what
+/// changed and copies the whole table with every index.
+pub const CHECKPOINT_MUTATIONS_MAX: usize = 8 * CHECKPOINT_ROWS_PLANNED;
 
 #[cfg(test)]
 thread_local! {
@@ -1138,10 +1144,14 @@ impl GrowingSegment {
         }
         self.checkpoint_latest_mutations
             .insert(id, self.checkpoint_revision);
-        if self.checkpoint_mutations.len() >= 2 * CHECKPOINT_MUTATIONS_MAX - 1 {
+        let distinct = self
+            .checkpoint_latest_mutations
+            .len()
+            .max(CHECKPOINT_ROWS_PLANNED);
+        if self.checkpoint_mutations.len() >= 2 * distinct - 1 {
             // Stale duplicate entries do not spend the distinct-ID budget.
-            // Compact before reaching `2 * CHECKPOINT_MUTATIONS_MAX` so the
-            // ring buffer never doubles past `2 * CHECKPOINT_MUTATIONS_MAX`.
+            // Compact at twice the distinct IDs, so that a few rows changed
+            // again and again do not fill the whole journal.
             self.checkpoint_mutations.retain(|(revision, previous)| {
                 self.checkpoint_latest_mutations.get(previous) == Some(revision)
             });
@@ -3612,6 +3622,7 @@ impl GrowingSegment {
         }
     }
 
+    /// Drops the journal, as more changes than it holds do.
     pub(crate) fn forget_checkpoint_mutations(&mut self) {
         self.checkpoint_mutations = std::collections::VecDeque::new();
         self.checkpoint_latest_mutations = HashMap::new();

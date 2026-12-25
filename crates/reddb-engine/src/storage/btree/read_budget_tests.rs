@@ -585,6 +585,104 @@ fn sorted_changes_leave_what_single_key_operations_leave() {
     }
 }
 
+/// Moving the entries of a leaf together leaves what building it anew leaves:
+/// the same entries, each shared name once, and all other bytes free.
+#[test]
+fn a_compacted_leaf_is_like_one_built_anew() {
+    for seed in 1..=40_u64 {
+        let mut rng = Rng(seed * 0x9e37_79b9);
+        let mut page = Page::new(PageType::BTreeLeaf, 7);
+        clear_leaf_cells(&mut page);
+        for round in 0..6 {
+            loop {
+                let ordinal = rng.below(1_000_000);
+                let key = mixed_key(&mut rng, ordinal, 3);
+                let mut value = Vec::new();
+                match rng.below(4) {
+                    0 => {}
+                    1 => value.extend_from_slice(&noise(rng.below(90) as usize)),
+                    schema => {
+                        // A record that shares the names of its columns.
+                        let names =
+                            [b"id,name,city".as_slice(), b"code,total"][schema as usize - 2];
+                        value.extend_from_slice(b"\0RER2");
+                        value.push(names.len() as u8);
+                        value.extend_from_slice(names);
+                        value.extend_from_slice(&noise(20 + rng.below(60) as usize));
+                    }
+                }
+                if !can_insert_leaf(&page, &key, &value) {
+                    break;
+                }
+                insert_into_leaf(&mut page, &key, &value).expect("insert");
+            }
+            // In the last round nothing with shared names stays.
+            for index in (0..usize::from(page.cell_count())).rev() {
+                let (_, stored) = read_leaf_cell_borrowed(&page, index).expect("cell");
+                if rng.below(3) == 0 || (round == 5 && reference_dictionary::shared(stored)) {
+                    delete_from_leaf(&mut page, index).expect("delete");
+                }
+            }
+            let expected = read_leaf_entries(&page).expect("entries");
+            let mut anew = Page::new(PageType::BTreeLeaf, 7);
+            write_leaf_entries(&mut anew, &expected).expect("build");
+            compact_leaf(&mut page).expect("compact");
+            assert!(
+                read_leaf_entries(&page).expect("entries") == expected,
+                "seed {seed} round {round}"
+            );
+            assert_eq!(leaf_free_bytes(&page), leaf_free_bytes(&anew));
+            assert_eq!(page.right_child() == 0, anew.right_child() == 0);
+            assert!(reference_dictionary::live_bound(&page) <= PAGE_SIZE - leaf_free_bytes(&page));
+        }
+    }
+}
+
+/// An index whose entries came in order has leaves full to the brim. Every
+/// entry that moved in such a leaf had all others copied out and in again,
+/// each in two buffers of its own: most of the time of a checkpoint.
+#[test]
+fn moved_entries_do_not_take_a_full_leaf_apart() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let rows: Vec<_> = (0..20_000_u64)
+        .map(|key| ((key * 4).to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    tree.bulk_insert_sorted(&rows).expect("seed");
+    let old: Vec<_> = (0..20_000_u64)
+        .step_by(5)
+        .map(|key| (key * 4).to_be_bytes())
+        .collect();
+    let removed: Vec<&[u8]> = old.iter().map(|key| key.as_slice()).collect();
+    let added: Vec<_> = (0..20_000_u64)
+        .step_by(5)
+        .map(|key| ((key * 4 + 1).to_be_bytes().to_vec(), Vec::new()))
+        .collect();
+    let leaves = pages.pages.lock().expect("pages").len();
+    let before = LEAVES_TAKEN_APART.with(|count| count.get());
+    let compacted_before = LEAVES_COMPACTED.with(|count| count.get());
+    assert!(tree.change_sorted(&removed, &added).expect("move"));
+    // What leaves a page goes before what joins it, so once is enough.
+    let compacted = LEAVES_COMPACTED.with(|count| count.get()) - compacted_before;
+    assert!(
+        (1..=leaves).contains(&compacted),
+        "{compacted} for {} moved entries in {leaves} leaves",
+        added.len()
+    );
+    let taken_apart = LEAVES_TAKEN_APART.with(|count| count.get()) - before;
+    // A leaf may be split once. It used to be once for each entry.
+    assert!(
+        taken_apart <= leaves,
+        "{taken_apart} for {} moved entries in {leaves} leaves",
+        added.len()
+    );
+    assert!(pages.pages.lock().expect("pages").len() <= leaves + taken_apart);
+    let expected: Vec<u64> = (0..20_000)
+        .map(|key| key * 4 + u64::from(key % 5 == 0))
+        .collect();
+    assert_eq!(ordered_keys(&tree), expected);
+}
+
 /// Changing an indexed value removes one entry and adds another. The removed
 /// ones left dead bytes that only a split collected, so an index grew with
 /// the number of changes and not with its entries.

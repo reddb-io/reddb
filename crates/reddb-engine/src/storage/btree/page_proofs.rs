@@ -739,6 +739,81 @@ impl<P: PageStore> TreePageStore<P> {
             .then_some(proof.root.reference.digest)
     }
 
+    pub(super) fn inner(&self) -> &P {
+        &self.inner
+    }
+
+    /// The digest that proves the present image of a page of this tree.
+    pub(super) fn digest_of(&self, page_id: u32) -> Result<[u8; 32], PagerError> {
+        let Some(proof) = &self.proof else {
+            return Err(invalid(page_id, "the tree has no page proofs"));
+        };
+        loop {
+            {
+                let state = proof.read();
+                self.available()?;
+                let cached = WithoutWaiting {
+                    inner: self.inner.as_ref(),
+                    would_wait: std::cell::Cell::new(false),
+                };
+                let result = state.expected(&cached, page_id);
+                if !cached.would_wait.get() {
+                    return result;
+                }
+            }
+            self.inner.wait_to_retry_read();
+        }
+    }
+
+    /// Replace many pages and their proofs at once. Answers `false`, with
+    /// nothing changed, if one of them is not the page it was prepared from.
+    ///
+    /// The proof lock is held for all of them, so no reader finds a part of
+    /// the change; `publish` sets the root inside it.
+    pub(super) fn exchange(
+        &self,
+        changed: Vec<super::staged::ExchangedPage>,
+        added: &[(u32, [u8; 32])],
+        freed: &[(u32, [u8; 32])],
+        publish: impl FnOnce(),
+    ) -> Result<bool, PagerError> {
+        let Some(proof) = &self.proof else {
+            return Err(invalid(0, "the tree has no page proofs"));
+        };
+        let _ownership = self.inner.ownership_guard();
+        let mut state = proof.write();
+        self.available()?;
+        let before = changed.iter().map(|page| (page.page_id, page.before));
+        for (page_id, digest) in before.chain(freed.iter().copied()) {
+            if state.expected(self.inner.as_ref(), page_id)? != digest {
+                return Ok(false);
+            }
+        }
+        let result = (|| {
+            state.begin_mutation()?;
+            for page in changed {
+                self.inner.write_prepared_page(page.page_id, page.page)?;
+                state.known.insert_mut(page.page_id, page.after);
+                state.pending.insert(page.page_id, page.after);
+            }
+            for &(page_id, digest) in added {
+                state.known.insert_mut(page_id, digest);
+                state.pending.insert(page_id, digest);
+            }
+            for &(page_id, _) in freed {
+                state.known.remove_mut(page_id);
+                state.pending.insert(page_id, [0; 32]);
+                self.inner.free_page(page_id)?;
+            }
+            publish();
+            if state.pending.len() >= PENDING_ENTRIES_MAX {
+                state.write_pending(self.inner.as_ref())?;
+            }
+            Ok(true)
+        })();
+        self.finish(result)
+    }
+
     pub(super) fn has_page_proofs(&self) -> bool {
         self.proof.is_some()
     }

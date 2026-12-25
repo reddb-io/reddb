@@ -94,6 +94,12 @@ filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests:
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
+# It builds one database per moment of a kill, tears its pages and opens each
+# one again: past 120 s on a busy runner, without a failure.
+[[profile.default.overrides]]
+filter = 'test(/::a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit$/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # CI profile: fail on the first execution so intermittent regressions stay
 # visible. Keep a hard per-test timeout and the runner's JUnit report. It is
 # twice the local one: public runners differ by a factor of two, and about
@@ -146,6 +152,13 @@ retries = 0
 filter = 'test(storage::unified::store::checkpoint_delta::reader_deferral_tests::)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
+retries = 0
+
+# It builds one database per moment of a kill, tears its pages and opens each
+# one again: past 120 s on a busy runner, without a failure.
+[[profile.ci.overrides]]
+filter = 'test(/::a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit$/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 
 [profile.ci.junit]

@@ -3378,7 +3378,18 @@ impl RedDBRuntime {
                 }
             }
         }
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        // Kept until the statement ends: the table is open for other rows, or
+        // it is locked.
+        let _open = match &constraint_lock {
+            Some(lock) if !rls_gated && _branch_publication.is_none() => {
+                self.lock_beside_other_rows(effective_query, lock)?
+            }
+            _ => None,
+        };
+        let _constraint_guard = constraint_lock
+            .as_ref()
+            .filter(|_| _open.is_none())
+            .map(|lock| lock.lock());
 
         // RETURNING wraps the inner executor and uses the touched-id
         // list the inner reports so the post-image reflects exactly
@@ -3421,26 +3432,70 @@ impl RedDBRuntime {
             .map(|(response, _)| response)
     }
 
+    /// Whether `query` can run while others change other rows of its table, as
+    /// far as the statement itself shows it. Its columns are not checked yet.
+    fn update_allows_others_beside_it(&self, query: &UpdateQuery) -> bool {
+        query.target == UpdateTarget::Rows
+            && query.returning.is_none()
+            && query.claim_limit.is_none()
+            && query.limit.is_none()
+            && query.order_by.is_empty()
+            && self.current_xid().is_none()
+            && !self.update_may_emit_events(query)
+            && !super::function_budget::stored_function_active()
+            && self.db().store().can_group_same_table_updates()
+            && query
+                .assignment_exprs
+                .iter()
+                .all(|(_, expr)| point_update_expr(expr))
+    }
+
+    /// An `UPDATE` of any number of rows that changes no column of a uniqueness
+    /// rule needs no lock of the whole table: no other row can collide with
+    /// what it writes. It shares the table with `UPDATE`s of one row and with
+    /// each `INSERT` that locks only its key, and each of its rows is read and
+    /// checked again under the lock of that row (B-1016). Whoever changes such a
+    /// column, or the rules, still waits until it has ended, and so does an
+    /// `INSERT` into a table with more rules than its key.
+    ///
+    /// `None` when the statement has to lock the table.
+    fn lock_beside_other_rows<'l>(
+        &self,
+        query: &UpdateQuery,
+        constraint_lock: &'l crate::application::collection_contract_enforcer::RowConstraintLock,
+    ) -> RedDBResult<Option<parking_lot::RwLockReadGuard<'l, ()>>> {
+        if !self.update_allows_others_beside_it(query) {
+            return Ok(None);
+        }
+        // The rules are read with the lock in hand, so they stay as they are.
+        let Some(open) = constraint_lock.lock_for_point_update() else {
+            return Ok(None);
+        };
+        let same_table = self
+            .db()
+            .store()
+            .get_collection(&query.table)
+            .is_some_and(|manager| constraint_lock.protects(&manager.row_update_gate()));
+        let is_table = self
+            .db()
+            .collection_contract_arc(&query.table)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            });
+        if !same_table || !is_table || self.vcs_is_versioned(&query.table)? {
+            return Ok(None);
+        }
+        let keeps_the_rules = self.compile_update_plan(query)?.keeps_columns_with_rules();
+        Ok(keeps_the_rules.then_some(open))
+    }
+
     fn try_execute_point_update(
         &self,
         raw_query: &str,
         query: &UpdateQuery,
         constraint_lock: &crate::application::collection_contract_enforcer::RowConstraintLock,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
-        if query.target != UpdateTarget::Rows
-            || query.returning.is_some()
-            || query.claim_limit.is_some()
-            || query.limit.is_some()
-            || !query.order_by.is_empty()
-            || self.current_xid().is_some()
-            || self.update_may_emit_events(query)
-            || super::function_budget::stored_function_active()
-            || !self.db().store().can_group_same_table_updates()
-            || !query
-                .assignment_exprs
-                .iter()
-                .all(|(_, expr)| point_update_expr(expr))
-        {
+        if !self.update_allows_others_beside_it(query) {
             return Ok(None);
         }
         #[cfg(not(target_family = "wasm"))]
@@ -3497,13 +3552,7 @@ impl RedDBRuntime {
             return Ok(None);
         }
         let plan = self.compile_update_plan(query)?;
-        if plan.row_touches_unique_columns
-            || plan.touches_unique_index
-            || plan
-                .row_contract_plan
-                .as_ref()
-                .is_some_and(|plan| plan.has_expressions || plan.timestamps_enabled)
-        {
+        if !plan.keeps_columns_with_rules() {
             return Ok(None);
         }
         let manager = self.snapshot_manager();
@@ -3738,7 +3787,25 @@ impl RedDBRuntime {
         } else {
             None
         };
-        let ids_to_update = if let Some(ids) = fast_single_pk_ids {
+        let key_range_ids = if autocommit_table_update
+            && fast_single_pk_ids.is_none()
+            && query.claim_limit.is_none()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+        {
+            let _topology_guard = topology_lock.read();
+            super::dml_target_scan::DmlTargetScan::with_update_target(
+                self,
+                &query.table,
+                effective_filter.as_ref(),
+                None,
+                query.target,
+            )
+            .key_range_targets()?
+        } else {
+            None
+        };
+        let ids_to_update = if let Some(ids) = fast_single_pk_ids.or(key_range_ids) {
             ids
         } else {
             let mut target_scan = super::dml_target_scan::DmlTargetScan::with_update_target(
@@ -3875,6 +3942,14 @@ impl RedDBRuntime {
             ));
         }
 
+        // The rows are read again under their locks, so they may change while
+        // this waits.
+        let _large = autocommit_table_update
+            .then(|| {
+                self.index_store_ref()
+                    .admit_large(&store, &query.table, ids_to_update.len())
+            })
+            .flatten();
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
         let _indexed_mutation = self.begin_row_mutation(&query.table);
@@ -5160,6 +5235,19 @@ impl RedDBRuntime {
 }
 
 // Shared admission cannot run expressions that enter another DML statement.
+impl CompiledUpdatePlan {
+    /// The statement changes no column of a uniqueness rule, and nothing but
+    /// what it names.
+    fn keeps_columns_with_rules(&self) -> bool {
+        !self.row_touches_unique_columns
+            && !self.touches_unique_index
+            && !self
+                .row_contract_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_expressions || plan.timestamps_enabled)
+    }
+}
+
 fn point_update_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal { .. } | Expr::Column { .. } => true,

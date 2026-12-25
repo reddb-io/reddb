@@ -68,6 +68,7 @@ fn store_config_from_options(
         }
     }
     config.wal_prealloc_bytes = options.wal_prealloc_bytes;
+    config.memory_budget_bytes = Some(budget.resolved_bytes);
     let arena = shares.share_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
     if options.bounded_disk_residency
         || (cfg!(test) && QUALIFICATION_DISK_RESIDENCY.with(|enabled| enabled.get()))
@@ -1224,9 +1225,50 @@ impl RedDB {
         if self.options.read_only {
             return Ok(());
         }
-        self.flush_local_only()?;
-        self.upload_to_remote_backend()?;
-        Ok(())
+        if self.remote_backend.is_none() || self.remote_key.is_none() || self.path.is_none() {
+            return self.flush_local_only();
+        }
+        // The upload has no WAL: no checkpoint may change a page of the file in
+        // place while it is read. Writers wait for a copy, not for the backend.
+        let copy = {
+            let _publication = self.store.lock_publication_for_pages();
+            self.flush_local_only()?;
+            self.copy_data_file()?
+        };
+        self.upload_checkpoint_to_remote_backend(copy.path())
+    }
+
+    /// A copy of the data file. The caller holds the publication fence since a
+    /// checkpoint, or the copy needs the WAL to be read.
+    pub(crate) fn copy_data_file(
+        &self,
+    ) -> Result<reddb_file::ServerlessWriterLeaseTempFile, Box<dyn std::error::Error>> {
+        use reddb_file::VfsFile;
+        use std::io::Write;
+        let copy = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
+        if let Some(pager) = self.store.pager() {
+            // Use the pager's own handle: Windows excludes reads through any
+            // second handle while the native writer owns the file lock.
+            pager.with_file(|source| -> std::io::Result<()> {
+                let mut output = std::fs::File::create(copy.path())?;
+                source.seek(std::io::SeekFrom::Start(0))?;
+                let mut buffer = [0u8; 65536];
+                loop {
+                    let count = source.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..count])?;
+                }
+                output.sync_all()
+            })??;
+        } else {
+            let path = self
+                .path()
+                .ok_or("a copy of the data file requires persistent local storage")?;
+            std::fs::copy(path, copy.path())?;
+        }
+        Ok(copy)
     }
 
     /// Local fsync without touching the remote backend. Used by
@@ -1262,17 +1304,19 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, deferral, None)?;
+        self.flush_local_data(false, None, deferral, None, None)?;
         self.finish_local_flush()
     }
 
     /// The caller owns publication through the first durable data cut. It
-    /// retires its runtime overlays and releases publication in finish_cut.
+    /// retires its runtime overlays and releases publication in finish_cut,
+    /// which runs before the pages are written when `release_early` allows it.
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release_early: bool,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1280,8 +1324,15 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared, deferral, repack_collection)?;
-        finish_cut();
+        let mut finish_cut = Some(finish_cut);
+        let mut finish = || {
+            if let Some(finish) = finish_cut.take() {
+                finish();
+            }
+        };
+        let release: Option<&mut dyn FnMut()> = release_early.then_some(&mut finish);
+        self.flush_local_data(true, prepared, deferral, repack_collection, release)?;
+        finish();
         self.finish_local_flush()
     }
 
@@ -1291,6 +1342,7 @@ impl RedDB {
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release: Option<&mut dyn FnMut()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1313,12 +1365,13 @@ impl RedDB {
                     "metadata-publication",
                 );
                 let row_blocks = self.append_only_block_policies()?;
-                self.store.persist_checkpoint(
+                self.store.persist_checkpoint_releasing(
                     runtime_snapshots_durable,
                     prepared,
                     deferral,
                     repack_collection,
                     &row_blocks,
+                    release,
                 )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;

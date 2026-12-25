@@ -143,6 +143,9 @@ pub struct UnifiedStoreConfig {
     /// Shared resident arena allowance for disk-backed collections. The host
     /// supplies the segment share of its process memory budget.
     pub resident_memory_bytes_max: Option<u64>,
+    /// The process memory budget itself, not a share of it. It decides how
+    /// many changed rows a checkpoint by volume is planned for.
+    pub memory_budget_bytes: Option<u64>,
     /// Pending until the native pager has locked and validated the header.
     pub automatic_resident_bytes: Option<u64>,
     /// Number of striped parallel main-WAL lanes (`1..=4`). `None` defaults to 1.
@@ -167,6 +170,7 @@ impl Default for UnifiedStoreConfig {
             embedded_wal_path: None,
             page_cache_slots: None,
             resident_memory_bytes_max: None,
+            memory_budget_bytes: None,
             automatic_resident_bytes: None,
             wal_lanes: None,
             wal_prealloc_bytes: None,
@@ -288,7 +292,7 @@ impl PrimaryChanges {
     fn prepend(&mut self, prior: &Self) {
         if prior.after != Some(self.before)
             || prior.replacements.len() + self.replacements.len()
-                > super::segment::CHECKPOINT_MUTATIONS_MAX
+                > super::segment::CHECKPOINT_ROWS_PLANNED
         {
             return;
         }
@@ -450,6 +454,9 @@ pub struct UnifiedStore {
     delta_sampled_ms: std::sync::atomic::AtomicU64,
     volume_checkpoint_ms: std::sync::atomic::AtomicU64,
     volume_warned_ms: std::sync::atomic::AtomicU64,
+    /// The size of the WAL when a checkpoint was last asked for because of it;
+    /// zero once it was cut.
+    log_checkpoint_wal_bytes: std::sync::atomic::AtomicU64,
     /// Large collections with no rows on disk whose first publication was
     /// asked for by volume: attempt counts, busy-lock retry hysteresis, and
     /// `asked`/`busy`/`installed`/handoff/lock-hold counters.
@@ -484,6 +491,12 @@ pub struct UnifiedStore {
     /// Epoch in the durable catalog and the epoch being published, if any.
     ownership_catalog_epoch: AtomicU64,
     ownership_active_epoch: AtomicU64,
+    /// A checkpoint writes its pages while writers run, see
+    /// `persist_checkpoint_releasing`.
+    late_pages: std::sync::atomic::AtomicBool,
+    /// Bytes at the start of the WAL that the checkpoint which writes its
+    /// pages while writers run will cut when it ends. Zero without one.
+    wal_cut_ahead: AtomicU64,
     /// True after a whole-database `VACUUM FULL` finishes with zero free pages
     /// and zero retired/deferred pages; cleared by any subsequent non-compact
     /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.
@@ -565,6 +578,10 @@ pub(crate) const PHYSICAL_METADATA_KEY: &str = "physical";
 mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
+mod checkpoint_exchange;
+mod checkpoint_slices;
+#[cfg(test)]
+mod checkpoint_slices_test;
 mod checkpoint_wal;
 pub(crate) use checkpoint_wal::PreparedBulkWalAction;
 mod commit;
@@ -582,7 +599,7 @@ mod impl_pages;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
-pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
+pub(crate) use checkpoint_delta::volume_deferral_setting;
 pub(crate) use checkpoint_delta::{
     volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
     FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,

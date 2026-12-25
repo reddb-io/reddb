@@ -959,6 +959,23 @@ impl SegmentManager {
         Some(self.checkpoint_revisions())
     }
 
+    /// From here on, the segments that a new base replaces stay in memory until
+    /// [`Self::free_replaced_rows`]. Freeing them takes time in proportion to
+    /// their rows, and a host that holds its writers back while it installs the
+    /// base can do it after it let them go on. Nobody reads these segments any
+    /// more, except a reader that has them already.
+    pub fn keep_replaced_rows(&self) {
+        self.replaced.lock().get_or_insert_default();
+    }
+
+    /// Free what [`Self::keep_replaced_rows`] kept, and keep nothing from here
+    /// on. Returns the number of segments.
+    pub fn free_replaced_rows(&self) -> usize {
+        // Freed without the lock.
+        let replaced = self.replaced.lock().take();
+        replaced.map_or(0, |segments| segments.len())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_backing_in(
         &self,
@@ -1015,15 +1032,23 @@ impl SegmentManager {
             None
         };
         let mut retired = self.retired.write();
+        let mut replaced = self.replaced.lock();
         if let Some(source) = growing.take() {
             self.restore_sequence_id_next(source.read().sequence_id_next());
             retired.push(Arc::downgrade(&source));
+            if let Some(replaced) = replaced.as_mut() {
+                replaced.push(source);
+            }
         }
         for source in sealed.drain(..) {
             self.restore_sequence_id_next(source.read().sequence_id_next());
             source.write().detach_count();
             retired.push(Arc::downgrade(&source));
+            if let Some(replaced) = replaced.as_mut() {
+                replaced.push(source);
+            }
         }
+        drop(replaced);
         *consolidation = None;
         self.entity_segment.write().clear();
         if let Some(segment) = overlay {
@@ -1121,6 +1146,33 @@ impl SegmentManager {
         wait_max: std::time::Duration,
         update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
     ) -> Option<T> {
+        self.with_unshared_backing(root_page, max_removals, wait_max, None, update)
+    }
+
+    /// As `try_with_unshared_backing_source_delta_within`, for an update that
+    /// covers the changes of `rows` alone. The removals of other rows stay
+    /// recorded, and the published count is that of the changed base: its
+    /// removed rows included, the resident inserts it has not taken excluded.
+    #[doc(hidden)]
+    pub fn try_with_unshared_backing_slice_within<T>(
+        &self,
+        root_page: u32,
+        max_removals: usize,
+        wait_max: std::time::Duration,
+        rows: &[EntityId],
+        update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
+    ) -> Option<T> {
+        self.with_unshared_backing(root_page, max_removals, wait_max, Some(rows), update)
+    }
+
+    fn with_unshared_backing<T>(
+        &self,
+        root_page: u32,
+        max_removals: usize,
+        wait_max: std::time::Duration,
+        rows: Option<&[EntityId]>,
+        update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
+    ) -> Option<T> {
         let wait = self.backing_delta_wait(wait_max);
         let mut backing = self.backing.try_write_for(wait)?;
         let backing = backing.as_mut()?;
@@ -1138,9 +1190,16 @@ impl SegmentManager {
             backing.root_page = root_page;
             backing.total_entities = total_entities;
             backing.max_entity_id = backing.source.max_entity_id().map(|id| id.raw());
-            backing.removed.clear();
-            backing.logged_removals.clear();
-            self.unconfirmed_removals.lock().clear();
+            if let Some(rows) = rows {
+                for id in rows {
+                    backing.removed.remove(id);
+                    backing.logged_removals.remove(id);
+                }
+            } else {
+                backing.removed.clear();
+                backing.logged_removals.clear();
+                self.unconfirmed_removals.lock().clear();
+            }
         }
         Some(result)
     }

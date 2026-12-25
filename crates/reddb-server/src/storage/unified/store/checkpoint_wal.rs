@@ -409,6 +409,27 @@ impl CheckpointWalBatch {
     }
 }
 
+/// The frames a cut of the WAL kept, and where they are now.
+pub(super) struct KeptWalFrames {
+    pub(super) previous: u64,
+    pub(super) generation: u64,
+    /// By lane, in order: start and end before the cut, start after it.
+    pub(super) lanes: Vec<Vec<(u64, u64, u64)>>,
+}
+
+impl KeptWalFrames {
+    fn moved(&self, reference: &WalRowReference) -> Option<u64> {
+        if reference.generation != self.previous {
+            return None;
+        }
+        let runs = self.lanes.get(usize::from(reference.lane))?;
+        let next = runs.partition_point(|&(start, _, _)| start <= reference.offset);
+        let (start, end, now) = *runs.get(next.checked_sub(1)?)?;
+        let last = reference.offset.checked_add(u64::from(reference.length))?;
+        (last <= end).then(|| now + (reference.offset - start))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WalRowReferences {
     collections: HashMap<String, HashMap<EntityId, WalRowReference>>,
@@ -506,6 +527,22 @@ impl WalRowReferences {
         }
     }
 
+    /// The base has these rows as they are: no delta asks for their records.
+    pub(super) fn forget_rows(&mut self, collection: &str, rows: impl Iterator<Item = EntityId>) {
+        let Some(bucket) = self.collections.get_mut(collection) else {
+            return;
+        };
+        let before = bucket.len();
+        for id in rows {
+            bucket.remove(&id);
+        }
+        let gone = before - bucket.len();
+        self.total_rows = self.total_rows.saturating_sub(gone);
+        self.bytes = self
+            .bytes
+            .saturating_sub(gone.saturating_mul(row_reference_bytes(collection)));
+    }
+
     /// Recovery cut an incomplete frame off the end of the WAL, which starts
     /// a new generation. Every row remembered so far was read from a complete
     /// frame before the cut, and none of them moved.
@@ -515,6 +552,23 @@ impl WalRowReferences {
                 reference.generation = generation;
             }
         }
+    }
+
+    /// Point every reference at the place its record has after a cut. A record
+    /// the cut did not keep leaves no reference.
+    pub(super) fn follow_cut(&mut self, kept: &KeptWalFrames) {
+        for bucket in self.collections.values_mut() {
+            bucket.retain(|_, reference| {
+                let Some(offset) = kept.moved(reference) else {
+                    return false;
+                };
+                reference.offset = offset;
+                reference.generation = kept.generation;
+                true
+            });
+        }
+        self.collections.retain(|_, bucket| !bucket.is_empty());
+        self.recount();
     }
 
     /// Keep the references of `kept` collections only.

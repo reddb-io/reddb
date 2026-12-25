@@ -824,6 +824,9 @@ pub struct SegmentManager {
     sealed: ShardedRwLock<Vec<Arc<ShardedRwLock<GrowingSegment>>>>,
     /// Retired sources still owned by readers. Weak handles never prolong payload lifetime.
     retired: RwLock<Vec<Weak<ShardedRwLock<GrowingSegment>>>>,
+    /// Segments a new base replaced, between `keep_replaced_rows` and
+    /// `free_replaced_rows`. `None` while an installation frees them itself.
+    replaced: parking_lot::Mutex<Option<Vec<Arc<ShardedRwLock<GrowingSegment>>>>>,
     /// Payload and resident bytes of the last sample `memory_usage` could
     /// take without waiting for a lock.
     memory_sample: (AtomicU64, AtomicU64),
@@ -929,6 +932,7 @@ impl SegmentManager {
             growing: ShardedRwLock::new(None),
             sealed: ShardedRwLock::new(Vec::new()),
             retired: RwLock::new(Vec::new()),
+            replaced: parking_lot::Mutex::new(None),
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),
             entity_segment: RwLock::new(HashMap::new()),
@@ -2629,7 +2633,7 @@ impl SegmentManager {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
-                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let overflow = ids.len() > super::segment::CHECKPOINT_ROWS_PLANNED;
                 let mut touched = false;
                 for &id in ids {
                     if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {
@@ -3546,6 +3550,17 @@ impl SegmentManager {
         summary
     }
 
+    /// For tests: the next checkpoint finds the journal too short, as after
+    /// more changes than `CHECKPOINT_MUTATIONS_MAX`.
+    #[doc(hidden)]
+    pub fn forget_checkpoint_mutations(&self) {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        for segment in growing.iter().chain(sealed.iter()) {
+            segment.write().forget_checkpoint_mutations();
+        }
+    }
+
     /// Segment identities and mutation counters, sampled without scanning rows.
     #[doc(hidden)]
     pub fn checkpoint_revisions(&self) -> Vec<(u64, u64)> {
@@ -3566,11 +3581,36 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn checkpoint_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
         let backing = self.backing.try_read()?;
-        let mut rows = backing.as_ref().map_or(0, |base| base.removed.len());
+        let removed = backing.as_ref().map_or(0, |base| base.removed.len());
         drop(backing);
         if self.consolidation.try_read()?.is_some() {
             return None;
         }
+        Some(removed.saturating_add(self.resident_row_bound(before)?))
+    }
+
+    /// As [`Self::checkpoint_row_bound`], for a caller that must not take a
+    /// busy base for an unknown count. A checkpoint holds the base again and
+    /// again while writers run. Its removals are left out then.
+    #[doc(hidden)]
+    pub fn checkpoint_row_bound_beside_base(&self, before: &[(u64, u64)]) -> Option<usize> {
+        let removed = self
+            .backing
+            .try_read()
+            .and_then(|backing| backing.as_ref().map(|base| base.removed.len()))
+            .unwrap_or(0);
+        if self
+            .consolidation
+            .try_read()
+            .is_some_and(|consolidation| consolidation.is_some())
+        {
+            return None;
+        }
+        Some(removed.saturating_add(self.resident_row_bound(before)?))
+    }
+
+    fn resident_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
+        let mut rows = 0_usize;
         let previous: HashMap<_, _> = before.iter().copied().collect();
         let growing = self.growing.read();
         let sealed = self.sealed.read();
@@ -5648,6 +5688,60 @@ mod tests {
                 Err(SegmentError::AlreadyExists(duplicate)) if duplicate.raw() == id));
         }
         assert_eq!(manager.count(), 4);
+    }
+
+    #[test]
+    fn a_host_frees_the_rows_a_base_replaced_when_it_wants_to() {
+        use crate::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
+        use crate::storage::error::StoreError;
+
+        struct Empty;
+        impl CollectionRead for Empty {
+            fn get_record(
+                &self,
+                _: EntityId,
+                _: usize,
+            ) -> Result<Option<EncodedRecord>, StoreError> {
+                Ok(None)
+            }
+            fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
+                Err(std::io::Error::other("not read").into())
+            }
+            fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
+                Err(std::io::Error::other("not read").into())
+            }
+        }
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "rows", 1, vec![]);
+        let manager = SegmentManager::new("rows");
+        for (late, first) in [(true, 1_u64), (false, 11), (true, 21)] {
+            // One sealed segment and one that grows.
+            manager
+                .restore_private_snapshot_entity(row(first))
+                .expect("row");
+            manager.seal_current().expect("seal");
+            manager
+                .restore_private_snapshot_entity(row(first + 1))
+                .expect("row");
+            let old: Vec<_> = manager
+                .growing
+                .read()
+                .iter()
+                .chain(manager.sealed.read().iter())
+                .map(Arc::downgrade)
+                .collect();
+            assert_eq!(old.len(), 2);
+            if late {
+                manager.keep_replaced_rows();
+            }
+            manager.install_backing(Arc::new(Empty), 7, 1, 128 * 1024, 2);
+            assert_eq!(manager.count(), 2);
+            assert!(manager.growing.read().is_none() && manager.sealed.read().is_empty());
+            let kept = old.iter().filter(|old| old.strong_count() > 0).count();
+            assert_eq!(kept, if late { 2 } else { 0 });
+            assert_eq!(manager.free_replaced_rows(), kept);
+            assert!(old.iter().all(|old| old.strong_count() == 0));
+            assert_eq!(manager.free_replaced_rows(), 0);
+        }
     }
 
     #[test]

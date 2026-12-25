@@ -665,7 +665,7 @@ impl UnifiedStore {
                 // clean ownership epoch only when no other pager mutator or
                 // background count build is active.
                 let opened = {
-                    let _pub_guard = self.vault_publication_lock.lock();
+                    let _pub_guard = self.lock_publication_for_pages();
                     let _ownership = pager.lock_ownership_mutations();
                     if self.ownership_active_epoch.load(Ordering::Acquire) == 0
                         && self.volume_deltas.is_prewrite_idle()
@@ -1298,7 +1298,8 @@ impl UnifiedStore {
                 (spec.identity != index.identity).then(|| (name.clone(), spec.identity.clone()))
             })
             .collect();
-        if !super::checkpoint_delta::readers_leave(|| {
+        let index_wait = super::checkpoint_delta::READER_PIN_WAIT;
+        if !super::checkpoint_delta::readers_leave(index_wait, || {
             keys.secondary.iter().any(|(_, index)| {
                 Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
             })
@@ -1373,9 +1374,14 @@ impl UnifiedStore {
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
                         let max_changes =
                             crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-                        if ids.len() > max_changes || posting_count > limits.entries {
+                        if ids.len() > max_changes {
                             return super::checkpoint_delta::declined(
-                                "too many changed rows or index entries for a delta",
+                                "more changed rows than a delta takes",
+                            );
+                        }
+                        if posting_count > limits.entries {
+                            return super::checkpoint_delta::declined(
+                                "more index entries changed than a delta takes",
                             );
                         }
                         let mut data_deletes = Vec::new();
@@ -1528,6 +1534,19 @@ impl UnifiedStore {
                                 return Err(err);
                             }
                             let deleting = removed.contains(id);
+                            // Removed, and taken out of the base by a piece
+                            // of a delta that was not finished.
+                            let gone = eligible.is_none()
+                                && !deleting
+                                && published
+                                    .get(&id.raw().to_be_bytes(), usize::MAX)
+                                    .map_err(|e| {
+                                        StoreError::Io(std::io::Error::other(e.to_string()))
+                                    })?
+                                    .is_none();
+                            if gone {
+                                continue;
+                            }
                             if eligible != (if deleting { None } else { Some(true) }) {
                                 return super::checkpoint_delta::declined(
                                     "a changed row is in the vault or not classified",
@@ -1667,7 +1686,7 @@ impl UnifiedStore {
                         // Pairs with the fence between `upgrade` and the second look at
                         // the revision in `RuntimeHashIndex`.
                         std::sync::atomic::fence(Ordering::SeqCst);
-                        if !super::checkpoint_delta::readers_leave(|| {
+                        if !super::checkpoint_delta::readers_leave(index_wait, || {
                             keys.secondary.values().any(|index| {
                                 Arc::strong_count(&index.tree) != 1
                                     || index.tree.has_retirement_readers()
@@ -1879,8 +1898,7 @@ pub(super) type TableHook = (&'static str, Box<dyn FnOnce()>);
 
 #[cfg(test)]
 thread_local! {
-    /// Runs before this thread's next delta of the named collection changes
-    /// the first tree.
+    /// Runs before this thread's next change of the named collection's trees.
     pub(super) static BEFORE_THE_TREES_CHANGE: std::cell::Cell<Option<TableHook>> =
         const { std::cell::Cell::new(None) };
     /// Runs before this thread's next preparation writes its first pages.

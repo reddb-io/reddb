@@ -541,13 +541,10 @@ impl<P: PageStore> BTree<P> {
             let before = (gone, new);
             while let Some((key, removing)) = next(gone, new) {
                 if removing {
-                    let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
+                    let Some((index, bytes)) = self.remove_from_leaf(&mut leaf, key)? else {
                         break;
                     };
-                    let (key, stored) = read_leaf_cell_borrowed(&leaf, index)?;
-                    used -= 6 + key.len() + stored.len();
-                    self.free_chain_if_pointer(stored)?;
-                    delete_from_leaf(&mut leaf, index)?;
+                    used -= bytes;
                     first_key_kept &= index > 0;
                     gone += 1;
                     // When this delete needs a borrow or merge, revisit the
@@ -563,6 +560,20 @@ impl<P: PageStore> BTree<P> {
                     else {
                         break;
                     };
+                    // Entries still to be removed make room first: a full leaf
+                    // is then compacted once, and not for every entry it gains.
+                    if !can_insert_leaf(&leaf, key, &stored) {
+                        while used >= minimum && gone < removed.len() {
+                            let Some((index, bytes)) =
+                                self.remove_from_leaf(&mut leaf, removed[gone])?
+                            else {
+                                break;
+                            };
+                            used -= bytes;
+                            first_key_kept &= index > 0;
+                            gone += 1;
+                        }
+                    }
                     if !place_in_leaf(&mut leaf, key, &stored)? {
                         break;
                     }
@@ -585,6 +596,19 @@ impl<P: PageStore> BTree<P> {
             }
         }
         Ok(true)
+    }
+
+    /// Take `key` out of the leaf. Returns where it was and the bytes it used,
+    /// or nothing when it is not in this leaf.
+    fn remove_from_leaf(&self, leaf: &mut Page, key: &[u8]) -> BTreeResult<Option<(usize, usize)>> {
+        let SearchResult::Found(index) = search_leaf(leaf, key)? else {
+            return Ok(None);
+        };
+        let (key, stored) = read_leaf_cell_borrowed(leaf, index)?;
+        let bytes = 6 + key.len() + stored.len();
+        self.free_chain_if_pointer(stored)?;
+        delete_from_leaf(leaf, index)?;
+        Ok(Some((index, bytes)))
     }
 
     /// Bulk insert for sorted key-value pairs.
