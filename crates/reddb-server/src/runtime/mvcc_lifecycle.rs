@@ -34,6 +34,39 @@ thread_local! {
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whoever wants to write a row of this transaction waits until this is gone.
+/// The transaction waits for the disk, or it failed and is undone next.
+struct Confirming {
+    manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    xids: Vec<u64>,
+}
+
+impl Confirming {
+    fn begin(
+        runtime: &RedDBRuntime,
+        context: &crate::storage::transaction::snapshot::TxnContext,
+    ) -> Self {
+        let manager = runtime.snapshot_manager();
+        let savepoints = context.savepoints.iter().map(|(_, xid)| *xid);
+        let xids: Vec<u64> = std::iter::once(context.xid)
+            .chain(savepoints)
+            .chain(context.released_sub_xids.iter().copied())
+            .collect();
+        for xid in &xids {
+            manager.set_confirming(*xid, true);
+        }
+        Self { manager, xids }
+    }
+}
+
+impl Drop for Confirming {
+    fn drop(&mut self) {
+        for xid in &self.xids {
+            self.manager.set_confirming(*xid, false);
+        }
+    }
+}
+
 /// Keys written by a transaction that is about to commit. See
 /// [`RedDBRuntime::lock_written_keys`].
 pub(super) struct WrittenKeys {
@@ -648,7 +681,7 @@ impl RedDBRuntime {
                         }
                     });
                     append
-                        .complete_document_insert(|| writer.commit())
+                        .complete_before_visible(|| writer.commit())
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 }
                 Ok(())
@@ -1113,7 +1146,10 @@ impl RedDBRuntime {
             .push((xid.unwrap_or(0), actions));
     }
 
-    pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
+    fn take_pending_store_wal_actions(
+        &self,
+        conn_id: u64,
+    ) -> crate::storage::unified::DeferredStoreWalActions {
         let groups = self
             .inner
             .pending_store_wal_actions
@@ -1126,9 +1162,132 @@ impl RedDBRuntime {
                 actions.extend(group);
             }
         }
+        actions
+    }
+
+    pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
+        let actions = self.take_pending_store_wal_actions(conn_id);
         self.commit_transactional_replication(conn_id, actions)?;
         self.publish_turbo_batch(conn_id);
         Ok(())
+    }
+
+    /// Whether the open transaction of `conn_id` has written nothing but rows,
+    /// so that its `COMMIT` may wait for the disk without the lock of the
+    /// store if [`Self::may_commit_unlocked`] holds for each of its tables.
+    pub(crate) fn commit_writes_only_rows(&self, conn_id: u64) -> bool {
+        use crate::storage::transaction::IsolationLevel::Serializable;
+        let isolation = self.inner.transaction_state.characteristics(conn_id);
+        // The check of a serializable transaction reads the state of others.
+        isolation.is_some_and(|(level, _)| level != Serializable)
+            && self
+                .inner
+                .pending_store_wal_actions
+                .read()
+                .get(&conn_id)
+                .is_some_and(|groups| {
+                    groups.iter().all(|(xid, actions)| {
+                        self.snapshot_manager().is_aborted(*xid) || actions.only_write_rows()
+                    })
+                })
+            && !self
+                .inner
+                .pending_logical_records
+                .lock()
+                .contains_key(&conn_id)
+    }
+
+    /// Whether a transaction that wrote rows of `collection` may release the
+    /// lock of the store, which it holds once, before it waits for the disk.
+    /// Other models change their rows without asking for the writers before
+    /// them, and replicas and branches need the changes in the order of the
+    /// log.
+    pub(crate) fn may_commit_unlocked(&self, collection: &str) -> bool {
+        self.db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            })
+            && matches!(self.vcs_is_versioned(collection), Ok(false))
+            && !self.needs_constraint_publication(collection)
+            && self.primary_replication().is_none()
+            && matches!(
+                self.replication_role(),
+                crate::replication::ReplicationRole::Standalone
+            )
+            && !self.has_cluster_coordinator()
+            && self.db().store().can_wait_unlocked(collection)
+    }
+
+    /// Puts the transaction in the log, waits for the disk and calls `commit`.
+    /// `publication` is the only hold on the lock of the store and is free
+    /// during the wait, so that others can put their changes in the log and
+    /// one flush serves all of them.
+    pub(crate) fn write_transaction_unlocked(
+        &self,
+        conn_id: u64,
+        context: &crate::storage::transaction::snapshot::TxnContext,
+        publication: crate::storage::unified::store::publication_fence::PublicationFenceGuard<'_>,
+        commit: &dyn Fn(),
+    ) -> RedDBResult<()> {
+        // Before the lock is free: another transaction could write one of
+        // these rows without a conflict.
+        let _confirming = Confirming::begin(self, context);
+        let actions = self.take_pending_store_wal_actions(conn_id);
+        let store = self.inner.db.snapshot().store();
+        let pending = store
+            .enqueue_deferred_store_wal_actions(actions)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        drop(publication);
+        #[cfg(test)]
+        self.index_store_ref()
+            .mutation_test_hook("", super::index_store::MutationTestPhase::WaitingForDisk);
+        let commit = || {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                "",
+                super::index_store::MutationTestPhase::TransactionWalCommitted,
+            );
+            commit();
+        };
+        match pending {
+            Some((pending, _)) => pending
+                .complete_before_visible(commit)
+                .map_err(|error| RedDBError::Internal(error.to_string())),
+            None => {
+                commit();
+                Ok(())
+            }
+        }
+    }
+
+    /// Waits for each transaction that changed one of these rows and waits for
+    /// the disk. A `COMMIT` holds no lock of its rows.
+    pub(super) fn await_confirmed_rows(&self, collection: &str, ids: &[crate::storage::EntityId]) {
+        let writers = self.snapshot_manager();
+        if !writers.any_confirming() {
+            return;
+        }
+        let Some(manager) = self.db().store().get_collection(collection) else {
+            return;
+        };
+        for &id in ids {
+            if let Some(xmax) = manager.get_with(id, |entity| entity.xmax) {
+                writers.await_confirmed(xmax);
+            }
+        }
+    }
+
+    /// Undoes what a transaction wrote whose `COMMIT` failed.
+    pub(crate) fn undo_failed_commit(&self, conn_id: u64) -> RedDBResult<()> {
+        let undo = self.revive_pending_versioned_updates(conn_id);
+        self.revive_pending_tombstones(conn_id);
+        self.discard_pending_queue_dedup(conn_id);
+        self.discard_pending_kv_watch_events(conn_id);
+        self.discard_pending_queue_wakes(conn_id);
+        self.discard_pending_store_wal_actions(conn_id);
+        self.release_pending_claim_locks(conn_id);
+        undo
     }
 
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
@@ -1156,6 +1315,8 @@ impl RedDBRuntime {
             return false;
         }
         let snapshots = self.snapshot_manager();
+        // It can be in the log already, before the caller's own change.
+        snapshots.await_confirmed(xid);
         !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
     }
 
@@ -1165,6 +1326,8 @@ impl RedDBRuntime {
         logical_id: crate::storage::EntityId,
         xmax: u64,
     ) -> RedDBResult<()> {
+        // The client can try again at once after the error.
+        self.snapshot_manager().await_confirmed(xmax);
         if xmax != 0 && !self.snapshot_manager().is_aborted(xmax) {
             return Err(Self::conflict_error(collection, logical_id, xmax));
         }
@@ -1670,18 +1833,21 @@ impl RedDBRuntime {
         }
     }
 
-    /// The collections with updates of the open transaction, sorted by name.
-    pub(crate) fn topologies_of_updates(
+    /// The collections with updates of the open transaction and the `others`,
+    /// sorted by name.
+    pub(crate) fn topologies_of_commit<'c>(
         &self,
         conn_id: u64,
+        others: impl Iterator<Item = &'c String>,
     ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
         let updates = self.inner.pending_versioned_updates.read();
-        let collections: std::collections::BTreeSet<&String> = updates
-            .get(&conn_id)
-            .into_iter()
-            .flatten()
-            .map(|(collection, ..)| collection)
-            .collect();
+        let mut collections: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (collection, ..) in updates.get(&conn_id).into_iter().flatten() {
+            collections.insert(collection);
+        }
+        for collection in others {
+            collections.insert(collection);
+        }
         let indexes = self.index_store_ref();
         collections
             .into_iter()

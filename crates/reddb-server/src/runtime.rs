@@ -2422,6 +2422,8 @@ pub mod serverless_wal_archive;
 #[cfg(test)]
 mod session_policy_index_tests;
 #[cfg(test)]
+mod shared_commit_tests;
+#[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;

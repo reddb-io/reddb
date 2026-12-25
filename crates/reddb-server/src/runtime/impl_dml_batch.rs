@@ -90,6 +90,7 @@ impl RedDBRuntime {
         };
         // Lock order remains topology, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
+        self.await_confirmed_rows(collection, ids);
         // In a transaction, no other row than these can be deleted.
         let active_xid = self.write_xid_closing(collection, ids.iter().copied());
         let conn_id = crate::runtime::impl_core::current_connection_id();
