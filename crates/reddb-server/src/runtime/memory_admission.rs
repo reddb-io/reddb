@@ -5034,6 +5034,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("saved_meanwhile.rdb");
         let rt = pacing_runtime(&path);
+        rt.db().store().plan_near_checkpoints_for_test();
         rt.execute_query("CREATE TABLE hot_tbl (id INT PRIMARY KEY, v INT)")
             .expect("create table");
         insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
