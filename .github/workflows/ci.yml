@@ -40,12 +40,18 @@ jobs:
           sed -i 's/let changed = rows\.partition_point(.*$/let changed = rows.len();/' $P/checkpoint_slices.rs; git diff --stat -- $P
           cargo test --locked -p reddb-io-server --lib -- a_long_log_asks a_load_is_not_written > old.txt 2>&1
           grep -E -A4 "^test |panicked at|test result|^error" old.txt | cut -c1-300 | sed 's/^/without: /'
+          # Pages told apart by their first 64 bytes alone: the test with half-written pages must fail.
+          git checkout -q -- $P
+          sed -i 's/page\.as_bytes() != image\.as_bytes()/page.as_bytes()[..64] != image.as_bytes()[..64]/' crates/reddb-engine/src/storage/pager.rs; git diff --stat
+          cargo test --locked -p reddb-io-server --lib -- a_kill_between_the_slices > torn.txt 2>&1
+          grep -E -A4 "^test |panicked at|test result|^error" torn.txt | cut -c1-300 | sed 's/^/header only: /'
           # A step that shows a failed test must not end green.
           bad=0
           for f in new again1 again2 again3 late engine log; do
             if ! grep -qE "test result: ok. [1-9]" $f.txt || grep -qE "test result: FAILED|^error" $f.txt; then echo "NOT GREEN: $f"; bad=1; fi
           done
           grep -q "test result: FAILED. 0 passed; [2-9] failed" old.txt || { echo "NOT GREEN: a test passes without its repair"; bad=1; }
+          grep -q "test result: FAILED. 0 passed; 1 failed" torn.txt && grep -q "half-written pages: true" torn.txt || { echo "NOT GREEN: half-written pages are not noticed"; bad=1; }
           exit $bad
   wide:
     name: Slices, checkpoint tests
