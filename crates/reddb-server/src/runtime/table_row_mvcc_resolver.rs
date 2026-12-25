@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::storage::unified::entity::{EntityId, EntityKind, UnifiedEntity};
 use crate::storage::unified::UnifiedStore;
 
@@ -94,6 +96,124 @@ impl TableRowMvccReadResolver {
                 super::impl_core::entity_visible_with_context(snapshot.as_ref(), candidate)
             }
         }
+    }
+}
+
+/// Finds the visible version of rows whose index entry names another one.
+///
+/// A deleted row has no visible version, and only a walk of the whole table
+/// can tell. After a start the index also has the entries of deleted rows, so
+/// one walk answers for all of them instead of one walk for each (B-931).
+pub(crate) struct OtherRowVersions<'a> {
+    resolver: &'a TableRowMvccReadResolver,
+    store: &'a UnifiedStore,
+    collection: &'a str,
+    walks: u32,
+    /// Rows a walk has looked for.
+    walked: roaring::RoaringTreemap,
+    /// The version it found for them, with the transaction that wrote it. A
+    /// row that isn't here has no visible version.
+    found: HashMap<EntityId, (u64, EntityId)>,
+}
+
+impl<'a> OtherRowVersions<'a> {
+    pub(crate) fn new(
+        resolver: &'a TableRowMvccReadResolver,
+        store: &'a UnifiedStore,
+        collection: &'a str,
+    ) -> Self {
+        Self {
+            resolver,
+            store,
+            collection,
+            walks: 0,
+            walked: roaring::RoaringTreemap::new(),
+            found: HashMap::new(),
+        }
+    }
+
+    /// `more_rows` names the rows the caller may ask for next. It is called
+    /// before a walk, with the number of walks so far.
+    pub(crate) fn resolve(
+        &mut self,
+        logical_id: EntityId,
+        more_rows: impl FnOnce(u32) -> crate::RedDBResult<roaring::RoaringTreemap>,
+    ) -> crate::RedDBResult<Option<UnifiedEntity>> {
+        if !self.walked.contains(logical_id.raw()) {
+            // See `try_resolve_logical_id`: who sees the live version sees no
+            // other version of the row.
+            if let Some(head) = self
+                .store
+                .try_live_table_row_head(self.collection, logical_id)?
+                .filter(|head| self.resolver.resolve_candidate(head).is_some())
+            {
+                return Ok(Some(self.with_schema(head)));
+            }
+            let mut rows = more_rows(self.walks)?;
+            rows.insert(logical_id.raw());
+            self.walk(rows)?;
+        }
+        let Some((_, id)) = self.found.get(&logical_id) else {
+            return Ok(None);
+        };
+        if let Some(entity) = self
+            .store
+            .try_get(self.collection, *id, usize::MAX)?
+            .filter(|entity| self.resolver.resolve_candidate(entity).is_some())
+        {
+            return Ok(Some(self.with_schema(entity)));
+        }
+        // Without a snapshot, a writer can have replaced it since the walk.
+        self.resolver
+            .try_resolve_logical_id(self.store, self.collection, logical_id)
+    }
+
+    fn walk(&mut self, rows: roaring::RoaringTreemap) -> crate::RedDBResult<()> {
+        self.walks += 1;
+        let snapshot = match &self.resolver.snapshot {
+            TableRowReadSnapshot::CurrentThread => super::impl_core::capture_current_snapshot(),
+            TableRowReadSnapshot::Captured(snapshot) => snapshot.clone(),
+        };
+        let has_snapshot = snapshot.is_some();
+        let resolver = match snapshot {
+            // The statement may not read all of these rows. `resolve` records
+            // the ones it does for a serializable transaction.
+            Some(mut snapshot) => {
+                snapshot.serializable_reader = None;
+                TableRowMvccReadResolver::captured(Some(snapshot))
+            }
+            None => self.resolver.clone(),
+        };
+        let found = &mut self.found;
+        self.store.try_for_each_version_of_rows(
+            self.collection,
+            |row| rows.contains(row.raw()),
+            |entity| {
+                if resolver.resolve_candidate(entity).is_some() {
+                    let version = (entity.xmin, entity.id);
+                    found
+                        .entry(entity.logical_id())
+                        .and_modify(|old| {
+                            if has_snapshot && version.0 >= old.0 {
+                                *old = version;
+                            }
+                        })
+                        .or_insert(version);
+                }
+                true
+            },
+        )?;
+        self.walked |= rows;
+        Ok(())
+    }
+
+    fn with_schema(&self, entity: UnifiedEntity) -> UnifiedEntity {
+        let mut entity = [entity];
+        if let Some(manager) = self.store.get_collection(self.collection) {
+            manager.restore_owned_row_schemas(entity.iter_mut());
+        }
+        let [entity] = entity;
+        entity
     }
 }
 

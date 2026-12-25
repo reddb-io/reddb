@@ -2226,6 +2226,17 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
+    }
+
+    /// Reads the collection once for the versions of all rows that `wanted`
+    /// accepts.
+    pub(crate) fn try_for_each_version_of_rows(
+        &self,
+        collection: &str,
+        wanted: impl Fn(EntityId) -> bool,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let Some(manager) = self.get_collection(collection) else {
@@ -2245,7 +2256,7 @@ impl UnifiedStore {
             let row = entity.logical_id();
             let live_elsewhere =
                 entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
-            if row != logical_id {
+            if !wanted(row) {
                 if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX {
                     walked.push((row, entity.id));
                 }
@@ -2253,7 +2264,7 @@ impl UnifiedStore {
             }
             // The walk just paid for this; spare the next reader.
             if live_elsewhere {
-                manager.remember_live_row_version(logical_id, entity.id);
+                manager.remember_live_row_version(row, entity.id);
             }
             visit(entity)
         });
