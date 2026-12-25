@@ -5070,6 +5070,12 @@ impl RedDBRuntime {
         if let Err(error) = store.ensure_entity_replicable(&new_version) {
             return Some(Err(error.into()));
         }
+        // A primary keeps every version in memory, so the budget is asked
+        // before one is added. Held until the version is in place.
+        let _memory = match self.primary_replication() {
+            Some(_) => Some(self.try_reserve_new_version(&plan.table, &new_version)?),
+            None => None,
+        };
 
         let xid = snap_mgr.begin_in(&plan.table);
         let new_id = store.next_entity_id();
