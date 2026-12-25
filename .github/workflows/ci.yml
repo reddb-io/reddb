@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {kind: profile, turns: 2, old: "15d7a0074c00e3729b311ada5e53f6b9919806b6", new: "5a6b75c612131037726e820eda563c5cf733e1e4", first: "5a6b75c612131037726e820eda563c5cf733e1e4"}
+          - {kind: profile, turns: 2, old: "867fd5d52a2490fe165ab669f4344b58d3333a1e", new: "6ec2dbb8af9a049deb55e72d57e0197c31d984d7", first: "6ec2dbb8af9a049deb55e72d57e0197c31d984d7"}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
