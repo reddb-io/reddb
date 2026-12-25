@@ -1227,14 +1227,8 @@ fn evaluate_entity_condition(
             if let Some(admitted) = exact {
                 return Ok(Some(admitted));
             }
-            // Entity-level evaluator can only resolve FieldRef-based
-            // operands. For expression-shaped predicates we return
-            // `true` so the row is NOT pre-filtered — downstream
-            // per-record evaluation (which has full `UnifiedRecord`
-            // context and the Expr walker) applies the real predicate.
-            // Correctness is preserved; selectivity at the scan layer
-            // is lost. The planner's `filter_compiled` layer also
-            // routes this variant through its `Fallback` opcode.
+            // An expression is evaluated on a whole record. Without a database
+            // it cannot be tested, so it accepts no row.
             //
             // Phase 2.5.5 RLS universal: non-TableRow entities (graph
             // nodes, vectors, queue messages, timeseries points) need
@@ -1242,7 +1236,7 @@ fn evaluate_entity_condition(
             // their native fields (node.properties, edge props,
             // message.payload, vector.metadata, timeseries.tags).
             let Some(db) = db else {
-                return Ok(Some(true));
+                return Ok(None);
             };
             let table_record = runtime_table_record_from_entity(entity.clone());
             let record = match table_record {

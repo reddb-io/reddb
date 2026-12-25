@@ -932,6 +932,10 @@ impl CompiledEntityFilter {
                     let compare = |a: &Value, b: &Value, op| try_compare_runtime_values(a, b, op);
                     push!(truth(is_between(&candidate, low, high, &compare)?));
                 }
+                // An empty list contains nothing, not even an unknown value.
+                CompiledEntityOp::InList { values, .. } if values.is_empty() => {
+                    push!(Truth::False);
+                }
                 CompiledEntityOp::InList { kind, values } => {
                     let candidate = known!(kind);
                     let compare = |a: &Value, b: &Value, op| try_compare_runtime_values(a, b, op);
@@ -1758,8 +1762,25 @@ mod tests {
         );
         assert_eq!(
             negated.evaluate(&entity),
-            CompiledEntityFilterDecision::Match
+            CompiledEntityFilterDecision::Reject
         );
+    }
+
+    #[test]
+    fn an_empty_list_contains_no_missing_value() {
+        let entity = make_row_entity(1, vec![("id".to_string(), Value::Integer(1))]);
+        let decide = |values: Vec<Value>, negated: bool| {
+            let field = FieldRef::column("", "marker");
+            let mut filter = Filter::In { field, values };
+            if negated {
+                filter = Filter::Not(Box::new(filter));
+            }
+            CompiledEntityFilter::compile(&filter, "users", "users").evaluate(&entity)
+        };
+        assert_eq!(decide(vec![], false), CompiledEntityFilterDecision::Reject);
+        assert_eq!(decide(vec![], true), CompiledEntityFilterDecision::Match);
+        let one = vec![Value::Integer(1)];
+        assert_eq!(decide(one, true), CompiledEntityFilterDecision::Reject);
     }
 
     #[test]

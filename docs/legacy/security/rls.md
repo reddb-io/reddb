@@ -85,7 +85,7 @@ ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 
 ### Hide some values
 
-A policy with `<>`, `!=`, `NOT` or `NOT IN` can also show rows whose column is
+Up to v1.62.28, a policy with `<>`, `!=`, `NOT` or `NOT IN` can also show rows whose column is
 `NULL` or missing, and let users change them. Add `AND <column> IS NOT NULL` to
 hide those rows:
 

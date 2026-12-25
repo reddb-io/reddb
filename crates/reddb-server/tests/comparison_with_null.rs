@@ -542,6 +542,8 @@ fn a_condition_around_an_unknown_one_sees_that_it_is_unknown() {
                 "n NOT IN (SELECT n FROM other WHERE n <> NULL)",
                 &[1, 2, 3, 4],
             ),
+            ("(n = 5) IS NULL", &[3, 4]),
+            ("COALESCE(n = 5, TRUE) = TRUE", &[1, 3, 4]),
             ("(n <> 5) IS NULL", &[3, 4]),
             ("(n <> 5) IS NOT NULL", &[1, 2]),
             ("(n = NULL) IS NULL", &[1, 2, 3, 4]),
