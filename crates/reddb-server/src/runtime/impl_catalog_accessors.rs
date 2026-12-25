@@ -334,6 +334,8 @@ impl RedDBRuntime {
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
+        // Those that have not started yet don't take a place for the wait.
+        let _held = self.execution_admission().hold_writers();
         let _admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();

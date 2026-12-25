@@ -5,6 +5,7 @@
 //! a bounded FIFO queue. The embedded API does not use this component: it is a
 //! server-transport boundary, not an engine primitive.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,6 +35,26 @@ pub fn execution_admission_gate_disabled() -> bool {
     std::env::var(DISABLE_EXECUTION_ADMISSION_GATE_ENV)
         .map(|raw| parse_gate_disabled_flag(&raw))
         .unwrap_or(false)
+}
+
+/// How long a write stays in the queue for a save that holds the writers. After
+/// that it takes a place as any other statement, and waits at the save's gate.
+const SAVE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Whether a statement changes rows, by its first word. A write that this
+/// misses takes a place during a save, and lends it (see [`lend_place_while`]).
+pub(crate) fn sql_writes_rows(sql: &[u8]) -> bool {
+    const WRITES: [&[u8]; 7] = [
+        b"INSERT", b"UPDATE", b"DELETE", b"UPSERT", b"MERGE", b"PUT", b"COMMIT",
+    ];
+    let sql = sql.trim_ascii_start();
+    let word = sql
+        .iter()
+        .position(|byte| !byte.is_ascii_alphabetic())
+        .unwrap_or(sql.len());
+    WRITES
+        .iter()
+        .any(|write| sql[..word].eq_ignore_ascii_case(write))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1076,8 +1097,8 @@ struct Inner {
     /// Lock-free mirror of `state.reserve_policy.effective_bulk_limit(active_max)`,
     /// updated under `state.lock()` on every policy change (`B-84b` / `B-105`).
     effective_bulk_limit: PaddedAtomicUsize,
-    /// Slots of statements that wait for another client ([`LentSlot`]). Both
-    /// limits are higher by as many.
+    /// Slots of statements that wait for another client or for a save
+    /// ([`LentSlot`]). Both limits are higher by as many.
     lent: PaddedAtomicUsize,
     /// Thread-striped immediate-admission counters eliminating cross-core MESI
     /// bouncing on uncontended point-read bursts (`B-105`). Heap-boxed so
@@ -1085,6 +1106,8 @@ struct Inner {
     admit_stripes: Box<[AdmitStatStripe]>,
     txn_gate: TransactionAdmissionGate,
     pre_auth: PreAuthAdmission,
+    /// Saves that hold the writers now.
+    saves: AtomicUsize,
     state: Mutex<State>,
     dashboard_dedupe: parking_lot::RwLock<
         Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>>,
@@ -1132,6 +1155,8 @@ struct State {
 struct Waiter {
     id: u64,
     latency: bool,
+    /// Stays in the queue while a save holds the writers.
+    writes: bool,
     started: Instant,
     target: Target,
 }
@@ -1213,13 +1238,97 @@ impl Drop for ExecutionPermit {
 
 /// While it exists, one more statement can run. For a statement that waits
 /// until another client ends its transaction: with all slots taken by such
-/// waits, that client could not run the statement that ends them (B-1022).
+/// waits, that client could not run the statement that ends them (B-1022). Also
+/// for one that waits for a save, so that reads go on (B-1083).
 pub(crate) struct LentSlot(ExecutionAdmission);
 
 impl Drop for LentSlot {
     fn drop(&mut self) {
         self.0.inner.lent.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// A save holds the writers for as long as this lives. A write that comes to
+/// the queue meanwhile stays there without a place, and reads pass it.
+pub(crate) struct WritersHeld(ExecutionAdmission);
+
+impl Drop for WritersHeld {
+    fn drop(&mut self) {
+        self.0.inner.saves.fetch_sub(1, Ordering::SeqCst);
+        // Whoever saw the save asked under this lock.
+        self.0.progress(self.0.inner.state.lock());
+    }
+}
+
+/// The place that this thread's statement runs in.
+enum Place {
+    Owned(ExecutionPermit),
+    Shared(Arc<ExecutionPermit>),
+}
+
+thread_local! {
+    static PLACE: RefCell<Option<Place>> = const { RefCell::new(None) };
+}
+
+/// This thread works in a place until this value goes away.
+pub(crate) struct PlaceInUse {
+    outer: Option<Place>,
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl PlaceInUse {
+    fn enter(place: Place) -> Self {
+        Self {
+            outer: PLACE.with(|current| current.replace(Some(place))),
+            _same_thread: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn enter_shared(permit: Arc<ExecutionPermit>) -> Self {
+        Self::enter(Place::Shared(permit))
+    }
+}
+
+impl Drop for PlaceInUse {
+    fn drop(&mut self) {
+        let done = PLACE.with(|current| current.replace(self.outer.take()));
+        // Not inside of the cell: it wakes the next one in the queue.
+        drop(done);
+    }
+}
+
+impl ExecutionPermit {
+    /// Work in this place on this thread. The place is free when the guard goes.
+    pub(crate) fn enter(self) -> PlaceInUse {
+        PlaceInUse::enter(Place::Owned(self))
+    }
+
+    /// Let others use this place while its statement waits for a save. No more
+    /// than twice as many threads as places work or wait because of it.
+    fn lend(&self) -> Option<LentSlot> {
+        let gate = &self.admission;
+        // A place of the HTTP pool belongs to a thread, and there is no other.
+        if self.blocking || gate.inner.saves.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let state = gate.inner.state.lock();
+        (gate.lent() < gate.active_max()).then(|| gate.lend_slot_locked(state))
+    }
+}
+
+/// `wait` blocks this thread. If it waits for a save, others use the place of
+/// its statement meanwhile: writers that were on their way when the save began
+/// would otherwise keep the reads out until it ends.
+pub(crate) fn lend_place_while<T>(wait: impl FnOnce() -> T) -> T {
+    let lent = PLACE.with(|place| {
+        place.borrow().as_ref().and_then(|place| match place {
+            Place::Owned(permit) => permit.lend(),
+            Place::Shared(permit) => permit.lend(),
+        })
+    });
+    let result = wait();
+    drop(lent);
+    result
 }
 
 /// Removes a waiter synchronously on timeout or disconnect. Once a worker
@@ -1259,6 +1368,15 @@ impl Registration {
 
     pub(crate) fn disarm(&mut self) {
         self.id = None;
+    }
+
+    /// The write keeps its turn in the queue and is taken as any other work.
+    fn wait_no_longer_for_saves(&self) {
+        let mut state = self.admission.inner.state.lock();
+        if let Some(waiter) = state.waiting.iter_mut().find(|w| Some(w.id) == self.id) {
+            waiter.writes = false;
+        }
+        self.admission.progress(state);
     }
 }
 
@@ -1325,6 +1443,7 @@ impl ExecutionAdmission {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 txn_gate: TransactionAdmissionGate::from_tuning_plan(plan),
+                saves: AtomicUsize::new(0),
                 pre_auth: PreAuthAdmission::from_tuning_plan(plan),
                 state: Mutex::default(),
                 dashboard_dedupe: parking_lot::RwLock::new(None),
@@ -1359,6 +1478,7 @@ impl ExecutionAdmission {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 4),
+                saves: AtomicUsize::new(0),
                 pre_auth: PreAuthAdmission::new(pre_auth_active, pre_auth_queued),
                 state: Mutex::default(),
                 dashboard_dedupe: parking_lot::RwLock::new(None),
@@ -1738,7 +1858,10 @@ impl ExecutionAdmission {
 
     /// Lets another statement run while the caller waits.
     pub(crate) fn lend_slot(&self) -> LentSlot {
-        let state = self.inner.state.lock();
+        self.lend_slot_locked(self.inner.state.lock())
+    }
+
+    fn lend_slot_locked(&self, state: parking_lot::MutexGuard<'_, State>) -> LentSlot {
         self.inner.lent.0.fetch_add(1, Ordering::AcqRel);
         self.progress(state);
         LentSlot(self.clone())
@@ -1883,7 +2006,8 @@ impl ExecutionAdmission {
 
     // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
     // reserve when default-OFF, or the configured opt-in analytics cap / OLTP
-    // reserve). Within either class, never skip an older job.
+    // reserve). Within either class, never skip an older job. A save passes
+    // over the writes: they would only wait for it in their places.
     fn next(
         &self,
         state: &State,
@@ -1894,10 +2018,12 @@ impl ExecutionAdmission {
         if active >= self.active_max() + self.lent() || state.waiting.is_empty() {
             return None;
         }
+        let save = self.inner.saves.load(Ordering::SeqCst) != 0;
+        let ready = |waiter: &Waiter| !(save && waiter.writes);
         // When analytics/bulk is at or above its cap while total active slots
         // remain open for OLTP, admit the oldest waiting OLTP request directly.
         if bulk_active >= bulk_limit {
-            return state.waiting.iter().position(|w| w.latency);
+            return state.waiting.iter().position(|w| w.latency && ready(w));
         }
         // Keep the reserved query eligible when a bulk worker returns before
         // the extra thread wakes. Within either class, never skip an older job.
@@ -1906,9 +2032,12 @@ impl ExecutionAdmission {
             && bulk_active + state.bulk_waiting >= bulk_limit
             && state.bulk_waiting < state.waiting.len()
         {
-            return state.waiting.iter().position(|w| w.latency);
+            let query = state.waiting.iter().position(|w| w.latency && ready(w));
+            if query.is_some() {
+                return query;
+            }
         }
-        Some(0)
+        state.waiting.iter().position(ready)
     }
 
     fn take_from_waiter(
@@ -2016,6 +2145,24 @@ impl ExecutionAdmission {
         }
     }
 
+    /// Called by a save before it stops the writers.
+    pub(crate) fn hold_writers(&self) -> WritersHeld {
+        self.inner.saves.fetch_add(1, Ordering::SeqCst);
+        WritersHeld(self.clone())
+    }
+
+    pub(crate) fn writers_are_held(&self) -> bool {
+        self.inner.saves.load(Ordering::SeqCst) != 0
+    }
+
+    /// `writes`: the statement changes rows and would only wait for a save.
+    pub(crate) fn try_acquire_work(&self, latency: bool, writes: bool) -> Option<ExecutionPermit> {
+        if writes && self.writers_are_held() {
+            return None;
+        }
+        self.try_acquire_classified(latency)
+    }
+
     pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
         self.acquire_classified(false).await
     }
@@ -2028,12 +2175,30 @@ impl ExecutionAdmission {
         &self,
         latency: bool,
     ) -> Result<ExecutionPermit, ExecutionAdmissionError> {
-        if let Some(permit) = self.try_acquire_classified(latency) {
+        self.acquire_work(latency, false).await
+    }
+
+    pub(crate) async fn acquire_work(
+        &self,
+        latency: bool,
+        writes: bool,
+    ) -> Result<ExecutionPermit, ExecutionAdmissionError> {
+        if let Some(permit) = self.try_acquire_work(latency, writes) {
             return Ok(permit);
         }
         let (tx, mut rx) = oneshot::channel();
-        let mut registration = self.enqueue(latency, Target::Async(tx))?;
-        let result = (&mut rx).await;
+        let mut registration = self.enqueue(latency, writes, Target::Async(tx))?;
+        let mut early = None;
+        if writes {
+            early = tokio::time::timeout(SAVE_PATIENCE, &mut rx).await.ok();
+            if early.is_none() {
+                registration.wait_no_longer_for_saves();
+            }
+        }
+        let result = match early {
+            Some(result) => result,
+            None => (&mut rx).await,
+        };
         registration.disarm();
         result.map_err(|_| ExecutionAdmissionError::Closed)
     }
@@ -2045,12 +2210,17 @@ impl ExecutionAdmission {
         pool: &Handle,
         run: impl FnOnce(ExecutionPermit) + Send + 'static,
     ) -> Result<Registration, ExecutionAdmissionError> {
-        self.enqueue(latency, Target::Blocking(pool.clone(), Box::new(run)))
+        self.enqueue(
+            latency,
+            false,
+            Target::Blocking(pool.clone(), Box::new(run)),
+        )
     }
 
     fn enqueue(
         &self,
         latency: bool,
+        writes: bool,
         target: Target,
     ) -> Result<Registration, ExecutionAdmissionError> {
         let started = Instant::now();
@@ -2067,7 +2237,8 @@ impl ExecutionAdmission {
         let bulk_limit = self.bulk_limit_locked(&state);
         // Include jobs whose thread has not started, even when the operator
         // has configured zero overflow slots. They are not active calls.
-        if active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
+        let active_max = self.active_max() + self.lent();
+        if active + state.waiting.len() >= active_max.saturating_add(self.queued_max())
             || (!latency
                 && bulk_active + state.bulk_waiting >= bulk_limit.saturating_add(self.queued_max()))
         {
@@ -2089,6 +2260,7 @@ impl ExecutionAdmission {
         state.waiting.push_back(Waiter {
             id,
             latency,
+            writes,
             started,
             target,
         });
@@ -2173,6 +2345,113 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
     use tokio::sync::Barrier;
+
+    #[test]
+    fn the_first_word_tells_whether_a_statement_changes_rows() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "  \n update t set a = 1",
+            "Delete\tFROM t",
+            "COMMIT",
+            "commit;",
+        ] {
+            assert!(sql_writes_rows(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "",
+            "SELECT 1",
+            "INSERTED",
+            "UPDATES t",
+            "BEGIN",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+        ] {
+            assert!(!sql_writes_rows(sql.as_bytes()), "{sql}");
+        }
+    }
+
+    /// Writes keep their turn in the queue during a save, and reads pass them.
+    #[tokio::test]
+    async fn writes_wait_for_a_save_without_a_place() {
+        // One place less is there for bulk work, so its queue ends earlier.
+        for (latency, admitted) in [(true, 5), (false, 4)] {
+            let gate = ExecutionAdmission::new(2, 3);
+            let save = gate.hold_writers();
+            assert!(gate.try_acquire_work(latency, true).is_none());
+            let turns = Arc::new(Mutex::new(Vec::new()));
+            let mut writes = Vec::new();
+            for turn in 0..6 {
+                let (waiting, turns) = (gate.clone(), Arc::clone(&turns));
+                writes.push(tokio::spawn(async move {
+                    let place = waiting.acquire_work(latency, true).await;
+                    if place.is_ok() {
+                        turns.lock().push(turn);
+                        tokio::task::yield_now().await;
+                    }
+                    place.map(drop)
+                }));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(gate.active(), 0, "a write took a place during a save");
+            let reads = [(); 2].map(|()| gate.try_acquire_work(true, false).expect("a read"));
+            assert!(gate.try_acquire_work(true, false).is_none());
+            drop(reads);
+            assert!(turns.lock().is_empty());
+
+            drop(save);
+            let mut done = 0;
+            for write in writes {
+                let write = tokio::time::timeout(Duration::from_secs(20), write);
+                match write.await.expect("forgotten").expect("a write") {
+                    Ok(()) => done += 1,
+                    Err(error) => assert_eq!(error, ExecutionAdmissionError::QueueFull),
+                }
+            }
+            assert_eq!(done, admitted, "latency {latency}");
+            assert!(turns.lock().is_sorted(), "{:?}", turns.lock());
+            assert_eq!((gate.active(), gate.queued()), (0, 0));
+        }
+    }
+
+    /// A save can last long. After a while a write goes on as it did before
+    /// it had to stay in the queue.
+    #[tokio::test]
+    async fn a_write_does_not_wait_for_a_long_save_in_the_queue() {
+        let gate = ExecutionAdmission::new(1, 1);
+        let _save = gate.hold_writers();
+        let began = Instant::now();
+        let place = tokio::time::timeout(SAVE_PATIENCE * 4, gate.acquire_work(true, true))
+            .await
+            .expect("the write waits for the end of the save");
+        assert!(place.is_ok());
+        assert!(began.elapsed() >= SAVE_PATIENCE);
+    }
+
+    /// Statements that were on their way when the save began.
+    #[test]
+    fn a_statement_that_waits_for_a_save_lends_its_place() {
+        let gate = ExecutionAdmission::new(2, 2);
+        let places = || (gate.active(), gate.lent());
+        let mine = gate.try_acquire_classified(false).expect("a place").enter();
+        let other = gate.try_acquire_classified(true).expect("a place");
+        lend_place_while(|| assert_eq!(places(), (2, 0), "lent without a save"));
+        let save = gate.hold_writers();
+        lend_place_while(|| {
+            assert_eq!(places(), (2, 1));
+            let read = gate.try_acquire_work(true, false);
+            assert!(read.is_some(), "a read finds no place");
+        });
+        assert_eq!(places(), (2, 0), "it has its place again");
+        assert!(gate.try_acquire_work(true, false).is_none());
+        // Whoever gets a lent place keeps it, although its owner is back.
+        let read = lend_place_while(|| gate.try_acquire_work(true, false)).expect("a read");
+        assert_eq!(places(), (3, 0));
+        assert!(gate.try_acquire_work(true, false).is_none());
+        drop((read, other, save));
+        assert_eq!(places(), (1, 0));
+        drop(mine);
+        assert_eq!(places(), (0, 0));
+        lend_place_while(|| assert_eq!(places(), (0, 0), "a thread without a place"));
+    }
 
     #[test]
     fn returning_bulk_worker_keeps_the_probe_reserve_and_fifo_per_class() {
