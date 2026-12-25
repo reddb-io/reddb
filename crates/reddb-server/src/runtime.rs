@@ -2226,6 +2226,9 @@ mod event_filter;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
+mod exists_groups;
+#[cfg(test)]
+mod exists_groups_tests;
 mod expr_eval;
 pub(crate) mod fast_hash;
 #[cfg(test)]

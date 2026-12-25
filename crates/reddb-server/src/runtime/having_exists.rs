@@ -1,6 +1,7 @@
 //! Bind a HAVING EXISTS to one outer group and an ordinary inner SELECT.
 
 use super::authz::policy_columns::collect_expr_columns;
+use super::exists_groups::RowGroups;
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::join_filter::evaluate_runtime_filter_result_with_db;
 use super::nested_from::{Has, Relation};
@@ -419,13 +420,19 @@ impl RedDBRuntime {
     }
 
     /// Whether one of `rows`, which `inner` stands for, passes its conditions.
-    fn any_row_matches(&self, rows: &[UnifiedRecord], inner: TableQuery) -> RedDBResult<bool> {
+    fn any_row_matches<'r>(
+        &self,
+        rows: impl IntoIterator<Item = &'r UnifiedRecord>,
+        inner: TableQuery,
+    ) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
         }
         let predicate = inner.where_expr.map(conditions);
         let mut offset = inner.offset.unwrap_or(0);
         for record in rows {
+            #[cfg(test)]
+            super::exists_groups_tests::ROWS_TESTED.with(|rows| rows.set(rows.get() + 1));
             super::function_budget::charge(1)?;
             super::query_budget::charge(1)?;
             if let Some(filter) = &predicate {
@@ -531,6 +538,8 @@ impl DeletePredicate<'_> {
 
 pub(super) struct RowExists<'a> {
     rows: HashMap<String, Vec<UnifiedRecord>>,
+    /// For a subquery with `column = outer value`: its rows by that column.
+    groups: Vec<RowGroups>,
     /// The columns of the outer row that a subquery reads.
     pub(super) outer_columns: BTreeSet<String>,
     memory: super::memory_admission::MutationMemoryReservations<'a>,
@@ -577,6 +586,7 @@ impl<'a> RowExists<'a> {
         let written = written_table(table, alias);
         let mut plan = Self {
             rows: HashMap::new(),
+            groups: Vec::new(),
             outer_columns: BTreeSet::new(),
             memory: super::memory_admission::MutationMemoryReservations::new(runtime),
             runtime,
@@ -637,6 +647,10 @@ impl<'a> RowExists<'a> {
                 )?;
                 plan.rows.insert(inner.table.clone(), rows);
             }
+            if let Some(rows) = plan.rows.get(&inner.table) {
+                let groups = RowGroups::build(runtime, rows, inner, &mut plan.memory)?;
+                plan.groups.extend(groups);
+            }
             args.extend(bindings);
             Ok(true)
         })?;
@@ -652,6 +666,13 @@ impl<'a> RowExists<'a> {
     }
 
     pub(super) fn matches(&self, query: &QueryExpr, params: &[Value]) -> RedDBResult<bool> {
+        let places = match query {
+            QueryExpr::Table(inner) => self
+                .groups
+                .iter()
+                .find_map(|groups| groups.places(inner, params)),
+            _ => None,
+        };
         let QueryExpr::Table(inner) =
             bind(query, params).map_err(|err| query_error(err.to_string()))?
         else {
@@ -660,8 +681,13 @@ impl<'a> RowExists<'a> {
         if inner.limit == Some(0) {
             return Ok(false);
         }
-        self.runtime
-            .any_row_matches(&self.rows[&inner.table], inner)
+        let rows = &self.rows[&inner.table];
+        match places {
+            Some(places) => self
+                .runtime
+                .any_row_matches(places.map(|place| &rows[place]), inner),
+            None => self.runtime.any_row_matches(rows, inner),
+        }
     }
 }
 
