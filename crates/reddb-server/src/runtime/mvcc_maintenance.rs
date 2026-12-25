@@ -1162,6 +1162,75 @@ mod tests {
         );
     }
 
+    /// The next save has a log record for every changed row, up to a limit for
+    /// all tables together. Beside the writers the removed versions filled it,
+    /// and the save copied whole tables.
+    #[test]
+    fn a_removed_version_gives_back_the_room_of_its_log_record() {
+        use crate::storage::unified::store::take_republished_collections;
+        const ROWS: usize = 1_000;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("room.rdb");
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .unwrap();
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let runtime = open();
+        runtime
+            .execute_query("CREATE TABLE room (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let values = (0..ROWS)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO room (id, n) VALUES {values}"))
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        let store = runtime.db().store();
+        let before = store.kept_row_references();
+        for _ in 0..3 {
+            runtime.execute_query("UPDATE room SET n = n + 1").unwrap();
+        }
+        let after_updates = store.kept_row_references();
+        assert!(
+            after_updates >= before + 3 * ROWS,
+            "{before} before the updates, {after_updates} after them"
+        );
+        runtime.remove_dead_versions_before_checkpoint(false);
+        let after_removal = store.kept_row_references();
+        assert!(
+            after_removal <= before + ROWS + 50,
+            "{before} before the updates, {after_updates} after them, {after_removal} left"
+        );
+
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("room:"))
+            .collect();
+        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
+        drop(store);
+        drop(runtime);
+        let result = open()
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM room")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), ROWS.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (3 * ROWS).to_string()
+        );
+    }
+
     /// A copy is staged in durable batches so that other statements commit
     /// between them. A checkpoint taken by a caller that holds the publication
     /// lock, as one taken at the start of a statement does, leaves them no

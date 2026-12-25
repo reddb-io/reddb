@@ -3136,6 +3136,22 @@ impl UnifiedStore {
             .remember(references, limit);
     }
 
+    /// The cleanup removed these versions. Their references would fill the
+    /// limit that the rows which are still there share, and at that limit the
+    /// next checkpoint copies whole tables.
+    pub(super) fn forget_removed_versions(&self, collection: &str, ids: &[EntityId]) {
+        self.checkpoint_durable_rows
+            .write()
+            .references
+            .forget_rows(collection, ids);
+    }
+
+    /// Rows whose log record is kept for the next checkpoint.
+    #[cfg(test)]
+    pub(crate) fn kept_row_references(&self) -> usize {
+        self.checkpoint_durable_rows.read().references.row_count()
+    }
+
     pub(super) fn carry_replayed_rows_past_tail_cut(&self, generation: u64) {
         self.checkpoint_durable_rows
             .write()

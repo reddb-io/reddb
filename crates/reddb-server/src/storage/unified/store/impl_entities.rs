@@ -2994,6 +2994,9 @@ impl UnifiedStore {
         {
             manager.confirm_logged_removals(&deleted_ids);
         }
+        if between_walks.is_some() {
+            self.forget_removed_versions(collection, &deleted_ids);
+        }
 
         if updated_tree {
             // Paced GC must also pace publication: otherwise grouped WAL
