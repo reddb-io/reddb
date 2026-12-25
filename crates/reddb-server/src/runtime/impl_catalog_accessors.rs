@@ -359,7 +359,7 @@ impl RedDBRuntime {
         } else {
             0
         };
-        let _admission = loop {
+        let admission = loop {
             let admission = self.index_store_ref().admit_checkpoint();
             // One statement may have changed more rows of another table than
             // its journal holds, while these were copied. Nobody is held yet:
@@ -404,6 +404,9 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
+                    // The statements at the gate, too: what follows is work
+                    // that nobody has to wait for.
+                    drop(admission);
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,
@@ -414,6 +417,7 @@ impl RedDBRuntime {
                         callback();
                     }
                     drop(retired_btrees);
+                    store.free_replaced_memory();
                     checkpoint_phase(started, "publish_catalog");
                     #[cfg(test)]
                     checkpoint_cut_test::after_data_cut();
