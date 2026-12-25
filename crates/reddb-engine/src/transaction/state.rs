@@ -30,6 +30,16 @@ impl std::fmt::Display for SavepointError {
 
 impl std::error::Error for SavepointError {}
 
+/// Why the open transaction keeps its isolation level and access mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacteristicsError {
+    NoTransaction,
+    /// A statement has run.
+    Used,
+    /// `ROLLBACK TO SAVEPOINT` could not take the change back.
+    InSavepoint,
+}
+
 pub struct RollbackToSavepoint {
     pub savepoint_xid: Xid,
     pub aborted_xids: Vec<Xid>,
@@ -37,7 +47,7 @@ pub struct RollbackToSavepoint {
 
 /// The isolation level a connection chose for the transactions it begins without
 /// naming one. `None` is the level of the server.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ChosenIsolation {
     /// What the connection began with. `RESET` returns to it.
     initial: Option<IsolationLevel>,
@@ -46,6 +56,41 @@ struct ChosenIsolation {
     before: Option<Option<IsolationLevel>>,
     /// Until the open transaction ends.
     local: Option<Option<IsolationLevel>>,
+    /// What a `ROLLBACK TO SAVEPOINT` returns to.
+    savepoints: Vec<KeptIsolation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeptIsolation {
+    /// The number of open savepoints when the level first changed under them.
+    open: usize,
+    chosen: Option<IsolationLevel>,
+    local: Option<Option<IsolationLevel>>,
+}
+
+impl ChosenIsolation {
+    /// Call it before a change, with the number of open savepoints.
+    fn keep_for_savepoint(&mut self, open: usize) {
+        if self.savepoints.last().map_or(0, |last| last.open) < open {
+            self.savepoints.push(KeptIsolation {
+                open,
+                chosen: self.chosen,
+                local: self.local,
+            });
+        }
+    }
+
+    /// Forget the changes under more than `position` savepoints, and return
+    /// what was chosen before the first of them.
+    fn take_changes_after(&mut self, position: usize) -> Option<KeptIsolation> {
+        let first = self
+            .savepoints
+            .iter()
+            .position(|kept| kept.open > position)?;
+        let kept = self.savepoints[first];
+        self.savepoints.truncate(first);
+        Some(kept)
+    }
 }
 
 /// Volatile connection state for a host transaction dispatcher.
@@ -103,6 +148,7 @@ impl TransactionState {
             snapshot: self.snapshot_manager.snapshot(xid),
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
+            used: Default::default(),
         };
         let mut contexts = self.contexts.write();
         contexts.insert(connection_id, context);
@@ -118,6 +164,43 @@ impl TransactionState {
             .read()
             .get(&connection_id)
             .map(|context| (context.isolation, context.read_only))
+    }
+
+    /// Change the open transaction, as if it had begun with these. `None` keeps
+    /// what it has. Only `READ ONLY` may come after its first statement.
+    pub fn set_characteristics(
+        &self,
+        connection_id: u64,
+        level: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    ) -> Result<(), CharacteristicsError> {
+        let mut contexts = self.contexts.write();
+        let context = contexts
+            .get_mut(&connection_id)
+            .ok_or(CharacteristicsError::NoTransaction)?;
+        let level = level.filter(|level| *level != context.isolation);
+        let read_only = read_only.filter(|read_only| *read_only != context.read_only);
+        if level.is_none() && read_only.is_none() {
+            return Ok(());
+        }
+        if !context.savepoints.is_empty() {
+            return Err(CharacteristicsError::InSavepoint);
+        }
+        if context.used.get() && (level.is_some() || read_only == Some(false)) {
+            return Err(CharacteristicsError::Used);
+        }
+        if let Some(level) = level {
+            if level == IsolationLevel::Serializable {
+                self.snapshot_manager.begin_serializable(context.xid);
+            } else if context.isolation == IsolationLevel::Serializable {
+                self.snapshot_manager.leave_serializable(context.xid);
+            }
+            context.isolation = level;
+        }
+        if let Some(read_only) = read_only {
+            context.read_only = read_only;
+        }
+        Ok(())
     }
 
     pub fn commit<E, Publication>(
@@ -234,6 +317,7 @@ impl TransactionState {
                 name: name.to_string(),
             })?;
         let released = context.savepoints.len() - position;
+        self.release_isolation_changes(connection_id, position);
         context.released_sub_xids.extend(
             context
                 .savepoints
@@ -310,6 +394,7 @@ impl TransactionState {
             aborted_xids,
         };
         let prepared = prepare(&rollback);
+        self.undo_isolation_changes(connection_id, position);
         for xid in &rollback.aborted_xids {
             self.snapshot_manager.rollback(*xid);
         }
@@ -320,7 +405,10 @@ impl TransactionState {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.contexts.read().get(&connection_id).cloned()
+        let contexts = self.contexts.read();
+        let context = contexts.get(&connection_id)?;
+        context.used.set();
+        Some(context.clone())
     }
 
     #[inline]
@@ -375,10 +463,10 @@ impl TransactionState {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.contexts
-            .read()
-            .get(&connection_id)
-            .map(TxnContext::writer_xid)
+        let contexts = self.contexts.read();
+        let context = contexts.get(&connection_id)?;
+        context.used.set();
+        Some(context.writer_xid())
     }
 
     pub fn own_xids(&self, connection_id: u64) -> HashSet<Xid> {
@@ -412,7 +500,8 @@ impl TransactionState {
         let unused = entry.initial.is_none()
             && entry.chosen.is_none()
             && entry.before.is_none()
-            && entry.local.is_none();
+            && entry.local.is_none()
+            && entry.savepoints.is_empty();
         if unused {
             all.remove(&connection_id);
         }
@@ -443,7 +532,9 @@ impl TransactionState {
     /// rollback of the open transaction takes the choice back.
     pub fn choose_isolation(&self, connection_id: u64, level: Option<IsolationLevel>) {
         let in_transaction = self.in_transaction(connection_id);
+        let savepoints = self.open_savepoints(connection_id);
         self.change_isolation(connection_id, |entry| {
+            entry.keep_for_savepoint(savepoints);
             if in_transaction {
                 entry.before.get_or_insert(entry.chosen);
             }
@@ -455,10 +546,51 @@ impl TransactionState {
     /// The same until the open transaction ends. Without one it does nothing.
     pub fn choose_local_isolation(&self, connection_id: u64, level: Option<IsolationLevel>) {
         if self.in_transaction(connection_id) {
+            let savepoints = self.open_savepoints(connection_id);
             self.change_isolation(connection_id, |entry| {
+                entry.keep_for_savepoint(savepoints);
                 entry.local = Some(level.or(entry.initial));
             });
         }
+    }
+
+    fn open_savepoints(&self, connection_id: u64) -> usize {
+        let contexts = self.contexts.read();
+        contexts
+            .get(&connection_id)
+            .map_or(0, |context| context.savepoints.len())
+    }
+
+    /// After `ROLLBACK TO` the savepoint at `position`.
+    fn undo_isolation_changes(&self, connection_id: u64, position: usize) {
+        if self.chosen_isolation_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.change_isolation(connection_id, |entry| {
+            if let Some(kept) = entry.take_changes_after(position) {
+                entry.chosen = kept.chosen;
+                entry.local = kept.local;
+            }
+        });
+    }
+
+    /// After `RELEASE` of the savepoint at `position`: its changes now belong
+    /// to the savepoint around it, or to the transaction.
+    fn release_isolation_changes(&self, connection_id: u64, position: usize) {
+        if self.chosen_isolation_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.change_isolation(connection_id, |entry| {
+            let Some(kept) = entry.take_changes_after(position) else {
+                return;
+            };
+            if entry.savepoints.last().map_or(0, |last| last.open) < position {
+                entry.savepoints.push(KeptIsolation {
+                    open: position,
+                    ..kept
+                });
+            }
+        });
     }
 
     /// For a connection that closes.
@@ -473,6 +605,7 @@ impl TransactionState {
             return;
         }
         self.change_isolation(connection_id, |entry| {
+            entry.savepoints.clear();
             entry.local = None;
             if let Some(before) = entry.before.take().filter(|_| !committed) {
                 entry.chosen = before;
@@ -491,6 +624,88 @@ mod tests {
     use crate::transaction::IsolationLevel;
 
     use super::TransactionState;
+
+    #[test]
+    fn a_transaction_changes_only_before_its_first_statement() {
+        use super::CharacteristicsError::{InSavepoint, NoTransaction, Used};
+        use IsolationLevel::{ReadCommitted, Serializable, SnapshotIsolation};
+        let state = TransactionState::new();
+        assert_eq!(
+            state.set_characteristics(1, None, Some(true)),
+            Err(NoTransaction)
+        );
+        state.begin(1, SnapshotIsolation);
+        for level in [Serializable, ReadCommitted, SnapshotIsolation, Serializable] {
+            assert_eq!(state.set_characteristics(1, Some(level), None), Ok(()));
+        }
+        assert_eq!(state.set_characteristics(1, None, Some(true)), Ok(()));
+        assert_eq!(state.set_characteristics(1, None, Some(false)), Ok(()));
+        assert_eq!(state.characteristics(1), Some((Serializable, false)));
+
+        state.savepoint(1, "a");
+        assert_eq!(
+            state.set_characteristics(1, None, Some(true)),
+            Err(InSavepoint)
+        );
+        state.release_savepoint(1, "a").unwrap();
+
+        state.current_snapshot(1);
+        assert_eq!(
+            state.set_characteristics(1, Some(ReadCommitted), None),
+            Err(Used)
+        );
+        // What it has is no change.
+        let same = state.set_characteristics(1, Some(Serializable), Some(false));
+        assert_eq!(same, Ok(()));
+        assert_eq!(state.set_characteristics(1, None, Some(true)), Ok(()));
+        assert_eq!(state.set_characteristics(1, None, Some(false)), Err(Used));
+        assert_eq!(state.characteristics(1), Some((Serializable, true)));
+        state.rollback(1);
+
+        // A write asks for the number, not for the snapshot.
+        state.begin(1, SnapshotIsolation);
+        state.writer_xid(1);
+        assert_eq!(
+            state.set_characteristics(1, Some(Serializable), None),
+            Err(Used)
+        );
+    }
+
+    #[test]
+    fn a_rollback_to_a_savepoint_takes_the_chosen_level_back() {
+        use IsolationLevel::{ReadCommitted, ReadUncommitted, Serializable, SnapshotIsolation};
+        let state = TransactionState::new();
+        let chosen = || state.chosen_isolation(1);
+        state.choose_isolation(1, Some(ReadCommitted));
+        state.begin(1, SnapshotIsolation);
+        state.savepoint(1, "a");
+        state.choose_isolation(1, Some(Serializable));
+        state.savepoint(1, "b");
+        state.choose_local_isolation(1, Some(ReadUncommitted));
+        state.choose_isolation(1, Some(SnapshotIsolation));
+        state.rollback_to_savepoint(1, "b").unwrap();
+        assert_eq!(chosen(), Some(Serializable));
+
+        // The changes of a released savepoint belong to the one around it.
+        state.savepoint(1, "c");
+        state.choose_isolation(1, Some(ReadUncommitted));
+        state.release_savepoint(1, "c").unwrap();
+        assert_eq!(chosen(), Some(ReadUncommitted));
+        state.rollback_to_savepoint(1, "a").unwrap();
+        assert_eq!(chosen(), Some(ReadCommitted));
+
+        // Released into the transaction, only its own rollback undoes them.
+        state.savepoint(1, "d");
+        state.choose_isolation(1, Some(Serializable));
+        state.release_savepoint(1, "d").unwrap();
+        state.savepoint(1, "e");
+        state.rollback_to_savepoint(1, "e").unwrap();
+        assert_eq!(chosen(), Some(Serializable));
+        state.rollback(1);
+        assert_eq!(chosen(), Some(ReadCommitted));
+        state.choose_isolation(1, None);
+        assert!(state.chosen_isolation.read().is_empty());
+    }
 
     #[test]
     fn begin_commit_and_rollback_update_snapshot_state() {

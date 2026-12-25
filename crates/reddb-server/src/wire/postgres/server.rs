@@ -1919,6 +1919,7 @@ where
                 send_error(stream, "26000", "prepared statement does not exist").await?;
                 return Ok(false);
             }
+            let read_only = SESSION.try_with(Session::is_read_only).ok();
             let ran = run_plan(
                 runtime,
                 auth_context,
@@ -1927,6 +1928,9 @@ where
                 &portal.params,
                 false,
             );
+            if SESSION.try_with(Session::is_read_only).ok() != read_only {
+                super::sql_session::report_read_only(stream).await?;
+            }
             let replaced = portal.plan.prepared_id != Some(prepared_id);
             let failed = match ran {
                 Ok(result) => {
@@ -2164,6 +2168,22 @@ fn execute_pg_query_result(
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         return result.map_err(|error| error.to_string());
     }
+    let setting = parse_isolation_command(sql);
+    if let Ok(Some(IsolationCommand::ReadOnlySession { read_only, local })) = setting {
+        super::sql_session::choose_read_only(read_only, local)?;
+        let set = crate::runtime::RuntimeQueryResult::ok_message(
+            sql.to_string(),
+            "default_transaction_read_only set",
+            if starts_with_word(sql, "RESET") {
+                "reset_settings"
+            } else {
+                "set_setting"
+            },
+        );
+        return runtime
+            .own_query_result(set)
+            .map_err(|error| error.to_string());
+    }
     if SESSION.try_with(Session::is_read_only).unwrap_or(false) {
         if locking_select(sql).is_some() {
             return Err(crate::RedDBError::ReadOnly(
@@ -2177,7 +2197,7 @@ fn execute_pg_query_result(
     if let Some(result) = execute_temporary(runtime, auth_context, sql, params) {
         return result.map_err(|error| error.to_string());
     }
-    if sets_local_tenant(sql) || !matches!(parse_isolation_command(sql), Ok(None)) {
+    if sets_local_tenant(sql) || !matches!(setting, Ok(None)) {
         return execute_with_pg_auth_context(auth_context, || {
             runtime
                 .execute_query(sql)
@@ -3411,6 +3431,12 @@ fn release_all_statements(prepared: &mut SimplePrepared<'_>) {
     }
 }
 
+fn starts_with_word(sql: &str, word: &str) -> bool {
+    sql.split_ascii_whitespace()
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(word))
+}
+
 /// Connection pools send it before another client gets the connection.
 fn is_discard_all(sql: &str) -> bool {
     let mut words = sql.trim_end_matches(';').split_ascii_whitespace();
@@ -4410,6 +4436,20 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         && detail.ends_with(" requires an active transaction")
     {
         "25P01"
+    } else if let Some(problem) = detail.strip_prefix("set transaction ") {
+        if problem.starts_with("requires an active transaction") {
+            "25P01"
+        } else if problem.starts_with("must ") {
+            "25001" // active_sql_transaction
+        } else {
+            "0A000"
+        }
+    } else if detail.starts_with("set session characteristics does not support ")
+        || (detail.starts_with("transactional ") && detail.ends_with(" changes are not supported"))
+    {
+        "0A000"
+    } else if detail.starts_with("invalid set ") && detail.ends_with(" command") {
+        "42601"
     } else if detail.starts_with("foreign key violation:") {
         "23503"
     } else if detail.starts_with("cannot insert a non-default value into identity column '")
@@ -4847,9 +4887,11 @@ mod tests {
         connection.await.expect("task").expect("connection");
     }
 
-    #[tokio::test]
-    async fn pg_session_isolation_is_kept_until_the_session_is_reset() {
-        async fn connect(
+    /// A client of the simple and of the extended protocol, for one session.
+    mod session_client {
+        use super::*;
+
+        pub(super) async fn connect(
             runtime: &Arc<RedDBRuntime>,
             params: &[(&str, &str)],
         ) -> (
@@ -4877,41 +4919,47 @@ mod tests {
             }
             (client, frames, handle)
         }
-        async fn query(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        pub(super) async fn query(
+            client: &mut tokio::io::DuplexStream,
+            sql: &str,
+        ) -> Vec<(u8, Vec<u8>)> {
             write_frontend_frame(client, b'Q', cstring_body(sql)).await;
             read_until_ready(client).await
         }
-        async fn done(client: &mut tokio::io::DuplexStream, sql: &str, tag: &str) {
+        pub(super) async fn done(client: &mut tokio::io::DuplexStream, sql: &str, tag: &str) {
             let frames = query(client, sql).await;
             assert!(
                 frames.contains(&(b'C', cstring_body(tag))),
                 "{sql}: {frames:?}"
             );
         }
-        async fn refused(client: &mut tokio::io::DuplexStream, sql: &str, code: &str) {
+        pub(super) async fn refused(client: &mut tokio::io::DuplexStream, sql: &str, code: &str) {
             let frames = query(client, sql).await;
             let error = frames.iter().find(|(tag, _)| *tag == b'E').expect(sql);
             let text = String::from_utf8_lossy(&error.1).into_owned();
             assert!(text.contains(&format!("C{code}")), "{sql}: {text}");
         }
         /// The one text value of the answer.
-        fn value(frames: &[(u8, Vec<u8>)]) -> String {
+        pub(super) fn value(frames: &[(u8, Vec<u8>)]) -> String {
             let row = frames.iter().find(|(tag, _)| *tag == b'D').expect("a row");
             String::from_utf8(row.1[6..].to_vec()).unwrap()
         }
-        async fn show(client: &mut tokio::io::DuplexStream, name: &str) -> String {
+        pub(super) async fn show(client: &mut tokio::io::DuplexStream, name: &str) -> String {
             let frames = query(client, &format!("SHOW {name}")).await;
             assert!(frames.contains(&(b'C', cstring_body("SHOW"))), "{frames:?}");
             value(&frames)
         }
         /// The level of a transaction that a plain `BEGIN` starts.
-        async fn begins(client: &mut tokio::io::DuplexStream) -> String {
+        pub(super) async fn begins(client: &mut tokio::io::DuplexStream) -> String {
             done(client, "BEGIN", "BEGIN").await;
             let level = show(client, "transaction_isolation").await;
             done(client, "ROLLBACK", "ROLLBACK").await;
             level
         }
-        async fn extended(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        pub(super) async fn extended(
+            client: &mut tokio::io::DuplexStream,
+            sql: &str,
+        ) -> Vec<(u8, Vec<u8>)> {
             write_frontend_frame(client, b'P', parse_body("", sql, &[])).await;
             write_frontend_frame(client, b'B', bind_body("", "", &[], &[], &[])).await;
             write_frontend_frame(client, b'D', describe_body(b'P', "")).await;
@@ -4919,6 +4967,230 @@ mod tests {
             write_frontend_frame(client, b'S', Vec::new()).await;
             read_until_ready(client).await
         }
+    }
+
+    #[tokio::test]
+    async fn pg_read_only_modes_stop_writes_or_are_an_error() {
+        use session_client::{begins, connect, done, extended, query, refused, show};
+
+        const WRITES: [&str; 9] = [
+            "INSERT INTO t (id, n) VALUES (9, 9)",
+            "UPDATE t SET n = 0 WHERE id = 1",
+            "DELETE FROM t",
+            "TRUNCATE TABLE t",
+            "DROP TABLE t",
+            "CREATE TABLE late (id INTEGER)",
+            "ALTER TABLE t ADD COLUMN x INTEGER",
+            "CREATE INDEX t_n ON t (n)",
+            "SELECT * FROM t WHERE id = 1 FOR UPDATE",
+        ];
+        /// By the simple protocol, or by the extended one that most drivers use.
+        async fn run(c: &mut tokio::io::DuplexStream, sql: &str, simple: bool) -> String {
+            let frames = if simple {
+                query(c, sql).await
+            } else {
+                extended(c, sql).await
+            };
+            let answer = frames.iter().find(|(tag, _)| matches!(*tag, b'C' | b'E'));
+            String::from_utf8_lossy(&answer.expect(sql).1).into_owned()
+        }
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let (mut client, _, task) = connect(&runtime, &[("user", "reddb")]).await;
+        let c = &mut client;
+        done(
+            c,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE",
+        )
+        .await;
+        done(c, "INSERT INTO t (id, n) VALUES (1, 1)", "INSERT 0 1").await;
+
+        for simple in [true, false] {
+            // The whole session, and back.
+            for (on, off) in [
+                (
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+                ),
+                (
+                    "SET default_transaction_read_only = on",
+                    "RESET default_transaction_read_only",
+                ),
+                (
+                    "set session default_transaction_read_only to 'yes';",
+                    "SET default_transaction_read_only = off",
+                ),
+            ] {
+                assert!(run(c, on, simple).await.starts_with("SET"), "{on}");
+                assert_eq!(show(c, "default_transaction_read_only").await, "on");
+                for write in WRITES {
+                    let answer = run(c, write, simple).await;
+                    assert!(answer.contains("C25006"), "{on}; {write}: {answer}");
+                    done(c, "BEGIN", "BEGIN").await;
+                    let answer = run(c, write, simple).await;
+                    assert!(answer.contains("C25006"), "{on}; BEGIN; {write}: {answer}");
+                    done(c, "ROLLBACK", "ROLLBACK").await;
+                }
+                done(c, "SELECT n FROM t WHERE id = 1", "SELECT 1").await;
+                // A level can change meanwhile. Writing is not one.
+                for write in [
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+                    "BEGIN READ WRITE",
+                ] {
+                    let answer = run(c, write, simple).await;
+                    assert!(answer.contains("C25006"), "{on}; {write}: {answer}");
+                }
+                for write in [
+                    "SET TRANSACTION READ WRITE",
+                    "SET transaction_read_only = off",
+                ] {
+                    done(c, "BEGIN", "BEGIN").await;
+                    let answer = run(c, write, simple).await;
+                    assert!(answer.contains("C25006"), "{on}; {write}: {answer}");
+                    done(c, "ROLLBACK", "ROLLBACK").await;
+                }
+                let answer = run(c, off, simple).await;
+                assert!(
+                    answer.starts_with("SET") || answer.starts_with("RESET"),
+                    "{off}: {answer}"
+                );
+                assert_eq!(show(c, "default_transaction_read_only").await, "off");
+                done(c, "UPDATE t SET n = n + 1 WHERE id = 1", "UPDATE 1").await;
+            }
+
+            // One transaction.
+            for (begin, set) in [
+                ("BEGIN READ ONLY", ""),
+                (
+                    "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+                    "",
+                ),
+                ("BEGIN", "SET TRANSACTION READ ONLY"),
+                ("BEGIN", "SET transaction_read_only = on"),
+                (
+                    "BEGIN",
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                ),
+            ] {
+                for write in WRITES {
+                    run(c, begin, simple).await;
+                    if !set.is_empty() {
+                        assert!(run(c, set, simple).await.starts_with("SET"), "{set}");
+                    }
+                    assert_eq!(show(c, "transaction_read_only").await, "on");
+                    done(c, "SELECT n FROM t WHERE id = 1", "SELECT 1").await;
+                    let answer = run(c, write, simple).await;
+                    assert!(
+                        answer.contains("C25006"),
+                        "{begin}; {set}; {write}: {answer}"
+                    );
+                    done(c, "ROLLBACK", "ROLLBACK").await;
+                }
+            }
+            done(c, "UPDATE t SET n = n + 1 WHERE id = 1", "UPDATE 1").await;
+
+            // The level, before the first statement.
+            for (set, level) in [
+                (
+                    "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                    "serializable",
+                ),
+                (
+                    "SET LOCAL transaction_isolation = 'read committed'",
+                    "read committed",
+                ),
+            ] {
+                done(c, "BEGIN", "BEGIN").await;
+                assert!(run(c, set, simple).await.starts_with("SET"), "{set}");
+                assert_eq!(show(c, "transaction_isolation").await, level);
+                done(c, "UPDATE t SET n = n + 1 WHERE id = 1", "UPDATE 1").await;
+                done(c, "COMMIT", "COMMIT").await;
+                assert_eq!(begins(c).await, "repeatable read");
+            }
+            for (before, set, code) in [
+                ("", "SET TRANSACTION READ ONLY", "25P01"),
+                ("", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "25P01"),
+                (
+                    "SELECT n FROM t",
+                    "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                    "25001",
+                ),
+                (
+                    "UPDATE t SET n = 5",
+                    "SET transaction_isolation = 'read committed'",
+                    "25001",
+                ),
+                ("SAVEPOINT a", "SET TRANSACTION READ ONLY", "25001"),
+                (
+                    "SHOW transaction_isolation",
+                    "SET TRANSACTION SNAPSHOT '1'",
+                    "0A000",
+                ),
+                ("SHOW transaction_isolation", "SET TRANSACTION", "42601"),
+                (
+                    "SHOW transaction_isolation",
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                    "0A000",
+                ),
+            ] {
+                if !before.is_empty() {
+                    done(c, "BEGIN", "BEGIN").await;
+                    query(c, before).await;
+                }
+                let answer = run(c, set, simple).await;
+                assert!(
+                    answer.contains(&format!("C{code}")),
+                    "{before}; {set}: {answer}"
+                );
+                if !before.is_empty() {
+                    done(c, "ROLLBACK", "ROLLBACK").await;
+                }
+            }
+        }
+
+        // A savepoint takes the level of the session back, too.
+        done(c, "BEGIN", "BEGIN").await;
+        done(c, "SAVEPOINT a", "SAVEPOINT").await;
+        done(
+            c,
+            "SET default_transaction_isolation = 'serializable'",
+            "SET",
+        )
+        .await;
+        done(c, "ROLLBACK TO SAVEPOINT a", "ROLLBACK").await;
+        done(c, "COMMIT", "COMMIT").await;
+        assert_eq!(begins(c).await, "repeatable read");
+
+        // A connection that began read-only stays so.
+        let (mut reader, _, reader_task) = connect(
+            &runtime,
+            &[("user", "reddb"), ("default_transaction_read_only", "on")],
+        )
+        .await;
+        let r = &mut reader;
+        refused(
+            r,
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "25006",
+        )
+        .await;
+        refused(r, "SET default_transaction_read_only = off", "25006").await;
+        done(
+            r,
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            "SET",
+        )
+        .await;
+        refused(r, WRITES[0], "25006").await;
+        for (mut client, task) in [(client, task), (reader, reader_task)] {
+            write_frontend_frame(&mut client, b'X', Vec::new()).await;
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_session_isolation_is_kept_until_the_session_is_reset() {
+        use session_client::{begins, connect, done, extended, query, refused, show, value};
 
         let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
         let (mut client, _, task) = connect(&runtime, &[("user", "reddb")]).await;
