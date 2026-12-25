@@ -22,15 +22,15 @@ jobs:
     # Individual durations are
     # visible in the matrix; a shard above 2x the median is the signal to
     # revisit the assignment.
-    name: ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}
+    name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}
     runs-on: ubuntu-24.04
-    # The unit lane runs to completion (no fail-fast) and takes about 28 min on
-    # a quiet runner; a busy shared runner is 1.6x slower.
-    timeout-minutes: ${{ matrix.shard == 'unit' && 120 || 45 }}
+    # A part of the unit tests took 26 to 30 min on 25 December 2026, in one job
+    # all of them took 74. A busy shared runner is up to 1.7x slower.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        shard: [unit, 1, 2, 3, 4]
+        shard: [unit-1, unit-2, unit-3, 1, 2, 3, 4]
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -77,12 +77,14 @@ jobs:
       - name: Build red_client (cross-binary smoke prereq)
         run: cargo build --locked --bin red_client -p reddb-io-client --no-default-features
       - name: Run non-integration test layer
-        if: matrix.shard == 'unit'
+        if: startsWith(matrix.shard, 'unit')
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo nextest run --workspace --locked --profile ci -E 'not kind(test)'
+          SHARD: ${{ matrix.shard }}
+        # Without `--lib --bins` it would compile all integration tests as well.
+        run: cargo nextest run --workspace --lib --bins --locked --profile ci --partition "count:${SHARD#unit-}/3"
       - name: Run integration-test shard
-        if: matrix.shard != 'unit'
+        if: ${{ !startsWith(matrix.shard, 'unit') }}
         # cargo test runs the grouped integration binaries sequentially, so the
         # per-test sleeps (replication/timing tests) sum and blew past the 20m
         # cap. nextest runs every test in a global parallel process pool (sleeps
@@ -110,7 +112,7 @@ jobs:
           retention-days: 7
       # The steps below test other things, so a failed test above must not hide them.
       - name: Qualify bounded MCU flash profiles
-        if: ${{ !cancelled() && matrix.shard == 'unit' }}
+        if: ${{ !cancelled() && matrix.shard == 'unit-1' }}
         run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Doctests (nextest does not execute doctests)
         if: ${{ !cancelled() && matrix.shard == 2 }}
@@ -156,4 +158,4 @@ jobs:
           pattern: test-results-*
           path: test-results
       - name: Tell failed tests from tests that did not run
-        run: python3 .github/scripts/test_suite_report.py test-results unit 1 2 3 4
+        run: python3 .github/scripts/test_suite_report.py test-results unit-1 unit-2 unit-3 1 2 3 4
