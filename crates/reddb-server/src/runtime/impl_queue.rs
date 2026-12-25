@@ -2143,6 +2143,18 @@ impl RedDBRuntime {
                                 dedup_key,
                                 metadata_id,
                             );
+                        } else {
+                            // A versioned queue: a transaction of this one
+                            // command, which holds the publication lock.
+                            let manager = self.snapshot_manager();
+                            let writer = self
+                                .graph_insert_xid()
+                                .unwrap_or_else(|| manager.allocate_committed_xid());
+                            manager.note_committed_keys(
+                                writer,
+                                QUEUE_META_COLLECTION,
+                                [(queue.as_str(), tenant.as_deref(), dedup_key)],
+                            );
                         }
                     }
                     if let Some(metadata) = metadata {

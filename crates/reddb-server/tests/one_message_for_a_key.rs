@@ -9,7 +9,7 @@ const SECOND: u64 = 2;
 /// Where the rows of a server are after a checkpoint: on disk, or in memory.
 const SERVERS: [&str; 3] = ["default", "rows in memory", "primary"];
 
-fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
+fn open(directory: &tempfile::TempDir, server: &str, versioned: bool) -> RedDBRuntime {
     let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
     let options = match server {
         "rows in memory" => options.with_bounded_disk_residency(false),
@@ -18,6 +18,10 @@ fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
     };
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
     on(&runtime, FIRST, "CREATE QUEUE jobs DEDUP_WINDOW 3600 s").expect("queue");
+    if versioned {
+        let sql = "ALTER TABLE jobs SET VERSIONED = true";
+        on(&runtime, FIRST, sql).expect(sql);
+    }
     runtime
 }
 
@@ -35,6 +39,15 @@ fn push(text: &str, key: &str) -> String {
 
 #[test]
 fn the_push_that_commits_first_stays() {
+    one_message_stays(false);
+}
+
+#[test]
+fn the_push_that_commits_first_stays_in_a_versioned_queue() {
+    one_message_stays(true);
+}
+
+fn one_message_stays(versioned: bool) {
     let mut wrong = Vec::new();
     let mut cases = 0;
     for server in SERVERS {
@@ -45,7 +58,7 @@ fn the_push_that_commits_first_stays() {
                 for save in ["never", "after the first COMMIT", "before the last COMMIT"] {
                     cases += 1;
                     let directory = tempfile::tempdir().expect("directory");
-                    let runtime = open(&directory, server);
+                    let runtime = open(&directory, server, versioned);
                     let save_now = |moment| {
                         if save == moment {
                             runtime.checkpoint().expect("checkpoint");
@@ -69,8 +82,8 @@ fn the_push_that_commits_first_stays() {
                     let end = on(&runtime, SECOND, end);
                     let messages = on(&runtime, FIRST, "QUEUE PEEK jobs 10").expect("messages");
                     let case = format!(
-                        "{server}|first in a transaction {transaction}|crossed {crossed}|{save}|\
-                         {messages} messages|{second:?} {end:?}"
+                        "{server}|versioned {versioned}|first in a transaction {transaction}|\
+                         crossed {crossed}|{save}|{messages} messages|{second:?} {end:?}"
                     );
                     println!("RESULT {case}");
                     if messages != 1 {
@@ -88,12 +101,12 @@ fn the_push_that_commits_first_stays() {
 #[test]
 fn other_pushes_are_not_refused() {
     for server in SERVERS {
-        for save in [false, true] {
+        for (save, versioned) in [(false, false), (true, false), (false, true), (true, true)] {
             let directory = tempfile::tempdir().expect("directory");
-            let runtime = open(&directory, server);
+            let runtime = open(&directory, server, versioned);
             let ok = |client: u64, sql: &str| {
                 on(&runtime, client, sql)
-                    .unwrap_or_else(|error| panic!("{server}, {save}: {sql}: {error}"))
+                    .unwrap_or_else(|error| panic!("{server}, {save}, {versioned}: {sql}: {error}"))
             };
             ok(FIRST, "CREATE QUEUE others DEDUP_WINDOW 3600 s");
             ok(SECOND, "BEGIN");
@@ -115,12 +128,20 @@ fn other_pushes_are_not_refused() {
             }
             ok(SECOND, &push("six", "k"));
             ok(SECOND, "COMMIT");
-            assert_eq!(ok(FIRST, "QUEUE PEEK jobs 10"), 3, "{server}, {save}");
+            assert_eq!(
+                ok(FIRST, "QUEUE PEEK jobs 10"),
+                3,
+                "{server}, {save}, {versioned}"
+            );
             // A transaction that begins later finds the key.
             for sql in ["BEGIN", &push("seven", "k"), "COMMIT"] {
                 ok(SECOND, sql);
             }
-            assert_eq!(ok(FIRST, "QUEUE PEEK jobs 10"), 3, "{server}, {save}");
+            assert_eq!(
+                ok(FIRST, "QUEUE PEEK jobs 10"),
+                3,
+                "{server}, {save}, {versioned}"
+            );
         }
     }
 }
