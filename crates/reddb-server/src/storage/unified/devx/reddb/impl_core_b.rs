@@ -15,6 +15,20 @@ impl RedDB {
         };
         report = report.with_diagnostic("collections", self.collections().len().to_string());
         report = report.with_diagnostic("entities", self.stats().total_entities.to_string());
+        // The header in memory is right by then, the one in the file is not.
+        if let Some(error) = self
+            .unwritten_header
+            .get()
+            .filter(|_| self.store.ensure_pager_writeback_available().is_err())
+        {
+            report.issue(
+                "native_header",
+                format!(
+                    "the start could not write the native header again: {error}. Writes are \
+                     refused until the server is started again"
+                ),
+            );
+        }
         let catalog_consistency = consistency_report(catalog_snapshot);
         report = report.with_diagnostic(
             "catalog.declared_indexes",
