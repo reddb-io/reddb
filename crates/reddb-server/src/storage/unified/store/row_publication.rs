@@ -111,6 +111,8 @@ struct QueueState {
     requests: VecDeque<Request>,
     /// Requests that wait for the disk without the publication lock.
     unanswered: usize,
+    #[cfg(test)]
+    groups: usize,
     /// Recent concurrent writers observed during the previous batch, mirroring
     /// `EmbeddedGroupCommit`'s adaptive window: lone writers flush immediately
     /// without waiting, while concurrent bursts coalesce within the window.
@@ -218,6 +220,16 @@ impl UnifiedStore {
             + 'static,
     ) -> Result<T, StoreError> {
         self.prepare_rows(true, move |store, previous, _| prepare(store, previous))
+    }
+
+    /// As [`Self::publish_rows`] for a queue command.
+    pub(crate) fn publish_queue_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
+        self.prepare_and_publish_queue_rows(move |_, _| Ok((rows, ())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_row_groups(&self) -> usize {
+        self.row_publications.state.lock().groups
     }
 
     /// Run the registered discard under the publication fence after a failed
@@ -362,7 +374,13 @@ impl UnifiedStore {
             if let Some(result) = result.lock().take() {
                 return result.map_err(|error| StoreError::Io(std::io::Error::other(error)));
             }
-            if state.active {
+            // A request that has left the list belongs to a group that waits for
+            // the disk. Its caller must not lead the next one.
+            let mine_is_open = |state: &QueueState| {
+                let mut requests = state.requests.iter();
+                requests.any(|request| Arc::ptr_eq(&request.result, &result))
+            };
+            if state.active || !mine_is_open(&state) {
                 #[cfg(test)]
                 if let Some(probe) = probe.filter(|_| woke) {
                     probe.row_empty_wakes.fetch_add(1, Ordering::Relaxed);
@@ -444,6 +462,10 @@ impl UnifiedStore {
             }
             let waiting = self.publish_prepared_group(requests);
             state = queue.state.lock();
+            #[cfg(test)]
+            {
+                state.groups += 1;
+            }
             let now = std::time::Instant::now();
             let writers = drained_count
                 .saturating_add(state.requests.len())
