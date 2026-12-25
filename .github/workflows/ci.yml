@@ -1,11 +1,13 @@
 name: CI
 on:
   workflow_dispatch:
+    inputs:
+      new: { description: The changed version, type: choice, options: [05973cd6e, 305fcc100], default: 05973cd6e }
 permissions:
   contents: read
 env:
-  OLD: 2300c1c09
-  NEW: 68fe1a6f3
+  OLD: f5b40fcc6
+  NEW: ${{ inputs.new }}
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
   RUST_MIN_STACK: 8388608
