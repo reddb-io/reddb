@@ -1603,7 +1603,8 @@ const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// Outside a transaction any committed state since the statement began is a
 /// valid answer, so it waits the few milliseconds such a writer takes and
 /// reads again from a snapshot taken after it, for as long as
-/// [`TABLE_WRITERS_WAIT`]. The scan costs far more than the wait.
+/// [`TABLE_WRITERS_WAIT`]. The scan costs far more than the wait. A row found
+/// by its unique key waits for nobody: [`try_row_by_unique_key`].
 pub(crate) fn execute_runtime_canonical_table_query_current(
     db: &RedDB,
     query: &TableQuery,
@@ -1626,7 +1627,7 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
     let mut writers_ended = true;
     loop {
-        if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
+        if let Some(result) = try_index(db, query, store, &snapshot) {
             return result;
         }
         let now = std::time::Instant::now();
@@ -1644,6 +1645,83 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         snapshot.hidden_writers_only = hides;
     }
     execute_runtime_canonical_table_query_indexed(db, query, index_store)
+}
+
+/// The row that has the unique key of `query`, whatever other writers do.
+///
+/// While they are in flight an index can miss a row of this snapshot, so it
+/// never proves that there is none: then this is `None`. But no snapshot shows
+/// two rows with the same unique key, so the one that is found is the answer.
+fn try_row_by_unique_key(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<Vec<UnifiedRecord>> {
+    // A transaction, AS OF or a branch has rows of its own.
+    if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
+        || snapshot.branch.is_some()
+        || snapshot.serializable_reader.is_some()
+        // A snapshot of a replica can show one half of an UPDATE.
+        || snapshot.manager.replays_changes()
+        || is_universal_query_source(&query.table)
+        || !indexed_query_can_retry(db, query, index_store)
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    let (key, index) = find_equality_index(&filter, &query.table, index_store)?;
+    // With a literal of another type, two different keys could equal it.
+    if !index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
+        return None;
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.requires_index_fallback = false;
+    snapshot.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
+    let ids = index_store
+        .hash_lookup(&query.table, index.hash_lookup_name().as_ref(), &key)
+        .ok()?;
+    // The executor walks the collection for a version that it doesn't see.
+    // It must see one of them, and the others must be the same row.
+    if ids.is_empty() || ids.len() > 1 && query.limit.is_some() {
+        return None;
+    }
+    let manager = db.store().get_collection(&query.table)?;
+    let resolver = TableRowMvccReadResolver::current_statement();
+    let (mut row, mut seen) = (None, false);
+    for id in ids.iter() {
+        let version = manager.try_get(*id, usize::MAX).ok()??;
+        if *row.get_or_insert(version.logical_id()) != version.logical_id() {
+            return None;
+        }
+        seen |= resolver.resolve_candidate(&version).is_some();
+    }
+    if !seen {
+        return None;
+    }
+    let rows = execute_runtime_canonical_table_query_inner(db, query, Some(index_store)).ok()?;
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// The answer of the indexes under `snapshot`, or `None` if they have none.
+fn try_index(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    let by_key = || try_row_by_unique_key(db, query, index_store, snapshot).map(Ok);
+    // The other read waits for the rows that are just being inserted.
+    if snapshot.requires_index_fallback || index_store.has_pending_insert_publications(&query.table)
+    {
+        if let Some(rows) = by_key() {
+            return Some(rows);
+        }
+        return try_indexed_table_query(db, query, index_store, snapshot.clone());
+    }
+    try_indexed_table_query(db, query, index_store, snapshot.clone()).or_else(by_key)
 }
 
 /// One optimistic indexed read under `snapshot`. `None` when a writer raced
@@ -1708,7 +1786,7 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     let Some(index_store) = index_store else {
         return execute_runtime_canonical_table_query_inner(db, query, None);
     };
-    if let Some(result) = try_indexed_table_query(db, query, index_store, snapshot.clone()) {
+    if let Some(result) = try_index(db, query, index_store, &snapshot) {
         return result;
     }
     if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
@@ -1858,6 +1936,9 @@ fn canonical_table_indexes<'a>(
 
 // The optimistic path may repeat a read when a writer races it. Never repeat
 // arbitrary expressions, subqueries, graph expansion, or metered work.
+// `try_row_by_unique_key` needs this rule to be right, not only to be fast: it
+// reads the index beside open writers, and a subquery would read other tables
+// in the same way.
 fn indexed_query_can_retry(
     db: &RedDB,
     query: &TableQuery,
@@ -7025,6 +7106,310 @@ mod tests {
         assert_eq!(rows(), 0);
         assert_eq!(by_index(&snapshot().0), Some(0));
         assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
+    }
+
+    /// B-1020: a session with a login reads a row by its key on this way, and
+    /// waited for every UPDATE of the table, or walked the whole table.
+    #[test]
+    fn b1020_a_read_by_unique_key_does_not_wait_for_the_writers_of_its_table() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, marker TEXT)",
+            "CREATE UNIQUE INDEX items_code ON items (code) USING HASH",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+            "INSERT INTO items (id, code, marker) VALUES (1, 'a', 'old'), (2, 'b', 'old'), (3, 'c', 'old')",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_020);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_key = |sql: &str, context: &crate::runtime::impl_core::SnapshotContext| {
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+                panic!("expected a table query")
+            };
+            super::try_row_by_unique_key(&db, &query, store, context).map(|rows| {
+                (rows.iter())
+                    .map(|row| format!("{:?}", row.get("marker")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+        };
+        let old = Some(format!("{:?}", Some(Value::text("old"))));
+        let new = Some(format!("{:?}", Some(Value::text("new"))));
+
+        let earlier = snapshot();
+        transaction("BEGIN");
+        transaction("UPDATE items SET marker = 'new' WHERE id = 1");
+        transaction("UPDATE items SET code = 'z' WHERE id = 2");
+        transaction("DELETE FROM items WHERE id = 3");
+        for context in [&earlier.0, &snapshot().0] {
+            // A row that nobody changes, one that another writer changes, and
+            // rows that another writer is moving or deleting: either the row as
+            // the snapshot shows it, or no answer. Never "there is none".
+            for sql in [
+                "SELECT * FROM items WHERE id = 1",
+                "SELECT * FROM items WHERE code = 'a'",
+                "SELECT * FROM items WHERE id = 1 AND marker = 'old'",
+                "SELECT * FROM items WHERE id = 2",
+                "SELECT * FROM items WHERE code = 'b'",
+                "SELECT * FROM items WHERE id = 3",
+            ] {
+                let found = by_key(sql, context);
+                assert!(found.is_none() || found == old, "{sql}: {found:?}");
+                let rows = runtime.execute_query(sql).unwrap().result.records;
+                assert_eq!(rows.len(), 1, "{sql}");
+                assert_eq!(rows[0].get("marker"), Some(&Value::text("old")), "{sql}");
+            }
+            assert_eq!(
+                by_key("SELECT * FROM items WHERE code = 'z'", context),
+                None
+            );
+            assert_eq!(by_key("SELECT * FROM items WHERE id = 9", context), None);
+            // Two rows can have the same marker.
+            assert_eq!(
+                by_key("SELECT * FROM items WHERE marker = 'old'", context),
+                None
+            );
+        }
+        transaction("COMMIT");
+        let sql = "SELECT * FROM items WHERE id = 1";
+        assert_eq!(by_key(sql, &snapshot().0), new);
+        let found = by_key(sql, &earlier.0);
+        assert!(found.is_none() || found == old, "{found:?}");
+        assert_eq!(
+            by_key("SELECT * FROM items WHERE id = 3", &snapshot().0),
+            None
+        );
+        for sql in [
+            "SELECT * FROM items WHERE id = 3",
+            "SELECT * FROM items WHERE code = 'b'",
+        ] {
+            assert!(
+                runtime
+                    .execute_query(sql)
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty(),
+                "{sql}"
+            );
+        }
+
+        // Another row is open for longer than anybody waits: the read by key
+        // still answers at once, and from the index.
+        transaction("BEGIN");
+        transaction("UPDATE items SET marker = 'open' WHERE id = 2");
+        std::thread::sleep(super::TABLE_WRITERS_WAIT);
+        assert_eq!(by_key(sql, &snapshot().0), new);
+        transaction("ROLLBACK");
+        assert_eq!(
+            by_key("SELECT * FROM items WHERE id = 2", &snapshot().0),
+            old
+        );
+    }
+
+    /// What a read by a unique key finds from a snapshot taken now.
+    fn number_by_key(runtime: &RedDBRuntime, sql: &str) -> Option<Vec<Option<Value>>> {
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let (mut context, _retention) = runtime.native_read_snapshot().unwrap();
+        let hides = context
+            .manager
+            .snapshot_hides_real_writers(&context.snapshot);
+        context.requires_index_fallback = hides;
+        context.hidden_writers_only = hides;
+        let store = runtime.index_store_ref();
+        super::try_row_by_unique_key(&runtime.db(), &query, store, &context)
+            .map(|rows| rows.iter().map(|row| row.get("n").cloned()).collect())
+    }
+
+    #[test]
+    fn b1020_a_read_by_unique_key_beside_a_delete_and_a_moving_key() {
+        use crate::runtime::MutationTestPhase;
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO items (id, n) VALUES (1, 10), (2, 20), (3, 30)",
+        ] {
+            exec(&runtime, sql);
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = runtime.index_store_ref();
+        let (probe, phases) = (runtime.clone(), seen.clone());
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" {
+                let found = [1, 2, 9].map(|id| {
+                    number_by_key(&probe, &format!("SELECT * FROM items WHERE id = {id}"))
+                });
+                phases.lock().unwrap().push((phase, found));
+            }
+        }));
+        exec(&runtime, "DELETE FROM items WHERE id = 1");
+        let while_deleting = std::mem::take(&mut *seen.lock().unwrap());
+        exec(&runtime, "UPDATE items SET id = 9 WHERE id = 2");
+        let while_moving = std::mem::take(&mut *seen.lock().unwrap());
+        *store.mutation_hook.lock() = None;
+
+        let row = |n: i64| Some(vec![Some(Value::Integer(n))]);
+        assert!(!while_deleting.is_empty() && !while_moving.is_empty());
+        for (phase, [deleted, other, none]) in &while_deleting {
+            assert!(
+                deleted.is_none() || *deleted == row(10),
+                "{phase:?} {deleted:?}"
+            );
+            assert!(other.is_none() || *other == row(20), "{phase:?} {other:?}");
+            assert_eq!(*none, None, "{phase:?}");
+        }
+        // The deletion counts from this moment, and the index still has the row.
+        assert!(while_deleting.iter().any(|(phase, [deleted, ..])| {
+            *phase == MutationTestPhase::DeleteVisibilityCommitted && deleted.is_none()
+        }));
+        for (phase, [deleted, from, to]) in &while_moving {
+            assert_eq!(*deleted, None, "{phase:?}");
+            assert!(from.is_none() || *from == row(20), "{phase:?} {from:?}");
+            assert!(to.is_none() || *to == row(20), "{phase:?} {to:?}");
+            assert!(from.is_none() || to.is_none(), "{phase:?}: one row twice");
+        }
+        for (id, expected) in [(1, None), (2, None), (3, row(30)), (9, row(20))] {
+            let sql = format!("SELECT * FROM items WHERE id = {id}");
+            assert_eq!(number_by_key(&runtime, &sql), expected, "{sql}");
+            let rows = runtime.execute_query(&sql).unwrap().result.records;
+            assert_eq!(rows.len(), usize::from(expected.is_some()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn b1020_a_read_by_unique_key_still_passes_the_row_policy() {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE plain (id INTEGER PRIMARY KEY, owner TEXT, n INTEGER)",
+            "CREATE TABLE session (id INTEGER PRIMARY KEY, owner TEXT, n INTEGER)",
+            "INSERT INTO plain (id, owner, n) VALUES (1, 'alice', 0), (2, 'bob', 0), (3, 'alice', 0)",
+            "INSERT INTO session (id, owner, n) VALUES (1, 'alice', 0), (2, 'bob', 0), (3, 'alice', 0)",
+            "CREATE POLICY own ON plain FOR SELECT TO read USING (owner = 'alice')",
+            "CREATE POLICY own ON session FOR SELECT TO read USING (owner = CURRENT_USER())",
+            "ALTER TABLE plain ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE session ENABLE ROW LEVEL SECURITY",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = |statements: &'static [&'static str]| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_021);
+                for sql in statements {
+                    exec(&runtime, sql);
+                }
+                clear_current_connection_id();
+            })
+            .join()
+            .unwrap();
+        };
+        let check = |when: &str| {
+            set_current_auth_identity("alice".into(), crate::auth::Role::Read);
+            for table in ["plain", "session"] {
+                for (id, expected) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
+                    let sql = format!("SELECT * FROM {table} WHERE id = {id}");
+                    let rows = runtime.execute_query(&sql).unwrap().result.records;
+                    assert_eq!(rows.len(), expected, "{when}: {sql}");
+                }
+            }
+            clear_current_auth_identity();
+        };
+        check("nobody writes");
+        transaction(&[
+            "BEGIN",
+            "UPDATE plain SET n = 1 WHERE id = 3",
+            "UPDATE session SET n = 1 WHERE id = 3",
+            // Not visible to anybody yet: the row is still the one of Bob.
+            "UPDATE plain SET owner = 'alice' WHERE id = 2",
+            "UPDATE session SET owner = 'alice' WHERE id = 2",
+        ]);
+        check("a transaction is open");
+        transaction(&["ROLLBACK"]);
+        check("it was undone");
+    }
+
+    /// The policy reads a second table that an open transaction changes.
+    #[test]
+    fn b1020_a_read_by_unique_key_beside_a_policy_with_a_subquery() {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE blocked (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO notes (id, n) VALUES (1, 0), (2, 0), (3, 0)",
+            "INSERT INTO blocked (id, n) VALUES (2, 0), (3, 0)",
+            "CREATE POLICY open_notes ON notes FOR SELECT TO read \
+             USING (id NOT IN (SELECT id FROM blocked))",
+            "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = |statements: &'static [&'static str]| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_022);
+                for sql in statements {
+                    exec(&runtime, sql);
+                }
+                clear_current_connection_id();
+            })
+            .join()
+            .unwrap();
+        };
+        let check = |when: &str| {
+            set_current_auth_identity("alice".into(), crate::auth::Role::Read);
+            for (id, expected) in [(1, 1), (2, 0), (3, 0)] {
+                let sql = format!("SELECT * FROM notes WHERE id = {id}");
+                let rows = runtime.execute_query(&sql).unwrap().result.records;
+                assert_eq!(rows.len(), expected, "{when}: {sql}");
+            }
+            clear_current_auth_identity();
+        };
+        check("nobody writes");
+        transaction(&[
+            "BEGIN",
+            // Nobody else sees any of this yet.
+            "DELETE FROM blocked WHERE id = 2",
+            "UPDATE blocked SET id = 9 WHERE id = 3",
+            "UPDATE notes SET n = 1 WHERE id = 1",
+        ]);
+        check("a transaction is open");
+        transaction(&["ROLLBACK"]);
+        check("it was undone");
     }
 
     #[test]
