@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: e70940add84bce16288e65fcc120823a34635822
+          ref: c278282f2100be9b25bc353b372a4d64a1792ef7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,8 +36,8 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Inserts and their locks
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(insert_table_lock) | test(unique_index_admission)'
+      - name: Changes beside writes
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order)'
       - name: All server tests
         if: always()
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'all()'
