@@ -4538,7 +4538,8 @@ mod tests {
                             let prepared = prepared.expect_err(sql).to_string();
                             // Some definitions can't be prepared at all.
                             assert!(
-                                prepared == error || prepared.contains("execution does not support"),
+                                prepared == error
+                                    || prepared.contains("execution does not support"),
                                 "{prepared}"
                             );
                         } else {
