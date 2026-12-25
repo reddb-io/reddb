@@ -1,9 +1,9 @@
 //! HASH equality over generation-bound secondary pages and the live WAL overlay.
 //!
 //! One lookup holds bounded decode scratch and an admitted candidate allocation.
-//! It reads only matching digest postings plus resident changes; full raw keys
-//! are rechecked, so a digest collision cannot create a match. No posting map is
-//! hydrated on reopen. Missing generations use a fallible bounded physical scan.
+//! It reads only matching postings plus resident changes; full raw keys are
+//! rechecked, so two keys with the same stored bytes cannot create a match. No
+//! posting map is hydrated on reopen. Missing generations use a fallible bounded physical scan.
 use super::index_store::{
     bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from_entity,
     RegisteredIndex,
@@ -785,7 +785,57 @@ thread_local! {
     static SCANNING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What a tree stores in place of a raw key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoredKeys {
+    /// The SHA-256 of every key. Rows with growing keys then change leaves all
+    /// over the tree. Trees published before `InOrder` stay like this.
+    Digest,
+    /// Keys as long as a number or a UUID are stored themselves, in order:
+    /// rows with growing keys change the last leaves only. Longer ones, and
+    /// those of other lengths, are stored as their SHA-256.
+    InOrder,
+}
+
+/// At most 32 bytes. A lookup compares the whole raw key of the row it finds,
+/// so two raw keys may share their stored bytes.
+#[derive(Clone, Copy)]
+struct StoredKey {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl StoredKey {
+    fn of(raw: &[u8], form: StoredKeys) -> Self {
+        if form == StoredKeys::InOrder {
+            let mut bytes = [0; 32];
+            // Raw numbers are little-endian; reversed, they sort by value.
+            if let Ok(number) = <[u8; 8]>::try_from(raw) {
+                bytes[..8].copy_from_slice(&u64::from_le_bytes(number).to_be_bytes());
+                return Self { bytes, len: 8 };
+            }
+            if raw.len() == 16 {
+                bytes[..16].copy_from_slice(raw);
+                return Self { bytes, len: 16 };
+            }
+        }
+        Self {
+            bytes: Sha256::digest(raw).into(),
+            len: 32,
+        }
+    }
+}
+
+impl std::ops::Deref for StoredKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
 pub(super) struct HashProjection {
+    stored_keys: StoredKeys,
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     key_bytes_max: usize,
@@ -796,13 +846,25 @@ pub(super) struct HashProjection {
 }
 
 impl HashProjection {
-    fn digest(&self, key: &[u8]) -> [u8; 32] {
+    fn stored_key(&self, key: &[u8]) -> StoredKey {
         #[cfg(test)]
-        if let Some(digest) = self.forced_digest {
-            return digest;
+        if let Some(bytes) = self.forced_digest {
+            return StoredKey { bytes, len: 32 };
         }
-        Sha256::digest(key).into()
+        StoredKey::of(key, self.stored_keys)
     }
+
+    /// The stored keys of `ranges` of `buf`, in the order of the tree.
+    fn sorted_stored_keys(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Vec<StoredKey> {
+        let mut keys: Vec<StoredKey> = ranges
+            .iter()
+            .map(|&(start, end)| self.stored_key(&buf[start..end]))
+            .collect();
+        keys.sort_unstable_by(|a, b| a[..].cmp(&b[..]));
+        keys.dedup_by(|a, b| a[..] == b[..]);
+        keys
+    }
+
     fn field<'a>(
         &self,
         column: &str,
@@ -912,8 +974,9 @@ impl SecondaryIndexProjector for HashProjection {
         let Some(raw) = self.raw_key(entity, self.key_bytes_max)? else {
             return Ok(None);
         };
-        key[..32].copy_from_slice(&self.digest(&raw));
-        Ok(Some(32))
+        let stored = self.stored_key(&raw);
+        key[..stored.len()].copy_from_slice(&stored);
+        Ok(Some(stored.len()))
     }
 }
 
@@ -931,7 +994,22 @@ pub(super) fn earlier_schemas(schema: Option<&[String]>) -> Vec<Option<&[String]
         .collect()
 }
 
+/// Whether new trees store digests too, as before `StoredKeys::InOrder`.
+fn digests_only() -> bool {
+    #[cfg(test)]
+    if DIGESTS_ONLY.with(std::cell::Cell::get) {
+        return true;
+    }
+    crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version() == 2
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIGESTS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn projection_identity(
+    stored_keys: StoredKeys,
     columns: &[String],
     schema: Option<&[String]>,
     uuid_keys: bool,
@@ -949,6 +1027,9 @@ fn projection_identity(
         // contain debug strings and cannot answer a miss under this identity.
         _ => b"runtime-current-hash-sha256-v4".as_slice(),
     });
+    if stored_keys == StoredKeys::InOrder {
+        digest.update(b"short-keys-in-order-v1");
+    }
     if is_document && columns.iter().any(|name| name == "id") {
         // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
         digest.update(b"doc-logical-id-v1");
@@ -1280,7 +1361,7 @@ impl PagedHashIndex for RuntimeHashIndex {
                 PublishedPackedPrecheck::MaybePresent
             };
         }
-        // Overlapping keys or cold reopen: compute & sort digests and probe the
+        // Overlapping keys or cold reopen: compute & sort stored keys and probe the
         // published secondary B-tree OFF-LOCK via `SortedProbe::has_prefix`,
         // dropping the `Arc<BTree>` immediately before acquiring any write lock.
         let Some(inner) = self.runtime.upgrade() else {
@@ -1296,13 +1377,8 @@ impl PagedHashIndex for RuntimeHashIndex {
         else {
             return PublishedPackedPrecheck::MaybePresent;
         };
-        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
-        for &(start, end) in ranges {
-            digests.push(self.projection.digest(&buf[start..end]));
-        }
-        digests.sort_unstable();
-        digests.dedup();
-        let present = index.any_digest_present_sorted(&digests);
+        let keys = self.projection.sorted_stored_keys(buf, ranges);
+        let present = index.any_key_present_sorted(keys.iter().map(|key| &key[..]));
         drop(index);
         match present {
             Ok(false)
@@ -1347,7 +1423,7 @@ impl PagedHashIndex for RuntimeHashIndex {
             return (self.generation.0.load(Ordering::Acquire) == g1).then_some(false);
         }
         // Post-checkpoint fallback when keys overlap the published range or on
-        // cold reopen: pin once and probe sorted digests via `SortedProbe`.
+        // cold reopen: pin once and probe sorted keys via `SortedProbe`.
         let inner = self.runtime.upgrade()?;
         let runtime = RedDBRuntime {
             inner,
@@ -1355,13 +1431,10 @@ impl PagedHashIndex for RuntimeHashIndex {
         };
         let store = runtime.db().store();
         let index = store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)?;
-        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
-        for &(start, end) in ranges {
-            digests.push(self.projection.digest(&buf[start..end]));
-        }
-        digests.sort_unstable();
-        digests.dedup();
-        let present = index.any_digest_present_sorted(&digests).ok()?;
+        let keys = self.projection.sorted_stored_keys(buf, ranges);
+        let present = index
+            .any_key_present_sorted(keys.iter().map(|key| &key[..]))
+            .ok()?;
         drop(index);
         if present {
             return Some(true);
@@ -1747,7 +1820,7 @@ impl RuntimeHashIndex {
                     return Ok(Unfenced::Fenced);
                 };
                 index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
+                    .collect_candidates_borrowed(&self.projection.stored_key(key), &mut candidates)
                     .map_err(storage_error)?;
                 drop(index);
                 if !self.overlay.is_authoritative() {
@@ -1958,7 +2031,7 @@ impl RuntimeHashIndex {
                     return Ok(UnfencedEntities::Fallback);
                 };
                 index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
+                    .collect_candidates_borrowed(&self.projection.stored_key(key), &mut candidates)
                     .map_err(storage_error)?;
                 drop(index);
                 if !self.overlay.is_authoritative() {
@@ -2165,7 +2238,7 @@ impl RuntimeHashIndex {
             if let Some(index) = &index {
                 let mut dangling_posting = false;
                 let mut cursor = index
-                    .candidates(&self.projection.digest(key))
+                    .candidates(&self.projection.stored_key(key))
                     .map_err(storage_error)?;
                 while let Some(id) = cursor.next_id().map_err(storage_error)? {
                     if let Some(entity) =
@@ -2230,7 +2303,7 @@ impl RuntimeHashIndex {
             let mut candidates = Vec::new();
             if let Some(index) = &index {
                 index
-                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
+                    .collect_candidates_borrowed(&self.projection.stored_key(key), &mut candidates)
                     .map_err(storage_error)?;
             }
             // Published postings the overlay has not seen change come first.
@@ -2382,53 +2455,72 @@ impl RedDBRuntime {
                     .collect()
             })
             .unwrap_or_default();
-        let identity = projection_identity(
-            &index.columns,
-            schema.as_deref().map(Vec::as_slice),
-            uuid_keys,
-            &uuid_columns,
-            &bigint_columns,
-            is_document,
-        );
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key. Before an indexed
         // column was declared, `ty` was `None`, so its predecessor identity used
         // `uuid_keys = true` and omitted any not-yet-declared typed columns.
-        let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
-            .into_iter()
-            .map(|earlier| {
-                let earlier_uuid_keys = uuid_keys
-                    || earlier
-                        .is_none_or(|cols| index.columns.iter().any(|name| !cols.contains(name)));
-                let earlier_uuid_cols: Vec<String> = earlier
-                    .map(|cols| {
-                        uuid_columns
-                            .iter()
-                            .filter(|name| cols.contains(name))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let earlier_bigint_cols: Vec<String> = earlier
-                    .map(|cols| {
-                        bigint_columns
-                            .iter()
-                            .filter(|name| cols.contains(name))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                projection_identity(
+        let identities =
+            |stored_keys: StoredKeys| -> (SecondaryIndexIdentity, Vec<SecondaryIndexIdentity>) {
+                let identity = projection_identity(
+                    stored_keys,
                     &index.columns,
-                    earlier,
-                    earlier_uuid_keys,
-                    &earlier_uuid_cols,
-                    &earlier_bigint_cols,
+                    schema.as_deref().map(Vec::as_slice),
+                    uuid_keys,
+                    &uuid_columns,
+                    &bigint_columns,
                     is_document,
-                )
-            })
-            .collect();
+                );
+                let predecessors = earlier_schemas(schema.as_deref().map(Vec::as_slice))
+                    .into_iter()
+                    .map(|earlier| {
+                        let earlier_uuid_keys = uuid_keys
+                            || earlier.is_none_or(|cols| {
+                                index.columns.iter().any(|name| !cols.contains(name))
+                            });
+                        let earlier_uuid_cols: Vec<String> = earlier
+                            .map(|cols| {
+                                uuid_columns
+                                    .iter()
+                                    .filter(|name| cols.contains(name))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let earlier_bigint_cols: Vec<String> = earlier
+                            .map(|cols| {
+                                bigint_columns
+                                    .iter()
+                                    .filter(|name| cols.contains(name))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        projection_identity(
+                            stored_keys,
+                            &index.columns,
+                            earlier,
+                            earlier_uuid_keys,
+                            &earlier_uuid_cols,
+                            &earlier_bigint_cols,
+                            is_document,
+                        )
+                    })
+                    .collect();
+                (identity, predecessors)
+            };
+        // A tree already published with digests keeps them: another identity
+        // would have the next checkpoint build it again from the whole table.
+        let mut stored_keys = StoredKeys::Digest;
+        let (mut identity, mut predecessors) = identities(stored_keys);
+        let keeps_digests = store
+            .published_secondary_identity(&index.collection, storage_name)
+            .is_some_and(|published| published == identity || predecessors.contains(&published));
+        if !keeps_digests && !digests_only() {
+            stored_keys = StoredKeys::InOrder;
+            (identity, predecessors) = identities(stored_keys);
+        }
         let projection = Arc::new(HashProjection {
+            stored_keys,
             uuid_columns,
             columns: index.columns.clone(),
             key_bytes_max: usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
@@ -2565,6 +2657,399 @@ mod tests {
             .hash
             .lookup_owned("hash_rows", "by_email", key.as_bytes())
             .expect("lookup")
+    }
+
+    #[test]
+    fn stored_keys_of_growing_numbers_grow() {
+        let stored = |raw: &[u8]| StoredKey::of(raw, StoredKeys::InOrder).to_vec();
+        let numbers = [0u64, 1, 255, 256, 65_535, 65_536, 1 << 40];
+        let keys: Vec<_> = numbers.iter().map(|n| stored(&n.to_le_bytes())).collect();
+        assert!(keys.is_sorted());
+        assert_eq!(keys[1], [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(stored(&[7; 16]), [7; 16]);
+        let digest = |raw: &[u8]| StoredKey::of(raw, StoredKeys::Digest).to_vec();
+        for raw in [&b""[..], b"alpha", &[7; 9], &[7; 32]] {
+            assert_eq!(stored(raw), digest(raw));
+            assert_eq!(stored(raw).len(), 32);
+        }
+        assert_eq!(digest(&1u64.to_le_bytes()).len(), 32);
+    }
+
+    /// Runs `body` as a server that knows digests only.
+    fn with_digests_only<T>(body: impl FnOnce() -> T) -> T {
+        DIGESTS_ONLY.with(|only| only.set(true));
+        let result = body();
+        DIGESTS_ONLY.with(|only| only.set(false));
+        result
+    }
+
+    fn open_keyed(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let options = RedDBOptions::persistent(directory.path().join("keyed.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        RedDBRuntime::with_options(options).expect("open")
+    }
+
+    /// Every index of `table` holds exactly the entries of its rows.
+    fn assert_trees_complete(runtime: &RedDBRuntime, table: &str) {
+        for index in runtime.index_store_ref().list_indices(table) {
+            assert_eq!(
+                runtime
+                    .db()
+                    .store()
+                    .verify_persisted_secondary_index(table, &index.name, usize::MAX)
+                    .unwrap(),
+                None,
+                "{}",
+                index.name
+            );
+        }
+    }
+
+    fn rows_where(runtime: &RedDBRuntime, table: &str, condition: &str) -> usize {
+        let sql = format!("SELECT * FROM {table} WHERE {condition}");
+        runtime
+            .execute_query(&sql)
+            .expect(&sql)
+            .result
+            .records
+            .len()
+    }
+
+    #[test]
+    fn keys_of_every_length_are_found_after_a_checkpoint_and_a_restart() {
+        const SAME_BYTES: &str = "abcdefgh";
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = open_keyed(&directory);
+        let columns = [
+            ("whole", "INTEGER"),
+            ("big", "BIGINT"),
+            ("part", "FLOAT"),
+            ("uid", "UUID"),
+            ("word", "TEXT"),
+        ];
+        let declared: Vec<_> = columns.iter().map(|(c, t)| format!("{c} {t}")).collect();
+        runtime
+            .execute_query(&format!("CREATE TABLE keyed ({})", declared.join(", ")))
+            .unwrap();
+        for (column, _) in columns {
+            runtime
+                .execute_query(&format!(
+                    "CREATE INDEX on_{column} ON keyed ({column}) USING HASH"
+                ))
+                .unwrap();
+        }
+        let uid = |n: i64| format!("'00000000-0000-4000-8000-{:012}'", n + 500);
+        // Words of 8 and 16 characters, of others, and one whose bytes are
+        // those of a number.
+        let word = |n: i64| match n.rem_euclid(4) {
+            0 => format!("'w{:07}'", n + 500),
+            1 => format!("'w{:015}'", n + 500),
+            2 => format!("'w{}'", n + 500),
+            _ => format!("'{SAME_BYTES}{n}'"),
+        };
+        let row = |n: i64| {
+            format!(
+                "({n}, {}, {n}.5, {}, {})",
+                n * 5_000_000_000,
+                uid(n),
+                word(n)
+            )
+        };
+        let rows: Vec<_> = (-300..300).map(row).collect();
+        let insert = |runtime: &RedDBRuntime, rows: &[String]| {
+            let sql = format!(
+                "INSERT INTO keyed (whole, big, part, uid, word) VALUES {}",
+                rows.join(", ")
+            );
+            runtime.execute_query(&sql).expect("rows");
+        };
+        let check = |runtime: &RedDBRuntime, moved: i64| {
+            for n in [-300, -256, -1, 0, 1, 2, 3, 255, 256, 299] {
+                for condition in [
+                    format!("whole = {}", if n == 1 { moved } else { n }),
+                    format!("big = {}", n * 5_000_000_000),
+                    format!("part = {n}.5"),
+                    format!("uid = {}", uid(n)),
+                    format!("word = {}", word(n)),
+                ] {
+                    let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
+                    assert_eq!(rows_where(runtime, "keyed", &condition), 1, "{condition}");
+                    assert_eq!(
+                        SCANNING_LOOKUPS.with(std::cell::Cell::get),
+                        before,
+                        "{condition} read the whole table"
+                    );
+                }
+            }
+            for condition in ["whole = 300", "big = 1", "part = 0.25", "word = 'w'"] {
+                assert_eq!(rows_where(runtime, "keyed", condition), 0, "{condition}");
+            }
+            assert_eq!(
+                rows_where(runtime, "keyed", "whole IN (-300, 0, 299, 300)"),
+                3
+            );
+        };
+        insert(&runtime, &rows[..400]);
+        runtime.checkpoint().unwrap();
+        insert(&runtime, &rows[400..]);
+        runtime
+            .execute_query("INSERT INTO keyed (word) VALUES ('no number')")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        check(&runtime, 1);
+        assert_trees_complete(&runtime, "keyed");
+        runtime
+            .execute_query("UPDATE keyed SET whole = 1000 WHERE whole = 1")
+            .unwrap();
+        check(&runtime, 1000);
+        runtime.checkpoint().unwrap();
+        assert_eq!(rows_where(&runtime, "keyed", "whole = 1"), 0);
+        assert_trees_complete(&runtime, "keyed");
+        drop(runtime);
+        runtime = open_keyed(&directory);
+        check(&runtime, 1000);
+        assert_trees_complete(&runtime, "keyed");
+    }
+
+    /// Two values of different types can have the same raw key, and then share
+    /// their stored bytes in both forms.
+    #[test]
+    fn values_of_two_types_with_the_same_bytes_stay_apart() {
+        let pairs = [
+            ("'abcdefgh'", i64::from_le_bytes(*b"abcdefgh").to_string()),
+            ("1.5", (1.5f64.to_bits() as i64).to_string()),
+        ];
+        let outcome = |checkpoint: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = open_keyed(&directory);
+            let mut seen = Vec::new();
+            for sql in [
+                "CREATE DOCUMENT plain_docs",
+                "CREATE INDEX plain_v ON plain_docs (v) USING HASH",
+                "CREATE DOCUMENT unique_docs",
+                "CREATE UNIQUE INDEX unique_v ON unique_docs (v) USING HASH",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            let insert = |docs: &str, value: &str| {
+                let value = value.replace('\'', "\"");
+                runtime.execute_query(&format!(
+                    "INSERT INTO {docs} DOCUMENT VALUES ({{\"v\":{value}}})"
+                ))
+            };
+            for (one, other) in &pairs {
+                for value in [*one, other.as_str()] {
+                    insert("plain_docs", value).unwrap();
+                    seen.push(format!(
+                        "UNIQUE {value}: {:?}",
+                        insert("unique_docs", value)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    ));
+                    assert!(insert("unique_docs", value).is_err(), "{value} twice");
+                    if checkpoint {
+                        runtime.checkpoint().unwrap();
+                    }
+                }
+            }
+            for (one, other) in &pairs {
+                for value in [*one, other.as_str()] {
+                    let condition = format!("v = {value}");
+                    seen.push(format!(
+                        "read {value}: {}",
+                        rows_where(&runtime, "plain_docs", &condition)
+                    ));
+                }
+                let delete = format!("DELETE FROM plain_docs WHERE v = {one}");
+                seen.push(format!(
+                    "{delete}: {}",
+                    runtime.execute_query(&delete).unwrap().affected_rows
+                ));
+                for value in [*one, other.as_str()] {
+                    let left = rows_where(&runtime, "plain_docs", &format!("v = {value}"));
+                    seen.push(format!("left {value}: {left}"));
+                }
+            }
+            seen
+        };
+        for checkpoint in [false, true] {
+            let digests = with_digests_only(|| outcome(checkpoint));
+            let in_order = outcome(checkpoint);
+            println!("checkpoint={checkpoint} {in_order:#?}");
+            assert_eq!(in_order, digests);
+            for line in in_order {
+                let expected = match line.split_once(' ').unwrap().0 {
+                    // UNIQUE compares the bytes without the type (B-903). Both
+                    // forms must agree, checked above.
+                    "UNIQUE" => true,
+                    "read" | "DELETE" => line.ends_with(": 1"),
+                    _ if pairs.iter().any(|(one, _)| line.contains(one)) => line.ends_with(": 0"),
+                    _ => line.ends_with(": 1"),
+                };
+                assert!(expected, "checkpoint={checkpoint} {line}");
+            }
+        }
+    }
+
+    /// The same 16 bytes as a UUID, as a text and as a reference to a node,
+    /// whose raw key is its debug text.
+    #[test]
+    fn a_uuid_a_text_and_a_reference_of_the_same_16_bytes_are_found() {
+        let text = r#"NodeRef("node1")"#;
+        assert_eq!(text.len(), 16);
+        let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let uuid = [
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        ]
+        .join("-");
+        let columns = [
+            ("uid", "UUID", uuid.as_str()),
+            ("word", "TEXT", text),
+            ("pointed", "NODEREF", "node1"),
+        ];
+        let outcome = |checkpoint: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let mut runtime = open_keyed(&directory);
+            let mut seen = Vec::new();
+            runtime
+                .execute_query(
+                    "CREATE TABLE same16 (n INTEGER, uid UUID, word TEXT, pointed NODEREF)",
+                )
+                .unwrap();
+            for (n, (column, _, value)) in columns.iter().enumerate() {
+                let index =
+                    format!("CREATE UNIQUE INDEX one_{column} ON same16 ({column}) USING HASH");
+                runtime.execute_query(&index).expect(&index);
+                let sql = format!("INSERT INTO same16 (n, {column}) VALUES ({n}, '{value}')");
+                runtime.execute_query(&sql).expect(&sql);
+                assert!(runtime.execute_query(&sql).is_err(), "{sql} twice");
+            }
+            if checkpoint {
+                runtime.checkpoint().unwrap();
+                assert_trees_complete(&runtime, "same16");
+                drop(runtime);
+                runtime = open_keyed(&directory);
+            }
+            for (n, (column, kind, value)) in columns.iter().enumerate() {
+                let condition = format!("{column} = CAST('{value}' AS {kind})");
+                let sql = format!("INSERT INTO same16 (n, {column}) VALUES (9, '{value}')");
+                assert!(runtime.execute_query(&sql).is_err(), "{sql} twice");
+                seen.push(rows_where(&runtime, "same16", &condition));
+                seen.push(rows_where(
+                    &runtime,
+                    "same16",
+                    &format!("{condition} AND n = {n}"),
+                ));
+                let delete = format!("DELETE FROM same16 WHERE {condition}");
+                let deleted = runtime.execute_query(&delete).expect(&delete);
+                seen.push(deleted.affected_rows as usize);
+                seen.push(rows_where(&runtime, "same16", "n >= 0"));
+            }
+            seen
+        };
+        for checkpoint in [false, true] {
+            let digests = with_digests_only(|| outcome(checkpoint));
+            assert_eq!(outcome(checkpoint), digests);
+            assert_eq!(digests, [1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 0]);
+        }
+    }
+
+    /// Changing the form of a tree means building it again from the whole
+    /// table, at the first checkpoint after an upgrade.
+    #[test]
+    fn a_tree_published_with_digests_keeps_them_and_a_new_table_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let published = |runtime: &RedDBRuntime, table: &str| {
+            runtime
+                .db()
+                .store()
+                .published_secondary_identity(table, &format!("__pk_idx_{table}"))
+                .expect("a published key index")
+        };
+        let create = |runtime: &RedDBRuntime, table: &str| {
+            for sql in [
+                format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
+                format!("INSERT INTO {table} (id, n) VALUES (1, 1), (2, 1), (300, 1)"),
+            ] {
+                runtime.execute_query(&sql).expect(&sql);
+            }
+            runtime.checkpoint().unwrap();
+        };
+        let old = with_digests_only(|| {
+            let runtime = open_keyed(&directory);
+            create(&runtime, "old_rows");
+            published(&runtime, "old_rows")
+        });
+
+        let runtime = open_keyed(&directory);
+        create(&runtime, "new_rows");
+        for (table, id) in [("old_rows", 4), ("new_rows", 4)] {
+            for sql in [
+                format!("INSERT INTO {table} (id, n) VALUES ({id}, 1)"),
+                format!("UPDATE {table} SET n = 2 WHERE id = 300"),
+                format!("DELETE FROM {table} WHERE id = 1"),
+            ] {
+                assert_eq!(runtime.execute_query(&sql).expect(&sql).affected_rows, 1);
+            }
+            let twice = format!("INSERT INTO {table} (id, n) VALUES (2, 1)");
+            assert!(runtime.execute_query(&twice).is_err(), "{twice}");
+        }
+        runtime.checkpoint().unwrap();
+        assert_eq!(published(&runtime, "old_rows"), old);
+        // Another schema has another identity, and still the same keys. The
+        // next checkpoint that changes the table publishes it.
+        for sql in [
+            "ALTER TABLE old_rows ADD COLUMN note TEXT",
+            "INSERT INTO old_rows (id, n) VALUES (6, 1)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.checkpoint().unwrap();
+        let widened = published(&runtime, "old_rows");
+        assert_ne!(widened, old);
+        let new = published(&runtime, "new_rows");
+        let check = |runtime: &RedDBRuntime| {
+            for table in ["old_rows", "new_rows"] {
+                for (condition, rows) in [("id = 1", 0), ("id = 2", 1), ("id = 4", 1)] {
+                    assert_eq!(
+                        rows_where(runtime, table, condition),
+                        rows,
+                        "{table}: {condition}"
+                    );
+                }
+                assert_eq!(rows_where(runtime, table, "id = 300 AND n = 2"), 1);
+                assert_trees_complete(runtime, table);
+            }
+        };
+        check(&runtime);
+        drop(runtime);
+        let runtime = open_keyed(&directory);
+        check(&runtime);
+        assert_eq!(published(&runtime, "old_rows"), widened);
+        assert_eq!(published(&runtime, "new_rows"), new);
+        drop(runtime);
+
+        // An older server takes a tree in order for one of another index: it
+        // reads the table until its next checkpoint has built its own.
+        with_digests_only(|| {
+            let runtime = open_keyed(&directory);
+            assert_eq!(rows_where(&runtime, "new_rows", "id = 300 AND n = 2"), 1);
+            assert_eq!(rows_where(&runtime, "new_rows", "id = 1"), 0);
+            runtime
+                .execute_query("INSERT INTO new_rows (id, n) VALUES (5, 1)")
+                .unwrap();
+            runtime.checkpoint().unwrap();
+            check(&runtime);
+            assert_ne!(published(&runtime, "new_rows"), new);
+        });
+        let runtime = open_keyed(&directory);
+        check(&runtime);
+        assert_eq!(rows_where(&runtime, "new_rows", "id = 5"), 1);
     }
 
     #[test]
@@ -4114,6 +4599,7 @@ mod tests {
         let (_directory, runtime) = fixture();
         let store = runtime.db().store();
         let projection = Arc::new(HashProjection {
+            stored_keys: StoredKeys::InOrder,
             uuid_columns: Arc::default(),
             columns: vec!["email".into()],
             key_bytes_max: 4 * 1024 * 1024,
@@ -4171,6 +4657,7 @@ mod tests {
             .expect("hash_rows")
             .column_schema();
         let identity = projection_identity(
+            StoredKeys::InOrder,
             &["email".into()],
             schema.as_deref().map(Vec::as_slice),
             false,
@@ -4742,14 +5229,46 @@ mod tests {
     #[test]
     fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
         // 1. Identity salting only affects `is_document && columns.contains("id")`.
-        let non_doc_id = projection_identity(&["id".into()], None, false, &[], &[], false);
-        let doc_id = projection_identity(&["id".into()], None, false, &[], &[], true);
+        let non_doc_id = projection_identity(
+            StoredKeys::InOrder,
+            &["id".into()],
+            None,
+            false,
+            &[],
+            &[],
+            false,
+        );
+        let doc_id = projection_identity(
+            StoredKeys::InOrder,
+            &["id".into()],
+            None,
+            false,
+            &[],
+            &[],
+            true,
+        );
         assert_ne!(
             non_doc_id, doc_id,
             "Document(id) identity must salt so older incomplete disk trees rebuild"
         );
-        let non_doc_name = projection_identity(&["name".into()], None, false, &[], &[], false);
-        let doc_name = projection_identity(&["name".into()], None, false, &[], &[], true);
+        let non_doc_name = projection_identity(
+            StoredKeys::InOrder,
+            &["name".into()],
+            None,
+            false,
+            &[],
+            &[],
+            false,
+        );
+        let doc_name = projection_identity(
+            StoredKeys::InOrder,
+            &["name".into()],
+            None,
+            false,
+            &[],
+            &[],
+            true,
+        );
         assert_eq!(
             non_doc_name, doc_name,
             "Non-id Document indexes must keep byte-identical identity"

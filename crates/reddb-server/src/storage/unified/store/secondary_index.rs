@@ -288,6 +288,20 @@ impl UnifiedStore {
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
 
+    /// The identity of the tree published for `name`, whatever is registered.
+    pub(crate) fn published_secondary_identity(
+        &self,
+        collection: &str,
+        name: &str,
+    ) -> Option<SecondaryIndexIdentity> {
+        self.key_indices
+            .read()
+            .get(Self::canonical_collection(collection))?
+            .secondary
+            .get(name)
+            .map(|index| index.identity.clone())
+    }
+
     /// Register a projection for subsequent checkpoints. The definition must
     /// include method, ordered columns, uniqueness and any collation options.
     /// A changed fingerprint is never allowed to reuse the previous tree.
