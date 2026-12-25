@@ -37,8 +37,8 @@ for turn in range(turns):
             text = open(W + "/log", errors="replace").read(); copies = text.count("republishes a whole collection") + text.count("whole collection is copied")
             f = lambda k: f"{r[k]['p50']} / {r[k]['p99']} / {r[k]['max']}"
             print(f"| {mix} | {name} | {r['per_s']} | {(b[0]-a[0])/seconds/r['per_s']*1e6:.1f} | {f('read')} | {f('update')} | {f('insert')} | {(b[2]-a[2])/seconds/2**20:.1f} | {b[1]} | {saved:.1f} | {copies} | {rows - T * ROWS == r['next'] - 10000000} |", flush=True)
-            seen = re.sub(r"\[[0-9;]*m", "", open(W + "/log", errors="replace").read()[mark:])
-            held = sorted((int(re.search(r"held_ms=(\d+)", l)[1]), l) for l in seen.splitlines() if "checkpoint held writers" in l and "held_ms=" in l)
+            seen = re.sub(r"\x1b\[[0-9;]*m", "", open(W + "/log", errors="replace").read()[mark:])
+            held = sorted((int(re.search(r"held_ms=(\d+)", l)[1]), l) for l in seen.splitlines() if "checkpoint held writers" in l and "held_ms=" in l)
             print("   HELD", name, mix, [h for h, _ in held], "longest wait ms", max(r[k]["max"] for k in ("read", "update", "insert")), flush=True)
             for _, l in held[-1:]: print("   ", l[:600], flush=True)
             for l in [l for l in seen.splitlines() if re.search(r"elapsed_ms|waited|room|pressure|close together|inline", l) and "held writers" not in l][:6]: print("     LOG", l[:300], flush=True)
