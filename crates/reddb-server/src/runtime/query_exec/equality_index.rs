@@ -6,26 +6,64 @@
 //! tested on those rows. The order of the conditions in the text says nothing
 //! about their rows.
 
-use super::helpers::hash_lookup_key;
 use super::*;
 use crate::runtime::index_store::{IndexStore, RegisteredIndex};
 use crate::storage::unified::hash_index::HashCandidates;
-use reddb_types::catalog::CollectionModel;
+use reddb_engine::catalog::CollectionContract;
 
 /// So few rows cost less than finding out whether another index has fewer.
 const FEW_ROWS: usize = 64;
 
-/// The key of one equality, or of one for each column, and the index that has it.
+/// An index and its keys for one equality, or for one of each of its columns.
 pub(crate) struct EqualityIndex {
-    pub(crate) key: Vec<u8>,
+    /// More than one when the rows can hold equal values of different types.
+    pub(crate) keys: Vec<Vec<u8>>,
     pub(crate) index: RegisteredIndex,
 }
 
 impl EqualityIndex {
     pub(crate) fn rows(&self, table: &str, store: &IndexStore) -> RedDBResult<HashCandidates> {
-        store
-            .hash_lookup(table, &self.index.hash_lookup_name(), &self.key)
-            .map_err(RedDBError::Internal)
+        let name = self.index.hash_lookup_name();
+        let rows_of = |key: &Vec<u8>| {
+            store
+                .hash_lookup(table, &name, key)
+                .map_err(RedDBError::Internal)
+        };
+        if let [key] = self.keys.as_slice() {
+            return rows_of(key);
+        }
+        let mut ids = Vec::new();
+        for key in &self.keys {
+            ids.extend_from_slice(&rows_of(key)?);
+        }
+        // A row whose key changed can be listed under both keys.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids.into())
+    }
+}
+
+/// `column = literal`, as an index sees it.
+struct Equality<'a> {
+    column: &'a str,
+    keys: Vec<Vec<u8>>,
+    /// A row under none of the keys is not equal to the literal.
+    keys_are_all: bool,
+}
+
+impl<'a> Equality<'a> {
+    fn new(
+        contract: Option<&CollectionContract>,
+        column: &'a str,
+        literal: &Value,
+    ) -> Option<Self> {
+        let holds = ColumnHolds::beside(contract, column, literal);
+        let keys = EqualKeys::of(holds, literal)?;
+        Some(Self {
+            column,
+            keys: keys.into_iter().map(|key| key.as_ref().to_vec()).collect(),
+            keys_are_all: holds != ColumnHolds::Anything,
+        })
     }
 }
 
@@ -35,7 +73,7 @@ fn collect_equalities<'a>(filter: &'a Filter, out: &mut Vec<(&'a str, &'a Value)
             field: FieldRef::TableColumn { column, .. },
             op: CompareOp::Eq,
             value,
-        } if hash_lookup_key(value).is_some() => out.push((column, value)),
+        } => out.push((column, value)),
         Filter::And(left, right) => {
             collect_equalities(left, out);
             collect_equalities(right, out);
@@ -44,26 +82,11 @@ fn collect_equalities<'a>(filter: &'a Filter, out: &mut Vec<(&'a str, &'a Value)
     }
 }
 
-/// Whether every value that SQL calls equal to `literal` has its key.
-///
-/// A declared column holds values of its type only. A document can hold `7`
-/// and `'7'`, which are equal and have different keys. A text that is no
-/// number has one.
-fn has_one_key(
-    contract: &reddb_engine::catalog::CollectionContract,
-    column: &str,
-    literal: &Value,
-) -> bool {
-    if contract.declared_model == CollectionModel::Document {
-        return matches!(literal, Value::Text(text) if !crate::runtime::dml_target_scan::text_parses_finite_number(text));
-    }
-    super::helpers::literal_has_declared_type(contract, column, literal)
-}
-
 /// The index that names the fewest rows for the equalities of `filter`.
 ///
-/// The first equality may take part without [`has_one_key`]: the callers know
-/// what a lookup by such a key can miss. With `exact_only` it may not.
+/// The first equality may take part although a row can equal its literal under
+/// a key that is not known here: the callers know what such a lookup can miss.
+/// With `exact_only` it may not.
 pub(crate) fn find_equality_index(
     db: &RedDB,
     filter: &Filter,
@@ -73,28 +96,32 @@ pub(crate) fn find_equality_index(
 ) -> Option<EqualityIndex> {
     let mut equalities = Vec::new();
     collect_equalities(filter, &mut equalities);
-    let &(first, literal) = equalities.first()?;
-    let by_first = || {
-        Some(EqualityIndex {
-            key: hash_lookup_key(literal)?.as_ref().to_vec(),
-            index: store.find_hash_index_for_column(table, first)?,
-        })
-    };
-    if equalities.len() == 1 && !exact_only {
-        return by_first();
+    if equalities.is_empty() {
+        return None;
     }
-    if let Some(contract) = db.collection_contract_arc(table) {
-        equalities.retain(|(column, literal)| has_one_key(&contract, column, literal));
-        let fitting = store.equality_indexes(table, &equalities);
+    let contract = db.collection_contract_arc(table);
+    let mut equalities: Vec<_> = equalities
+        .into_iter()
+        .filter_map(|(column, literal)| Equality::new(contract.as_deref(), column, literal))
+        .collect();
+    let first = equalities.first()?;
+    if equalities.len() > 1 || exact_only {
+        let exact: Vec<_> = equalities
+            .iter()
+            .filter(|equality| equality.keys_are_all)
+            .map(|equality| (equality.column, equality.keys.as_slice()))
+            .collect();
+        let fitting = store.equality_indexes(table, &exact);
         if !fitting.is_empty() {
             return with_fewest_rows(fitting, table, store);
         }
+        if exact_only {
+            return None;
+        }
     }
-    if exact_only {
-        None
-    } else {
-        by_first()
-    }
+    let index = store.find_hash_index_for_column(table, first.column)?;
+    let keys = equalities.swap_remove(0).keys;
+    Some(EqualityIndex { keys, index })
 }
 
 /// Counts entries of the index without reading a row, and never many more
@@ -136,12 +163,11 @@ fn entries_at_most(
     store: &IndexStore,
     entries_max: usize,
 ) -> Option<usize> {
-    store.hash.entries_at_most(
-        table,
-        &found.index.hash_lookup_name(),
-        &found.key,
-        entries_max,
-    )
+    let name = found.index.hash_lookup_name();
+    found.keys.iter().try_fold(0, |entries, key| {
+        let more = store.hash.entries_at_most(table, &name, key, entries_max)?;
+        Some(entries_max.min(entries + more))
+    })
 }
 
 /// The index of an equality that is read before the BTREE indexes on disk,
@@ -172,9 +198,8 @@ pub(crate) fn equality_before_btree(
         columns.len() == 1
             && equalities.iter().any(|(column, literal)| {
                 *column == columns[0]
-                    && contract
-                        .as_ref()
-                        .is_some_and(|contract| has_one_key(contract, column, literal))
+                    && Equality::new(contract.as_deref(), column, literal)
+                        .is_some_and(|equality| equality.keys_are_all)
             })
     };
     (few || (entries > 0 && other_equality())).then_some(found)
@@ -436,7 +461,7 @@ mod tests {
         exec(&runtime, "CREATE DOCUMENT d");
         exec(
             &runtime,
-            r#"INSERT INTO d DOCUMENT VALUES ({"grp":5,"name":"a"}), ({"grp":"5","name":"b"}), ({"grp":6,"name":"b"})"#,
+            r#"INSERT INTO d DOCUMENT VALUES ({"grp":5,"name":"a"}), ({"grp":"5","name":"b"}), ({"grp":6,"name":"b"}), ({"grp":7,"name":"b"})"#,
         );
         exec(&runtime, "CREATE INDEX d_grp ON d (grp) USING HASH");
         for state in ["new", "saved"] {
@@ -449,7 +474,7 @@ mod tests {
         exec(&runtime, "CREATE INDEX d_name ON d (name) USING HASH");
         assert_eq!(
             chosen(&runtime, "d", "grp = 5 AND name = 'b'").as_deref(),
-            Some("d_name")
+            Some("d_grp")
         );
         let sql = "SELECT name FROM d WHERE grp = 5 AND name = 'b'";
         let found = runtime.execute_query(sql).expect(sql);
