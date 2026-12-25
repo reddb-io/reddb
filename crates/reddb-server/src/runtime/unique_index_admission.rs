@@ -351,6 +351,14 @@ impl RedDBRuntime {
                                 index.name, entity.xmin
                             )));
                         }
+                        // It has the key now, and a COMMIT may free it. A
+                        // statement that is still committing ends by itself.
+                        if entity.xmax != 0 && self.inner.transaction_state.is_open(entity.xmax) {
+                            return Err(RedDBError::Query(format!(
+                                "serialization conflict: a key of unique index '{}' is being changed by active transaction {}; retry after it resolves",
+                                index.name, entity.xmax
+                            )));
+                        }
                         return Ok((Some(id), stale));
                     }
                     if own_xids.contains(&entity.xmax) {
