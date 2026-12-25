@@ -72,7 +72,7 @@ class Client(threading.Thread):
     """`done` holds what each statement changes; the first `sure` of them have an answer."""
 
     loaded = 0      # rows of each client before it does anything else
-    plain = False   # no vectors: they leave pages that belong to nobody (B-1068)
+    plain = False   # no vector collection: even an empty one loses 64 pages at a restart (B-1068)
     shrink = False  # large deletes, so that VACUUM FULL finds something to cut
 
     def __init__(self, number, seed):
@@ -162,7 +162,7 @@ def read(line):
     have = [{} for _ in range(CLIENTS)]
     for key, ver, v, note in crash.must(line, "SELECT id, ver, v, note FROM item"):
         have[int(key) // SPAN][int(key)] = (int(ver), int(v), note)
-    for (content,) in crash.must(line, "SELECT content FROM zeros"):
+    for (content,) in [] if Client.plain else crash.must(line, "SELECT content FROM zeros"):
         have[int(content[1:]) // SPAN][-int(content[1:])] = (0, 0, "")
     return have
 
@@ -421,7 +421,7 @@ class Main:
                     client.rows, client.sure = have, number
                 recording.marks[0] = [0 if self.o.no_floor else client.sure for client in clients]
             elif part == 0:
-                for sql in SETUP:
+                for sql in SETUP[:2] if Client.plain else SETUP:
                     crash.must(line, sql)
                 recording.mark("ready")
             else:       # the statement without an answer: is it there or not?
