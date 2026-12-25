@@ -407,7 +407,11 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     for table in ["gaps", "whole"] {
         assert!(is_old(&runtime, table, &format!("{table}_n")));
         assert!(is_old(&runtime, table, &format!("{table}_id")));
-        let id = compare(table, "id", CompareOp::Eq, 1);
+        let id = Filter::Compare {
+            field: FieldRef::column(table, "id"),
+            op: CompareOp::Eq,
+            value: Value::BigInt(1),
+        };
         assert_eq!(found(&runtime, table, &id), Some(1), "{table}");
         assert_eq!(found(&runtime, table, &one(table)), Some(1), "{table}");
         assert_eq!(found(&runtime, table, &is_null(table, "n")), None);
