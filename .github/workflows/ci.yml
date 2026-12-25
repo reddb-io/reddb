@@ -65,7 +65,17 @@ jobs:
             grep '^failed' "$RUNNER_TEMP/round.txt" | sort | uniq -c || true
           }
           for copies in 4 12 4 12; do
-            for column in old new; do round $column $fanout 400 $copies; done
+            for column in old new; do round $column $fanout 2000 $copies; done
           done
-          round new runtime::index_columns_tests::an_index_stored_in_capitals_is_repaired_at_the_start 200 8
           echo SUMMARY; awk '{print $1, $2, $3, $4}' "$RUNNER_TEMP/all.txt" | sort | uniq -c
+      - name: What is left, and when it goes away
+        shell: bash
+        run: |
+          git checkout -qf --detach "$GITHUB_SHA"
+          cargo test --locked -p reddb-io-server --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          cp "$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="reddb_server" and .profile.test and .executable!=null).executable' "$RUNNER_TEMP/build.json" | tail -1)" "$RUNNER_TEMP/tests-why"
+          cd crates/reddb-server
+          for copies in 4 12; do
+            seq 5000 | xargs -P $copies -I{} "$RUNNER_TEMP/one.sh" why runtime::primary_queue_store::tests::fanout_volatile_multi_group_concurrent_drain_zero_loss_zero_dups {} > "$RUNNER_TEMP/why.txt"
+            echo "WHY copies=$copies passed $(grep -c '^passed' "$RUNNER_TEMP/why.txt" || true)"; grep -oE 'LEFT .*message|failed.*' "$RUNNER_TEMP/why.txt" | cut -c1-300 | sort | uniq -c || true
+          done

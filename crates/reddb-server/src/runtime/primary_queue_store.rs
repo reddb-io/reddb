@@ -7206,6 +7206,34 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)
             .is_empty());
+        let rows = || ps.subject_rows(KIND_ACKED_LC, "ev_conc", None, None);
+        let left = rows();
+        if !left.is_empty() {
+            let ahead = left
+                .iter()
+                .filter(|(_, row)| {
+                    let group = row_text(row, "group").unwrap();
+                    let position = ps
+                        .list_queue_messages("ev_conc")
+                        .iter()
+                        .find(|m| Some(m.id.raw()) == row_u64(row, "message_id"))
+                        .map(|m| (m.position, m.id.raw()));
+                    position > ps.group_offset_watermark("ev_conc", &group)
+                })
+                .count();
+            rt.execute_query("QUEUE PUSH ev_conc 'one more'").unwrap();
+            for grp in groups {
+                let ids = batch_ids(&rt, "ev_conc", grp, 5);
+                assert_eq!(ids.len(), 1, "{grp} got a message again");
+                rt.execute_query(&format!("QUEUE ACK ev_conc BATCH GROUP {grp} ({})", ids[0]))
+                    .unwrap();
+            }
+            panic!(
+                "LEFT {} rows, {ahead} of them after the progress; {} after one more message",
+                left.len(),
+                rows().len()
+            );
+        }
         // After full drain of both groups, zero residual per-message ACK rows remain!
         assert!(ps
             .subject_rows(KIND_ACKED_LC, "ev_conc", None, None)
