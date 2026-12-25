@@ -1398,6 +1398,16 @@ impl MemoryAccounting {
             && !self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
 
+    /// Whether a quarter of the budget stays free after `bytes` more. Never in
+    /// a small container.
+    #[inline]
+    pub(crate) fn has_plenty_of_room(&self, bytes: u64) -> bool {
+        let budget = self.budget.resolved_bytes;
+        let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
+        budget > TLS_QUERY_BUFFER_MIN_BUDGET_BYTES
+            && committed.saturating_add(bytes) <= budget - budget / 4
+    }
+
     #[inline]
     fn tls_headroom_ample(&self) -> bool {
         let budget = self.budget.resolved_bytes;

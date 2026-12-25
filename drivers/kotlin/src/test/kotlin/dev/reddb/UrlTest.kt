@@ -41,6 +41,43 @@ class UrlTest {
     }
 
     @Test
+    fun sslmodeMeansTheTlsScheme() {
+        for (mode in listOf("require", "verify-ca", "Verify-Full")) {
+            assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?sslmode=$mode").kind)
+            assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?sslmode=$mode").kind)
+        }
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?sslmode=disable").kind)
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?sslmode=disable").kind)
+        assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?proto=https").kind)
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?ca=/x.pem").kind)
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?cert=/x.pem&tls=true").kind)
+        for (uri in listOf(
+            "red://host:1?sslmode=verify_full", "red://host:1?proto=redss", "reds://host:1?proto=redss",
+            "http://host:1?proto=redss", "red://host:1?ca=/x.pem", "http://host:1?cert=/x.pem",
+            "red://host:1?key=/x.pem",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { Url.parse(uri) }
+        }
+    }
+
+    @Test
+    fun tlsParameterMeansTheTlsScheme() {
+        for (value in listOf("true", "TRUE", "1")) {
+            assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?tls=$value").kind)
+            assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?tls=$value").kind)
+        }
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?proto=redwires").kind)
+        assertEquals(Url.Kind.HTTPS, Url.parse("red://host:1?proto=https").kind)
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?proto=grpc").kind)
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?proto=grpcs").kind)
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?tls=false").kind)
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?tls=false").kind)
+        for (value in listOf("yes", "ture", "")) {
+            assertThrows(IllegalArgumentException::class.java) { Url.parse("red://host:1?tls=$value") }
+        }
+    }
+
+    @Test
     fun parsesUserOnlyWithoutPassword() {
         val u = Url.parse("red://alice@host")
         assertEquals("alice", u.username)

@@ -1819,7 +1819,9 @@ impl RuntimeHashIndex {
                 Skipped,
             }
             let resident = manager.get_with(*id, |entity| {
-                if position < untouched_published && entity.xmax != 0 {
+                if position < untouched_published
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+                {
                     Ok(ProbeOutcome::Fenced)
                 } else if matches(entity)? {
                     Ok(ProbeOutcome::Matched(entity.id))
@@ -1842,7 +1844,10 @@ impl RuntimeHashIndex {
                     .try_get(*id, read_bytes_max)
                     .map_err(storage_error)?
                 {
-                    Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                    Some(entity)
+                        if position < untouched_published
+                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
+                    {
                         return Ok(if self.overlay.is_touched(*id) {
                             Unfenced::Retry
                         } else {
@@ -1881,21 +1886,14 @@ impl RuntimeHashIndex {
         runtime: &RedDBRuntime,
         limit: usize,
     ) -> Result<(super::memory_admission::QueryBufferReservation, usize), HashIndexError> {
-        use std::sync::atomic::Ordering;
         let scratch = limit.saturating_mul(self.projection.probe_workspace_factor());
         if !runtime
-            .inner
-            .accounting_has_pending_reservations
-            .load(Ordering::Acquire)
+            .memory_accounting()
+            .has_plenty_of_room(scratch as u64)
+            && runtime.nothing_changed_since_last_count()
         {
-            let cached = runtime
-                .inner
-                .last_accounting_fingerprint
-                .load(Ordering::Acquire);
-            if cached != 0 && cached == runtime.accounting_state_fingerprint() {
-                if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
-                    return Ok((reservation, limit));
-                }
+            if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
+                return Ok((reservation, limit));
             }
         }
         runtime
@@ -2304,7 +2302,10 @@ impl RuntimeHashIndex {
                     // WAL recovery may retire a published row before its
                     // replacement reaches the overlay; that posting cannot
                     // speak for the key (same rule as the paged BTREE).
-                    Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                    Some(entity)
+                        if position < untouched_published
+                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
+                    {
                         authoritative = false;
                     }
                     Some(entity) => {

@@ -1370,6 +1370,7 @@ struct RuntimeInner {
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
+    memory_count: memory_accounting::LastCount,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -1491,7 +1492,7 @@ struct RuntimeInner {
     ///
     /// This is in-memory only in Phase 2.1 — view definitions do not
     /// survive a restart. Persistence is a Phase 3 follow-up.
-    views: parking_lot::RwLock<HashMap<String, Arc<reddb_rql::ast::CreateViewQuery>>>,
+    views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
     /// Views whose collection may have the contract of a table by mistake, and
     /// whose rows nobody has looked at yet.
@@ -2197,8 +2198,10 @@ mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
+mod body_fields;
 mod change_by_id;
 pub(crate) mod chunk_list;
+pub(crate) mod closed_rows;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2243,7 +2246,12 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+pub(crate) mod insert_table_lock;
+#[cfg(test)]
+mod locked_rows_tests;
 mod row_reservation;
+#[cfg(test)]
+mod rows_after_begin_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
 mod view_select;
@@ -2267,6 +2275,8 @@ pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
 mod insert_wait;
+#[cfg(test)]
+mod row_by_id_tests;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2305,6 +2315,8 @@ pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
 #[cfg(test)]
+mod failed_read_tests;
+#[cfg(test)]
 mod full_read_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
@@ -2314,6 +2326,8 @@ pub(crate) use function_validation::validate_statement as validate_statement_eff
 mod foreign_key;
 mod function_access;
 mod graph_contract;
+#[cfg(test)]
+mod graph_update_tests;
 mod hybrid_search;
 pub(crate) use hybrid_search::search_field_value;
 pub(crate) use record_search::StoredRows;
@@ -2329,6 +2343,8 @@ pub(crate) use impl_timeseries::{
     TimeseriesBatchInterner, TimeseriesSeriesCache,
 };
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
+#[cfg(test)]
+mod failed_write_tests;
 mod impl_tree;
 mod impl_vcs;
 mod index_columns;
@@ -2346,6 +2362,7 @@ mod short_way_tests;
 #[cfg(test)]
 mod short_write_tests;
 mod side_values;
+mod single_table_fields;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;
@@ -2359,6 +2376,8 @@ mod startup_io_budget;
 pub(crate) use impl_fast_path::{FAST_UPDATE_LOGGED, FAST_UPDATE_READ};
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
+#[cfg(test)]
+mod closed_rows_tests;
 #[cfg(test)]
 mod cold_keyed_models;
 #[cfg(test)]
@@ -2398,6 +2417,8 @@ pub(crate) mod materialization_limit;
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
+#[cfg(test)]
+mod memory_count_tests;
 pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
 pub(crate) mod mutation;
@@ -2406,6 +2427,10 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+#[cfg(test)]
+mod transaction_index_tests;
+#[cfg(test)]
+mod transaction_writers_tests;
 pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
@@ -2421,6 +2446,8 @@ mod page_integrity_faults;
 mod policy_objects;
 #[cfg(test)]
 mod recovery_io_faults;
+#[cfg(test)]
+mod saved_views_tests;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
 #[cfg(test)]
@@ -2468,6 +2495,7 @@ pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
 mod rule_columns;
+mod saved_views;
 pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;
@@ -2491,7 +2519,7 @@ pub mod turbo_crash_inject;
 mod undone_writers_tests;
 mod unique_index_admission;
 #[cfg(test)]
-pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
+pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

@@ -35,10 +35,9 @@ use reddb_types::catalog::ColumnMaskingFunction;
 use reddb_types::Value;
 
 use super::execution_context::{
-    current_auth_identity, current_auth_principal, current_caller_is_privileged, current_tenant,
+    caller_account, current_auth_identity, current_caller_is_privileged,
 };
 use super::RedDBRuntime;
-use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::document_body;
 use crate::json::Value as JsonValue;
@@ -918,8 +917,7 @@ impl RedDBRuntime {
         let Some(auth_store) = auth_store else {
             return plan.without(|_| false);
         };
-        let principal = current_auth_principal()
-            .unwrap_or_else(|| UserId::from_parts(current_tenant().as_deref(), &username));
+        let principal = caller_account(&username);
         plan.without(|column| auth_store.can_unmask_column(&principal, role, table, column))
     }
 }

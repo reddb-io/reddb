@@ -2,6 +2,7 @@
 //! `impl_core` (issue #1622, PRD #1619). Behaviour-preserving move; the
 //! free policy-column helpers these methods consume live in
 //! [`super::policy_columns`].
+use super::super::execution_context::caller_account;
 use super::super::impl_core::{inject_rls_filters, inject_rls_into_join};
 use super::super::*;
 use super::policy_columns::*;
@@ -145,6 +146,7 @@ impl RedDBRuntime {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
+        let account = (frame.auth_principal().cloned()).unwrap_or_else(|| caller_account(username));
 
         // Resolve the projection after deciding whether the principal may
         // read the table at all: resolving first turned "no such table" into
@@ -164,18 +166,10 @@ impl RedDBRuntime {
             Err(resolve_err) => {
                 let probe = ColumnAccessRequest::select(table.table.clone(), Vec::<String>::new());
                 let scope = frame.effective_scope();
-                let principal = UserId::from_parts(scope, username);
-                let ctx = runtime_iam_context(role, scope);
-                let outcome = auth_store.check_column_projection_authz(&principal, &probe, &ctx);
+                let ctx = runtime_iam_context(role, &account, scope);
+                let outcome = auth_store.check_column_projection_authz(&account, &probe, &ctx);
                 if outcome.allowed()
-                    || role_opens_columns(
-                        &auth_store,
-                        username,
-                        role,
-                        scope,
-                        &table.table,
-                        &outcome,
-                    )
+                    || role_opens_columns(&auth_store, &account, role, &table.table, &outcome)
                 {
                     return Err(resolve_err);
                 }
@@ -187,7 +181,7 @@ impl RedDBRuntime {
         }
         check_select_columns(
             &auth_store,
-            username,
+            &account,
             role,
             frame.effective_scope(),
             &table.table,
@@ -210,7 +204,7 @@ impl RedDBRuntime {
         let tenant = super::super::impl_core::current_tenant();
         check_select_columns(
             &auth_store,
-            &username,
+            &caller_account(&username),
             role,
             tenant.as_deref(),
             table,
@@ -348,6 +342,7 @@ impl RedDBRuntime {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
+        let account = (frame.auth_principal().cloned()).unwrap_or_else(|| caller_account(username));
         let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
         if !join.using_columns.is_empty() {
             for input in [join.left.as_ref(), join.right.as_ref()] {
@@ -413,7 +408,7 @@ impl RedDBRuntime {
             if !columns.is_empty() {
                 check_select_columns(
                     &auth_store,
-                    username,
+                    &account,
                     role,
                     frame.effective_scope(),
                     name,
@@ -498,18 +493,17 @@ impl RedDBRuntime {
 
 fn check_select_columns(
     auth_store: &crate::auth::store::AuthStore,
-    username: &str,
+    account: &UserId,
     role: crate::auth::Role,
     tenant: Option<&str>,
     table: &str,
     columns: Vec<String>,
 ) -> RedDBResult<()> {
     let request = ColumnAccessRequest::select(table.to_string(), columns);
-    let principal = UserId::from_parts(tenant, username);
-    let ctx = runtime_iam_context(role, tenant);
-    let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
-    if outcome.allowed() || role_opens_columns(auth_store, username, role, tenant, table, &outcome)
-    {
+    let username = &account.username;
+    let ctx = runtime_iam_context(role, account, tenant);
+    let outcome = auth_store.check_column_projection_authz(account, &request, &ctx);
+    if outcome.allowed() || role_opens_columns(auth_store, account, role, table, &outcome) {
         return Ok(());
     }
     if let Some(denied) = outcome.first_denied_column() {
@@ -527,18 +521,13 @@ fn check_select_columns(
 /// The columns follow it, unless a policy denies one of them.
 fn role_opens_columns(
     auth_store: &crate::auth::store::AuthStore,
-    username: &str,
+    account: &UserId,
     role: crate::auth::Role,
-    tenant: Option<&str>,
     table: &str,
     outcome: &crate::auth::column_policy_gate::ColumnPolicyOutcome,
 ) -> bool {
     use crate::auth::policies::Decision;
-    let ctx = crate::auth::privileges::AuthzContext {
-        principal: username,
-        effective_role: role,
-        tenant,
-    };
+    let ctx = crate::auth::privileges::AuthzContext::of(account, role);
     matches!(outcome.table_decision, Decision::DefaultDeny)
         && outcome
             .columns

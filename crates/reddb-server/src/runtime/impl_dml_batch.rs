@@ -12,6 +12,7 @@ use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
+use crate::storage::transaction::snapshot::ClosedVersion;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
 #[cfg(test)]
@@ -21,6 +22,9 @@ thread_local! {
     /// leaves the fast way of other statements on.
     pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// The next refresh of the index entries of this thread fails.
+    pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
@@ -42,16 +46,40 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         ids: &[EntityId],
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
+        capture_pre_images: bool,
+        capture_returning: bool,
+    ) -> RedDBResult<DeleteBatchResult> {
+        self.delete_entities_batch_holding(
+            collection,
+            ids,
+            topology_guard,
+            filter,
+            capture_pre_images,
+            capture_returning,
+            None,
+        )
+    }
+
+    /// [`Self::delete_entities_batch`] for a caller that holds the row already.
+    /// `ids` is then the version it has read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_entities_batch_holding(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
         _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
         capture_returning: bool,
+        held: Option<super::row_reservation::HeldRow<'_>>,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
         }
 
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
+        let _indexed_mutation = self.begin_row_mutation(collection);
 
         let store = self.db().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -61,33 +89,50 @@ impl RedDBRuntime {
         let bulk_table_lock = ids.len() > 256
             && self.current_xid().is_none()
             && !super::delete_publication::is_captured();
-        let (row_locks, _row_reservations) = if bulk_table_lock {
-            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
+        let mut closes: Vec<_> = ids
+            .iter()
+            .map(|&id| ClosedVersion { id, row: None })
+            .collect();
+        let (row_locks, _row_reservations) = if let Some(held) = held {
+            debug_assert_eq!(ids.len(), 1, "one row is held");
+            for version in &mut closes {
+                version.row = manager.get_with(version.id, |entity| entity.logical_id());
+            }
+            (
+                super::delete_publication::DeleteLocks::PerRow(held.locks),
+                held.reservation,
+            )
+        } else if bulk_table_lock {
             let reservations = self.reserve_table_bulk_write(collection)?;
+            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             (
                 super::delete_publication::DeleteLocks::TableExclusive(table_guard),
                 reservations,
             )
         } else {
             let mut logical_ids = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if let Some(logical_id) = manager.get_with(id, |entity| entity.logical_id()) {
-                    logical_ids.push(logical_id);
-                } else if let Some(entity) = store.try_get(collection, id, usize::MAX)? {
-                    logical_ids.push(entity.logical_id());
-                }
+            for version in &mut closes {
+                version.row = match manager.get_with(version.id, |entity| entity.logical_id()) {
+                    None => store
+                        .try_get(collection, version.id, usize::MAX)?
+                        .map(|entity| entity.logical_id()),
+                    found => found,
+                };
+                logical_ids.extend(version.row);
             }
+            let reservations =
+                self.reserve_table_rows(collection, logical_ids.clone(), false, false)?;
             let locks =
                 super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
-            let reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
             (
                 super::delete_publication::DeleteLocks::PerRow(locks),
                 reservations,
             )
         };
-        // Lock order remains topology, row RMW, then store publication.
+        // The order stays: reservation, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
-        let active_xid = self.write_xid(collection);
+        // In a transaction, no other row than these can be deleted.
+        let active_xid = self.write_xid_closing(collection, closes);
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
         let published = self.primary_replication().is_some()
@@ -221,7 +266,14 @@ impl RedDBRuntime {
                 let scratch_bytes = (matched_ids.len() * std::mem::size_of::<EntityId>()) as u64;
                 reservations.admit_growth(scratch_bytes, "delete")?;
                 let _admission = self.index_store_ref().admit_mutation();
-                let stamp = self.snapshot_manager().begin_in(collection);
+                let stamp = self.snapshot_manager().begin_listed_in(collection);
+                self.snapshot_manager().will_close(
+                    stamp,
+                    collection,
+                    matched_ids
+                        .iter()
+                        .map(|&id| ClosedVersion { id, row: None }),
+                );
                 let missed = manager.set_xmax_batch_growing_in_place(&matched_ids, stamp, None);
                 debug_assert!(
                     missed.is_empty(),
@@ -645,9 +697,7 @@ impl RedDBRuntime {
             );
         }
 
-        for item in applied {
-            self.refresh_update_secondary_indexes(item)?;
-        }
+        self.refresh_indexes_of_updates(applied)?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -683,6 +733,28 @@ impl RedDBRuntime {
             records.send()?;
         }
         Ok(lsns)
+    }
+
+    /// The index entries of changed rows. The rows are stored. If one of them
+    /// can't get its entries, the others still do, and no query uses these
+    /// indexes any more. The check of a UNIQUE key still reads them.
+    pub(crate) fn refresh_indexes_of_updates(
+        &self,
+        applied: &[AppliedEntityMutation],
+    ) -> RedDBResult<()> {
+        let mut refreshed = Ok(());
+        for item in applied {
+            if let Err(error) = self.refresh_update_secondary_indexes(item) {
+                self.index_store_ref()
+                    .mark_collection_incomplete(&item.collection);
+                refreshed = refreshed.and(Err(error));
+            }
+        }
+        if refreshed.is_err() {
+            self.invalidate_plan_cache();
+            self.invalidate_result_cache();
+        }
+        refreshed
     }
 
     /// Stores new versions and logs what the replicas get for them in the same
@@ -827,6 +899,10 @@ impl RedDBRuntime {
     }
 
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
+        #[cfg(test)]
+        if FAIL_INDEX_ENTRY.take() {
+            return Err(RedDBError::Internal("injected index failure".to_string()));
+        }
         if applied.pre_mutation_fields.is_empty() {
             return Ok(());
         }

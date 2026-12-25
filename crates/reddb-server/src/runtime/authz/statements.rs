@@ -4,10 +4,11 @@
 //! [`super::policy_columns`]. The central dispatch in
 //! [`super::super::impl_core`] calls the (unchanged) `pub(crate)` methods.
 use super::super::execution_context::{
-    current_auth_identity, current_auth_principal, current_tenant,
+    caller_account, current_auth_identity, current_auth_principal, current_tenant,
 };
 use super::super::*;
 use super::policy_columns::*;
+use crate::auth::account_changes::AccountChange;
 
 impl RedDBRuntime {
     pub(crate) fn execute_grant_statement(
@@ -30,11 +31,8 @@ impl RedDBRuntime {
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("GRANT requires an authenticated principal".to_string())
         })?;
-        // The credential decides who is bound to a tenant: a platform
-        // administrator working inside `SET TENANT` stays one.
         let tenant = current_tenant();
-        let granter = current_auth_principal()
-            .unwrap_or_else(|| UserId::from_parts(tenant.as_deref(), &gname));
+        let granter = caller_account(&gname);
         let granter_role = grole;
 
         // Build the action set.
@@ -59,6 +57,7 @@ impl RedDBRuntime {
         }
 
         // Audit emit (printed; structured emission is Agent #4's lane).
+        let _answers = self.forget_answers_after();
         let applied = auth_store
             .as_one_change(|| {
                 let mut applied = 0usize;
@@ -124,8 +123,6 @@ impl RedDBRuntime {
             })
             .map_err(|e| RedDBError::Query(e.to_string()));
 
-        // Also after a failure: a read can have used the right meanwhile.
-        self.invalidate_result_cache();
         let applied = applied?;
         tracing::info!(
             target: "audit",
@@ -161,8 +158,12 @@ impl RedDBRuntime {
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("REVOKE requires an authenticated principal".to_string())
         })?;
-        let granter = UserId::from_parts(current_tenant().as_deref(), &gname);
+        let granter = caller_account(&gname);
         let granter_role = grole;
+        // Whose grants to PUBLIC it takes back. Those of every tenant if it
+        // works for none.
+        let tenant = current_tenant();
+        let scope = granter.tenant.as_deref().or(tenant.as_deref());
 
         let actions: Vec<Action> = if stmt.all {
             vec![Action::All]
@@ -177,6 +178,7 @@ impl RedDBRuntime {
             parsed
         };
 
+        let _answers = self.forget_answers_after();
         let total_removed = auth_store
             .as_one_change(|| {
                 let mut total_removed = 0usize;
@@ -208,20 +210,21 @@ impl RedDBRuntime {
                             &resource,
                             &actions,
                             stmt.columns.as_deref(),
+                            scope,
                         )?;
                         // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
-                        // so revoking `UNMASK` must not delete a wildcard `GRANT ALL` IAM policy.
+                        // so revoking `UNMASK` must not touch a wildcard `GRANT ALL` IAM policy.
                         let iam_actions: Vec<Action> = actions
                             .iter()
                             .copied()
                             .filter(|a| *a != Action::Unmask)
                             .collect();
                         if !iam_actions.is_empty() {
-                            let policies = auth_store.delete_synthetic_grant_policies(
+                            let policies = auth_store.revoke_synthetic_grant_policies(
                                 &p,
                                 &resource,
                                 &iam_actions,
-                                granter.tenant.as_deref(),
+                                scope,
                             )?;
                             // An older REVOKE can have left the policy behind.
                             removed = removed.max(policies);
@@ -229,12 +232,11 @@ impl RedDBRuntime {
                         total_removed += removed;
                     }
                 }
-                auth_store.delete_unattached_grant_policies(granter.tenant.as_deref())?;
+                auth_store.delete_unattached_grant_policies(scope)?;
                 Ok(total_removed)
             })
             .map_err(|e| RedDBError::Query(e.to_string()));
 
-        self.invalidate_result_cache();
         let total_removed = total_removed?;
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
@@ -271,16 +273,16 @@ impl RedDBRuntime {
             RedDBError::Query("CREATE USER requires a credential principal".to_string())
         })?;
         let target = crate::auth::UserId::from_parts(stmt.tenant.as_deref(), &stmt.username);
-        if !auth_store.check_user_lifecycle_authz(&actor, grole, "user:create", &target) {
-            return Err(RedDBError::Query(format!(
-                "CREATE USER denied by IAM policy: action `user:create` resource `user:{target}`"
-            )));
-        }
+        auth_store
+            .authorize_account_change(&actor, grole, AccountChange::Create(role), &target)
+            .map_err(|message| {
+                RedDBError::Query(format!("CREATE USER denied by IAM policy: {message}"))
+            })?;
+        let _answers = self.forget_answers_after();
         let user = auth_store
             .create_user_in_tenant(stmt.tenant.as_deref(), &stmt.username, &stmt.password, role)
             .map_err(|e| RedDBError::Query(e.to_string()))?;
 
-        self.invalidate_result_cache();
         let target = crate::auth::UserId::from_parts(user.tenant_id.as_deref(), &user.username);
         tracing::info!(
             target: "audit",
@@ -327,22 +329,35 @@ impl RedDBRuntime {
         let actor = current_auth_principal().ok_or_else(|| {
             RedDBError::Query("ALTER USER requires a credential principal".to_string())
         })?;
-        for attr in &stmt.attributes {
-            let action = match attr {
-                AlterUserAttribute::Disable => "user:disable",
-                AlterUserAttribute::Password(_) => "user:password:change",
-                _ => "user:update",
-            };
-            if !auth_store.check_user_lifecycle_authz(&actor, grole, action, &target) {
-                return Err(RedDBError::Query(format!(
-                    "ALTER USER denied by IAM policy: action `{action}` resource `user:{target}`"
-                )));
-            }
-        }
-
         // Apply attributes incrementally — each one reads the current
         // record, mutates the relevant field, writes back.
         let mut attrs = auth_store.user_attributes(&target);
+        for attr in &stmt.attributes {
+            let change = match attr {
+                AlterUserAttribute::Disable => AccountChange::Disable,
+                AlterUserAttribute::Password(_) => AccountChange::Password,
+                AlterUserAttribute::Enable => AccountChange::Enable,
+                // A later end brings an account back like `ENABLE`.
+                AlterUserAttribute::ValidUntil(end)
+                    if attrs.valid_until.is_some_and(|now| {
+                        parse_timestamp_to_ms(end).is_some_and(|end| end > now)
+                    }) =>
+                {
+                    AccountChange::Enable
+                }
+                AlterUserAttribute::AddGroup(group) => AccountChange::JoinGroup(group),
+                AlterUserAttribute::DropGroup(group) => AccountChange::LeaveGroup(group),
+                AlterUserAttribute::ValidUntil(_)
+                | AlterUserAttribute::ConnectionLimit(_)
+                | AlterUserAttribute::SetSearchPath(_) => AccountChange::Settings,
+            };
+            auth_store
+                .authorize_account_change(&actor, grole, change, &target)
+                .map_err(|message| {
+                    RedDBError::Query(format!("ALTER USER denied by IAM policy: {message}"))
+                })?;
+        }
+
         let mut enable_change: Option<bool> = None;
         let mut new_password_change: Option<String> = None;
 
@@ -385,6 +400,9 @@ impl RedDBRuntime {
             }
         }
 
+        // Each part is a change of its own, so the first ones stay when a later
+        // one fails.
+        let _answers = self.forget_answers_after();
         auth_store
             .set_user_attributes(&target, attrs)
             .map_err(|e| RedDBError::Query(e.to_string()))?;
@@ -410,7 +428,6 @@ impl RedDBRuntime {
                     .map_err(|err| RedDBError::Query(err.to_string()))?;
             }
         }
-        self.invalidate_result_cache();
         tracing::info!(
             target: "audit",
             principal = %target,
@@ -473,9 +490,10 @@ impl RedDBRuntime {
         }
         let (actor_name, actor_role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
+        let actor = caller_account(&actor_name);
+        let eval_ctx = runtime_iam_context(actor_role, &actor, tenant.as_deref());
         let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
+        let _answers = self.forget_answers_after();
         let ledger = self.inner.control_event_ledger.read();
         let control = crate::auth::store::PolicyMutationControl {
             ctx: &event_ctx,
@@ -505,7 +523,6 @@ impl RedDBRuntime {
             crate::json::Value::Null,
         );
 
-        self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{pid}` stored"),
@@ -537,9 +554,10 @@ impl RedDBRuntime {
         }
         let (actor_name, actor_role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
+        let actor = caller_account(&actor_name);
+        let eval_ctx = runtime_iam_context(actor_role, &actor, tenant.as_deref());
         let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
+        let _answers = self.forget_answers_after();
         let ledger = self.inner.control_event_ledger.read();
         let control = crate::auth::store::PolicyMutationControl {
             ctx: &event_ctx,
@@ -569,7 +587,6 @@ impl RedDBRuntime {
             crate::json::Value::Null,
         );
 
-        self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{id}` dropped"),
@@ -622,9 +639,10 @@ impl RedDBRuntime {
         let pretty_target = principal_label(principal);
         let (actor_name, actor_role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
+        let actor = caller_account(&actor_name);
+        let eval_ctx = runtime_iam_context(actor_role, &actor, tenant.as_deref());
         let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
+        let _answers = self.forget_answers_after();
         let ledger = self.inner.control_event_ledger.read();
         let control = crate::auth::store::PolicyMutationControl {
             ctx: &event_ctx,
@@ -655,7 +673,6 @@ impl RedDBRuntime {
             crate::json::Value::Null,
         );
 
-        self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{policy_id}` attached to {pretty_target}"),
@@ -708,9 +725,10 @@ impl RedDBRuntime {
         let pretty_target = principal_label(principal);
         let (actor_name, actor_role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
-        let actor = crate::auth::UserId::from_parts(tenant.as_deref(), &actor_name);
-        let eval_ctx = runtime_iam_context(actor_role, tenant.as_deref());
+        let actor = caller_account(&actor_name);
+        let eval_ctx = runtime_iam_context(actor_role, &actor, tenant.as_deref());
         let event_ctx = self.policy_mutation_control_ctx(&actor, tenant.as_deref());
+        let _answers = self.forget_answers_after();
         let ledger = self.inner.control_event_ledger.read();
         let control = crate::auth::store::PolicyMutationControl {
             ctx: &event_ctx,
@@ -741,7 +759,6 @@ impl RedDBRuntime {
             crate::json::Value::Null,
         );
 
-        self.invalidate_result_cache();
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("policy `{policy_id}` detached from {pretty_target}"),
@@ -767,8 +784,8 @@ impl RedDBRuntime {
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
 
-        let pols = match filter {
-            None => auth_store.list_policies(),
+        let pols: Arc<[Arc<crate::auth::policies::Policy>]> = match filter {
+            None => auth_store.list_policies().into(),
             Some(PolicyPrincipalRef::User(u)) => {
                 let id = UserId::from_parts(
                     u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -776,7 +793,7 @@ impl RedDBRuntime {
                 );
                 auth_store.effective_policies(&id)
             }
-            Some(PolicyPrincipalRef::Group(g)) => auth_store.group_policies(g),
+            Some(PolicyPrincipalRef::Group(g)) => auth_store.group_policies(g).into(),
         };
 
         let mut records = Vec::with_capacity(pols.len() + 1);
@@ -1134,6 +1151,7 @@ impl RedDBRuntime {
         // path with an empty delta. It is also saved, so the new mode
         // survives restart.
         if !dry_run {
+            let _answers = self.forget_answers_after();
             auth_store
                 .try_set_enforcement_mode(parsed)
                 .map_err(|error| RedDBError::Query(error.to_string()))?;
@@ -1413,6 +1431,40 @@ mod b178_tests {
             &format!("SELECT id FROM {table}"),
         )
         .is_ok()
+    }
+
+    /// The number is looked at and not only the answer: the event that the
+    /// statement writes makes every answer old by itself, and would hide that the
+    /// statement forgets to.
+    #[test]
+    fn b1034_a_failed_change_of_a_user_leaves_no_old_answers() {
+        let (rt, store) = setup("");
+        put(
+            &store,
+            "readers",
+            r#"{"effect":"allow","actions":["select"],"resources":["table:b178_own"]}"#,
+        );
+        store
+            .attach_policy(PrincipalRef::Group("readers".into()), "readers")
+            .expect("attach");
+        let root = || (user("root"), None);
+        run(
+            &rt,
+            root(),
+            Role::Admin,
+            "ALTER USER plat ADD GROUP readers",
+        )
+        .expect("join");
+        for _ in 0..3 {
+            assert!(reads(&rt, "plat", "b178_own"));
+        }
+        // The first part stays although the second one fails.
+        let before = rt.ddl_epoch();
+        let sql = "ALTER USER plat DROP GROUP readers PASSWORD ''";
+        run(&rt, root(), Role::Admin, sql).expect_err("no empty password");
+        assert!(rt.ddl_epoch() > before, "the kept answers go");
+        assert!(store.user_attributes(&user("plat")).groups.is_empty());
+        assert!(!reads(&rt, "plat", "b178_own"), "an old answer");
     }
 
     /// The first `GRANT UNMASK` used to end the role's rights of every user

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use reddb::auth::Role;
 use reddb::runtime::control_events::CONTROL_EVENTS_COLLECTION;
 use reddb::runtime::mvcc::{
-    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
     set_current_tenant,
 };
 use reddb::runtime::query_audit::{QueryAuditConfig, QueryAuditRule, QUERY_AUDIT_COLLECTION};
@@ -27,7 +27,7 @@ fn rows(rt: &RedDBRuntime, collection: &str) -> Vec<HashMap<String, Value>> {
 
 fn as_user<T>(tenant: &str, name: &str, role: Role, f: impl FnOnce() -> T) -> T {
     set_current_tenant(tenant.to_string());
-    set_current_auth_identity(name.to_string(), role);
+    set_current_auth_principal(reddb::auth::UserId::scoped(tenant, name), role);
     let out = f();
     clear_current_auth_identity();
     clear_current_tenant();

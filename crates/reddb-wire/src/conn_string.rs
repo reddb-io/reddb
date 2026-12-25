@@ -424,7 +424,7 @@ pub fn parse_with_limits(
     // dispatch identically to the canonical lowercase forms. The
     // host and path retain original casing — host is downcased by
     // `url::Url` for IDN per spec, path stays verbatim.
-    let normalised = normalise_scheme(uri);
+    let normalised = apply_tls_param(normalise_scheme(uri))?;
     let uri = normalised.as_str();
 
     if uri == "memory://" || uri == "memory:" {
@@ -583,7 +583,7 @@ fn file_uri_path(path: &str) -> PathBuf {
 /// string when no scheme separator is present so the downstream
 /// `Url::parse` path produces the canonical "missing scheme" error
 /// instead of being masked here.
-fn normalise_scheme(uri: &str) -> String {
+pub(crate) fn normalise_scheme(uri: &str) -> String {
     match uri.find(':') {
         Some(i) => {
             let scheme = &uri[..i];
@@ -604,6 +604,83 @@ fn normalise_scheme(uri: &str) -> String {
             out
         }
         None => uri.to_string(),
+    }
+}
+
+/// Reads the parameters that decide about TLS, so that an address that asks for
+/// TLS never leads to a connection without it:
+///
+/// - `red://host?proto=https` is the same as `https://host`.
+/// - `tls=true` (or `1`) and every `sslmode` except `disable` are the same as the
+///   TLS scheme of the address. TLS always checks the certificate and the host name.
+/// - `ca`, `cert` and `key` need TLS.
+///
+/// An unknown value is an error.
+pub(crate) fn apply_tls_param(uri: String) -> Result<String, ParseError> {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return Ok(uri);
+    };
+    if !matches!(
+        scheme,
+        "red" | "reds" | "grpc" | "grpcs" | "http" | "https" | "ws" | "wss" | "red+ws" | "red+wss"
+    ) || rest.is_empty()
+        || rest.starts_with('/')
+    {
+        return Ok(uri);
+    }
+    let mut scheme = scheme;
+    let query = rest.split('#').next().unwrap_or_default();
+    let query = query.split_once('?').map_or("", |(_, query)| query);
+    let invalid = |message: String| Err(ParseError::new(ParseErrorKind::InvalidUri, message));
+    let mut wanted = false;
+    let mut tls_file = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let value = value.to_ascii_lowercase();
+        match key.as_ref() {
+            "proto" => {
+                let (named, secure) = match value.as_str() {
+                    "" | "red" | "redwire" => ("red", false),
+                    "reds" | "redwires" => ("reds", true),
+                    "grpc" => ("grpc", false),
+                    "grpcs" => ("grpcs", true),
+                    "http" => ("http", false),
+                    "https" => ("https", true),
+                    _ => return invalid(format!("unknown proto='{value}'")),
+                };
+                if scheme == "red" {
+                    scheme = named;
+                }
+                wanted |= secure;
+            }
+            "tls" => match value.as_str() {
+                "true" | "1" => wanted = true,
+                "false" | "0" => {}
+                _ => return invalid(format!("tls must be true or false, got '{value}'")),
+            },
+            "sslmode" => match value.as_str() {
+                "require" | "verify-ca" | "verify-full" => wanted = true,
+                "" | "disable" => {}
+                _ => return invalid(format!("unknown sslmode='{value}'")),
+            },
+            "ca" | "cert" | "key" => tls_file = Some(key),
+            _ => {}
+        }
+    }
+    if wanted {
+        scheme = match scheme {
+            "red" => "reds",
+            "grpc" => "grpcs",
+            "http" => "https",
+            "ws" => "wss",
+            "red+ws" => "red+wss",
+            other => other,
+        };
+    }
+    match tls_file {
+        Some(name) if matches!(scheme, "red" | "grpc" | "http" | "ws" | "red+ws") => invalid(
+            format!("{name} needs TLS: use a TLS scheme such as reds://, or tls=true"),
+        ),
+        _ => Ok(format!("{scheme}://{rest}")),
     }
 }
 

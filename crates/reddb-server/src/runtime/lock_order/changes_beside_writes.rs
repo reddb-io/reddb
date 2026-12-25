@@ -153,6 +153,21 @@ fn document_by_call(runtime: &RedDBRuntime, n: u64) {
     });
 }
 
+/// The rows of the view `d`, and those of the table that it reads. No `INSERT`
+/// into `d`: without the view it would create a table with this name.
+fn view(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 40;
+    match n % 4 {
+        0 => sql(runtime, "REFRESH MATERIALIZED VIEW d"),
+        1 => delete_by_call(runtime, n),
+        2 => sql(runtime, &format!("UPDATE d SET v = 'y' WHERE id = {id}")),
+        _ => sql(
+            runtime,
+            &format!("INSERT INTO base (id, v) VALUES ({n}, 'x')"),
+        ),
+    }
+}
+
 /// The server answers, whatever the order in which the threads arrive.
 fn run(cases: &[Case]) {
     for case in cases {
@@ -429,4 +444,93 @@ fn calls_without_sql() {
             "ALTER TABLE d ENABLE TENANCY ON (v);ALTER TABLE d DISABLE TENANCY;DROP TABLE d",
         ),
     ]);
+}
+
+/// The rows of a materialized view go with it, also when a view without rows
+/// takes its name.
+#[test]
+fn a_materialized_view() {
+    let case = |name, change| Case {
+        name,
+        before: "CREATE TABLE base (id BIGINT PRIMARY KEY, v TEXT)",
+        create: "CREATE MATERIALIZED VIEW d AS SELECT id, v FROM base",
+        change,
+        write: view,
+    };
+    run(&[
+        case("DROP MATERIALIZED VIEW", "DROP MATERIALIZED VIEW d"),
+        case(
+            "CREATE OR REPLACE VIEW",
+            "CREATE OR REPLACE VIEW d AS SELECT id FROM base;DROP VIEW d",
+        ),
+        case(
+            "CREATE OR REPLACE MATERIALIZED VIEW",
+            "CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT v FROM base;DROP MATERIALIZED VIEW d",
+        ),
+    ]);
+}
+
+/// Two clients define the same views while others refresh and read them. The
+/// server stopped when `CREATE VIEW` had the store lock and waited for the
+/// views, and one of the others had the views and waited for the store lock.
+#[test]
+fn views_defined_twice_at_once() {
+    const DEFINE: &[&str] = &[
+        "CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT id, v FROM base",
+        "CREATE OR REPLACE VIEW e AS SELECT id FROM base",
+        "CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT id FROM base",
+        "DROP MATERIALIZED VIEW d",
+        "CREATE OR REPLACE VIEW e AS SELECT id, v FROM base",
+        "DROP VIEW e",
+    ];
+    const REFRESH: &[&str] = &["REFRESH MATERIALIZED VIEW d"];
+    const READ: &[&str] = &[
+        "SELECT b.v FROM base b JOIN e ON b.id = e.id",
+        "SELECT id FROM base WHERE EXISTS (SELECT 1 FROM e WHERE e.id = base.id)",
+        "SELECT id FROM d",
+    ];
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime =
+        RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("views.rdb")))
+            .expect("open");
+    sql(
+        &runtime,
+        "CREATE TABLE base (id INT, v TEXT);INSERT INTO base (id, v) VALUES (1, 'x'), (2, 'y')",
+    );
+    let end = std::time::Instant::now() + Duration::from_secs(8);
+    let (finished, clients) = mpsc::channel();
+    let threads: Vec<_> = [DEFINE, DEFINE, REFRESH, REFRESH, READ, READ]
+        .into_iter()
+        .enumerate()
+        .map(|(client, statements)| {
+            let (runtime, finished) = (runtime.clone(), finished.clone());
+            std::thread::spawn(move || {
+                crate::runtime::mvcc::set_current_connection_id(3_000 + client as u64);
+                let mut done = 0;
+                // Each client starts at another statement.
+                for statement in statements.iter().cycle().skip(client) {
+                    if std::time::Instant::now() > end {
+                        break;
+                    }
+                    done += u64::from(runtime.execute_query(statement).is_ok());
+                }
+                finished.send(()).expect("the end of a client");
+                done
+            })
+        })
+        .collect();
+    drop(finished);
+    for _ in &threads {
+        let answer = clients.recv_timeout(Duration::from_secs(60));
+        assert_ne!(
+            answer,
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the server stopped"
+        );
+    }
+    for (client, thread) in threads.into_iter().enumerate() {
+        let done = thread.join().expect("client");
+        println!("client {client}: {done} statements");
+        assert!(done > 0, "client {client}");
+    }
 }

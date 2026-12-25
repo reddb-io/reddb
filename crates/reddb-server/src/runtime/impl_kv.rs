@@ -9,6 +9,8 @@ use crate::storage::unified::{Metadata, MetadataValue};
 use reddb_rql::ast::PolicyAction;
 use reddb_types::encoding::hex;
 
+use super::authz::policy_columns::runtime_iam_context;
+use super::execution_context::caller_account;
 use super::impl_config_secret::show_secrets_allows_key;
 use super::impl_core::{current_auth_identity, current_connection_id, current_tenant};
 use super::*;
@@ -2825,7 +2827,7 @@ impl RedDBRuntime {
             );
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
+        let principal_id = caller_account(&principal);
         let resource_of = |key: &str| {
             let mut resource = crate::auth::policies::ResourceRef::new(
                 "vault",
@@ -2841,15 +2843,7 @@ impl RedDBRuntime {
         let resource = resource_of(key);
         // A denial holds for every name of the entry, a permission for one.
         let others = super::rule_columns::other_key_names(key);
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         let denied = !others.is_empty() && {
             use crate::auth::policies::{evaluate, Decision, Policy};
             let policies = auth_store.effective_policies(&principal_id);
@@ -2861,9 +2855,10 @@ impl RedDBRuntime {
         };
         let allowed = if denied {
             false
-        } else if owner_tenant != ctx.principal_tenant.as_deref() {
-            // Legacy admin role is authority inside its own tenant, never an
-            // implicit platform or cross-tenant secret grant.
+        } else if owner_tenant != tenant.as_deref() {
+            // The legacy admin role is authority inside the tenant that the
+            // statement works for, never an implicit platform or cross-tenant
+            // secret grant.
             auth_store.check_policy_authz(&principal_id, action, &resource, &ctx)
         } else {
             auth_store.check_policy_authz_with_role(&principal_id, action, &resource, &ctx, role)
@@ -3010,7 +3005,7 @@ impl RedDBRuntime {
         let principal = current_auth_identity().map(|(principal, _)| principal);
         let actor_user = principal
             .as_ref()
-            .map(|principal| crate::auth::UserId::from_parts(tenant.as_deref(), principal));
+            .map(|principal| caller_account(principal));
         let request_id = Self::vault_request_id();
         let actor = actor_user
             .as_ref()
@@ -4496,21 +4491,13 @@ impl RedDBRuntime {
         }
 
         let tenant = crate::runtime::impl_core::current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("kv".to_string(), collection.to_string());
         if let Some(tenant) = tenant.clone() {
             resource = resource.with_tenant(tenant);
         }
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: current_unix_ms(),
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(
             &principal,
             "kv:invalidate",

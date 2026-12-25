@@ -4836,22 +4836,17 @@ impl RedDb for GrpcRuntime {
         if !self.auth_store.is_enabled() {
             return Err(Status::failed_precondition("authentication is disabled"));
         }
-        let (actor, _) = grpc_request_identity(&request)
+        let (actor, actor_role) = grpc_request_identity(&request)
             .ok_or_else(|| Status::unauthenticated("authentication required"))?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let key = json_string_field(&payload, "key")
             .ok_or_else(|| Status::invalid_argument("missing field: key"))?;
 
-        let owner = self
-            .auth_store
-            .api_key_owner(&key)
-            .ok_or_else(|| Status::not_found("API key not found"))?;
-        if actor.tenant.is_some() && actor.tenant != owner.tenant {
-            return Err(Status::not_found("API key not found"));
-        }
-        self.auth_store
-            .revoke_api_key(&key)
-            .map_err(|e| Status::not_found(e.to_string()))?;
+        let caller = AuthCaller {
+            id: actor,
+            role: actor_role,
+        };
+        revoke_api_key_for(&self.auth_store, &caller, &key).map_err(account_refusal_status)?;
 
         let mut map = Map::new();
         map.insert("revoked".into(), JsonValue::Bool(true));
@@ -4887,16 +4882,14 @@ impl RedDb for GrpcRuntime {
             if !actor_role.can_admin() {
                 return Err(Status::permission_denied("admin role required"));
             }
-            if !self.auth_store.check_user_lifecycle_authz(
-                &actor,
-                actor_role,
-                "user:password:change",
-                &target,
-            ) {
-                return Err(Status::permission_denied(format!(
-                    "policy denied user:password:change on user:{target}"
-                )));
-            }
+            self.auth_store
+                .authorize_account_change(
+                    &actor,
+                    actor_role,
+                    crate::auth::account_changes::AccountChange::PasswordWithOldOne,
+                    &target,
+                )
+                .map_err(Status::permission_denied)?;
         }
 
         self.auth_store

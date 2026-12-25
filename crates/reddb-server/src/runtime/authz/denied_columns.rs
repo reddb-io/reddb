@@ -9,7 +9,10 @@
 //! with the column left out: the caller would take the rest for the whole row.
 
 use super::super::*;
-use super::policy_columns::{column_access_request_for_table_select, runtime_iam_context};
+use super::policy_columns::{
+    column_access_request_for_table_select, column_access_request_for_table_update,
+    runtime_iam_context,
+};
 use crate::auth::column_policy_gate::ColumnPolicyGate;
 use crate::auth::policies::{
     ActionPattern, Decision, Effect, EvalContext, Policy, ResourcePattern, Statement,
@@ -30,13 +33,15 @@ const TENANT_FIELDS: [&str; 2] = ["tenant_id", "tenant"];
 
 /// What the policies of the current caller deny inside one collection.
 pub(crate) struct DeniedColumns {
+    /// The right that the policies deny: `select`, `insert` or `update`.
+    action: &'static str,
     collection: String,
     /// The names that policies know the collection by.
     resources: Vec<String>,
     /// `body` for a document and `properties` for a graph: the field that
     /// holds all the others.
     container: Option<&'static str>,
-    policies: Vec<Arc<Policy>>,
+    policies: Arc<[Arc<Policy>]>,
     context: EvalContext,
     /// Fields that a policy names for this very collection. Present or not,
     /// they refuse a whole row.
@@ -54,18 +59,22 @@ impl RedDBRuntime {
     /// `collection`: always so for the server itself, for embedded use and
     /// while the server has no login.
     pub(crate) fn denied_columns(&self, collection: &str) -> Option<DeniedColumns> {
+        self.denied_columns_for("select", collection)
+    }
+
+    fn denied_columns_for(&self, action: &'static str, collection: &str) -> Option<DeniedColumns> {
         let auth_store = self.inner.auth_store.read().clone()?;
         let (username, role) = crate::runtime::execution_context::current_auth_identity()?;
         if !auth_store.iam_authorization_enabled() {
             return None;
         }
         let tenant = crate::runtime::execution_context::current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = crate::runtime::execution_context::caller_account(&username);
         let policies = auth_store.effective_policies(&principal);
         let patterns: Vec<&str> = policies
             .iter()
             .flat_map(|policy| &policy.statements)
-            .filter(|statement| denies_select(statement))
+            .filter(|statement| denies(statement, action))
             .flat_map(|statement| &statement.resources)
             .filter_map(column_pattern)
             .collect();
@@ -86,10 +95,11 @@ impl RedDBRuntime {
             _ => None,
         };
         let mut denied = DeniedColumns {
+            action,
             collection: collection.to_string(),
             resources,
             container,
-            context: runtime_iam_context(role, tenant.as_deref()),
+            context: runtime_iam_context(role, &principal, tenant.as_deref()),
             named: Vec::new(),
             in_rows: matches!(model, Some(CollectionModel::TimeSeries(_))),
             generated: Vec::new(),
@@ -555,7 +565,10 @@ impl DeniedColumns {
                 let mut items = items.iter();
                 return items.find_map(|item| self.in_value(name, item, within));
             }
-            _ => return None,
+            _ => {
+                let path = if holds_all { "" } else { name };
+                return as_json(value).and_then(|json| self.in_json(path, &json, within));
+            }
         };
         // A document can be read without its other fields.
         if let Some(fields) = (holds_all && within.is_some())
@@ -570,9 +583,7 @@ impl DeniedColumns {
                 }
             });
         }
-        let json = crate::document_body::decode_container_to_json(bytes)
-            .or_else(|| crate::json::from_slice(bytes).ok());
-        match json {
+        match as_json(value) {
             Some(json) => self.in_json(if holds_all { "" } else { name }, &json, within),
             None => Some(name.to_string()),
         }
@@ -596,6 +607,9 @@ impl DeniedColumns {
                 let mut items = items.iter();
                 items.find_map(|item| self.in_json(path, item, within))
             }
+            JsonValue::String(text) => {
+                json_in_text(text).and_then(|json| self.in_json(path, &json, within))
+            }
             _ => None,
         }
     }
@@ -615,6 +629,16 @@ impl DeniedColumns {
         }
     }
 
+    fn request(&self, table: &str, columns: Vec<String>) -> crate::auth::ColumnAccessRequest {
+        match self.action {
+            "select" => column_access_request_for_table_select(table, columns),
+            action => crate::auth::ColumnAccessRequest {
+                action: action.to_string(),
+                ..column_access_request_for_table_update(table, columns)
+            },
+        }
+    }
+
     /// Whether a policy allows this column by its own name, not by a pattern.
     fn allowed_by_name(&self, column: &str) -> bool {
         let mut policies: Vec<Policy> = self.policies.iter().map(|p| (**p).clone()).collect();
@@ -624,7 +648,7 @@ impl DeniedColumns {
             });
         }
         let policies: Vec<&Policy> = policies.iter().collect();
-        let request = column_access_request_for_table_select(&self.collection, vec![column.into()]);
+        let request = self.request(&self.collection, vec![column.into()]);
         let outcome = ColumnPolicyGate::new(&policies).evaluate(&request, &self.context);
         let mut columns = outcome.columns.iter();
         columns.any(|column| matches!(column.raw_decision, Decision::Allow { .. }))
@@ -658,7 +682,7 @@ impl DeniedColumns {
             names.extend(inside);
         }
         let refused = self.resources.iter().any(|resource| {
-            let request = column_access_request_for_table_select(resource, names.clone());
+            let request = self.request(resource, names.clone());
             let outcome = gate.evaluate(&request, &self.context);
             let mut columns = outcome.columns.iter();
             columns.any(|column| matches!(column.raw_decision, Decision::Deny { .. }))
@@ -666,6 +690,29 @@ impl DeniedColumns {
         self.decided.borrow_mut().insert(field.to_string(), refused);
         refused
     }
+}
+
+/// The JSON in a value. A statement reads the fields of a text with JSON in it
+/// too, see `resolve_runtime_document_path_from_value`.
+fn as_json(value: &Value) -> Option<JsonValue> {
+    match value {
+        Value::Json(bytes) | Value::Blob(bytes) => {
+            crate::document_body::decode_container_to_json(bytes)
+                .or_else(|| crate::json::from_slice(bytes).ok())
+        }
+        Value::Text(text) => json_in_text(text),
+        _ => None,
+    }
+}
+
+fn json_in_text(text: &str) -> Option<JsonValue> {
+    looks_like_json(text)
+        .then(|| crate::json::from_str(text).ok())
+        .flatten()
+}
+
+fn looks_like_json(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
 }
 
 /// The fields that a statement asks for; `None` for whole rows.
@@ -741,7 +788,9 @@ fn series_tags(
     Ok(names)
 }
 
-/// Whether a value of this declared type can have fields of its own.
+/// Whether a value of this declared type can have fields of its own. A `TEXT`
+/// column can hold JSON too, but to look for it here every read of such a column
+/// would read the whole table.
 fn can_hold_fields(data_type: &str) -> bool {
     !DataType::from_sql_name(data_type)
         .is_some_and(|known| !matches!(known, DataType::Json | DataType::Array))
@@ -759,11 +808,11 @@ fn refusal(collection: &str, column: Option<&str>) -> RedDBError {
     ))
 }
 
-fn denies_select(statement: &Statement) -> bool {
+fn denies(statement: &Statement, wanted: &str) -> bool {
     statement.effect == Effect::Deny
         && statement.actions.iter().any(|action| match action {
             ActionPattern::Wildcard => true,
-            ActionPattern::Exact(action) => action == "select",
+            ActionPattern::Exact(action) => action == wanted,
             ActionPattern::Prefix(_) => false,
         })
 }
@@ -784,6 +833,10 @@ fn column_pattern(resource: &ResourcePattern) -> Option<&str> {
             .map_or(name, |(_, name)| name),
     )
 }
+
+#[path = "denied_writes.rs"]
+mod writes;
+pub(in crate::runtime) use writes::{add_fields, add_fields_and_texts};
 
 #[cfg(test)]
 #[path = "denied_columns_tests.rs"]

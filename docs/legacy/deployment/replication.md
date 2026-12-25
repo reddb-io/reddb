@@ -166,8 +166,8 @@ collection was dropped is not sent.
 
 The complete definition of a collection reaches the replicas, also while the
 collection is empty: its columns, options, retention, versioning, events, queue
-mode and materialized view. A replica shows the rows of the last `REFRESH` on
-the primary, and does not refresh a view itself.
+mode and materialized view. Regular views reach them too. A replica shows the rows
+of the last `REFRESH` on the primary, and does not refresh a view itself.
 
 Settings changed with `SET CONFIG`, the HTTP API or the AI provider endpoints
 reach the replicas too. The ones that can hold a key or a password (`ai`,
@@ -179,9 +179,9 @@ not sent, and the primary logs a warning.
   `replication`, `routing`, `runtime`, `storage`, `system`, `timeline` or `wal`.
 - A replica uses changed login limits at once. Other settings that are read at
   the start need a restart of the replica.
-- These do not reach the replicas: normal views, SQL functions, sequences,
-  metrics collections, analytics sources, checkpoints and branches. Create them
-  again after a failover.
+- These do not reach the replicas: SQL functions, sequences, metrics
+  collections, analytics sources, checkpoints and branches. Create them again
+  after a failover.
 - A restore from the archived log cannot read encrypted settings. It skips
   the ones that start with `ai`, `auth`, `iam`, `acl` or `secret` and logs a
   warning. Set them again after such a restore.

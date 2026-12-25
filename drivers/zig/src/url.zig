@@ -37,6 +37,10 @@ pub const ParsedUri = struct {
     api_key: ?[]const u8 = null,
     login_url: ?[]const u8 = null,
     original_uri: []const u8,
+    /// A parameter asks for TLS.
+    wants_tls: bool = false,
+    /// `ca`, `cert` or `key` is present, which need TLS.
+    has_tls_files: bool = false,
 
     /// Free everything `parse` allocated. Safe to call repeatedly —
     /// fields are nulled out so a second free is a no-op.
@@ -76,7 +80,34 @@ pub fn defaultPortFor(kind: Kind) u16 {
 /// Parse any RedDB connection URI. Allocates owned copies of every
 /// returned slice so the caller can drop the original `uri` buffer
 /// without dangling references.
+///
+/// An address that asks for TLS gets a TLS kind or is an error: `proto=` with a
+/// TLS transport, `tls=true|1`, `sslmode=` except `disable`. TLS always checks
+/// the certificate and the host name. `ca`, `cert` and `key` need TLS.
 pub fn parse(allocator: Allocator, uri: []const u8) !ParsedUri {
+    return parseWithTls(allocator, uri, false);
+}
+
+/// Like `parse`. With `tls` the address uses TLS, whatever it says itself.
+pub fn parseWithTls(allocator: Allocator, uri: []const u8, tls: bool) !ParsedUri {
+    var out = try parseScheme(allocator, uri);
+    errdefer out.deinit(allocator);
+    if (out.kind == .embedded) return out;
+    if (tls or out.wants_tls) out.kind = switch (out.kind) {
+        .redwire => .redwire_tls,
+        .http => .https,
+        .grpc => .grpcs,
+        else => out.kind,
+    };
+    switch (out.kind) {
+        .redwire, .http, .grpc => if (out.has_tls_files) return Error.UnparseableUri,
+        else => {},
+    }
+    if (out.port == null) out.port = defaultPortFor(out.kind);
+    return out;
+}
+
+fn parseScheme(allocator: Allocator, uri: []const u8) !ParsedUri {
     if (uri.len == 0) return Error.UnparseableUri;
 
     if (std.mem.startsWith(u8, uri, "red://") or std.mem.eql(u8, uri, "red:") or std.mem.eql(u8, uri, "red:/")) {
@@ -211,35 +242,43 @@ fn parseQueryAndFinalise(allocator: Allocator, out: *ParsedUri, tail: []const u8
         const query_part = if (q) |idx| tail[idx + 1 ..] else "";
         if (path_part.len > 1) out.path = try allocator.dupe(u8, path_part);
 
-        if (query_part.len > 0) {
-            try parseQuery(allocator, out, query_part);
-        }
+        if (query_part.len > 0) try parseQuery(allocator, out, query_part);
     }
-
-    if (out.port == null) out.port = defaultPortFor(out.kind);
     return out.*;
 }
 
 fn parseQuery(allocator: Allocator, out: *ParsedUri, query: []const u8) !void {
+    const proto_picks_kind = out.kind == .redwire;
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |pair| {
         if (pair.len == 0) continue;
-        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        const key = pair[0..eq];
-        const val = pair[eq + 1 ..];
+        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const key = if (eq) |at| pair[0..at] else pair;
+        const val = if (eq) |at| pair[at + 1 ..] else "";
         if (std.mem.eql(u8, key, "proto")) {
-            const k = try resolveProto(val);
-            out.kind = switch (k) {
-                .pg => .pg,
-                .http => .http,
-                .https => .https,
-                .grpc => .grpc,
-                .grpcs => .grpcs,
-                .redwire => .redwire,
-                .redwire_tls => .redwire_tls,
-                .embedded => .embedded,
-            };
-            out.port = out.port orelse defaultPortFor(out.kind);
+            const kind = try resolveProto(val);
+            if (proto_picks_kind) out.kind = kind;
+            switch (kind) {
+                .redwire_tls, .https, .grpcs => out.wants_tls = true,
+                else => {},
+            }
+        } else if (std.mem.eql(u8, key, "tls")) {
+            if (std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1")) {
+                out.wants_tls = true;
+            } else if (!std.ascii.eqlIgnoreCase(val, "false") and !std.mem.eql(u8, val, "0")) {
+                return Error.UnparseableUri;
+            }
+        } else if (std.mem.eql(u8, key, "sslmode")) {
+            if (std.ascii.eqlIgnoreCase(val, "require") or
+                std.ascii.eqlIgnoreCase(val, "verify-ca") or
+                std.ascii.eqlIgnoreCase(val, "verify-full"))
+            {
+                out.wants_tls = true;
+            } else if (val.len > 0 and !std.ascii.eqlIgnoreCase(val, "disable")) {
+                return Error.UnparseableUri;
+            }
+        } else if (std.mem.eql(u8, key, "ca") or std.mem.eql(u8, key, "cert") or std.mem.eql(u8, key, "key")) {
+            out.has_tls_files = true;
         } else if (std.mem.eql(u8, key, "token")) {
             out.token = try percentDecode(allocator, val);
         } else if (std.mem.eql(u8, key, "apiKey") or std.mem.eql(u8, key, "api_key")) {
@@ -251,11 +290,11 @@ fn parseQuery(allocator: Allocator, out: *ParsedUri, query: []const u8) !void {
 }
 
 fn resolveProto(proto: []const u8) !Kind {
-    if (proto.len == 0) return .grpc;
+    if (proto.len == 0) return .redwire;
     if (std.ascii.eqlIgnoreCase(proto, "grpc")) return .grpc;
     if (std.ascii.eqlIgnoreCase(proto, "grpcs")) return .grpcs;
-    if (std.ascii.eqlIgnoreCase(proto, "red")) return .redwire;
-    if (std.ascii.eqlIgnoreCase(proto, "reds")) return .redwire_tls;
+    if (std.ascii.eqlIgnoreCase(proto, "red") or std.ascii.eqlIgnoreCase(proto, "redwire")) return .redwire;
+    if (std.ascii.eqlIgnoreCase(proto, "reds") or std.ascii.eqlIgnoreCase(proto, "redwires")) return .redwire_tls;
     if (std.ascii.eqlIgnoreCase(proto, "http")) return .http;
     if (std.ascii.eqlIgnoreCase(proto, "https")) return .https;
     if (std.ascii.eqlIgnoreCase(proto, "pg") or

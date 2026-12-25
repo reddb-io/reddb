@@ -2062,17 +2062,17 @@ fn update_refuses_as_of_in_a_subquery() {
             format!("ROW IN (SELECT a.id FROM ids a JOIN ids b ON b.id = a.id WHERE a.id IN (SELECT id FROM {past}))"),
         ] {
             for sql in statements(&predicate) {
-                refused(&sql, "AS OF in the subquery of an UPDATE");
+                refused(&sql, "AS OF works only in a SELECT");
             }
         }
         let value = format!("(SELECT id FROM {past} WHERE id = 2)");
         refused(
             &format!("UPDATE goal SET hits = {value} WHERE row_no = 2"),
-            "SET hits uses a subquery",
+            "AS OF works only in a SELECT",
         );
         refused(
             &format!("INSERT INTO goal (row_no, hits) VALUES (2, 9) ON CONFLICT (row_no) DO UPDATE SET hits = {value}"),
-            "SET hits uses a subquery",
+            "AS OF works only in a SELECT",
         );
     }
     // Without AS OF a subquery still works, also with names that look like one.

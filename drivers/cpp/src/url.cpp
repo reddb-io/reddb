@@ -145,8 +145,8 @@ std::optional<RawUri> raw_parse(const std::string& uri) {
 }
 
 UrlKind resolve_kind(const std::string& proto) {
-    if (proto.empty() || proto == "red" || proto == "grpc") return UrlKind::Red;
-    if (proto == "reds" || proto == "grpcs") return UrlKind::Reds;
+    if (proto.empty() || proto == "red" || proto == "redwire" || proto == "grpc") return UrlKind::Red;
+    if (proto == "reds" || proto == "redwires" || proto == "grpcs") return UrlKind::Reds;
     if (proto == "http") return UrlKind::Http;
     if (proto == "https") return UrlKind::Https;
     throw RedDBError(ErrorCode::UnsupportedScheme,
@@ -219,18 +219,17 @@ ParsedUri parse_uri(const std::string& uri) {
     out.original_uri = uri;
     out.params = parse_query(raw->query);
 
-    if (raw->scheme == "red" || raw->scheme == "reds" ||
-        raw->scheme == "grpc" || raw->scheme == "grpcs") {
-        // For `red://`, the proto query param can override (matches JS).
-        std::string proto = to_lower(out.params.count("proto") ? out.params["proto"] : "");
-        if (raw->scheme == "reds" || raw->scheme == "grpcs") {
-            // Explicit secure scheme — TLS regardless of proto override.
-            out.kind = UrlKind::Reds;
-        } else if (!proto.empty()) {
-            out.kind = resolve_kind(proto);
-        } else {
-            out.kind = UrlKind::Red;
-        }
+    const auto param = [&out](const char* name) {
+        auto it = out.params.find(name);
+        return it == out.params.end() ? std::string() : to_lower(it->second);
+    };
+    const UrlKind proto = resolve_kind(param("proto"));
+    if (raw->scheme == "red" || raw->scheme == "grpc") {
+        // The proto query param can override the plain scheme (matches JS).
+        out.kind = proto;
+    } else if (raw->scheme == "reds" || raw->scheme == "grpcs") {
+        // Explicit secure scheme — TLS regardless of proto override.
+        out.kind = UrlKind::Reds;
     } else if (raw->scheme == "http") {
         out.kind = UrlKind::Http;
     } else if (raw->scheme == "https") {
@@ -238,6 +237,36 @@ ParsedUri parse_uri(const std::string& uri) {
     } else {
         throw RedDBError(ErrorCode::UnsupportedScheme,
                          "unsupported URI scheme '" + raw->scheme + "': '" + uri + "'");
+    }
+
+    // An address that asks for TLS gets it or is an error. A TLS transport in
+    // `proto=`, `tls=true|1` and every `sslmode=` except `disable` mean the
+    // same as the TLS scheme. TLS always checks the certificate and the host
+    // name. `ca`, `cert` and `key` need TLS.
+    bool secure = proto == UrlKind::Reds || proto == UrlKind::Https;
+    if (out.params.count("tls")) {
+        const std::string tls = param("tls");
+        if (tls == "true" || tls == "1") {
+            secure = true;
+        } else if (tls != "false" && tls != "0") {
+            throw RedDBError(ErrorCode::InvalidUri, "tls='" + tls + "' must be true or false");
+        }
+    }
+    const std::string sslmode = param("sslmode");
+    if (sslmode == "require" || sslmode == "verify-ca" || sslmode == "verify-full") {
+        secure = true;
+    } else if (!sslmode.empty() && sslmode != "disable") {
+        throw RedDBError(ErrorCode::InvalidUri, "unknown sslmode='" + sslmode + "'");
+    }
+    if (secure && out.kind == UrlKind::Red) out.kind = UrlKind::Reds;
+    if (secure && out.kind == UrlKind::Http) out.kind = UrlKind::Https;
+    if (out.kind == UrlKind::Red || out.kind == UrlKind::Http) {
+        for (const char* name : {"ca", "cert", "key"}) {
+            if (out.params.count(name)) {
+                throw RedDBError(ErrorCode::InvalidUri,
+                                 std::string(name) + " needs TLS: use reds:// or https://, or tls=true");
+            }
+        }
     }
 
     if (raw->host.empty()) {

@@ -7,7 +7,7 @@ use reddb::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::replication::cdc::ChangeOperation;
 use reddb::runtime::mvcc::{
-    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
     set_current_tenant,
 };
 use reddb::storage::query::unified::UnifiedRecord;
@@ -82,7 +82,11 @@ fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
 }
 
 fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
+    as_login(reddb::auth::UserId::platform(name), role, f)
+}
+
+fn as_login<T>(login: reddb::auth::UserId, role: Role, f: impl FnOnce() -> T) -> T {
+    set_current_auth_principal(login, role);
     let out = f();
     clear_current_auth_identity();
     out
@@ -327,7 +331,8 @@ fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
     rt.set_auth_store(auth);
 
     set_current_tenant("acme".to_string());
-    let results = as_user("alice", Role::Write, || {
+    let alice = reddb::auth::UserId::from_parts(Some("acme"), "alice");
+    let results = as_login(alice, Role::Write, || {
         [
             rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (1, 'acme') ON CONFLICT (id) DO SELECT RETURNING id"),
             rt.execute_query("INSERT INTO accounts (id, tenant_id) VALUES (2, 'globex') ON CONFLICT (id) DO SELECT RETURNING id"),

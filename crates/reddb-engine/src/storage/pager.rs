@@ -1377,19 +1377,41 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.read_page_after_cache_miss(page_id, verify, strategy)
     }
 
+    /// A thread that keeps the ownership lock while it reads, such as one that
+    /// writes a checkpoint, may have changed a part of the pages. If it gives
+    /// up there, nobody can write before a reopen. So it asks a disk that did
+    /// not answer again. Other reads fail at once.
+    fn ask_again_inside_an_epoch<T>(
+        &self,
+        inside: bool,
+        read: impl Fn() -> Result<T, PagerError>,
+    ) -> Result<T, PagerError> {
+        if !inside {
+            return read();
+        }
+        pager_io::ask_again(read, |error| match error {
+            PagerError::Io(error) => Some(error),
+            _ => None,
+        })
+    }
+
     fn read_page_after_cache_miss(
         &self,
         page_id: u32,
         verify: bool,
         mut strategy: Option<&mut RingBufferContext>,
     ) -> Result<Option<(Page, bool)>, PagerError> {
+        // Before this function takes the lock itself.
+        let inside = self.ownership_mutations.is_owned_by_current_thread();
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
-            if verify {
-                return self.read_page_raw(page_id);
-            }
-            // The same byte I/O without a page CRC check.
-            self.read_page_raw_no_checksum(page_id)
+            self.ask_again_inside_an_epoch(inside, || {
+                if verify {
+                    return self.read_page_raw(page_id);
+                }
+                // The same byte I/O without a page CRC check.
+                self.read_page_raw_no_checksum(page_id)
+            })
         };
 
         // A miss can evict and write dirty pages. Keep cache publication

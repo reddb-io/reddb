@@ -136,6 +136,8 @@ impl RedDBRuntime {
     /// `inner.materialized_views`) directly — no write paths run, so
     /// rehydrate does not re-persist what it just read.
     ///
+    /// The regular views come after them, from their own place.
+    ///
     /// Malformed rows (missing `name`/`source_sql`, parse errors) are
     /// skipped with a `SchemaCorruption` operator event so a single
     /// bad entry does not block startup.
@@ -156,6 +158,7 @@ impl RedDBRuntime {
                 loaded => loaded?,
             }
         }
+        self.load_saved_views();
         // A rehydrated view shape may differ from any plans the cache
         // bootstrapped before this method ran — flush to be safe.
         self.invalidate_plan_cache();
@@ -373,6 +376,7 @@ impl RedDBRuntime {
             .collect();
 
         let columns = vec![column.to_string()];
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store
@@ -462,6 +466,7 @@ impl RedDBRuntime {
 
         let columns = pk_columns.to_vec();
         self.inner.index_store.bind_uuid_columns(table, &self.db());
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store
@@ -590,6 +595,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
+        super::row_reservation::statement_has_changed();
         // Skip the write lock when the table is already marked
         // dirty. With single-row UPDATEs in a loop this used to
         // grab the planner_dirty_tables write lock N times even

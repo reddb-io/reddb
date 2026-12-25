@@ -239,9 +239,10 @@ pub struct AuthStore {
     /// `UserAttributes::groups`; effective policies resolve group
     /// attachments before user-direct attachments.
     group_attachments: RwLock<HashMap<String, Vec<String>>>,
-    /// Cached effective `Vec<Arc<Policy>>` per user. Invalidated on
-    /// any policy mutation that affects the user's attachments.
-    iam_effective_cache: RwLock<HashMap<UserId, Vec<Arc<Policy>>>>,
+    /// Cached effective policies per user, shared by every statement that
+    /// reads them. Invalidated on any policy mutation that affects the user's
+    /// attachments.
+    iam_effective_cache: RwLock<HashMap<UserId, Arc<[Arc<Policy>]>>>,
     /// Once any IAM policy is installed, authorization switches to the
     /// IAM evaluator and stays deny-by-default even if policies are
     /// later deleted. Persisted under `red.iam.enabled`.
@@ -3841,12 +3842,15 @@ impl AuthStore {
                     )));
                 }
             }
-            if !self.tenant_admin_may_delegate(granter, &resource, &actions) {
-                return Err(AuthError::Forbidden(format!(
-                    "GRANT denied: `{granter}` can only grant privileges it holds without \
-                     time, network or MFA conditions and without a deny on the same object"
-                )));
-            }
+        }
+        let scope = granter.tenant.as_deref().or(tenant.as_deref());
+        let may_grant = granter.tenant.is_none() && self.may_give_everything(granter, granter_role)
+            || self.may_delegate(granter, scope, &resource, &actions);
+        if !may_grant {
+            return Err(AuthError::Forbidden(format!(
+                "GRANT denied: `{granter}` can only grant privileges it holds without \
+                 time, network or MFA conditions and without a deny on the same object"
+            )));
         }
 
         let mut actions_set = std::collections::BTreeSet::new();
@@ -3912,13 +3916,14 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Whether a tenant administrator holds, for good, everything a grant
+    /// Whether an administrator holds, for good, everything a grant in `tenant`
     /// would pass on. A grant becomes an unconditional policy, so an allow
     /// that depends on time, address or MFA does not count, and any deny that
     /// could touch the object does.
-    fn tenant_admin_may_delegate(
+    fn may_delegate(
         &self,
         granter: &UserId,
+        tenant: Option<&str>,
         resource: &Resource,
         actions: &[Action],
     ) -> bool {
@@ -3928,7 +3933,6 @@ impl AuthStore {
         if !self.iam_authorization_enabled() {
             return true;
         }
-        let tenant = granter.tenant.as_deref();
         // In this mode the Admin role allows what no policy denies.
         let role_allows = self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac;
         let policies = self.effective_policies(granter);
@@ -3978,8 +3982,9 @@ impl AuthStore {
         })
     }
 
-    /// Drop matching grants from a principal. Returns the number of
-    /// grants removed or narrowed.
+    /// Take `actions` away from the matching grants of a principal. A grant
+    /// keeps its other actions. Returns the number of grants removed or
+    /// narrowed.
     pub fn revoke(
         &self,
         granter: &UserId,
@@ -3988,7 +3993,16 @@ impl AuthStore {
         resource: &Resource,
         actions: &[Action],
     ) -> Result<usize, AuthError> {
-        self.revoke_with_columns(granter, granter_role, principal, resource, actions, None)
+        let scope = granter.tenant.as_deref();
+        self.revoke_with_columns(
+            granter,
+            granter_role,
+            principal,
+            resource,
+            actions,
+            None,
+            scope,
+        )
     }
 
     /// Drop or narrow matching grants from a principal, honouring an optional
@@ -4001,6 +4015,7 @@ impl AuthStore {
         resource: &Resource,
         actions: &[Action],
         columns: Option<&[String]>,
+        scope: Option<&str>,
     ) -> Result<usize, AuthError> {
         if granter_role != Role::Admin {
             return Err(AuthError::Forbidden(format!(
@@ -4014,7 +4029,7 @@ impl AuthStore {
         // comes from the statement text, so without this a tenant admin could
         // strip another tenant's grants. Platform admin (tenant=None) may
         // revoke anywhere. PUBLIC spans tenants, so there each grant's own
-        // tenant decides.
+        // tenant decides, and `scope` is the tenant the statement works for.
         if let GrantPrincipal::User(uid) = principal {
             if granter.tenant.is_some() && granter.tenant != uid.tenant {
                 return Err(AuthError::Forbidden(format!(
@@ -4027,20 +4042,18 @@ impl AuthStore {
         let revoke_cols = columns.filter(|cols| !cols.is_empty());
         let apply_revoke = |list: &mut Vec<Grant>| -> usize {
             let mut changed = 0usize;
-            let has_non_unmask = actions.iter().any(|a| *a != Action::Unmask);
             list.retain_mut(|gr| {
                 if gr.resource != *resource {
                     return true;
                 }
                 if matches!(principal, GrantPrincipal::Public)
-                    && granter.tenant.is_some()
-                    && gr.tenant != granter.tenant
+                    && scope.is_some()
+                    && gr.tenant.as_deref() != scope
                 {
                     return true;
                 }
-                let action_matches = actions.iter().any(|a| gr.actions.contains(a))
-                    || (gr.actions.contains(&Action::All) && has_non_unmask);
-                if !action_matches {
+                let left = actions_left(&gr.actions, actions);
+                if left == gr.actions {
                     return true;
                 }
                 if let Some(cols_to_drop) = revoke_cols {
@@ -4061,7 +4074,8 @@ impl AuthStore {
                     true
                 } else {
                     changed += 1;
-                    false
+                    gr.actions = left;
+                    !gr.actions.is_empty()
                 }
             });
             changed
@@ -4156,8 +4170,8 @@ impl AuthStore {
         false
     }
 
-    /// Compute the set of collection ids a given `(tenant, role)`
-    /// scope can read, consulting the explicit grant table. The result
+    /// Compute the set of collection ids that the user `principal` of
+    /// `tenant` can read, consulting the explicit grant table. The result
     /// is cached for `super::scope_cache::DEFAULT_TTL` (60s) and
     /// invalidated on every GRANT/REVOKE/policy/collection mutation
     /// that could change the answer.
@@ -5841,13 +5855,14 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Delete synthetic policies produced by SQL GRANT translation.
+    /// Take `actions` away from the synthetic policies produced by SQL GRANT
+    /// translation, and delete the ones that allow nothing any more.
     /// REVOKE uses this to keep the IAM lane and the legacy grant table
-    /// in lock-step. Returns how many were removed.
+    /// in lock-step. Returns how many were changed or deleted.
     ///
     /// `revoker_tenant` is the tenant of a tenant administrator: PUBLIC spans
     /// tenants, and only the grants of that tenant are theirs to remove.
-    pub fn delete_synthetic_grant_policies(
+    pub fn revoke_synthetic_grant_policies(
         &self,
         principal: &GrantPrincipal,
         resource: &Resource,
@@ -5878,7 +5893,7 @@ impl AuthStore {
             return Ok(0);
         }
 
-        let mut delete_ids = Vec::new();
+        let mut changed = Vec::new();
         if let Ok(policies) = self.policies.read() {
             for id in attached {
                 let Some(policy) = policies.get(&id) else {
@@ -5893,16 +5908,19 @@ impl AuthStore {
                 {
                     continue;
                 }
-                if synthetic_grant_matches(policy, resource, actions) {
-                    delete_ids.push(policy.id.clone());
-                }
+                changed.extend(synthetic_grant_without(policy, resource, actions));
             }
         }
 
-        for id in &delete_ids {
-            self.delete_policy(id)?;
+        let count = changed.len();
+        for policy in changed {
+            if policy.statements.is_empty() {
+                self.delete_policy(&policy.id)?;
+            } else {
+                self.put_policy_internal(policy)?;
+            }
         }
-        Ok(delete_ids.len())
+        Ok(count)
     }
 
     /// Apply the `REDDB_POLICY_BREAK_GLASS` recovery path: install or
@@ -6072,13 +6090,13 @@ impl AuthStore {
     /// Resolve the ordered list of effective policies for a user:
     /// group attachments first (least specific), then user
     /// attachments (most specific). Cached per user.
-    pub fn effective_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+    pub fn effective_policies(&self, user: &UserId) -> Arc<[Arc<Policy>]> {
         use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
         if VisitorInsert::active() {
             return if user.username == VISITOR_GROUP && user.tenant.is_some() {
-                self.group_policies(VISITOR_GROUP)
+                self.group_policies(VISITOR_GROUP).into()
             } else {
-                Vec::new()
+                Arc::default()
             };
         }
         if let Ok(cache) = self.iam_effective_cache.read() {
@@ -6121,10 +6139,33 @@ impl AuthStore {
         }
         #[cfg(test)]
         tests::rights_were_read("policies");
+        let out: Arc<[Arc<Policy>]> = out.into();
         if let Ok(mut cache) = self.iam_effective_cache.write() {
             cache.insert(user.clone(), out.clone());
         }
         out
+    }
+
+    /// The policies that `user` has directly and through its groups, without
+    /// those of everybody.
+    pub(super) fn own_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+        let groups = self.user_attributes(user).groups;
+        let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
+        let of_users = self
+            .user_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let of_groups = self
+            .group_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        groups
+            .iter()
+            .filter_map(|group| of_groups.get(group))
+            .chain(of_users.get(user))
+            .flatten()
+            .filter_map(|id| policies.get(id).cloned())
+            .collect()
     }
 
     /// Whether `principal` can read or acknowledge the replication log. It holds
@@ -6640,29 +6681,91 @@ fn delegated_resource_overlaps(
     }
 }
 
-fn synthetic_grant_matches(policy: &Policy, resource: &Resource, actions: &[Action]) -> bool {
-    policy.statements.iter().any(|st| {
-        st.effect == crate::auth::policies::Effect::Allow
-            && st.condition.is_none()
-            && grant_actions_overlap(&st.actions, actions)
-            && grant_resource_matches(&st.resources, resource)
-    })
+/// What `ALL` stands for once a REVOKE names a part of it. `UNMASK` is never
+/// a part of `ALL`.
+const ACTIONS_OF_ALL: [Action; 8] = [
+    Action::Select,
+    Action::Insert,
+    Action::Update,
+    Action::Delete,
+    Action::Truncate,
+    Action::References,
+    Action::Execute,
+    Action::Usage,
+];
+
+/// The actions of a grant that stay when `revoked` is taken away.
+fn actions_left(
+    held: &std::collections::BTreeSet<Action>,
+    revoked: &[Action],
+) -> std::collections::BTreeSet<Action> {
+    let revokes = |action: Action| {
+        revoked.contains(&action) || action != Action::Unmask && revoked.contains(&Action::All)
+    };
+    let mut left = held.clone();
+    if ACTIONS_OF_ALL.into_iter().any(revokes) && left.remove(&Action::All) {
+        left.extend(ACTIONS_OF_ALL);
+    }
+    left.retain(|action| !revokes(*action));
+    left
 }
 
-fn grant_actions_overlap(
-    patterns: &[crate::auth::policies::ActionPattern],
+/// The synthetic policy without `actions` on `resource`, or `None` if it
+/// allows none of them. Without a statement left, it has no use any more.
+fn synthetic_grant_without(
+    policy: &Policy,
+    resource: &Resource,
     actions: &[Action],
-) -> bool {
-    if actions.contains(&Action::All) {
-        return true;
-    }
-    patterns.iter().any(|pat| match pat {
-        crate::auth::policies::ActionPattern::Wildcard => true,
-        crate::auth::policies::ActionPattern::Exact(s) => {
-            actions.iter().any(|a| s.eq_ignore_ascii_case(a.as_str()))
+) -> Option<Policy> {
+    let mut changed = false;
+    let mut left = policy.clone();
+    left.statements.retain_mut(|st| {
+        if st.effect != crate::auth::policies::Effect::Allow
+            || st.condition.is_some()
+            || !grant_resource_matches(&st.resources, resource)
+        {
+            return true;
         }
-        crate::auth::policies::ActionPattern::Prefix(_) => false,
-    })
+        let kept = action_patterns_left(&st.actions, actions);
+        if kept != st.actions {
+            changed = true;
+            st.actions = kept;
+        }
+        !st.actions.is_empty()
+    });
+    left.updated_at = now_ms();
+    changed.then_some(left)
+}
+
+/// [`actions_left`] for the actions of a synthetic policy.
+fn action_patterns_left(
+    held: &[crate::auth::policies::ActionPattern],
+    revoked: &[Action],
+) -> Vec<crate::auth::policies::ActionPattern> {
+    use crate::auth::policies::ActionPattern;
+    if revoked.contains(&Action::All) {
+        return Vec::new();
+    }
+    let revokes = |name: &str| {
+        revoked
+            .iter()
+            .any(|a| name.eq_ignore_ascii_case(a.as_str()))
+    };
+    let mut left: Vec<ActionPattern> = Vec::new();
+    for pattern in held {
+        match pattern {
+            ActionPattern::Exact(name) if revokes(name) => {}
+            ActionPattern::Wildcard => left.extend(
+                ACTIONS_OF_ALL
+                    .iter()
+                    .map(|action| action.as_str().to_ascii_lowercase())
+                    .filter(|name| !revokes(name))
+                    .map(ActionPattern::Exact),
+            ),
+            other => left.push(other.clone()),
+        }
+    }
+    left
 }
 
 fn grant_resource_matches(

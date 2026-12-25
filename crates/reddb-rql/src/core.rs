@@ -1144,7 +1144,7 @@ pub struct SessionizeClause {
 
 /// Source spec for `AS OF` — parsed form sits in `TableQuery`, then
 /// `vcs_resolve_as_of` turns it into an MVCC xid at execute time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsOfClause {
     /// Explicit commit hash literal: `AS OF COMMIT '<hex>'`.
     Commit(String),

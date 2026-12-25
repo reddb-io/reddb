@@ -977,13 +977,16 @@ impl UnifiedStore {
         };
         // Sampled before the read: a write that lands meanwhile moves the
         // stamp, so the value stored under the old one is dropped next time.
-        let stamp = (
-            Arc::as_ptr(&manager) as usize,
-            manager.backing_root_page(),
-            manager.backing_read_bytes_max(),
-            manager.count(),
-            manager.checkpoint_revisions(),
-        );
+        let current_stamp = || {
+            (
+                Arc::as_ptr(&manager) as usize,
+                manager.backing_root_page(),
+                manager.backing_read_bytes_max(),
+                manager.count(),
+                manager.checkpoint_revisions(),
+            )
+        };
+        let stamp = current_stamp();
         {
             let cached = self.config_reads.read();
             if cached.stamp.as_ref() == Some(&stamp) {
@@ -992,7 +995,16 @@ impl UnifiedStore {
                 }
             }
         }
-        let value = self.try_get_key_value("red.config", key)?;
+        // Every statement reads settings, and a large one holds the publication
+        // lock to its end. So this read does not wait for that lock: it keeps the
+        // rows on disk as they are, and the stamp tells whether a row in memory
+        // changed meanwhile.
+        let read = Self::newest_with_key(&manager, key).ok();
+        let entity = match read.filter(|_| current_stamp() == stamp) {
+            Some(entity) => entity,
+            None => self.try_get_key_value_entity("red.config", key)?,
+        };
+        let value = entity.and_then(Self::key_value_of);
         let mut cached = self.config_reads.write();
         if cached.stamp.as_ref() != Some(&stamp) {
             cached.values.clear();
@@ -1038,13 +1050,15 @@ impl UnifiedStore {
     ) -> Result<Option<reddb_types::Value>, StoreError> {
         Ok(self
             .try_get_key_value_entity(collection, key)?
-            .and_then(|entity| {
-                entity
-                    .data
-                    .as_row()
-                    .and_then(|row| row.get_field("value"))
-                    .cloned()
-            }))
+            .and_then(Self::key_value_of))
+    }
+
+    fn key_value_of(entity: UnifiedEntity) -> Option<reddb_types::Value> {
+        entity
+            .data
+            .as_row()
+            .and_then(|row| row.get_field("value"))
+            .cloned()
     }
 
     fn try_get_key_value_entity(
@@ -1058,6 +1072,13 @@ impl UnifiedStore {
         let _publication = manager
             .has_backing()
             .then(|| self.vault_publication_lock.lock());
+        Self::newest_with_key(&manager, key)
+    }
+
+    fn newest_with_key(
+        manager: &SegmentManager,
+        key: &str,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
         let mut latest: Option<UnifiedEntity> = None;
         manager.try_for_each_key_entity(key, |entity| {
             if let EntityData::Row(row) = &entity.data {
@@ -1417,6 +1438,7 @@ impl UnifiedStore {
         // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
@@ -1664,6 +1686,7 @@ impl UnifiedStore {
             super::secret_guard::ensure_protected(collection, entity)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1723,6 +1746,7 @@ impl UnifiedStore {
         }
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1819,6 +1843,20 @@ impl UnifiedStore {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Take rows out of memory whose log record was refused.
+    pub(crate) fn remove_refused_rows(&self, collection: &str, ids: &[EntityId]) {
+        let _publication = self.vault_publication_lock.lock();
+        for id in ids {
+            let deletion = StoreWalAction::DeleteEntityRecord {
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+            };
+            if let Err(error) = self.apply_replayed_action(&deletion, true) {
+                tracing::error!(%error, collection, %id, "a refused row stays in memory");
+            }
+        }
     }
 
     /// Insert an entity, creating collection if needed
@@ -1979,6 +2017,7 @@ impl UnifiedStore {
         } else {
             (manager.insert(entity)?, None)
         };
+        super::commit::note_deferred_insert(collection, &[id]);
         if let Some(metadata) = metadata {
             manager.set_metadata(id, metadata)?;
         }
@@ -2142,6 +2181,7 @@ impl UnifiedStore {
             })?;
             (id, None, Some(ent_bytes))
         };
+        super::commit::note_deferred_insert(collection, &[id]);
 
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);

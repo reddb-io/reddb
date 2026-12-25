@@ -13,6 +13,7 @@
 //! can target any tenant.
 
 use super::*;
+use crate::auth::account_changes::AccountChange;
 use crate::auth::policies::{Decision, EvalContext, ResourceRef};
 use crate::auth::store::SimCtx;
 use crate::auth::unsaved_accounts::unsaved_change_warning;
@@ -76,9 +77,9 @@ pub(crate) fn create_user_for(
     };
     let target = UserId::from_parts(tenant.as_deref(), username);
     if let AccountCaller::Request(Some(c)) = caller {
-        if !auth_store.check_user_lifecycle_authz(&c.id, c.role, "user:create", &target) {
-            return Err((403, format!("policy denied user:create on user:{target}")));
-        }
+        auth_store
+            .authorize_account_change(&c.id, c.role, AccountChange::Create(role), &target)
+            .map_err(|message| (403, message))?;
     }
     let user = auth_store
         .create_user_in_tenant(tenant.as_deref(), username, password, role)
@@ -113,9 +114,9 @@ pub(crate) fn delete_user_for(
     };
     let target = UserId::from_parts(tenant.as_deref(), username);
     if let AccountCaller::Request(Some(c)) = caller {
-        if !auth_store.check_user_lifecycle_authz(&c.id, c.role, "user:delete", &target) {
-            return Err((403, format!("policy denied user:delete on user:{target}")));
-        }
+        auth_store
+            .authorize_account_change(&c.id, c.role, AccountChange::Delete, &target)
+            .map_err(|message| (403, message))?;
     }
     auth_store
         .delete_user_in_tenant(tenant.as_deref(), username)
@@ -196,9 +197,43 @@ pub(crate) fn create_api_key_for(
         // Auth store present but disabled: legacy open posture.
         AccountCaller::Request(None) => None,
     };
+    let target = UserId::from_parts(tenant.as_deref(), username);
+    if let AccountCaller::Request(Some(c)) = caller {
+        if c.id != target {
+            auth_store
+                .authorize_account_change(&c.id, c.role, AccountChange::CreateKey, &target)
+                .map_err(|message| (403, message))?;
+        }
+    }
     auth_store
         .create_api_key_in_tenant_expiring(tenant.as_deref(), username, name, role, expires_at)
         .map_err(|err| (400, err.to_string()))
+}
+
+/// Revoke an API key. Only its owner or an administrator of the owner's tenant
+/// may do so. A key of another tenant is reported as not found, so nobody learns
+/// from the answer that it exists.
+pub(crate) fn revoke_api_key_for(
+    auth_store: &AuthStore,
+    caller: &AuthCaller,
+    key: &str,
+) -> Result<(), AccountRefusal> {
+    let owner = auth_store
+        .api_key_owner(key)
+        .filter(|owner| {
+            *owner == caller.id
+                || caller.is_platform_admin()
+                || (caller.role.can_admin() && caller.id.tenant == owner.tenant)
+        })
+        .ok_or_else(|| (404, "API key not found".to_string()))?;
+    if owner != caller.id {
+        auth_store
+            .authorize_account_change(&caller.id, caller.role, AccountChange::RevokeKey, &owner)
+            .map_err(|message| (403, message))?;
+    }
+    auth_store
+        .revoke_api_key(key)
+        .map_err(|err| (removal_error_status(&err), err.to_string()))
 }
 
 /// List users (password hashes are redacted). Only a platform admin chooses
@@ -252,23 +287,6 @@ pub(crate) fn resolve_auth_caller(
     let auth_store = server.auth_store.as_ref()?;
     let (id, role) = auth_store.validate_token_full(token)?;
     Some(AuthCaller { id, role })
-}
-
-fn authorize_user_lifecycle_mutation(
-    auth_store: &AuthStore,
-    caller: Option<&AuthCaller>,
-    action: &str,
-    target: &UserId,
-) -> Option<HttpResponse> {
-    let caller = caller?;
-    if auth_store.check_user_lifecycle_authz(&caller.id, caller.role, action, target) {
-        None
-    } else {
-        Some(json_error(
-            403,
-            format!("policy denied {action} on user:{target}"),
-        ))
-    }
 }
 
 /// The status for a user, key or policy that could not be removed: a removal
@@ -912,15 +930,10 @@ impl RedDBServer {
             let Some(caller) = resolve_auth_caller(self, headers) else {
                 return json_error(401, "authentication required");
             };
-            let Some((owner, _)) = auth_store.validate_token_full(key) else {
-                return json_error(404, "API key not found");
+            return match revoke_api_key_for(auth_store, &caller, key) {
+                Ok(()) => json_ok("API key revoked"),
+                Err((status, message)) => json_error(status, message),
             };
-            let may_revoke = owner == caller.id
-                || caller.is_platform_admin()
-                || (caller.role.can_admin() && caller.id.tenant == owner.tenant);
-            if !may_revoke {
-                return json_error(404, "API key not found");
-            }
         }
 
         match auth_store.revoke_api_key(key) {
@@ -980,13 +993,13 @@ impl RedDBServer {
             if !other.role.can_write() {
                 return json_error(403, format!("role `read` cannot change user:{target}"));
             }
-            if let Some(response) = authorize_user_lifecycle_mutation(
-                auth_store,
-                caller.as_ref(),
-                "user:password:change",
+            if let Err(message) = auth_store.authorize_account_change(
+                &other.id,
+                other.role,
+                AccountChange::PasswordWithOldOne,
                 &target,
             ) {
-                return response;
+                return json_error(403, message);
             }
         }
 

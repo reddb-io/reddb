@@ -414,6 +414,90 @@ fn incomplete_autocommit_update_restores_indexed_preimage() {
     }
 }
 
+/// The short way of a one-row UPDATE ends its transaction number when the row
+/// can't be stored. Left open, it hides every later change of the table from
+/// the indexes and keeps the old versions.
+#[test]
+fn a_fast_update_that_is_not_stored_ends() {
+    use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+    for phase in [1, 2] {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            directory.path().join("fast-update.rdb"),
+        ))
+        .expect("runtime");
+        let run = |sql: &str| {
+            set_current_connection_id(89_200);
+            let result = runtime.execute_query(sql);
+            clear_current_connection_id();
+            result
+        };
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE counted (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
+            "CREATE INDEX counted_code ON counted (code)",
+            "INSERT INTO counted (id, code, n) VALUES (1, 10, 0), (2, 20, 0)",
+        ] {
+            run(sql).expect(sql);
+        }
+        let update = "UPDATE counted SET n = n + 1 WHERE id = 1";
+        assert_eq!(run(update).expect(update).engine, "runtime-dml-fast");
+        let store = runtime.db().store();
+        store
+            .test_fail_versioned_update_phase
+            .store(phase, Ordering::SeqCst);
+        assert!(run(update).is_err());
+        assert_eq!(
+            store
+                .test_fail_versioned_update_phase
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
+
+        for _ in 0..20 {
+            assert_eq!(run(update).expect(update).engine, "runtime-dml-fast");
+        }
+        let manager = store.get_collection("counted").expect("table");
+        for round in 0..200 {
+            if manager.count() == 2 {
+                break;
+            }
+            if round % 10 == 0 {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            runtime.try_reclaim_history_tick();
+        }
+        assert_eq!(manager.count(), 2, "old versions are left");
+
+        // From here on the hook keeps statements off the short way.
+        let by_index = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&by_index);
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table: &str, phase| {
+                if table == "counted" && phase == MutationTestPhase::IndexedReadChecked {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            })));
+        run("BEGIN").expect("BEGIN");
+        let query = "SELECT n FROM counted WHERE code = 10";
+        let found = run(query).expect(query).result.records;
+        run("COMMIT").expect("COMMIT");
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].get("n"),
+            Some(&reddb_types::Value::Integer(21)),
+            "phase {phase}"
+        );
+        assert!(
+            by_index.load(Ordering::SeqCst),
+            "the index of the table is no longer used"
+        );
+    }
+}
+
 #[test]
 fn independent_primary_key_updates_prepare_concurrently() {
     let directory = tempfile::tempdir().expect("temp directory");
@@ -1371,13 +1455,18 @@ fn shared_mutation_guard_allows_other_writers_and_unrelated_ddl() {
             .expect("first mutation");
     });
     assert_new_key(&runtime, "mutation_lookup");
-    assert_eq!(
-        runtime
-            .index_store_ref()
-            .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
-            .expect("second updated key"),
-        vec![second_id]
-    );
+    // The entry leads to the new version of the second row.
+    let found: Vec<_> = runtime
+        .index_store_ref()
+        .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
+        .expect("second updated key")
+        .into_iter()
+        .map(|id| {
+            let row = runtime.db().store().get(COLLECTION, id);
+            row.expect("indexed version").logical_id()
+        })
+        .collect();
+    assert_eq!(found, vec![second_id]);
 }
 
 #[test]

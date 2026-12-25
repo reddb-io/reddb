@@ -6,6 +6,7 @@ use reddb_server::auth::{
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
 /// `clerk` reads and writes every table, but may not read `frozen.reason`,
@@ -980,6 +981,23 @@ fn an_object_with_a_denied_field_inside_is_refused() {
     assert!(wrong.is_empty(), "wrong result:\n{}", wrong.join("\n"));
 }
 
+/// The values of a result as text. JSON prints as a list of numbers with
+/// `{:?}`, and nothing is found in that.
+fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
+    let records = result.result.records.iter();
+    records
+        .flat_map(|record| record.iter_fields())
+        .map(|(_, value)| match value {
+            Value::Json(bytes) => match decode_container_to_json(bytes) {
+                Some(json) => json.to_string_compact(),
+                None => String::from_utf8_lossy(bytes).into_owned(),
+            },
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `ALTER TABLE` leaves the old values in the rows, so the type of a column
 /// that came later does not tell what they hold.
 #[test]
@@ -1027,6 +1045,7 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
     };
     let check = |runtime: &RedDBRuntime, when: &str| {
         let mut wrong = Vec::new();
+        let mut still_there = 0;
         for table in [
             "as_int",
             "as_text",
@@ -1046,15 +1065,19 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
                 set_current_auth_identity("any".to_string(), Role::Write);
                 let seen = runtime.execute_query(&sql);
                 clear_current_auth_identity();
-                if seen.is_ok_and(|seen| format!("{:?}", seen.result.records).contains("9000")) {
+                if seen.is_ok_and(|seen| values_of(&seen).contains("9000")) {
                     wrong.push(format!("{when}: {sql}"));
                 }
+                // Without a login the value is there, so this test can find it.
+                let all = runtime.execute_query(&sql);
+                still_there += usize::from(all.is_ok_and(|all| values_of(&all).contains("9000")));
             }
             let sql = format!("SELECT n, other FROM {table}");
             if table != "renamed" && run(runtime, "any", &sql) != Ok(1) {
                 wrong.push(format!("{when}: {sql} does not work"));
             }
         }
+        assert!(still_there > 0, "{when}: no statement shows the old value");
         // A new column without old values keeps working.
         for sql in ["SELECT late FROM plain", "SELECT * FROM plain"] {
             if run(runtime, "any", sql) != Ok(1) {

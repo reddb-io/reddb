@@ -7,6 +7,7 @@
 //! Moving this state into the shared engine does not itself provide durability.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -179,6 +180,12 @@ pub struct SnapshotManager {
     /// write-heavy stress); readers validate `(visibility_revision, autocommit_issued)`
     /// after a `Relaxed` `active_count == 0` pre-check.
     cached_read_snapshot: CachePadded<parking_lot::RwLock<Option<(u64, u64, Arc<Snapshot>)>>>,
+    /// The row versions that listed writers closed, by collection. A list is
+    /// made with the first such change and never taken away again. No thread
+    /// holds `state` when it takes one of these locks.
+    closed: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<ClosedRows>>>>,
+    /// First number that no row had when this database was opened.
+    opened_at: AtomicU64,
     /// Condition variable notified on writer commit/rollback so waiters wake
     /// in microseconds instead of sleeping on the OS timer quantum.
     active_wait_mu: parking_lot::Mutex<u64>,
@@ -262,37 +269,155 @@ struct ManagerState {
     /// The number at which a writer that named its collections began to change
     /// this one, newest first.
     last_scoped: HashMap<Arc<str>, Xid>,
+    /// The same for the newest writer that does not list the versions it closes.
+    last_unlisted: HashMap<Arc<str>, Xid>,
 }
 
 enum WriterScope {
-    One(Arc<str>),
-    Many(HashSet<Arc<str>>),
+    One { collection: Arc<str>, listed: bool },
+    Many(HashMap<Arc<str>, FirstChange>),
 }
 
 impl WriterScope {
     fn contains(&self, collection: &str) -> bool {
         match self {
-            Self::One(name) => &**name == collection,
-            Self::Many(names) => names.contains(collection),
+            Self::One {
+                collection: name, ..
+            } => &**name == collection,
+            Self::Many(changed) => changed.contains_key(collection),
         }
     }
 }
 
 struct OpenTransaction {
     since: std::time::Instant,
-    changed: HashSet<Arc<str>>,
+    changed: HashMap<Arc<str>, FirstChange>,
+}
+
+/// The place of a transaction's first change of a collection among all the
+/// writers of that collection.
+struct FirstChange {
+    /// Its number in [`ManagerState::last_scoped`].
+    began: Xid,
+    /// The number that stood there before.
+    previous: Xid,
+    /// Whether every version it closed there so far is in [`ClosedRows`].
+    listed: bool,
+}
+
+/// The versions of one collection's rows that listed writers closed, oldest
+/// first. A reader whose snapshot does not see such a writer still needs the
+/// old version, which can be gone from the indexes.
+///
+/// Nothing leaves the list in silence: `dropped` tells which readers have to
+/// read the whole collection.
+#[derive(Default)]
+struct ClosedRows {
+    entries: std::collections::VecDeque<ClosedRow>,
+    /// The number of the newest entry that is no longer here.
+    dropped: Xid,
+}
+
+/// A version of a row that a writer closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedVersion {
+    pub id: EntityId,
+    /// The row it is a version of. `None` if the writer has not read it.
+    pub row: Option<EntityId>,
+}
+
+struct ClosedRow {
+    /// The next transaction number when the entry was made. It is greater than
+    /// the number of the writer and never falls from one entry to the next.
+    number: Xid,
+    writer: Xid,
+    version: ClosedVersion,
+}
+
+/// Up to this length a list only grows.
+const CLOSED_ROWS_FREE: usize = 256;
+
+/// The longest list of closed versions, about 330 KB.
+pub const CLOSED_ROWS_MAX: usize = 8192;
+
+impl ClosedRows {
+    fn drop_oldest(&mut self, count: usize) {
+        if let Some(newest) = self.entries.drain(..count).next_back() {
+            self.dropped = newest.number;
+        }
+    }
+
+    /// Makes room for `more` entries, first by dropping those that no snapshot
+    /// in use needs. `oldest_needed` is slow and is asked at most once for
+    /// every 64 entries.
+    fn make_room(&mut self, more: usize, oldest_needed: impl Fn() -> Xid) {
+        let wanted = self.entries.len() + more;
+        if wanted <= CLOSED_ROWS_FREE.max(self.entries.capacity()) && wanted <= CLOSED_ROWS_MAX {
+            return;
+        }
+        let oldest_needed = oldest_needed();
+        let unneeded = self
+            .entries
+            .partition_point(|entry| entry.number < oldest_needed);
+        self.drop_oldest(unneeded);
+        let wanted = self.entries.len() + more;
+        if wanted > CLOSED_ROWS_MAX {
+            let count = (wanted - CLOSED_ROWS_MAX).max(CLOSED_ROWS_MAX / 8);
+            self.drop_oldest(count.min(self.entries.len()));
+        } else if wanted > self.entries.capacity() / 4 * 3 {
+            let capacity = (self.entries.capacity() * 2).clamp(wanted, CLOSED_ROWS_MAX);
+            self.entries.reserve_exact(capacity - self.entries.len());
+        }
+    }
 }
 
 impl ManagerState {
     /// Whether the writer `xid` can have changed `collection`.
     fn may_change(&self, xid: Xid, collection: &str) -> bool {
         match self.transactions.get(&xid) {
-            Some(transaction) => transaction.changed.contains(collection),
+            Some(transaction) => transaction.changed.contains_key(collection),
             None => self
                 .scopes
                 .get(&xid)
                 .is_none_or(|scope| scope.contains(collection)),
         }
+    }
+
+    /// Whether the writer `xid` can have closed versions in `collection` that
+    /// are in no list (`Break`), and if not, the number at which it began to
+    /// change the collection, if it did.
+    fn listed_since(&self, xid: Xid, collection: &str) -> ControlFlow<(), Option<Xid>> {
+        let first = match (self.transactions.get(&xid), self.scopes.get(&xid)) {
+            (Some(transaction), _) => transaction.changed.get(collection),
+            (None, Some(WriterScope::Many(changed))) => changed.get(collection),
+            (
+                None,
+                Some(WriterScope::One {
+                    collection: name,
+                    listed,
+                }),
+            ) => {
+                return match (&**name == collection, listed) {
+                    (false, _) => ControlFlow::Continue(None),
+                    (true, true) => ControlFlow::Continue(Some(xid)),
+                    (true, false) => ControlFlow::Break(()),
+                };
+            }
+            (None, None) => return ControlFlow::Break(()),
+        };
+        match first {
+            None => ControlFlow::Continue(None),
+            Some(first) if first.listed => ControlFlow::Continue(Some(first.began)),
+            Some(_) => ControlFlow::Break(()),
+        }
+    }
+
+    fn note_unlisted(&mut self, collection: &Arc<str>, number: Xid) {
+        let newest = self
+            .last_unlisted
+            .entry(Arc::clone(collection))
+            .or_default();
+        *newest = number.max(*newest);
     }
 
     /// Whether the writer `xid` can have changed anything.
@@ -374,6 +499,8 @@ impl SnapshotManager {
             min_active_xid: CachePadded::new(AtomicU64::new(u64::MAX)),
             autocommit_issued: CachePadded::new(AtomicU64::new(0)),
             cached_read_snapshot: CachePadded::new(parking_lot::RwLock::new(None)),
+            closed: parking_lot::RwLock::new(HashMap::new()),
+            opened_at: AtomicU64::new(u64::MAX),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
         }
@@ -439,14 +566,27 @@ impl SnapshotManager {
     /// collection does not have to treat it as a writer that can have left
     /// its indexes behind.
     pub fn begin_in(&self, collection: &str) -> Xid {
-        self.begin_inner(false, Some(collection))
+        self.begin_inner(false, Some((collection, false)))
     }
 
     /// [`begin_cache_coherent_update`](Self::begin_cache_coherent_update)
     /// scoped like [`begin_in`](Self::begin_in).
     #[doc(hidden)]
     pub fn begin_cache_coherent_update_in(&self, collection: &str) -> Xid {
-        self.begin_inner(true, Some(collection))
+        self.begin_inner(true, Some((collection, false)))
+    }
+
+    /// [`begin_in`](Self::begin_in) for a writer that calls
+    /// [`will_close`](Self::will_close) for every row version it closes.
+    pub fn begin_listed_in(&self, collection: &str) -> Xid {
+        self.begin_inner(false, Some((collection, true)))
+    }
+
+    /// [`begin_cache_coherent_update`](Self::begin_cache_coherent_update)
+    /// listed like [`begin_listed_in`](Self::begin_listed_in).
+    #[doc(hidden)]
+    pub fn begin_cache_coherent_listed_in(&self, collection: &str) -> Xid {
+        self.begin_inner(true, Some((collection, true)))
     }
 
     /// [`begin`](Self::begin) for a transaction that stays open between its
@@ -462,7 +602,7 @@ impl SnapshotManager {
             xid,
             OpenTransaction {
                 since: std::time::Instant::now(),
-                changed: HashSet::new(),
+                changed: HashMap::new(),
             },
         );
         state.active.insert(xid);
@@ -480,11 +620,23 @@ impl SnapshotManager {
     /// the last index entry they read, so either they read none of the
     /// changes or they find the number stored here.
     pub fn will_change(&self, xid: Xid, collection: &str) {
+        self.will_change_inner(xid, collection, false);
+    }
+
+    /// [`will_change`](Self::will_change) for a change that closes no row
+    /// version, or calls [`will_close`](Self::will_close) for every one.
+    pub fn will_change_listed(&self, xid: Xid, collection: &str) {
+        self.will_change_inner(xid, collection, true);
+    }
+
+    fn will_change_inner(&self, xid: Xid, collection: &str, listed: bool) {
         let known = |state: &ManagerState| {
-            state
-                .transactions
-                .get(&xid)
-                .is_none_or(|transaction| transaction.changed.contains(collection))
+            state.transactions.get(&xid).is_none_or(|transaction| {
+                transaction
+                    .changed
+                    .get(collection)
+                    .is_some_and(|first| listed || !first.listed)
+            })
         };
         if known(&self.state.read()) {
             return;
@@ -494,16 +646,165 @@ impl SnapshotManager {
             return;
         }
         let name = state.scoped_name(collection);
-        if let Some(transaction) = state.transactions.get_mut(&xid) {
-            transaction.changed.insert(Arc::clone(&name));
+        let first = state
+            .transactions
+            .get_mut(&xid)
+            .and_then(|transaction| transaction.changed.get_mut(collection));
+        if let Some(first) = first {
+            // Its first change here was listed and this one is not. A snapshot
+            // that does not see it has it among the open ones or is older than
+            // its first number.
+            first.listed = false;
+            let began = first.began;
+            state.note_unlisted(&name, began);
+            return;
         }
         // For a reader, a transaction that makes its first change here is a
         // writer that begins now: snapshots taken before are older than this
         // number, and later ones are not. No row carries it.
         let began = self.next_xid.fetch_add(1, Ordering::Relaxed);
         self.last_real_xid.fetch_max(began, Ordering::Release);
-        state.last_scoped.insert(name, began);
+        let previous = state.last_scoped.insert(Arc::clone(&name), began);
+        if !listed {
+            state.note_unlisted(&name, began);
+        }
+        if let Some(transaction) = state.transactions.get_mut(&xid) {
+            let first = FirstChange {
+                began,
+                previous: previous.unwrap_or(0),
+                listed,
+            };
+            transaction.changed.insert(name, first);
+        }
         self.visibility_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// The writer `xid`, which said that it lists its changes of `collection`,
+    /// closes the row versions `rows` now. Call it before the first of them is
+    /// stamped or leaves an index. A rollback leaves the entries: the versions
+    /// are open again, and a reader that finds one twice drops the double.
+    pub fn will_close<I>(&self, xid: Xid, collection: &str, rows: I)
+    where
+        I: IntoIterator<Item = ClosedVersion>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let rows = rows.into_iter();
+        if rows.len() == 0 {
+            return;
+        }
+        let known = self.closed.read().get(collection).map(Arc::clone);
+        let list = known.unwrap_or_else(|| {
+            let mut lists = self.closed.write();
+            Arc::clone(lists.entry(Arc::from(collection)).or_default())
+        });
+        let mut list = list.write();
+        // Read with the list locked, so that the numbers never fall.
+        let number = self.next_xid.load(Ordering::Relaxed);
+        if rows.len() > CLOSED_ROWS_MAX / 2 {
+            list.entries = Default::default();
+            list.dropped = number;
+            return;
+        }
+        list.make_room(rows.len(), || {
+            self.oldest_live_required_xid().unwrap_or(number)
+        });
+        list.entries.extend(rows.map(|version| ClosedRow {
+            number,
+            writer: xid,
+            version,
+        }));
+    }
+
+    /// `collection` is dropped or loses all its rows: the memory of its list
+    /// is free again, and older snapshots cannot use the list any more.
+    pub fn forget_closed(&self, collection: &str) {
+        if let Some(list) = self.closed.read().get(collection) {
+            let mut list = list.write();
+            list.entries = Default::default();
+            list.dropped = self.next_xid.load(Ordering::Relaxed);
+        }
+    }
+
+    /// The row versions of `collection` that somebody else closed and
+    /// `snapshot` can still need, for a statement whose own numbers are `own`.
+    /// `None` if that is not known or more than `max`: then only the
+    /// collection itself tells.
+    ///
+    /// Together with the entries of an index this is complete if it is asked
+    /// after the last entry was read. A version that the snapshot sees is
+    /// either still in the index, or its writer listed it before it left.
+    pub fn closed_since(
+        &self,
+        snapshot: &Snapshot,
+        own: &HashSet<Xid>,
+        collection: &str,
+        max: usize,
+    ) -> Option<Vec<ClosedVersion>> {
+        let opened_at = self.opened_at.load(Ordering::Acquire);
+        if self.replays_changes.load(Ordering::Acquire)
+            // Nothing is known about changes from before the start.
+            || (opened_at != u64::MAX && snapshot.xid.saturating_add(1) < opened_at)
+        {
+            return None;
+        }
+        // The first number that a needed entry can have. An entry's number is
+        // greater than its writer's, and that one is greater than the snapshot's.
+        let mut first = snapshot.xid.saturating_add(2);
+        {
+            let state = self.state.read();
+            if self.last_unscoped_xid.load(Ordering::Acquire) > snapshot.xid
+                || state
+                    .last_unlisted
+                    .get(collection)
+                    .is_some_and(|number| *number > snapshot.xid)
+            {
+                return None;
+            }
+            let pool = self.autocommit_pool.lock();
+            for xid in &snapshot.in_progress {
+                if own.contains(xid) || pool.reserved(*xid) {
+                    continue;
+                }
+                match state.listed_since(*xid, collection) {
+                    ControlFlow::Continue(None) => {}
+                    ControlFlow::Continue(Some(began)) => first = first.min(began + 1),
+                    ControlFlow::Break(()) => return None,
+                }
+            }
+        }
+        let Some(list) = self.closed.read().get(collection).map(Arc::clone) else {
+            return Some(Vec::new());
+        };
+        let list = list.read();
+        if list.dropped >= first {
+            return None;
+        }
+        let start = list.entries.partition_point(|entry| entry.number < first);
+        let mut rows = Vec::new();
+        for entry in list.entries.range(start..) {
+            let seen =
+                entry.writer <= snapshot.xid && !snapshot.in_progress.contains(&entry.writer);
+            if seen || own.contains(&entry.writer) {
+                continue;
+            }
+            if rows.len() == max {
+                return None;
+            }
+            rows.push(entry.version);
+        }
+        Some(rows)
+    }
+
+    /// All rows are read: every number from now on is one of this run.
+    pub fn opened(&self) {
+        self.opened_at
+            .store(self.next_xid.load(Ordering::Relaxed), Ordering::Release);
+    }
+
+    /// Whether `xmax` closed its row version in this run and did not roll
+    /// back, so that the version is listed or its writer counts as unlisted.
+    pub fn closed_in_this_run(&self, xmax: Xid) -> bool {
+        xmax >= self.opened_at.load(Ordering::Acquire) && !self.is_aborted(xmax)
     }
 
     /// Whether the writer `xid` counts as one that changes `collection`.
@@ -511,7 +812,7 @@ impl SnapshotManager {
         self.state.read().may_change(xid, collection)
     }
 
-    fn begin_inner(&self, cache_coherent: bool, scope: Option<&str>) -> Xid {
+    fn begin_inner(&self, cache_coherent: bool, scope: Option<(&str, bool)>) -> Xid {
         let mut state = self.state.write();
         // A real writer advances beyond the reserved autocommit range. Retire
         // its unused slots so later inserts cannot receive older identities
@@ -521,10 +822,13 @@ impl SnapshotManager {
         let xid = self.next_xid.fetch_add(1, Ordering::Relaxed);
         self.last_real_xid.fetch_max(xid, Ordering::Release);
         match scope {
-            Some(collection) => {
+            Some((collection, listed)) => {
                 let collection = state.scoped_name(collection);
                 state.last_scoped.insert(Arc::clone(&collection), xid);
-                state.remember_scope(xid, WriterScope::One(collection));
+                if !listed {
+                    state.note_unlisted(&collection, xid);
+                }
+                state.remember_scope(xid, WriterScope::One { collection, listed });
             }
             None => {
                 self.last_unscoped_xid.fetch_max(xid, Ordering::Release);
@@ -790,6 +1094,67 @@ impl SnapshotManager {
                 .last_scoped
                 .get(collection)
                 .is_some_and(|xid| *xid > snapshot.xid)
+    }
+
+    /// [`snapshot_hides_real_writers_of`](Self::snapshot_hides_real_writers_of)
+    /// and [`real_writer_of_began_after`](Self::real_writer_of_began_after)
+    /// for a statement inside of a transaction, whose numbers are `own`:
+    /// whether anybody else can have changed index entries of `collection`
+    /// that `snapshot` still needs. The changes of the transaction itself are
+    /// in the indexes and are what its statements must see.
+    ///
+    /// A transaction can stay open for long, so everything unknown counts as a
+    /// change: a writer that named no collection, one that is no longer in the
+    /// bounded history, and a savepoint that was rolled back.
+    pub fn others_changed(
+        &self,
+        snapshot: &Snapshot,
+        own: &HashSet<Xid>,
+        collection: &str,
+    ) -> bool {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.state.read();
+        if self.last_unscoped_xid.load(Ordering::Acquire) > snapshot.xid
+            || own.iter().any(|xid| !state.transactions.contains_key(xid))
+        {
+            return true;
+        }
+        {
+            let pool = self.autocommit_pool.lock();
+            if snapshot.in_progress.iter().any(|xid| {
+                !own.contains(xid) && !pool.reserved(*xid) && state.may_change(*xid, collection)
+            }) {
+                return true;
+            }
+        }
+        // The newest writers of the collection may be the transaction itself.
+        let mut newest = state.last_scoped.get(collection).copied().unwrap_or(0);
+        while newest > snapshot.xid {
+            let first_change = own.iter().find_map(|xid| {
+                state
+                    .transactions
+                    .get(xid)?
+                    .changed
+                    .get(collection)
+                    .filter(|first| first.began == newest)
+            });
+            match first_change {
+                Some(first) => newest = first.previous,
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// An index of `collection` is built now. For the snapshots taken before,
+    /// that is like a change of the collection: the index can lack the entry
+    /// of a row version that only they still see. Call it before the first
+    /// entry can be read; see [`will_change`](Self::will_change).
+    pub fn index_built(&self, collection: &str) {
+        let xid = self.begin_in(collection);
+        self.commit(xid);
     }
 
     /// [`allocate_committed_xid`](Self::allocate_committed_xid) for a
@@ -1741,6 +2106,262 @@ mod tests {
         assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
         assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
         assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
+    }
+
+    #[test]
+    fn a_transaction_tells_its_own_changes_from_those_of_others() {
+        let m = SnapshotManager::new();
+        m.commit(m.begin_in("orders"));
+        let earlier = m.begin_transaction();
+        m.will_change(earlier, "items");
+
+        let me = m.begin_transaction();
+        let snapshot = m.snapshot(me);
+        let mut own = HashSet::from([me]);
+        let others = |own: &HashSet<Xid>, name| m.others_changed(&snapshot, own, name);
+        assert!(!others(&own, "orders"));
+        assert!(others(&own, "items"), "changed before and still open");
+        m.commit(earlier);
+        assert!(others(&own, "items"), "hidden after its end, too");
+
+        // Its own first changes, also those of its savepoints.
+        m.will_change(me, "orders");
+        let savepoint = m.begin_transaction();
+        own.insert(savepoint);
+        m.will_change(savepoint, "orders");
+        assert!(!others(&own, "orders"));
+        // A newer view has the transaction itself among the open ones.
+        let now = |own: &HashSet<Xid>, name| m.others_changed(&m.fresh_read_snapshot(), own, name);
+        assert!(!now(&own, "orders"));
+        assert!(!now(&own, "items"));
+
+        // Somebody else, before and after an own change.
+        m.commit(m.begin_in("customers"));
+        m.will_change(me, "customers");
+        assert!(others(&own, "customers"));
+        m.will_change(me, "stock");
+        assert!(!others(&own, "stock"));
+        m.index_built("stock");
+        assert!(others(&own, "stock"));
+
+        // What a savepoint changed before it was undone counts as foreign.
+        m.rollback(savepoint);
+        own.remove(&savepoint);
+        assert!(others(&own, "orders"));
+        assert!(!now(&own, "orders"));
+
+        // Autocommit inserts only add entries. A writer without a name counts
+        // for every collection, and so does an unknown number.
+        assert!(!others(&own, "quiet"));
+        m.allocate_committed_xid();
+        assert!(!others(&own, "quiet"));
+        assert!(others(&HashSet::from([me, 9_999]), "quiet"));
+        m.commit(m.begin());
+        assert!(others(&own, "quiet"));
+    }
+
+    /// The closed rows of "orders" that a snapshot still needs.
+    fn closed(m: &SnapshotManager, snapshot: &Snapshot, own: &[Xid]) -> Option<Vec<u64>> {
+        let own = own.iter().copied().collect();
+        let rows = m.closed_since(snapshot, &own, "orders", 1_000)?;
+        Some(rows.into_iter().map(|row| row.id.raw()).collect())
+    }
+
+    fn close(m: &SnapshotManager, xid: Xid, rows: std::ops::Range<u64>) {
+        let version = |id| ClosedVersion {
+            id: EntityId::new(id),
+            row: Some(EntityId::new(id + 1_000)),
+        };
+        let rows: Vec<_> = rows.map(version).collect();
+        m.will_close(xid, "orders", rows);
+    }
+
+    /// One listed autocommit update of the row version `row`.
+    fn update(m: &SnapshotManager, row: u64) {
+        let xid = m.begin_listed_in("orders");
+        close(m, xid, row..row + 1);
+        m.commit(xid);
+    }
+
+    #[test]
+    fn a_snapshot_finds_the_versions_closed_since() {
+        let m = SnapshotManager::new();
+        update(&m, 1);
+        let before = m.fresh_read_snapshot();
+        assert_eq!(closed(&m, &before, &[]), Some(vec![]));
+
+        let open = m.begin_listed_in("orders");
+        close(&m, open, 2..4);
+        let during = m.fresh_read_snapshot();
+        update(&m, 4);
+        for _ in 0..2 {
+            assert_eq!(closed(&m, &before, &[]), Some(vec![2, 3, 4]));
+            assert_eq!(closed(&m, &during, &[]), Some(vec![2, 3, 4]));
+            assert_eq!(closed(&m, &during, &[open]), Some(vec![4]));
+            m.commit(open);
+        }
+        assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
+        let other = m.closed_since(&before, &HashSet::new(), "customers", 1);
+        assert_eq!(other, Some(vec![]));
+        assert_eq!(m.closed_since(&before, &HashSet::new(), "orders", 2), None);
+
+        // An insert closes nothing. A rolled back writer leaves its entry.
+        m.allocate_committed_xid();
+        assert_eq!(closed(&m, &before, &[]), Some(vec![2, 3, 4]));
+        let undone = m.begin_listed_in("orders");
+        close(&m, undone, 5..6);
+        m.rollback(undone);
+        assert_eq!(closed(&m, &before, &[]), Some(vec![2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn a_transaction_that_stays_open_keeps_its_entries() {
+        let m = SnapshotManager::new();
+        let transaction = m.begin_transaction();
+        let early = m.fresh_read_snapshot();
+        m.will_change_listed(transaction, "orders");
+        close(&m, transaction, 1..2);
+        for _ in 0..500 {
+            update(&m, 7);
+        }
+        // The snapshot is much newer than the first entry it needs.
+        let late = m.fresh_read_snapshot();
+        close(&m, transaction, 2..3);
+        assert_eq!(closed(&m, &late, &[]), Some(vec![1, 2]));
+        assert_eq!(closed(&m, &early, &[]).map(|rows| rows.len()), Some(502));
+        m.commit(transaction);
+        assert_eq!(closed(&m, &late, &[]), Some(vec![1, 2]));
+        assert_eq!(closed(&m, &early, &[]).map(|rows| rows.len()), Some(502));
+        assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn an_undone_savepoint_is_no_longer_an_own_change() {
+        let m = SnapshotManager::new();
+        let me = m.begin_transaction();
+        let snapshot = m.snapshot(me);
+        let savepoint = m.begin_transaction();
+        m.will_change_listed(savepoint, "orders");
+        close(&m, savepoint, 1..2);
+        assert_eq!(closed(&m, &snapshot, &[me, savepoint]), Some(vec![]));
+        m.rollback(savepoint);
+        assert_eq!(closed(&m, &snapshot, &[me]), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_writer_that_lists_nothing_makes_the_list_useless() {
+        for change in [
+            |m: &SnapshotManager| m.commit(m.begin()),
+            |m: &SnapshotManager| m.commit(m.begin_in("orders")),
+            |m: &SnapshotManager| m.commit(m.begin_cache_coherent_update_in("orders")),
+            |m: &SnapshotManager| m.index_built("orders"),
+            |m: &SnapshotManager| {
+                m.allocate_replayed_xid();
+            },
+            |m: &SnapshotManager| {
+                let transaction = m.begin_transaction();
+                m.will_change(transaction, "orders");
+                m.commit(transaction);
+            },
+            // Listed at first, and later not.
+            |m: &SnapshotManager| {
+                let transaction = m.begin_transaction();
+                m.will_change_listed(transaction, "orders");
+                m.will_change(transaction, "orders");
+                m.will_change_listed(transaction, "orders");
+                m.commit(transaction);
+            },
+        ] {
+            let m = SnapshotManager::new();
+            let before = m.fresh_read_snapshot();
+            change(&m);
+            assert_eq!(closed(&m, &before, &[]), None);
+        }
+
+        let m = SnapshotManager::new();
+        let transaction = m.begin_transaction();
+        m.will_change_listed(transaction, "orders");
+        let during = m.fresh_read_snapshot();
+        m.commit(m.begin_in("customers"));
+        assert_eq!(closed(&m, &during, &[]), Some(vec![]));
+        m.will_change(transaction, "orders");
+        assert_eq!(closed(&m, &during, &[]), None);
+        m.commit(transaction);
+        assert_eq!(closed(&m, &during, &[]), None);
+        assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn a_full_list_forgets_nothing_in_silence() {
+        let m = SnapshotManager::new();
+        let reader = m.begin_transaction();
+        let before = m.snapshot(reader);
+        let count = CLOSED_ROWS_MAX as u64;
+        for row in 0..count {
+            update(&m, row);
+        }
+        let all = |snapshot| m.closed_since(snapshot, &HashSet::from([reader]), "orders", 9_999);
+        assert_eq!(all(&before).map(|rows| rows.len()), Some(CLOSED_ROWS_MAX));
+        let later = m.fresh_read_snapshot();
+        update(&m, count);
+        assert_eq!(all(&before), None, "its oldest entry is gone");
+        let newest = ClosedVersion {
+            id: EntityId::new(count),
+            row: Some(EntityId::new(count + 1_000)),
+        };
+        assert_eq!(all(&later), Some(vec![newest]));
+
+        // With nobody left who needs them, the entries go and the list is short.
+        m.commit(reader);
+        for row in 0..10 * count {
+            update(&m, row);
+            let list = m.closed.read()["orders"].read().entries.capacity();
+            assert!(list <= CLOSED_ROWS_MAX);
+        }
+        let quiet = SnapshotManager::new();
+        for row in 0..10 * count {
+            update(&quiet, row);
+        }
+        let list = quiet.closed.read()["orders"].read().entries.capacity();
+        assert!(list <= 2 * CLOSED_ROWS_FREE, "{list}");
+        assert!(quiet.closed.read().get("customers").is_none());
+    }
+
+    #[test]
+    fn a_change_of_a_whole_table_is_not_listed_row_by_row() {
+        let m = SnapshotManager::new();
+        let before = m.fresh_read_snapshot();
+        let all = m.begin_listed_in("orders");
+        close(&m, all, 0..1_000_000);
+        let during = m.fresh_read_snapshot();
+        m.commit(all);
+        assert_eq!(closed(&m, &before, &[]), None);
+        assert_eq!(closed(&m, &during, &[]), None);
+        let after = m.fresh_read_snapshot();
+        update(&m, 1);
+        assert_eq!(closed(&m, &after, &[]), Some(vec![1]));
+        m.forget_closed("orders");
+        assert_eq!(closed(&m, &after, &[]), None);
+        assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn numbers_from_before_the_start_are_not_of_this_run() {
+        let m = SnapshotManager::new();
+        m.observe_committed_xid(50);
+        assert!(!m.closed_in_this_run(50));
+        m.opened();
+        assert!(!m.closed_in_this_run(50));
+        let xid = m.begin_listed_in("orders");
+        assert!(m.closed_in_this_run(xid));
+        m.rollback(xid);
+        assert!(!m.closed_in_this_run(xid));
+        let first = Snapshot {
+            xid: 50,
+            in_progress: HashSet::new(),
+        };
+        assert_eq!(closed(&m, &first, &[]), Some(vec![]));
+        assert_eq!(closed(&m, &Snapshot { xid: 49, ..first }, &[]), None);
     }
 
     #[test]

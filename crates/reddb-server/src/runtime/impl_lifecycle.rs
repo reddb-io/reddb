@@ -582,6 +582,7 @@ impl RedDBRuntime {
                     super::memory_admission::MemoryReservations::default(),
                 ),
                 memory_line: Default::default(),
+                memory_count: super::memory_accounting::LastCount::default(),
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
@@ -675,7 +676,7 @@ impl RedDBRuntime {
                 oauth_validator: parking_lot::RwLock::new(None),
                 #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
-                views: parking_lot::RwLock::new(HashMap::new()),
+                views: Default::default(),
                 altered_views: parking_lot::Mutex::new(HashSet::new()),
                 materialized_views: parking_lot::RwLock::new(
                     crate::storage::cache::result::MaterializedViewCache::new(),
@@ -1841,6 +1842,7 @@ impl RedDBRuntime {
         }
         // At boot only the maximum advances the allocator and retires reserved slots.
         snapshot_manager.observe_committed_xid(high_water_mark);
+        snapshot_manager.opened();
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),

@@ -4,7 +4,7 @@ use reddb::auth::policies::Policy;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::evidence_export::{EvidenceExportFilter, EvidenceExportRequest};
 use reddb::runtime::mvcc::{
-    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
     set_current_tenant,
 };
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -51,7 +51,7 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     rt.set_auth_store(Arc::clone(&auth));
 
     set_current_tenant("acme".to_string());
-    set_current_auth_identity("ops".to_string(), Role::Admin);
+    set_current_auth_principal(UserId::scoped("acme", "ops"), Role::Admin);
     rt.execute_query("CREATE TABLE export_docs (id INT)")
         .expect("seed matching control event");
     rt.execute_query("CREATE TABLE other_docs (id INT)")
@@ -145,7 +145,7 @@ fn evidence_export_denial_is_policy_checked_and_recorded() {
     rt.set_auth_store(auth);
 
     set_current_tenant("acme".to_string());
-    set_current_auth_identity("reader".to_string(), Role::Read);
+    set_current_auth_principal(UserId::scoped("acme", "reader"), Role::Read);
     let err = rt
         .export_evidence(EvidenceExportRequest::default())
         .expect_err("export should require evidence policy");

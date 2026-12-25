@@ -379,12 +379,99 @@ impl<'a> InsertNormalizer<'a> {
         self
     }
 
+    /// The columns that a row with these names stores, in the order of the
+    /// table: the named ones and those with a default. Each has its place in
+    /// `names`, or `None` for the default. A column that is left out and has no
+    /// default is not stored, as in the named-field path. Only `created_at` and
+    /// `updated_at` are stored as `NULL` then: a row without them answers with
+    /// the times that the server keeps for it.
+    ///
+    /// `None` when only that path can decide: an unknown or repeated name,
+    /// managed timestamps, generated columns, `CHECK`, or a `NOT NULL` column
+    /// that has neither a value nor a default.
+    fn stored_columns(
+        &self,
+        names: &[String],
+    ) -> Option<Vec<(Option<usize>, &ResolvedColumnRule)>> {
+        if self.contract.timestamps_enabled
+            || !self.generated_names.is_empty()
+            || has_contract_expressions(self.contract)
+        {
+            return None;
+        }
+        let mut found = 0;
+        let mut stored = Vec::with_capacity(self.resolved_columns.len());
+        for column in &self.resolved_columns {
+            let place = names.iter().position(|name| *name == column.name);
+            found += usize::from(place.is_some());
+            if place.is_some() || column.default.is_some() {
+                stored.push((place, column));
+            } else if column.not_null {
+                return None;
+            } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
+                stored.push((None, column));
+            }
+        }
+        (found == names.len()).then_some(stored)
+    }
+
+    /// The names that [`Self::complete_columnar_rows`] returns for `names`.
+    pub fn stored_column_names(&self, names: &[String]) -> Option<Vec<String>> {
+        let stored = self.stored_columns(names)?;
+        Some(
+            stored
+                .iter()
+                .map(|(_, column)| column.name.clone())
+                .collect(),
+        )
+    }
+
+    /// Bring rows that name only some of the declared columns, or name them in
+    /// another order, to the order of the table, and add the defaults. Returns
+    /// the columns that the rows have then. `None`, and unchanged rows, when
+    /// only the named-field path can decide.
+    pub fn complete_columnar_rows(
+        &self,
+        names: &[String],
+        rows: &mut [Vec<Value>],
+    ) -> ContractResult<Option<Vec<String>>> {
+        let Some(stored) = self.stored_columns(names) else {
+            return Ok(None);
+        };
+        if rows.iter().any(|row| row.len() != names.len()) {
+            return Ok(None);
+        }
+        let columns = stored.iter().map(|(_, column)| column.name.clone());
+        let columns = columns.collect::<Vec<_>>();
+        if columns == names {
+            return Ok(Some(columns));
+        }
+        for row in rows.iter_mut() {
+            let mut given = std::mem::take(row);
+            row.reserve_exact(stored.len());
+            for (place, column) in &stored {
+                row.push(match place {
+                    Some(at) => std::mem::replace(&mut given[*at], Value::Null),
+                    None => column_default_value(
+                        self.contract,
+                        self.collection,
+                        column,
+                        self.default_time_ms,
+                    )?
+                    .unwrap_or(Value::Null),
+                });
+            }
+        }
+        Ok(Some(columns))
+    }
+
     /// Fast columnar in-place normalization for uniform batches (e.g. PGWire
     /// `COPY ... FROM STDIN`). Returns `Ok(true)` when the schema matches
     /// declared columns 1:1 with no managed timestamps, generated columns, or
     /// contract expressions, normalizing every `Value` in place with zero
-    /// `HashMap`/`Vec`/`String` allocations. Returns `Ok(false)` to signal the
-    /// caller to fall back to the named-field path.
+    /// `HashMap`/`Vec`/`String` allocations. The schema may also leave out
+    /// columns that may be missing. Returns `Ok(false)` to signal the caller to
+    /// fall back to the named-field path.
     pub fn normalize_columnar_batch(
         &self,
         schema: &[String],
@@ -393,17 +480,36 @@ impl<'a> InsertNormalizer<'a> {
         if self.contract.timestamps_enabled
             || !self.generated_names.is_empty()
             || has_contract_expressions(self.contract)
-            || schema.len() != self.resolved_columns.len()
-            || !schema
-                .iter()
-                .zip(&self.resolved_columns)
-                .all(|(name, col)| name == &col.name)
         {
             return Ok(false);
         }
+        let every_column = schema.len() == self.resolved_columns.len()
+            && schema
+                .iter()
+                .zip(&self.resolved_columns)
+                .all(|(name, col)| name == &col.name);
+        let some_columns = if every_column {
+            Vec::new()
+        } else {
+            let in_place = |stored: &Vec<(Option<usize>, &ResolvedColumnRule)>| {
+                let places = stored.iter().map(|(place, _)| *place);
+                places.eq((0..schema.len()).map(Some))
+            };
+            match self.stored_columns(schema).filter(in_place) {
+                Some(stored) => stored.into_iter().map(|(_, column)| column).collect(),
+                None => return Ok(false),
+            }
+        };
         for row in rows.iter_mut() {
-            if row.len() != self.resolved_columns.len() {
+            if row.len() != schema.len() {
                 return Ok(false);
+            }
+            if !every_column {
+                for (slot, column) in row.iter_mut().zip(&some_columns) {
+                    let raw = std::mem::replace(slot, Value::Null);
+                    *slot = normalize_new_value(self.collection, column, raw)?;
+                }
+                continue;
             }
             for (slot, column) in row.iter_mut().zip(&self.resolved_columns) {
                 let raw = std::mem::replace(slot, Value::Null);

@@ -8,6 +8,8 @@ use crate::physical::{CollectionContract, ContractOrigin};
 use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_rql::ast::ConfigValueType;
 
+use super::authz::policy_columns::runtime_iam_context;
+use super::execution_context::caller_account;
 use super::impl_core::{current_auth_identity, current_connection_id, current_tenant};
 use super::*;
 
@@ -619,6 +621,7 @@ impl RedDBRuntime {
                     if let Some(mode) =
                         crate::auth::enforcement_mode::PolicyEnforcementMode::parse(text)
                     {
+                        let _answers = self.forget_answers_after();
                         auth_store
                             .try_set_enforcement_mode(mode)
                             .map_err(|error| RedDBError::Query(error.to_string()))?;
@@ -1272,16 +1275,8 @@ impl RedDBRuntime {
             };
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let principal_id = caller_account(&principal);
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         let gate = crate::auth::managed_config::ManagedConfigGate::new(
             self.inner.config_registry.as_ref(),
         );
@@ -1404,7 +1399,7 @@ impl RedDBRuntime {
         let principal = current_auth_identity();
         let actor_user = principal
             .as_ref()
-            .map(|(principal, _)| crate::auth::UserId::from_parts(tenant.as_deref(), principal));
+            .map(|(principal, _)| caller_account(principal));
         let actor = actor_user
             .as_ref()
             .map(ActorRef::User)
@@ -1504,7 +1499,7 @@ impl RedDBRuntime {
             );
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
+        let principal_id = caller_account(&principal);
         let mut resource = crate::auth::policies::ResourceRef::new(
             "config",
             config_target_resource(collection, key),
@@ -1512,15 +1507,7 @@ impl RedDBRuntime {
         if let Some(ref tenant) = tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         if action == "config:write" {
             let gate = crate::auth::managed_config::ManagedConfigGate::new(
                 self.inner.config_registry.as_ref(),

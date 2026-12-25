@@ -193,6 +193,39 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The next reads that work, and how many fail after them.
+    static PAGER_READS_FAIL: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Runs `operation`, in which `times` reads of this thread get no answer from
+/// the disk, after `before` reads that do. Also returns whether one failed.
+#[cfg(test)]
+pub(crate) fn with_failed_pager_reads<T>(
+    before: usize,
+    times: usize,
+    operation: impl FnOnce() -> T,
+) -> (T, bool) {
+    PAGER_READS_FAIL.set((before, times));
+    let result = operation();
+    (result, PAGER_READS_FAIL.take().1 < times)
+}
+
+#[cfg(test)]
+fn take_pager_read_fault() -> std::io::Result<()> {
+    match PAGER_READS_FAIL.get() {
+        (_, 0) => {}
+        (0, times) => {
+            PAGER_READS_FAIL.set((0, times - 1));
+            return Err(std::io::Error::other("injected failed read"));
+        }
+        (before, times) => PAGER_READS_FAIL.set((before - 1, times)),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn measure_pager_read_bytes<T>(operation: impl FnOnce() -> T) -> (T, u64) {
     PAGER_READ_BYTES.with(|bytes| {
         assert!(bytes.get().is_none(), "pager read measurement cannot nest");
@@ -261,6 +294,8 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(())
     }
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        take_pager_read_fault()?;
         let count = std::io::Read::read(&mut self.0, bytes)?;
         self.1
             .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
@@ -278,6 +313,10 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(count)
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<std::io::Result<()>> {
+        #[cfg(test)]
+        if let Err(error) = take_pager_read_fault() {
+            return Some(Err(error));
+        }
         let result = reddb_file::vfs::file_read_exact_at(&self.0, offset, buf)?;
         #[cfg(test)]
         if result.is_ok() {

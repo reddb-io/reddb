@@ -1012,19 +1012,16 @@ fn action_matches(pat: &ActionPattern, action: &str) -> bool {
 /// `ctx.current_tenant` so a policy author can write `table:public.foo`
 /// without manually qualifying the tenant.
 fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalContext) -> bool {
-    let target = qualified_name(&resource.kind, &resource.name, resource.tenant.as_deref());
+    // Every statement of a caller asks here once for each of its policies, so
+    // the usual answers build no string.
     match pat {
         ResourcePattern::Wildcard => true,
         ResourcePattern::Exact { kind, name } => {
-            if kind != &resource.kind {
-                return false;
-            }
-            let qualified = if name.starts_with("tenant/") {
-                format!("{kind}:{name}")
-            } else {
-                qualified_name(kind, name, ctx.current_tenant.as_deref())
-            };
-            qualified == target
+            kind == &resource.kind
+                && same_name(
+                    name_parts(name, ctx.current_tenant.as_deref()),
+                    name_parts(&resource.name, resource.tenant.as_deref()),
+                )
         }
         ResourcePattern::Glob(raw) => {
             let (pkind, pname) = match raw.split_once(':') {
@@ -1032,6 +1029,18 @@ fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalCon
                 None => return false,
             };
             if !pkind.is_empty() && pkind != "*" && pkind != resource.kind {
+                return false;
+            }
+            if pname == "*" && !pkind.is_empty() {
+                return true;
+            }
+            // The star of a kind could also cover a part of the name.
+            if pkind != "*"
+                && pkind == resource.kind
+                && ctx.current_tenant.is_none()
+                && resource.tenant.is_none()
+                && !(resource.name).starts_with(pname.split('*').next().unwrap_or_default())
+            {
                 return false;
             }
             let qualified_pat = if pname.starts_with("tenant/") || pname == "*" {
@@ -1044,9 +1053,29 @@ fn resource_matches(pat: &ResourcePattern, resource: &ResourceRef, ctx: &EvalCon
                 format!("{pkind}:{scoped}")
             };
             let compiled = compile_glob(&qualified_pat);
+            let target = qualified_name(&resource.kind, &resource.name, resource.tenant.as_deref());
             glob_matches(&compiled, &target)
         }
     }
+}
+
+/// What [`qualified_name`] writes after the kind, in parts.
+fn name_parts<'a>(name: &'a str, tenant: Option<&'a str>) -> [&'a str; 4] {
+    match tenant {
+        Some(tenant) if !name.starts_with("tenant/") => ["tenant/", tenant, "/", name],
+        _ => ["", "", "", name],
+    }
+}
+
+/// Whether two names are the same text, however it is divided.
+fn same_name(left: [&str; 4], right: [&str; 4]) -> bool {
+    if left[..3] == right[..3] {
+        return left[3] == right[3];
+    }
+    let length = |parts: &[&str; 4]| parts.iter().map(|part| part.len()).sum::<usize>();
+    length(&left) == length(&right)
+        && (left.iter().flat_map(|part| part.bytes()))
+            .eq(right.iter().flat_map(|part| part.bytes()))
 }
 
 /// Build the canonical fully-qualified resource name. `tenant/<t>/...` is
@@ -1405,6 +1434,127 @@ fn string_field(obj: &Map<String, Value>, key: &str) -> Result<String, PolicyErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The matcher before B-1020, which built both names for every question.
+    fn matches_with_strings(
+        pat: &ResourcePattern,
+        resource: &ResourceRef,
+        ctx: &EvalContext,
+    ) -> bool {
+        let target = qualified_name(&resource.kind, &resource.name, resource.tenant.as_deref());
+        match pat {
+            ResourcePattern::Wildcard => true,
+            ResourcePattern::Exact { kind, name } => {
+                if kind != &resource.kind {
+                    return false;
+                }
+                let qualified = if name.starts_with("tenant/") {
+                    format!("{kind}:{name}")
+                } else {
+                    qualified_name(kind, name, ctx.current_tenant.as_deref())
+                };
+                qualified == target
+            }
+            ResourcePattern::Glob(raw) => {
+                let (pkind, pname) = match raw.split_once(':') {
+                    Some(parts) => parts,
+                    None => return false,
+                };
+                if !pkind.is_empty() && pkind != "*" && pkind != resource.kind {
+                    return false;
+                }
+                let qualified_pat = if pname.starts_with("tenant/") || pname == "*" {
+                    format!("{pkind}:{pname}")
+                } else {
+                    let scoped = match ctx.current_tenant.as_deref() {
+                        Some(t) => format!("tenant/{t}/{pname}"),
+                        None => pname.to_string(),
+                    };
+                    format!("{pkind}:{scoped}")
+                };
+                let compiled = compile_glob(&qualified_pat);
+                glob_matches(&compiled, &target)
+            }
+        }
+    }
+
+    #[test]
+    fn the_matcher_answers_as_the_one_that_built_strings() {
+        let tenants = [None, Some("acme"), Some("a"), Some("acme/x"), Some("*")];
+        let names = [
+            "",
+            "t",
+            "tt",
+            "public.t",
+            "t.id",
+            "t.secret",
+            "acme/t",
+            "/t",
+            "x/t",
+            "tenant/acme/t",
+            "tenant/a/t",
+            "tenant/acme/x/t",
+            "tenant/",
+            "tenant/*/t",
+            "a:b",
+            "*",
+        ];
+        let kinds = ["table", "column", "collection", "*", ""];
+        let mut patterns = vec![ResourcePattern::Wildcard];
+        for kind in kinds {
+            for name in names {
+                patterns.push(ResourcePattern::Exact {
+                    kind: kind.into(),
+                    name: name.into(),
+                });
+            }
+            for name in [
+                "*",
+                "t*",
+                "*t",
+                "t.*",
+                "*.id",
+                "t*d",
+                "tenant/*",
+                "tenant/acme/*",
+                "acme/*",
+                "tenant/acme/t",
+                "t",
+                "**",
+                "public.*",
+                "x*",
+                "*x*t",
+                "b",
+                "b*",
+            ] {
+                patterns.push(ResourcePattern::Glob(format!("{kind}:{name}")));
+            }
+        }
+        patterns.push(ResourcePattern::Glob("no-kind*".into()));
+        let (mut yes, mut no) = (0, 0);
+        for pattern in &patterns {
+            for current in tenants {
+                let context = EvalContext {
+                    current_tenant: current.map(str::to_owned),
+                    ..EvalContext::default()
+                };
+                for (kind, name) in kinds.iter().flat_map(|k| names.iter().map(move |n| (k, n))) {
+                    for tenant in tenants {
+                        let mut resource = ResourceRef::new(*kind, *name);
+                        resource.tenant = tenant.map(str::to_owned);
+                        let expected = matches_with_strings(pattern, &resource, &context);
+                        assert_eq!(
+                            resource_matches(pattern, &resource, &context),
+                            expected,
+                            "{pattern:?} {resource:?} {current:?}"
+                        );
+                        *(if expected { &mut yes } else { &mut no }) += 1;
+                    }
+                }
+            }
+        }
+        assert!(yes > 1_000 && no > 1_000, "{yes} {no}");
+    }
 
     #[test]
     fn vault_aliases_preserve_allow_deny_and_simulator_decisions() {

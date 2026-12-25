@@ -23,9 +23,9 @@ Future<Reddb> connect(
   String uri, {
   ConnectOptions options = const ConnectOptions(),
 }) async {
-  final parsed = parseUri(uri);
+  final parsed = parseUri(uri, tls: options.tls != null);
   if (parsed.isEmbedded) return _connectDirect(uri, options: options);
-  final protocol = parsed.isRedwire ? (parsed.isTls || options.tls != null ? 'reds' : 'red') : parsed.kind;
+  final protocol = parsed.isRedwire ? (parsed.isTls ? 'reds' : 'red') : parsed.kind;
   final host = parsed.host?.contains(':') == true ? '[${parsed.host}]' : parsed.host;
   final seed = topologyAddress('$protocol://$host:${parsed.port ?? defaultPortFor(parsed.kind)}${parsed.path ?? ""}', protocol);
   if (seed == null) throw InvalidUri('invalid remote endpoint');
@@ -46,7 +46,7 @@ Future<Reddb> _connectDirect(
   String uri, {
   ConnectOptions options = const ConnectOptions(),
 }) async {
-  final parsed = parseUri(uri);
+  final parsed = parseUri(uri, tls: options.tls != null);
   if (parsed.isEmbedded) {
     return Reddb._(await openEmbedded(parsed));
   }
@@ -63,6 +63,7 @@ Future<Reddb> _connectDirect(
       baseUrl: base,
       token: options.token ?? parsed.token,
       timeout: options.timeout,
+      tls: options.tls,
     );
     if ((options.token ?? parsed.token) == null) {
       final user = options.username ?? parsed.username;
@@ -75,7 +76,6 @@ Future<Reddb> _connectDirect(
   }
 
   // RedWire: plaintext or TLS.
-  final tls = parsed.kind == 'redwire-tls' || options.tls != null;
   final port = parsed.port ?? defaultPortFor(parsed.kind);
   final token = options.token ?? parsed.token;
   final conn = await RedwireConn.connect(
@@ -83,7 +83,7 @@ Future<Reddb> _connectDirect(
     port: port,
     token: token,
     clientName: options.clientName,
-    tls: tls,
+    tls: parsed.isTls,
     tlsOpts: options.tls,
     timeout: options.timeout,
   );

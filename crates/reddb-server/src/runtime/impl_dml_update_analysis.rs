@@ -185,12 +185,64 @@ impl<'a> UpdatePreImages<'a> {
         {
             return Ok(Some(entity));
         }
-        // Fallback for non-table-row entities (graph nodes/edges, etc.) where
-        // entity_id == logical_id and the MVCC table-row resolver doesn't apply.
+        // Not a row: a node or an edge. In a graph that keeps old versions each
+        // change stores one under a new number, and `logical_id` stays the
+        // number of the first, which is closed.
         Ok(self
             .store
-            .try_get(self.table, logical_id, usize::MAX)?
+            .try_get(self.table, selected, usize::MAX)?
             .filter(|entity| !matches!(entity.kind, EntityKind::TableRow { .. })))
+    }
+}
+
+/// The rows that the running statement of a transaction can see. An `UPDATE`
+/// that computes its values chooses its rows with a newer snapshot, to work on
+/// the last committed version. A row that nobody had stored when the
+/// transaction took its own snapshot stays as it is (B-1043).
+pub(super) struct RowsOfTransaction<'a> {
+    table: &'a str,
+    store: Arc<crate::storage::unified::UnifiedStore>,
+    seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver,
+}
+
+impl<'a> RowsOfTransaction<'a> {
+    /// `None` outside of a transaction, and in one that works on a branch.
+    pub(super) fn of(runtime: &RedDBRuntime, table: &'a str) -> Option<Self> {
+        runtime.current_xid()?;
+        let mut context = crate::runtime::impl_core::capture_current_snapshot()
+            .filter(|context| context.branch.is_none())?;
+        // The UPDATE itself notes what it reads.
+        context.serializable_reader = None;
+        Some(Self {
+            table,
+            store: runtime.inner.db.snapshot().store(),
+            seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(
+                Some(context),
+            ),
+        })
+    }
+
+    /// Whether the row of `version`, its last committed one, was not there yet.
+    pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
+        if self.seen.resolve_candidate(version).is_some() {
+            return Ok(false);
+        }
+        // Somebody has changed the row since then, or stored it. The first
+        // version of a row has the number of the row. It is only removed when
+        // no open transaction is older than its successor.
+        let row = version.logical_id();
+        let Some(mut first) = self.store.try_get(self.table, row, usize::MAX)? else {
+            return Ok(false);
+        };
+        first.set_xmax(0);
+        if self.seen.resolve_candidate(&first).is_some() {
+            return Ok(false);
+        }
+        // A short UPDATE can have written over the first version.
+        Ok(self
+            .seen
+            .try_resolve_logical_id(&self.store, self.table, row)?
+            .is_none())
     }
 }
 

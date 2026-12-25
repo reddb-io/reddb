@@ -137,7 +137,7 @@ that `SELECT` can't be `SELECT *`.
 | `SHOW SAMPLE <collection> [LIMIT n]` | `SHOW SAMPLE users LIMIT 5` | supported |
 | `SHOW STATS [collection]` | `SHOW STATS users` | supported |
 | `SCRUB [BACKGROUND BUDGET n]` | `SCRUB BACKGROUND BUDGET 128` | supported |
-| `CREATE VIEW` / `CREATE MATERIALIZED VIEW` | `CREATE VIEW active AS SELECT * FROM users WHERE active = true` | supported; a view takes no writes, and regular views are [gone after a restart](../query/views.md#limitations) |
+| `CREATE VIEW` / `CREATE MATERIALIZED VIEW` | `CREATE VIEW active AS SELECT * FROM users WHERE active = true` | supported; a view [takes no writes](../query/views.md) |
 | `DROP [MATERIALIZED] VIEW` | `DROP MATERIALIZED VIEW active` | supported |
 | `REFRESH MATERIALIZED VIEW` | `REFRESH MATERIALIZED VIEW active` | supported |
 | `CREATE COLLECTION ... KIND ...` | `CREATE COLLECTION event_log KIND stream` (also `ledger`, `blockchain`, `vector.turbo DIM n`, `document`, `graph`, `metrics`) | supported |

@@ -126,6 +126,8 @@ public final class Url {
             throw new IllegalArgumentException(
                 "URI is missing a host: '" + uri + "'");
         }
+        Map<String, String> params = parseQuery(parsed.getRawQuery());
+        kind = kindFromParams(kind, params);
         int port = parsed.getPort();
         if (port < 0) port = defaultPortFor(kind);
 
@@ -142,7 +144,6 @@ public final class Url {
             }
         }
 
-        Map<String, String> params = parseQuery(parsed.getRawQuery());
         String token = params.get("token");
         String apiKey = params.containsKey("apiKey") ? params.get("apiKey") : params.get("api_key");
 
@@ -173,6 +174,53 @@ public final class Url {
             case "http": return Kind.HTTP;
             case "https": return Kind.HTTPS;
             default: return null;
+        }
+    }
+
+    /**
+     * An address that asks for TLS gets it or is an error. {@code proto=} picks the transport
+     * of {@code red://}. A TLS transport there, {@code tls=true|1} and every {@code sslmode=}
+     * except {@code disable} mean the same as the TLS scheme. TLS always checks the certificate
+     * and the host name. {@code ca}, {@code cert} and {@code key} need TLS.
+     */
+    private static Kind kindFromParams(Kind kind, Map<String, String> params) {
+        Kind proto = kindFromProto(params.getOrDefault("proto", "").toLowerCase(Locale.ROOT));
+        if (kind == Kind.REDWIRE) kind = proto;
+        boolean secure = proto == Kind.REDWIRE_TLS || proto == Kind.HTTPS;
+        String tls = params.getOrDefault("tls", "false").toLowerCase(Locale.ROOT);
+        switch (tls) {
+            case "true": case "1": secure = true; break;
+            case "false": case "0": break;
+            default: throw new IllegalArgumentException("tls='" + tls + "' must be true or false");
+        }
+        String sslmode = params.getOrDefault("sslmode", "").toLowerCase(Locale.ROOT);
+        switch (sslmode) {
+            case "require": case "verify-ca": case "verify-full": secure = true; break;
+            case "": case "disable": break;
+            default: throw new IllegalArgumentException("unknown sslmode='" + sslmode + "'");
+        }
+        if (kind != Kind.REDWIRE && kind != Kind.HTTP) return kind;
+        if (secure) return kind == Kind.HTTP ? Kind.HTTPS : Kind.REDWIRE_TLS;
+        for (String name : new String[] {"ca", "cert", "key"}) {
+            if (params.containsKey(name)) {
+                throw new IllegalArgumentException(
+                    name + " needs TLS: use reds:// or https://, or tls=true");
+            }
+        }
+        return kind;
+    }
+
+    private static Kind kindFromProto(String proto) {
+        switch (proto) {
+            case "": case "redwire": case "grpc": return Kind.REDWIRE;
+            case "redwires": case "grpcs": return Kind.REDWIRE_TLS;
+            default:
+                Kind kind = kindFromScheme(proto);
+                if (kind == null) {
+                    throw new IllegalArgumentException("unknown proto='" + proto + "'."
+                        + " Supported: red, reds, http, https, grpc, grpcs");
+                }
+                return kind;
         }
     }
 

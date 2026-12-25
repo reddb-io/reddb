@@ -561,6 +561,35 @@ mod write_adapter {
             self.normalize_columnar_rows_in_place(schema, std::slice::from_mut(row))
         }
 
+        /// Bring rows that name only some columns, or name them in another
+        /// order, to the order of the table, with the defaults. Returns the
+        /// columns they have then. `None` when the rows are complete or when the
+        /// named-row path has to decide; then they are unchanged.
+        pub(crate) fn complete_columnar_rows(
+            &self,
+            names: &[String],
+            rows: &mut [Vec<Value>],
+        ) -> RedDBResult<Option<Vec<String>>> {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(None);
+            };
+            let declared = &contract.declared_columns;
+            if declared.len() == names.len()
+                && declared
+                    .iter()
+                    .zip(names)
+                    .all(|(column, name)| column.name == *name)
+            {
+                return Ok(None);
+            }
+            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+            let now_ms = current_unix_ms_u64();
+            match InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)? {
+                Some(normalizer) => Ok(normalizer.complete_columnar_rows(names, rows)?),
+                None => Ok(None),
+            }
+        }
+
         /// Normalize a batch of columnar rows in place against the table
         /// contract without touching storage or uniqueness indexes, enabling
         /// lock-free parallel normalization across cores (`M-14`).
@@ -1080,6 +1109,11 @@ pub(crate) fn pk_value_stripe(value: &Value) -> usize {
 }
 
 impl RowConstraintLock {
+    /// Whether both lock the same rows.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.serial, &other.serial)
+    }
+
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
         // The outer constraint holder already fences concurrent point
         // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter
@@ -1087,6 +1121,7 @@ impl RowConstraintLock {
         let outer = !self.serial.is_owned_by_current_thread();
         if outer {
             crate::runtime::lock_order::check_first("the row constraint lock");
+            crate::runtime::insert_table_lock::note();
         }
         let serial = self.serial.lock();
         let stripe_gate = outer.then(|| self.stripe_gate.write());
@@ -1122,6 +1157,7 @@ impl RowConstraintLock {
         if self.serial.is_owned_by_current_thread() {
             return None;
         }
+        crate::runtime::lock_order::check_first("the row constraint lock");
         let stripe_gate = self.stripe_gate.read();
         let stripe_guards = (0..64)
             .filter(|stripe| stripes & (1 << stripe) != 0)

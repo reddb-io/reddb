@@ -61,6 +61,16 @@ struct Definition {
     /// The time column of a time series, its chunk size and its lifetime.
     time_axis: Option<(String, u64, Option<u64>)>,
     view: Option<MaterializedViewDescriptor>,
+    /// A regular view of this name has changed, and nothing else has. Older
+    /// replicas skip this field and follow the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regular_view: Option<ViewChange>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) enum ViewChange {
+    Defined(saved_views::SavedView),
+    Dropped,
 }
 
 /// The rules of a table that its contract does not hold.
@@ -259,6 +269,7 @@ impl RedDBRuntime {
                 )
             }),
             view,
+            regular_view: None,
         })
     }
 
@@ -456,6 +467,26 @@ impl RedDBRuntime {
             return delete();
         }
         self.change_and_publish(delete, records)
+    }
+
+    /// Change the saved definition of a regular view, here and on the replicas.
+    /// The caller holds the publication lock.
+    pub(super) fn change_saved_view(&self, name: &str, change: ViewChange) -> RedDBResult<()> {
+        let store = self.db().store();
+        if self.primary_replication().is_none() || !has_definition(name) {
+            return saved_views::save(&store, name, &change);
+        }
+        // An older version can have given the name to a table. An older replica
+        // must keep the rules of that table.
+        let mut definition = self.definition(&stored_settings(&store)?, name)?;
+        definition.regular_view = Some(change);
+        let contract = self.db().collection_contract(name);
+        let record = self.definition_record(name, contract, &definition)?;
+        let save = || match &definition.regular_view {
+            Some(change) => saved_views::save(&store, name, change),
+            None => Ok(()),
+        };
+        self.change_and_publish(save, vec![Self::catalog_envelope(&record)?])
     }
 
     /// Change stored rows and tell the replicas in the same commit.
@@ -698,6 +729,8 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
     if db.options().read_only {
         return Err(invalid_record());
     }
+    // A record that fails can have changed something already.
+    let _answers = runtime.as_ref().map(|r| r.forget_answers_after());
     match record.entity_kind.as_str() {
         kind if !KINDS.contains(&kind) => return Err(invalid_record()),
         RULES if name.is_empty() => apply_vault(db, runtime.as_ref(), record)?,
@@ -734,10 +767,6 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
             }
         },
         _ => return Err(invalid_record()),
-    }
-    if let Some(runtime) = runtime {
-        runtime.invalidate_plan_cache();
-        runtime.invalidate_result_cache_process_only();
     }
     Ok(())
 }
@@ -933,6 +962,9 @@ fn apply_definition(
         .clone()
         .and_then(|definition| ::serde_json::from_value(definition).ok())
         .ok_or_else(invalid_record)?;
+    if let Some(change) = &definition.regular_view {
+        return saved_views::follow(&db.store(), runtime, table, change);
+    }
     let rules = &definition.rules;
     let contract = match &record.entity_bytes {
         Some(bytes) => {
@@ -2272,6 +2304,137 @@ mod tests {
         assert_eq!(setting(&replica, "ai.note"), None);
     }
 
+    /// Each statement changed the replica alone, so the two differed.
+    #[test]
+    fn a_server_that_takes_no_writes_refuses_changes_of_definitions() {
+        let changes = [
+            "CREATE MATERIALIZED VIEW other AS SELECT id FROM sales",
+            "CREATE OR REPLACE MATERIALIZED VIEW stored AS SELECT id FROM sales WHERE id = 2",
+            "REFRESH MATERIALIZED VIEW stored",
+            "DROP MATERIALIZED VIEW stored",
+            "DROP VIEW stored",
+            "CREATE OR REPLACE VIEW stored AS SELECT id FROM sales WHERE id = 2",
+            "CREATE VIEW other AS SELECT id FROM sales",
+            "CREATE SCHEMA other",
+            "DROP SCHEMA stock",
+            "CREATE SEQUENCE other",
+            "DROP SEQUENCE numbers",
+            "CREATE MIGRATION other AS CREATE TABLE late (id INT)",
+            "CREATE TABLE other (id INT)",
+        ];
+        for replica in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let path = directory.path().join("data.rdb");
+            let (runtime, users) = open(&path, ReplicationConfig::primary());
+            for sql in [
+                "CREATE TABLE sales (id INT)",
+                "INSERT INTO sales (id) VALUES (1)",
+                "CREATE MATERIALIZED VIEW stored AS SELECT id FROM sales",
+                "REFRESH MATERIALIZED VIEW stored",
+                "INSERT INTO sales (id) VALUES (2)",
+                "CREATE SCHEMA stock",
+                "CREATE SEQUENCE numbers",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            let (runtime, _users) = if replica {
+                drop((users, runtime));
+                open(&path, ReplicationConfig::replica("http://127.0.0.1:1"))
+            } else {
+                runtime.write_gate().set_read_only(true);
+                (runtime, users)
+            };
+            for sql in changes {
+                match runtime.execute_query(sql) {
+                    Err(RedDBError::ReadOnly(_)) => {}
+                    other => panic!("replica {replica}: {sql}: {:?}", other.map(|_| ())),
+                }
+            }
+            runtime.refresh_due_materialized_views();
+            let stored = answer(&runtime, "SELECT id FROM stored");
+            assert_eq!(stored, [[Some(Value::Integer(1))]], "replica {replica}");
+        }
+    }
+
+    #[test]
+    fn a_replica_follows_the_refresh_of_its_primary() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = |name: &str| directory.path().join(name);
+        let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
+        let applier = LogicalChangeApplier::new(0);
+        primary
+            .execute_query("CREATE TABLE sales (id INT)")
+            .expect("table");
+        // An empty replica asks its primary for a copy when it starts.
+        let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
+        follow(&primary, &replica, &applier);
+        drop((copied, replica));
+        let (replica, _copied) = open(
+            &path("replica.rdb"),
+            ReplicationConfig::replica("http://127.0.0.1:1"),
+        );
+        let run = |sql: &str| {
+            primary.execute_query(sql).expect(sql);
+            follow(&primary, &replica, &applier);
+        };
+        run("CREATE MATERIALIZED VIEW stored AS SELECT id FROM sales");
+        for rows in 1..=3 {
+            run(&format!("INSERT INTO sales (id) VALUES ({rows})"));
+            assert!(replica
+                .execute_query("REFRESH MATERIALIZED VIEW stored")
+                .is_err());
+            assert_eq!(answer(&replica, "SELECT id FROM stored").len(), rows - 1);
+            run("REFRESH MATERIALIZED VIEW stored");
+            assert_eq!(answer(&replica, "SELECT id FROM stored").len(), rows);
+        }
+        run("DROP MATERIALIZED VIEW stored");
+        assert!(replica.execute_query("SELECT id FROM stored").is_err());
+    }
+
+    /// A replica of an earlier version can have such a view of its own.
+    #[test]
+    fn a_view_of_the_primary_replaces_one_of_the_replica() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = |name: &str| directory.path().join(name);
+        let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
+        let applier = LogicalChangeApplier::new(0);
+        let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
+        primary
+            .execute_query("CREATE TABLE sales (id INT)")
+            .expect("table");
+        primary
+            .execute_query("INSERT INTO sales (id) VALUES (1), (2)")
+            .expect("rows");
+        follow(&primary, &replica, &applier);
+        for sql in [
+            "CREATE MATERIALIZED VIEW stored AS SELECT id FROM sales WHERE id = 1",
+            "REFRESH MATERIALIZED VIEW stored",
+        ] {
+            replica.execute_query(sql).expect(sql);
+        }
+        drop((copied, replica));
+        let (replica, _copied) = open(
+            &path("replica.rdb"),
+            ReplicationConfig::replica("http://127.0.0.1:1"),
+        );
+        for sql in [
+            "CREATE MATERIALIZED VIEW stored AS SELECT id FROM sales WHERE id = 2",
+            "REFRESH MATERIALIZED VIEW stored",
+        ] {
+            primary.execute_query(sql).expect(sql);
+            follow(&primary, &replica, &applier);
+        }
+        assert_eq!(
+            answer(&replica, "SELECT id FROM stored"),
+            [[Some(Value::Integer(2))]]
+        );
+        primary
+            .execute_query("DROP MATERIALIZED VIEW stored")
+            .expect("drop");
+        follow(&primary, &replica, &applier);
+        assert!(replica.execute_query("SELECT id FROM stored").is_err());
+    }
+
     #[test]
     fn materialized_views_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");
@@ -2432,6 +2595,226 @@ mod tests {
             let error = apply(record).expect_err("unreadable");
             assert!(error.to_string().contains("one"), "{error}");
         }
+    }
+
+    #[test]
+    fn regular_views_follow_the_primary() {
+        let directory = tempfile::tempdir().expect("directory");
+        let replica_path = directory.path().join("replica.rdb");
+        let (primary, _users) = open(
+            &directory.path().join("primary.rdb"),
+            ReplicationConfig::primary(),
+        );
+        let (replica, copied) = open(&replica_path, ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        let run = |sql: &str| {
+            primary.execute_query(sql).expect(sql);
+            follow(&primary, &replica, &applier);
+        };
+        let ids = |runtime: &RedDBRuntime, view: &str| {
+            answer(runtime, &format!("SELECT id FROM {view} ORDER BY id"))
+        };
+        let id = |id: i64| vec![Some(Value::Integer(id))];
+        run("CREATE TABLE sales (id INT, region TEXT)");
+        run("INSERT INTO sales (id, region) VALUES (1, 'north'), (2, 'south')");
+        run("CREATE VIEW some AS SELECT id FROM sales WHERE region = 'north'");
+        assert_eq!(ids(&replica, "some"), [id(1)]);
+        run("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE region = 'south'");
+        assert_eq!(ids(&replica, "some"), [id(2)]);
+
+        // One name, one definition, whichever kind it has.
+        run("CREATE OR REPLACE MATERIALIZED VIEW some AS SELECT id FROM sales");
+        run("REFRESH MATERIALIZED VIEW some");
+        assert_eq!(ids(&replica, "some"), [id(1), id(2)]);
+        run("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 1");
+        assert_eq!(ids(&replica, "some"), [id(1)]);
+
+        run("CREATE VIEW gone AS SELECT id FROM sales");
+        run("DROP VIEW gone");
+        // Every record can arrive twice.
+        follow(&primary, &replica, &LogicalChangeApplier::new(0));
+        assert_eq!(ids(&replica, "some"), [id(1)]);
+        assert!(replica.execute_query("SELECT id FROM gone").is_err());
+
+        drop((copied, replica));
+        let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
+        assert_eq!(ids(&promoted, "some"), [id(1)]);
+        assert!(promoted.execute_query("SELECT id FROM gone").is_err());
+        promoted
+            .execute_query("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2")
+            .expect("replace");
+        assert_eq!(ids(&promoted, "some"), [id(2)]);
+    }
+
+    /// The replica has one of its own from the time before.
+    #[test]
+    fn a_regular_view_of_the_primary_replaces_one_of_the_replica() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = |name: &str| directory.path().join(name);
+        let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
+        let (replica, copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        for sql in [
+            "CREATE TABLE sales (id INT)",
+            "INSERT INTO sales (id) VALUES (1), (2)",
+        ] {
+            primary.execute_query(sql).expect(sql);
+        }
+        follow(&primary, &replica, &applier);
+        let own = "CREATE VIEW some AS SELECT id FROM sales WHERE id = 1";
+        replica.execute_query(own).expect(own);
+        drop((copied, replica));
+        let (replica, _copied) = open(
+            &path("replica.rdb"),
+            ReplicationConfig::replica("http://127.0.0.1:1"),
+        );
+        let ids = || answer(&replica, "SELECT id FROM some");
+        assert_eq!(ids(), [[Some(Value::Integer(1))]]);
+        let sql = "CREATE VIEW some AS SELECT id FROM sales WHERE id = 2";
+        primary.execute_query(sql).expect(sql);
+        follow(&primary, &replica, &applier);
+        assert_eq!(ids(), [[Some(Value::Integer(2))]]);
+        primary.execute_query("DROP VIEW some").expect("drop");
+        follow(&primary, &replica, &applier);
+        assert!(replica.execute_query("SELECT id FROM some").is_err());
+    }
+
+    #[test]
+    fn a_server_that_takes_no_writes_refuses_changes_of_regular_views() {
+        for replica in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let path = directory.path().join("data.rdb");
+            let (runtime, users) = open(&path, ReplicationConfig::primary());
+            for sql in [
+                "CREATE TABLE sales (id INT)",
+                "INSERT INTO sales (id) VALUES (1), (2)",
+                "CREATE VIEW some AS SELECT id FROM sales WHERE id = 1",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            let (runtime, _users) = if replica {
+                drop((users, runtime));
+                open(&path, ReplicationConfig::replica("http://127.0.0.1:1"))
+            } else {
+                runtime.write_gate().set_read_only(true);
+                (runtime, users)
+            };
+            for sql in [
+                "CREATE VIEW other AS SELECT id FROM sales",
+                "CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2",
+                "DROP VIEW some",
+            ] {
+                match runtime.execute_query(sql) {
+                    Err(RedDBError::ReadOnly(_)) => {}
+                    other => panic!("replica {replica}: {sql}: {:?}", other.map(|_| ())),
+                }
+            }
+            let some = answer(&runtime, "SELECT id FROM some");
+            assert_eq!(some, [[Some(Value::Integer(1))]], "replica {replica}");
+            assert!(runtime.execute_query("SELECT id FROM other").is_err());
+        }
+    }
+
+    /// Change the definitions in a published record.
+    fn with_definitions_changed(
+        bytes: &[u8],
+        change: impl Fn(&mut ChangeRecordJsonValue),
+    ) -> ChangeRecord {
+        let mut record = ChangeRecord::decode(bytes).expect("record");
+        for member in record.refresh_records.iter_mut().flatten() {
+            let mut changed = ChangeRecord::decode(member).expect("member");
+            if let Some(definition) = &mut changed.metadata {
+                change(definition);
+                *member = changed.encode();
+            }
+        }
+        record
+    }
+
+    #[test]
+    fn a_replica_does_not_keep_a_view_that_was_replaced() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (primary, _users) = open(
+            &directory.path().join("primary.rdb"),
+            ReplicationConfig::primary(),
+        );
+        let (replica, _copied) = open(
+            &directory.path().join("replica.rdb"),
+            ReplicationConfig::standalone(),
+        );
+        let applier = LogicalChangeApplier::new(0);
+        for sql in [
+            "CREATE TABLE sales (id INT)",
+            "INSERT INTO sales (id) VALUES (1)",
+            "CREATE VIEW some AS SELECT id FROM sales",
+        ] {
+            primary.execute_query(sql).expect(sql);
+        }
+        follow(&primary, &replica, &applier);
+        assert_eq!(answer(&replica, "SELECT id FROM some").len(), 1);
+
+        // A newer primary can use words that this version does not know.
+        let sql = "CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2";
+        primary.execute_query(sql).expect(sql);
+        for bytes in published(&primary, applier.last_applied_lsn()) {
+            let record = with_definitions_changed(&bytes, |definition| {
+                if let Some(sql) = definition.pointer_mut("/regular_view/Defined/sql") {
+                    *sql = "CREATE NOTHING".into();
+                }
+            });
+            applier
+                .apply(&replica.db(), &record, ApplyMode::Replica)
+                .expect("apply");
+        }
+        assert!(replica.execute_query("SELECT id FROM some").is_err());
+    }
+
+    #[test]
+    fn an_older_replica_keeps_the_rules_of_a_table_with_the_name_of_a_view() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (primary, _users) = open(
+            &directory.path().join("primary.rdb"),
+            ReplicationConfig::primary(),
+        );
+        let (replica, _copied) = open(
+            &directory.path().join("replica.rdb"),
+            ReplicationConfig::standalone(),
+        );
+        let applier = LogicalChangeApplier::new(0);
+        let run = |sql: &str| {
+            primary.execute_query(sql).expect(sql);
+        };
+        run("CREATE TABLE sales (id INT)");
+        run("CREATE VIEW taken AS SELECT id FROM sales");
+        // An older version has no views after its start.
+        primary.inner.views.write().clear();
+        run("CREATE TABLE taken (id INT)");
+        run("ALTER TABLE taken ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY one ON taken USING (id = 1)");
+        follow(&primary, &replica, &applier);
+        let rules = |runtime: &RedDBRuntime| {
+            let rules = TableRules::stored(&runtime.db().store(), "taken").expect("rules");
+            (rules.rls_enabled, rules.policies)
+        };
+        let before = rules(&replica);
+        assert!(before.0 && before.1.len() == 1, "{before:?}");
+
+        run("DROP VIEW taken");
+        let mut seen = 0;
+        for bytes in published(&primary, applier.last_applied_lsn()) {
+            // An older version does not know the field.
+            let record = with_definitions_changed(&bytes, |definition| {
+                let fields = definition.as_object_mut().expect("definition");
+                fields.remove("regular_view").expect("the changed view");
+            });
+            applier
+                .apply(&replica.db(), &record, ApplyMode::Replica)
+                .expect("apply");
+            seen += 1;
+        }
+        assert_eq!(seen, 1);
+        assert_eq!(rules(&replica), before);
+        assert_eq!(rules(&primary), before);
     }
 
     #[test]

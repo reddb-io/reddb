@@ -3,13 +3,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::execution_context::capture_current_snapshot;
+use super::execution_context::{caller_account, capture_current_snapshot};
 use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
-    query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
-    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
-    TxLocalTenantGuard,
+    query_has_volatile_builtin, query_is_ask_statement, refuse_nested_as_of, ConfigSnapshotGuard,
+    CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
 };
 use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
@@ -17,6 +16,7 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
 use crate::storage::transaction::snapshot::{Snapshot, SnapshotRetentionGuard, Xid};
 use reddb_rql::ast::QueryExpr;
+use reddb_rql::known_functions::may_answer_anew;
 use reddb_rql::modes::detect::split_command_word;
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 
@@ -509,7 +509,11 @@ fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
         && table.order_by.is_empty()
         && current_tenant().is_none()
         && !runtime.is_rls_enabled(&table.table)
-        && store.try_resident_row_count(&table.table, None).is_some()
+        // Activating the cache needs the publication lock. While another
+        // statement holds it, the count answers without the cache.
+        && store.vault_publication_lock.try_lock().is_none_or(|_publication| {
+            store.try_resident_row_count(&table.table, None).is_some()
+        })
 }
 
 impl StatementExecutionFrame {
@@ -525,8 +529,11 @@ impl StatementExecutionFrame {
             | StatementIdentity::UncachedText(_)
             | StatementIdentity::Expr(_) => (None, 0),
         };
-        if let StatementIdentity::Expr(expr) = identity_source {
-            reject_unresolvable_as_of(expr)?;
+        match identity_source {
+            StatementIdentity::Expr(expr) => reject_unresolvable_as_of(expr)?,
+            StatementIdentity::Text(_) | StatementIdentity::UncachedText(_) => {
+                refuse_nested_as_of(query)?
+            }
         }
         let conn_id = current_connection_id();
         let tx_local_tenant = runtime.inner.transaction_state.local_tenant(conn_id);
@@ -592,7 +599,7 @@ impl StatementExecutionFrame {
                     let peer = super::execution_context::current_peer_ip();
                     key.push_str(&format!("\u{001e}{peer:?}"));
                 }
-                (key, has_volatile_plan || query_reads_changing_state(query))
+                (key, has_volatile_plan || may_answer_anew(query))
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
@@ -1196,12 +1203,11 @@ impl ReadFrame for StatementExecutionFrame {
         self.visible_collections
             .get_or_init(
                 || match (self.auth_store.as_ref(), self.identity.as_ref()) {
-                    (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                    (Some(store), Some((user, role))) => Some(scope_visible_collections(
                         &self.db_snapshot,
                         store,
-                        self.effective_scope.as_deref(),
                         *role,
-                        principal,
+                        &(self.auth_principal.clone()).unwrap_or_else(|| caller_account(user)),
                     )),
                     _ => None,
                 },
@@ -1326,12 +1332,11 @@ impl RedDBRuntime {
             |context| context.snapshot.clone(),
         );
         let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
-            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+            (Some(store), Some((user, role))) => Some(scope_visible_collections(
                 &self.inner.db.snapshot(),
                 &store,
-                tenant.as_deref(),
                 *role,
-                principal,
+                &caller_account(user),
             )),
             _ => None,
         };
@@ -1529,9 +1534,8 @@ fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
     };
     // The principal the privilege check evaluates.
     current_auth_identity().is_some_and(|(user, _)| {
-        let principal = crate::auth::UserId::from_parts(current_tenant().as_deref(), &user);
         store
-            .effective_policies(&principal)
+            .effective_policies(&caller_account(&user))
             .iter()
             .any(|policy| policy.depends_on_time())
     })
@@ -3199,12 +3203,16 @@ mod tests {
 fn scope_visible_collections(
     db: &crate::storage::RedDB,
     store: &crate::auth::store::AuthStore,
-    tenant: Option<&str>,
     role: crate::auth::Role,
-    principal: &str,
+    account: &crate::auth::UserId,
 ) -> std::collections::HashSet<String> {
     let collections = db.store().list_collections();
-    let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
+    let mut visible = store.visible_collections_for_scope(
+        account.tenant.as_deref(),
+        role,
+        &account.username,
+        &collections,
+    );
     if !role.can_admin() || !super::authz::privilege::caller_is_platform_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
     }

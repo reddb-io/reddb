@@ -2082,8 +2082,9 @@ mod tests {
                 ReddbStatus::Ok as c_int
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
-            // Must NOT have used stale fast-insert token after ALTER TABLE added a 3rd column.
-            assert_eq!((&*stmt).fast_insert_hit_counts(), (49, 49));
+            // The token from before ALTER TABLE knows two columns. The new one also
+            // stores the default of the third, which is read again below.
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (50, 50));
             exec_sql(handle, "COMMIT");
             let check_extra = prepare_sql(handle, "SELECT extra FROM guard_tx WHERE id = $1");
             assert_eq!(
@@ -2127,7 +2128,7 @@ mod tests {
             assert_eq!(reddb_stmt_bind_int64(stmt, 1, 5), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_bind_int64(stmt, 2, 99), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
-            assert_eq!((&*stmt).fast_insert_hit_counts(), (50, 50));
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (51, 51));
             exec_sql(handle, "COMMIT");
 
             let check = prepare_sql(handle, "SELECT label FROM guard_tx WHERE id = $1");

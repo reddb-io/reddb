@@ -1681,6 +1681,12 @@ impl MaintenanceSpend {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread counted the rows of a delta one by one.
+    static PENDING_ROW_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The rows of a collection's next delta as counted last, and what the
 /// segments had recorded by then. Counting reads every one of them, thousands
 /// on a busy collection, and reclaim asks at each turn with the publication
@@ -2035,9 +2041,24 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows = {
+                // Counting reads every changed row. A row that is changed
+                // several times passes the bound above long before the rows
+                // are due, and each sample then counted all of them again: a
+                // fifth of the work of small transactions. What was recorded
+                // since the last count tells whether they can be due now.
+                let mut all = self.maintenance_spent.lock();
+                let last = &mut all
+                    .entry(name.clone())
+                    .or_insert_with(MaintenanceSpend::new)
+                    .pending;
+                let mut at_most =
+                    |exact| self.checkpoint_pending_rows_at_most(&name, &manager, last, exact);
+                if at_most(false)? < due {
+                    return None;
+                }
+                at_most(true).filter(|&rows| rows >= due)?
+            };
             if !manager.backing_is_free() {
                 return None;
             }
@@ -2700,6 +2721,8 @@ impl UnifiedStore {
                 Arc::clone(previous.deferred_rows.as_ref()?),
             )
         };
+        #[cfg(test)]
+        PENDING_ROW_COUNTS.with(|counts| counts.set(counts.get() + 1));
         let mut rows: std::collections::HashSet<EntityId> = manager
             .checkpoint_mutations_since(&segments)?
             .into_iter()
@@ -3386,6 +3409,28 @@ impl UnifiedStore {
         retained.references.retain_collections(kept);
     }
 
+    /// The publication lock for a read that can also be answered from the rows,
+    /// or `None` when it is not free in time. A statement or a checkpoint can
+    /// hold the lock for seconds. The rows give the same answer without it, in
+    /// about 0.1 microseconds each, so waiting longer than that costs more than
+    /// it can save.
+    pub(crate) fn lock_for_saved_answer(
+        &self,
+        rows: usize,
+    ) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
+        let wait = std::time::Duration::from_micros((rows / 10).clamp(1_000, 100_000) as u64);
+        self.vault_publication_lock.try_lock_for(wait)
+    }
+
+    /// The segments that the last checkpoint of a collection saved. The guard
+    /// ends here, so a caller can look at the segments without holding it.
+    pub(crate) fn published_segments(&self, collection: &str) -> Option<Vec<(u64, u64)>> {
+        self.checkpoint_versions
+            .read()
+            .get(collection)
+            .map(|version| version.segments.clone())
+    }
+
     /// Resident operational stores have no cold backing on the manager.
     /// Only lend their sealed tree while the published version accounts for
     /// every resident segment. The caller holds the publication lock.
@@ -3647,16 +3692,28 @@ impl UnifiedStore {
                     defer = true;
                     return None;
                 }
-                let raw = if plain_record {
-                    reddb_engine::storage::metadata_codec::serialize_entity_record(
-                        entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    )
-                } else {
-                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version())
+                let record = |entity: &UnifiedEntity| {
+                    if plain_record {
+                        reddb_engine::storage::metadata_codec::serialize_entity_record(
+                            entity,
+                            metadata.as_ref(),
+                            self.format_version(),
+                        )
+                    } else {
+                        Self::serialize_entity_record(
+                            entity,
+                            metadata.as_ref(),
+                            self.format_version(),
+                        )
+                    }
                 };
+                let raw = record(entity);
                 let normalized = without_excluded_deletions(entity, &current.excluded_xids);
+                // An open transaction writes its deletions to the WAL when it
+                // commits. Until then the last record of the row is the row
+                // without them. Taken for a difference, one such row made the
+                // checkpoint copy the whole table.
+                let committed = normalized.as_ref().map(record);
                 // WAL proofs compare the canonical bytes. Only the published
                 // projection may use the replica's denser encoding.
                 let compression = dense_rows.as_ref().and_then(|select| select(entity));
@@ -3679,10 +3736,10 @@ impl UnifiedStore {
                 } else {
                     None
                 };
-                // Only an unmodified paged image may serve as an alternate
-                // WAL proof. Never accept a normalized or compressed projection.
-                let paged_proof = plain_record && !defer && compression.is_none();
-                Some((raw, projected, paged_proof))
+                // Only an uncompressed paged image may serve as an alternate
+                // WAL proof. That of a normalized row is what was committed.
+                let paged_proof = plain_record && compression.is_none();
+                Some((raw, projected, paged_proof, committed))
             });
             if defer {
                 deferred.push(id);
@@ -3693,7 +3750,7 @@ impl UnifiedStore {
                 }
                 continue;
             };
-            let Some((raw, projected, paged_proof)) = row else {
+            let Some((raw, projected, paged_proof, committed)) = row else {
                 if existing.is_some() {
                     return declined("a removed row is still published");
                 }
@@ -3702,9 +3759,12 @@ impl UnifiedStore {
             if existing.as_ref() == Some(projected.as_ref().unwrap_or(&raw)) {
                 continue;
             }
-            let alternative = projected.as_ref().filter(|_| paged_proof);
+            let alternatives = || {
+                let paged = projected.as_ref().filter(|_| paged_proof);
+                paged.into_iter().chain(committed.as_ref())
+            };
             let source =
-                if cached == Some(&raw) || alternative.is_some_and(|bytes| cached == Some(bytes)) {
+                if cached == Some(&raw) || alternatives().any(|bytes| cached == Some(bytes)) {
                     if projected.is_none()
                         && verified_bytes.saturating_add(raw.capacity()) <= verified_budget
                     {
@@ -3714,12 +3774,11 @@ impl UnifiedStore {
                         SparseCheckpointValue::Cached
                     }
                 } else if let (Some(_), Some(reference)) = (&self.commit, reference) {
-                    if !wal_reader.checkpoint_row_matches(reference, &raw)?
-                        && !match alternative {
-                            Some(bytes) => wal_reader.checkpoint_row_matches(reference, bytes)?,
-                            None => false,
-                        }
-                    {
+                    let mut proven = wal_reader.checkpoint_row_matches(reference, &raw)?;
+                    for bytes in alternatives() {
+                        proven = proven || wal_reader.checkpoint_row_matches(reference, bytes)?;
+                    }
+                    if !proven {
                         return declined("a changed row differs from its WAL record");
                     }
                     if projected.is_none()
@@ -3757,6 +3816,8 @@ impl UnifiedStore {
         if manager.checkpoint_revisions() != current.segments {
             return declined("rows changed while the checkpoint read them");
         }
+        #[cfg(test)]
+        super::impl_pages::checkpoint_kill_point(&format!("compared:{collection}"));
         current.has_unprojected_rows = !deferred.is_empty();
         current.deferred_rows = Some(Arc::new(deferred));
         // Validate every source before changing the published tree. Afterwards
@@ -4241,6 +4302,61 @@ mod tests {
             update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 13_000);
         assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
         assert!(copied.len() <= 1, "{copied:?}");
+    }
+
+    /// A transaction records more changes than it has changed rows. Between
+    /// the time that the changes could be enough for a checkpoint and the time
+    /// that the rows are, every sample counted all the rows again.
+    #[test]
+    fn transactions_do_not_count_the_rows_of_a_delta_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("counted.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_auto_checkpoint(0);
+        let mut rt = crate::RedDBRuntime::with_options(options).unwrap();
+        rt.stop_background_tasks_for_test();
+        let run = |sql: &str| rt.execute_query(sql).map(|_| ()).unwrap();
+        run("CREATE TABLE counted (id INTEGER PRIMARY KEY, n INTEGER)");
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        for start in (0..rows).step_by(500) {
+            let values: Vec<_> = (start..(start + 500).min(rows))
+                .map(|id| format!("({id}, 0)"))
+                .collect();
+            run(&format!(
+                "INSERT INTO counted (id, n) VALUES {}",
+                values.join(", ")
+            ));
+        }
+        rt.checkpoint().unwrap();
+
+        let store = rt.db().store();
+        let manager = store.get_collection("counted").unwrap();
+        let counts = || PENDING_ROW_COUNTS.with(|counts| counts.get());
+        let before = counts();
+        let (mut checkpoints, mut samples, mut updated) = (0, 0, 0);
+        let mut pending = store.checkpoint_mutations("counted", &manager);
+        while checkpoints == 0 && updated < 12_000 {
+            run("BEGIN");
+            run(&format!(
+                "UPDATE counted SET n = n + 1 WHERE id >= {updated} AND id < {}",
+                updated + 50
+            ));
+            store.reset_delta_sample_clock_for_test();
+            run("COMMIT");
+            updated += 50;
+            let now = store.checkpoint_mutations("counted", &manager);
+            checkpoints += usize::from(now < pending);
+            samples += usize::from(now >= DELTA_CHECKPOINT_ROWS as u64);
+            pending = now;
+        }
+        let counted = counts() - before;
+        assert_eq!(checkpoints, 1, "no checkpoint after {updated} updates");
+        assert!(samples >= 20, "{samples} samples could have counted");
+        assert!(
+            counted <= samples / 2,
+            "{samples} samples counted the rows {counted} times"
+        );
     }
 
     #[test]

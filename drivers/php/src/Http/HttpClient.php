@@ -34,15 +34,40 @@ final class HttpClient implements Conn, \Reddb\TopologySource
     private readonly string $baseUrl;
     private ?string $token;
     private readonly float $timeout;
+    /** @var array<int,mixed> */
+    private readonly array $tls;
     private bool $closed = false;
     /** @var resource|\CurlHandle */
     private $curl;
 
-    public function __construct(string $baseUrl, ?string $token = null, float $timeout = Options::DEFAULT_TIMEOUT)
-    {
+    /** The entries of {@see Options::$ssl} that curl knows too. */
+    private const TLS_OPTIONS = [
+        'cafile' => CURLOPT_CAINFO,
+        'capath' => CURLOPT_CAPATH,
+        'local_cert' => CURLOPT_SSLCERT,
+        'local_pk' => CURLOPT_SSLKEY,
+        'passphrase' => CURLOPT_KEYPASSWD,
+        'verify_peer' => CURLOPT_SSL_VERIFYPEER,
+        'verify_peer_name' => CURLOPT_SSL_VERIFYHOST,
+    ];
+
+    /** @param array<string,mixed> $ssl See {@see Options::$ssl}. */
+    public function __construct(
+        string $baseUrl,
+        ?string $token = null,
+        float $timeout = Options::DEFAULT_TIMEOUT,
+        array $ssl = [],
+    ) {
         $this->baseUrl = rtrim($baseUrl, '/');
         $this->token = $token;
         $this->timeout = $timeout;
+        $tls = [];
+        foreach ($ssl as $name => $value) {
+            $option = self::TLS_OPTIONS[$name]
+                ?? throw new \InvalidArgumentException("Options.ssl.{$name} is not supported over https://");
+            $tls[$option] = $name === 'verify_peer_name' ? ($value ? 2 : 0) : $value;
+        }
+        $this->tls = $tls;
         $this->curl = curl_init();
     }
 
@@ -59,7 +84,7 @@ final class HttpClient implements Conn, \Reddb\TopologySource
         $baseUrl = "{$scheme}://{$host}:{$url->port}{$url->path}";
 
         $token = $opts->token ?? $url->token;
-        $client = new self($baseUrl, $token, $opts->timeout);
+        $client = new self($baseUrl, $token, $opts->timeout, $opts->ssl);
 
         if ($token === null) {
             $user = $opts->username ?? $url->username;
@@ -211,6 +236,7 @@ final class HttpClient implements Conn, \Reddb\TopologySource
             CURLOPT_CONNECTTIMEOUT => max(1, (int) ceil($this->timeout)),
             CURLOPT_TIMEOUT_MS => (int) ($this->timeout * 1000),
         ]);
+        curl_setopt_array($ch, $this->tls);
         if ($body !== null) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
         }

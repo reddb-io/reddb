@@ -195,9 +195,19 @@ impl DeletePublication {
         // Before the transaction opens: a reader of the collection scans for
         // as long as one it cannot see is open.
         let admission = runtime.index_store_ref().admit_mutation();
-        let autocommit_xid = active_xid
-            .is_none()
-            .then(|| runtime.snapshot_manager().begin_in(collection));
+        let autocommit_xid = active_xid.is_none().then(|| {
+            let manager = runtime.snapshot_manager();
+            let xid = manager.begin_listed_in(collection);
+            let closes =
+                preimages
+                    .iter()
+                    .map(|row| crate::storage::transaction::snapshot::ClosedVersion {
+                        id: row.id,
+                        row: Some(row.logical_id()),
+                    });
+            manager.will_close(xid, collection, closes);
+            xid
+        });
         Self {
             runtime: runtime.clone(),
             collection: collection.into(),
@@ -414,10 +424,7 @@ impl DeletePublication {
     }
 
     fn commit(mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         self.runtime
@@ -450,10 +457,7 @@ impl DeletePublication {
     }
 
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         let mut failure = None;

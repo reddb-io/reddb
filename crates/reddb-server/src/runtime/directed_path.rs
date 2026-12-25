@@ -1,5 +1,7 @@
 //! Multi-source routing on visible rows of a single named graph.
-use super::execution_context::{capture_current_snapshot, current_auth_identity, current_tenant};
+use super::execution_context::{
+    caller_account, capture_current_snapshot, current_auth_identity, current_tenant,
+};
 use super::graph_tvf::{resolve_materialized_graph_endpoint, visit_graph_materialization_entities};
 use super::rls_injection::{edge_passes_rls, node_passes_rls};
 use super::{RedDBError, RedDBResult, RedDBRuntime};
@@ -84,7 +86,7 @@ impl RedDBRuntime {
         {
             if auth.iam_authorization_enabled() {
                 let tenant = current_tenant();
-                let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
+                let principal = caller_account(username);
                 let columns = ["rid", "label", "from_rid", "to_rid", "weight"].map(String::from);
                 self.check_table_like_column_projection_privilege(
                     &auth,
