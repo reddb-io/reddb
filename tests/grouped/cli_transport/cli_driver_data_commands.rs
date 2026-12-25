@@ -128,6 +128,35 @@ fn delete_removes_the_item_or_fails() {
     assert_eq!(count(), rows[1..]);
 }
 
+/// B-642: an insert into a database in memory said "ok" and stored nothing.
+#[test]
+fn data_commands_without_a_database_fail() {
+    for args in [
+        ["insert", "users", r#"{"name":"Ana"}"#],
+        ["get", "users", "1"],
+        ["delete", "users", "1"],
+    ] {
+        let output = Command::new(red_binary())
+            .args(args)
+            .output()
+            .expect("spawn red");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "red {args:?}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("--path <file> or --bind"), "{stderr}");
+    }
+    let output = Command::new(red_binary())
+        .args(["query", "SELECT 1 AS one", "--format", "json"])
+        .output()
+        .expect("spawn red query");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[{"one":1}]"#
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("isn't saved"));
+}
+
 #[test]
 fn explicit_bind_routes_query_through_the_driver_http_adapter() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
@@ -331,18 +360,21 @@ fn admin_query_output_matches_driver_row_format_golden() {
 }
 
 /// Serve `bodies` in order as `200 OK` JSON responses on a throwaway port.
-fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
+/// The handle returns the start of each request.
+fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
     let address = listener
         .local_addr()
         .expect("mock HTTP address")
         .to_string();
     let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
         for body in bodies {
             let (mut stream, _) = listener.accept().expect("accept HTTP request");
             let mut request = [0u8; 8192];
             let count = stream.read(&mut request).expect("read HTTP request");
             assert!(count > 0, "empty HTTP request");
+            requests.push(String::from_utf8_lossy(&request[..count]).into_owned());
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -352,6 +384,7 @@ fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()
                 .write_all(response.as_bytes())
                 .expect("write HTTP response");
         }
+        requests
     });
     (address, handle)
 }
@@ -397,6 +430,65 @@ fn admin_collections_drop_usage_error_does_not_require_a_server() {
     );
 }
 
+/// B-278: `red auth create-user` printed its help, said "ok" and created nothing.
+#[test]
+fn auth_commands_reach_the_server_or_fail() {
+    let (address, server) = mock_http_server(vec![
+        r#"{"ok":true,"username":"ana","role":"read","enabled":true}"#,
+    ]);
+    let create = |bind: &str| {
+        run_red_admin(&[
+            "auth",
+            "create-user",
+            "--user",
+            "ana",
+            "--password",
+            "made-up",
+            "--role",
+            "read",
+            "--bind",
+            bind,
+        ])
+    };
+    let output = create(&address);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(r#""username":"ana""#));
+    server.join().expect("mock HTTP server");
+
+    assert_eq!(create("127.0.0.1:1").status.code(), Some(1));
+    for args in [
+        &["auth", "create-user", "ana"][..],
+        &["auth", "creat-user", "--json"],
+        &["admin", "caches"],
+        &["admin", "cache", "swep"],
+    ] {
+        let output = run_red_admin(args);
+        assert_eq!(output.status.code(), Some(1), "red {args:?}");
+        assert!(output.stdout.is_empty(), "red {args:?}");
+    }
+    assert!(run_red_admin(&["auth"]).status.success());
+}
+
+/// B-643: `red status --bind` showed an empty database in memory.
+#[test]
+fn status_asks_the_server_that_bind_names() {
+    let (address, server) = mock_http_server(vec![
+        r#"{"started_at_unix_ms":1000,"store":{"collection_count":7,"total_entities":42}}"#,
+    ]);
+    let output = run_red_admin(&["status", "--bind", &address, "--json"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains(&address) && text.contains(r#""collections":7,"entities":42"#),
+        "{text}"
+    );
+    server.join().expect("mock HTTP server");
+
+    let output = run_red_admin(&["status", "--bind", "127.0.0.1:1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn admin_cache_stats_renders_the_aligned_metric_value_table() {
     let (address, server) = mock_http_server(vec![
@@ -420,6 +512,45 @@ fn admin_cache_stats_renders_the_aligned_metric_value_table() {
         )
     );
     server.join().expect("mock HTTP server");
+}
+
+/// B-677: the parser refused these flags of `red admin cache`.
+#[test]
+fn admin_cache_accepts_its_documented_flags() {
+    let value = support::temp_db_file("cli-cache-value");
+    std::fs::write(&value, "new").expect("write value file");
+    let file = value.display().to_string();
+    let (address, server) = mock_http_server(vec![r#"{"ok":true}"#, r#"{"ok":true}"#]);
+    let sweep = ["admin", "cache", "sweep", "--limit-entries", "10"];
+    let set = [
+        "admin",
+        "cache",
+        "compare-and-set",
+        "--namespace",
+        "ns",
+        "--key",
+        "k",
+        "--new-version",
+        "2",
+        "--expected-version",
+        "1",
+        "--value",
+        &file,
+    ];
+    for args in [&sweep[..], &set[..]] {
+        let output = run_red_admin(&[args, &["--bind", &address]].concat());
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let requests = server.join().expect("mock HTTP server");
+    assert!(requests[0].starts_with("POST /admin/blob_cache/sweep"));
+    assert!(requests[1].starts_with("POST /admin/cache/compare-and-set"));
+
+    let output = run_red_admin(&["admin", "cache", "sweep", "--limit-millis", "soon"]);
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]

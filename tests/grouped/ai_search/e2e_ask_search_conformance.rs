@@ -423,7 +423,7 @@ fn unsupported_sql_function_resolves_deterministically() {
     assert!(matches!(
         error,
         reddb::RedDBError::Query(message)
-            if message == "function bogus_nonexistent_fn does not exist"
+            if message == "Parse error: function bogus_nonexistent_fn does not exist"
     ));
 }
 

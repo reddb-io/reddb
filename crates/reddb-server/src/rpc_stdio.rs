@@ -546,7 +546,7 @@ impl Drop for EmbeddedRpcSession {
     fn drop(&mut self) {
         // Same as stdio EOF: an open transaction is dropped unapplied.
         let _ = self.session.take_tx();
-        self.runtime.end_branch_position(self.conn_id);
+        self.runtime.end_connection(self.conn_id);
     }
 }
 

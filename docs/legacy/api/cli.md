@@ -347,8 +347,9 @@ red insert <collection> '<json>' --bind <host:port>
 ```
 
 > [!IMPORTANT]
-> Always give `--path` or `--bind`. Without them, `red insert`, `red get`, `red delete` and
-> `red query` use an empty database in memory, which is gone when the command ends.
+> Always give `--path` or `--bind`. Without them, `red insert`, `red get` and `red delete` stop
+> with an error. `red query` runs in an empty database in memory, which is gone when the
+> command ends, and says so.
 
 | Flag | Short | Description |
 |:-----|:------|:------------|
@@ -372,10 +373,21 @@ red get users 1029 --path ./data.rdb
 
 ## red delete
 
-`red delete` answers `0 rows affected` and doesn't delete the item. Use SQL:
+Delete one item by its `rid`. The flags are the same as for `red insert`. If the collection has
+no item with this `rid`, the command fails.
 
 ```bash
-red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
+red delete users 1029 --path ./data.rdb
+```
+
+## red status
+
+Show how long a server runs and how much it holds. With `--path`, open a local file instead.
+A server with a login needs `--token` or `RED_ADMIN_TOKEN`.
+
+```bash
+red status --bind 127.0.0.1:5000
+red status --path ./data.rdb
 ```
 
 ## red health
@@ -541,10 +553,26 @@ for certificate storage and unsealing.
 
 ## red auth
 
-`red auth` displays command help. A zero exit status or `"ok": true` in
-JSON output can describe that help even when no account was created.
-Use [red bootstrap](#red-bootstrap) for first use, [account management](../security/rbac.md)
-for users, and [HTTP authentication](../security/tokens.md) for sessions and keys.
+Manage the users of a running server over HTTP. The answer is the JSON of the server. A refusal
+ends with exit code 1.
+
+```bash
+red auth login --user admin --password <password> --bind 127.0.0.1:5000
+red auth create-user --user alice --password <password> --role write --token <token>
+red auth list-users --token <token>
+```
+
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--bind` | `-b` | HTTP address of the server. Defaults to `127.0.0.1:5000` |
+| `--token` | `-t` | Login token of an administrator (env: `RED_ADMIN_TOKEN`) |
+| `--user` | `-u` | Username |
+| `--password` | `-p` | Password. Other users of the machine can see it while the command runs |
+| `--role` | `-r` | `read`, `write` or `admin`. Defaults to `read` |
+
+`red auth bootstrap --password <password>` creates the first administrator of a server that
+accepts it over HTTP. For a new database, prefer [red bootstrap](#red-bootstrap). See also
+[account management](../security/rbac.md) and [HTTP authentication](../security/tokens.md).
 
 ## red admin
 

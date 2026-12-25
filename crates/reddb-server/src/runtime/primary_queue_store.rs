@@ -1010,8 +1010,8 @@ impl PrimaryQueueStore {
         if hot.is_ready_seeded(store.as_ref(), queue) {
             return;
         }
-        let ordered: Vec<(MessageId, u64)> = self
-            .list_free_messages(queue)
+        let (messages, leaving_from) = self.committed_messages(queue);
+        let ordered: Vec<(MessageId, u64)> = messages
             .into_iter()
             .map(|m| (m.id.raw(), m.position))
             .collect();
@@ -1020,7 +1020,7 @@ impl PrimaryQueueStore {
         // (zero metadata lookups on the hot path until a delayed or keyed push
         // flips them). When seeding a pre-existing queue after restart, keep
         // them conservatively true so per-candidate metadata checks stay exact.
-        hot.seed_ready(queue, ordered, true, non_empty, non_empty);
+        hot.seed_ready(queue, ordered, true, non_empty, non_empty, leaving_from);
     }
 
     // New READ reservations have already excluded legacy pending rows.
@@ -1215,7 +1215,7 @@ impl PrimaryQueueStore {
         let queue_owned = queue.to_string();
         let group_owned = group.to_string();
         let ids_owned = message_ids.to_vec();
-        let published = store.prepare_and_publish_rows(move |store, previous| {
+        let published = store.prepare_rows_with_discard(move |store, previous, discard| {
             let mut rows = crate::storage::unified::store::RowPublication::default();
             let plan = adapter.plan_and_emit_fanout_ack_rows(
                 store,
@@ -1236,6 +1236,14 @@ impl PrimaryQueueStore {
             }
             adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
             let meta_cdc = adapter.capture_meta_cdc(&rows);
+            // Discard speculative offsets and ACKs before the next preparation.
+            // Live delivery handles belong to the volatile registry.
+            *discard = Some(Box::new(move || {
+                adapter
+                    .runtime
+                    .queue_hot_index()
+                    .reload_pending(&queue_owned)
+            }));
             Ok((rows, Ok(meta_cdc)))
         });
         match published {
@@ -1244,10 +1252,7 @@ impl PrimaryQueueStore {
                 self.emit_meta_cdc(&meta_cdc)
             }
             Ok(Err(error)) => Err(error),
-            Err(error) => {
-                self.runtime.queue_hot_index().invalidate_queue(queue);
-                Err(QueueStoreError::UnknownQueue(error.to_string()))
-            }
+            Err(error) => Err(QueueStoreError::UnknownQueue(error.to_string())),
         }
     }
 
@@ -1839,7 +1844,8 @@ impl PrimaryQueueStore {
         let durable_pending: std::collections::HashSet<MessageId> =
             self.pending_message_ids(queue, None).into_iter().collect();
         let ordered: Vec<(MessageId, u64)> = self
-            .list_free_messages(queue)
+            .committed_messages(queue)
+            .0
             .into_iter()
             .filter(|m| !durable_pending.contains(&m.id.raw()))
             .map(|m| (m.id.raw(), m.position))
@@ -2655,24 +2661,6 @@ impl PrimaryQueueStore {
         from_attempts.max(from_pending)
     }
 
-    /// Maximum attempt count recorded across any group for `message_id`
-    /// (used by `SELECT ... FROM queue` views).
-    pub(crate) fn read_max_recorded_attempts(&self, queue: &str, message_id: MessageId) -> u32 {
-        let from_attempts = self
-            .subject_rows(KIND_ATTEMPTS_LC, queue, None, Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        let from_pending = self
-            .subject_rows(KIND_PENDING_LC, queue, None, Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        from_attempts.max(from_pending)
-    }
-
     /// Attempts per message of `queue`, for every message delivered at least once.
     pub(crate) fn recorded_attempts(&self, queue: &str) -> HashMap<MessageId, u64> {
         let mut recorded = HashMap::new();
@@ -2882,6 +2870,30 @@ impl PrimaryQueueStore {
         messages
     }
 
+    /// The free messages for a list that every client uses, and the lowest
+    /// position that an open transaction is removing. Call under the publication
+    /// fence. The snapshot of the statement can be older than a COMMIT that has
+    /// already cleared the list: its messages would then be missing for good.
+    fn committed_messages(&self, queue: &str) -> (Vec<QueueMessageOrdered>, Option<u64>) {
+        let manager = self.runtime.snapshot_manager();
+        let (snapshot, _retention) = manager.fresh_retained_snapshot();
+        let _snapshot =
+            super::impl_core::CurrentSnapshotGuard::install(super::impl_core::SnapshotContext {
+                branch: None,
+                snapshot,
+                manager,
+                own_xids: std::collections::HashSet::new(),
+                requires_index_fallback: true,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            });
+        let (leaving, free): (Vec<_>, Vec<_>) = self
+            .list_queue_messages(queue)
+            .into_iter()
+            .partition(|message| self.runtime.queue_message_is_leaving(message.xmax));
+        (free, leaving.iter().map(|message| message.position).min())
+    }
+
     #[cfg(test)]
     fn next_position(&self, queue: &str) -> Result<u64> {
         let store = self.store();
@@ -3072,6 +3084,49 @@ enum FanoutHotApply {
         removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
         residual_acked: Vec<(MessageId, EntityId)>,
     },
+}
+
+/// The stored progress of the consumer groups of `queue`, as `(position, message)`.
+/// The message itself can be gone, by TTL or `POP` for example.
+pub(super) fn group_progress(
+    store: &UnifiedStore,
+    queue: &str,
+) -> crate::RedDBResult<Vec<(u64, MessageId)>> {
+    let rows = match super::queue_storage_index::subject_rows_store(
+        store,
+        KIND_GROUP_OFFSET_LC,
+        queue,
+        None,
+        None,
+    )? {
+        Some(rows) => rows,
+        None => super::vcs_queue::metadata_rows(store, |row| {
+            row_text(row, "kind").as_deref() == Some(KIND_GROUP_OFFSET_LC)
+                && row_text(row, "queue").as_deref() == Some(queue)
+        })?,
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|(_, row)| {
+            Some((
+                row_u64(row, "committed_position")?,
+                row_u64(row, "committed_message_id")?,
+            ))
+        })
+        .collect())
+}
+
+/// The highest position that a group has finished.
+pub(super) fn finished_position(
+    store: &UnifiedStore,
+    queue: &str,
+) -> crate::RedDBResult<Option<u64>> {
+    Ok(group_progress(store, queue)?
+        .into_iter()
+        // SEEK TO POSITION names a place, which no message needs to have.
+        .filter(|(_, message)| *message != u64::MAX)
+        .map(|(position, _)| position)
+        .max())
 }
 
 fn group_offset_fields(
@@ -4028,10 +4083,15 @@ impl QueueStore for PrimaryQueueStore {
             return Ok(0);
         }
         let xid = self.runtime.current_xid();
+        let (positions, _push) = self
+            .runtime
+            .reserve_queue_positions(&store, dest, reddb_rql::ast::QueueSide::Right, popped.len())
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         let mut inserted: Vec<EntityId> = Vec::with_capacity(popped.len());
-        for (_, payload) in &popped {
-            match super::impl_queue::insert_moved_queue_message_payload(&store, dest, payload, xid)
-            {
+        for ((_, payload), &position) in popped.iter().zip(&positions) {
+            match super::impl_queue::insert_moved_queue_message_payload(
+                &store, dest, position, payload, xid,
+            ) {
                 Ok(id) => inserted.push(id),
                 Err(_) => {
                     for id in inserted {
@@ -6538,6 +6598,102 @@ mod tests {
     }
 
     #[test]
+    fn failed_volatile_fanout_ack_preserves_live_handles_and_the_gap() {
+        const Q: &str = "fanout_failure";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("fanout_failure.rdb"));
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query(
+            "CREATE QUEUE fanout_failure FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
+        )
+        .expect("create");
+        for group in ["g1", "g2"] {
+            rt.execute_query(&format!("QUEUE GROUP CREATE {Q} {group}"))
+                .expect("group");
+        }
+        rt.execute_query("QUEUE PUSH fanout_failure BATCH ('one','two','three')")
+            .expect("push");
+        let ps = PrimaryQueueStore::new(rt.clone());
+        let read = |group: &str| {
+            let result = rt
+                .execute_query(&format!("QUEUE READ {Q} GROUP {group} CONSUMER c COUNT 3"))
+                .expect("read");
+            assert_eq!(result.result.records.len(), 3);
+            result
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    let Some(Value::Text(id)) = row.get("delivery_id") else {
+                        panic!("missing delivery id")
+                    };
+                    rt.queue_hot_index()
+                        .volatile()
+                        .fanout_resolve_delivery(Q, id.as_ref(), now_unix_ns())
+                        .expect("live delivery")
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = read("g1");
+        let other = read("g2");
+        for handles in [&first, &other] {
+            ps.ack_volatile_fanout_delivery(Q, &handles[0].delivery_id)
+                .expect("commit first")
+                .expect("first lease");
+        }
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        let error = ps
+            .ack_volatile_fanout_delivery(Q, &first[1].delivery_id)
+            .expect_err("injected failure");
+        assert!(error
+            .to_string()
+            .contains("injected row publication failure"));
+        for handles in [&first, &other] {
+            let volatile = rt.queue_hot_index().volatile();
+            assert!(volatile
+                .fanout_resolve_delivery(Q, &handles[0].delivery_id, now_unix_ns())
+                .is_none());
+            for original in &handles[1..] {
+                let live = volatile
+                    .fanout_resolve_delivery(Q, &original.delivery_id, now_unix_ns())
+                    .expect("original lease");
+                assert_eq!(live.group, original.group);
+                assert_eq!(live.message_id, original.message_id);
+                assert_eq!(live.consumer, original.consumer);
+                assert_eq!(live.lock_deadline_ns, original.lock_deadline_ns);
+                assert_eq!(live.attempts, original.attempts);
+            }
+            assert!(batch_ids(&rt, Q, &handles[0].group, 3).is_empty());
+        }
+        rt.execute_query(&format!(
+            "QUEUE EXTEND {Q} WITH delivery_id = '{}'",
+            other[1].delivery_id
+        ))
+        .expect("extend original lease");
+        // A different delivery may commit without closing the gap left by the failed ACK.
+        for lease in [&other[1], &first[2]] {
+            ps.ack_volatile_fanout_delivery(Q, &lease.delivery_id)
+                .expect("independent ack")
+                .expect("original handle");
+        }
+        drop(ps);
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            batch_ids(&reopened, Q, "g1", 3),
+            [format!("'{}'", first[1].message_id)]
+        );
+        assert_eq!(
+            batch_ids(&reopened, Q, "g2", 3),
+            [format!("'{}'", other[2].message_id)]
+        );
+    }
+
+    #[test]
     fn volatile_fanout_leases_zero_pending_meta_watermark_ack_and_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("fanout_volatile_reopen.rdb");
@@ -6779,6 +6935,56 @@ mod tests {
                 .len();
             assert_eq!(seen, 21, "{kind} {durability}");
         }
+    }
+
+    /// The statement that loads the list can be older than a COMMIT that has just
+    /// cleared it.
+    #[test]
+    fn a_list_loaded_by_an_older_statement_has_the_committed_messages() {
+        use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let mut wrong = Vec::new();
+        for kind in ["WORK", "FANOUT"] {
+            for durability in ["DURABLE", "VOLATILE"] {
+                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+                let run = |connection: u64, sql: &str| {
+                    set_current_connection_id(connection);
+                    let result = rt.execute_query(sql);
+                    clear_current_connection_id();
+                    result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+                };
+                run(
+                    2,
+                    &format!("CREATE QUEUE q {kind} LEASE_DURABILITY {durability}"),
+                );
+                run(2, "QUEUE GROUP CREATE q g");
+                run(2, "QUEUE PUSH q 'one'");
+                run(1, "BEGIN");
+                run(1, "QUEUE PUSH q 'two'");
+                let manager = rt.snapshot_manager();
+                let (snapshot, _retention) = manager.fresh_retained_snapshot();
+                run(1, "COMMIT");
+                {
+                    let _older = CurrentSnapshotGuard::install(SnapshotContext {
+                        branch: None,
+                        snapshot,
+                        manager,
+                        own_xids: Default::default(),
+                        requires_index_fallback: true,
+                        hidden_writers_only: false,
+                        serializable_reader: None,
+                    });
+                    let ps = PrimaryQueueStore::new(rt.clone());
+                    ps.ensure_ready_seeded("q");
+                    ps.ensure_volatile_seeded("q");
+                }
+                let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+                if read.result.records.len() != 2 {
+                    wrong.push(format!("{kind} {durability}: {:?}", read.result.records));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

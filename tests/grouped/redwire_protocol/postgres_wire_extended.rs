@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use reddb::api::RedDBOptions;
-use reddb::wire::postgres::{start_pg_wire_listener, PgOid, PgWireConfig};
+use reddb::wire::postgres::{start_pg_wire_listener_on, PgOid, PgWireConfig};
 use reddb::RedDBRuntime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -655,16 +655,16 @@ async fn start_server_with_runtime(
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
 
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()
     };
     let handle = tokio::spawn(async move {
-        let _ = start_pg_wire_listener(cfg, runtime).await;
+        start_pg_wire_listener_on(listener, cfg, runtime)
+            .await
+            .expect("PG wire server");
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     (addr, handle)
 }
 

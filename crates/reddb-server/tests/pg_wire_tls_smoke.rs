@@ -18,13 +18,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::tls::generate_self_signed_cert;
 use reddb_server::wire::WireTlsConfig;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::sleep;
 
 const PG_SSL_REQUEST_CODE: u32 = 80_877_103;
 
@@ -40,9 +39,8 @@ struct TlsServer {
 /// the same listener without any TLS material so the `'N'` decline path
 /// can be exercised.
 async fn start_server(with_tls: bool) -> TlsServer {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let (cert_pem, key_pem) = generate_self_signed_cert("localhost").unwrap();
@@ -63,10 +61,10 @@ async fn start_server(with_tls: bool) -> TlsServer {
         ..PgWireConfig::default()
     };
     let join = tokio::spawn(async move {
-        let _ = start_pg_wire_listener(cfg, runtime).await;
+        start_pg_wire_listener_on(listener, cfg, runtime)
+            .await
+            .expect("PG wire server");
     });
-    // Listener binds inside the task; give it a tick before connecting.
-    sleep(Duration::from_millis(50)).await;
 
     TlsServer {
         addr,

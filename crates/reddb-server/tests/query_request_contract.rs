@@ -60,6 +60,7 @@ fn json_param_decode_preserves_typed_envelopes() {
         ("true", ParamValue::Bool(true)),
         ("-42", ParamValue::Int64(-42)),
         ("1.5", ParamValue::Float64(1.5)),
+        ("2.0", ParamValue::Float64(2.0)),
         (r#""hello""#, ParamValue::Text("hello".to_string())),
         (
             r#"{"$bytes":"AAECAw=="}"#,
@@ -107,6 +108,47 @@ fn json_param_decode_preserves_typed_envelopes() {
     assert!(ParamValue::decode_json(&superseded)
         .expect_err("superseded envelope must be rejected")
         .contains("superseded"));
+}
+
+/// `5 / 2.0` gave 2, because `2.0` arrived as a whole number (B-608).
+#[test]
+fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str, params: &str| {
+        let params = json::from_str::<json::Value>(params).expect("JSON fixture");
+        let params: Vec<Value> = params
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|param| Value::from(ParamValue::decode_json(param).expect("decode param")))
+            .collect();
+        runtime
+            .execute_query_with_params(sql, &params)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .result
+            .records
+            .iter()
+            .map(|record| record.get("x").cloned())
+            .collect::<Vec<_>>()
+    };
+    run("CREATE TABLE t (id INT PRIMARY KEY, n INT)", "[]");
+    run("INSERT INTO t (id, n) VALUES ($1, $2)", "[1.0, 5.0]");
+    run("INSERT INTO t (id, n) VALUES ($1, $2)", "[2, 7]");
+    assert_eq!(
+        run("SELECT n AS x FROM t WHERE id = $1", "[1.0]"),
+        [Some(Value::Integer(5))]
+    );
+    assert_eq!(
+        run("SELECT n / $1 AS x FROM t WHERE id = $2", "[2.0, 1]"),
+        [Some(Value::Float(2.5))]
+    );
+    assert_eq!(
+        run(
+            "SELECT n AS x FROM t ORDER BY id LIMIT $1 OFFSET $2",
+            "[1.0, 1.0]"
+        ),
+        [Some(Value::Integer(7))]
+    );
 }
 
 #[test]

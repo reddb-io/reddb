@@ -32,9 +32,8 @@ use crate::storage::query::planner::{
 };
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::unified::dsl::{
-    apply_filters, cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp,
-    FilterValue as DslFilterValue, MatchComponents, QueryResult as DslQueryResult, ScoredMatch,
-    TextSearchBuilder,
+    cosine_similarity, Filter as DslFilter, FilterOp as DslFilterOp, FilterValue as DslFilterValue,
+    MatchComponents, QueryResult as DslQueryResult, ScoredMatch, TextSearchBuilder,
 };
 use crate::storage::unified::store::{
     NativeCatalogSummary, NativeManifestSummary, NativePhysicalState, NativeRecoverySummary,
@@ -1194,6 +1193,28 @@ impl RmwLockTable {
         )
     }
 
+    /// Take the locks of several keys. All writers of more than one key or row
+    /// take them in the order of these names, so none waits for the other.
+    fn lock_all<'k>(
+        &self,
+        collection: &str,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Vec<OwnedRmwRowLockGuard> {
+        // `lock_for` gives "row:7" and "row:07" the same lock.
+        let mut names: Vec<std::borrow::Cow<'k, str>> = keys
+            .map(|key| match key.strip_prefix("row:").map(str::parse) {
+                Some(Ok(id)) => Self::row_key(crate::storage::EntityId::new(id)).into(),
+                _ => key.into(),
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .iter()
+            .map(|name| self.lock_for(collection, name).lock_owned())
+            .collect()
+    }
+
     fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
         if let Some(rest) = key.strip_prefix("row:") {
             if let Ok(id) = rest.parse::<u64>() {
@@ -1545,6 +1566,9 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
+    /// Per-connection keys written by an open transaction, as `(xid,
+    /// collection, key)`. COMMIT looks for rows that others stored for them.
+    pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,
@@ -2156,6 +2180,8 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 pub(crate) mod fast_hash;
+#[cfg(test)]
+mod geo_index_tests;
 mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
@@ -2175,6 +2201,7 @@ mod impl_sql_set_operations;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
@@ -2235,6 +2262,8 @@ mod foreign_key;
 mod function_access;
 mod graph_contract;
 mod hybrid_search;
+pub(crate) use hybrid_search::search_field_value;
+pub(crate) use record_search::StoredRows;
 mod impl_index_integrity;
 mod impl_scrub;
 pub use impl_index_integrity::IndexIntegrityFinding;
@@ -2337,6 +2366,8 @@ pub mod query_request;
 pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
+#[cfg(test)]
+mod queue_progress_tests;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
@@ -2369,6 +2400,9 @@ pub mod signed_writes_kind;
 pub(crate) mod slo_descriptor_catalog;
 pub mod snapshot_reuse;
 mod statement_frame;
+mod statement_values;
+#[cfg(test)]
+mod statement_values_tests;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_definition;
 mod table_row_mvcc_resolver;
@@ -2380,7 +2414,7 @@ mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
-mod where_subquery;
+pub(crate) mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

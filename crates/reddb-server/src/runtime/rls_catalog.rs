@@ -1,6 +1,6 @@
 //! Durable application policies. Only the compiled predicates are cached in the runtime.
 use super::*;
-use reddb_rql::ast::CreatePolicyQuery;
+use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, Filter};
 use std::collections::BTreeMap;
 
 fn definitions_key(table: &str) -> String {
@@ -24,7 +24,17 @@ impl RedDBRuntime {
 
     pub(super) fn restore_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         for (name, sql) in stored_definitions(&self.db().store(), table)? {
-            let policy = decode_definition(table, &name, &sql)?;
+            let (mut policy, refused) = decode_definition(table, &name, &sql)?;
+            if let Some(refused) = refused {
+                // An earlier version stored it. Its condition has no answer, so
+                // it admits no row.
+                policy.using = Box::new(no_row());
+                crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
+                    collection: table.to_owned(),
+                    detail: format!("row policy {name} admits no row: {refused}"),
+                }
+                .emit_global();
+            }
             self.note_subquery_policy(&policy);
             self.inner
                 .rls_policies
@@ -39,7 +49,10 @@ impl RedDBRuntime {
         let sql = policy.source_sql.as_deref().ok_or_else(|| {
             RedDBError::Query("application row policy requires its defining SQL".into())
         })?;
-        let decoded = decode_definition(&policy.table, &policy.name, sql)?;
+        let (decoded, refused) = decode_definition(&policy.table, &policy.name, sql)?;
+        if let Some(refused) = refused {
+            return Err(RedDBError::Query(refused));
+        }
         // Native AST callers can edit a parsed statement. A different predicate
         // on disk and in memory would give two different authorization decisions.
         if decoded.action != policy.action
@@ -130,14 +143,27 @@ pub(super) fn save_definitions(
     Ok(())
 }
 
-fn decode_definition(table: &str, name: &str, source: &str) -> RedDBResult<CreatePolicyQuery> {
-    if let Ok(parsed) = reddb_rql::parser::parse(source) {
+fn no_row() -> Filter {
+    Filter::CompareExpr {
+        lhs: Expr::lit(Value::Integer(1)),
+        op: CompareOp::Eq,
+        rhs: Expr::lit(Value::Integer(0)),
+    }
+}
+
+/// The policy, and what is wrong with a function call in it.
+fn decode_definition(
+    table: &str,
+    name: &str,
+    source: &str,
+) -> RedDBResult<(CreatePolicyQuery, Option<String>)> {
+    if let Ok((parsed, refused)) = reddb_rql::parser::parse_stored(source) {
         if let QueryExpr::CreatePolicy(policy) = parsed.query {
             if policy.table == table
                 && policy.name == name
                 && !name.eq_ignore_ascii_case("__tenant_iso")
             {
-                return Ok(policy);
+                return Ok((policy, refused));
             }
         }
     }

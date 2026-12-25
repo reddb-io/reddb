@@ -168,12 +168,14 @@ impl RedDBRuntime {
         &self,
         descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
     ) -> RedDBResult<()> {
-        let parsed = reddb_rql::parser::parse(&descriptor.source_sql).map_err(|err| {
-            RedDBError::Query(format!(
-                "failed to re-parse materialized-view source for {}: {err}",
-                descriptor.name
-            ))
-        })?;
+        // One with an unknown function from an earlier version still loads.
+        let (parsed, _) =
+            reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
+                RedDBError::Query(format!(
+                    "failed to re-parse materialized-view source for {}: {err}",
+                    descriptor.name
+                ))
+            })?;
         let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
             return Err(RedDBError::Query(format!(
                 "materialized-view source for {} did not re-parse as CREATE VIEW",

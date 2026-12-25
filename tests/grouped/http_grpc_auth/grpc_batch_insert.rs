@@ -31,13 +31,6 @@ use reddb::{GrpcServerOptions, RedDBGrpcServer};
 use tonic::transport::Endpoint;
 use tonic::Code;
 
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
-}
-
 async fn wait_for_port(port: u16, max_ms: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
     while tokio::time::Instant::now() < deadline {
@@ -62,23 +55,23 @@ fn build_runtime_and_server(
     support::TempDbFile,
     RedDBRuntime,
     RedDBGrpcServer,
-    String,
+    std::net::TcpListener,
     u16,
 ) {
     let (db, runtime) = support::persistent_runtime("grpc-batch-insert");
     runtime.execute_query(table_ddl).expect("create table");
-    let port = pick_port();
-    let bind = format!("127.0.0.1:{port}");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
-            bind_addr: bind.clone(),
+            bind_addr: format!("127.0.0.1:{port}"),
             tls: None,
         },
         auth_store,
     );
-    (db, runtime, server, bind, port)
+    (db, runtime, server, listener, port)
 }
 
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
@@ -108,10 +101,10 @@ fn unique_suffix() -> String {
 async fn grpc_batch_insert_happy_path_returns_count_and_preserves_order() {
     let table = format!("events_586_ok_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
-    let (_db, runtime, server, _bind, port) = build_runtime_and_server(&ddl);
+    let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
 
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -162,10 +155,10 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
     let table = format!("events_586_idem_{}", unique_suffix());
     let key = format!("grpc-586-idem-{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
-    let (_db, runtime, server, _bind, port) = build_runtime_and_server(&ddl);
+    let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
 
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -228,10 +221,10 @@ async fn grpc_batch_insert_idempotency_key_replays_committed_result() {
 async fn grpc_batch_insert_row_failure_rolls_back_with_row_index_metadata() {
     let table = format!("events_586_rollback_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
-    let (_db, runtime, server, _bind, port) = build_runtime_and_server(&ddl);
+    let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
 
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -287,13 +280,13 @@ async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
     let table = format!("events_586_schema_{}", unique_suffix());
     let event_name = format!("click_586_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (event_name TEXT, payload TEXT)");
-    let (_db, runtime, server, _bind, port) = build_runtime_and_server(&ddl);
+    let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
 
     let schema = r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}"#;
     reg::register(runtime.db().store().as_ref(), &event_name, schema).expect("register schema");
 
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -348,10 +341,10 @@ async fn grpc_batch_insert_schema_validation_pinpoints_failing_row() {
 async fn grpc_batch_insert_oversize_returns_resource_exhausted_before_storage() {
     let table = format!("events_586_oversize_{}", unique_suffix());
     let ddl = format!("CREATE TABLE {table} (id INTEGER, name TEXT)");
-    let (_db, runtime, server, _bind, port) = build_runtime_and_server(&ddl);
+    let (_db, runtime, server, listener, port) = build_runtime_and_server(&ddl);
 
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 

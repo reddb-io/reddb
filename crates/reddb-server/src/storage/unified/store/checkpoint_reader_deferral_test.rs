@@ -816,6 +816,141 @@ fn without_a_reader_the_checkpoint_writes_the_delta_and_cuts_the_wal() {
     assert_eq!(state(&runtime), expected(0));
 }
 
+/// A planned stop finds statements that still read. It must not copy the
+/// table they hold: the changes are in the WAL, and the next start has them
+/// (B-810, where such a stop took six minutes).
+#[test]
+fn a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes() {
+    let deadline = Deadline::new(
+        "a_stop_defers_a_table_a_scan_holds_and_the_next_start_has_its_changes",
+        Duration::from_secs(240),
+    );
+    let directory = tempfile::tempdir().expect("temporary store");
+    let path = directory.path().join("stopped.rdb");
+    let runtime = open(&path);
+    prepare(&runtime);
+
+    deadline.step("stop with a scan held");
+    let scan = HeldScan::start(&runtime, None);
+    let started = Instant::now();
+    let report = runtime.graceful_shutdown(false).expect("stop");
+    let stop = started.elapsed();
+    eprintln!("stop with a scan held: {stop:?}");
+    assert!(report.flushed_wal, "{report:?}");
+    let republished = of_ratings(take_republished_collections());
+    assert!(
+        republished.is_empty(),
+        "the stop copied the table: {republished:?}"
+    );
+    assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
+    scan.release();
+    drop(runtime);
+
+    deadline.step("start again");
+    let reopened = open(&path);
+    assert_eq!(state(&reopened), expected(0));
+    check_invariants(&reopened, &["ratings".to_owned()], "after the stop");
+
+    deadline.step("stop without a reader");
+    reopened
+        .execute_query(&format!(
+            "INSERT INTO ratings (id, score, payload) VALUES ({ROWS}, 1, 'after')"
+        ))
+        .expect("insert after");
+    reopened.graceful_shutdown(false).expect("second stop");
+    assert!(of_ratings(take_deferred_collections()).is_empty());
+    let stats = reopened.db().store().checkpoint_deferral_stats();
+    assert_eq!(
+        stats.retained_wal_bytes, 0,
+        "the WAL was not cut: {stats:?}"
+    );
+    drop(reopened);
+
+    deadline.step("last start");
+    assert_eq!(state(&open(&path)), expected(1));
+}
+
+/// The size and the settings of the reported stop (B-810): 500,000 rows with
+/// an index in a single file with bounded disk residency, a vault and a login,
+/// and a reader that never ends. Run an optimized build with `--ignored`.
+#[test]
+#[ignore = "loads 500,000 rows"]
+fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
+    const LARGE: u64 = 500_000;
+    let deadline = Deadline::new(
+        "a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds",
+        Duration::from_secs(3_000),
+    );
+    let directory = tempfile::tempdir().expect("temporary store");
+    let path = directory.path().join("large.rdb");
+    let open = || {
+        let mut options = RedDBOptions::persistent(&path)
+            .with_storage_profile(crate::storage::StorageProfileSelection::embedded_single_file())
+            .expect("a single file")
+            .with_memory_budget(3 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        options.auth.enabled = true;
+        options.auth.vault_enabled = true;
+        options.auth.require_auth = true;
+        let mut runtime = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+        runtime.stop_background_tasks_for_test();
+        let pager = runtime.db().store().pager().cloned().expect("pager");
+        let auth =
+            crate::auth::AuthStore::with_vault_passphrase(options.auth, pager, "B-810").unwrap();
+        if auth.needs_bootstrap() {
+            auth.bootstrap("ops", "hunter2").expect("administrator");
+        }
+        assert!(auth.is_vault_backed());
+        runtime.set_auth_store(Arc::new(auth));
+        runtime
+    };
+    crate::runtime::execution_context::set_current_auth_identity(
+        "ops".into(),
+        crate::auth::Role::Admin,
+    );
+    let runtime = open();
+    for sql in [
+        "CREATE TABLE ratings (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)",
+        "CREATE INDEX ratings_score ON ratings (score)",
+    ] {
+        runtime.execute_query(sql).expect("schema");
+    }
+    deadline.step("load");
+    load(&runtime, "ratings", 0, LARGE);
+    runtime.checkpoint().expect("baseline checkpoint");
+    runtime
+        .execute_query("UPDATE ratings SET score = score + 100 WHERE id < 2000")
+        .expect("change rows");
+    let before = state(&runtime);
+    assert_eq!(before.0, LARGE);
+    take_republished_collections();
+    take_deferred_collections();
+
+    deadline.step("stop");
+    let scan = HeldScan::start(&runtime, None);
+    let started = Instant::now();
+    runtime.graceful_shutdown(false).expect("stop");
+    let stop = started.elapsed();
+    eprintln!("stop beside a reader of {LARGE} rows: {stop:?}");
+    eprintln!("copied: {:?}", take_republished_collections());
+    scan.release();
+    drop(runtime);
+
+    deadline.step("start again");
+    let started = Instant::now();
+    let reopened = open();
+    eprintln!("next start: {:?}", started.elapsed());
+    assert_eq!(state(&reopened), before);
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT COUNT(*) AS n FROM ratings WHERE score >= 100"
+        ),
+        2_000
+    );
+    assert!(stop < Duration::from_secs(10), "the stop took {stop:?}");
+}
+
 /// An explicit checkpoint, which backups and snapshots take before copying
 /// the data file, never leaves a change outside of it.
 #[test]
