@@ -78,6 +78,11 @@ fn a_point_read_does_not_wait_for_a_save() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let runtime = open(&directory.path().join("open.rdb"));
     load(&runtime, "scores", 6_000);
+    // The first `SELECT` of a store marks its file, under the lock a save has.
+    assert_eq!(
+        rows(&runtime, "SELECT id, score FROM scores WHERE id = 1").len(),
+        1
+    );
     runtime.checkpoint().expect("first save");
     for sql in [
         "UPDATE scores SET score = 7 WHERE id < 100",
