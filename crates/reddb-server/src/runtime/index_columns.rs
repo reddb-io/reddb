@@ -221,7 +221,7 @@ impl RedDBRuntime {
             unique: index.unique,
             if_not_exists: false,
         };
-        if let Err(error) = self.execute_create_index("CREATE INDEX", &query) {
+        if let Err(error) = self.create_index("CREATE INDEX", &query, true) {
             let indexes = self.index_store_ref().list_indices(&index.collection);
             if !indexes.iter().any(|other| other.name == index.name) {
                 // The failed build removed it. The next start needs it.

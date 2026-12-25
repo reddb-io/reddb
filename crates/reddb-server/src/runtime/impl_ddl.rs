@@ -2311,10 +2311,19 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let named = self.name_index_columns(query)?;
+        self.create_index(raw_query, named.as_ref(), false)
+    }
+
+    /// With `replaces`, an index of the same name gets the new definition.
+    pub(super) fn create_index(
+        &self,
+        raw_query: &str,
+        query: &CreateIndexQuery,
+        replaces: bool,
+    ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.table)?;
-        let named = self.name_index_columns(query)?;
-        let query = named.as_ref();
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }
@@ -2371,13 +2380,13 @@ impl RedDBRuntime {
             }
         }
 
-        if let Some(existing) = self
+        let existing = self
             .inner
             .index_store
             .list_indices(&query.table)
             .into_iter()
-            .find(|index| index.name == query.name)
-        {
+            .find(|index| index.name == query.name);
+        if let Some(existing) = existing.filter(|_| !replaces) {
             if query.if_not_exists {
                 return Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -2388,12 +2397,13 @@ impl RedDBRuntime {
                     "create",
                 ));
             }
-            if query.method == IndexMethod::Cron
-                || existing.method == super::index_store::IndexMethodKind::Cron
-            {
+            // The server makes `idx_id` by itself when it stores the first row
+            // with an `id`. The owner of the table doesn't know about it.
+            let automatic = existing.name == "idx_id" && !existing.unique;
+            if !(automatic && existing.columns == ["id"] && query.columns == existing.columns) {
                 return Err(RedDBError::Query(format!(
-                    "index '{}' already exists",
-                    query.name
+                    "index '{}' already exists on '{}'",
+                    query.name, query.table
                 )));
             }
         }
