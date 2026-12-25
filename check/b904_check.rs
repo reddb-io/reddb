@@ -380,3 +380,65 @@ fn a_large_length_without_bytes() {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     println!("   {:?}", status.lines().find(|line| line.starts_with("VmHWM")));
 }
+
+#[test]
+fn one_byte_of_a_log() {
+    damaged("any one byte of a commit", 40_000, |rng, frames| {
+        let which = rng.below(frames.len());
+        let at = rng.below(frames[which].len());
+        frames[which][at] ^= 1 + rng.below(255) as u8;
+        true
+    });
+}
+
+/// A confirmed commit of 1,000,001 entries, then three others.
+#[test]
+fn a_commit_of_many_entries() {
+    let mut rng = Rng(0xA24B_AED4_963E_E407);
+    let entry = one_row(&mut rng);
+    let entries = vec![entry.clone(); 1_000_001];
+    let mut log = vec![1; HEADER];
+    log.extend(frame(1, &entries));
+    let end = log.len();
+    for tx in 2..5 {
+        log.extend(frame(tx, &[one_row(&mut rng)]));
+    }
+    log.resize(log.len() + 256 * 1024, 0);
+    println!("== intact, 1,000,001 entries: {:?} (4 is right)", open(&log));
+    for name in ["a length", "any byte"] {
+        let mut results = String::new();
+        for _ in 0..60 {
+            let at = match name {
+                "a length" => {
+                    HEADER + COUNT_AT + 4 + rng.below(entries.len()) * (4 + entry.len()) + rng.below(4)
+                }
+                _ => HEADER + rng.below(end - HEADER),
+            };
+            let old = log[at];
+            log[at] ^= 1 + rng.below(255) as u8;
+            results.push(match open(&log) {
+                Ok(4) => 'k',
+                Ok(_) => 'L',
+                Err(_) => 'R',
+            });
+            log[at] = old;
+        }
+        show(&format!("damaged, 1,000,001 entries, {name}"), &results);
+    }
+    // The same commit, never confirmed: cut off, and with pages missing.
+    let sure = confirmed(&mut rng, 5);
+    let new = frame(90, &entries);
+    for pattern in ["a prefix", "single pages missing", "one hole", "a hole and the end"] {
+        let mut results = String::new();
+        for _ in 0..40 {
+            let log = power_cut(&mut rng, &sure, &new, pattern);
+            results.push(match open(&log) {
+                Ok(6) => 'k',
+                Ok(5) => 'd',
+                Ok(_) => 'L',
+                Err(_) => 'R',
+            });
+        }
+        show(&format!("power cut, 1,000,001 entries, {pattern}"), &results);
+    }
+}
