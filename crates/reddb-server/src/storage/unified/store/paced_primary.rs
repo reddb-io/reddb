@@ -1378,6 +1378,7 @@ impl UnifiedStore {
         let Some(pager) = self.pager.as_ref() else {
             return Ok(None);
         };
+        self.publish_deltas_in_slices()?;
         let server_scale = budget >= 16 * 1024 * 1024;
         let primary_batch_rows = if server_scale {
             STAGED_PRIMARY_BATCH_ROWS_SERVER
@@ -1889,7 +1890,7 @@ impl UnifiedStore {
         // `vault_publication_lock` so foreground writers aren't stalled behind
         // an unrelated group-commit fsync.
         commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_pages();
         self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
@@ -1982,7 +1983,7 @@ impl UnifiedStore {
             .unwrap_or_default();
         let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_pages();
         self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();

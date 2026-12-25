@@ -2624,6 +2624,17 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     );
     let _ = writeln!(
         body,
+        "# HELP reddb_checkpoint_whole_copies_total Checkpoints that copied a large collection with its writers waiting, by the reason its changes could not be written alone."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_whole_copies_total counter");
+    for (reason, copies) in store.checkpoint_whole_copies() {
+        let _ = writeln!(
+            body,
+            "reddb_checkpoint_whole_copies_total{{reason=\"{reason}\"}} {copies}"
+        );
+    }
+    let _ = writeln!(
+        body,
         "# HELP reddb_checkpoint_phase_ms_last Duration in milliseconds of each checkpoint sub-phase from the most recent checkpoint."
     );
     let _ = writeln!(body, "# TYPE reddb_checkpoint_phase_ms_last gauge");
