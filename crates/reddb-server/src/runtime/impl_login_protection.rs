@@ -150,6 +150,9 @@ impl RedDBRuntime {
             if let Some(value) = value {
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 self.check_backup_setting(key, value)?;
+                if key == super::durability_setting::SETTING {
+                    super::durability_setting::parse(value)?;
+                }
             }
         }
         Ok(writes
@@ -158,8 +161,9 @@ impl RedDBRuntime {
     }
 
     /// After an HTTP config write: audit each key with the actor (the SQL
-    /// path audits each statement itself), and apply login-protection
-    /// and backup changes. Returns what the caller should know about them.
+    /// path audits each statement itself), and apply login-protection,
+    /// durability and backup changes. Returns what the caller should know
+    /// about them.
     pub(crate) fn finish_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
@@ -172,7 +176,17 @@ impl RedDBRuntime {
         if login_settings {
             self.reload_login_settings();
         }
-        self.backup_settings_written(writes.iter().map(|(key, _)| key.as_str()))
+        let durability = writes
+            .iter()
+            .filter(|(key, _)| key == super::durability_setting::SETTING)
+            .filter_map(|(_, value)| super::durability_setting::parse(value.as_ref()?).ok())
+            .find_map(|mode| self.use_durability(mode).err())
+            .map(|error| format!("the durability did not change: {error}"));
+        let backup = self.backup_settings_written(writes.iter().map(|(key, _)| key.as_str()));
+        match (durability, backup) {
+            (Some(durability), Some(backup)) => Some(format!("{durability}; {backup}")),
+            (durability, backup) => durability.or(backup),
+        }
     }
 
     /// Re-resolve the login-protection settings from the environment and

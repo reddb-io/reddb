@@ -940,6 +940,9 @@ fn apply_setting(
             continue;
         }
         store.try_set_config_tree(key, value)?;
+        if key == durability_setting::SETTING {
+            durability_setting::note_change(&store)?;
+        }
         // The other settings are read when they are used, or at the next start.
         if crate::auth::login_config::touches_settings(key) {
             if let Some(runtime) = runtime {
