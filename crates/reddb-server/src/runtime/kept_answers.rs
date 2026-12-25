@@ -39,6 +39,8 @@ pub(super) struct KeptAnswers {
     pub(super) untracked: bool,
     /// The sweeper writes nothing to the database file before this time.
     pub(super) quiet_until: Option<Instant>,
+    /// The sweeper writes the answer with this key to the database file now.
+    pub(super) saving: Option<String>,
     /// Epochs, first and last, without a gap: after each of them the answers of
     /// the changed table were removed here. An answer from inside such a run is
     /// therefore still right at the end of the run.
@@ -194,6 +196,18 @@ impl KeptAnswers {
         }
     }
 
+    /// The copies in the database file don't count any more. What is kept here
+    /// waits for the sweeper again.
+    pub(super) fn forget_copies(&mut self) {
+        self.untracked = false;
+        for (key, kept) in &mut self.by_key {
+            kept.stored = false;
+            if !self.waiting.contains(key) {
+                self.waiting.insert(key.clone());
+            }
+        }
+    }
+
     fn take(&mut self, key: &str) -> Option<Kept> {
         let kept = self.by_key.remove(key)?;
         self.order.remove(&kept.turn);
@@ -271,19 +285,6 @@ impl KeptAnswers {
             self.take(key);
         }
         (!changed.is_empty(), durable)
-    }
-
-    /// Remove every answer except these.
-    pub(super) fn keep_only(&mut self, keys: &HashSet<String>) {
-        let others: Vec<String> = self
-            .by_key
-            .keys()
-            .filter(|key| !keys.contains(*key))
-            .cloned()
-            .collect();
-        for key in &others {
-            self.take(key);
-        }
     }
 }
 
@@ -468,8 +469,12 @@ mod tests {
         assert!(kept.is_waiting("20"), "its copy in the file is old");
         assert_eq!(kept.epoch_of(kept.get("other").unwrap()), 1);
 
-        kept.keep_only(&HashSet::from(["20".to_string()]));
+        kept.note_stored("other");
+        kept.untracked = true;
+        kept.forget_copies();
         check(&kept);
-        assert_eq!(kept.by_key.len(), 1);
+        assert!(!kept.untracked);
+        assert!(kept.by_key.values().all(|kept| !kept.stored));
+        assert_eq!(kept.waiting.len(), kept.by_key.len());
     }
 }

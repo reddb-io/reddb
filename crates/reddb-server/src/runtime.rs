@@ -2284,6 +2284,8 @@ mod store_forks;
 pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]
+mod old_answers_tests;
+#[cfg(test)]
 mod transaction_events_tests;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};

@@ -756,6 +756,7 @@ impl RedDBRuntime {
                                     .inner
                                     .result_blob_cache
                                     .rebind_internal_l2(Arc::clone(&restored_store));
+                                self.forget_saved_ask_answers();
                                 self.inner
                                     .runtime_ledger
                                     .rebind_store(Arc::clone(&restored_store));
@@ -834,17 +835,13 @@ impl RedDBRuntime {
             self.inner
                 .result_cache_revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty();
-            if ask_empty
-                && !self
-                    .inner
-                    .result_blob_cache
-                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-            {
-                self.inner
-                    .result_cache_populated
-                    .store(false, std::sync::atomic::Ordering::Release);
-            }
+            let mut ask = self.inner.ask_answer_cache_entries.write();
+            ask.0.clear();
+            ask.1.clear();
+            self.forget_saved_ask_answers();
+            self.inner
+                .result_cache_populated
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         self.inner.sealed_series.write().clear();
         self.inner.chain_tip_cache.lock().clear();

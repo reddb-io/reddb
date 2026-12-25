@@ -816,7 +816,7 @@ impl RedDBRuntime {
                 "autocommit graph writer cannot join a transaction WAL capture".to_string(),
             ));
         }
-        self.flush_deferred_cache_invalidation();
+        self.flush_deferred_cache_invalidation_in_transaction();
         match result {
             Ok(value) => {
                 self.record_pending_store_wal_actions(conn_id, actions);

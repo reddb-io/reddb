@@ -848,7 +848,7 @@ impl<'rt> MutationEngine<'rt> {
         drop(publication);
         drop(topology_guard);
 
-        self.runtime.invalidate_result_cache();
+        self.runtime.forget_answers_after_insert(&collection);
         let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
             &collection,
             &ids,
@@ -1645,7 +1645,7 @@ impl<'rt> MutationEngine<'rt> {
         // CDC: emit once per entity but only ONE cache invalidation for the batch.
         // Previous code called cdc_emit() per row which triggered
         // invalidate_result_cache() N times — one write-lock acquisition per row.
-        self.runtime.invalidate_result_cache();
+        self.runtime.forget_answers_after_insert(&collection);
         let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
             &collection,
             &ids,

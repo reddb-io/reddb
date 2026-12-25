@@ -1,7 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 thread_local! {
     static DEFERRED_CACHE_INVALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tables whose rows a statement has changed under a WAL capture. Nobody
+    /// sees the change yet, so their answers are still right.
+    static CHANGED_TABLES: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
 }
 
 use super::impl_core_result_cache_scopes::ANY_COLLECTION;
@@ -420,9 +423,35 @@ impl RedDBRuntime {
             .invalidate_namespace_in_memory(super::ASK_ANSWER_CACHE_NAMESPACE);
     }
 
+    /// After the WAL capture of a write that others see now.
     pub(super) fn flush_deferred_cache_invalidation(&self) {
+        let tables = CHANGED_TABLES.take();
         if DEFERRED_CACHE_INVALIDATION.with(|pending| pending.replace(false)) {
             self.invalidate_result_cache();
+            return;
+        }
+        for table in tables {
+            self.forget_answers_of(&table, false);
+        }
+    }
+
+    /// After the WAL capture of a statement in an open transaction. Its rows
+    /// are nobody else's concern before the `COMMIT`:
+    /// [`Self::forget_answers_after_commit`].
+    pub(super) fn flush_deferred_cache_invalidation_in_transaction(&self) {
+        CHANGED_TABLES.take();
+        self.flush_deferred_cache_invalidation();
+    }
+
+    /// A transaction that has changed rows of `tables` is visible now.
+    pub(super) fn forget_answers_after_commit(&self, tables: &[String]) {
+        // Also without a table: a read that began before this moment must not
+        // keep its answer.
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for table in tables {
+            self.invalidate_result_cache_for_table(table);
         }
     }
 
@@ -648,6 +677,9 @@ impl RedDBRuntime {
                 .inner
                 .result_cache_revision
                 .load(std::sync::atomic::Ordering::SeqCst);
+            if cache.saving.as_deref() == Some(key) && !cache.is_waiting(key) {
+                return None;
+            }
             (rev, cache.is_waiting(key))
         };
         if volatile {
@@ -668,6 +700,10 @@ impl RedDBRuntime {
                     entry.l2_ready.get_or_init(|| ());
                     entry.result.clone()
                 });
+        }
+        let saved = &self.inner.result_blob_cache;
+        if saved.namespace_is_forgotten(RESULT_CACHE_BLOB_NAMESPACE) {
+            return None;
         }
         // L2 can also reclaim an expired entry through the publication fence.
         let hit = self
@@ -781,6 +817,17 @@ impl RedDBRuntime {
         let policy = crate::storage::cache::BlobCachePolicy::default()
             .ttl_ms(ttl_ms)
             .priority(200);
+        // A write only notes that the saved answers are old. They go here.
+        let saved = &self.inner.result_blob_cache;
+        if saved.namespace_is_forgotten(RESULT_CACHE_BLOB_NAMESPACE)
+            && saved
+                .try_invalidate_namespace(RESULT_CACHE_BLOB_NAMESPACE)
+                .is_err()
+        {
+            return;
+        }
+        // The answer can become old while it is written.
+        self.inner.result_blob_entries.write().saving = Some(key.clone());
         let bytes = encode_result_cache_payload(&entry)
             .unwrap_or_else(|| result_cache_fingerprint(&entry.result).into_bytes());
         let put = crate::storage::cache::BlobCachePut::new(bytes)
@@ -791,6 +838,7 @@ impl RedDBRuntime {
             .result_blob_cache
             .put(RESULT_CACHE_BLOB_NAMESPACE, &key, put);
         let mut cache = self.inner.result_blob_entries.write();
+        cache.saving = None;
         if result.is_ok()
             && cache.is_waiting(&key)
             && cache
@@ -800,7 +848,7 @@ impl RedDBRuntime {
             cache.note_stored(&key);
         } else {
             // A failed or evicted publication may still have left L2 state.
-            cache.untracked = true;
+            self.forget_saved_answers(&mut cache);
             if result.is_err() {
                 cache.quiet_until =
                     Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
@@ -1005,12 +1053,32 @@ impl RedDBRuntime {
             super::index_store::MutationTestPhase::BeforeResultCacheInvalidation,
         );
         if crate::storage::UnifiedStore::deferred_store_wal_capture_active() {
-            self.invalidate_result_cache_during_wal_capture();
+            CHANGED_TABLES.with_borrow_mut(|tables| {
+                if !tables.contains(table) {
+                    tables.insert(table.to_string());
+                }
+            });
             return;
         }
-        // Lock-free empty-cache short-circuit: eliminates `vault_publication_lock`
-        // + `result_blob_promotion` + `result_blob_entries.write()` contention on
-        // every single INSERT/UPDATE/DELETE when no cached query results exist.
+        self.forget_answers_of(table, native_row_update);
+    }
+
+    /// The saved copies are refused from now on. The sweeper removes them.
+    fn forget_saved_answers(&self, kept: &mut super::kept_answers::KeptAnswers) {
+        self.inner
+            .result_blob_cache
+            .forget_namespace(RESULT_CACHE_BLOB_NAMESPACE);
+        kept.forget_copies();
+    }
+
+    /// Rows of `table` have changed, and others see it.
+    ///
+    /// A write pays for this, so it neither waits for the disk nor takes the
+    /// lock of the store or the one of the sweeper. An answer is only a copy: if
+    /// a kill brings an old one back, its epoch is not the one of the database
+    /// any more, because the epoch goes to the log together with the rows.
+    fn forget_answers_of(&self, table: &str, native_row_update: bool) {
+        // Without answers a write takes no lock at all.
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1022,76 +1090,79 @@ impl RedDBRuntime {
             return;
         }
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
-        let _promotion = self.inner.result_blob_promotion.lock();
-        let cache_now_empty = {
-            let mut blob_entries = self.inner.result_blob_entries.write();
-            let mut retained_ranges = HashSet::new();
-            let epoch = store.result_cache_epoch();
-            if let Some(epoch) = epoch {
-                if native_row_update {
-                    for (key, known) in blob_entries.ranges_of(table) {
-                        let unchanged = blob_entries.get(&key).is_some_and(|entry| {
-                            store.result_cache_range_unchanged_since(
-                                known,
-                                &entry.scopes,
-                                entry.range.as_ref(),
-                            )
-                        });
-                        if unchanged {
-                            retained_ranges.insert(key);
-                        }
+        let mut kept = self.inner.result_blob_entries.write();
+        let mut retained_ranges = HashSet::new();
+        let epoch = store.result_cache_epoch();
+        if let Some(epoch) = epoch {
+            if native_row_update {
+                for (key, known) in kept.ranges_of(table) {
+                    let unchanged = kept.get(&key).is_some_and(|entry| {
+                        store.result_cache_range_unchanged_since(
+                            known,
+                            &entry.scopes,
+                            entry.range.as_ref(),
+                        )
+                    });
+                    if unchanged {
+                        retained_ranges.insert(key);
                     }
                 }
-                if !blob_entries.handle_epoch(epoch) && !blob_entries.is_empty() {
-                    // Multiple or out-of-order writes leave dependencies
-                    // uncertain. Recompute without synchronous publication.
-                    blob_entries.quiet_until =
-                        Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
-                }
             }
-            // A query that started before any write must not publish after it.
-            self.inner
-                .result_cache_revision
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The disk dependency remains collection-scoped. The proved ranges
-            // stay in memory until the normal L2 promotion.
-            let (has_match, has_durable_match) =
-                blob_entries.remove_table(table, &retained_ranges, epoch.unwrap_or(0));
-            if blob_entries.untracked || has_durable_match {
-                blob_entries.keep_only(&retained_ranges);
-                blob_entries.untracked = self.invalidate_blob_result_namespace();
-            }
-            if has_match || !retained_ranges.is_empty() {
-                blob_entries.quiet_until =
+            if !kept.handle_epoch(epoch) && !kept.is_empty() {
+                // Multiple or out-of-order writes leave dependencies
+                // uncertain. Recompute without synchronous publication.
+                kept.quiet_until =
                     Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
-            blob_entries.is_empty() && !blob_entries.untracked
-        };
-        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
-            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-            ask_entries.0.clear();
-            ask_entries.1.clear();
         }
-        if self
-            .inner
+        // A query that started before any write must not publish after it.
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The disk dependency remains collection-scoped. The proved ranges
+        // stay in memory until the normal L2 promotion.
+        let (has_match, has_saved_match) =
+            kept.remove_table(table, &retained_ranges, epoch.unwrap_or(0));
+        if kept.untracked || has_saved_match {
+            self.forget_saved_answers(&mut kept);
+        }
+        if has_match || !retained_ranges.is_empty() {
+            kept.quiet_until = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+        }
+        // Whoever keeps an answer of `ASK` says so under this lock.
+        let mut ask = self.inner.ask_answer_cache_entries.write();
+        ask.0.clear();
+        ask.1.clear();
+        self.inner
             .result_blob_cache
-            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
-            self.inner
-                .result_blob_cache
-                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
-        }
-        if cache_now_empty
-            && self.inner.ask_answer_cache_entries.read().0.is_empty()
-            && !self
-                .inner
-                .result_blob_cache
-                .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
+            .forget_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        if kept.is_empty() {
             self.inner
                 .result_cache_populated
                 .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The saved answers of `ASK` have no epoch, so that nothing tells an old
+    /// one after a kill. The server starts without them.
+    pub(super) fn forget_saved_ask_answers(&self) {
+        self.inner
+            .result_blob_cache
+            .forget_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+    }
+
+    /// Rows were added to `collection`.
+    pub(super) fn forget_answers_after_insert(&self, collection: &str) {
+        let is_table = self
+            .db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            });
+        if is_table {
+            self.invalidate_result_cache_for_table(collection);
+        } else {
+            self.invalidate_result_cache();
         }
     }
 }
@@ -1499,7 +1570,7 @@ mod crash_tests {
     }
 
     #[test]
-    fn promotion_gate_does_not_block_hits_and_orders_invalidation() {
+    fn promotion_gate_blocks_neither_hits_nor_a_write() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1541,16 +1612,10 @@ mod crash_tests {
             done_tx.send(()).expect("report invalidation");
         });
         let started = started_rx.recv_timeout(Duration::from_secs(3));
-        let completed_early = done_rx.recv_timeout(Duration::from_millis(100));
+        let done = done_rx.recv_timeout(Duration::from_secs(3));
         drop(guard);
         assert!(started.is_ok(), "invalidation did not start");
-        assert!(
-            matches!(completed_early, Err(mpsc::RecvTimeoutError::Timeout)),
-            "invalidation must wait for an in-flight promotion"
-        );
-        done_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("invalidation did not finish");
+        done.expect("a write waited for an answer on its way to the disk");
         invalidator_thread.join().expect("invalidator thread");
         let before = runtime.result_cache_metrics();
         assert_eq!(

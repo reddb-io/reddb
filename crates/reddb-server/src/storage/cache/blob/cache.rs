@@ -1338,6 +1338,28 @@ impl BlobCache {
         self.namespace_flush_epoch.fetch_add(1, Ordering::Release);
     }
 
+    /// Everything put into the namespace before this call is void, without a
+    /// wait for the disk. The entries are still there: the caller asks
+    /// [`Self::namespace_is_forgotten`] before it reads one, and calls
+    /// [`Self::try_invalidate_namespace`] before it puts the next one.
+    pub(crate) fn forget_namespace(&self, namespace: &str) {
+        if self.namespace_is_forgotten(namespace) {
+            return;
+        }
+        self.pending_namespace_fences
+            .write()
+            .insert(namespace.to_string());
+        // A generation that is only on disk is not read here.
+        if let Some(generation) = self.namespace_generations.write().get_mut(namespace) {
+            *generation = generation.saturating_add(1);
+        }
+        self.namespace_flush_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn namespace_is_forgotten(&self, namespace: &str) -> bool {
+        self.pending_namespace_fences.read().contains(namespace)
+    }
+
     pub(crate) fn try_invalidate_namespace(&self, namespace: &str) -> Result<bool, CacheError> {
         if !self.namespace_exists(namespace)
             && !self.pending_namespace_fences.read().contains(namespace)

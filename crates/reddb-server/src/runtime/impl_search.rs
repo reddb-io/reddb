@@ -4063,10 +4063,11 @@ impl RedDBRuntime {
         seed: Option<u64>,
         sources_count: usize,
     ) -> Option<AskLlmAttempt> {
-        let hit = self
-            .inner
-            .result_blob_cache
-            .get(ASK_ANSWER_CACHE_NAMESPACE, key)?;
+        let saved = &self.inner.result_blob_cache;
+        if saved.namespace_is_forgotten(ASK_ANSWER_CACHE_NAMESPACE) {
+            return None;
+        }
+        let hit = saved.get(ASK_ANSWER_CACHE_NAMESPACE, key)?;
         let payload = decode_ask_answer_cache_payload(hit.value())?;
         let citation_result =
             crate::runtime::ai::citation_parser::parse_citations(&payload.answer, sources_count);
@@ -4142,6 +4143,15 @@ impl RedDBRuntime {
         self.inner
             .result_cache_populated
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // A write only notes that the saved answers are old. They go here.
+        let saved = &self.inner.result_blob_cache;
+        if saved.namespace_is_forgotten(ASK_ANSWER_CACHE_NAMESPACE)
+            && saved
+                .try_invalidate_namespace(ASK_ANSWER_CACHE_NAMESPACE)
+                .is_err()
+        {
+            return false;
+        }
         if self
             .inner
             .result_blob_cache
@@ -7384,6 +7394,44 @@ mod citation_wedge_tests {
             .is_none(),
             "ASK cache must be cleared when a source table changes"
         );
+    }
+
+    /// They have no epoch, so the server can't tell which of them are old.
+    #[test]
+    fn saved_ask_answers_cost_a_write_no_flush_and_end_with_the_server() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("data.rdb");
+        let options = || crate::RedDBOptions::persistent(&path);
+        let answer = |rt: &crate::runtime::RedDBRuntime| {
+            rt.get_ask_answer_cache_attempt(
+                "ask-cache-key",
+                crate::runtime::ai::strict_validator::Mode::Lenient,
+                None,
+                Some(0.0),
+                Some(1),
+                0,
+            )
+            .is_some()
+        };
+        let payload = ask_cache_put_payload_for_test();
+        for start in 0..2 {
+            let mut rt = crate::runtime::RedDBRuntime::with_options(options()).expect("runtime");
+            rt.stop_background_tasks_for_test();
+            assert!(!answer(&rt), "start {start}");
+            for _ in 0..2 {
+                rt.apply_primary_ask_side_effects_payload(&payload)
+                    .expect("cache put applies");
+                assert!(answer(&rt), "start {start}");
+                let before = rt.db().store().wal_fsync_count();
+                rt.invalidate_result_cache_for_table("incidents");
+                assert_eq!(rt.db().store().wal_fsync_count(), before);
+                assert!(!answer(&rt), "start {start}");
+            }
+            // The next start finds one that nothing has made old.
+            rt.apply_primary_ask_side_effects_payload(&payload)
+                .expect("cache put applies");
+            assert!(answer(&rt), "start {start}");
+        }
     }
 
     #[test]

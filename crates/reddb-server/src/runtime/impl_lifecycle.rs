@@ -552,8 +552,10 @@ impl RedDBRuntime {
             );
         }
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
-        let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
-            || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
+        let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache");
+        // The saved answers of `ASK` have no epoch, so that nothing tells an
+        // old one after a kill.
+        result_blob_cache.forget_namespace(ASK_ANSWER_CACHE_NAMESPACE);
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::new(
                 options.background_work,
