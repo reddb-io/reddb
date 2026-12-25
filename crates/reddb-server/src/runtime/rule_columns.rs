@@ -421,7 +421,8 @@ mod tests {
         "NOT (LOWER(level) = 'shut')",
         "id > 0 AND NOT (level = 'shut')",
     ];
-    /// Rows 1, 3 and 5 are admitted, whatever the name of their column.
+    /// Rows 1 and 3 are admitted, whatever the name of their column. Row 5 has
+    /// no value: NOT keeps that unknown, the other policies admit it.
     const ROWS: [&str; 7] = [
         r#"(id, note, level) VALUES (1, 'n', 'open')"#,
         r#"(id, note, level) VALUES (2, 'n', 'shut')"#,
@@ -475,6 +476,10 @@ mod tests {
         for (number, policy) in POLICIES.iter().enumerate() {
             let name = format!("t{number}");
             table(&runtime, &name, policy);
+            let expected: &[i64] = match policy.contains("NOT") {
+                true => &[1, 3],
+                false => &[1, 3, 5],
+            };
             for read in [
                 "SELECT id FROM {t}",
                 "SELECT * FROM {t}",
@@ -492,11 +497,6 @@ mod tests {
             ] {
                 let sql = read.replace("{t}", &name);
                 let seen = ids(&runtime, &sql);
-                // In a correlated subquery, NOT of a missing value is not true.
-                let expected: &[i64] = match read.contains("EXISTS") && policy.contains("NOT") {
-                    true => &[1, 3],
-                    false => &[1, 3, 5],
-                };
                 if seen != expected {
                     wrong.push(format!("{policy}: {sql}: {seen:?}"));
                 }
@@ -512,14 +512,12 @@ mod tests {
                             .expect("policy")
                     })
                     .count();
-                if admitted != 3 {
+                if admitted != expected.len() {
                     wrong.push(format!("{policy}: {admitted} rows one by one"));
                 }
             });
-            for (row, accepted) in ROWS
-                .iter()
-                .zip([true, false, true, false, true, false, false])
-            {
+            for (row, id) in ROWS.iter().zip(1..) {
+                let accepted = expected.contains(&id);
                 let sql = format!("INSERT INTO {name} {}", row.replace("level", "\"level\""))
                     .replace("VALUES (", "VALUES (1");
                 let inserted =
@@ -536,7 +534,7 @@ mod tests {
                 let changed = as_user("writer", Role::Write, || runtime.execute_query(&sql))
                     .expect(&sql)
                     .affected_rows;
-                if changed != 3 {
+                if changed != expected.len() as u64 {
                     wrong.push(format!("{policy}: {sql}: {changed} rows"));
                 }
             }
@@ -610,17 +608,17 @@ mod tests {
         let mut wrong = Vec::new();
         for (number, (policy, delete, expected)) in [
             ("", "tags.org = 'a'", "b c"),
-            ("", "NOT (tags.org = 'a')", "a"),
+            ("", "NOT (tags.org = 'a')", "a c"),
             ("", "tags.org IS NULL", "a b"),
             ("", "value = 1 AND tags.org IN ('a', 'b')", "c"),
             ("tags.org = 'a'", "value = 1", "b c"),
-            ("NOT (tags.org = 'b')", "value = 1", "b"),
+            ("NOT (tags.org = 'b')", "value = 1", "b c"),
             ("tags.org IS NULL OR tags.org = 'a'", "value = 1", "b"),
             ("COALESCE(tags.org, 'a') = 'a'", "value = 1", "b"),
             (
                 "NOT (tags.org = 'b')",
                 "EXISTS (SELECT 1 FROM own WHERE own.id = 1)",
-                "b",
+                "b c",
             ),
         ]
         .into_iter()
