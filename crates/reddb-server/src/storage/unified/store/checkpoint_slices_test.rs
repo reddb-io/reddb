@@ -370,6 +370,52 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// The rows of the list go into the base. An `INSERT` counted them with those
+/// behind them, and waited for a pass although there was room.
+#[test]
+fn an_insert_finds_the_room_behind_the_slices() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("room.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..40_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..5_000, 100);
+    let paged = store.db().store();
+    let next = {
+        let paged = Arc::clone(&paged);
+        move || {
+            let manager = paged.get_collection("scores").expect("collection");
+            paged.rows_of_next_delta("scores", &manager)
+        }
+    };
+    let listed = next().expect("rows of the list");
+    assert!(listed >= 10_000, "{listed}");
+    let workload = Arc::new(Mutex::new(workload));
+    let behind = Arc::new(Mutex::new(None));
+    {
+        let (workload, behind) = (Arc::clone(&workload), Arc::clone(&behind));
+        in_gap(2, move || {
+            workload.lock().expect("workload").add(10_000..12_000, 100);
+            *behind.lock().expect("rows") = next();
+        });
+    }
+    store.checkpoint().expect("checkpoint in slices");
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    let behind = behind
+        .lock()
+        .expect("rows")
+        .expect("rows behind the slices");
+    // Two or three changes for a row, and nothing of the list.
+    assert!((4_000..=6_000).contains(&behind), "{behind} of {listed}");
+    let rows = workload.lock().expect("workload").rows.clone();
+    check(&store, &rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 /// Statements that found no room waited for the end of the whole checkpoint,
 /// although its slices take the rows that filled it: 48 clients stood still
 /// for 2.6 seconds.
