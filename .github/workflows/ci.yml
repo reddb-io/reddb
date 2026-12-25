@@ -30,6 +30,6 @@ jobs:
         with:
           tool: nextest
       - run: cargo fmt --all -- --check
-      - run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast short_way_tests listener impl_core prepared
+      - run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast short_way_tests listener impl_core prepared impl_fast_path insert_admission update
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
