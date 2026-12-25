@@ -57,6 +57,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text) | test(=runtime::memory_admission::tests::m14_c3_published_batch_writes_showdown) | test(=runtime::access_rules::tests::a_grant_and_its_policy_are_saved_together) | test(/::b288_random_writes_match_a_full_scan_[1-4]$/) | test(/::geo_index_tests::geo_statements_with_/) | test(/(^|::)long_index_keys_copy_a_table_once_at_most$/) | test(/(^|::)a_collection_belongs_to_the_tenant_that_made_it_in_any_way$/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# They need 80 to 109 s on a public runner, too near the 120 s ceiling for a
+# check that a merge requires. Shorter forms are to follow.
+[[profile.default.overrides]]
+filter = 'test(=runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds) | test(=runtime::row_by_id_tests::a_call_by_row_id_does_what_sql_does) | test(/::definitions_order_tests::an_open_transaction_/) | test(/(^|::)rollback_puts_queue_deliveries_back$/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [[profile.default.overrides]]
 filter = 'test(column_policy_conformance_corpus_covers_required_surface)'
 slow-timeout = { period = "60s", terminate-after = 4 }

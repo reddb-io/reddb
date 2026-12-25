@@ -29,8 +29,11 @@ if tool=='git':
   finish(0 if state['local'] else 1, 'c'*40 if state['local'] else '')
  if args[0]=='rev-parse':
   finish(output=state['local_commit'] if 'v9.8.7' in args[-1] else 'b'*40)
+ if args[0]=='log':
+  assert args[-1]=='package.json' and '-S"version": "9.8.7"' in args,args
+  finish(output=state['version_commit'])
  if args[:2]==['tag','-a']:
-  state.update(local=True,local_commit='b'*40);finish()
+  state.update(local=True,local_commit=args[-1]);finish()
  if args[0]=='push':
   if state.get('fail_push'):finish(1)
   state.update(remote=True,remote_commit=state['local_commit']);finish()
@@ -61,7 +64,7 @@ class TagRelease(unittest.TestCase):
             command.chmod(0o755)
         self.state_path = self.root / "state.json"
         self.state_path.write_text(json.dumps(dict(remote=False,local=False,publisher=False,
-            remote_commit="a"*40,local_commit="b"*40,calls=[])))
+            remote_commit="a"*40,local_commit="b"*40,version_commit="d"*40,calls=[])))
         self.env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                     "GITHUB_REPOSITORY": "owner/repo", "GITHUB_TOKEN": "synthetic-not-a-token",
                     "RELEASE_TEST_STATE": str(self.state_path)}
@@ -92,6 +95,16 @@ class TagRelease(unittest.TestCase):
         calls = self.state()["calls"]
         self.assertEqual(sum(c["tool"]=="git" and c["args"][0]=="push" for c in calls),1)
         self.assertFalse(any("--force" in c["args"] or "-f" in c["args"] for c in calls if c["tool"]=="git"))
+
+    def test_the_tag_names_the_commit_that_set_the_version(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(self.state()["remote_commit"],"d"*40)
+
+    def test_a_version_without_a_commit_is_not_tagged(self):
+        self.change(version_commit="")
+        self.assertNotEqual(self.run_script().returncode,0)
+        self.assertFalse(any(c["tool"]=="git" and c["args"][0] in ("tag","push") for c in self.state()["calls"]))
 
     def test_existing_tag_recovers_missing_publisher(self):
         self.change(remote=True)

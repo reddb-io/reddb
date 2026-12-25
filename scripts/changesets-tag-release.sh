@@ -13,7 +13,9 @@
 #      `scripts/sync-version.js`.
 #   2. Validate it looks like a release version (semver, no prerelease
 #      suffix unless the operator opted into one).
-#   3. Tag and push `v<version>`, then dispatch release.yml on that tag.
+#   3. Tag the commit that set this version and push `v<version>`, then
+#      dispatch release.yml on that tag. Later commits on main belong to the
+#      next version.
 #      Checkout uses the workflow token, whose pushes do not trigger workflows.
 #
 # An existing tag without a publisher is recoverable. Never move the tag or
@@ -45,7 +47,12 @@ if [[ -n "$RELEASE_REMOTE_REFS" ]]; then
   echo "changesets-tag-release: tag $TAG already on origin — skipping push"
 else
   if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-    git tag -a "$TAG" -m "Release $TAG"
+    VERSION_COMMIT="$(git log -1 --format=%H -S"\"version\": \"$VERSION\"" -- package.json)"
+    if [[ ! "$VERSION_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "changesets-tag-release: no commit sets the version $VERSION" >&2
+      exit 1
+    fi
+    git tag -a "$TAG" -m "Release $TAG" "$VERSION_COMMIT"
   fi
   git push origin "refs/tags/$TAG"
   RELEASE_REMOTE_REFS="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
