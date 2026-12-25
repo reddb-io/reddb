@@ -466,7 +466,7 @@ impl UnifiedStore {
         }
         // For writing, as in a checkpoint: a lookup of an index takes no other
         // lock, and must not walk a tree whose pages move.
-        let trees = self.btree_indices.write();
+        let trees = self.btree_indices.read();
         let Some(tree) = trees.get(name).filter(|tree| tree.has_page_proofs()) else {
             return Ok(SliceOutcome::Stopped("the collection has no tree"));
         };
