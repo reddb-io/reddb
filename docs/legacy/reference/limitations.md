@@ -493,12 +493,10 @@ DELETE FROM orders WHERE id IN (2, 3);
   Write the new values once again, for example with `UPDATE docs SET note = 'b' WHERE id = 1`.
   Then remove the second object with a [`PATCH`](../data-models/documents.md#updating-documents):
   `{"operations": [{"op": "unset", "path": "/body/body"}]}`.
-- **`SELECT *` can leave out a column that only some rows have.** There is no error. RedDB
-  takes the list of columns from a few rows of the answer. If none of them has a value for a
-  column, the whole answer leaves it out. This happens with documents that have different
-  fields, and with tables after `ADD COLUMN`, because older rows have no value there. Name the
-  columns instead: `SELECT id, phone FROM users`. For documents, the complete document is
-  still in the `body` field of the answer.
+- **`SELECT *` leaves out a column that no row of the answer has.** This happens with
+  documents that have different fields, and with tables after `ADD COLUMN`, because older rows
+  have no value there. If one row of the answer has the column, it is in the list. For the
+  same columns in every answer, name them: `SELECT id, phone FROM users`.
 - **`<>` and `NOT` also match rows whose own value is `NULL`.** `tag <> 'a'`,
   `NOT (tag = 'a')`, `tag NOT IN ('a')` and `tag NOT LIKE 'a%'` include the rows without a
   `tag`. Standard SQL leaves them out. To leave them out, add `AND tag IS NOT NULL`. A row

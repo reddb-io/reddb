@@ -672,7 +672,7 @@ pub(crate) fn apply_foreign_table_filters(
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
     query: &reddb_rql::ast::TableQuery,
 ) -> crate::storage::query::unified::UnifiedResult {
-    use crate::storage::query::unified::UnifiedResult;
+    use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 
     let filter = effective_table_filter(query);
@@ -706,10 +706,20 @@ pub(crate) fn apply_foreign_table_filters(
     // Step 3 — columns list. `SELECT *` (no explicit projections) keeps
     // the wrapper's column set; an explicit list trims to those names.
     let columns: Vec<String> = if projections.is_empty() {
-        filtered
-            .first()
-            .map(|r| r.column_names().iter().map(|k| k.to_string()).collect())
-            .unwrap_or_default()
+        // The columns of the first row in its order, then those that only
+        // later rows have.
+        let first = filtered.first().map(|row| row.column_names());
+        let mut columns: Vec<String> = first
+            .iter()
+            .flatten()
+            .map(|name| name.to_string())
+            .collect();
+        for name in UnifiedRecord::names_of_all(&filtered) {
+            if !columns.contains(&name) {
+                columns.push(name);
+            }
+        }
+        columns
     } else {
         projections
             .iter()

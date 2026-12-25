@@ -1,6 +1,6 @@
 //! Canonical query records and results shared by native and browser hosts.
 use reddb_types::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod memory;
@@ -456,6 +456,40 @@ impl UnifiedRecord {
             out.extend(m.keys().cloned());
         }
         out
+    }
+
+    /// Every name that some of the records has, sorted.
+    pub fn names_of_all(records: &[Self]) -> Vec<String> {
+        /// How many lists of names are recognized.
+        const KNOWN_LISTS: usize = 8;
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut known: Vec<&Arc<Vec<Arc<str>>>> = Vec::with_capacity(KNOWN_LISTS);
+        let mut oldest = 0;
+        for record in records {
+            // The records of a scan share a few lists of names, so most of them
+            // need no look at the single names.
+            if let Some(schema) = record.columnar_schema() {
+                if !known.iter().any(|list| Arc::ptr_eq(list, schema)) {
+                    names.extend(schema.iter().map(|name| &**name));
+                    if known.len() < KNOWN_LISTS {
+                        known.push(schema);
+                    } else {
+                        known[oldest] = schema;
+                        oldest = (oldest + 1) % KNOWN_LISTS;
+                    }
+                }
+            }
+            names.extend(
+                record
+                    .overflow()
+                    .iter()
+                    .flat_map(|more| more.keys())
+                    .map(|name| &**name),
+            );
+        }
+        let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+        names.sort();
+        names
     }
 
     /// Borrow the columnar view, if the record carries a non-empty
