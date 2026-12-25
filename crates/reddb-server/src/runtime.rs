@@ -1349,6 +1349,8 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    /// The workers for a runtime without a handle on them (`background_tasks`).
+    own_jobs_tasks: background_tasks::RuntimeBackgroundTasks,
     #[cfg(test)]
     short_ways: impl_fast_path::ShortWays,
     legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,

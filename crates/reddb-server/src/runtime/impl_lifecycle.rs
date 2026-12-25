@@ -554,11 +554,13 @@ impl RedDBRuntime {
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
         let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
             || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
+        let background_tasks =
+            background_tasks::RuntimeBackgroundTasks::new(options.background_work);
+        let own_jobs_tasks = background_tasks.for_own_jobs();
         let runtime = Self {
-            background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::new(
-                options.background_work,
-            ))),
+            background_tasks: Some(Arc::new(background_tasks)),
             inner: Arc::new(RuntimeInner {
+                own_jobs_tasks,
                 #[cfg(test)]
                 short_ways: Default::default(),
                 legacy_uuid_conflicts: Default::default(),

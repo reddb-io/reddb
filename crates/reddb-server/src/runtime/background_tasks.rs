@@ -19,22 +19,47 @@ struct FirstPublicationQueue {
     notify: parking_lot::Condvar,
 }
 
-#[derive(Default)]
+type ShutdownHook = Box<dyn FnOnce() + Send>;
+
 pub(super) struct RuntimeBackgroundTasks {
+    /// Dropping this one ends the workers and waits for them.
+    owns_workers: bool,
     stopped: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
-    workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
-    shutdown_hooks: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    first_publication_queue: parking_lot::Mutex<Option<Arc<FirstPublicationQueue>>>,
+    workers: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+    shutdown_hooks: Arc<parking_lot::Mutex<Vec<ShutdownHook>>>,
+    first_publication_queue: Arc<parking_lot::Mutex<Option<Arc<FirstPublicationQueue>>>>,
+}
+
+thread_local! {
+    static ON_SAVE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl RuntimeBackgroundTasks {
     /// Without `enabled` the handle is stopped from the start, so no worker
     /// ever runs.
     pub(super) fn new(enabled: bool) -> Self {
-        let tasks = Self::default();
-        tasks.stopped.store(!enabled, Ordering::Release);
-        tasks
+        Self {
+            owns_workers: true,
+            stopped: Arc::new(AtomicBool::new(!enabled)),
+            shutdown_notify: Arc::default(),
+            workers: Arc::default(),
+            shutdown_hooks: Arc::default(),
+            first_publication_queue: Arc::default(),
+        }
+    }
+
+    /// The same workers for the server's own jobs. They run on these workers,
+    /// so their runtime has no handle that waits for the workers to end.
+    pub(super) fn for_own_jobs(&self) -> Self {
+        Self {
+            owns_workers: false,
+            stopped: Arc::clone(&self.stopped),
+            shutdown_notify: Arc::clone(&self.shutdown_notify),
+            workers: Arc::clone(&self.workers),
+            shutdown_hooks: Arc::clone(&self.shutdown_hooks),
+            first_publication_queue: Arc::clone(&self.first_publication_queue),
+        }
     }
 
     pub(super) fn is_stopped(&self) -> bool {
@@ -198,7 +223,21 @@ impl RuntimeBackgroundTasks {
 
 impl Drop for RuntimeBackgroundTasks {
     fn drop(&mut self) {
-        self.shutdown();
+        if self.owns_workers {
+            self.shutdown();
+        }
+    }
+}
+
+impl super::RedDBRuntime {
+    /// The workers, if they can take a checkpoint off the thread of a
+    /// statement: not after they stopped, and not from the save thread itself.
+    pub(super) fn save_thread(&self) -> Option<&RuntimeBackgroundTasks> {
+        let tasks = self
+            .background_tasks
+            .as_deref()
+            .unwrap_or(&self.inner.own_jobs_tasks);
+        (!tasks.is_stopped() && !ON_SAVE_THREAD.with(std::cell::Cell::get)).then_some(tasks)
     }
 }
 
@@ -207,6 +246,7 @@ fn run_first_publication_worker(
     queue: Arc<FirstPublicationQueue>,
     stopped: Arc<AtomicBool>,
 ) {
+    ON_SAVE_THREAD.with(|here| here.set(true));
     loop {
         let batch = {
             let mut pending = queue.pending.lock();
@@ -252,6 +292,7 @@ mod tests {
     use super::*;
     use crate::storage::cache::{BlobCachePolicy, BlobCachePut, L1Admission};
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+    use reddb_types::Value;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -352,6 +393,62 @@ mod tests {
         );
         drop(runtime);
         RedDBRuntime::with_options(options).expect("reopen after final checkpoint");
+    }
+
+    /// The runtime of the server's own jobs reaches the save thread too
+    /// (B-1170). That must keep neither the thread nor the files past the end
+    /// of the server, also when it ends in the middle of the save.
+    #[test]
+    fn a_server_ends_during_a_save_that_its_own_job_asked_for() {
+        for graceful in [true, false, true, false] {
+            let directory = tempfile::tempdir().expect("temporary database");
+            let options = RedDBOptions::persistent(directory.path().join("own_job.rdb"))
+                .with_memory_budget(4 * 1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0);
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            runtime
+                .execute_query("CREATE TABLE jobs (id INTEGER PRIMARY KEY, note TEXT)")
+                .expect("table");
+            let job = RedDBRuntime {
+                background_tasks: None,
+                inner: Arc::clone(&runtime.inner),
+            };
+            let store = runtime.db().store();
+            let mut rows = 0i64;
+            while store.first_publication_telemetry().handoff_enqueued == 0 {
+                assert!(rows < 100_000, "no save was asked for");
+                let values = (rows..rows + 500)
+                    .map(|id| format!("({id}, 'row-{id}')"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                job.execute_query(&format!("INSERT INTO jobs (id, note) VALUES {values}"))
+                    .expect("rows");
+                rows += 500;
+            }
+            let left = (Arc::downgrade(&runtime.inner), Arc::downgrade(&store));
+            let threads = Arc::clone(&runtime.inner.own_jobs_tasks.workers);
+            drop((job, store));
+            if graceful {
+                runtime.graceful_shutdown(false).expect("graceful shutdown");
+            }
+            drop(runtime);
+            assert!(threads.lock().is_empty(), "graceful: {graceful}");
+            assert_eq!(left.0.strong_count(), 0, "graceful: {graceful}");
+            assert_eq!(left.1.strong_count(), 0, "graceful: {graceful}");
+
+            let reopened = RedDBRuntime::with_options(options).expect("the files are free");
+            let found = reopened
+                .execute_query("SELECT COUNT(*) AS n FROM jobs WHERE id >= 0")
+                .expect("count")
+                .result;
+            let found = match found.records[0].get("n") {
+                Some(Value::Integer(n)) => *n,
+                Some(Value::UnsignedInteger(n)) => *n as i64,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(found, rows, "graceful: {graceful}");
+        }
     }
 
     #[test]

@@ -940,7 +940,7 @@ impl crate::RedDBRuntime {
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
-            if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
+            if let Some(bg) = self.save_thread() {
                 if let Some(trigger) = outgrowing.take() {
                     if let Some(handoff) = trigger.into_handoff(std::sync::Arc::clone(store)) {
                         match bg.enqueue_first_publication(&self.inner, handoff) {
@@ -962,7 +962,7 @@ impl crate::RedDBRuntime {
         } else if eligible_off_lock_volume
             && outgrowing.as_ref().is_some_and(|t| !t.first_publication)
         {
-            if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
+            if let Some(bg) = self.save_thread() {
                 if let Some(trigger) = outgrowing.take() {
                     if trigger.headroom_critical
                         && store.is_volume_delta_in_flight(&trigger.collection)
@@ -3730,6 +3730,48 @@ mod tests {
             .expect("check deleted id");
         assert!(deleted.result.records.is_empty());
         reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    /// The server's own jobs write too, retention twice a second. The one that
+    /// found a new table due for its first save wrote all of it, with every
+    /// client waiting (B-1170).
+    #[test]
+    fn a_job_of_the_server_leaves_a_first_save_to_the_save_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("own_jobs.rdb"))
+            .with_memory_budget(4 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE jobs (id INTEGER PRIMARY KEY, note TEXT)")
+            .expect("create table");
+        let job = RedDBRuntime {
+            background_tasks: None,
+            inner: std::sync::Arc::clone(&runtime.inner),
+        };
+        for first in (0..40_000).step_by(500) {
+            let rows = (first..first + 500)
+                .map(|id| format!("({id}, 'row-{id}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            job.execute_query(&format!("INSERT INTO jobs (id, note) VALUES {rows}"))
+                .expect("insert");
+        }
+        let store = runtime.db().store();
+        let table = store.get_collection("jobs").expect("jobs");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while store.first_publication_telemetry().installed == 0
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let told = store.first_publication_telemetry();
+        assert!(table.has_backing(), "the table was not saved: {told:?}");
+        assert!(told.handoff_enqueued >= 1, "{told:?}");
+        assert_eq!(told.handoff_inline_fallback, 0, "{told:?}");
+        drop((table, store, job));
+        runtime.graceful_shutdown(true).expect("shutdown");
     }
 
     #[test]
