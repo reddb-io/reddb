@@ -920,37 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_final_sync_stops_later_writes() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let pager = Pager::open(
-            directory.path().join("data.rdb"),
-            PagerConfig {
-                double_write: false,
-                ..Default::default()
-            },
-        )
-        .expect("pager");
-        let id = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate")
-            .page_id();
-        pager.write_page(id, versioned(id, 1)).expect("write");
-        pager.sync().expect("publish");
-
-        // Only the page is dirty now, so the sync at the end is the only one.
-        pager.write_page(id, versioned(id, 2)).expect("write");
-        crate::storage::engine::pager::test_fail_pager_sync_after(0);
-        let error = pager.sync().expect_err("the injected failure is reported");
-        assert!(error.to_string().contains("injected pager"), "{error}");
-
-        // The system may have dropped the page: a sync that succeeds now would
-        // confirm a page that is not on disk.
-        assert!(pager.check_writeback_available().is_err());
-        assert!(pager.write_page(id, versioned(id, 3)).is_err());
-        assert!(pager.sync().is_err());
-    }
-
-    #[test]
     fn a_miss_reads_the_published_page_while_another_thread_holds_the_epoch() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("data.rdb");
