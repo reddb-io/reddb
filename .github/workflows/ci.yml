@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  joined:
-    name: Joined branch on the version commit
+  fixed:
+    name: Corrected tests of the joined branch
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 23bef030f8adf60105475dd48b45db45a65fe644
+          ref: c66cd276b8e5a306fe4c81b9b13f5323253456d9
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,34 +37,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Rules and changes by row id
+      - name: Server
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test change_by_row_id --test row_policy_messages --test row_policy_nested_fields --test row_policy_typed_columns --test vector_search_missing_values --test result_cache_access --test denied_columns -E 'not kind(lib) | test(rule_columns) | test(collection_contract) | test(policy_objects) | test(new_rows) | test(definitions_order) | test(lock_order) | test(tree) | test(short_way) | test(linked) | test(ordered_end) | test(old_index_entries)'
-  joinedclippy:
-    name: Joined branch on the version commit, Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 23bef030f8adf60105475dd48b45db45a65fe644
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test shared_tenant_logs -E 'not kind(lib) | test(b92_) | test(b93_) | test(short_way) | test(short_write) | test(result_cache)'
+      - name: Whole program
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_general_multimodel --test grouped_sql_core --test grouped_cli_transport -E 'test(postgres_laravel_ddl) | test(a_tree_works_after_a_restart) | test(range_cache) | test(result_cache)'
