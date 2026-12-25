@@ -499,6 +499,8 @@ pub struct SegmentScanCursor {
     hash_end: usize,
     deleted_end: usize,
     position: usize,
+    /// Every position from here to `position` was without a row.
+    empty_from: usize,
 }
 
 impl SegmentScanCursor {
@@ -508,6 +510,56 @@ impl SegmentScanCursor {
 
     pub fn finished(&self) -> bool {
         self.remaining() == 0
+    }
+}
+
+/// Chunks of `SCAN_BATCH_SIZE` scan positions that lost all their rows, as a
+/// scan found them: the least `deleted_end` of a cursor that can pass over the
+/// chunk. A table with many updates leaves one position per update, and every
+/// pass of the cleanup read them all again (B-800).
+#[derive(Default)]
+struct EmptyChunks {
+    flat: Vec<usize>,
+    hash: Vec<usize>,
+}
+
+impl EmptyChunks {
+    const NOT_KNOWN: usize = usize::MAX;
+
+    /// The chunks of the part with `position`, and where that part starts.
+    fn part(&self, cursor: &SegmentScanCursor) -> (&Vec<usize>, usize) {
+        if cursor.position < cursor.flat_end {
+            (&self.flat, 0)
+        } else {
+            (&self.hash, cursor.flat_end)
+        }
+    }
+
+    /// Move the cursor over the empty chunk that starts at its position.
+    fn pass_over(&self, cursor: &mut SegmentScanCursor) -> bool {
+        let (chunks, start) = self.part(cursor);
+        let known = chunks
+            .get((cursor.position - start) / SCAN_BATCH_SIZE)
+            .is_some_and(|deleted_end| *deleted_end <= cursor.deleted_end);
+        if known {
+            cursor.position += SCAN_BATCH_SIZE;
+        }
+        known
+    }
+
+    /// The cursor has just read the last position of an empty chunk.
+    fn note(&mut self, cursor: &SegmentScanCursor) {
+        let last = cursor.position - 1;
+        let (chunks, start) = if last < cursor.flat_end {
+            (&mut self.flat, 0)
+        } else {
+            (&mut self.hash, cursor.flat_end)
+        };
+        let chunk = (last - start) / SCAN_BATCH_SIZE;
+        if chunks.len() <= chunk {
+            chunks.resize(chunk + 1, Self::NOT_KNOWN);
+        }
+        chunks[chunk] = chunks[chunk].min(cursor.deleted_end);
     }
 }
 
@@ -626,6 +678,7 @@ pub struct GrowingSegment {
     // Ordinals never change or disappear during the segment lifetime. Cursors
     // skip old tombstones but keep IDs relocated after their capture boundary.
     deleted: HashMap<EntityId, usize>,
+    empty_chunks: parking_lot::RwLock<EmptyChunks>,
     /// Metadata storage (type-aware)
     metadata: MetadataStorage,
 
@@ -783,12 +836,14 @@ impl GrowingSegment {
             hash_end: self.hash_scan_ids.len(),
             deleted_end: self.deleted.len(),
             position: 0,
+            empty_from: 0,
         }
     }
 
     /// Append-only slots survive insertions, deletions and sealing. The caller
     /// owns the segment read guard and must not re-enter storage in `visit`.
     /// IDs must be hydrated through the manager: retired sources can be stale.
+    /// A chunk that a scan found empty costs as much as one position.
     pub fn scan_batch(
         &self,
         cursor: &mut SegmentScanCursor,
@@ -801,6 +856,17 @@ impl GrowingSegment {
             }
             if !before_work() {
                 return false;
+            }
+            let start = if cursor.position < cursor.flat_end {
+                0
+            } else {
+                cursor.flat_end
+            };
+            if (cursor.position - start).is_multiple_of(SCAN_BATCH_SIZE) {
+                if self.empty_chunks.read().pass_over(cursor) {
+                    continue;
+                }
+                cursor.empty_from = cursor.position;
             }
             let id = if cursor.position < cursor.flat_end {
                 self.flat_entities[cursor.position].id
@@ -815,7 +881,10 @@ impl GrowingSegment {
                 None => self.get(id).is_some(),
             };
             if eligible {
+                cursor.empty_from = cursor.position;
                 visit(id);
+            } else if cursor.position - cursor.empty_from == SCAN_BATCH_SIZE {
+                self.empty_chunks.write().note(cursor);
             }
         }
         true
@@ -981,6 +1050,7 @@ impl GrowingSegment {
             flat_tail_run_idx: None,
             use_flat: false,
             deleted: HashMap::new(),
+            empty_chunks: parking_lot::RwLock::default(),
             metadata: MetadataStorage::new(),
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
             unique_key_lookup_bytes: AtomicU64::new(0),
@@ -3376,6 +3446,7 @@ impl GrowingSegment {
                 }
             }
             self.deleted = HashMap::new();
+            *self.empty_chunks.get_mut() = EmptyChunks::default();
             self.hash_scan_ids = Vec::new();
             self.flat_entities = Vec::new();
             self.flat_headers = Vec::new();
@@ -3621,6 +3692,7 @@ impl UnifiedSegment for GrowingSegment {
                 return Err(SegmentError::AlreadyExists(id));
             }
             self.deleted.remove(&id);
+            *self.empty_chunks.get_mut() = EmptyChunks::default();
             self.invalidate_unique_key_lookup();
             self.mark_checkpoint_entity_dirty(id);
             entity.sequence_id = self.next_sequence();
@@ -3640,6 +3712,7 @@ impl UnifiedSegment for GrowingSegment {
 
         if was_deleted {
             self.deleted.remove(&id);
+            *self.empty_chunks.get_mut() = EmptyChunks::default();
             self.invalidate_unique_key_lookup();
             self.mark_checkpoint_entity_dirty(id);
         }
@@ -5052,6 +5125,65 @@ mod tests {
             flat.insert(keyed_row(51, "dup", 2, 0)),
             Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(51)
         ));
+    }
+
+    /// Every pass read each position without a row again (B-800).
+    #[test]
+    fn a_scan_passes_over_the_chunks_that_lost_their_rows() {
+        let row = |id: u64| keyed_row(id, "k", 1, 0);
+        let scan = |segment: &GrowingSegment, cursor: &mut SegmentScanCursor| {
+            let (mut ids, mut work) = (Vec::new(), 0);
+            while !cursor.finished() {
+                // The cleanup reads a few positions at a time.
+                let mut left = 7;
+                segment.scan_batch(
+                    cursor,
+                    &mut || {
+                        left -= 1;
+                        left >= 0
+                    },
+                    &mut |id| ids.push(id.raw()),
+                );
+                work += 7 - left.max(0);
+            }
+            (ids, work as usize)
+        };
+        const ROWS: u64 = 10 * SCAN_BATCH_SIZE as u64 + 10;
+        for flat in [true, false] {
+            let mut segment = GrowingSegment::new(1, "events");
+            if flat {
+                segment.bulk_insert((1..=ROWS).map(row).collect()).unwrap();
+            }
+            // These go to the other kind of positions.
+            for id in (0..ROWS).map(|id| 100_000 + 2 * id) {
+                segment.insert(row(id)).unwrap();
+            }
+            let every_row = segment.live_entity_ids().len();
+            let mut before = segment.scan_cursor();
+            let kept = [100_000, 100_000 + 5 * SCAN_BATCH_SIZE as u64];
+            let gone: Vec<_> = segment
+                .live_entity_ids()
+                .into_iter()
+                .filter(|id| !kept.contains(&id.raw()))
+                .collect();
+            segment.delete_batch(&gone).unwrap();
+
+            let (ids, first) = scan(&segment, &mut segment.scan_cursor());
+            assert_eq!((ids.as_slice(), first), (&kept[..], every_row));
+            let (ids, again) = scan(&segment, &mut segment.scan_cursor());
+            assert_eq!(ids, kept);
+            let parts = 1 + usize::from(flat);
+            // Both rows and the end of each part are in chunks that are read.
+            assert_eq!(again, parts * (10 + 10) - 2 + 2 * SCAN_BATCH_SIZE);
+
+            // A row can have moved elsewhere after this cursor was opened.
+            assert_eq!(scan(&segment, &mut before).0.len(), every_row);
+
+            let back = gone[SCAN_BATCH_SIZE + 3];
+            segment.insert(row(back.raw())).unwrap();
+            let (ids, _) = scan(&segment, &mut segment.scan_cursor());
+            assert!(ids.contains(&back.raw()), "flat: {flat}");
+        }
     }
 
     #[test]
