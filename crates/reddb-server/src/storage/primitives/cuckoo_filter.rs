@@ -36,7 +36,8 @@ impl CuckooFilter {
         }
     }
 
-    /// Insert an element. Returns true if inserted, false if the filter is full.
+    /// Insert an element. Returns true if inserted, false if the filter is
+    /// full. A full filter is left as it was.
     pub fn insert(&mut self, key: &[u8]) -> bool {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
@@ -60,11 +61,13 @@ impl CuckooFilter {
             i2
         };
         let mut evicted_fp = fp;
+        let mut moves = Vec::new();
 
         for _ in 0..MAX_KICKS {
             // Pick a random slot to evict
             let slot = (evicted_fp as usize) % BUCKET_SIZE;
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
+            moves.push((idx, slot));
 
             // Find alternate bucket for evicted fingerprint
             idx = self.index2(idx, evicted_fp);
@@ -75,7 +78,11 @@ impl CuckooFilter {
             }
         }
 
-        false // Filter is too full
+        // Too full. Without this, an element added earlier would be missing.
+        for (idx, slot) in moves.into_iter().rev() {
+            std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
+        }
+        false
     }
 
     /// Check if an element might exist in the filter
@@ -311,6 +318,27 @@ mod tests {
             }
         }
         assert!(found >= inserted, "found={found}, inserted={inserted}");
+    }
+
+    #[test]
+    fn a_full_filter_keeps_what_it_has() {
+        let mut filter = CuckooFilter::new(64);
+        let mut added = Vec::new();
+        let mut refused = 0;
+        for number in 0..400 {
+            let element = format!("element {number}");
+            let before = filter.as_bytes();
+            if filter.insert(element.as_bytes()) {
+                added.push(element);
+            } else {
+                refused += 1;
+                assert_eq!(filter.as_bytes(), before, "{element}");
+            }
+        }
+        assert!(refused > 0);
+        for element in &added {
+            assert!(filter.contains(element.as_bytes()), "{element}");
+        }
     }
 
     #[test]

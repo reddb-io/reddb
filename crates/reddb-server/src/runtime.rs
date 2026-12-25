@@ -2244,7 +2244,7 @@ mod impl_native;
 mod impl_physical;
 mod impl_primary_replica_file;
 mod impl_probabilistic;
-pub(crate) use impl_probabilistic::SKETCHES_STATE_COLLECTION;
+pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTION};
 pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;

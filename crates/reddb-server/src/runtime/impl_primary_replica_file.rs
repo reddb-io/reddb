@@ -822,6 +822,7 @@ impl RedDBRuntime {
                     change.operation,
                 );
             }
+            self.drop_own_sketch_rows(&changes);
         } else {
             for change in &changes {
                 applier
@@ -841,6 +842,7 @@ impl RedDBRuntime {
                     &change.entity_kind,
                     change.operation,
                 );
+                self.drop_own_sketch_rows(std::slice::from_ref(change));
             }
             let cursor =
                 Self::replica_cursor_config(last_lsn, replayed_wal, primary_lsn, oldest_opt)?;
