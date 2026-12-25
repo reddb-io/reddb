@@ -1706,7 +1706,15 @@ fn read_leaf_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], &[u
     Ok((key, value))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Leaves whose entries this thread took apart one by one.
+    static LEAVES_TAKEN_APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_leaf_entries(page: &Page) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    #[cfg(test)]
+    LEAVES_TAKEN_APART.with(|count| count.set(count.get() + 1));
     let cell_count = page.cell_count() as usize;
     let mut entries = Vec::with_capacity(cell_count);
     for i in 0..cell_count {
@@ -1741,6 +1749,15 @@ fn append_leaf_cell<'a>(
     cache: Option<&mut std::collections::HashMap<&'a [u8], u16>>,
 ) -> BTreeResult<usize> {
     let packed = reference_dictionary::pack(page, value, cache)?;
+    append_packed_cell(page, key, packed, slot_end)
+}
+
+fn append_packed_cell(
+    page: &mut Page,
+    key: &[u8],
+    packed: reference_dictionary::Cell<'_>,
+    slot_end: usize,
+) -> BTreeResult<usize> {
     let size = 4 + key.len() + packed.len();
     let start = leaf_cells_start(page);
     if slot_end + size > start {
@@ -1763,6 +1780,25 @@ fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
     leaf_free_bytes(page) >= needed
 }
 
+/// Move a leaf's entries together, so that the bytes of removed ones are free
+/// again. Entries keep their form and are copied once, from page to page: a
+/// checkpoint does this for nearly every change to a leaf that is almost full.
+fn compact_leaf(page: &mut Page) -> BTreeResult<()> {
+    let old = page.clone();
+    let count = old.cell_count() as usize;
+    clear_leaf_cells(page);
+    let mut moved = Vec::new();
+    for index in 0..count {
+        let (key, value) = read_leaf_cell_borrowed(&old, index)?;
+        let packed = reference_dictionary::carry(page, &old, value, &mut moved)?;
+        let at = append_packed_cell(page, key, packed, leaf_slot_offset_for(index + 1))?;
+        leaf_write_slot(page, index, at as u16)?;
+    }
+    page.set_cell_count(count as u16);
+    page.set_free_start(leaf_slot_offset_for(count) as u16);
+    Ok(())
+}
+
 /// Insert into the leaf unless its entries leave no room. Removed and grown
 /// entries leave dead bytes between the others: collect those before the leaf
 /// has to split, or a leaf that only replaces entries splits again and again.
@@ -1774,6 +1810,12 @@ fn place_in_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<bool>
         if leaf_used_bytes(page)? + needed > capacity {
             return Ok(false);
         }
+        compact_leaf(page)?;
+        if can_insert_leaf(page, key, value) {
+            insert_into_leaf(page, key, value)?;
+            return Ok(true);
+        }
+        // Values older than the leaf's vocabulary may still shrink.
         let mut entries = read_leaf_entries(page)?;
         let position = entries.partition_point(|(existing, _)| existing.as_slice() < key);
         entries.insert(position, (key.to_vec(), value.to_vec()));
