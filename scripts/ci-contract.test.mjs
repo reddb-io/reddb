@@ -11,6 +11,7 @@ const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8").replace(
 
 const MANIFEST = ".github/required-status-checks.json";
 const CI = ".github/workflows/ci.yml";
+const TESTS = ".github/workflows/tests.yml";
 
 // Job-level `name:` lines are indented exactly four spaces (jobs: 0, job-key: 2,
 // name: 4). Step names sit deeper (>=6) and the workflow name at 0, so this
@@ -80,6 +81,31 @@ test("core CI runs nightly or on request, never on the PR or release path", () =
   }
 });
 
+test("a pull request runs the tests of the night and has one check for them", () => {
+  const jobs = jobBlocks(read(".github/workflows/quick-checks.yml"));
+  assert.match(jobs.get("test-suite"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
+  const check = jobs.get("tests");
+  // A draft reports another name. Its check would count as passed for the same
+  // commit once the draft is ready, before the tests have run.
+  assert.match(check, /pull_request\.draft && 'Tests \(when ready\)'\n/);
+  // Neither may a manual run without the tests count for a pull request.
+  assert.match(check, /!inputs\.tests && github\.ref_name != 'changeset-release\/main' && 'Tests \(not run\)'\n {6}\|\| 'Tests' \}\}$/m);
+  assert.match(check, /^ {4}if: always\(\)$/m);
+  assert.match(check, /needs\.quick-checks\.outputs\.tests/);
+});
+
+test("the nightly report waits for every job of the night", () => {
+  const jobs = jobBlocks(read(CI));
+  const waits = jobs.get("nightly-report").match(/^    needs: \[(.+)\]$/m)[1].split(", ");
+  for (const [id, block] of jobs) {
+    const condition = block.match(/^    if: (.+)$/m)?.[1] ?? "";
+    const other = id === "nightly-report" || id === "server-libc"
+      || /inputs\.component == '(browser|drivers|images)'/.test(condition)
+      || (condition.includes("full_ci") && !condition.includes("'schedule'"));
+    assert.equal(waits.includes(id), !other, id);
+  }
+});
+
 test("platform selection precedes the suite", () => {
   const ci = read(CI);
   const jobs = jobBlocks(ci);
@@ -106,6 +132,9 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
     assert.ok(jobs.get(id).includes(condition), id);
     jobs.delete(id);
   }
+  // It has to speak up when the gate itself is red.
+  assert.match(jobs.get("nightly-report"), /^    if: \$\{\{ always\(\) && github\.event_name == 'schedule' \}\}$/m);
+  jobs.delete("nightly-report");
   jobs.delete("gate");
   jobs.delete("platforms");
   // Nano can run independently of the full suite via the nano_only input.
@@ -120,12 +149,13 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
 
 test("Test Suite shards on free runners and reports one failure-propagating required context", () => {
   const jobs = jobBlocks(read(CI));
-  const shards = jobs.get("test-shards");
+  const shards = jobBlocks(read(TESTS)).get("shards");
   const aggregate = jobs.get("tests");
 
-  assert.ok(shards, "ci.yml must define the test-shards matrix job");
+  assert.match(jobs.get("test-shards"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
+  assert.ok(shards, "tests.yml must define the matrix job");
   assert.ok(shards.includes(
-    "name: Test Suite ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}",
+    "name: ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}",
   ));
   assert.match(shards, /^ {4}runs-on: ubuntu-24\.04$/m,
     "test shards must use free GitHub-hosted public runners");
@@ -176,13 +206,14 @@ test("Bun lanes install the linked workspace client before running tests", () =>
 
 test("a failed test does not hide the checks after it", () => {
   const jobs = jobBlocks(read(CI));
-  const steps = (id) => jobs.get(id).split(/^ {6}- /m).slice(1);
+  const stepsOf = (block) => block.split(/^ {6}- /m).slice(1);
+  const steps = (id) => stepsOf(jobs.get(id));
   const always = (step) => /^ {8}if: \$\{\{ !cancelled\(\)/m.test(step);
 
-  const shards = steps("test-shards");
+  const shards = stepsOf(jobBlocks(read(TESTS)).get("shards"));
   for (const name of ["Qualify bounded MCU flash profiles", "Doctests", "Run persistent multimodel layer"]) {
     const step = shards.find((text) => text.startsWith("name: " + name));
-    assert.ok(step, `test-shards lost the step ${name}`);
+    assert.ok(step, `the test shards lost the step ${name}`);
     assert.ok(always(step), `${name} is skipped when a test before it fails`);
   }
 
