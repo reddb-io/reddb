@@ -271,7 +271,7 @@ mod tests {
                     "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"
                 ))
                 .expect("table");
-            let rows: Vec<String> = (0..3_000).map(|id| format!("({id}, 0)")).collect();
+            let rows: Vec<String> = (0..3_000).map(|id| format!("({id}, 7)")).collect();
             runtime
                 .execute_query(&format!(
                     "INSERT INTO {table} (id, n) VALUES {}",
@@ -341,7 +341,7 @@ mod tests {
         .expect("the saved file opens");
         assert_eq!(
             (total(&runtime, "a"), total(&runtime, "b")),
-            ("900".into(), "900".into())
+            ("15600".into(), "15600".into())
         );
     }
 
@@ -354,12 +354,22 @@ mod tests {
         let runtime = two_saved_tables(directory.path());
         set_current_connection_id(71);
         runtime.execute_query("BEGIN").expect("older transaction");
-        assert_eq!(total(&runtime, "a"), "0");
-        assert_eq!(total(&runtime, "b"), "0");
+        assert_eq!(total(&runtime, "a"), "21000");
+        assert_eq!(total(&runtime, "b"), "21000");
 
         set_current_connection_id(72);
         change_both(&runtime, 1);
-        assert_eq!(total(&runtime, "b"), "900");
+        assert_eq!(total(&runtime, "b"), "15600");
+
+        // First with no read at the same time: a scan in progress keeps every
+        // version by itself.
+        save_for_a(&runtime);
+        assert_eq!(versions(&runtime, "a"), 3_900);
+        assert_eq!(versions(&runtime, "b"), 3_900);
+        set_current_connection_id(71);
+        assert_eq!(total(&runtime, "a"), "21000");
+        assert_eq!(total(&runtime, "b"), "21000");
+        set_current_connection_id(72);
 
         let done = AtomicBool::new(false);
         let (began, reads) = mpsc::channel();
@@ -369,8 +379,8 @@ mod tests {
                 set_current_connection_id(71);
                 let mut count = 0;
                 while !done.load(Ordering::Acquire) || count == 0 {
-                    assert_eq!(total(runtime, "a"), "0");
-                    assert_eq!(total(runtime, "b"), "0");
+                    assert_eq!(total(runtime, "a"), "21000");
+                    assert_eq!(total(runtime, "b"), "21000");
                     count += 1;
                     let _ = began.send(());
                 }
@@ -385,22 +395,22 @@ mod tests {
             done.store(true, Ordering::Release);
             assert!(reader.join().expect("reader") > 0);
         });
-        assert_eq!(total(&runtime, "a"), "3600");
-        assert_eq!(total(&runtime, "b"), "3600");
+        assert_eq!(total(&runtime, "a"), "18300");
+        assert_eq!(total(&runtime, "b"), "18300");
         // The versions of the older transaction are there, whatever was removed.
         assert!(versions(&runtime, "b") >= 3_900);
 
         set_current_connection_id(71);
-        assert_eq!(total(&runtime, "a"), "0");
-        assert_eq!(total(&runtime, "b"), "0");
+        assert_eq!(total(&runtime, "a"), "21000");
+        assert_eq!(total(&runtime, "b"), "21000");
         runtime.execute_query("COMMIT").expect("end");
-        assert_eq!(total(&runtime, "b"), "3600");
+        assert_eq!(total(&runtime, "b"), "18300");
 
         set_current_connection_id(72);
         change_both(&runtime, 5);
         save_for_a(&runtime);
-        assert_eq!(total(&runtime, "a"), "4500");
-        assert_eq!(total(&runtime, "b"), "4500");
+        assert_eq!(total(&runtime, "a"), "19200");
+        assert_eq!(total(&runtime, "b"), "19200");
     }
 
     #[test]
