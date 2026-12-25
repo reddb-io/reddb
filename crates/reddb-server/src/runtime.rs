@@ -1412,19 +1412,7 @@ struct RuntimeInner {
     // Serializes L2 promotion with result publication and invalidation,
     // without blocking readers of the in-memory result.
     result_blob_promotion: parking_lot::Mutex<()>,
-    result_blob_entries: parking_lot::RwLock<(
-        HashMap<String, RuntimeResultCacheEntry>,
-        std::collections::VecDeque<String>,
-        // L2 may contain entries whose dependencies are not in the map.
-        bool,
-        // Detect writes or invalidations while decoding an L2 hit.
-        u64,
-        // Results kept in memory while their tables are changing.
-        HashSet<String>,
-        Option<std::time::Instant>,
-        // Last data epoch whose table invalidation has been processed.
-        u64,
-    )>,
+    result_blob_entries: parking_lot::RwLock<kept_answers::KeptAnswers>,
     ask_threads: ask_threads::AskThreads,
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
@@ -2240,6 +2228,7 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+mod kept_answers;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;

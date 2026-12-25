@@ -1011,7 +1011,7 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
 
         // The quiet period begins at insertion. Advance just this fixture's
         // deadline and drive one promotion per entry without a wall-clock race.
-        runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+        runtime.inner.result_blob_entries.write().quiet_until = Some(std::time::Instant::now());
         runtime.promote_volatile_result_cache_entry();
         runtime.promote_volatile_result_cache_entry();
         // Keep the literal in volatile L1 and evict the second query only from
@@ -1019,23 +1019,19 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
         {
             let mut cache = runtime.inner.result_blob_entries.write();
             let literal_key = cache
-                .0
                 .iter()
                 .find_map(|(key, entry)| (entry.result.query == LITERAL_QUERY).then(|| key.clone()))
                 .expect("volatile L1 fixture entry");
             let l2_key = cache
-                .0
                 .iter()
                 .find_map(|(key, entry)| (entry.result.query == L2_QUERY).then(|| key.clone()))
                 .expect("durable L2 fixture entry");
             assert!(
-                !cache.4.contains(&l2_key),
+                !cache.is_waiting(&l2_key),
                 "L2 fixture must be durably published"
             );
-            cache.4.insert(literal_key);
-            assert!(cache.0.remove(&l2_key).is_some());
-            cache.1.retain(|key| key != &l2_key);
-            cache.4.remove(&l2_key);
+            cache.wait_again(&literal_key);
+            assert!(cache.remove(&l2_key));
         }
 
         // Model the exact gate-close -> invalidation window. Neither L1 nor a

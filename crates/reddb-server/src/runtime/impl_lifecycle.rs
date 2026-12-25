@@ -639,15 +639,12 @@ impl RedDBRuntime {
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),
-                result_blob_entries: parking_lot::RwLock::new((
-                    HashMap::new(),
-                    std::collections::VecDeque::new(),
-                    has_persisted_result_cache,
-                    0,
-                    HashSet::new(),
-                    None,
-                    db.store().result_cache_epoch().unwrap_or(0),
-                )),
+                result_blob_entries: parking_lot::RwLock::new(
+                    super::kept_answers::KeptAnswers::new(
+                        has_persisted_result_cache,
+                        db.store().result_cache_epoch().unwrap_or(0),
+                    ),
+                ),
                 ask_threads: Default::default(),
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),

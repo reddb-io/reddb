@@ -257,10 +257,10 @@ fn flush_result_cache(runtime: &RedDBRuntime) {
     for _ in 0..2_000 {
         {
             let mut cache = runtime.inner.result_blob_entries.write();
-            if cache.4.is_empty() {
+            if cache.waiting().next().is_none() {
                 return;
             }
-            cache.5 = Some(std::time::Instant::now());
+            cache.quiet_until = Some(std::time::Instant::now());
         }
         // It writes nothing while a background write runs.
         runtime.promote_volatile_result_cache_entry();

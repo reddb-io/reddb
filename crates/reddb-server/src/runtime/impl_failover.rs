@@ -830,13 +830,7 @@ impl RedDBRuntime {
         self.inner.fast_param_update_cache.write().clear();
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
-            blob_entries.0.clear();
-            blob_entries.1.clear();
-            blob_entries.2 = false;
-            blob_entries.3 = blob_entries.3.wrapping_add(1);
-            blob_entries.4.clear();
-            blob_entries.5 = None;
-            blob_entries.6 = 0;
+            *blob_entries = super::kept_answers::KeptAnswers::new(false, 0);
             self.inner
                 .result_cache_revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

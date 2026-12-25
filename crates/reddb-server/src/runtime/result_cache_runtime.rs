@@ -1,5 +1,4 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 
 thread_local! {
     static DEFERRED_CACHE_INVALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -20,24 +19,6 @@ const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
 const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0004";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const FIRST_READ_L2_BYTES_MAX: usize = 64 * 1024;
-
-fn trim_result_cache(
-    map: &mut HashMap<String, RuntimeResultCacheEntry>,
-    order: &mut VecDeque<String>,
-    max_entries: usize,
-) -> u64 {
-    let mut evicted = 0u64;
-    while map.len() > max_entries {
-        if let Some(oldest) = order.pop_front() {
-            if map.remove(&oldest).is_some() {
-                evicted += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    evicted
-}
 
 fn result_cache_fingerprint(result: &RuntimeQueryResult) -> String {
     format!(
@@ -420,12 +401,8 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut entries = self.inner.result_blob_entries.write();
-        entries.0.clear();
-        entries.1.clear();
-        entries.2 = true;
-        entries.3 = entries.3.wrapping_add(1);
-        entries.4.clear();
-        entries.5 = None;
+        entries.clear();
+        entries.untracked = true;
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -539,13 +516,13 @@ impl RedDBRuntime {
             .result_cache_revision
             .load(std::sync::atomic::Ordering::SeqCst);
         let cache = self.inner.result_blob_entries.read();
-        if cache.6 != 0 || !cache.0.is_empty() || epoch.unwrap_or(0) == 0 {
+        if cache.handled_epoch() != 0 || !cache.is_empty() || epoch.unwrap_or(0) == 0 {
             return (epoch, rev);
         }
         drop(cache);
         let mut cache = self.inner.result_blob_entries.write();
-        if cache.6 == 0 && cache.0.is_empty() {
-            cache.6 = epoch.unwrap_or(0);
+        if cache.handled_epoch() == 0 && cache.is_empty() {
+            cache.start_at(epoch.unwrap_or(0));
         }
         (
             epoch,
@@ -613,7 +590,8 @@ impl RedDBRuntime {
             .any(|scope| db.collection_has_timed_visibility(scope))
     }
 
-    fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
+    /// `epoch` is the last one for which the answer is known to be right.
+    fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry, epoch: u64) -> bool {
         let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
@@ -636,12 +614,12 @@ impl RedDBRuntime {
                 .iter()
                 .any(|scope| store.get_collection(scope).is_none())
         {
-            return store.result_cache_epoch() == Some(entry.data_epoch);
+            return store.result_cache_epoch() == Some(epoch);
         }
         if let Some(range) = entry.range.as_ref() {
-            store.result_cache_range_unchanged_since(entry.data_epoch, &entry.scopes, Some(range))
+            store.result_cache_range_unchanged_since(epoch, &entry.scopes, Some(range))
         } else {
-            store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+            store.result_cache_unchanged_since(epoch, &entry.scopes)
         }
     }
 
@@ -670,7 +648,7 @@ impl RedDBRuntime {
                 .inner
                 .result_cache_revision
                 .load(std::sync::atomic::Ordering::SeqCst);
-            (rev, cache.4.contains(key))
+            (rev, cache.is_waiting(key))
         };
         if volatile {
             let ttl = self.result_cache_ttl_secs();
@@ -683,8 +661,8 @@ impl RedDBRuntime {
             {
                 return None;
             }
-            let entry = cache.0.get(key)?;
-            return (self.result_cache_entry_reusable(entry)
+            let entry = cache.get(key)?;
+            return (self.result_cache_entry_reusable(entry, cache.epoch_of(entry))
                 && entry.cached_at.elapsed().as_secs() < ttl)
                 .then(|| {
                     entry.l2_ready.get_or_init(|| ());
@@ -706,9 +684,9 @@ impl RedDBRuntime {
             {
                 return None;
             }
-            if let Some(entry) = cache.0.get(key) {
+            if let Some(entry) = cache.get(key) {
                 return self
-                    .result_cache_entry_reusable(entry)
+                    .result_cache_entry_reusable(entry, cache.epoch_of(entry))
                     .then(|| entry.result.clone());
             }
         }
@@ -730,7 +708,7 @@ impl RedDBRuntime {
         // The lifecycle gate may close while the durable cache read is in
         // flight.  Re-check the decoded dependencies before publishing the
         // entry into L1 or returning its result.
-        if !self.result_cache_entry_reusable(&new_entry) {
+        if !self.result_cache_entry_reusable(&new_entry, data_epoch) {
             return None;
         }
         let capacity = self.result_cache_capacity();
@@ -746,26 +724,7 @@ impl RedDBRuntime {
         {
             return None;
         }
-        if cache.0.is_empty() {
-            cache.6 = data_epoch;
-        }
-        let (ref mut map, ref mut order, ref mut untracked, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
-        match map.entry(key.to_string()) {
-            Entry::Occupied(mut slot) => {
-                slot.insert(new_entry);
-            }
-            Entry::Vacant(slot) => {
-                order.push_back(slot.key().clone());
-                slot.insert(new_entry);
-            }
-        }
-        let evicted = trim_result_cache(map, order, capacity);
-        *untracked |= evicted > 0;
-        if evicted > 0 {
-            let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
-            volatile_keys.retain(|key| map.contains_key(key));
-        }
+        let evicted = cache.put(key, new_entry, true, capacity);
         self.inner
             .result_cache_populated
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -792,16 +751,20 @@ impl RedDBRuntime {
         let candidate = {
             let cache = self.inner.result_blob_entries.read();
             if cache
-                .5
+                .quiet_until
                 .is_none_or(|until| std::time::Instant::now() < until)
             {
                 return;
             }
-            cache.4.iter().find_map(|key| {
-                let entry = cache.0.get(key)?;
+            cache.waiting().find_map(|(key, entry)| {
                 entry.l2_ready.get()?;
-                (entry.data_epoch == epoch && entry.cached_at.elapsed().as_secs() < ttl)
-                    .then(|| (key.clone(), entry.clone()))
+                (cache.epoch_of(entry) == epoch && entry.cached_at.elapsed().as_secs() < ttl).then(
+                    || {
+                        let mut entry = entry.clone();
+                        entry.data_epoch = epoch;
+                        (key.clone(), entry)
+                    },
+                )
             })
         };
         let Some((key, entry)) = candidate else {
@@ -829,21 +792,20 @@ impl RedDBRuntime {
             .put(RESULT_CACHE_BLOB_NAMESPACE, &key, put);
         let mut cache = self.inner.result_blob_entries.write();
         if result.is_ok()
-            && cache.4.contains(&key)
+            && cache.is_waiting(&key)
             && cache
-                .0
                 .get(&key)
                 .is_some_and(|current| current.cached_at == entry.cached_at)
         {
-            cache.4.remove(&key);
+            cache.note_stored(&key);
         } else {
             // A failed or evicted publication may still have left L2 state.
-            cache.2 = true;
+            cache.untracked = true;
             if result.is_err() {
-                cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+                cache.quiet_until =
+                    Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
         }
-        cache.3 = cache.3.wrapping_add(1);
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -927,42 +889,21 @@ impl RedDBRuntime {
         {
             return;
         }
-        if cache.0.is_empty() {
-            cache.6 = entry.data_epoch;
-        }
         // The statement keeps its result in memory only. Writing it to the
         // durable tier is a WAL append that waits for an fsync under the
         // publication fence, which a read must not pay for; the sweeper
         // promotes eligible entries once writes have been quiet.
-        if cache.5.is_none() {
-            cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+        if cache.quiet_until.is_none() {
+            cache.quiet_until = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
         }
-        cache.4.insert(key.to_string());
         let capacity = self.result_cache_capacity();
-        let (ref mut map, ref mut order, ref mut untracked, ref mut cache_rev, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
-        match map.entry(key.to_string()) {
-            Entry::Occupied(mut slot) => {
-                slot.insert(entry);
-            }
-            Entry::Vacant(slot) => {
-                order.push_back(slot.key().clone());
-                slot.insert(entry);
-            }
-        }
-        let evicted = trim_result_cache(map, order, capacity);
-        *untracked |= evicted > 0;
-        *cache_rev = cache_rev.wrapping_add(1);
+        let evicted = cache.put(key, entry, false, capacity);
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner
             .result_cache_populated
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        if evicted > 0 {
-            let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
-            volatile_keys.retain(|key| map.contains_key(key));
-        }
         drop(cache);
         self.record_result_cache_evictions(evicted);
     }
@@ -1012,15 +953,11 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
         let mut blob_entries = self.inner.result_blob_entries.write();
-        blob_entries.0.clear();
-        blob_entries.1.clear();
-        blob_entries.4.clear();
-        blob_entries.5 = None;
+        blob_entries.clear();
         if let Some(epoch) = self.inner.db.snapshot().store().result_cache_epoch() {
-            blob_entries.6 = epoch;
+            blob_entries.start_at(epoch);
         }
-        blob_entries.2 = self.invalidate_blob_result_namespace();
-        blob_entries.3 = blob_entries.3.wrapping_add(1);
+        blob_entries.untracked = self.invalidate_blob_result_namespace();
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1038,8 +975,8 @@ impl RedDBRuntime {
                 .result_blob_cache
                 .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
         }
-        if blob_entries.0.is_empty()
-            && !blob_entries.2
+        if blob_entries.is_empty()
+            && !blob_entries.untracked
             && self.inner.ask_answer_cache_entries.read().0.is_empty()
             && !self
                 .inner
@@ -1089,80 +1026,47 @@ impl RedDBRuntime {
         let _promotion = self.inner.result_blob_promotion.lock();
         let cache_now_empty = {
             let mut blob_entries = self.inner.result_blob_entries.write();
-            let previous_epoch = blob_entries.6;
-            let mut retained_ranges = std::collections::HashSet::new();
-            if let Some(epoch) = store.result_cache_epoch() {
+            let mut retained_ranges = HashSet::new();
+            let epoch = store.result_cache_epoch();
+            if let Some(epoch) = epoch {
                 if native_row_update {
-                    for (key, entry) in blob_entries.0.iter_mut() {
-                        if entry.range.as_ref().is_some_and(|range| {
-                            range.table == table
-                                && store.result_cache_range_unchanged_since(
-                                    entry.data_epoch,
-                                    &entry.scopes,
-                                    Some(range),
-                                )
-                        }) {
-                            entry.data_epoch = epoch;
-                            retained_ranges.insert(key.clone());
+                    for (key, known) in blob_entries.ranges_of(table) {
+                        let unchanged = blob_entries.get(&key).is_some_and(|entry| {
+                            store.result_cache_range_unchanged_since(
+                                known,
+                                &entry.scopes,
+                                entry.range.as_ref(),
+                            )
+                        });
+                        if unchanged {
+                            retained_ranges.insert(key);
                         }
                     }
                 }
-                if previous_epoch.checked_add(1) == Some(epoch) {
-                    for entry in blob_entries.0.values_mut() {
-                        if entry.data_epoch == previous_epoch
-                            && !entry.scopes.contains(table)
-                            && !entry.scopes.contains(ANY_COLLECTION)
-                        {
-                            entry.data_epoch = epoch;
-                        }
-                    }
-                } else if previous_epoch != epoch && !blob_entries.0.is_empty() {
+                if !blob_entries.handle_epoch(epoch) && !blob_entries.is_empty() {
                     // Multiple or out-of-order writes leave dependencies
                     // uncertain. Recompute without synchronous publication.
-                    blob_entries.5 =
+                    blob_entries.quiet_until =
                         Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
                 }
-                blob_entries.6 = epoch;
             }
             // A query that started before any write must not publish after it.
-            blob_entries.3 = blob_entries.3.wrapping_add(1);
             self.inner
                 .result_cache_revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
-                entry.scopes.contains(table) && !retained_ranges.contains(key)
-            };
-            let has_match = blob_entries
-                .0
-                .iter()
-                .any(|(key, entry)| invalidated(key, entry));
-            let has_durable_match = blob_entries
-                .0
-                .iter()
-                .any(|(key, entry)| !blob_entries.4.contains(key) && invalidated(key, entry));
-            let invalidate_namespace = blob_entries.2 || has_durable_match;
-            if invalidate_namespace {
-                blob_entries
-                    .0
-                    .retain(|key, _| retained_ranges.contains(key));
-                blob_entries.2 = self.invalidate_blob_result_namespace();
-            } else if has_match {
-                blob_entries.0.retain(|key, entry| !invalidated(key, entry));
-            }
-            let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
-                *blob_entries;
-            if invalidate_namespace || has_match {
-                order.retain(|key| map.contains_key(key));
-                volatile_keys.retain(|key| map.contains_key(key));
-                *revision = revision.wrapping_add(1);
+            // The disk dependency remains collection-scoped. The proved ranges
+            // stay in memory until the normal L2 promotion.
+            let (has_match, has_durable_match) =
+                blob_entries.remove_table(table, &retained_ranges, epoch.unwrap_or(0));
+            if blob_entries.untracked || has_durable_match {
+                blob_entries.keep_only(&retained_ranges);
+                blob_entries.untracked = self.invalidate_blob_result_namespace();
             }
             if has_match || !retained_ranges.is_empty() {
-                // The disk dependency remains collection-scoped. Publish the
-                // proved entries from memory until the normal L2 promotion.
-                volatile_keys.extend(retained_ranges);
-                blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+                blob_entries.quiet_until =
+                    Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
-            blob_entries.0.is_empty() && !blob_entries.2
+            blob_entries.is_empty() && !blob_entries.untracked
         };
         if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
             let mut ask_entries = self.inner.ask_answer_cache_entries.write();
@@ -1236,12 +1140,12 @@ mod vector_tests {
         let promotion = rt.inner.result_blob_promotion.lock();
         assert!(!search().cache_hit);
         drop(promotion);
-        assert!(!rt.inner.result_blob_entries.read().4.contains(&key));
+        assert!(!rt.inner.result_blob_entries.read().is_waiting(&key));
 
         // The blocked admission left no entry. Require a cold search followed
         // by a hit, then prove ANALYZE bypasses that same warm entry.
         assert!(!search().cache_hit);
-        assert!(rt.inner.result_blob_entries.read().4.contains(&key));
+        assert!(rt.inner.result_blob_entries.read().is_waiting(&key));
         assert!(search().cache_hit);
         let analyzed = rt
             .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
@@ -1296,18 +1200,17 @@ mod crash_tests {
             .inner
             .result_blob_entries
             .read()
-            .4
-            .iter()
+            .waiting()
             .next()
             .unwrap()
+            .0
             .clone();
         if config == super::RESULT_CACHE_CAPACITY_KEY {
-            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+            runtime.inner.result_blob_entries.write().quiet_until = Some(std::time::Instant::now());
             runtime.promote_volatile_result_cache_entry();
             let mut cache = runtime.inner.result_blob_entries.write();
-            assert!(!cache.4.contains(&key));
-            assert!(cache.0.remove(&key).is_some());
-            cache.1.retain(|k| k != &key);
+            assert!(!cache.is_waiting(&key));
+            assert!(cache.remove(&key));
         }
         INVALIDATE_ON_CONFIG.set(Some(config));
         let hit = runtime.get_blob_result_cache_entry(&key, epoch);
@@ -1316,12 +1219,7 @@ mod crash_tests {
             "missing {config} read"
         );
         assert!(hit.is_none(), "returned an invalidated result");
-        assert!(!runtime
-            .inner
-            .result_blob_entries
-            .read()
-            .0
-            .contains_key(&key));
+        assert!(!runtime.inner.result_blob_entries.read().contains_key(&key));
     }
 
     #[test]
@@ -1346,7 +1244,7 @@ mod crash_tests {
             .execute_query("SELECT id FROM cache_version")
             .expect("cache empty read");
         let entries = runtime.inner.result_blob_entries.read();
-        let entry = entries.0.values().next().expect("cached result");
+        let (_, entry) = entries.iter().next().expect("cached result");
         let bytes = super::encode_result_cache_payload(entry).expect("encode");
         assert!(super::decode_result_cache_payload(&bytes).is_some());
 
@@ -1431,11 +1329,11 @@ mod crash_tests {
         }
         // Writes have been quiet: a read used to publish its own result to the
         // durable tier here, waiting for the WAL under the publication fence.
-        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
+        runtime.inner.result_blob_entries.write().quiet_until = Some(Instant::now());
         let sql = "SELECT id FROM cached_rows ORDER BY id";
         runtime.execute_query(sql).expect("read");
         assert_eq!(
-            runtime.inner.result_blob_entries.read().4.len(),
+            runtime.inner.result_blob_entries.read().waiting().count(),
             1,
             "the result waits in memory for the sweeper"
         );
@@ -1456,10 +1354,16 @@ mod crash_tests {
             "a result held in memory answers the next statement"
         );
 
-        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
+        runtime.inner.result_blob_entries.write().quiet_until = Some(Instant::now());
         runtime.promote_volatile_result_cache_entry();
         assert!(
-            runtime.inner.result_blob_entries.read().4.is_empty(),
+            runtime
+                .inner
+                .result_blob_entries
+                .read()
+                .waiting()
+                .next()
+                .is_none(),
             "the sweeper moves it to the durable tier"
         );
         assert_eq!(
@@ -1475,6 +1379,50 @@ mod crash_tests {
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 2
         );
+    }
+
+    #[test]
+    fn a_full_cache_keeps_its_answers_while_other_tables_change() {
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        for sql in [
+            "SET CONFIG runtime.result_cache.capacity_entries = 3",
+            "CREATE TABLE kept (id INT)",
+            "CREATE TABLE changed (id INT)",
+            "INSERT INTO kept (id) VALUES (1), (2), (3), (4), (5)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let read = |id: i64| {
+            let before = runtime.result_cache_metrics().0;
+            let sql = format!("SELECT id FROM kept WHERE id >= {id} ORDER BY id");
+            let rows = runtime
+                .execute_query(&sql)
+                .expect(&sql)
+                .result
+                .records
+                .len();
+            (rows, runtime.result_cache_metrics().0 > before)
+        };
+        for id in 1..=5 {
+            assert_eq!(read(id), (6 - id as usize, false), "{id}");
+        }
+        assert_eq!(runtime.result_cache_metrics().2, 2, "two had to go");
+        // More writes than the store remembers.
+        for id in 0..300 {
+            runtime
+                .execute_query(&format!("INSERT INTO changed (id) VALUES ({id})"))
+                .expect("write");
+        }
+        for id in 3..=5 {
+            assert_eq!(read(id), (6 - id as usize, true), "{id}");
+        }
+        runtime
+            .execute_query("INSERT INTO kept (id) VALUES (6)")
+            .expect("write");
+        assert!(runtime.inner.result_blob_entries.read().is_empty());
+        assert_eq!(read(5), (2, false));
+        assert_eq!(read(5), (2, true));
     }
 
     #[test]
@@ -1509,7 +1457,7 @@ mod crash_tests {
                 .1
         };
         let sweep = || {
-            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+            runtime.inner.result_blob_entries.write().quiet_until = Some(std::time::Instant::now());
             runtime.promote_volatile_result_cache_entry();
         };
 
@@ -1897,7 +1845,7 @@ mod crash_tests {
             if operation == "transaction" {
                 let (key, mut old_entry) = {
                     let cache = runtime.inner.result_blob_entries.read();
-                    let (key, entry) = cache.0.iter().next().expect("warm original result");
+                    let (key, entry) = cache.iter().next().expect("warm original result");
                     (key.clone(), entry.clone())
                 };
                 super::super::execution_context::set_current_connection_id(901);
@@ -2108,7 +2056,7 @@ mod crash_tests {
                 runtime.execute_query(sql).expect(sql);
             }
             assert!(runtime.db().store().result_cache_format_fenced());
-            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+            runtime.inner.result_blob_entries.write().quiet_until = Some(std::time::Instant::now());
             runtime.promote_volatile_result_cache_entry();
         }
         let runtime = RedDBRuntime::with_options(

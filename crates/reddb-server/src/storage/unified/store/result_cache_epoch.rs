@@ -350,7 +350,9 @@ impl UnifiedStore {
                 && state.pending.load(Ordering::SeqCst) == 0
         });
         let mut next = epoch + 1;
-        for publication in history.iter().filter(|entry| entry.epoch > epoch) {
+        // The list is in the order of the epochs.
+        let known = history.partition_point(|entry| entry.epoch <= epoch);
+        for publication in history.range(known..) {
             if publication.epoch != next
                 || publication.collections.as_ref().is_none_or(|changed| {
                     changed.iter().any(|collection| {

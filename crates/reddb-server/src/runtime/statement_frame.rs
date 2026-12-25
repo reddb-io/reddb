@@ -2439,14 +2439,13 @@ mod tests {
         // seam used.
         let cache = rt.inner.result_blob_entries.read();
         let any_keyed_with_scope = cache
-            .0
-            .keys()
-            .any(|k| k.contains("acme") && k.contains("alice"));
+            .iter()
+            .any(|(k, _)| k.contains("acme") && k.contains("alice"));
         assert!(
             any_keyed_with_scope,
             "expected at least one result-cache key carrying tenant+identity, \
              got keys: {:?}",
-            cache.0.keys().collect::<Vec<_>>()
+            cache.iter().map(|(k, _)| k).collect::<Vec<_>>()
         );
 
         reset_thread_locals();
@@ -2492,9 +2491,9 @@ mod tests {
         let cache = rt.inner.result_blob_entries.read();
         let key = result_cache_key("SELECT pg_advisory_unlock(1)");
         assert!(
-            !cache.0.contains_key(&key),
+            !cache.contains_key(&key),
             "volatile SELECT must not populate result cache, found key {key:?} in {:?}",
-            cache.0.keys().collect::<Vec<_>>()
+            cache.iter().map(|(k, _)| k).collect::<Vec<_>>()
         );
 
         reset_thread_locals();
@@ -2560,7 +2559,7 @@ mod tests {
         assert_eq!(result.statement_type, "select");
 
         let key = result_cache_key("SELECT 1");
-        rt.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+        rt.inner.result_blob_entries.write().quiet_until = Some(std::time::Instant::now());
         rt.promote_volatile_result_cache_entry();
         assert!(
             rt.inner
@@ -2569,7 +2568,7 @@ mod tests {
                 .is_some(),
             "blob backend should stamp the Blob Cache path"
         );
-        assert!(rt.inner.result_blob_entries.read().0.contains_key(&key));
+        assert!(rt.inner.result_blob_entries.read().contains_key(&key));
     }
 
     #[test]
@@ -2686,7 +2685,7 @@ mod tests {
                 .is_none(),
             "volatile SELECT must not populate blob result cache"
         );
-        assert!(!rt.inner.result_blob_entries.read().0.contains_key(&key));
+        assert!(!rt.inner.result_blob_entries.read().contains_key(&key));
     }
 
     #[test]
