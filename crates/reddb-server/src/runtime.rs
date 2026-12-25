@@ -1575,6 +1575,7 @@ struct RuntimeInner {
     >,
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
+    pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
     logical_publication: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
@@ -2246,6 +2247,7 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
+mod transaction_changes;
 #[cfg(test)]
 mod transaction_events_tests;
 mod transactional_replication;
