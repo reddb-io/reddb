@@ -1236,6 +1236,7 @@ impl RedDBRuntime {
                 | QueryExpr::MigratePolicyMode { dry_run: false, .. }
         );
         super::statement_values::prepare(&expr)?;
+        self.refuse_enum_lists(&expr)?;
         let mut query_result = match expr {
             QueryExpr::Function(ref command) => self.execute_function(query, command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {
@@ -4269,6 +4270,11 @@ impl RedDBRuntime {
         Ok(result)
     }
 
+    fn refuse_enum_lists(&self, expr: &QueryExpr) -> RedDBResult<()> {
+        let views = self.inner.views.read();
+        super::enum_lists::refuse(&self.db(), &views, expr).map_or(Ok(()), Err)
+    }
+
     fn dispatch_expr_inner(
         &self,
         expr: QueryExpr,
@@ -4277,6 +4283,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let statement = query_expr_name(&expr);
         super::statement_values::prepare(&expr)?;
+        self.refuse_enum_lists(&expr)?;
         match expr {
             QueryExpr::Function(command) => self.execute_function(query_str, &command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {
