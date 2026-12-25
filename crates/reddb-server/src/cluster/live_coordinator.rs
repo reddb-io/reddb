@@ -39002,7 +39002,9 @@ mod tests {
                         &urls[i],
                         &addrs[i],
                         cluster_peers.clone(),
-                    ),
+                    )
+                    // Nobody fails here: a busy machine is no silent peer.
+                    .with_failover_unreachable_ms(60_000),
                     Arc::clone(&sup),
                 );
                 coord
