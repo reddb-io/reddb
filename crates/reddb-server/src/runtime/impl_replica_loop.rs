@@ -1449,6 +1449,13 @@ async fn coalesce_buffered_stream_chunks(
                         if deferred.needs_rebootstrap || deferred.records.is_empty() {
                             *active_stream = None;
                         }
+                        tracing::warn!(
+                            target: "reddb::replication::replica",
+                            first = deferred.records.first().map(|r| r.lsn),
+                            last = deferred.records.last().map(|r| r.lsn),
+                            batch_last = chunk.records.last().map(|r| r.lsn),
+                            "packet put aside"
+                        );
                         *prefetched = Some(Ok((deferred, deferred_endpoints)));
                         break;
                     }
@@ -5489,7 +5496,20 @@ impl RedDBRuntime {
                                             .and_then(|s| s.bidi_ack_tx.clone())
                                     }).flatten();
                                     let mut receive_client = client.clone();
-                                    let buffered = prefetched.take();
+                                    let buffered = if std::env::var_os("KEEP_PACKET").is_some() {
+                                        prefetched.take()
+                                    } else {
+                                        if let Some(Ok((lost, _))) = &prefetched {
+                                            tracing::warn!(
+                                                target: "reddb::replication::replica",
+                                                first = lost.records.first().map(|r| r.lsn),
+                                                last = lost.records.last().map(|r| r.lsn),
+                                                applied_lsn,
+                                                "packet overwritten"
+                                            );
+                                        }
+                                        None
+                                    };
                                     let receive = async {
                                         // The stream is already past a chunk that didn't fit into
                                         // this batch, so that chunk comes next.
