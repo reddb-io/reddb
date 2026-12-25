@@ -3905,7 +3905,7 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.

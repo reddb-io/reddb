@@ -100,15 +100,15 @@ pub(crate) struct MutationEngine<'rt> {
 }
 
 enum RowIndexTopologyGuard<'a> {
-    Read(parking_lot::RwLockReadGuard<'a, ()>),
-    Write(parking_lot::RwLockWriteGuard<'a, ()>),
+    Read(crate::runtime::lock_order::TopologyRead<'a>),
+    Write(crate::runtime::lock_order::TopologyWrite<'a>),
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
-    fn into_read(self) -> parking_lot::RwLockReadGuard<'a, ()> {
+    fn into_read(self) -> crate::runtime::lock_order::TopologyRead<'a> {
         match self {
             Self::Read(guard) => guard,
-            Self::Write(guard) => parking_lot::RwLockWriteGuard::downgrade(guard),
+            Self::Write(guard) => guard.downgrade(),
         }
     }
 }
@@ -989,7 +989,7 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         row: MutationRow,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         defer_wal_wait: bool,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         // Build entity directly in columnar layout when field names are unique
@@ -1355,7 +1355,7 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         rows: Vec<MutationRow>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
 

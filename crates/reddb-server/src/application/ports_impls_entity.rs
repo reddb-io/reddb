@@ -1605,7 +1605,7 @@ impl RedDBRuntime {
                                             item.entity.id,
                                             update.xid,
                                             item.replaced_entity_previous_xmax,
-                                            topology.read_recursive(),
+                                            topology.read(),
                                         ) {
                                             tracing::error!(
                                                 %undo,
@@ -1657,7 +1657,7 @@ impl RedDBRuntime {
                                 item.entity.id,
                                 update.xid,
                                 item.replaced_entity_previous_xmax,
-                                topology.read_recursive(),
+                                topology.read(),
                             ) {
                                 tracing::error!(%undo, "failed to undo incomplete autocommit update");
                             }
@@ -1750,7 +1750,7 @@ impl RedDBRuntime {
     pub(crate) fn flush_applied_entity_mutation(
         &self,
         applied: &AppliedEntityMutation,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
         let store = self.db().store();
         if applied.context_index_dirty {
@@ -1905,7 +1905,7 @@ impl RedDBRuntime {
         entity: crate::storage::UnifiedEntity,
         payload: JsonValue,
         operations: Vec<PatchEntityOperation>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;

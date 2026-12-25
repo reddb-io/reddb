@@ -192,7 +192,7 @@ impl Drop for DeferredUpdate {
                 self.new_id,
                 self.update.xid,
                 self.previous_xmax,
-                topology.read_recursive(),
+                topology.read(),
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
@@ -1471,7 +1471,7 @@ impl RedDBRuntime {
         new_id: crate::storage::EntityId,
         xid: u64,
         previous_xmax: u64,
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
         let store = self.inner.db.snapshot().store();

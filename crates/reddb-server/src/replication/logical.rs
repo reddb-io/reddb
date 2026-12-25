@@ -1223,7 +1223,7 @@ impl LogicalChangeApplier {
                         .collect()
                 })
                 .unwrap_or_default();
-            let _topology: Vec<_> = topology.iter().map(|lock| lock.read_recursive()).collect();
+            let _topology: Vec<_> = topology.iter().map(|lock| lock.read()).collect();
             let _storage_publication = store.vault_publication_lock.lock();
             let indexed_collections: Vec<(&str, bool)> = collections
                 .iter()
@@ -1573,9 +1573,7 @@ impl LogicalChangeApplier {
         } else {
             None
         };
-        // Transaction apply already holds this read guard. Recursive reads
-        // must not wait behind an index DDL writer waiting for the outer guard.
-        let _topology = topology.as_ref().map(|lock| lock.read_recursive());
+        let _topology = topology.as_ref().map(|lock| lock.read());
         let _storage_publication = if batch_ctx.is_none() {
             Some(store.vault_publication_lock.lock())
         } else {

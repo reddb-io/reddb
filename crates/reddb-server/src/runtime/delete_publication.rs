@@ -547,10 +547,7 @@ impl DeletePublicationScope {
             }
             topologies.into_values().collect::<Vec<_>>()
         });
-        let _topology_guards: Vec<_> = topologies
-            .iter()
-            .map(|lock| lock.read_recursive())
-            .collect();
+        let _topology_guards: Vec<_> = topologies.iter().map(|lock| lock.read()).collect();
         let store = runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         (|| {

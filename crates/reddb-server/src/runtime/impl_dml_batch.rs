@@ -38,7 +38,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         ids: &[EntityId],
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
         capture_returning: bool,
@@ -526,7 +526,7 @@ impl RedDBRuntime {
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<Vec<u64>> {
         if applied.is_empty() {
             return Ok(Vec::new());
