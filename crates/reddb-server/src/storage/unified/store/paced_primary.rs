@@ -2307,6 +2307,7 @@ mod tests {
         run_with_server_stack(move || {
             use crate::runtime::MutationTestPhase;
             use std::sync::{mpsc, Arc, Mutex};
+            let _whole = super::super::checkpoint_slices::without_slices();
             let case = format!("row {id}, prepared at {prepare}, published at {publish}");
             let dir = tempfile::tempdir().expect("tempdir");
             // In `Strict` mode this update commits before it gives back the lock.
@@ -2413,6 +2414,7 @@ mod tests {
     fn prepared_work_is_used_although_other_transactions_are_open() {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::set_current_connection_id;
+            let _whole = super::super::checkpoint_slices::without_slices();
             let dir = tempfile::tempdir().expect("tempdir");
             let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
             let run = |connection: u64, sql: &str| {
@@ -2527,6 +2529,7 @@ mod tests {
     fn a_row_that_changes_after_the_check_is_published_with_its_change() {
         run_with_server_stack(|| {
             use crate::runtime::mvcc::set_current_connection_id;
+            let _whole = super::super::checkpoint_slices::without_slices();
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("late.rdb");
             let rt = open_disk_runtime(&path);

@@ -5372,6 +5372,7 @@ mod tests {
 
     #[test]
     fn b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean() {
+        let _whole = super::super::checkpoint_slices::without_slices();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114b2_attach.rdb");
 
@@ -5444,6 +5445,7 @@ mod tests {
 
     #[test]
     fn b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean() {
+        let _whole = super::super::checkpoint_slices::without_slices();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114b2_reclaim.rdb");
 
@@ -5599,6 +5601,7 @@ mod tests {
         // Not scoped: threads that wait for each other would never be joined.
         let (preparing, prepared) = (Arc::clone(&store), done.clone());
         let preparation = std::thread::spawn(move || {
+            let _whole = super::super::checkpoint_slices::without_slices();
             let waiting = Arc::clone(&preparing);
             super::super::checkpoint_cold_append::BEFORE_OVERFLOW_PAGES.set(Some(Box::new(
                 move || {
@@ -5727,6 +5730,7 @@ mod tests {
 
     #[test]
     fn b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch() {
+        let _whole = super::super::checkpoint_slices::without_slices();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114b2_crash.rdb");
 

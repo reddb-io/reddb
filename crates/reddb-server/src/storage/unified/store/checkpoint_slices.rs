@@ -107,6 +107,26 @@ thread_local! {
     pub(super) static SLICES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Slices that stopped the writers, written or not.
     pub(super) static SLICES_BEGUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WITHOUT_SLICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A delta that no slice takes, for example because of a reader, is prepared
+/// for the checkpoint while writers run. Tests of that work keep the slices of
+/// this thread out until they drop this.
+#[cfg(test)]
+pub(super) struct WithoutSlices;
+
+#[cfg(test)]
+pub(super) fn without_slices() -> WithoutSlices {
+    WITHOUT_SLICES.with(|without| without.set(true));
+    WithoutSlices
+}
+
+#[cfg(test)]
+impl Drop for WithoutSlices {
+    fn drop(&mut self) {
+        WITHOUT_SLICES.with(|without| without.set(false));
+    }
 }
 
 impl UnifiedStore {
@@ -122,6 +142,10 @@ impl UnifiedStore {
         }
         // Writers of a caller that holds them would wait for every slice.
         if self.vault_publication_lock.is_owned_by_current_thread() {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if WITHOUT_SLICES.with(std::cell::Cell::get) {
             return Ok(false);
         }
         let _alone = self.volume_deltas.one_writes_slices.lock();
