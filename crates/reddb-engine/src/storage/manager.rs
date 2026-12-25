@@ -2544,7 +2544,7 @@ impl SegmentManager {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
-                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let overflow = ids.len() > super::segment::CHECKPOINT_ROWS_PLANNED;
                 let mut touched = false;
                 for &id in ids {
                     if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {
@@ -3426,6 +3426,17 @@ impl SegmentManager {
                 .count_rows_for_snapshot(snapshot, &mut scan)?;
         }
         Some(scan)
+    }
+
+    /// For tests: the next checkpoint finds the journal too short, as after
+    /// more changes than `CHECKPOINT_MUTATIONS_MAX`.
+    #[doc(hidden)]
+    pub fn forget_checkpoint_mutations(&self) {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        for segment in growing.iter().chain(sealed.iter()) {
+            segment.write().forget_checkpoint_mutations();
+        }
     }
 
     /// Segment identities and mutation counters, sampled without scanning rows.

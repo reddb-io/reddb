@@ -143,6 +143,9 @@ pub struct UnifiedStoreConfig {
     /// Shared resident arena allowance for disk-backed collections. The host
     /// supplies the segment share of its process memory budget.
     pub resident_memory_bytes_max: Option<u64>,
+    /// The process memory budget itself, not a share of it. It decides how
+    /// many changed rows a checkpoint by volume is planned for.
+    pub memory_budget_bytes: Option<u64>,
     /// Pending until the native pager has locked and validated the header.
     pub automatic_resident_bytes: Option<u64>,
     /// Number of striped parallel main-WAL lanes (`1..=4`). `None` defaults to 1.
@@ -167,6 +170,7 @@ impl Default for UnifiedStoreConfig {
             embedded_wal_path: None,
             page_cache_slots: None,
             resident_memory_bytes_max: None,
+            memory_budget_bytes: None,
             automatic_resident_bytes: None,
             wal_lanes: None,
             wal_prealloc_bytes: None,
@@ -288,7 +292,7 @@ impl PrimaryChanges {
     fn prepend(&mut self, prior: &Self) {
         if prior.after != Some(self.before)
             || prior.replacements.len() + self.replacements.len()
-                > super::segment::CHECKPOINT_MUTATIONS_MAX
+                > super::segment::CHECKPOINT_ROWS_PLANNED
         {
             return;
         }
@@ -445,6 +449,9 @@ pub struct UnifiedStore {
     /// Rows background maintenance changed in each collection since the last
     /// checkpoint, which it must not outrun: see `maintenance_allowance`.
     maintenance_spent: parking_lot::Mutex<HashMap<String, checkpoint_delta::MaintenanceSpend>>,
+    /// Saved rows changed in each collection since its last checkpoint, as
+    /// counted last: see `delta_room`.
+    saved_rows_changed: parking_lot::Mutex<HashMap<String, checkpoint_delta::SavedRowsChanged>>,
     /// When `collection_outgrowing_its_delta` last looked, and when a
     /// checkpoint was last taken, and warned about, for that reason (unix ms).
     delta_sampled_ms: std::sync::atomic::AtomicU64,

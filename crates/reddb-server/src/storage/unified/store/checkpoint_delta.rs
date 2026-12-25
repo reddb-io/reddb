@@ -330,11 +330,12 @@ impl PostingLimits {
     /// What an entry is expected to take. One with long keys takes more.
     const ENTRY_BYTES: usize = 128;
 
-    /// A 32nd of the memory limit, from 16 MiB (up to 512 MiB of memory) to
-    /// 64 MiB (from 2 GiB on).
+    /// A 16th of the memory limit, from 32 MiB (up to 512 MiB of memory) to
+    /// 128 MiB (from 2 GiB on). A checkpoint is planned for half of it: see
+    /// `delta_room`.
     pub(super) fn for_memory(limit: Option<u64>) -> Self {
         const MIB: u64 = 1024 * 1024;
-        let bytes = (limit.unwrap_or(0) / 32).clamp(16 * MIB, 64 * MIB) as usize;
+        let bytes = (limit.unwrap_or(0) / 16).clamp(32 * MIB, 128 * MIB) as usize;
         Self {
             entries: bytes / Self::ENTRY_BYTES,
             bytes,
@@ -357,16 +358,45 @@ pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) 
         && changed.saturating_mul(indexes) <= limits.entries
 }
 
+/// Changed rows of one collection a checkpoint by volume is planned for, on a
+/// store with this memory budget.
+///
+/// A checkpoint costs the same few hundred milliseconds however few rows
+/// changed, so on a busy table fewer and larger ones leave more time to the
+/// writers. They also keep more pages and WAL in memory, about 5 KiB for each
+/// row, and hold the writers longer each time. One row per 16 KiB of the
+/// budget keeps that below a third of it: 16,384 rows up to 256 MiB of memory,
+/// `DELTA_ROWS_MOST` from 1 GiB on. A full copy, which fewer rows lead to
+/// sooner, takes more.
+fn delta_rows_planned(memory: Option<u64>) -> usize {
+    const MEMORY_PER_ROW: u64 = 16 * 1024;
+    let rows = memory.unwrap_or(0) / MEMORY_PER_ROW;
+    usize::try_from(rows).unwrap_or(usize::MAX).clamp(
+        crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
+        DELTA_ROWS_MOST,
+    )
+}
+
+/// What a planned row may take in the form it is published in, where that is
+/// not the one of its WAL record.
+const PROJECTED_BYTES_PER_ROW: usize = 512;
+/// Half of the journal, because one `UPDATE` changes two rows of it: the new
+/// version and the end of the old one.
+const DELTA_ROWS_MOST: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+
 /// How far the changed rows of a collection may grow, as shares of the rows
-/// its next delta takes. Those are fewer than the journal holds when the
-/// collection has many indexes: with fixed numbers a checkpoint then began too
-/// late, and copied the whole collection each time.
+/// its next delta is planned for. Those are fewer when the collection has many
+/// indexes: with fixed numbers a checkpoint then began too late, and copied the
+/// whole collection each time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeltaRoom {
     /// A checkpoint beside the writers is due (`OFF_LOCK_DELTA_TRIGGER_ROWS`).
     early: usize,
     /// A checkpoint is due (`DELTA_CHECKPOINT_ROWS`).
     due: usize,
+    /// A checkpoint is due even in the pause after a heavy one. Beginning
+    /// only when writers already wait would make them wait for all of it.
+    pause_ends: usize,
     /// Writers wait for the checkpoint (`DELTA_HANDOFF_HEADROOM_LIMIT`).
     writers_wait: usize,
     rows: usize,
@@ -374,20 +404,74 @@ struct DeltaRoom {
 
 impl DeltaRoom {
     fn of(rows: usize) -> Self {
-        let share = |of_a_full_journal: usize| {
-            rows * of_a_full_journal / crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+        let share = |of_a_full_plan: usize| {
+            rows * of_a_full_plan / crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED
         };
         let early = share(OFF_LOCK_DELTA_TRIGGER_ROWS);
         // Statements running when writers begin to wait change as many rows as
         // ever, however few the delta takes: they keep the same reserve.
-        let reserve = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+        let reserve = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED
             - DELTA_HANDOFF_HEADROOM_LIMIT;
         let writers_wait = rows.saturating_sub(reserve).max(early);
+        let due = share(DELTA_CHECKPOINT_ROWS).min(writers_wait);
         Self {
             early,
-            due: share(DELTA_CHECKPOINT_ROWS).min(writers_wait),
+            due,
+            pause_ends: (due + reserve).min(writers_wait),
             writers_wait,
             rows,
+        }
+    }
+
+    /// This room, but only as far as `saved_rows` changed saved rows may go.
+    ///
+    /// A new row goes to the end of the tree of rows. A changed saved row is
+    /// somewhere in the middle, on a page of its own until all are touched,
+    /// and the writers wait while the checkpoint changes it. So these keep the
+    /// distance of a store with little memory, `nearest`, in the measure of an
+    /// `UPDATE`: two changed rows, one of them saved.
+    fn for_saved_rows(self, nearest: Self, saved_rows: usize) -> Self {
+        let nearer = |far: usize, near: usize| {
+            if saved_rows >= near / 2 {
+                far.min(near)
+            } else {
+                far
+            }
+        };
+        Self {
+            early: nearer(self.early, nearest.early),
+            due: nearer(self.due, nearest.due),
+            pause_ends: nearer(self.pause_ends, nearest.pause_ends),
+            writers_wait: nearer(self.writers_wait, nearest.writers_wait),
+            rows: nearer(self.rows, nearest.rows),
+        }
+    }
+}
+
+/// Changes of a collection after which its changed saved rows are counted
+/// again. A checkpoint may begin that much later than it should.
+const SAVED_ROWS_COUNTED_EVERY: u64 = 512;
+
+/// Saved rows of a collection that changed since its last checkpoint, up to
+/// where they were counted last. Only what came since is read again.
+pub(in crate::storage::unified) struct SavedRowsChanged {
+    /// The checkpoint the count starts from.
+    checkpoint: Vec<(u64, u64)>,
+    /// Where the count ends.
+    counted: Vec<(u64, u64)>,
+    mutations: u64,
+    /// At least the changed ones: a row counts again when it changes again.
+    /// `None` when the journal does not reach back to `counted`.
+    rows: Option<usize>,
+}
+
+impl SavedRowsChanged {
+    fn since(checkpoint: Vec<(u64, u64)>) -> Self {
+        Self {
+            counted: checkpoint.clone(),
+            checkpoint,
+            mutations: 0,
+            rows: Some(0),
         }
     }
 }
@@ -424,7 +508,7 @@ pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// (`6,144` rows vs `2,048` rows) and shrinks each published delta lock hold
 /// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
 pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Dirty-payload early off-lock trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): large-row bulk loads (e.g. 8 KiB rows) accumulate
 /// tens of MiB in just a few thousand rows — long before reaching
@@ -452,6 +536,8 @@ const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
 /// references were dropped and the next checkpoint copied the whole table.
 const ROW_REFERENCES_FLOOR_BYTES: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
+/// The part of them a checkpoint by volume is planned for, for each row.
+const ROW_REFERENCES_PLANNED_BYTES_PER_ROW: usize = 256;
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -475,7 +561,7 @@ const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 /// bursts (up to ~20 in-flight 100-row batches) never overrun
 /// `CHECKPOINT_MUTATIONS_MAX` into a whole-collection republish.
 pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX - 2_048;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED - 2_048;
 
 /// Non-blocking mutation drain threshold while an off-lock first publication is
 /// staging (`M-14` Stage 1B). Once a staged collection accumulates at least
@@ -484,13 +570,13 @@ pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
 /// writer, advancing the watermark before the `16,384`-ID segment journal can
 /// overflow into a synchronous full rebuild (`staged_collections=0`).
 pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 
 /// Hard upper bound on accumulated EntityIds drained during one off-lock first
 /// publication staging window (`131,072 * 8 B = 1 MiB`) so unbounded sustained
 /// overload fails closed cleanly instead of growing memory without limit.
 pub(crate) const FIRST_PUB_MAX_DRAINED_IDS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 8;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 8;
 
 fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
     current
@@ -1609,19 +1695,85 @@ impl UnifiedStore {
         PostingLimits::for_memory(self.config.resident_memory_bytes_max)
     }
 
-    /// How many changed rows of `collection` the next checkpoint can write
-    /// without copying all of it, and when it has to begin for that.
-    fn delta_room(&self, collection: &str) -> DeltaRoom {
-        let trees = self
-            .key_indices
+    fn index_trees(&self, collection: &str) -> usize {
+        self.key_indices
             .read()
             .get(collection)
-            .map_or(1, |keys| keys.secondary.len() + usize::from(keys.indexed));
+            .map_or(1, |keys| keys.secondary.len() + usize::from(keys.indexed))
+    }
+
+    /// How many changed rows of `collection` the next checkpoint can write
+    /// without copying all of it.
+    fn delta_rows_most(&self, collection: &str) -> usize {
+        let trees = self.index_trees(collection);
         let entry_bytes = self.volume_deltas.entry_bytes(collection);
-        DeltaRoom::of(self.posting_limits().rows(trees, entry_bytes).clamp(
-            super::impl_pages::CHECKPOINT_BATCH_ROWS,
+        self.posting_limits().rows(trees, entry_bytes).clamp(
+            2 * super::impl_pages::CHECKPOINT_BATCH_ROWS,
             crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
-        ))
+        )
+    }
+
+    /// How many changed rows of `collection` the next checkpoint is planned
+    /// for, and when it has to begin for that. The other half of the rows it
+    /// can write is for the statements that run when writers begin to wait.
+    fn delta_room(&self, collection: &str, manager: &Arc<SegmentManager>) -> DeltaRoom {
+        let rows = (self.delta_rows_most(collection) / 2)
+            .min(delta_rows_planned(self.config.memory_budget_bytes));
+        let room = DeltaRoom::of(rows);
+        let nearest =
+            DeltaRoom::of(rows.min(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED));
+        if room == nearest {
+            return room;
+        }
+        let saved_rows = self.saved_rows_changed(collection, manager, nearest.early / 2);
+        room.for_saved_rows(nearest, saved_rows)
+    }
+
+    /// How many saved rows of `collection` changed since its last checkpoint,
+    /// or 0 while they are surely fewer than `from`.
+    fn saved_rows_changed(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        from: usize,
+    ) -> usize {
+        // The journal does not have the rows that were removed from the base.
+        let removed = manager.backing_removed_count();
+        let mutations = self.checkpoint_mutations(collection, manager);
+        if mutations.saturating_add(removed as u64) < from as u64 {
+            return 0;
+        }
+        let checkpoint = {
+            let versions = self.checkpoint_versions.read();
+            let Some(previous) = versions.get(collection) else {
+                return 0;
+            };
+            previous.segments.clone()
+        };
+        let mut all = self.saved_rows_changed.lock();
+        let last = all
+            .entry(collection.to_string())
+            .or_insert_with(|| SavedRowsChanged::since(checkpoint.clone()));
+        if last.checkpoint != checkpoint {
+            *last = SavedRowsChanged::since(checkpoint);
+        }
+        if let Some(rows) = last.rows {
+            if mutations.saturating_sub(last.mutations) >= SAVED_ROWS_COUNTED_EVERY {
+                // Before the rows are read: one that changes meanwhile counts
+                // twice.
+                let counted = manager.checkpoint_revisions();
+                let saved_up_to = manager.backing_max_entity_id().unwrap_or(0);
+                last.rows = manager
+                    .checkpoint_mutations_since(&last.counted)
+                    .map(|changed| {
+                        let saved = changed.iter().filter(|id| id.raw() <= saved_up_to);
+                        rows.saturating_add(saved.count())
+                    });
+                last.counted = counted;
+                last.mutations = mutations;
+            }
+        }
+        last.rows.unwrap_or(usize::MAX).saturating_add(removed)
     }
 
     /// Rows of `collection` that background maintenance (version reclaim,
@@ -1695,7 +1847,7 @@ impl UnifiedStore {
         let following = usize::try_from(by_statements)
             .unwrap_or(usize::MAX)
             .saturating_sub(spent);
-        let room = self.delta_room(collection);
+        let room = self.delta_room(collection, &manager);
         let share = |pending: usize| {
             let delta = room
                 .rows
@@ -1793,7 +1945,7 @@ impl UnifiedStore {
             .read()
             .references
             .memory_bytes();
-        let ref_limit = self.row_references_limit();
+        let ref_limit = self.row_references_planned();
         let references_handoff_due = ref_bytes >= (ref_limit / 32) * 21;
         let references_critical = ref_bytes >= (ref_limit / 4) * 3;
         let wal_bytes = self.wal_bytes();
@@ -1850,7 +2002,7 @@ impl UnifiedStore {
             let server_off_lock_headroom =
                 resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
             let count = manager.count() as u64;
-            let room = self.delta_room(&name);
+            let room = self.delta_room(&name, &manager);
             let dirty_bytes_handoff_due = server_off_lock_headroom
                 && mutations >= OFF_LOCK_DELTA_BYTES_MIN_ROWS as u64
                 && self
@@ -1862,7 +2014,7 @@ impl UnifiedStore {
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
-                && mutations < room.writers_wait as u64
+                && mutations < room.pause_ends as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom && without_room.is_none() {
@@ -2223,11 +2375,14 @@ impl UnifiedStore {
     /// collection. Waits for a checkpoint that is on its way, for at most
     /// `max_wait`. Returns false if there is no room and nothing to wait for.
     ///
-    /// The journal holds `CHECKPOINT_MUTATIONS_MAX` rows. A statement looks at
-    /// it before it writes, so without this the rows of all statements that
-    /// had looked already came on top: eight of 500 rows each went past the
-    /// end, and each time a checkpoint copied the whole table with its writers
-    /// waiting.
+    /// A statement looks at the changed rows before it writes, so without this
+    /// the rows of all statements that had looked already came on top. With
+    /// enough of them that went past what a checkpoint can write, and each
+    /// time one copied the whole table with its writers waiting.
+    ///
+    /// Checkpoints begin long before that, at half of it or less: see
+    /// `delta_room`. So this only stops a statement when those that run have
+    /// as many rows as a whole checkpoint is planned for.
     ///
     /// Call it with no lock held, and not in a transaction. The rows of the
     /// statement itself are never what it waits for.
@@ -2249,11 +2404,8 @@ impl UnifiedStore {
         }
         let started = std::time::Instant::now();
         loop {
-            let room = self.delta_room(collection);
-            let limit = room
-                .rows
-                .saturating_sub(STATEMENT_ROWS_RESERVED)
-                .max(room.writers_wait);
+            let most = self.delta_rows_most(collection);
+            let limit = most.saturating_sub(STATEMENT_ROWS_RESERVED).max(most / 2);
             // One that needs more than that would find no room in any journal.
             let rows = rows.min(limit / 2);
             // Announced first: of two statements at once, one sees the other.
@@ -2309,6 +2461,18 @@ impl UnifiedStore {
         });
     }
 
+    /// The next checkpoint of `collection` can write about this many rows, as
+    /// if the entries of its indexes were long.
+    #[cfg(test)]
+    pub(crate) fn limit_delta_rows_for_test(&self, collection: &str, rows: usize) {
+        let trees = self.index_trees(collection).max(1);
+        let entry_bytes = self.posting_limits().bytes / trees / rows;
+        self.volume_deltas
+            .note_entry_bytes(collection, Some(entry_bytes));
+        let most = self.delta_rows_most(collection);
+        assert!(most.abs_diff(rows) < rows / 100, "{most} rows");
+    }
+
     #[cfg(test)]
     pub(crate) fn announced_rows_for_test(&self, collection: &str) -> usize {
         let state = self.volume_deltas.state.lock();
@@ -2352,14 +2516,14 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                let writers_wait = self.delta_room(&name).writers_wait;
+                let writers_wait = self.delta_room(&name, &manager).writers_wait;
                 if self.checkpoint_mutations(&name, &manager) >= writers_wait as u64
                     && (self
                         .checkpoint_durable_rows
                         .read()
                         .references
                         .memory_bytes()
-                        >= (self.row_references_limit() / 4) * 3
+                        >= (self.row_references_planned() / 4) * 3
                         || self
                             .checkpoint_row_bound(&name, &manager)
                             .is_none_or(|rows| rows >= writers_wait))
@@ -2921,6 +3085,14 @@ impl UnifiedStore {
             .clamp(16 * 1024, 8 * 1024 * 1024)
     }
 
+    /// Bytes of WAL references from which a checkpoint by volume is due.
+    fn row_references_planned(&self) -> usize {
+        (self.checkpoint_rows_budget() / 2).max(
+            delta_rows_planned(self.config.memory_budget_bytes)
+                * ROW_REFERENCES_PLANNED_BYTES_PER_ROW,
+        )
+    }
+
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
         (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
@@ -2972,7 +3144,7 @@ impl UnifiedStore {
             })
             .sum();
         let skip_row_retention =
-            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            total_records > crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -3046,7 +3218,7 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget() / 2;
         let skip_row_retention =
-            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         let mut retained = self.checkpoint_durable_rows.write();
         retained.record_dirty_bytes(collection, action_bytes.len() as u64);
         let retained_all_refs = retained
@@ -3376,6 +3548,9 @@ impl UnifiedStore {
         let has_cached_rows = !retained.rows.is_empty();
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, false);
         let verified_budget = self.checkpoint_rows_budget();
+        // 8 MiB for the smallest plan.
+        let projected_bytes_max =
+            delta_rows_planned(self.config.memory_budget_bytes) * PROJECTED_BYTES_PER_ROW;
         let mut verified_bytes = 0_usize;
         let mut upserts = Vec::with_capacity(ids.len());
         let mut inserts_only = true;
@@ -3562,8 +3737,8 @@ impl UnifiedStore {
                 };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
-                if projected_bytes > 8 * 1024 * 1024 {
-                    return declined("normalized rows exceed 8 MiB");
+                if projected_bytes > projected_bytes_max {
+                    return declined("normalized rows exceed their memory");
                 }
                 SparseCheckpointValue::Projected(projected)
             } else {
@@ -3682,7 +3857,7 @@ impl UnifiedStore {
         let apply_preencoded = apply_preencoded_raw;
         let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
             (
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
                 8 * 1024 * 1024,
             )
         } else {
@@ -3865,21 +4040,152 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_between_checkpoints_follow_the_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        for (memory, rows) in [
+            (None, 16_384),
+            (Some(0), 16_384),
+            (Some(256 * MIB), 16_384),
+            (Some(512 * MIB), 32_768),
+            (Some(768 * MIB), 49_152),
+            (Some(1024 * MIB), 65_536),
+            (Some(8192 * MIB), 65_536),
+            (Some(256 * 1024 * MIB), 65_536),
+            (Some(u64::MAX), 65_536),
+        ] {
+            assert_eq!(delta_rows_planned(memory), rows, "{memory:?}");
+            let room = DeltaRoom::of(rows);
+            assert_eq!(room.early, rows / 2);
+            assert_eq!(room.due, rows * 3 / 4);
+            assert_eq!(room.pause_ends, room.due + 2_048);
+            // Statements running when writers begin to wait have the same
+            // room whatever the distance, and still fit the journal.
+            assert_eq!(rows - room.writers_wait, 2_048);
+            assert!(
+                room.writers_wait * 2 <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+            );
+            // The index entries are limited by the segments' share of the
+            // budget, on a server two fifths of it.
+            let limits = PostingLimits::for_memory(memory.map(|bytes| bytes / 5 * 2));
+            let planned = rows.min(limits.rows(5, PostingLimits::ENTRY_BYTES) / 2);
+            assert!(planned >= 16_384, "{memory:?}: {planned}");
+            assert!(delta_fits(planned, 5, limits));
+        }
+    }
+
+    #[test]
+    fn new_rows_go_far_and_changed_saved_rows_keep_the_distance() {
+        let full = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
+        let (near, far) = (DeltaRoom::of(full), DeltaRoom::of(4 * full));
+        assert_eq!(far.for_saved_rows(near, 0), far);
+        assert_eq!(far.for_saved_rows(near, usize::MAX), near);
+        // An UPDATE changes the saved row and adds a new one, a DELETE only
+        // changes the saved one. Both reach every point where they did.
+        for changed_rows_per_saved in [2, 1] {
+            for saved in 0..=full {
+                let (rows, room) = (
+                    changed_rows_per_saved * saved,
+                    far.for_saved_rows(near, saved),
+                );
+                for (now, before) in [
+                    (room.early, near.early),
+                    (room.due, near.due),
+                    (room.pause_ends, near.pause_ends),
+                    (room.writers_wait, near.writers_wait),
+                ] {
+                    assert_eq!(rows >= now, rows >= before, "{saved} saved rows");
+                }
+            }
+        }
+        // One changed row beside nine new ones: far, until the changed ones
+        // alone are worth a checkpoint. Writers do not wait at that moment.
+        let saved = near.early / 2;
+        assert_eq!(far.for_saved_rows(near, saved - 1), far);
+        let room = far.for_saved_rows(near, saved);
+        assert_eq!(
+            (room.early, room.writers_wait),
+            (near.early, far.writers_wait)
+        );
+        assert!(near.writers_wait < 10 * saved && 10 * saved < room.writers_wait);
+    }
+
+    /// Rows saved by an earlier delta stay in memory. They count too.
+    #[test]
+    fn a_table_counts_the_saved_rows_that_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("saved-rows.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(8 * 1024 * 1024 * 1024)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("open");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
+            .expect("table");
+        let insert = |ids: std::ops::Range<u64>| {
+            for from in ids.clone().step_by(1_000) {
+                let rows: Vec<String> = (from..from + 1_000)
+                    .map(|id| format!("({id}, 0)"))
+                    .collect();
+                rt.execute_query(&format!("INSERT INTO t (id, n) VALUES {}", rows.join(", ")))
+                    .expect("rows");
+            }
+        };
+        let store = rt.db().store();
+        let manager = store.get_collection("t").expect("table");
+        let changed = || store.saved_rows_changed("t", &manager, 1);
+        let far = DeltaRoom::of(DELTA_ROWS_MOST);
+
+        insert(0..40_000);
+        rt.checkpoint().expect("the first checkpoint");
+        assert_eq!(changed(), 0);
+        insert(40_000..60_000);
+        assert_eq!(changed(), 0, "new rows only");
+        assert_eq!(store.delta_room("t", &manager), far);
+        rt.execute_query("UPDATE t SET n = 1 WHERE id < 2000")
+            .expect("saved rows");
+        assert_eq!(changed(), 2_000);
+        rt.execute_query("DELETE FROM t WHERE id >= 2000 AND id < 3000")
+            .expect("saved rows");
+        assert_eq!(changed(), 3_000);
+        rt.execute_query("UPDATE t SET n = 1 WHERE id >= 50000 AND id < 51000")
+            .expect("rows that are not saved");
+        assert_eq!(changed(), 3_000);
+        assert_eq!(store.delta_room("t", &manager), far);
+
+        rt.checkpoint().expect("a delta");
+        assert_eq!(changed(), 0);
+        rt.execute_query("UPDATE t SET n = 2 WHERE id >= 50000 AND id < 51000")
+            .expect("rows of the delta");
+        assert_eq!(changed(), 1_000);
+        rt.execute_query("UPDATE t SET n = 2 WHERE id >= 10000 AND id < 13200")
+            .expect("more saved rows");
+        // 4,200: from 4,096 on a checkpoint begins as early as before.
+        assert_eq!(changed(), 4_200);
+        let near = DeltaRoom::of(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED);
+        let room = store.delta_room("t", &manager);
+        assert_eq!((room.early, room.due), (near.early, far.due));
+    }
+
+    #[test]
     fn a_delta_takes_fewer_rows_with_more_indexes_and_never_none() {
         const MIB: u64 = 1024 * 1024;
-        let full = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        let full = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         assert_eq!(
             DeltaRoom::of(full),
             DeltaRoom {
                 early: OFF_LOCK_DELTA_TRIGGER_ROWS,
                 due: DELTA_CHECKPOINT_ROWS,
+                pause_ends: DELTA_HANDOFF_HEADROOM_LIMIT,
                 writers_wait: DELTA_HANDOFF_HEADROOM_LIMIT,
                 rows: full,
             }
         );
         for memory in [None, Some(256 * MIB), Some(1024 * MIB), Some(4096 * MIB)] {
             let limits = PostingLimits::for_memory(memory);
-            assert!((131_072..=524_288).contains(&limits.entries));
+            assert!((262_144..=1_048_576).contains(&limits.entries));
             let mut before = usize::MAX;
             for trees in 0..64 {
                 let rows = limits.rows(trees, PostingLimits::ENTRY_BYTES);
@@ -3967,7 +4273,8 @@ mod tests {
             // number of rows has room for all their entries.
             let trees = store.key_indices.read()["indexed"].secondary.len();
             assert!(trees >= 2 * indexes + sparse, "{trees} trees");
-            assert!(trees * DELTA_CHECKPOINT_ROWS > 131_072, "{trees} trees");
+            let entries = store.posting_limits().entries;
+            assert!(trees * DELTA_CHECKPOINT_ROWS > entries, "{trees} trees");
         }
         let mut checkpoints = 0;
         let mut pending = store.checkpoint_mutations("indexed", &manager);
@@ -4026,27 +4333,21 @@ mod tests {
         (checkpoints, copied)
     }
 
-    /// A checkpoint became due at a fixed number of rows. With seven BTREE
-    /// indexes, which are fourteen trees, those rows changed more index
-    /// entries than a delta took, so every checkpoint copied the whole table
-    /// with its writers waiting.
+    /// A checkpoint became due at a fixed number of rows. With many indexes
+    /// those rows changed more index entries than a delta took, so every
+    /// checkpoint copied the whole table with its writers waiting.
     ///
     /// The limit counts a possible entry in every tree for each changed row.
     /// So most trees here have entries for a few rows only, and the test does
     /// not spend its time on writing them.
-    #[test]
-    fn updates_of_a_table_with_fourteen_index_trees_never_copy_it() {
-        updates_never_copy_it(12, 256);
-    }
-
     #[test]
     fn updates_of_a_table_with_twenty_four_index_trees_never_copy_it() {
         updates_never_copy_it(22, 256);
     }
 
     #[test]
-    fn updates_of_a_table_with_twenty_four_index_trees_and_more_memory_never_copy_it() {
-        updates_never_copy_it(22, 2_048);
+    fn updates_of_a_table_with_thirty_six_index_trees_and_more_memory_never_copy_it() {
+        updates_never_copy_it(34, 2_048);
     }
 
     fn updates_never_copy_it(sparse: usize, mebibytes: u64) {
