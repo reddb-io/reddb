@@ -887,10 +887,12 @@ impl crate::RedDBRuntime {
         let segment_used = if boundary == CheckpointBoundary::PostCommit {
             // Explicit transactions skip per-statement checkpoints while
             // `current_xid().is_some()`, so cached `SegmentArena` accounting
-            // can lag behind the batch just committed. Sample live segment
-            // bytes directly so transactional bulk loads page out before
-            // exceeding `resident_memory_bytes_max` (`B-46b`).
-            store.segment_memory_bytes()
+            // can lag behind the batch just committed. Add what is booked, or
+            // sample the live segment bytes, so transactional bulk loads page
+            // out before exceeding `resident_memory_bytes_max` (`B-46b`).
+            threshold.map_or(0, |threshold| {
+                self.segment_bytes_below(threshold, growth_bytes)
+            })
         } else {
             self.memory_accounting()
                 .used_bytes(MemoryPool::SegmentArena)
