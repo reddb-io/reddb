@@ -31,6 +31,20 @@ def marks_of(data):
     return found
 
 
+def records_of(data, at, end):
+    """The ends of the records of one write, or None if one is not a commit (type 7)."""
+    ends, at = [], at + MARK
+    while at < end:
+        if data[at] != 7:
+            return None
+        to = at + 29
+        for _ in range(struct.unpack_from("<I", data, at + 25)[0]):
+            to += 4 + struct.unpack_from("<I", data, to)[0]
+        at = to + 4
+        ends.append(at)
+    return ends if at == end else None
+
+
 class Main:
     def __init__(self, o):
         self.o, self.rng = o, random.Random(o.seed)
@@ -56,24 +70,36 @@ class Main:
         crash.must(line, "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)")
         for id in range(1, 6):
             crash.must(line, f"INSERT INTO t (id, note) VALUES ({id}, 'first')")
-        many = rng.choice([100, 300])
-        crash.must(line, "INSERT INTO t (id, note) VALUES " + ", ".join(f"({1000 + i}, '{'y' * 500}')" for i in range(many)))
+
+        # Clients that commit at once share a write: one with two commits or more is needed.
+        def large(client):
+            own = crash.Pg(server.pg)
+            for i in range(6):
+                crash.must(own, f"INSERT INTO t (id, note) VALUES ({1000 + client * 10 + i}, '{'y' * 20000}')")
+        threads = [threading.Thread(target=large, args=(client,)) for client in range(24)]
+        [t.start() for t in threads]; [t.join() for t in threads]
         server.end()
 
-        # As if the power had gone inside of the large write: its second part is missing.
-        waves = [(end - at, at, end, path) for path in logs_of(folder) for at, end in marks_of(path.read_bytes())]
-        size, start, end, path = max(waves, default=(0, 0, 0, None))
-        if size < 40 * BLOCK:
-            return [{"result": "no large write", "waves": len(waves), "largest": size}]
+        # As if the power had gone inside of that write: its first commit is there, the rest is missing.
+        waves = []
+        for path in logs_of(folder):
+            data = path.read_bytes()
+            for at, end in marks_of(data):
+                ends = records_of(data, at, end) if end <= len(data) else None
+                if ends and len(ends) > 1 and ends[1] - ends[0] > 30 * BLOCK:
+                    waves.append((at, end, ends, path))
+        if not waves:
+            return [{"result": "no write with two large commits"}]
+        start, end, ends, path = rng.choice(waves)
         data = bytearray(path.read_bytes())
-        cut = (start + size // 2) // BLOCK * BLOCK
+        cut = (ends[0] // BLOCK + 1) * BLOCK
         data[cut:] = bytes(len(data) - cut)
         path.write_bytes(data)
 
         server.launch()
         line = server.wait_ready()
         have = self.ids(line)
-        if have != set(range(1, 6)):
+        if not have >= set(range(1, 6)):
             server.end()
             return [{"result": "wrong rows after the cut", "rows": len(have), "log": path.name}]
         want, lock = set(have), threading.Lock()
@@ -91,9 +117,11 @@ class Main:
 
         data = path.read_bytes()
         after = [mark for mark in marks_of(data) if mark[0] > start]
-        shape = {"log": path.name, "large": [start, end], "after": after[:4], "marks": len(after)}
+        shape = {"log": path.name, "large": [start, end], "commits": len(ends), "cut": ends[0], "after": after[:4], "marks": len(after)}
         if len(after) < 2 or after[-1][1] >= end:
             return [shape | {"result": "no row behind the cut in this log"}]
+        if after[0] != (ends[0], ends[0] + MARK) or (start, end) not in marks_of(data):
+            return [shape | {"result": "no closing mark behind the first commit"}]
         results = []
         for n in range(self.o.damages + 1):
             copy = self.work / f"r{number}-{n}"
