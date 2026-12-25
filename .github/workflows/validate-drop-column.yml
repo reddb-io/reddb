@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [time, time with B-1044]
+        job: [library, time, time with B-1044]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
@@ -46,7 +46,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --bin red -- -D warnings
       - name: With B-1044
-        if: matrix.job != 'time'
+        if: matrix.job == 'time with B-1044'
         run: git apply .github/patches/b1044.patch
       - name: A million rows
         if: startsWith(matrix.job, 'time')
