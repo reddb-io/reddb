@@ -2012,3 +2012,7 @@ mod graph_tests;
 #[cfg(test)]
 #[path = "masking_policy_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "subquery_rights_tests.rs"]
+mod subquery_rights_tests;
