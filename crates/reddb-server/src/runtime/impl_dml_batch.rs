@@ -42,7 +42,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         ids: &[EntityId],
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
         capture_returning: bool,
@@ -102,19 +102,13 @@ impl RedDBRuntime {
         let mut pre_images = HashMap::new();
         let mut returned = Vec::new();
         let mut physical_returning = HashMap::new();
-        let snapshot = super::impl_core::capture_current_snapshot().map(|mut context| {
-            // A waited autocommit writer must recheck what its predecessor
-            // committed, rather than overwriting an older snapshot's xmax.
-            if active_xid.is_none() {
-                context.snapshot = context.manager.fresh_read_snapshot();
-                if let Some(view) = context.branch.as_mut() {
-                    let view = Arc::make_mut(view);
-                    view.epochs
-                        .insert(view.writer_epoch, context.snapshot.clone());
-                }
-            }
-            context
-        });
+        // A waited autocommit writer must recheck what its predecessor
+        // committed, rather than overwriting an older snapshot's xmax.
+        let snapshot = if active_xid.is_none() {
+            super::execution_context::fresh_current_snapshot()
+        } else {
+            super::impl_core::capture_current_snapshot()
+        };
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
@@ -300,6 +294,7 @@ impl RedDBRuntime {
             }
             let versioned_graph = (versioned_collection
                 || active_xid.is_some()
+                || self.graph_insert_xid().is_some()
                 || self.has_graph_contract(collection))
                 && matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
             let versioned_vector =
@@ -629,7 +624,7 @@ impl RedDBRuntime {
         &self,
         applied: &[AppliedEntityMutation],
         records: Option<StatementRecords<'_>>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<Vec<u64>> {
         if applied.is_empty() {
             return Ok(Vec::new());
@@ -889,18 +884,16 @@ impl RedDBRuntime {
                 .filter(|(col, _)| indexed_cols.contains(col))
                 .cloned()
                 .collect();
-            if !old_index_fields.is_empty() || !new_index_fields.is_empty() {
-                self.index_store_ref()
-                    .index_entity_replace_version(
-                        &applied.collection,
-                        old_version.id,
-                        applied.entity.id,
-                        &old_index_fields,
-                        &new_index_fields,
-                        || self.snapshot_manager().is_active(applied.entity.xmin),
-                    )
-                    .map_err(crate::RedDBError::Internal)?;
-            }
+            self.index_store_ref()
+                .index_entity_replace_version(
+                    &applied.collection,
+                    old_version.id,
+                    applied.entity.id,
+                    &old_index_fields,
+                    &new_index_fields,
+                    || self.snapshot_manager().is_active(applied.entity.xmin),
+                )
+                .map_err(crate::RedDBError::Internal)?;
             return Ok(());
         }
 

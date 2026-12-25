@@ -598,8 +598,12 @@ impl RedDBRuntime {
         epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch))
     }
 
-    /// Whether rows of these scopes can expire without a write.
+    /// Whether rows of these scopes can expire without a write. After a
+    /// definition change this loads the definitions under the publication
+    /// fence, so never call it while holding a lock of the stored answers.
     pub(super) fn result_depends_on_time(&self, scopes: &HashSet<String>) -> bool {
+        #[cfg(test)]
+        crash_tests::before_time_question();
         let db = self.inner.db.snapshot();
         if scopes.contains(ANY_COLLECTION) {
             // The stored answers expire too, but no statement reads them.
@@ -613,15 +617,14 @@ impl RedDBRuntime {
             .any(|scope| db.collection_has_timed_visibility(scope))
     }
 
-    fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
+    /// Whether no write changed the answer. The caller has asked
+    /// `result_depends_on_time` before: this one runs under the map lock.
+    fn result_cache_entry_unchanged(&self, entry: &RuntimeResultCacheEntry) -> bool {
         let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
-        if self.result_depends_on_time(&entry.scopes) {
-            return false;
-        }
         if runtime_table_entry
             && entry
                 .scopes
@@ -661,17 +664,26 @@ impl RedDBRuntime {
         {
             return None;
         }
-        // Backed configuration reads can take the publication fence. Writers
-        // already hold that fence when invalidating the map. Drop the map
-        // first and check its revision again after reading the TTL or capacity.
-        let (revision, volatile) = {
+        // Nobody takes the publication fence while holding a lock of the stored
+        // answers. Writers and definition changes hold the fence when they
+        // clear the map, so the two would wait for each other for good. Reading
+        // the configuration or the definitions can take the fence: drop the map
+        // first, and check its revision again under the lock.
+        let (revision, volatile, scopes) = {
             let cache = self.inner.result_blob_entries.read();
             let rev = self
                 .inner
                 .result_cache_revision
                 .load(std::sync::atomic::Ordering::SeqCst);
-            (rev, cache.4.contains(key))
+            let scopes = cache.0.get(key).map(|entry| entry.scopes.clone());
+            (rev, cache.4.contains(key), scopes)
         };
+        if scopes
+            .as_ref()
+            .is_some_and(|scopes| self.result_depends_on_time(scopes))
+        {
+            return None;
+        }
         if volatile {
             let ttl = self.result_cache_ttl_secs();
             let cache = self.inner.result_blob_entries.read();
@@ -684,7 +696,7 @@ impl RedDBRuntime {
                 return None;
             }
             let entry = cache.0.get(key)?;
-            return (self.result_cache_entry_reusable(entry)
+            return (self.result_cache_entry_unchanged(entry)
                 && entry.cached_at.elapsed().as_secs() < ttl)
                 .then(|| {
                     entry.l2_ready.get_or_init(|| ());
@@ -706,9 +718,11 @@ impl RedDBRuntime {
             {
                 return None;
             }
-            if let Some(entry) = cache.0.get(key) {
+            // An entry that came meanwhile is not checked for expiry yet. Its
+            // stored copy is, below.
+            if let Some(entry) = cache.0.get(key).filter(|_| scopes.is_some()) {
                 return self
-                    .result_cache_entry_reusable(entry)
+                    .result_cache_entry_unchanged(entry)
                     .then(|| entry.result.clone());
             }
         }
@@ -730,7 +744,9 @@ impl RedDBRuntime {
         // The lifecycle gate may close while the durable cache read is in
         // flight.  Re-check the decoded dependencies before publishing the
         // entry into L1 or returning its result.
-        if !self.result_cache_entry_reusable(&new_entry) {
+        if self.result_depends_on_time(&new_entry.scopes)
+            || !self.result_cache_entry_unchanged(&new_entry)
+        {
             return None;
         }
         let capacity = self.result_cache_capacity();
@@ -1266,6 +1282,14 @@ mod crash_tests {
     thread_local! {
         static INVALIDATE_ON_CONFIG: std::cell::Cell<Option<&'static str>> =
             const { std::cell::Cell::new(None) };
+        static BEFORE_TIME_QUESTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_time_question() {
+        if let Some(pause) = BEFORE_TIME_QUESTION.take() {
+            pause();
+        }
     }
 
     pub(super) fn invalidate_on_config_read(runtime: &RedDBRuntime, key: &str) {
@@ -1332,6 +1356,71 @@ mod crash_tests {
     #[test]
     fn cache_config_capacity_read_allows_invalidation_during_rehydration() {
         invalidate_during_lookup(super::RESULT_CACHE_CAPACITY_KEY);
+    }
+
+    #[test]
+    fn a_repeated_read_and_a_definition_change_do_not_wait_for_each_other() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(20);
+        const READ: &str = "SELECT id FROM kept ORDER BY id";
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("definitions.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .expect("preset"),
+        )
+        .expect("runtime");
+        for sql in [
+            "CREATE TABLE kept (id INT)",
+            "CREATE TABLE dropped (id INT)",
+            "INSERT INTO kept (id) VALUES (1)",
+            READ,
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let hits = runtime.result_cache_metrics().0;
+        runtime.execute_query(READ).expect("repeated read");
+        assert_eq!(
+            runtime.result_cache_metrics().0,
+            hits + 1,
+            "no stored answer"
+        );
+
+        // Stop a repeated read where it asks whether its rows can expire.
+        let (asks_tx, asks_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
+        let reader = runtime.clone();
+        std::thread::spawn(move || {
+            BEFORE_TIME_QUESTION.set(Some(Box::new(move || {
+                asks_tx.send(()).expect("report question");
+                let _ = resume_rx.recv_timeout(LIMIT);
+            })));
+            let rows = reader.execute_query(READ).map(|r| r.result.records.len());
+            let _ = read_tx.send(rows);
+        });
+        asks_rx.recv_timeout(LIMIT).expect("question");
+
+        // DROP keeps the publication fence, empties the cache of the
+        // definitions and then clears the stored answers.
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let writer = runtime.clone();
+        std::thread::spawn(move || {
+            let _ = drop_tx.send(writer.execute_query("DROP TABLE dropped").map(|_| ()));
+        });
+        let early = drop_rx.recv_timeout(Duration::from_secs(3));
+        resume_tx.send(()).expect("resume read");
+        let read = read_rx.recv_timeout(LIMIT);
+        let changed = early.or_else(|_| drop_rx.recv_timeout(LIMIT));
+        if read.is_err() || changed.is_err() {
+            // Closing the database would wait for the two threads as well.
+            std::mem::forget((runtime, directory));
+            panic!("the read and the definition change wait for each other");
+        }
+        assert_eq!(read.unwrap().expect("read"), 1);
+        changed.unwrap().expect("drop");
     }
 
     #[test]

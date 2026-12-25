@@ -583,6 +583,9 @@ enum BoundStatement {
         sql: String,
         expr: Box<QueryExpr>,
         params: Vec<Value>,
+        /// Whether `sql` with `params` says all that `expr` does. It doesn't
+        /// when `params` replace values that are written in `sql`.
+        text_says_all: bool,
     },
 }
 
@@ -730,11 +733,14 @@ impl<'a> QueryRequestExecutor<'a> {
                     self.runtime
                         .validated_request_commit_policy(commit_policy)?;
                 }
+                let text_says_all =
+                    prepared.binding == ParamBinding::UserPlaceholders || params.is_empty();
                 (
                     BoundStatement::Prepared {
                         sql: prepared.sql,
                         expr: Box::new(expr),
                         params,
+                        text_says_all,
                     },
                     kind,
                 )
@@ -818,7 +824,9 @@ impl<'a> QueryRequestExecutor<'a> {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
-                    BoundStatement::Prepared { sql, expr, params } => {
+                    BoundStatement::Prepared {
+                        sql, expr, params, ..
+                    } => {
                         let expr = (!names_a_scope).then_some(expr.as_ref());
                         (sql.as_str(), params.as_slice(), expr)
                     }
@@ -845,8 +853,14 @@ impl<'a> QueryRequestExecutor<'a> {
                 });
                 self.runtime.execute_bound_params(&sql, &params)
             }
-            BoundStatement::Prepared { sql, expr, .. } => {
-                self.runtime.execute_prepared_query(&sql, *expr)
+            BoundStatement::Prepared {
+                sql,
+                expr,
+                params,
+                text_says_all,
+            } => {
+                let values = text_says_all.then_some(params.as_slice());
+                self.runtime.execute_prepared(&sql, *expr, values)
             }
         };
         let still_in_transaction = self.runtime.current_xid().is_some();

@@ -26,12 +26,7 @@ impl RedDBRuntime {
     pub fn wal_archive_progress(&self) -> (u64, u64) {
         let current_lsn = self
             .primary_replication()
-            .map(|repl| {
-                repl.logical_wal_spool
-                    .as_ref()
-                    .map(|spool| spool.current_lsn())
-                    .unwrap_or_else(|| repl.wal_buffer.current_lsn())
-            })
+            .map(|repl| repl.current_logical_lsn())
             .unwrap_or_else(|| self.inner.cdc.current_lsn());
         let last_archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
         (current_lsn, last_archived_lsn)
@@ -61,6 +56,12 @@ impl RedDBRuntime {
                 )));
             }
             let started = std::time::Instant::now();
+            if let Some(primary) = self.primary_replication() {
+                // The archive is read from this file.
+                primary
+                    .complete_logical_spool()
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            }
             // Bind the descriptor, immutable bytes, and WAL frontier to one
             // publication cut. The remote upload happens after releasing the
             // fence so slow object storage does not block foreground writes.

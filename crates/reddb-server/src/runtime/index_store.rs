@@ -2678,6 +2678,8 @@ pub struct IndexStore {
     pub sorted: SortedIndexManager,
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
     pub(super) has_paged_btrees: std::sync::atomic::AtomicBool,
+    /// Held for reading by a save that may copy index trees beside statements.
+    pub(super) tree_copies: RwLock<()>,
     /// Registry of all created indices: (collection, index_name) → metadata
     pub(super) registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
     /// Collections whose physical candidate artifacts are not authoritative.
@@ -2689,7 +2691,7 @@ pub struct IndexStore {
     lifecycle_transition: Mutex<()>,
     // Keep identities stable across DROP/recreate, including queued writers.
     // The memory sampler never takes a topology lock.
-    topology: RwLock<HashMap<String, std::sync::Arc<RwLock<()>>>>,
+    topology: RwLock<HashMap<String, super::lock_order::CollectionTopology>>,
     indexed_mutations_active: AtomicUsize,
     indexed_mutation_generation: AtomicU64,
     // Per-collection view of the same interval. A collection's secondary
@@ -2936,6 +2938,7 @@ impl IndexStore {
             sorted: SortedIndexManager::new(),
             paged_btrees: RwLock::new(HashMap::new()),
             has_paged_btrees: std::sync::atomic::AtomicBool::new(false),
+            tree_copies: RwLock::new(()),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
             non_queryable_count: AtomicUsize::new(0),
@@ -3319,17 +3322,19 @@ impl IndexStore {
 
     /// Shared across row admission and maintenance; exclusive across topology
     /// changes, including the snapshot used to backfill. Release before events.
-    /// Lock order: row constraint -> topology -> reservation -> storage/index.
-    pub(crate) fn collection_topology_lock(&self, collection: &str) -> std::sync::Arc<RwLock<()>> {
+    /// See `lock_order` for what may be held when taking it.
+    pub(crate) fn collection_topology_lock(
+        &self,
+        collection: &str,
+    ) -> super::lock_order::CollectionTopology {
         if let Some(lock) = self.topology.read().get(collection) {
-            return std::sync::Arc::clone(lock);
+            return lock.clone();
         }
-        std::sync::Arc::clone(
-            self.topology
-                .write()
-                .entry(collection.to_string())
-                .or_insert_with(|| std::sync::Arc::new(RwLock::new(()))),
-        )
+        self.topology
+            .write()
+            .entry(collection.to_string())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn has_uuid_columns(&self, collection: &str) -> bool {
@@ -3495,7 +3500,11 @@ impl IndexStore {
         let mut failure: Option<crate::api::RedDBError> = None;
 
         manager.try_for_each_entity(read_bytes_max, |entity| {
-            if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+            if !matches!(
+                entity.kind,
+                crate::storage::EntityKind::TableRow { .. }
+                    | crate::storage::EntityKind::TimeSeriesPoint(_)
+            ) {
                 return true;
             }
             if check_row_bytes {
@@ -3506,6 +3515,21 @@ impl IndexStore {
                     )));
                     return false;
                 }
+            }
+            if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+                row_count += 1;
+                for index in &relevant {
+                    let columns = index.columns.iter();
+                    let fields: Vec<_> = columns
+                        .filter_map(|column| {
+                            let value = index_field_value_of_point(point, column)?;
+                            Some((column.clone(), value.into_owned()))
+                        })
+                        .collect();
+                    growth =
+                        growth.saturating_add(estimate_registered_index_growth(index, &fields));
+                }
+                return true;
             }
             let crate::storage::EntityData::Row(row) = &entity.data else {
                 return true;
@@ -3616,6 +3640,16 @@ impl IndexStore {
             }
         });
         if !all_direct {
+            return Ok(false);
+        }
+        // Only table rows take the short way. A time series has only points,
+        // so its first one tells.
+        let mut points = false;
+        manager.try_for_each_entity(read_bytes_max, |entity| {
+            points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
+            false
+        })?;
+        if points {
             return Ok(false);
         }
 
@@ -5525,6 +5559,17 @@ impl IndexStore {
         let fields = self.bound_fields(collection, fields);
         let fields = fields.as_ref();
         self.paged_btree_overlay_insert(collection, entity_id, fields)?;
+        self.insert_column_entries(collection, entity_id, fields)
+    }
+
+    /// Every index but the paged B-trees, whose entries need the whole row:
+    /// `fields` may be the one column that changed.
+    fn insert_column_entries(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
         self.hash
             .paged_overlay_insert(collection, entity_id, fields);
         let is_document = self.is_document_collection(collection);
@@ -5655,6 +5700,17 @@ impl IndexStore {
         };
         let fields = delete_fields.as_ref();
         self.paged_btree_overlay_delete(collection, entity_id, fields)?;
+        self.delete_column_entries(collection, entity_id, fields)
+    }
+
+    /// As [`Self::insert_column_entries`], for the entries to remove.
+    fn delete_column_entries(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        let is_document = self.is_document_collection(collection);
         self.hash
             .paged_overlay_delete(collection, entity_id, fields);
         self.hash.note_paged_retired(collection, entity_id);
@@ -5762,15 +5818,16 @@ impl IndexStore {
             self.moved_key_count.store(held.len(), Ordering::Release);
         }
 
+        // A row without any indexed column has an entry in a B-tree too.
+        self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
+        self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
         // The new version first: an INSERT that checks a primary key beside
         // this update must never find the key without any version.
         if !new_fields.is_empty() {
-            self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
             self.hash
                 .paged_overlay_insert(collection, new_id, new_fields);
         }
         if !old_fields.is_empty() {
-            self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
             if keep_moved {
                 let (kept, removed): (Vec<_>, Vec<_>) = old_fields
                     .iter()
@@ -6277,20 +6334,20 @@ impl IndexStore {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_delete(collection, entity_id, &[(col.clone(), old_value.clone())])?;
-            self.index_entity_insert(collection, entity_id, &[(col.clone(), new_value.clone())])?;
+            self.delete_column_entries(collection, entity_id, &[(col.clone(), old_value.clone())])?;
+            self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
         for (col, old_value) in &damage.removed {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_delete(collection, entity_id, &[(col.clone(), old_value.clone())])?;
+            self.delete_column_entries(collection, entity_id, &[(col.clone(), old_value.clone())])?;
         }
         for (col, new_value) in &damage.added {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_insert(collection, entity_id, &[(col.clone(), new_value.clone())])?;
+            self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
 
         // Single-source documents: an index on a promoted field (`score` or a
@@ -6310,12 +6367,12 @@ impl IndexStore {
             match (old_value, new_value) {
                 (Some(old), Some(new)) => {
                     if old.as_ref() != new.as_ref() {
-                        self.index_entity_delete(
+                        self.delete_column_entries(
                             collection,
                             entity_id,
                             &[(col.clone(), old.into_owned())],
                         )?;
-                        self.index_entity_insert(
+                        self.insert_column_entries(
                             collection,
                             entity_id,
                             &[(col.clone(), new.into_owned())],
@@ -6323,14 +6380,14 @@ impl IndexStore {
                     }
                 }
                 (Some(old), None) => {
-                    self.index_entity_delete(
+                    self.delete_column_entries(
                         collection,
                         entity_id,
                         &[(col.clone(), old.into_owned())],
                     )?;
                 }
                 (None, Some(new)) => {
-                    self.index_entity_insert(
+                    self.insert_column_entries(
                         collection,
                         entity_id,
                         &[(col.clone(), new.into_owned())],
@@ -6516,6 +6573,38 @@ pub(crate) fn index_field_value_from<'a>(
     }
     let root_value = field_value(root)?;
     super::join_filter::resolve_runtime_document_path_from_value(root_value, tail).map(Cow::Owned)
+}
+
+/// A point keeps its metric, time and value outside its other fields.
+pub(crate) fn index_field_value_of_point<'a>(
+    point: &'a crate::storage::TimeSeriesData,
+    column: &str,
+) -> Option<Cow<'a, Value>> {
+    match column {
+        "metric" => Some(Cow::Owned(Value::text(point.metric.as_str()))),
+        "timestamp_ns" | "timestamp" | "time" => {
+            Some(Cow::Owned(Value::UnsignedInteger(point.timestamp_ns)))
+        }
+        "value" => Some(Cow::Owned(Value::Float(point.value))),
+        _ => index_field_value_from(column, |name| point.fields.get(name)),
+    }
+}
+
+/// Everything an index can read from `entity`.
+pub(crate) fn index_fields_snapshot(
+    entity: &crate::storage::UnifiedEntity,
+) -> Vec<(String, Value)> {
+    let crate::storage::EntityData::TimeSeries(point) = &entity.data else {
+        return crate::application::ports::entity_row_fields_snapshot(entity);
+    };
+    let own = ["metric", "timestamp_ns", "timestamp", "time", "value"];
+    let own = own.into_iter().filter_map(|column| {
+        let value = index_field_value_of_point(point, column)?;
+        Some((column.to_string(), value.into_owned()))
+    });
+    let others = point.fields.iter();
+    let others = others.map(|(name, value)| (name.clone(), value.clone()));
+    own.chain(others).collect()
 }
 
 fn derive_index_entities_for_column(

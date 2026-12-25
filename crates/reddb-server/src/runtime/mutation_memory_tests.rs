@@ -913,6 +913,8 @@ fn bulk_update_wal_child() {
         let store = runtime.inner.db.snapshot().store();
         store.embedded_wal_overflow_checkpoint_count()
     };
+    // The worker that removes the replaced rows logs that, too.
+    let _no_removal = runtime.inner.mvcc_maintenance.lock();
     let (frames_before, checkpoints_before) = (log_frames(), checkpoints());
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")

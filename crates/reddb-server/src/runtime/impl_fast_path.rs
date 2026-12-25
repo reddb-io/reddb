@@ -114,6 +114,29 @@ pub(crate) struct FastParamUpdatePlan {
     statement: QueryExpr,
 }
 
+impl FastParamUpdatePlan {
+    /// Whether nobody has replaced version `id` since it was read. `cold` is
+    /// what `try_get_cold_with_metadata` gave for it, if it came from disk.
+    /// Ask under the publication lock: nobody else replaces a version then. If
+    /// another writer was first, the full executor reports the conflict.
+    ///
+    /// A row from disk has a copy in memory as soon as anybody marks it. The
+    /// file itself, and with it the revision, stays the same.
+    fn is_still_current(
+        &self,
+        id: crate::storage::unified::EntityId,
+        cold: &Option<(Option<crate::storage::Metadata>, u64)>,
+    ) -> bool {
+        match cold {
+            Some((_, revision)) => {
+                self.manager.get_with(id, |_| ()).is_none()
+                    && self.manager.is_cold_unchanged(id, *revision)
+            }
+            None => self.manager.get_with(id, |old| old.xmax == 0) == Some(true),
+        }
+    }
+}
+
 /// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause.
 fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
     insert.entity_type == reddb_rql::ast::InsertEntityType::Row
@@ -377,6 +400,15 @@ thread_local! {
     static FAST_POINT_LOOKUP_DOC_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How many statements of one runtime took each short way, on any thread.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ShortWays {
+    pub(super) updates: std::sync::atomic::AtomicU64,
+    pub(super) inserts: std::sync::atomic::AtomicU64,
+    pub(super) reads: std::sync::atomic::AtomicU64,
+}
+
 #[cfg(test)]
 pub(crate) fn reset_fast_param_insert_test_counters() {
     FAST_PARAM_INSERT_HITS.with(|c| c.set(0));
@@ -457,6 +489,49 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
     template.push_str(before_num);
     template.push_str(" $1");
     Some((template, Value::Integer(n)))
+}
+
+/// `n = 5, note = 'x'` with the values taken out: `n = $2, note = $3`, and the
+/// values. `None` for everything but plain names with whole numbers or simple
+/// strings, which the parser has to read.
+fn split_set_literals(set_clause: &str) -> Option<(String, Vec<Value>)> {
+    let mut template = String::with_capacity(set_clause.len() + 8);
+    let mut values = Vec::new();
+    let mut rest = set_clause.trim_start();
+    loop {
+        let (column, after) = rest.split_once('=')?;
+        if !is_plain_rql_ident(column.trim_end()) {
+            return None;
+        }
+        let after = after.trim_start();
+        let (value, after) = if let Some(text) = after.strip_prefix('\'') {
+            let (text, after) = text.split_once('\'')?;
+            // `''` is a quote inside of the string.
+            if text.contains('\\') || after.starts_with('\'') {
+                return None;
+            }
+            (Value::text(text), after)
+        } else {
+            let end = after
+                .find(|c: char| c == ',' || c.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            let (number, after) = after.split_at(end);
+            if number.starts_with('+') {
+                return None;
+            }
+            (Value::Integer(number.parse().ok()?), after)
+        };
+        values.push(value);
+        template.push_str(column.trim_end());
+        // `$1` is the key.
+        template.push_str(&format!(" = ${}", values.len() + 1));
+        let after = after.trim_start();
+        if after.is_empty() {
+            return Some((template, values));
+        }
+        rest = after.strip_prefix(',')?.trim_start();
+        template.push_str(", ");
+    }
 }
 
 /// Split an autocommit SQL literal `IN` lookup of the form
@@ -1693,6 +1768,10 @@ thread_local! {
     /// committed. A hook of the index store turns the fast way off.
     pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called when a fast update of this thread has read its row and not yet
+    /// locked the store to replace it.
+    pub(crate) static FAST_UPDATE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the text before `WHERE` selects the plain row.
@@ -2103,14 +2182,11 @@ impl RedDBRuntime {
 
     #[inline]
     fn fast_param_update_context_eligible(&self) -> bool {
-        // An UPDATE in a transaction needs its snapshot and its undo record. On
-        // a primary the full executor logs the new version and the record for
-        // the replicas as one write, so a crash keeps both or neither (B-452).
+        // An UPDATE in a transaction needs its snapshot and its undo record.
         !self
             .inner
             .transaction_state
             .in_transaction(current_connection_id())
-            && self.primary_replication().is_none()
             && self.fast_param_insert_context_eligible()
     }
 
@@ -3126,6 +3202,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            let reads = &self.inner.short_ways.reads;
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if plan.is_document() {
                 FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -4347,14 +4425,26 @@ impl RedDBRuntime {
             )));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
-        // Only intercept ad-hoc literal updates whose SET RHS is a constant
-        // arithmetic delta (`col = col +/- k`, e.g. `balance = balance + 1`),
-        // so ad-hoc statements with varying SET literals (`SET balance = 7000
-        // WHERE id = 7`) don't thrash `fast_param_update_cache` and instead
-        // share one normalized entry in `query_cache`.
         let set_pos = template.to_ascii_uppercase().find(" SET ")?;
         let where_pos = template.to_ascii_uppercase().rfind(" WHERE ")?;
         let set_clause = template.get(set_pos + 5..where_pos)?;
+        // The plan belongs to the text, so the values leave it: one plan for
+        // `SET n = 5` and `SET n = 6`.
+        if let Some((assignments, values)) = split_set_literals(set_clause) {
+            let sql = format!(
+                "{}{assignments}{}",
+                &template[..set_pos + 5],
+                &template[where_pos..]
+            );
+            let plan = self.resolve_fast_param_update_plan(&sql)?;
+            let params: Vec<Value> = std::iter::once(literal_val).chain(values).collect();
+            if plan.expected_param_count != params.len() {
+                return None;
+            }
+            return self.execute_fast_param_update_plan(query, &plan, &params);
+        }
+        // Of the others only `col = col +/- k`. A plan for every other text
+        // would push the useful ones out of the cache.
         if !set_clause.contains('+') && !set_clause.contains('-') {
             return None;
         }
@@ -5052,6 +5142,14 @@ impl RedDBRuntime {
         if let Err(error) = store.ensure_entity_replicable(&new_version) {
             return Some(Err(error.into()));
         }
+        // A primary and a server without a data file keep every version in
+        // memory, so the budget is asked before one is added. Held until the
+        // version is in place.
+        let _memory = if self.primary_replication().is_some() || self.keeps_rows_in_memory() {
+            Some(self.try_reserve_new_version(&plan.table, &new_version)?)
+        } else {
+            None
+        };
 
         let xid = snap_mgr.begin_in(&plan.table);
         let new_id = store.next_entity_id();
@@ -5087,16 +5185,28 @@ impl RedDBRuntime {
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
-        let persist_res = {
-            let publication = store.lock_publication_for_collection(&plan.table);
-            // Under this lock nobody else replaces a version. Another writer may
-            // have done it since the row was read: the full executor then
-            // reports the conflict.
-            let still_current = match &cold_old_hint {
-                Some((_, revision)) => plan.manager.is_cold_unchanged(old_id, *revision),
-                None => plan.manager.get_with(old_id, |old| old.xmax == 0) == Some(true),
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_READ.take() {
+            pause();
+        }
+        let mut records = self.statement_records(1);
+        let persist_res = if let Some(records) = &mut records {
+            let logged = self.log_point_update_with_record(
+                plan,
+                old_version,
+                new_version,
+                cold_old_hint,
+                coerced_pk.as_ref(),
+                xid,
+            );
+            let Some(logged) = logged else {
+                snap_mgr.rollback(xid);
+                return None;
             };
-            if !still_current {
+            logged.map(|last_lsn| records.last_lsn = last_lsn)
+        } else {
+            let publication = store.lock_publication_for_collection(&plan.table);
+            if !plan.is_still_current(old_id, &cold_old_hint) {
                 drop(publication);
                 snap_mgr.rollback(xid);
                 return None;
@@ -5120,6 +5230,7 @@ impl RedDBRuntime {
                 }
                 Err(error) => Err(error),
             }
+            .map_err(|error| RedDBError::Internal(error.to_string()))
         };
         if let Err(error) = persist_res {
             let _ = self.revive_versioned_update(
@@ -5128,9 +5239,9 @@ impl RedDBRuntime {
                 new_id,
                 xid,
                 0,
-                topology_lock.read_recursive(),
+                topology_lock.read(),
             );
-            return Some(Err(RedDBError::Internal(error.to_string())));
+            return Some(Err(error));
         }
 
         #[cfg(test)]
@@ -5177,17 +5288,90 @@ impl RedDBRuntime {
             "row",
             None,
         );
-        self.invalidate_result_cache_for_table(&plan.table);
         self.note_table_write_with_ranges(&plan.table, true);
+        // Last: the row is stored, also when no replica answers in time.
+        if let Some(records) = records {
+            if let Err(error) = records.send() {
+                return Some(Err(error));
+            }
+        }
         #[cfg(test)]
         FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
 
+        #[cfg(test)]
+        self.inner
+            .short_ways
+            .updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
             1,
             "update",
             "runtime-dml-fast",
         )))
+    }
+
+    /// On a primary: stores the new version of a row and logs what the replicas
+    /// get for it in the same batch, so a crash keeps both or neither (B-452).
+    ///
+    /// Returns the position of the record when the batch is on disk. After an
+    /// error the caller takes the row back. `None`: another writer has replaced
+    /// the old version since it was read, and nothing was changed here.
+    fn log_point_update_with_record(
+        &self,
+        plan: &FastParamUpdatePlan,
+        old_version: crate::storage::UnifiedEntity,
+        new_version: crate::storage::UnifiedEntity,
+        cold_old_hint: Option<(Option<crate::storage::Metadata>, u64)>,
+        key: &Value,
+        xid: u64,
+    ) -> Option<RedDBResult<u64>> {
+        let store = self.inner.db.snapshot().store();
+        let (old_id, new_id) = (old_version.id, new_version.id);
+        let mut replaced = false;
+        let install = || {
+            if !plan.is_still_current(old_id, &cold_old_hint) {
+                replaced = true;
+                return Err(RedDBError::Internal("the row was replaced".into()));
+            }
+            store
+                .install_versioned_table_row_update_enqueued_with_cold_hint(
+                    &plan.table,
+                    old_version,
+                    new_version,
+                    None,
+                    cold_old_hint,
+                )
+                .map(drop)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let record = |_: &()| -> RedDBResult<Vec<crate::replication::cdc::ChangeRecord>> {
+            let row = plan
+                .manager
+                .get(new_id)
+                .ok_or_else(|| RedDBError::Internal("the updated row is missing".into()))?;
+            // An UPDATE with an assignment to the key does not come here, so
+            // the key of the old version is the one of the statement.
+            let previous_key = [(
+                plan.expected_row_schema[plan.pk_col_idx].clone(),
+                key.clone(),
+            )];
+            let mut record = self.prebuilt_record(
+                0,
+                crate::replication::cdc::ChangeOperation::Update,
+                &plan.table,
+                &row,
+                "row",
+                None,
+                &previous_key,
+            )?;
+            self.capture_publication(&mut record);
+            Ok(vec![record])
+        };
+        let logged = self
+            .change_rows_with_records(xid, None, install, record)
+            .and_then(|((), last_lsn)| last_lsn);
+        (!replaced).then_some(logged)
     }
 
     /// Compiled zero-parse fast path for parameterized relational
@@ -5376,6 +5560,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            let inserts = &self.inner.short_ways.inserts;
+            inserts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if in_tx {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5537,6 +5723,11 @@ impl RedDBRuntime {
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
         match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
             Ok(inserted) => {
+                #[cfg(test)]
+                self.inner
+                    .short_ways
+                    .inserts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if inserted > 0 {
                     self.note_table_write(&table);
                 }
@@ -6155,10 +6346,11 @@ mod tests {
         assert!(rt.needs_constraint_publication("pets"));
         let index_store = rt.index_store_ref();
         let store = rt.db().store();
+        let locks = rt.locks_to_change("pets");
 
         let (took, inserted) = std::thread::scope(|scope| {
-            // The INSERT takes the fence again below; this is its first part.
-            let fence = store.vault_publication_lock.lock();
+            // The INSERT takes the same locks again below; this is its first part.
+            let held = locks.lock();
             let checkpoint = scope.spawn(|| {
                 let _gate = index_store.admit_checkpoint().expect("nobody is inside");
                 let _fence = store.vault_publication_lock.lock();
@@ -6171,7 +6363,7 @@ mod tests {
             let started = std::time::Instant::now();
             let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
             let took = started.elapsed();
-            drop(fence);
+            drop(held);
             checkpoint.join().expect("checkpoint");
             (took, inserted)
         });
@@ -6632,19 +6824,20 @@ mod tests {
         });
         assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
 
+        // The short way does not need the shared plan. It does not read parentheses.
         // Repeated normalized UPDATEs with different BIGINT PK literals must populate
         // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
         // path does not mutate `hits`, so verify the normalized shape entry exists
         // and carries `parameter_count == 2` across all 10 varying literal updates).
         for id in 1..=10i64 {
             rt.execute_query(&format!(
-                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                "UPDATE accounts SET balance = {} WHERE (id = {id})",
                 id * 1000
             ))
             .expect("update");
         }
         let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
-            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+            "UPDATE accounts SET balance = 7000 WHERE (id = 7)",
         );
         assert_eq!(binds.len(), 2);
         let cache = rt.inner.query_cache.read();

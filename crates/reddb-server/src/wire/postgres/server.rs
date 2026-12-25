@@ -4360,7 +4360,8 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     {
         "23505" // unique_violation
     } else if detail.starts_with("missing required column '")
-        || (detail.starts_with("column '") && detail.ends_with("' cannot be null"))
+        || (detail.starts_with("column '")
+            && (detail.ends_with("' cannot be null") || detail.contains("' can't be not null: ")))
         || (detail.starts_with("primary key '") && detail.contains("' requires non-null column '"))
     {
         "23502" // not_null_violation
@@ -4462,6 +4463,8 @@ mod tests {
             "CREATE TABLE filled (id INTEGER, v INTEGER NOT NULL CHECK (v > 0))",
             "INSERT INTO filled (id, v) VALUES (1, 1)",
             "CREATE TABLE child (id INTEGER, p INTEGER, FOREIGN KEY (p) REFERENCES pk (id))",
+            "CREATE TABLE gaps (id INTEGER, v INTEGER)",
+            "INSERT INTO gaps (id) VALUES (1)",
         ] {
             runtime.execute_query(sql).expect(sql);
         }
@@ -4497,6 +4500,14 @@ mod tests {
                 "23514",
             ),
             ("UPDATE filled SET v = -1 WHERE id = 1".to_string(), "23514"),
+            (
+                "ALTER TABLE gaps ALTER COLUMN v SET NOT NULL".to_string(),
+                "23502",
+            ),
+            (
+                "ALTER TABLE gaps ADD COLUMN w INTEGER NOT NULL".to_string(),
+                "23502",
+            ),
         ];
         for table in ["pk", "con", "bt", "ha"] {
             let first = format!("INSERT INTO {table} (id, v) VALUES (1, 1), (2, 2)");

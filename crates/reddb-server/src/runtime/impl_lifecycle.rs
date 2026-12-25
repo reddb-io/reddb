@@ -559,6 +559,8 @@ impl RedDBRuntime {
                 options.background_work,
             ))),
             inner: Arc::new(RuntimeInner {
+                #[cfg(test)]
+                short_ways: Default::default(),
                 legacy_uuid_conflicts: Default::default(),
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
@@ -1702,6 +1704,7 @@ impl RedDBRuntime {
             && !runtime.db().options().read_only
         {
             runtime.start_count_projection_worker();
+            runtime.start_old_index_check();
         }
 
         // Issue #583 slice 10 — ContinuousMaterializedView scheduler.
@@ -1891,8 +1894,9 @@ impl RedDBRuntime {
     /// the collection was never created (e.g. a `DROP MATERIALIZED
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         if store.get_collection(name).is_none() {
             return Ok(());
         }

@@ -1349,6 +1349,8 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    #[cfg(test)]
+    short_ways: impl_fast_path::ShortWays,
     legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
     db: crate::replication::swap_db::SwapDb<RedDB>,
@@ -2195,8 +2197,8 @@ mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
-pub(crate) mod chunk_list;
 mod change_by_id;
+pub(crate) mod chunk_list;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2278,7 +2280,7 @@ mod impl_native;
 mod impl_physical;
 mod impl_primary_replica_file;
 mod impl_probabilistic;
-pub(crate) use impl_probabilistic::SKETCHES_STATE_COLLECTION;
+pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTION};
 #[cfg(test)]
 mod definitions_order_tests;
 pub mod impl_queue;
@@ -2334,14 +2336,19 @@ mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
+pub(crate) mod lock_order;
 #[cfg(test)]
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod short_way_tests;
 #[cfg(test)]
 mod short_write_tests;
 mod side_values;
-pub(crate) use index_store::value_to_bytes_cow;
+pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
+mod not_null_rows;
+mod old_index_entries;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
@@ -2349,7 +2356,7 @@ mod sealed_timeseries;
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
-pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
+pub(crate) use impl_fast_path::{FAST_UPDATE_LOGGED, FAST_UPDATE_READ};
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
@@ -2404,6 +2411,7 @@ pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
 mod nested_from;
+mod new_rows;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;
@@ -2446,6 +2454,7 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
+mod tree_writer;
 pub(crate) use red_schema::{
     render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
 };

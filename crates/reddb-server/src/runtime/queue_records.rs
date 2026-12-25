@@ -55,7 +55,7 @@ impl QueueRecords {
 }
 
 /// The records of one command as one transaction, if that is not too large.
-fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
+pub(super) fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
     if records.len() < 2 || records.len() > MAX_PENDING_RECORDS {
         return records;
     }

@@ -4,6 +4,7 @@ use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
+use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
 use reddb_rql::ast::TableSource;
 // Authorization surface moved to `super::authz` (issue #1622). Re-export the
@@ -553,15 +554,57 @@ impl RedDBRuntime {
         query: &str,
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
+        self.execute_prepared(query, expr, None)
+    }
+
+    /// [`Self::execute_prepared_query`] for a statement whose `$1` … are
+    /// `values`. One row by its key takes the same short way as over
+    /// [`Self::execute_query_with_params`]. `None`: `query` alone doesn't say
+    /// what `expr` does, so only `expr` may run.
+    pub(super) fn execute_prepared(
+        &self,
+        query: &str,
+        expr: QueryExpr,
+        values: Option<&[Value]>,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
         let result = self.with_definitions(|| {
             self.in_statement_scope(query, |query| {
+                if let Some(result) = values.and_then(|values| self.take_short_way(query, values)) {
+                    return result;
+                }
                 self.execute_bound_query_expr_in_frame(query, expr)
             })
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
+    }
+
+    /// Run a statement on one row, or an `INSERT` of a few, without its frame.
+    /// `None`: it needs the long way. Each short way checks who asks, the
+    /// table, and what else runs.
+    fn take_short_way(
+        &self,
+        query: &str,
+        values: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if values.is_empty() {
+            let in_transaction = self
+                .inner
+                .transaction_state
+                .in_transaction(current_connection_id());
+            if in_transaction || self.inner.query_audit.has_rules() {
+                return None;
+            }
+            return self
+                .try_fast_literal_indexed_lookup(query)
+                .or_else(|| self.try_fast_literal_batch_insert(query))
+                .or_else(|| self.try_fast_literal_point_update(query));
+        }
+        self.try_fast_param_indexed_lookup(query, values)
+            .or_else(|| self.try_fast_param_insert(query, values))
+            .or_else(|| self.try_fast_param_update(query, values))
     }
 
     /// Run a statement in the scope that its `WITHIN` prefix names, for this
@@ -675,24 +718,9 @@ impl RedDBRuntime {
                 if let Some(result) = self.try_fast_entity_lookup(query) {
                     return result;
                 }
-                if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
-                    return result;
-                }
-                if let Some(result) = self.try_fast_literal_batch_insert(query) {
-                    return result;
-                }
-                if let Some(result) = self.try_fast_literal_point_update(query) {
-                    return result;
-                }
             }
         }
-        if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
-            return result;
-        }
-        if let Some(result) = self.try_fast_param_insert(query, params) {
-            return result;
-        }
-        if let Some(result) = self.try_fast_param_update(query, params) {
+        if let Some(result) = self.take_short_way(query, params) {
             return result;
         }
         let (parsed, vectors) = self.parameterized_query_ast(query)?;
@@ -2168,6 +2196,10 @@ impl RedDBRuntime {
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
                         let has_foreign_keys = self.db().has_foreign_keys(None);
+                        // A COMMIT that fails undoes its updates while it holds the
+                        // keys and the store lock.
+                        let updated = self.topologies_of_updates(conn_id);
+                        let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
                         let _vault_guard =
                             (has_vault_writes || has_graph_contracts || has_foreign_keys)
@@ -2286,6 +2318,7 @@ impl RedDBRuntime {
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
+                                drop(updated);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {
@@ -3421,8 +3454,10 @@ impl RedDBRuntime {
         };
         let mut actual_model = found.declared_model.unwrap_or(found.model);
         if found.declared_model.is_none() && actual_model != expected_model {
-            // Another client may just be creating it.
-            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            // Another client may just be creating it, with the store lock.
+            let store = self.inner.db.snapshot().store();
+            let _created = (!publication_fence::held_by_current_thread())
+                .then(|| store.vault_publication_lock.lock());
             if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
                 actual_model = contract.declared_model;
             }

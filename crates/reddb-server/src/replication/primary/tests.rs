@@ -1071,6 +1071,7 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     }
     assert!(primary.sync_durable_projections().is_err());
     assert!(primary.needs_boot_projection_reconcile());
+    assert!(primary.projection_failures_total() > 0);
     // The error is reported once. A later sync must not count what is missing.
     primary.sync_durable_projections().unwrap();
     assert_eq!(primary.durable_projection_lsn(), 1);
@@ -1091,13 +1092,44 @@ fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
     b554_assert_both_files(&primary, 5);
 }
 
-/// B-554: without a connected replica, a record is written directly. Earlier
-/// ones can still wait for the background worker.
+/// B-866: the records are safe in the log, so a statement does not wait for
+/// the two files, with a connected replica or without one.
+#[test]
+fn a_statement_waits_for_the_files_only_when_much_is_waiting() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let busy = primary.primary_replica_wal_lock.lock().unwrap();
+    b554_send(&primary, &[1]).unwrap();
+    b554_send(&primary, &[2]).unwrap();
+    assert_eq!(primary.current_logical_lsn(), 2);
+    assert_eq!(primary.durable_projection_lsn(), 0);
+    let large = WAITING_PROJECTION_BYTES_MAX;
+    std::thread::scope(|scope| {
+        let send = |lsn: u64| {
+            primary.try_append_logical_records_outbox_backed(&mut [(lsn, vec![0; large])])
+        };
+        let waits = scope.spawn(move || send(3));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(primary.current_logical_lsn(), 2);
+        drop(busy);
+        waits.join().unwrap().unwrap();
+    });
+    let spool = primary.complete_logical_spool().unwrap().expect("spool");
+    let records = spool.read_since(0, 100).expect("read spool");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].1.len(), large);
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 3);
+    assert_eq!(primary.projection_failures_total(), 0);
+}
+
+/// B-554: some records are written directly. Earlier ones can still wait for
+/// the background worker.
 #[test]
 fn a_direct_write_waits_for_the_records_in_the_background() {
     let directory = tempfile::tempdir().expect("fixture");
     let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
-    let stream = primary.register_active_wal_stream();
+    let send_now = |lsn: u64| primary.try_append_logical_records(&mut [(lsn, vec![lsn as u8])]);
     b554_send(&primary, &[1]).unwrap();
     primary.sync_durable_projections().unwrap();
 
@@ -1105,9 +1137,8 @@ fn a_direct_write_waits_for_the_records_in_the_background() {
     b554_send(&primary, &[2]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
     b554_send(&primary, &[3]).unwrap();
-    drop(stream);
     std::thread::scope(|scope| {
-        let direct = scope.spawn(|| b554_send(&primary, &[4]));
+        let direct = scope.spawn(|| send_now(4));
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(busy);
         direct.join().unwrap().unwrap();
@@ -1119,7 +1150,7 @@ fn a_direct_write_waits_for_the_records_in_the_background() {
             .load(std::sync::atomic::Ordering::Acquire)
     };
     assert_eq!(waiting(), 0);
-    b554_send(&primary, &[5]).unwrap();
+    send_now(5).unwrap();
     assert_eq!(waiting(), 0);
     primary.sync_durable_projections().unwrap();
     b554_assert_both_files(&primary, 5);

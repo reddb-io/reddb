@@ -181,6 +181,8 @@ struct ScannedLog {
     incomplete_tail: bool,
     /// The last write is not complete, and only zeros stand in its place.
     dropped_end: bool,
+    /// Bytes of the last write that lie behind the end of the file.
+    missing: u64,
 }
 
 pub(crate) fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
@@ -355,7 +357,11 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Read an existing V4 log through `raw` to find where it goes on: behind
     /// its last mark or record, or in front of a write that never finished.
-    fn scan_v4(raw: &mut V::File, header: reddb_file::WalFileHeader) -> io::Result<ScannedLog> {
+    fn scan_v4(
+        raw: &mut V::File,
+        header: reddb_file::WalFileHeader,
+        file_len: u64,
+    ) -> io::Result<ScannedLog> {
         raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
         let reader = io::BufReader::with_capacity(WAL_BUFFER_BYTES, RawReader(raw));
         let mut frames = reddb_file::WalFrames::new(reader, header, WAL_DEFAULT_TERM);
@@ -373,6 +379,9 @@ impl<V: Vfs> WalWriter<V> {
             last_wave_start: frames.last_wave_start(),
             incomplete_tail,
             dropped_end: !incomplete_tail && frames.last_wave_is_shorter(),
+            missing: frames
+                .last_wave_end()
+                .map_or(0, |end| end.saturating_sub(file_len)),
         })
     }
 
@@ -448,7 +457,17 @@ impl<V: Vfs> WalWriter<V> {
                 // Reopening after a small or interrupted checkpoint must not need
                 // free space: growth waits until an append actually needs it.
                 header_marked = decoded.marked;
-                let found = Self::scan_v4(&mut raw, decoded)?;
+                let found = Self::scan_v4(&mut raw, decoded, existing_len)?;
+                if found.missing > 0 {
+                    // No crash shortens the file, but a copy can end too early.
+                    tracing::warn!(
+                        path = %path.display(),
+                        byte = found.records_end,
+                        missing_bytes = found.missing,
+                        "the log file ends before its last write does; the rest of this write \
+                         is dropped, although it can have been confirmed"
+                    );
+                }
                 if let Some(start) = found.last_wave_start.filter(|_| !fs_profile.is_volatile) {
                     Self::write_again(&mut raw, start, found.end)
                         .map_err(|error| refused_at_a_start(path, &error))?;
@@ -561,7 +580,7 @@ impl<V: Vfs> WalWriter<V> {
     /// damage: behind a mark, or as the first one of a marked log.
     fn close_scanned_log(&mut self, found: &ScannedLog) -> io::Result<()> {
         let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
-        if found.dropped_end {
+        if found.dropped_end && found.missing == 0 {
             tracing::warn!(
                 path = %self.path.display(),
                 byte = found.records_end,
@@ -2140,6 +2159,82 @@ mod tests {
             io::ErrorKind::InvalidData,
             "bitrot must report InvalidData, not UnexpectedEof"
         );
+    }
+
+    /// A crash does not shorten the log, so what is missing then can have been
+    /// confirmed. The server starts, but its log says so (B-1017).
+    #[test]
+    fn a_log_file_that_ends_inside_its_last_write_gets_a_warning() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let commit = |tx_id| WalRecord::TxCommitBatch {
+            tx_id,
+            actions: vec![vec![0xA5; 700]],
+        };
+        let (_guard, path) = temp_wal("short_log");
+        // Two writes of two commits each.
+        let (mut starts, mut end) = (Vec::new(), 0);
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("open");
+            for tx_id in [1, 3] {
+                let start = writer.current_lsn();
+                let mut wave = vec![0; reddb_file::WAL_WAVE_MARK_BYTES];
+                for tx_id in [tx_id, tx_id + 1] {
+                    starts.push(start + wave.len() as u64);
+                    wave.extend(commit(tx_id).encode());
+                }
+                reddb_file::complete_wal_wave_mark(&mut wave, start).expect("mark");
+                writer.append_bytes_and_sync(&wave).expect("append");
+                end = writer.current_lsn();
+            }
+        }
+        let whole = std::fs::read(&path).expect("log");
+        // How long the file is, and how many commits are left.
+        for (length, commits) in [
+            (whole.len() as u64, 4),
+            (end, 4),
+            (end - 1, 3),
+            (starts[3] + 1, 3),
+            // Between two records: what is left can be read to its end.
+            (starts[3], 3),
+            (starts[3] - 1, 2),
+            (starts[2], 2),
+        ] {
+            std::fs::write(&path, &whole[..length as usize]).expect("cut");
+            let output = Output::default();
+            let sink = output.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || sink.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                WalWriter::open_preallocated(&path).expect("open again");
+            });
+            let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let missing = end.saturating_sub(length);
+            if missing == 0 {
+                assert_eq!(log, "", "{length}");
+            } else {
+                assert_eq!(log.lines().count(), 1, "{length}: {log}");
+                let bytes = format!("\"missing_bytes\":{missing}");
+                assert!(log.contains(&bytes), "{length}: {log}");
+                assert!(log.contains("can have been confirmed"), "{length}: {log}");
+            }
+            let records = super::super::reader::WalReader::open(&path)
+                .expect("reader")
+                .iter()
+                .take_while(Result::is_ok);
+            assert_eq!(records.count(), commits, "{length}");
+        }
     }
 
     #[test]

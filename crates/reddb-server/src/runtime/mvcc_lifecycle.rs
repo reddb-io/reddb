@@ -20,6 +20,7 @@
 
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
+use super::tree_writer::TreeWriter;
 use super::*;
 use crate::replication::cdc::ChangeRecord;
 
@@ -194,10 +195,38 @@ impl Drop for DeferredUpdate {
                 self.new_id,
                 self.update.xid,
                 self.previous_xmax,
-                topology.read_recursive(),
+                topology.read(),
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
+        }
+    }
+}
+
+/// What a statement that deletes rows locks before it begins.
+enum LocksOfDelete {
+    All(crate::runtime::lock_order::CollectionLocks),
+    Rows(crate::runtime::lock_order::LocksBeforeKeys),
+}
+
+/// Held for the whole statement. One of the two is there.
+struct HeldLocksOfDelete<'a> {
+    _all: Option<crate::runtime::lock_order::HeldCollectionLocks<'a>>,
+    _rows: Option<(
+        Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
+        crate::runtime::lock_order::TopologyRead<'a>,
+    )>,
+}
+
+impl LocksOfDelete {
+    fn lock(&self) -> HeldLocksOfDelete<'_> {
+        let (all, rows) = match self {
+            Self::All(locks) => (Some(locks.lock()), None),
+            Self::Rows(locks) => (None, Some(locks.lock())),
+        };
+        HeldLocksOfDelete {
+            _all: all,
+            _rows: rows,
         }
     }
 }
@@ -315,6 +344,15 @@ impl Drop for DeferredUpdates {
             }
         }
     }
+}
+
+/// The collections of the updates that this thread has captured.
+pub(super) fn captured_update_collections() -> std::collections::BTreeSet<String> {
+    DEFERRED_UPDATES.with(|slot| {
+        let pending = slot.borrow();
+        let updates = pending.iter().flatten();
+        updates.map(|update| update.collection.clone()).collect()
+    })
 }
 
 pub(crate) fn autocommit_update_capture_available() -> bool {
@@ -517,12 +555,15 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_insert_writer(None, f)
+        self.with_insert_writer(None, None, f)
     }
 
-    fn with_insert_writer<T>(
+    /// `document` is the statement of a document insert, `tree` a command that
+    /// changes a tree.
+    pub(super) fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
+        tree: Option<&TreeWriter<'_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
@@ -559,6 +600,40 @@ impl RedDBRuntime {
             return result;
         }
         self.checkpoint_before_statement()?;
+        let locks = match tree {
+            Some(tree) => Some(self.locks_to_delete_from(tree.collection)?),
+            None => None,
+        };
+        let mut last_lsn = 0;
+        let result = {
+            let _locks = locks.as_ref().map(LocksOfDelete::lock);
+            // The locks of a change let no other command in anyway.
+            let _turn = match (tree, &locks) {
+                (Some(tree), Some(LocksOfDelete::Rows(_))) => Some(tree.wait_for_turn(self)),
+                _ => None,
+            };
+            let result = self.write_as_inserts(document, tree.is_some(), &mut last_lsn, f);
+            if let Some(tree) = tree {
+                tree.finish(result.is_ok());
+            }
+            result
+        };
+        let sent = self.send_logged_records(last_lsn);
+        let value = result?;
+        sent?;
+        Ok(value)
+    }
+
+    /// The part of [`Self::with_insert_writer`] that needs its locks. Sets
+    /// `last_lsn` to the last record for the replicas.
+    fn write_as_inserts<T>(
+        &self,
+        document: Option<&InsertQuery>,
+        one_record: bool,
+        last_lsn: &mut u64,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let connection_id = current_connection_id();
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
@@ -572,7 +647,7 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
-            records,
+            mut records,
             mut graph_writer,
         } = capture.finish();
         if result.is_err() {
@@ -598,7 +673,6 @@ impl RedDBRuntime {
                 && matches!(self.vcs_is_versioned(&query.table), Ok(false))
         });
         let mut pending = None;
-        let mut last_lsn = 0;
         let published = deletions
             .publish(self, || {
                 updates.prepare()?;
@@ -616,8 +690,12 @@ impl RedDBRuntime {
                     updates.commit();
                     return Ok(());
                 }
+                if one_record {
+                    super::transactional_replication::forget_outdated_rows(&store, &mut records)?;
+                    records = super::queue_records::join(records);
+                }
                 let logged = self.log_rows_and_records(actions, records, 0)?;
-                last_lsn = self.finish_logged_records(logged)?;
+                *last_lsn = self.finish_logged_records(logged)?;
                 self.publish_turbo_batch(connection_id);
                 if let Some(writer) = &mut graph_writer {
                     writer.commit();
@@ -641,9 +719,7 @@ impl RedDBRuntime {
                 Ok(())
             });
         self.flush_deferred_cache_invalidation();
-        let sent = self.send_logged_records(last_lsn);
         published?;
-        sent?;
         result
     }
 
@@ -667,7 +743,7 @@ impl RedDBRuntime {
                         c.declared_model == crate::catalog::CollectionModel::Document
                     }));
         if is_document_insert {
-            self.with_insert_writer(Some(query), f)
+            self.with_insert_writer(Some(query), None, f)
         } else if Self::is_vector_batch(query)
             || (matches!(
                 query.entity_type,
@@ -875,10 +951,46 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
+        self.with_deferred_store_wal_and_records(capture_autocommit_events, None, f)
+    }
+
+    /// A `DELETE` with events keeps its row locks until everything is written,
+    /// and that step needs the topology. So the topology comes first and stays.
+    pub(crate) fn with_deferred_store_wal_for_delete<T>(
+        &self,
+        query: &DeleteQuery,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal_and_records(
+            self.delete_may_emit_events(query),
+            Some(&query.table),
+            f,
+        )
+    }
+
+    /// The same choice as in `execute_delete`.
+    fn locks_to_delete_from(&self, table: &str) -> RedDBResult<LocksOfDelete> {
+        Ok(
+            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
+                LocksOfDelete::All(self.locks_to_change(table))
+            } else {
+                LocksOfDelete::Rows(self.locks_before_keys(table))
+            },
+        )
+    }
+
+    /// A whole statement, and then its records for the replicas.
+    fn with_deferred_store_wal_and_records<T>(
+        &self,
+        capture_autocommit_events: bool,
+        deletes_from: Option<&str>,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
         let mut last_lsn = 0;
         let result = self.with_deferred_store_wal(
             capture_autocommit_events,
             CheckpointBoundary::Statement,
+            deletes_from,
             &mut last_lsn,
             f,
         );
@@ -905,7 +1017,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, last_lsn, f)
+        self.with_deferred_store_wal(true, boundary, None, last_lsn, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -924,6 +1036,7 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        deletes_from: Option<&str>,
         last_lsn: &mut u64,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
@@ -936,6 +1049,11 @@ impl RedDBRuntime {
             return f();
         }
 
+        let locks = match deletes_from {
+            Some(table) => Some(self.locks_to_delete_from(table)?),
+            None => None,
+        };
+        let _locks = locks.as_ref().map(LocksOfDelete::lock);
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
@@ -1565,6 +1683,25 @@ impl RedDBRuntime {
         }
     }
 
+    /// The collections with updates of the open transaction, sorted by name.
+    pub(crate) fn topologies_of_updates(
+        &self,
+        conn_id: u64,
+    ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+        let updates = self.inner.pending_versioned_updates.read();
+        let collections: std::collections::BTreeSet<&String> = updates
+            .get(&conn_id)
+            .into_iter()
+            .flatten()
+            .map(|(collection, ..)| collection)
+            .collect();
+        let indexes = self.index_store_ref();
+        collections
+            .into_iter()
+            .map(|collection| indexes.collection_topology_lock(collection))
+            .collect()
+    }
+
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
         let Some(pending) = self
             .inner
@@ -1618,7 +1755,7 @@ impl RedDBRuntime {
         new_id: crate::storage::EntityId,
         xid: u64,
         previous_xmax: u64,
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
         let store = self.inner.db.snapshot().store();

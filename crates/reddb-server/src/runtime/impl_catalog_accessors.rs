@@ -274,6 +274,9 @@ impl RedDBRuntime {
             )?;
         }
         let store = self.inner.db.snapshot().store();
+        // A caller that holds the publication lock copies nothing beside others.
+        let _tree_copies = (!store.vault_publication_lock.is_owned_by_current_thread())
+            .then(|| self.index_store_ref().tree_copies.read_recursive());
         let accounting = self.memory_accounting();
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
@@ -362,7 +365,7 @@ impl RedDBRuntime {
                     let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
-                    self.inner.probabilistic.replayed_names.lock().clear();
+                    self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
                     if !already_owned {
                         store.record_publication_lock_timings(

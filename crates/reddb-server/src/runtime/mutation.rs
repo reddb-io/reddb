@@ -99,16 +99,40 @@ pub(crate) struct MutationEngine<'rt> {
     after_admission: Option<&'rt (dyn Fn() + Sync)>,
 }
 
-enum RowIndexTopologyGuard<'a> {
-    Read(parking_lot::RwLockReadGuard<'a, ()>),
-    Write(parking_lot::RwLockWriteGuard<'a, ()>),
+pub(super) enum RowIndexTopologyGuard<'a> {
+    Read(crate::runtime::lock_order::TopologyRead<'a>),
+    Write(crate::runtime::lock_order::TopologyWrite<'a>),
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
-    fn into_read(self) -> parking_lot::RwLockReadGuard<'a, ()> {
+    /// Exclusive if the insert has to create the index of the `id` column. A
+    /// caller that already holds the topology shared inserts without it, and
+    /// a later insert creates it.
+    pub(super) fn for_insert(
+        topology: &'a crate::runtime::lock_order::CollectionTopology,
+        needs_id_index: impl Fn() -> bool,
+    ) -> Self {
+        let shared = topology.read();
+        if !needs_id_index() {
+            return Self::Read(shared);
+        }
+        // Never upgrade while retaining a shared guard: another first
+        // writer or DDL may be waiting. Re-estimate under exclusivity.
+        drop(shared);
+        if topology.shared_by_this_thread() {
+            return Self::Read(topology.read());
+        }
+        Self::Write(topology.write())
+    }
+
+    fn is_exclusive(&self) -> bool {
+        matches!(self, Self::Write(_))
+    }
+
+    fn into_read(self) -> crate::runtime::lock_order::TopologyRead<'a> {
         match self {
             Self::Read(guard) => guard,
-            Self::Write(guard) => parking_lot::RwLockWriteGuard::downgrade(guard),
+            Self::Write(guard) => guard.downgrade(),
         }
     }
 }
@@ -218,21 +242,15 @@ impl<'rt> MutationEngine<'rt> {
                     &collection,
                 );
             let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if rows.first().is_some_and(|row| {
-                self.runtime.index_store_ref().needs_auto_id_index(
-                    &collection,
-                    &row.fields,
-                    self.store.config().auto_index_id,
-                )
-            }) {
-                // Never upgrade while retaining a shared guard: another first
-                // writer or DDL may be waiting. Re-estimate under exclusivity.
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                rows.first().is_some_and(|row| {
+                    self.runtime.index_store_ref().needs_auto_id_index(
+                        &collection,
+                        &row.fields,
+                        self.store.config().auto_index_id,
+                    )
+                })
+            });
             if constraint_lock.is_none()
                 && self.runtime.index_store_ref().has_unique_index(&collection)
             {
@@ -351,20 +369,9 @@ impl<'rt> MutationEngine<'rt> {
             .collection_topology_lock(&collection);
         hints.defer_wal_wait &= !has_fk;
         if hints.constraint_lock_held {
-            let read_guard = topology_lock.read();
-            let topology_guard = if self
-                .runtime
-                .index_store_ref()
-                .needs_auto_id_index_for_schema(
-                    &collection,
-                    &schema,
-                    self.store.config().auto_index_id,
-                ) {
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                self.needs_auto_id_index(&collection, &schema)
+            });
             return self.apply_columnar_with_topology(
                 collection,
                 schema,
@@ -381,20 +388,9 @@ impl<'rt> MutationEngine<'rt> {
                     &collection,
                 );
             let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if self
-                .runtime
-                .index_store_ref()
-                .needs_auto_id_index_for_schema(
-                    &collection,
-                    &schema,
-                    self.store.config().auto_index_id,
-                ) {
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                self.needs_auto_id_index(&collection, &schema)
+            });
             if constraint_lock.is_none()
                 && self.runtime.index_store_ref().has_unique_index(&collection)
             {
@@ -453,7 +449,9 @@ impl<'rt> MutationEngine<'rt> {
             growth_bytes,
         )?;
 
-        self.maybe_auto_index_id_for_schema(&collection, &schema);
+        if topology_guard.is_exclusive() && self.needs_auto_id_index(&collection, &schema) {
+            self.create_auto_id_index(&collection);
+        }
         let topology_guard = topology_guard.into_read();
 
         let owned_indexed: Option<(Vec<String>, Vec<usize>)> = if hints.indexed_columns.is_some() {
@@ -803,17 +801,11 @@ impl<'rt> MutationEngine<'rt> {
             return Ok((MutationResult { ids: vec![id] }, None));
         }
 
-        let ids = self
-            .store
-            .bulk_insert(&collection, entities)
-            .map_err(entity_write_error)?;
-        if ids.len() != n {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {} rows",
-                ids.len(),
-                n
-            )));
-        }
+        let (ids, records) =
+            self.runtime
+                .add_rows(&collection, cdc_item_kind, n, false, None, || {
+                    self.store_batch(&collection, entities)
+                })?;
 
         if !hypertable_timestamps.is_empty() {
             let db_snap = self.runtime.db();
@@ -849,11 +841,9 @@ impl<'rt> MutationEngine<'rt> {
         drop(topology_guard);
 
         self.runtime.invalidate_result_cache();
-        let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
-            &collection,
-            &ids,
-            cdc_item_kind,
-        )?;
+        let lsns = self
+            .runtime
+            .announce_new_rows(&collection, cdc_item_kind, &ids, records)?;
         if !self.suppress_events {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
@@ -974,7 +964,7 @@ impl<'rt> MutationEngine<'rt> {
 
         // Only the exclusive branch can need an automatic index. Publish it
         // before either kernel writes, then allow ordinary writers to overlap.
-        if let Some(first) = rows.first() {
+        if let Some(first) = rows.first().filter(|_| topology_guard.is_exclusive()) {
             self.maybe_auto_index_id(&collection, &first.fields);
         }
         let topology_guard = topology_guard.into_read();
@@ -993,7 +983,7 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         row: MutationRow,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         defer_wal_wait: bool,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         // Build entity directly in columnar layout when field names are unique
@@ -1023,7 +1013,7 @@ impl<'rt> MutationEngine<'rt> {
         // row state either way (see `SnapshotManager::allocate_committed_xid`).
         // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
-        let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
+        let mut branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let writer_xid = match self.runtime.write_xid(&collection) {
             Some(xid) => xid,
             None if versioned => {
@@ -1101,6 +1091,7 @@ impl<'rt> MutationEngine<'rt> {
                 || self.store.config().embedded_wal_path.is_some());
         let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
             None;
+        let mut records = None;
         let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
                 let _pub_guard = self.store.vault_publication_lock.lock();
@@ -1206,11 +1197,23 @@ impl<'rt> MutationEngine<'rt> {
                 .map_err(entity_write_error)?;
             (id, None, None)
         } else {
-            let id = self
-                .store
-                .insert_auto(&collection, entity)
-                .map_err(entity_write_error)?;
-            (id, None, None)
+            let metadata = (!row.metadata.is_empty())
+                .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
+            let (ids, logged) = self.runtime.add_rows(
+                &collection,
+                cdc_item_kind,
+                1,
+                metadata.is_some(),
+                branch_publication.take(),
+                || {
+                    self.store
+                        .insert_auto_with_metadata(&collection, entity, metadata)
+                        .map(|id| vec![id])
+                        .map_err(entity_write_error)
+                },
+            )?;
+            records = logged;
+            (ids[0], None, None)
         };
 
         #[cfg(test)]
@@ -1218,15 +1221,6 @@ impl<'rt> MutationEngine<'rt> {
             &collection,
             super::index_store::MutationTestPhase::StoragePublished,
         );
-
-        // Keyed writes include metadata in their durable batch.
-        if self.keyed_previous.is_none() && !row.metadata.is_empty() {
-            let _ = self.store.set_metadata(
-                &collection,
-                id,
-                Metadata::with_fields(row.metadata.into_iter().collect()),
-            );
-        }
 
         drop(branch_publication);
         // Secondary indexes (not handled by insert_auto)
@@ -1338,16 +1332,22 @@ impl<'rt> MutationEngine<'rt> {
         }
 
         // CDC + cache invalidation (once)
-        let lsn = self.runtime.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &collection,
-            id.raw(),
-            cdc_item_kind,
-            self.keyed_previous.flatten(),
-        )?;
+        let lsns = if records.is_some() {
+            self.runtime.invalidate_result_cache();
+            self.runtime
+                .announce_new_rows(&collection, cdc_item_kind, &[id], records)?
+        } else {
+            vec![self.runtime.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &collection,
+                id.raw(),
+                cdc_item_kind,
+                self.keyed_previous.flatten(),
+            )?]
+        };
         if !self.suppress_events {
             self.runtime
-                .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
+                .emit_insert_events_for_collection(&collection, &[id], &lsns)?;
         }
 
         Ok((MutationResult { ids: vec![id] }, None))
@@ -1355,11 +1355,31 @@ impl<'rt> MutationEngine<'rt> {
 
     // ── Kernel: batch (micro and bulk share the same code path) ──────────
 
+    /// Stores all of `entities` or, after an error, none.
+    fn store_batch(
+        &self,
+        collection: &str,
+        entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        let rows = entities.len();
+        let ids = self
+            .store
+            .bulk_insert(collection, entities)
+            .map_err(entity_write_error)?;
+        if ids.len() != rows {
+            return Err(RedDBError::Internal(format!(
+                "bulk_insert returned {} ids for {rows} rows",
+                ids.len()
+            )));
+        }
+        Ok(ids)
+    }
+
     fn append_batch(
         &self,
         collection: String,
         rows: Vec<MutationRow>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
 
@@ -1551,78 +1571,70 @@ impl<'rt> MutationEngine<'rt> {
             .runtime
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
-        // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
-        // multi-row KV or table insert), capture `bulk_insert` and all per-row
-        // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
-        // issuing `1 + N` separate WAL `fdatasync`s.
-        let metadata_wal_capture = if any_metadata
-            && !self.store.is_read_only()
-            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-        {
-            let pub_guard = self.store.vault_publication_lock.lock();
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            Some((pub_guard, capture))
-        } else {
-            None
-        };
-        // Single lock acquisition for the entire batch.
-        let ids = self
-            .store
-            .bulk_insert(&collection, entities)
-            .map_err(entity_write_error)?;
-
-        if ids.len() != n {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {} rows",
-                ids.len(),
-                n
-            )));
-        }
-
-        // Post-write maintenance — per row but without extra lock round-trips.
-        // When neither metadata nor entity-fetch applies (the
-        // common OLTP bulk-insert shape with no TTLs, no links, no
-        // context index) the whole loop disappears, taking the
-        // `ids.iter()` iteration cost with it.
-        if any_metadata || needs_entity_fetch {
-            for (i, &id) in ids.iter().enumerate() {
-                if any_metadata && !metadata_batch[i].is_empty() {
-                    let meta = Metadata::with_fields(
-                        std::mem::take(&mut metadata_batch[i]).into_iter().collect(),
-                    );
+        let add = || {
+            // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
+            // multi-row KV or table insert), capture `bulk_insert` and all per-row
+            // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
+            // issuing `1 + N` separate WAL `fdatasync`s.
+            let metadata_wal_capture = if any_metadata
+                && !self.store.is_read_only()
+                && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            {
+                let pub_guard = self.store.vault_publication_lock.lock();
+                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                Some((pub_guard, capture))
+            } else {
+                None
+            };
+            // Single lock acquisition for the entire batch.
+            let ids = self.store_batch(&collection, entities)?;
+            for (&id, metadata) in ids.iter().zip(metadata_batch) {
+                if !metadata.is_empty() {
+                    let meta = Metadata::with_fields(metadata.into_iter().collect());
                     let _ = self.store.set_metadata(&collection, id, meta);
                 }
+            }
+            if let Some((pub_guard, capture)) = metadata_wal_capture {
+                let captured = capture.finish();
+                let pending = self
+                    .store
+                    .enqueue_deferred_store_wal_actions(captured)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                drop(pub_guard);
+                if let Some((mut wal_pending, fallback)) = pending {
+                    self.store
+                        .complete_grouped_actions(&mut wal_pending, &fallback)
+                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                }
+            }
+            Ok(ids)
+        };
+        let (ids, records) = self.runtime.add_rows(
+            &collection,
+            cdc_item_kind,
+            n,
+            any_metadata,
+            branch_publication,
+            add,
+        )?;
 
-                if needs_entity_fetch {
-                    if let Some(entity) = self.store.get(&collection, id) {
-                        if ci_enabled {
-                            self.store
-                                .context_index()
-                                .index_entity(&collection, &entity);
-                        }
-                        if any_xrefs {
-                            let _ = self.store.index_cross_refs(&entity, &collection);
-                        }
+        // Without a context index and without links (the common OLTP
+        // bulk-insert shape) the whole loop disappears.
+        if needs_entity_fetch {
+            for &id in &ids {
+                if let Some(entity) = self.store.get(&collection, id) {
+                    if ci_enabled {
+                        self.store
+                            .context_index()
+                            .index_entity(&collection, &entity);
+                    }
+                    if any_xrefs {
+                        let _ = self.store.index_cross_refs(&entity, &collection);
                     }
                 }
             }
         }
 
-        if let Some((pub_guard, capture)) = metadata_wal_capture {
-            let captured = capture.finish();
-            let pending = self
-                .store
-                .enqueue_deferred_store_wal_actions(captured)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            drop(pub_guard);
-            if let Some((mut wal_pending, fallback)) = pending {
-                self.store
-                    .complete_grouped_actions(&mut wal_pending, &fallback)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            }
-        }
-
-        drop(branch_publication);
         // Secondary indexes: fused pass — one registry-lock acquisition
         // for the whole batch. When the collection has no registered
         // secondary indexes, we've already skipped the field_snapshots
@@ -1646,11 +1658,9 @@ impl<'rt> MutationEngine<'rt> {
         // Previous code called cdc_emit() per row which triggered
         // invalidate_result_cache() N times — one write-lock acquisition per row.
         self.runtime.invalidate_result_cache();
-        let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
-            &collection,
-            &ids,
-            cdc_item_kind,
-        )?;
+        let lsns = self
+            .runtime
+            .announce_new_rows(&collection, cdc_item_kind, &ids, records)?;
         if !self.suppress_events {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
@@ -1717,16 +1727,10 @@ impl<'rt> MutationEngine<'rt> {
         self.create_auto_id_index(collection);
     }
 
-    fn maybe_auto_index_id_for_schema(&self, collection: &str, schema: &[String]) {
-        let index_store = self.runtime.index_store_ref();
-        if !index_store.needs_auto_id_index_for_schema(
-            collection,
-            schema,
-            self.store.config().auto_index_id,
-        ) {
-            return;
-        }
-        self.create_auto_id_index(collection);
+    fn needs_auto_id_index(&self, collection: &str, schema: &[String]) -> bool {
+        self.runtime
+            .index_store_ref()
+            .needs_auto_id_index_for_schema(collection, schema, self.store.config().auto_index_id)
     }
 
     fn create_auto_id_index(&self, collection: &str) {

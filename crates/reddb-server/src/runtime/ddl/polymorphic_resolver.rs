@@ -28,10 +28,6 @@ pub(crate) fn model_name(model: CollectionModel) -> &'static str {
     }
 }
 
-/// Held by the first write to a KV collection until the kind of the new
-/// collection is saved. Without it, others would take it for a table.
-pub(crate) static CREATING_KV: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 /// Create a collection that RedDB makes by itself. `false` when it exists, also
 /// when another client has created it since the caller looked. A collection of
 /// another kind is an error.

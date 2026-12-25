@@ -604,13 +604,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.snapshot().store().delete(collection, id);
-            let _ = self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            );
+            let _ = self.remove_config_rows(collection, &[id]);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -776,13 +770,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.snapshot().store().delete(collection, id);
-            let _ = self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            );
+            let _ = self.remove_config_rows(collection, &[id]);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -1138,20 +1126,19 @@ impl RedDBRuntime {
                 .map(|version| version.id);
             return self.insert_vcs_state_version(collection, entity, previous);
         }
-        let id = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .insert(collection, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            collection,
-            id.raw(),
-            "config_row",
-        )?;
+        let store = self.inner.db.snapshot().store();
+        let (id, records) = self.add_row(collection, "config_row", false, || {
+            store
+                .insert(collection, entity)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
+        self.announce_new_row(collection, "config_row", id, records)?;
         Ok(id)
+    }
+
+    fn remove_config_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let (removed, records) = self.remove_rows(collection, "config_row", ids)?;
+        self.announce_removed_rows(collection, "config_row", &removed, records)
     }
 
     fn latest_config_version(
@@ -1260,19 +1247,12 @@ impl RedDBRuntime {
         }
         versions.sort_by_key(|(version, _)| *version);
         let drop_count = versions.len() - CONFIG_HISTORY_LIMIT;
-        let store = self.inner.db.snapshot().store();
-        for (_, id) in versions.into_iter().take(drop_count) {
-            store
-                .delete(collection, id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            )?;
-        }
-        Ok(())
+        let old: Vec<_> = versions
+            .iter()
+            .take(drop_count)
+            .map(|(_, id)| *id)
+            .collect();
+        self.remove_config_rows(collection, &old)
     }
 
     fn authorize_config_write_for_event(&self, collection: &str, key: &str) -> ConfigMutationAuthz {
