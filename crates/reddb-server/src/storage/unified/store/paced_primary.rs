@@ -1627,7 +1627,7 @@ impl UnifiedStore {
 
         // Phase 1 (T0): brief metadata-only snapshot under `vault_publication_lock`.
         // Zero row iteration and zero serialization while holding the fence.
-        let (candidates, sparse_delta_candidates) = {
+        let (mut candidates, sparse_delta_candidates) = {
             let _publication = self.vault_publication_lock.lock();
             let capabilities = pager
                 .header()
@@ -1719,7 +1719,11 @@ impl UnifiedStore {
         // 16,384 changed-ID final cut window (`M-14` Stage 1).
         let copied = !candidates.is_empty();
         let again = copied && !last;
-        for (_claim, name, manager) in candidates {
+        while !candidates.is_empty() {
+            // Statements may have asked for another one during the last copy.
+            let names = candidates.iter().map(|(_, name, _)| name.as_str());
+            let next = self.volume_deltas.next_to_copy(names);
+            let (_claim, name, manager) = candidates.remove(next);
             // Each from now on, not from the start of the first: what changed
             // in it meanwhile it would write twice.
             let candidate = self.begin_staging(pager, &name, manager)?;
@@ -3744,7 +3748,7 @@ mod tests {
             .expect("checkpoint");
     }
 
-    fn assert_rows(path: &std::path::Path, table: &str, rows: i64) {
+    fn assert_rows_after_a_start(path: &std::path::Path, table: &str, rows: i64) {
         let rt = open_disk_runtime(path);
         let found = rt
             .execute_query(&format!("SELECT COUNT(*) AS c FROM {table}"))
@@ -3789,7 +3793,49 @@ mod tests {
                 );
                 publish_copies(&rt, &prepared);
             }
-            assert_rows(&path, "d", 27_000);
+            assert_rows_after_a_start(&path, "d", 27_000);
+        });
+    }
+
+    /// Fifteen tables were copied for 28 seconds before the one whose writers
+    /// had asked for the checkpoint.
+    #[test]
+    fn a_table_that_somebody_waits_for_is_copied_first() {
+        run_with_server_stack(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("asked.rdb");
+            {
+                let rt = four_tables_to_copy(&path);
+                let store = rt.db().store();
+                let asked = store
+                    .claim_volume_delta_handoff_for_test("c")
+                    .expect("asked for before");
+                let later = Arc::new(parking_lot::Mutex::new(None));
+                let (other, slot) = (Arc::clone(&store), Arc::clone(&later));
+                let hook = set_catchup_pass_hook(move |collection, _| {
+                    let mut slot = slot.lock();
+                    if slot.is_none() {
+                        assert_eq!(collection, "c");
+                        *slot = other.claim_volume_delta_handoff_for_test("d");
+                    }
+                });
+                super::super::take_republished_collections();
+                let prepared = store
+                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .expect("prepare")
+                    .expect("copies");
+                drop(hook);
+                let order: Vec<String> = super::super::take_republished_collections()
+                    .iter()
+                    .filter_map(|copy| copy.strip_suffix(": copied in staged batches"))
+                    .filter(|table| !table.starts_with("red."))
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(order, ["c", "d", "a", "b"]);
+                publish_copies(&rt, &prepared);
+                drop((asked, later));
+            }
+            assert_rows_after_a_start(&path, "c", 17_000);
         });
     }
 
@@ -3830,7 +3876,7 @@ mod tests {
                 );
                 publish_copies(&rt, &prepared);
             }
-            assert_rows(&path, "a", written.load(Ordering::SeqCst));
+            assert_rows_after_a_start(&path, "a", written.load(Ordering::SeqCst));
         });
     }
 
@@ -3865,7 +3911,7 @@ mod tests {
                 );
                 publish_copies(&rt, &prepared);
             }
-            assert_rows(&path, "a", written.load(Ordering::SeqCst));
+            assert_rows_after_a_start(&path, "a", written.load(Ordering::SeqCst));
         });
     }
 
@@ -4161,8 +4207,6 @@ mod tests {
             const GROWN: i64 = 7_000;
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("many.rdb");
-            // Otherwise they all wait for a long log.
-            super::super::checkpoint_delta::save_by_deltas_only_for_test(true);
             let small: Vec<String> = (0..8).map(|n| format!("small_{n}")).collect();
             let mut rows = LARGE;
             {
@@ -4173,6 +4217,8 @@ mod tests {
                         .with_auto_checkpoint(0),
                 )
                 .expect("open");
+                // Otherwise they all wait for a long log.
+                rt.db().store().save_by_deltas_only_for_test();
                 table_with_rows(&rt, "large", LARGE);
                 for table in &small {
                     table_with_rows(&rt, table, SMALL);
@@ -4369,8 +4415,7 @@ mod tests {
     /// The process ends inside a later copy: after its writers changed more
     /// rows than the journal holds, after those were caught up with, and right
     /// before and after the new catalog is published.
-    #[test]
-    fn a_kill_inside_a_later_copy_loses_no_row_that_was_written_beside_it() {
+    fn kill_inside_a_later_copy(stop: &'static str, code: i32) {
         const CHILD: &str = "REDDB_TEST_LATER_COPY_CHILD";
         const STOP: &str = "REDDB_TEST_LATER_COPY_STOP";
         if let Some(path) = std::env::var_os(CHILD) {
@@ -4412,28 +4457,41 @@ mod tests {
             .name()
             .expect("name of the test")
             .to_owned();
-        for (stop, code) in [
-            ("0", 193),
-            ("1", 193),
-            ("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION", 197),
-            ("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION", 198),
-        ] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("later_kill.rdb");
-            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", &test, "--nocapture"])
-                .env(CHILD, &path)
-                .env(STOP, stop)
-                .output()
-                .expect("child");
-            assert_eq!(
-                child.status.code(),
-                Some(code),
-                "{stop}: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            run_with_server_stack(move || assert_later_rows(&path, stop));
-        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("later_kill.rdb");
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, &path)
+            .env(STOP, stop)
+            .output()
+            .expect("child");
+        assert_eq!(
+            child.status.code(),
+            Some(code),
+            "{stop}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        run_with_server_stack(move || assert_later_rows(&path, stop));
+    }
+
+    #[test]
+    fn a_kill_inside_a_later_copy_after_many_writes_loses_no_row() {
+        kill_inside_a_later_copy("0", 193);
+    }
+
+    #[test]
+    fn a_kill_inside_a_later_copy_that_caught_up_loses_no_row() {
+        kill_inside_a_later_copy("1", 193);
+    }
+
+    #[test]
+    fn a_kill_inside_a_later_copy_before_its_catalog_loses_no_row() {
+        kill_inside_a_later_copy("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION", 197);
+    }
+
+    #[test]
+    fn a_kill_inside_a_later_copy_after_its_catalog_loses_no_row() {
+        kill_inside_a_later_copy("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION", 198);
     }
 
     /// A transaction that used up the memory took the checkpoint itself at its
@@ -4442,7 +4500,7 @@ mod tests {
     #[test]
     fn a_commit_that_uses_up_the_memory_leaves_the_copy_to_the_worker() {
         run_with_server_stack(|| {
-            const ROWS: i64 = 80_000;
+            let mut rows = 1_000;
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("memory.rdb");
             let options = RedDBOptions::persistent(path.clone())
@@ -4451,28 +4509,26 @@ mod tests {
                 .with_auto_checkpoint(0);
             {
                 let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-                table_with_rows(&rt, "t", 1_000);
+                table_with_rows(&rt, "t", rows);
                 rt.checkpoint().expect("first copy");
                 let store = rt.db().store();
                 let limit = store.config().resident_memory_bytes_max.expect("a limit");
                 let staged = store.paced_primary_telemetry().staged_collections;
                 let text = "x".repeat(300);
                 rt.execute_query("BEGIN").expect("begin");
-                for first in (1_000..ROWS).step_by(1_000) {
-                    let rows: Vec<String> = (first..first + 1_000)
+                // As much as makes a checkpoint due.
+                while store.segment_memory_bytes() < limit / 4 * 3 {
+                    let values: Vec<String> = (rows..rows + 1_000)
                         .map(|id| format!("({id}, 1, '{text}')"))
                         .collect();
                     rt.execute_query(&format!(
                         "INSERT INTO t (id, grp, val) VALUES {}",
-                        rows.join(",")
+                        values.join(",")
                     ))
                     .expect("insert");
+                    rows += 1_000;
+                    assert!(rows < 500_000, "{} bytes", store.segment_memory_bytes());
                 }
-                assert!(
-                    store.segment_memory_bytes() >= limit / 4 * 3,
-                    "{} of {limit} bytes: no checkpoint is due by memory",
-                    store.segment_memory_bytes()
-                );
                 copied_in_hold();
                 rt.execute_query("COMMIT").expect("commit");
                 assert_eq!(
@@ -4486,11 +4542,11 @@ mod tests {
                     store.segment_memory_bytes() < limit / 4 * 3,
                     "the copy made no room"
                 );
-                assert_rows(&rt, "t", ROWS);
+                assert_rows(&rt, "t", rows);
                 rt.graceful_shutdown(false).expect("shutdown");
             }
             let rt = open_disk_runtime(&path);
-            assert_rows(&rt, "t", ROWS);
+            assert_rows(&rt, "t", rows);
             rt.checkpoint().expect("checkpoint reopened");
             drop(rt);
             assert_scrub_clean(&path, "a copy for a COMMIT without memory");
