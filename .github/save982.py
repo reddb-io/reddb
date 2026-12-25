@@ -103,8 +103,8 @@ def step(pid, title, quiet_sync, trace):
     if trace:
         recorders = [subprocess.Popen(["sudo", "perf", "record", "-q", "-p", str(pid), "-o", f"{WORK}/{name}.data", *what],
                                       stderr=subprocess.DEVNULL)
-                     for name, what in (("sync", ["-e", "syscalls:sys_enter_fsync", "-e", "syscalls:sys_enter_fdatasync", "-c", "5",
-                                                  "--call-graph", "dwarf,24576", "-m", "8M"]),
+                     for name, what in (("sync", ["-e", "syscalls:sys_enter_fsync", "-e", "syscalls:sys_enter_fdatasync", "-c", "1",
+                                                  "--call-graph", "fp", "-m", "8M"]),
                                         ("cpu", ["-e", "cpu-clock", "-F", "99", "--call-graph", "fp"]))]
         time.sleep(2)
     at, before, began = os.path.getsize(WORK + "/log"), state(pid), time.time()
@@ -135,27 +135,33 @@ def short(name):
 
 
 def stacks(began):
-    for name, top in (("sync", 14), ("cpu", 25)):
+    for name, top in (("sync", 40), ("cpu", 6)):
         text = subprocess.run(["sudo", "perf", "script", "--no-inline", "-F", "event,ip,sym", "-i", f"{WORK}/{name}.data"],
                               capture_output=True, text=True, errors="replace").stdout
         paths, leaves, total = collections.Counter(), collections.Counter(), 0
+        parts, slots = collections.Counter(), collections.Counter()
+        print("   first sample: " + text[:900].replace("\n", " / "))
         for block in text.split("\n\n"):
             frames = [short(line.strip().split(" ", 1)[1]) for line in block.split("\n") if re.match(r"\s+[0-9a-f]+ \S", line)]
             ours = [f for f in frames if "::" in f and not re.search(r"^(io|fs|sys|core|std|alloc|function|unix|ops)::|call_once|File::", f)]
             if not frames:
                 continue
             total += 1
-            paths[" < ".join(ours[:14])] += 1
+            whole = " ".join(frames)
+            part = next((p for p in ("StagedIndexCollector", "stage_candidate_off_lock", "catch_up", "prepare_paced_primary", "Manifest::build",
+                                     "project_sql_tables", "persist_checkpoint_scoped", "checkpoint_local_metadata_cut", "reclaim_mvcc") if p in whole), "other")
+            parts[part] += 1
+            paths[part + ": " + " < ".join(ours[:9])] += 1
             leaves[frames[0]] += 1
-        print(f"   {name}: {total} samples" + (" (one of five flushes)" if name == "sync" else ""))
+        print(f"   {name}: {total} samples" + (""))
+        print("   by part: " + ", ".join(f"{p} {c}" for p, c in parts.most_common()))
         for path, count in paths.most_common(top):
             print(f"      {100 * count / max(total, 1):5.1f}% {path[:900]}")
         if name == "cpu":
             print("   cpu, last function: " + ", ".join(f"{f} {100 * c / max(total, 1):.1f}%" for f, c in leaves.most_common(20)))
 
 
-for title, quiet_sync, trace in (("as it is", False, False), ("without flushes", True, False), ("as it is, traced", False, True),
-                                 ("as it is, again", False, False), ("without flushes, again", True, False)):
+for title, quiet_sync, trace in (("as it is, traced", False, True), ("as it is", False, False)):
     process, pid = start()
     before = state(pid)
     seconds = load()

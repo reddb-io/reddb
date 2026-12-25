@@ -29,7 +29,7 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           cargo build --locked --release -p reddb-io --bin red
           mkdir "$RUNNER_TEMP/w"; cp target/release/red .github/save982.py "$RUNNER_TEMP/w/"
-          gcc -O2 -Wall -shared -fPIC -o "$RUNNER_TEMP/w/save982.so" .github/save982.c -ldl -lpthread
+          gcc -O2 -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -shared -fPIC -o "$RUNNER_TEMP/w/save982.so" .github/save982.c -ldl -lpthread
       - run: |
           sudo apt-get update -q && sudo apt-get install -yq "linux-tools-$(uname -r)" linux-tools-common
           sudo perf --version
