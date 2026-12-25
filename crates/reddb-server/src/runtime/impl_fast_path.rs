@@ -6054,6 +6054,51 @@ mod tests {
         assert_eq!(by_plan.get("enterprise"), Some(&1));
     }
 
+    /// Writes of a table with a foreign key hold the publication fence before
+    /// they come to the checkpoint gate. The checkpoint holds the gate and
+    /// waits for the fence, so the write must not wait for the checkpoint.
+    #[test]
+    fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE owners (id BIGINT PRIMARY KEY)")
+            .expect("create owners");
+        rt.execute_query(
+            "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
+        )
+        .expect("create pets");
+        rt.execute_query("INSERT INTO owners (id) VALUES (1)")
+            .expect("owner");
+        assert!(rt.needs_constraint_publication("pets"));
+        let index_store = rt.index_store_ref();
+        let store = rt.db().store();
+
+        let (took, inserted) = std::thread::scope(|scope| {
+            // The INSERT takes the fence again below; this is its first part.
+            let fence = store.vault_publication_lock.lock();
+            let checkpoint = scope.spawn(|| {
+                let _gate = index_store.admit_checkpoint().expect("nobody is inside");
+                let _fence = store.vault_publication_lock.lock();
+            });
+            let started = std::time::Instant::now();
+            while !index_store.checkpoint_closed_the_gate() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let started = std::time::Instant::now();
+            let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
+            let took = started.elapsed();
+            drop(fence);
+            checkpoint.join().expect("checkpoint");
+            (took, inserted)
+        });
+        assert_eq!(inserted.expect("insert").affected_rows, 1);
+        // Without the exception the INSERT waits five seconds at the gate.
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the INSERT waited {took:?} for a checkpoint that waited for it"
+        );
+    }
+
     #[test]
     fn fast_point_lookup_stays_lock_free_on_untouched_rows_under_active_writer() {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
