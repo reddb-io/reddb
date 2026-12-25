@@ -139,6 +139,12 @@ impl<'a> OtherRowVersions<'a> {
         logical_id: EntityId,
         more_rows: impl FnOnce(u32) -> crate::RedDBResult<roaring::RoaringTreemap>,
     ) -> crate::RedDBResult<Option<UnifiedEntity>> {
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OLD.get_or_init(|| std::env::var_os("B931_OLD").is_some()) {
+            return self
+                .resolver
+                .try_resolve_logical_id(self.store, self.collection, logical_id);
+        }
         if !self.walked.contains(logical_id.raw()) {
             // See `try_resolve_logical_id`: who sees the live version sees no
             // other version of the row.

@@ -14,6 +14,10 @@ thread_local! {
     pub(crate) static ROW_VERSION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Walks, their time in microseconds, versions the last one passed.
+pub(crate) static B931: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -2246,7 +2250,10 @@ impl UnifiedStore {
         // version sits in the disk base has none: without this, each of them
         // costs its own walk the next time it is resolved.
         let mut walked = Vec::new();
+        let b931 = std::time::Instant::now();
+        let mut b931_versions = 0u64;
         let result = manager.try_for_each_entity(usize::MAX, |entity| {
+            b931_versions += 1;
             if !matches!(entity.kind, EntityKind::TableRow { .. }) {
                 return true;
             }
@@ -2266,6 +2273,10 @@ impl UnifiedStore {
             visit(entity)
         });
         manager.remember_walked_live_row_versions(walked);
+        use std::sync::atomic::Ordering::Relaxed;
+        B931[0].fetch_add(1, Relaxed);
+        B931[1].fetch_add(b931.elapsed().as_micros() as u64, Relaxed);
+        B931[2].store(b931_versions, Relaxed);
         result
     }
 

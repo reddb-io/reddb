@@ -572,6 +572,7 @@ mod commit;
 mod commit_bench;
 mod config_keys;
 mod impl_entities;
+pub(crate) use impl_entities::B931;
 #[cfg(test)]
 pub(crate) use impl_entities::ROW_VERSION_WALKS;
 mod impl_file;

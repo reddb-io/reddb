@@ -1031,6 +1031,42 @@ fn indexed_table_records_from_rows(
     };
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut other_versions = OtherRowVersions::new(&resolver, &store, table);
+    struct B931Said {
+        on: bool,
+        entries: usize,
+        paged_rows: bool,
+        before: [u64; 2],
+        began: std::time::Instant,
+    }
+    impl Drop for B931Said {
+        fn drop(&mut self) {
+            use crate::storage::unified::store::B931;
+            use std::sync::atomic::Ordering::Relaxed;
+            if self.on {
+                eprintln!(
+                    "B931 entries {} with rows {} walks {} taking {} ms of {} ms, versions in the table {}",
+                    self.entries,
+                    self.paged_rows,
+                    B931[0].load(Relaxed) - self.before[0],
+                    (B931[1].load(Relaxed) - self.before[1]) / 1000,
+                    self.began.elapsed().as_millis(),
+                    B931[2].load(Relaxed),
+                );
+            }
+        }
+    }
+    let _said = {
+        use crate::storage::unified::store::B931;
+        use std::sync::atomic::Ordering::Relaxed;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        B931Said {
+            on: *ON.get_or_init(|| std::env::var_os("B931_TRACE").is_some()),
+            entries: entity_ids.len(),
+            paged_rows: rows.is_some(),
+            before: [B931[0].load(Relaxed), B931[1].load(Relaxed)],
+            began: std::time::Instant::now(),
+        }
+    };
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
     let mut failure = None;
@@ -1198,6 +1234,24 @@ fn indexed_table_records_from_rows(
                 .map(|(position, _)| (position, entity_ids[position], true)),
         );
         unresolved.sort_unstable_by_key(|(position, _, _)| *position);
+        if _said.on {
+            let rows: std::collections::HashSet<_> = unresolved
+                .iter()
+                .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                .map(|(_, row, _)| *row)
+                .collect();
+            eprintln!(
+                "B931 visible {} not visible {} missing {} of these without a visible version so far {} in {} rows",
+                seen_logical_ids.len(),
+                unresolved.iter().filter(|(_, _, missing)| !missing).count(),
+                unresolved.iter().filter(|(_, _, missing)| *missing).count(),
+                unresolved
+                    .iter()
+                    .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                    .count(),
+                rows.len(),
+            );
+        }
         for &(position, logical_id, missing_posting) in &unresolved {
             if seen_logical_ids.contains(&logical_id) {
                 continue;
