@@ -3,6 +3,7 @@
 
 use super::ROWS_READ;
 use crate::api::RedDBOptions;
+use crate::runtime::mvcc::set_current_connection_id;
 use crate::runtime::RedDBRuntime;
 
 /// `rows` parents with one child each, and `rows / 10` parents without one.
@@ -78,6 +79,21 @@ fn measure(rows: usize, saved: bool, child_index: bool) -> Vec<String> {
             2,
         ),
         ("COMMIT".into(), 4),
+        // Up to an eighth of the parents through the index, more with a pass.
+        (
+            format!(
+                "UPDATE children SET parent = num + 1 WHERE num > 10 AND num <= {}",
+                10 + rows / 10
+            ),
+            2 * (rows as u64 / 10) + 2,
+        ),
+        (
+            format!(
+                "UPDATE children SET parent = num + 2 WHERE num > 10 AND num <= {}",
+                10 + rows / 5
+            ),
+            (rows / 5 + rows + rows / 10) as u64 + 2,
+        ),
     ];
     let mut too_many = Vec::new();
     for (sql, limit) in statements {
@@ -99,6 +115,44 @@ fn a_statement_reads_the_rows_of_its_own_keys() {
             for child_index in [true, false] {
                 too_many.extend(measure(rows, saved, child_index));
             }
+        }
+    }
+    assert!(too_many.is_empty(), "{}", too_many.join("\n"));
+}
+
+/// Other connections have written both tables and have not committed.
+#[test]
+fn open_transactions_of_others_cost_no_pass() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    fill(&runtime, 5_000, "PRIMARY KEY", true);
+    for (connection, change) in [
+        (
+            114_610,
+            "INSERT INTO children (num, parent, note) VALUES (90001, 11, 'open')",
+        ),
+        (114_611, "UPDATE parents SET name = 'open' WHERE id = 12"),
+        (
+            114_612,
+            "INSERT INTO parents (id, name) VALUES (90002, 'open')",
+        ),
+    ] {
+        set_current_connection_id(connection);
+        reads(&runtime, "BEGIN");
+        reads(&runtime, change);
+    }
+    set_current_connection_id(114_613);
+    let mut too_many = Vec::new();
+    for sql in [
+        "INSERT INTO children (num, parent, note) VALUES (90003, 7, 'new')",
+        "UPDATE children SET parent = 8 WHERE num = 5",
+        "DELETE FROM parents WHERE id = 5400",
+        "BEGIN",
+        "INSERT INTO children (num, parent, note) VALUES (90004, 7, 'new')",
+        "COMMIT",
+    ] {
+        let count = reads(&runtime, sql);
+        if count > 10 {
+            too_many.push(format!("{count} reads: {sql}"));
         }
     }
     assert!(too_many.is_empty(), "{}", too_many.join("\n"));

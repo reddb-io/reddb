@@ -2162,6 +2162,8 @@ impl RedDBRuntime {
                         let updated = self.topologies_of_updates(conn_id);
                         let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
+                        #[cfg(test)]
+                        super::foreign_key::reached(super::foreign_key::PausePoint::BeforeFence);
                         let _vault_guard =
                             (has_vault_writes || has_graph_contracts || touched_keys.is_some())
                                 .then(|| store.vault_publication_lock.lock());
