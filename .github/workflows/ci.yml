@@ -20,8 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main, ref: 5ec69d84ed70ad67df4e934b557fd98795f7e5c0 }
-          - { name: joined, ref: 11e7f436cbb59f6fa8614fecadee97a8d7018c83 }
+          - { name: main, ref: b7d3fc8a55aa28655c4e6f25dd9cb7af1735cd6a }
+          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
     env:
       RUST_MIN_STACK: 8388608
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -87,7 +87,7 @@ jobs:
       matrix:
         include:
           - { name: group, ref: cde47caca384a7d83e98191a35c284eb59bfe515 }
-          - { name: joined, ref: 11e7f436cbb59f6fa8614fecadee97a8d7018c83 }
+          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { ref: "${{ matrix.ref }}" }
