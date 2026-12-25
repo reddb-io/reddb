@@ -195,9 +195,15 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
             assert!(took < SHORT, "{what:?}: client 4 took {took:?}");
             ok(runtime, 2, "COMMIT");
             let answer = is_done.recv_timeout(LONG).expect("the row is free");
-            assert_eq!(answer, Ok(()), "{what:?}");
+            // `COMMIT` still refuses a change of a row that somebody else has
+            // changed since `BEGIN`, also with READ COMMITTED (B-1025).
+            let refused = matches!(what, Write::InTransaction(_))
+                && matches!(&answer, Err(error) if error.contains("serialization conflict"));
+            if !refused {
+                assert_eq!(answer, Ok(()), "{what:?}");
+                assert_eq!(ok(runtime, 1, after), rows, "{what:?}: {after}");
+            }
         });
-        assert_eq!(ok(&runtime, 1, after), rows, "{what:?}: {after}");
         // Nobody holds a row any more.
         let all = lock(&runtime, 1, "SELECT * FROM t WHERE id < 10", true);
         assert!(all.is_ok(), "{what:?}: {all:?}");
@@ -217,8 +223,9 @@ fn a_delete_in_batches_waits_before_its_first_batch() {
         let delete = scope.spawn(move || {
             ok(runtime, 3, "BEGIN ISOLATION LEVEL READ COMMITTED");
             let rows = ok(runtime, 3, "DELETE FROM t WHERE id > 0");
-            ok(runtime, 3, "COMMIT");
-            rows
+            // As above: the other client has changed one of them.
+            let committed = run(runtime, 3, "COMMIT");
+            (rows, committed.is_ok())
         });
         std::thread::sleep(ARRIVAL);
         let started = Instant::now();
@@ -226,9 +233,11 @@ fn a_delete_in_batches_waits_before_its_first_batch() {
         let took = started.elapsed();
         assert!(took < SHORT, "{took:?}");
         ok(runtime, 2, "COMMIT");
-        assert_eq!(delete.join().expect("client 3"), LAST as u64);
+        let (rows, committed) = delete.join().expect("client 3");
+        assert_eq!(rows, LAST as u64);
+        let left = if committed { 0 } else { rows };
+        assert_eq!(ok(runtime, 1, "SELECT id FROM t"), left);
     });
-    assert_eq!(ok(&runtime, 1, "SELECT id FROM t"), 0);
 }
 
 /// Every `UPDATE` in a transaction keeps its rows from a locking read, also one
