@@ -585,7 +585,7 @@ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
     volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
-    FirstPublicationHandoff, ReaderDeferral, VolumeDeltaHandoff, VolumeDeltaTelemetry,
+    FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,
     DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
 };
 #[cfg(test)]
