@@ -482,9 +482,9 @@ DELETE FROM orders WHERE id IN (2, 3);
   have no value there. If one row of the answer has the column, it is in the list. For the
   same columns in every answer, name them: `SELECT id, phone FROM users`.
 - **`<>` and `NOT` also match rows whose own value is `NULL`.** `tag <> 'a'`,
-  `NOT (tag = 'a')`, `tag NOT IN ('a')` and `tag NOT LIKE 'a%'` include the rows without a
-  `tag`. Standard SQL leaves them out. To leave them out, add `AND tag IS NOT NULL`. A row
-  policy follows the same rule, so
+  `NOT (tag = 'a')`, `tag NOT IN ('a')`, `tag NOT LIKE 'a%'` and `tag NOT BETWEEN 'a' AND 'c'`
+  include the rows without a `tag`. Standard SQL leaves them out. To leave them out, add
+  `AND tag IS NOT NULL`. A row policy follows the same rule, so
   [add the condition there too](../security/rls.md#hide-some-values). `NOT enabled` and
   `NOT ILIKE` leave these rows out.
 - **After `ALTER TABLE ... RENAME COLUMN`, the existing rows show `NULL` under the
