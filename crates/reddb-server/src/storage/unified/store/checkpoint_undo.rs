@@ -92,7 +92,6 @@ impl StoreCommitCoordinator {
                     if tx_id != 0
                         || active_epoch != Some(ckpt_epoch)
                         || page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-                        || page_id >= header.page_count
                         || !images.insert(page_id)
                     {
                         return Err(invalid("invalid checkpoint before-image ownership"));
@@ -126,8 +125,17 @@ impl StoreCommitCoordinator {
             return Err(invalid("checkpoint undo precedes the published epoch"));
         }
         if published_epoch == pending.epoch {
+            // The count was published with the epoch and covers its pages.
+            if images.max() >= Some(header.page_count) {
+                return Err(invalid(
+                    "a published checkpoint changed a page the file does not have",
+                ));
+            }
             return Ok(());
         }
+        // A page taken before the epoch and after the page count was last
+        // written has an image, but no place in the file to return to.
+        images.remove_range(header.page_count..);
 
         #[cfg(test)]
         if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_UNDO_IO") {
@@ -166,7 +174,7 @@ impl StoreCommitCoordinator {
                 ..
             } = record
             {
-                if ckpt_epoch == pending.epoch {
+                if ckpt_epoch == pending.epoch && images.contains(page_id) {
                     let image = page_image(page_id, &data)?;
                     if pager.is_read_only() {
                         pager
@@ -232,6 +240,48 @@ mod tests {
             })
             .collect();
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text(payload)])
+    }
+
+    /// Records of an epoch about pages past the page count of the file: the
+    /// image of one written before the epoch began, and one that was taken and
+    /// given back inside it.
+    fn pages_past_the_count(pages: &[u8], epoch: u64) -> [(&'static str, Vec<u8>); 2] {
+        let counted = reddb_file::decode_database_header(&pages[..PAGE_SIZE])
+            .expect("header")
+            .page_count;
+        let next = counted.max((pages.len() / PAGE_SIZE) as u32);
+        let mut page = Page::new(crate::storage::engine::PageType::Vector, next);
+        page.update_checksum();
+        let written_before = WalRecord::FullPageImage {
+            tx_id: 0,
+            page_id: next,
+            ckpt_epoch: epoch,
+            data: page.as_bytes().to_vec(),
+        }
+        .encode();
+        let page_id = next + 1;
+        let given_back = [
+            PageOwnershipRecord::Reserve { epoch, page_id },
+            PageOwnershipRecord::Retire { epoch, page_id },
+        ]
+        .into_iter()
+        .flat_map(|record| WalRecord::PageOwnership { record }.encode())
+        .collect();
+        [("image", written_before), ("retired", given_back)]
+    }
+
+    fn database_with_records(
+        pages: &[u8],
+        wal: &[u8],
+        records: &[u8],
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().expect("copy of a database");
+        let path = directory.path().join("past.rdb");
+        let wal_path = reddb_file::layout::unified_wal_path(&path);
+        std::fs::create_dir_all(wal_path.parent().expect("WAL parent")).expect("support directory");
+        std::fs::write(&path, pages).expect("copy pages");
+        std::fs::write(&wal_path, [wal, records].concat()).expect("copy WAL");
+        (directory, path)
     }
 
     #[test]
@@ -379,6 +429,43 @@ mod tests {
                 );
             }
             drop(recovered);
+            if exit_code == 195 {
+                // The count is published with its epoch: a page past it that
+                // the epoch names is damage.
+                let wal_path = reddb_file::layout::unified_wal_path(&path);
+                let end = WalReader::open(&wal_path)
+                    .unwrap()
+                    .append_offset_for_test()
+                    .unwrap() as usize;
+                let epoch = WalReader::open(&wal_path)
+                    .expect("WAL")
+                    .iter()
+                    .filter_map(|item| match item.expect("valid record").1 {
+                        WalRecord::FullPageImage { ckpt_epoch, .. } => Some(ckpt_epoch),
+                        _ => None,
+                    })
+                    .last()
+                    .expect("before-image");
+                for (what, records) in pages_past_the_count(&original_pages, epoch) {
+                    let expected = match what {
+                        "image" => "a published checkpoint changed a page",
+                        _ => "invalid ownership recovery state",
+                    };
+                    let (_directory, past_path) =
+                        database_with_records(&original_pages, &original_wal[..end], &records);
+                    for read_only in [true, false] {
+                        let opened = if read_only {
+                            UnifiedStore::open_read_only_with_config(&past_path, config())
+                        } else {
+                            UnifiedStore::open_with_config(&past_path, config())
+                        };
+                        let Err(error) = opened else {
+                            panic!("{what}, read-only {read_only}: damage was accepted");
+                        };
+                        assert!(error.to_string().contains(expected), "{what}: {error}");
+                    }
+                }
+            }
             if exit_code == 193 {
                 let wal_path = reddb_file::layout::unified_wal_path(&path);
                 let baseline_wal = std::fs::read(&wal_path).expect("baseline WAL");
@@ -447,6 +534,34 @@ mod tests {
                         baseline_pages,
                         "validate all images before restoring any page"
                     );
+                }
+                // Pages past the page count of the file are no reason to
+                // refuse.
+                let WalRecord::FullPageImage { ckpt_epoch, .. } = original_image else {
+                    unreachable!()
+                };
+                for (what, records) in pages_past_the_count(&baseline_pages, ckpt_epoch) {
+                    let (_directory, past_path) =
+                        database_with_records(&baseline_pages, &baseline_wal[..end], &records);
+                    for _ in 0..2 {
+                        let recovered = UnifiedStore::open_with_config(&past_path, config())
+                            .unwrap_or_else(|error| panic!("{what}: {error}"));
+                        assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+                        for id in 1..=32 {
+                            assert_eq!(
+                                recovered
+                                    .get("rows", EntityId::new(id))
+                                    .expect("row")
+                                    .data
+                                    .as_row()
+                                    .expect("row")
+                                    .columns,
+                                row(id, 2).data.as_row().expect("expected row").columns,
+                                "{what}"
+                            );
+                        }
+                        recovered.persist().expect("a checkpoint after it");
+                    }
                 }
                 // A WAL that ends inside a frame written beside the pending
                 // epoch (a page image, or a commit batch) describes no write the
