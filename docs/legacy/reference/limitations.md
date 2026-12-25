@@ -493,6 +493,18 @@ DELETE FROM orders WHERE id IN (2, 3);
   **`DELETE FROM t WHERE n IN (10, NULL)` deletes the rows with 10 and the rows without an
   `n`.** Leave `NULL` out of the list, and check each parameter before a `DELETE` or an
   `UPDATE`.
+- **`body` can show only one field of a document that an earlier version changed with
+  `UPDATE ... SET body.note = ...`.** The new value was stored in a second object. The other
+  fields are still there with their old values: name them, as in `SELECT id, note FROM docs`.
+  This shows the affected documents, with the new values in `body`:
+
+  ```sql
+  SELECT rid, id, body FROM docs WHERE body.body IS NOT NULL
+  ```
+
+  Write the new values once again, for example with `UPDATE docs SET note = 'b' WHERE id = 1`.
+  Then remove the second object with a [`PATCH`](../data-models/documents.md#updating-documents):
+  `{"operations": [{"op": "unset", "path": "/body/body"}]}`.
 - **`SELECT *` can leave out a column that only some rows have.** There is no error. RedDB
   takes the list of columns from a few rows of the answer. If none of them has a value for a
   column, the whole answer leaves it out. This happens with documents that have different
