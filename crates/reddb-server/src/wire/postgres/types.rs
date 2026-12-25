@@ -112,6 +112,40 @@ impl PgOid {
             _ => PgOid::Text,
         }
     }
+
+    /// The one type of a column with these values. A field of documents can
+    /// hold several kinds: whole numbers beside decimal ones are NUMERIC, and
+    /// everything else that differs is TEXT, the form in which it is sent.
+    pub(super) fn of_column<'a>(values: impl Iterator<Item = &'a Value>) -> Self {
+        let number = |value: &Value| {
+            matches!(
+                value,
+                Value::Integer(_)
+                    | Value::BigInt(_)
+                    | Value::UnsignedInteger(_)
+                    | Value::Float(_)
+                    | Value::Decimal(_)
+                    | Value::DecimalText(_)
+            )
+        };
+        let mut values = values.filter(|value| !matches!(value, Value::Null));
+        let Some(first) = values.next() else {
+            return PgOid::Text;
+        };
+        let (mut oid, numbers) = (Self::from_value(first), number(first));
+        for value in values {
+            if numbers != number(value) {
+                return PgOid::Text;
+            }
+            if oid != Self::from_value(value) {
+                if !numbers {
+                    return PgOid::Text;
+                }
+                oid = PgOid::Numeric;
+            }
+        }
+        oid
+    }
 }
 
 pub fn pg_param_to_param_value(
