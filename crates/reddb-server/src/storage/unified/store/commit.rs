@@ -6942,7 +6942,7 @@ mod tests {
                 let after_bytes = std::fs::read(&path).unwrap();
                 assert!(
                     after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
-                        == reddb_file::encode_wal_file_header_v4()
+                        == reddb_file::encode_marked_wal_file_header()
                         && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
                             .iter()
                             .all(|&b| b == 0)

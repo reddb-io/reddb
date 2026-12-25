@@ -29,6 +29,8 @@ struct State {
     on_disk: Vec<u8>,
     events: Vec<Event>,
     write_budget: Option<usize>,
+    /// No file can get longer. Writes inside of a file still work.
+    disk_full: bool,
     sync_full: bool,
     /// The lengths the file was cut to.
     cuts: Vec<usize>,
@@ -82,7 +84,10 @@ impl VfsFile for RecordingFile {
             .lock()
             .expect("recording VFS lock should not be poisoned");
         let position = usize::try_from(self.position).expect("test position should fit usize");
-        let count = state.write_budget.unwrap_or(bytes.len()).min(bytes.len());
+        let mut count = state.write_budget.unwrap_or(bytes.len()).min(bytes.len());
+        if state.disk_full {
+            count = count.min(state.bytes.len().saturating_sub(position));
+        }
         if let Some(budget) = &mut state.write_budget {
             *budget -= count;
         }
@@ -274,8 +279,8 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
         let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
         assert_eq!(
             writer.current_lsn(),
-            (end + killed_bytes.len()) as u64,
-            "the start reads the record of the killed process"
+            (end + killed_bytes.len() + reddb_file::WAL_WAVE_MARK_BYTES) as u64,
+            "the start reads the record of the killed process and puts a mark behind it"
         );
         assert_eq!(writer.durable_lsn(), writer.current_lsn());
         writer.append(&confirmed).unwrap();
@@ -370,23 +375,26 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
 
     let len = vfs.state.lock().unwrap().bytes.len();
     assert!(len < reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize);
-    vfs.state.lock().unwrap().write_budget = Some(0);
+    vfs.state.lock().unwrap().disk_full = true;
     let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
         .expect("reopening must not extend the reserve");
     assert_eq!(
         writer.current_lsn(),
         reddb_file::WAL_FILE_HEADER_BYTES as u64
     );
-    vfs.state.lock().unwrap().write_budget = None;
     writer.append(&WalRecord::Commit { tx_id: 2 }).unwrap();
     writer.sync().unwrap();
     assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
     let end = writer.current_lsn();
     drop(writer);
 
-    vfs.state.lock().unwrap().write_budget = Some(0);
-    let writer = WalWriter::open_preallocated_with_vfs(vfs, "wal").unwrap();
-    assert_eq!(writer.current_lsn(), end);
+    let writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
+        .expect("the last write and a mark fit into the reserve");
+    assert_eq!(
+        writer.current_lsn(),
+        end + reddb_file::WAL_WAVE_MARK_BYTES as u64
+    );
+    assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
 }
 
 #[test]

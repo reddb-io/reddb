@@ -1949,7 +1949,7 @@ mod tests {
             assert_eq!(writer.current_lsn(), 8);
             assert_eq!(WalReader::open(&path).expect("reader").iter().count(), 0);
             let raw = std::fs::read(&path).expect("read truncated v4");
-            assert_eq!(&raw[..8], &reddb_file::encode_wal_file_header_v4());
+            assert_eq!(&raw[..8], &reddb_file::encode_marked_wal_file_header());
             assert!(
                 raw[8..].iter().all(|&b| b == 0),
                 "truncate must zero every byte past header"
