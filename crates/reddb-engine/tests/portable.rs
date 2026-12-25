@@ -688,6 +688,69 @@ fn partial_writeback_persists_only_the_budget_and_fences_failures() {
     assert_eq!(pager.flush_some_dirty(2).unwrap(), 0);
     pager.sync().unwrap();
 
+    // Every batch is on the disk before the next one starts.
+    let pager = open();
+    let mut batches = 0;
+    assert_eq!(
+        pager.flush_dirty_in_batches(2, |_| batches += 1).unwrap(),
+        3
+    );
+    assert_eq!((batches, pager.dirty_page_count()), (2, 0));
+    pager
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            assert_eq!(ops.last(), Some(&pager::Operation::Sync));
+        })
+        .unwrap();
+
+    // Images that a journal keeps go home without a double-write frame.
+    let first = reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE;
+    let mut image = pager.read_page(first).unwrap();
+    // This log vouches for no position when a page is read back.
+    image.set_lsn(0);
+    image.update_checksum();
+    pager
+        .with_file(|f| f.operations.borrow_mut().clear())
+        .unwrap();
+    pager
+        .restore_page_images(&[(first, image.clone())])
+        .unwrap();
+    pager
+        .with_file(|f| {
+            let writes: Vec<_> = f
+                .operations
+                .borrow()
+                .iter()
+                .filter_map(|op| match op {
+                    pager::Operation::Write(offset, _) => Some(*offset),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(writes, [u64::from(first) * PAGE_SIZE as u64]);
+        })
+        .unwrap();
+    assert_eq!(
+        pager.read_page(first).unwrap().as_bytes(),
+        image.as_bytes(),
+        "the restored page is read back"
+    );
+    // A page that has these contents already is not written again.
+    pager
+        .with_file(|f| f.operations.borrow_mut().clear())
+        .unwrap();
+    pager.restore_page_images(&[(first, image)]).unwrap();
+    pager
+        .with_file(|f| {
+            let written = f
+                .operations
+                .borrow()
+                .iter()
+                .any(|op| matches!(op, pager::Operation::Write(..)));
+            assert!(!written);
+        })
+        .unwrap();
+    pager.sync().unwrap();
+
     for fault in [1, 2] {
         let pager = open();
         pager.with_file(|f| f.fail_at = Some(fault)).unwrap();
