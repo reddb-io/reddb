@@ -45,24 +45,17 @@ jobs:
         run: |
           set -uo pipefail
           test="--ignored --exact runtime::document_by_key_probe::document_by_key_probe --nocapture"
-          export DISK INDEX STATEMENT DOCUMENTS
-          for STATEMENT in "UPDATE docs SET v = 'new' WHERE k = <k>" "DELETE FROM docs WHERE k = <k>"; do
-            for INDEX in "UNIQUE INDEX docs_k ON docs (k) USING HASH" "INDEX docs_k ON docs (k) USING HASH" "UNIQUE INDEX docs_k ON docs (k) USING BTREE" ""; do
-              for DISK in no yes saved; do
-                for DOCUMENTS in 8000 32000; do
-                  "$RUNNER_TEMP/probe.bin" $test 2>&1 | grep -E "^PROBE|panicked|left|right|Error" || echo "FAILED $STATEMENT $INDEX $DISK $DOCUMENTS"
+          export DISK INDEX STATEMENT DOCUMENTS FIELD
+          for names in "k k" "k \"k\"" "code code" "level level"; do
+            read -r FIELD NAME <<< "$names"
+            for STATEMENT in "UPDATE docs SET v = 'new' WHERE $NAME = <k>" "DELETE FROM docs WHERE $NAME = <k>"; do
+              for KIND in HASH BTREE; do
+                INDEX="UNIQUE INDEX docs_k ON docs ($NAME) USING $KIND"
+                for DISK in yes saved; do
+                  for DOCUMENTS in 16000 64000; do
+                    "$RUNNER_TEMP/probe.bin" $test 2>&1 | grep -E "^PROBE|panicked|left|right|Error" || echo "FAILED $STATEMENT $INDEX $DISK $DOCUMENTS"
+                  done
                 done
               done
             done
-          done
-      - name: Profile
-        if: always()
-        run: |
-          set -uo pipefail
-          test="--ignored --exact runtime::document_by_key_probe::document_by_key_probe --nocapture"
-          export DISK=yes DOCUMENTS=16000 INDEX="UNIQUE INDEX docs_k ON docs (k) USING HASH" STATEMENT
-          for STATEMENT in "UPDATE docs SET v = 'new' WHERE k = <k>" "DELETE FROM docs WHERE k = <k>"; do
-            echo "=== $STATEMENT"
-            perf record -q -F 499 -g -o "$RUNNER_TEMP/p.perf" -- "$RUNNER_TEMP/probe.bin" $test 2>&1 | grep PROBE
-            perf script -i "$RUNNER_TEMP/p.perf" --no-inline -F comm,tid,time,ip,sym,dso 2>/dev/null | python3 .github/profile/writers.py
           done

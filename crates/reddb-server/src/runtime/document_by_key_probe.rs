@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[ignore = "a measurement"]
 fn document_by_key_probe() {
     let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let field = var("FIELD");
     let documents: usize = var("DOCUMENTS").parse().unwrap();
     let (index, statement, disk) = (var("INDEX"), var("STATEMENT"), var("DISK"));
     let directory = tempfile::tempdir().unwrap();
@@ -25,7 +26,7 @@ fn document_by_key_probe() {
     }
     for first in (0..documents).step_by(1_000) {
         let values: Vec<_> = (first..first + 1_000)
-            .map(|k| format!(r#"({{"k":{k},"v":"some text"}})"#))
+            .map(|k| format!(r#"({{"{field}":{k},"v":"some text"}})"#))
             .collect();
         run(&format!("INSERT INTO docs DOCUMENT VALUES {}", values.join(", ")));
     }
