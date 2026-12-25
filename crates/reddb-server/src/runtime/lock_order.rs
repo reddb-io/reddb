@@ -292,6 +292,9 @@ fn broken(lock: &str, held: &str) {
 }
 
 #[cfg(test)]
+mod changes_beside_writes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;

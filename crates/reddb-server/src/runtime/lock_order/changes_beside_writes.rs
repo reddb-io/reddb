@@ -11,9 +11,11 @@ use crate::{RedDBOptions, RedDBRuntime};
 
 const ROUNDS: u64 = 12;
 
-/// Statements are separated by `;`. The writes run between `create` and `change`.
+/// Statements are separated by `;`. The writers start after `before` and don't
+/// stop for `create` and `change`, which run in turn.
 struct Case {
     name: &'static str,
+    before: &'static str,
     create: &'static str,
     change: &'static str,
     write: fn(&RedDBRuntime, u64),
@@ -146,9 +148,14 @@ fn run(cases: &[Case]) {
         let options = RedDBOptions::persistent(directory.path().join("d.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         let runtime = RedDBRuntime::with_options(options).expect("open");
-        runtime
-            .execute_query("CREATE TABLE other (id BIGINT PRIMARY KEY)")
-            .expect("another table");
+        let execute = |runtime: &RedDBRuntime, statements: &str| {
+            for statement in statements.split(';').filter(|text| !text.is_empty()) {
+                let done = runtime.execute_query(statement);
+                done.unwrap_or_else(|error| panic!("{name}, {statement}: {error}"));
+            }
+        };
+        execute(&runtime, "CREATE TABLE other (id BIGINT PRIMARY KEY)");
+        execute(&runtime, case.before);
         let stop = Arc::new(AtomicBool::new(false));
         let writes = Arc::new(AtomicU64::new(0));
         let writers: Vec<_> = (0..4)
@@ -171,14 +178,13 @@ fn run(cases: &[Case]) {
         let changes = std::thread::spawn(move || {
             crate::runtime::mvcc::set_current_connection_id(2_000);
             for round in 0..ROUNDS {
-                for statement in create.split(';') {
-                    let created = runtime.execute_query(statement);
-                    created.unwrap_or_else(|error| panic!("{name}, {statement}: {error}"));
-                }
+                execute(&runtime, create);
                 std::thread::sleep(Duration::from_millis(30));
                 sql(&runtime, change);
-                let other = format!("INSERT INTO other (id) VALUES ({round})");
-                runtime.execute_query(&other).expect("another table");
+                execute(
+                    &runtime,
+                    &format!("INSERT INTO other (id) VALUES ({round})"),
+                );
                 finished.send(()).expect("round");
             }
         });
@@ -208,6 +214,7 @@ const INDEX: &str = "CREATE INDEX d_i ON d (v) USING BTREE;DROP INDEX d_i ON d;\
 fn a_table() {
     let case = |name, change| Case {
         name,
+        before: "",
         create: TABLE,
         change,
         write: table,
@@ -232,8 +239,9 @@ fn a_table() {
 fn a_versioned_table() {
     run(&[Case {
         name: "VERSIONED",
-        create: "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH (versioned = true)",
-        change: INDEX,
+        before: "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT);ALTER TABLE d SET VERSIONED = true",
+        create: "CREATE INDEX d_i ON d (v) USING BTREE",
+        change: "DROP INDEX d_i ON d",
         write: table,
     }]);
 }
@@ -243,12 +251,14 @@ fn documents() {
     run(&[
         Case {
             name: "DROP DOCUMENT",
+            before: "",
             create: "CREATE DOCUMENT d",
             change: "DROP DOCUMENT d",
             write: document,
         },
         Case {
             name: "DROP COLLECTION",
+            before: "",
             create: "CREATE DOCUMENT d",
             change: "DROP COLLECTION d",
             write: document,
@@ -261,24 +271,28 @@ fn keys_nodes_and_vectors() {
     run(&[
         Case {
             name: "DROP KV",
+            before: "",
             create: "CREATE KV d",
             change: "DROP KV d",
             write: key,
         },
         Case {
             name: "CREATE INDEX on keys",
+            before: "",
             create: "CREATE KV d",
             change: "CREATE INDEX d_i ON d (value) USING HASH;DROP INDEX d_i ON d;DROP KV d",
             write: key,
         },
         Case {
             name: "DROP GRAPH",
+            before: "",
             create: "CREATE GRAPH d",
             change: "DROP GRAPH d",
             write: node,
         },
         Case {
             name: "DROP VECTOR",
+            before: "",
             create: "CREATE VECTOR d DIM 4",
             change: "DROP VECTOR d",
             write: vector,
@@ -290,8 +304,8 @@ fn keys_nodes_and_vectors() {
 fn a_cascade() {
     let case = |name, change| Case {
         name,
-        create: "CREATE TABLE IF NOT EXISTS p (id BIGINT PRIMARY KEY);\
-            CREATE TABLE d (id BIGINT PRIMARY KEY, up BIGINT, \
+        before: "CREATE TABLE p (id BIGINT PRIMARY KEY)",
+        create: "CREATE TABLE d (id BIGINT PRIMARY KEY, up BIGINT, \
             FOREIGN KEY (up) REFERENCES p (id) ON DELETE CASCADE)",
         change,
         write: cascade,
@@ -309,12 +323,14 @@ fn a_cascade() {
 fn calls_without_sql() {
     let rows = |name, change| Case {
         name,
+        before: "",
         create: TABLE,
         change,
         write: row_by_call,
     };
     let documents = |name, change| Case {
         name,
+        before: "",
         create: "CREATE DOCUMENT d",
         change,
         write: document_by_call,
