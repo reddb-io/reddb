@@ -1372,6 +1372,7 @@ struct RuntimeInner {
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
     probe_answers: probe_answers::ProbeAnswers,
+    room_on_disk: room_on_disk::RoomOnDisk,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -2487,6 +2488,7 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
+mod room_on_disk;
 mod tree_writer;
 pub(crate) use red_schema::{
     render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,

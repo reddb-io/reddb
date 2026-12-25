@@ -141,8 +141,13 @@ const STATEMENTS: &[(&[&str], &str)] = &[
 
 fn open(role: &str) -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().expect("directory");
+    let runtime = start(&directory.path().join("data.rdb"), role);
+    (directory, runtime)
+}
+
+fn start(path: &std::path::Path, role: &str) -> RedDBRuntime {
     // The log is a file of its own here, as in the server.
-    let mut options = RedDBOptions::persistent(directory.path().join("data.rdb"))
+    let mut options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("profile")
         .with_durability_mode(DurabilityMode::WalDurableGrouped);
@@ -152,7 +157,7 @@ fn open(role: &str) -> (tempfile::TempDir, RedDBRuntime) {
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
     let workers = runtime.background_tasks.as_ref().expect("workers");
     workers.shutdown();
-    (directory, runtime)
+    runtime
 }
 
 #[test]
@@ -187,6 +192,83 @@ fn a_write_that_the_log_refuses_changes_nothing() {
                 wrong.push(format!(
                     "{role}: {setup:?} {statement}: {before:?} -> {after:?}, {error:?}"
                 ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A write that is too large for the disk (B-1151). Unlike after a failure, the
+/// same server goes on.
+#[test]
+fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
+    let mut wrong = Vec::new();
+    for role in ["single server", "primary"] {
+        for (setup, statement) in STATEMENTS {
+            let (directory, runtime) = open(role);
+            let store = runtime.db().store();
+            let rows = |runtime: &RedDBRuntime| {
+                ["SELECT * FROM t", "SELECT * FROM t WHERE n = 5"].map(|sql| {
+                    let found = runtime.execute_query(sql);
+                    found.ok().map(|found| found.result.records.len())
+                })
+            };
+            let mut before = [None, None];
+            for sql in *setup {
+                if *sql == "BEGIN" {
+                    before = rows(&runtime);
+                }
+                if let Err(error) = runtime.execute_query(sql) {
+                    wrong.push(format!("{role}: {sql}: {error}"));
+                }
+            }
+            if *statement != "COMMIT" {
+                before = rows(&runtime);
+            }
+            let mut note = |step: &str, found: String| {
+                wrong.push(format!("{role}: {setup:?} {statement}: {step}: {found}"));
+            };
+            let sent = (role == "primary").then(|| sent_rows(&runtime));
+            store.refuse_rows_for_test(true);
+            let refused = runtime.execute_query(statement).map(|_| ());
+            store.refuse_rows_for_test(false);
+            if let Err(error) = refused {
+                if !error.to_string().contains("the disk is almost full") {
+                    note("refused", error.to_string());
+                }
+                let after = rows(&runtime);
+                if after != before {
+                    note("after", format!("{before:?} -> {after:?}"));
+                }
+                if (role == "primary").then(|| sent_rows(&runtime)) != sent {
+                    note("sent", format!("more than {sent:?}"));
+                }
+                let again: &[&str] = if *statement == "COMMIT" {
+                    let _ = runtime.execute_query("ROLLBACK");
+                    &[
+                        "BEGIN",
+                        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+                        "COMMIT",
+                    ]
+                } else {
+                    std::slice::from_ref(statement)
+                };
+                for sql in again {
+                    if let Err(error) = runtime.execute_query(sql) {
+                        note("again", format!("{sql}: {error}"));
+                    }
+                }
+            } else if !statement.starts_with("DELETE") {
+                note("refused", "it was not".into());
+            }
+            if let Some(failure) = store.write_failure() {
+                note("failure", format!("{failure:?}"));
+            }
+            let live = rows(&runtime);
+            drop((store, runtime));
+            let started = rows(&start(&directory.path().join("data.rdb"), role));
+            if live != started || live == before {
+                note("start", format!("{before:?} -> {live:?} -> {started:?}"));
             }
         }
     }

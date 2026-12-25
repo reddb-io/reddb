@@ -3563,7 +3563,7 @@ impl RedDBRuntime {
             return Ok(deleted);
         }
         self.check_transaction_write()?;
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let ops = KvAtomicOps::new(self);
         let deleted = ops.delete(CollectionModel::KV, collection, key)?;
         self.invalidate_result_cache();
