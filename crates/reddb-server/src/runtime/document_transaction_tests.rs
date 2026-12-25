@@ -1,0 +1,435 @@
+//! What an UPDATE inside of a transaction reads and what it waits for while
+//! other clients change other rows of the same collection.
+
+use super::index_store::MutationTestPhase;
+use super::transaction_index_tests::{Server as Items, SETUPS};
+use super::transaction_writers_tests::rows;
+use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+use crate::{RedDBOptions, RedDBRuntime};
+use std::cell::RefCell;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+const ROWS: usize = 2_000;
+
+/// What the statements of one thread did.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    read: usize,
+    waited: Duration,
+    searched: Duration,
+}
+
+thread_local! {
+    static WORK: RefCell<(Work, Option<Instant>)> = const { RefCell::new((Work {
+        read: 0,
+        waited: Duration::ZERO,
+        searched: Duration::ZERO,
+    }, None)) };
+}
+
+struct Server {
+    runtime: RedDBRuntime,
+    _directory: tempfile::TempDir,
+}
+
+impl Server {
+    /// `items` has the rows or documents 0 to 1,999, each with `n` = 0.
+    fn start(documents: bool) -> Self {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let server = Self {
+            runtime,
+            _directory: directory,
+        };
+        let (create, index, insert) = if documents {
+            (
+                "CREATE DOCUMENT items",
+                "CREATE INDEX items_id ON items (id)",
+                "INSERT INTO items DOCUMENT VALUES",
+            )
+        } else {
+            (
+                "CREATE TABLE items (id INTEGER, n INTEGER)",
+                "CREATE UNIQUE INDEX items_id ON items (id)",
+                "INSERT INTO items (id, n) VALUES",
+            )
+        };
+        server.run(1, create);
+        server.run(1, index);
+        let rows: Vec<String> = (0..ROWS)
+            .map(|id| match documents {
+                true => format!("({{\"id\": {id}, \"n\": 0}})"),
+                false => format!("({id}, 0)"),
+            })
+            .collect();
+        server.run(1, &format!("{insert} {}", rows.join(", ")));
+        server.runtime.flush().expect("checkpoint");
+        server
+            .runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(|table: &str, phase| {
+                if table != "items" {
+                    return;
+                }
+                WORK.with_borrow_mut(|(work, since)| match phase {
+                    MutationTestPhase::DmlTargetScanCandidate => work.read += 1,
+                    MutationTestPhase::BeforeUpdateTableLock => *since = Some(Instant::now()),
+                    MutationTestPhase::DmlTargetSelectionStarted => {
+                        if let Some(since) = since.replace(Instant::now()) {
+                            work.waited += since.elapsed();
+                        }
+                    }
+                    MutationTestPhase::DmlTargetsSelected => {
+                        if let Some(since) = since.take() {
+                            work.searched += since.elapsed();
+                        }
+                    }
+                    _ => {}
+                });
+            })));
+        server
+    }
+
+    fn run(&self, connection: u64, sql: &str) -> u64 {
+        set_current_connection_id(118_000 + connection);
+        let result = self.runtime.execute_query(sql);
+        clear_current_connection_id();
+        result
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .affected_rows
+    }
+
+    /// The rows that one UPDATE of `connection` reads without an index.
+    fn update(&self, connection: u64, id: usize) -> usize {
+        WORK.set(Default::default());
+        let sql = format!("UPDATE items SET n = n + 1 WHERE id = {id}");
+        assert_eq!(self.run(connection, &sql), 1, "{sql}");
+        WORK.take().0.read
+    }
+}
+
+#[test]
+fn an_update_in_a_transaction_reads_one_row_beside_other_clients() {
+    let mut found = Vec::new();
+    for documents in [false, true] {
+        let kind = if documents { "documents" } else { "rows" };
+        let server = Server::start(documents);
+        server.run(1, "BEGIN");
+        let alone = server.update(1, 1);
+        server.run(1, "COMMIT");
+
+        server.run(2, "BEGIN");
+        server.update(2, 2);
+        server.run(1, "BEGIN");
+        let beside_open = server.update(1, 3);
+        server.run(2, "COMMIT");
+        let after_its_end = server.update(1, 4);
+        server.run(1, "COMMIT");
+
+        server.run(1, "BEGIN");
+        server.run(2, "UPDATE items SET n = n + 1 WHERE id = 5");
+        let changed_since = server.update(1, 6);
+        server.run(1, "COMMIT");
+        println!(
+            "READ {kind} of {ROWS}: alone {alone}, beside an open transaction {beside_open}, \
+             after its end {after_its_end}, changed since BEGIN {changed_since}"
+        );
+        found.push((kind, [alone, beside_open, after_its_end, changed_since]));
+    }
+    for (kind, read) in found {
+        assert_eq!(read, [0; 4], "{kind} read without the index");
+    }
+}
+
+/// Prints where the time of the statements goes. It asserts only the result.
+#[test]
+fn clients_that_update_different_rows() {
+    const EACH: usize = 40;
+    for documents in [false, true] {
+        for clients in [1usize, 2, 6] {
+            let server = Server::start(documents);
+            let start = Barrier::new(clients);
+            let begin = Instant::now();
+            let all: Vec<(Work, Duration)> = std::thread::scope(|scope| {
+                let running: Vec<_> = (0..clients)
+                    .map(|client| {
+                        let (server, start) = (&server, &start);
+                        scope.spawn(move || {
+                            let connection = 10 + client as u64;
+                            start.wait();
+                            WORK.set(Default::default());
+                            let begin = Instant::now();
+                            for step in 0..EACH {
+                                let id = client * 300 + step;
+                                server.run(connection, "BEGIN");
+                                let sql = format!("UPDATE items SET n = n + 1 WHERE id = {id}");
+                                assert_eq!(server.run(connection, &sql), 1, "{sql}");
+                                server.run(connection, "COMMIT");
+                            }
+                            (WORK.take().0, begin.elapsed())
+                        })
+                    })
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|client| client.join().expect("client"))
+                    .collect()
+            });
+            let statements = (clients * EACH) as u32;
+            let sum = |part: fn(&(Work, Duration)) -> Duration| {
+                all.iter().map(part).sum::<Duration>() / statements
+            };
+            println!(
+                "TIME {} clients {clients}: read {} of {ROWS}, waited for the lock {:?}, searched {:?}, whole transaction {:?}, {:.0} each second",
+                if documents { "documents" } else { "rows" },
+                all.iter().map(|(work, _)| work.read).sum::<usize>() / statements as usize,
+                sum(|(work, _)| work.waited),
+                sum(|(work, _)| work.searched),
+                sum(|(_, whole)| *whole),
+                f64::from(statements) / begin.elapsed().as_secs_f64(),
+            );
+            let changed = "UPDATE items SET n = n + 0 WHERE n = 1";
+            assert_eq!(server.run(1, changed), u64::from(statements));
+        }
+    }
+}
+
+/// The version that an UPDATE chose can be the open change of another client,
+/// and a ROLLBACK removes it before the UPDATE reads it again. The row is still
+/// there, so "0 rows" is not an answer.
+#[test]
+fn an_update_finds_a_row_whose_other_change_is_taken_back() {
+    let mut wrong = Vec::new();
+    for documents in [false, true] {
+        for id in ["id", "id + 0"] {
+            let items = if documents {
+                Items::start_documents("HASH", false)
+            } else {
+                Items::start("HASH", false)
+            };
+            items.run(2, "BEGIN");
+            items.run(2, "UPDATE items SET owner = 9 WHERE id = 5");
+            let (chosen, is_chosen) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            let may_go_on = parking_lot::Mutex::new(may_go_on);
+            items.at_phase(move |phase| {
+                if phase == MutationTestPhase::DmlTargetsSelected {
+                    let _ = chosen.send(());
+                    let _ = may_go_on.lock().recv_timeout(Duration::from_secs(20));
+                }
+            });
+            let changed = std::thread::scope(|scope| {
+                let update = scope.spawn(|| {
+                    items.run(1, "BEGIN");
+                    let sql = format!("UPDATE items SET owner = owner + 1 WHERE {id} = 5");
+                    items.run(1, &sql)
+                });
+                is_chosen
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the UPDATE chose its row");
+                items.run(2, "ROLLBACK");
+                go_on.send(()).expect("the UPDATE waits");
+                update.join().expect("the UPDATE ended")
+            });
+            items.run(1, "COMMIT");
+            let found = rows(&items, 1, "id = 5");
+            println!("TAKEN BACK documents: {documents}, WHERE {id}: {changed} changed, {found:?}");
+            if (changed, &found[..]) != (1, &[(5, 5, 2)]) {
+                wrong.push(format!(
+                    "documents: {documents}, WHERE {id}: {changed} changed, {found:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
+/// Six clients count in the same twelve rows or documents. Every transaction
+/// that committed is counted once, also when two of them wanted the same one.
+/// None is told that there is no such row, also not while another client takes
+/// its change back.
+#[test]
+fn no_committed_change_is_lost_and_no_row_is_missed() {
+    const CLIENTS: u64 = 6;
+    const EACH: u64 = 25;
+    let mut wrong = Vec::new();
+    for (method, on_disk) in SETUPS {
+        for (documents, id) in [
+            (false, "id"),
+            (false, "id + 0"),
+            (true, "id"),
+            (true, "id + 0"),
+        ] {
+            let items = if documents {
+                Items::start_documents(method, on_disk)
+            } else {
+                Items::start(method, on_disk)
+            };
+            // The commits for each `id`, and the UPDATEs that found nothing.
+            let done: Vec<([i64; 12], usize)> = std::thread::scope(|scope| {
+                let clients: Vec<_> = (0..CLIENTS)
+                    .map(|client| {
+                        let items = &items;
+                        scope.spawn(move || {
+                            let connection = 20 + client;
+                            let (mut done, mut missed) = ([0; 12], 0);
+                            let conflict = |sql: &str, error: crate::RedDBError| {
+                                let conflict = error.to_string().contains("conflict");
+                                assert!(conflict, "{sql}: {error}");
+                            };
+                            for step in 0..EACH {
+                                let two = [(client + step * 5) % 12, (client * 7 + step) % 12];
+                                items.run(connection, "BEGIN");
+                                let mut changed = Vec::new();
+                                let mut ended = "COMMIT";
+                                for row in two {
+                                    let sql = format!(
+                                        "UPDATE items SET owner = owner + 1 WHERE {id} = {row}"
+                                    );
+                                    match items.try_run(connection, &sql) {
+                                        Ok(answer) if answer.affected_rows == 1 => {
+                                            changed.push(row)
+                                        }
+                                        Ok(answer) => {
+                                            assert_eq!(answer.affected_rows, 0, "{sql}");
+                                            missed += 1;
+                                        }
+                                        Err(error) => {
+                                            conflict(&sql, error);
+                                            ended = "ROLLBACK";
+                                            break;
+                                        }
+                                    }
+                                }
+                                match items.try_run(connection, ended) {
+                                    Ok(_) if ended == "COMMIT" => {
+                                        for row in changed {
+                                            done[row as usize] += 1;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        conflict(ended, error);
+                                        let _ = items.try_run(connection, "ROLLBACK");
+                                    }
+                                }
+                            }
+                            (done, missed)
+                        })
+                    })
+                    .collect();
+                clients
+                    .into_iter()
+                    .map(|client| client.join().expect("client"))
+                    .collect()
+            });
+            let expected: Vec<(i64, i64, i64)> = (0..12)
+                .map(|id| {
+                    let commits: i64 = done.iter().map(|(done, _)| done[id as usize]).sum();
+                    (id, id, id % 4 + commits)
+                })
+                .collect();
+            let commits: i64 = done.iter().flat_map(|(done, _)| done).sum();
+            let missed: usize = done.iter().map(|(_, missed)| missed).sum();
+            let found = rows(&items, 1, "id < 12");
+            let setup = format!("{method}, on disk: {on_disk}, documents: {documents}, WHERE {id}");
+            println!("COUNTED {setup}: {commits} changes committed, {missed} found no row");
+            assert!(commits > 0, "{setup}: nothing committed");
+            if missed > 0 || found != expected {
+                wrong.push(format!(
+                    "{setup}: {missed} found no row; {found:?}, committed {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A document can hold any kind of value under a name. Beside another client a
+/// statement finds the same ones by an index as without it.
+#[test]
+fn an_index_finds_the_same_documents_as_a_full_read_beside_another_client() {
+    let odd = "INSERT INTO items DOCUMENT VALUES ({\"id\": 1000, \"v\": 5.0}), \
+               ({\"id\": 1001, \"v\": \"5\"}), ({\"id\": 1002, \"v\": null}), ({\"id\": 1003}), \
+               ({\"id\": 1004, \"v\": 5.5}), ({\"id\": 1005, \"v\": true}), \
+               ({\"id\": 1006, \"v\": [5]}), ({\"id\": 1007, \"v\": \"x\"})";
+    let conditions = [
+        "v = 5",
+        "v = 5.0",
+        "v = 5.5",
+        "v = '5'",
+        "v = 'x'",
+        "v = true",
+        "v >= 5 AND v < 6",
+        "v IN (5, 6)",
+        "v IN ('x', '5')",
+        "v = 5 AND owner > 1",
+        "v = 777",
+    ];
+    let mut wrong = Vec::new();
+    for (method, on_disk) in SETUPS {
+        let start = |index: bool| {
+            let items = Items::start_documents(method, on_disk);
+            if !index {
+                items.run(1, "DROP INDEX items_v ON items");
+            }
+            items.run(1, odd);
+            if on_disk {
+                items.checkpoint();
+            }
+            items
+        };
+        let (indexed, plain) = (start(true), start(false));
+        for condition in conditions {
+            for statement in [
+                format!("SELECT id FROM items WHERE {condition}"),
+                format!("UPDATE items SET w = 1 WHERE {condition}"),
+                format!("UPDATE items SET owner = owner + 1 WHERE {condition}"),
+                format!("DELETE FROM items WHERE {condition}"),
+            ] {
+                let found = |items: &Items, beside: bool| {
+                    if beside {
+                        items.run(2, "BEGIN");
+                        items.run(2, "UPDATE items SET w = 2 WHERE id = 299");
+                    }
+                    items.run(1, "BEGIN");
+                    let answer = items
+                        .try_run(1, &statement)
+                        .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                    items.run(1, "ROLLBACK");
+                    if beside {
+                        items.run(2, "ROLLBACK");
+                    }
+                    if statement.starts_with("SELECT") {
+                        answer.result.records.len() as u64
+                    } else {
+                        answer.affected_rows
+                    }
+                };
+                let every = found(&plain, false);
+                if condition == "v = 5" {
+                    // Ten times 5 and one 5.0. Whether the text counts too is
+                    // the same with and without an index.
+                    assert!((11..=12).contains(&every), "{statement}: {every}");
+                }
+                let (alone, beside) = (found(&indexed, false), found(&indexed, true));
+                if alone != every {
+                    println!("ALONE {method}, on disk: {on_disk}: {statement}: {alone} by index, {every} without it");
+                }
+                if beside != every {
+                    wrong.push(format!("{method}, on disk: {on_disk}: {statement}: {beside} by index, {every} without it"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
