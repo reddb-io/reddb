@@ -457,18 +457,19 @@ impl WalRowReferences {
     }
 
     /// Drop the references of rows that were removed: no checkpoint writes them.
-    pub(super) fn forget_rows(&mut self, collection: &str, ids: &[EntityId]) {
+    pub(super) fn forget_rows(&mut self, collection: &str, rows: impl Iterator<Item = EntityId>) {
         let Some(bucket) = self.collections.get_mut(collection) else {
             return;
         };
-        let forgotten = ids.iter().filter(|&id| bucket.remove(id).is_some()).count();
-        if bucket.is_empty() {
-            self.collections.remove(collection);
+        let before = bucket.len();
+        for id in rows {
+            bucket.remove(&id);
         }
-        self.total_rows = self.total_rows.saturating_sub(forgotten);
+        let gone = before - bucket.len();
+        self.total_rows = self.total_rows.saturating_sub(gone);
         self.bytes = self
             .bytes
-            .saturating_sub(forgotten.saturating_mul(collection.len().saturating_add(192)));
+            .saturating_sub(gone.saturating_mul(collection.len().saturating_add(192)));
     }
 
     /// Keep the references of `kept` collections only.

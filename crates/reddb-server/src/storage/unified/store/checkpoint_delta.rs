@@ -3143,7 +3143,7 @@ impl UnifiedStore {
         self.checkpoint_durable_rows
             .write()
             .references
-            .forget_rows(collection, ids);
+            .forget_rows(collection, ids.iter().copied());
     }
 
     /// Rows whose log record is kept for the next checkpoint.
