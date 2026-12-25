@@ -752,6 +752,45 @@ impl SegmentManager {
         )
     }
 
+    /// Install the copy of a collection whose resident rows are not all in it:
+    /// an open transaction made, replaced or deleted some. As after a delta,
+    /// every resident row stays and is read before the base, and the rows
+    /// changed since `version` are still those of the next delta. `false`,
+    /// and nothing is changed, when the collection has no base yet.
+    ///
+    /// The host still holds the publication fence under which the copy was
+    /// completed: nothing was removed since.
+    pub fn publish_copy_beside_rows_reserved<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        mut reservation: BackingReservation<'_>,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        projected: u64,
+    ) -> bool {
+        debug_assert!(std::ptr::eq(reservation.manager, self));
+        let Some(backing) = reservation.guard.as_mut() else {
+            return false;
+        };
+        let max_entity_id = source.max_entity_id().map(|id| id.raw());
+        *backing = BackingRead {
+            source: Arc::new(source),
+            root_page,
+            total_entities: projected,
+            max_entity_id,
+            format_version,
+            read_bytes_max,
+            removed: HashSet::new(),
+            logged_removals: HashSet::new(),
+        };
+        self.backing_revision.fetch_add(1, Ordering::Relaxed);
+        self.unconfirmed_removals.lock().clear();
+        true
+    }
+
     fn publish_checkpoint_backing_in<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
     >(

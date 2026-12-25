@@ -4523,6 +4523,35 @@ impl UnifiedStore {
                             ) else {
                                 continue;
                             };
+                            // A copy of a collection that has a base becomes the new
+                            // one, as if a delta had written it. Left on the old base,
+                            // every later checkpoint copied the collection again while
+                            // some transaction was open.
+                            let has_base = reservations.contains_key(name) || manager.has_backing();
+                            if has_base && replaced.contains(name) {
+                                let reservation = reservations.remove(name).or_else(|| {
+                                    manager.reserve_backing(
+                                        super::checkpoint_delta::deferrable_backing_wait(false),
+                                    )
+                                });
+                                let installed = reservation.is_some_and(|base| {
+                                    manager.publish_copy_beside_rows_reserved(
+                                        base,
+                                        source,
+                                        root,
+                                        self.format_version(),
+                                        read_max,
+                                        projected,
+                                    )
+                                });
+                                if !installed {
+                                    tracing::info!(
+                                        collection = %name,
+                                        "checkpoint leaves the old base installed: a reader holds it"
+                                    );
+                                }
+                                continue;
+                            }
                             // Keep the deferred set for the next visibility change. A
                             // normalized version still has a key in the tree, so only
                             // unmodified, hidden inserts may enter this overlay.
