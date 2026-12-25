@@ -10,39 +10,37 @@ use crate::runtime::impl_core::{
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-struct Server {
-    runtime: RedDBRuntime,
+thread_local! {
+    /// [`Server::by_index`] of this thread alone.
+    pub(super) static READS_BY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct Server {
+    pub(super) runtime: RedDBRuntime,
     by_index: Arc<AtomicUsize>,
     /// Connection 1 has the role `read`, all others are administrators.
-    login: std::cell::Cell<bool>,
+    login: AtomicBool,
     _directory: tempfile::TempDir,
 }
 
 impl Server {
     /// `items` has the rows 0 to 299, with 30 values of `v`.
-    fn start(method: &str, on_disk: bool) -> Self {
+    pub(super) fn start(method: &str, on_disk: bool) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_bounded_disk_residency(on_disk);
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
         let by_index = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&by_index);
-        runtime
-            .index_store_ref()
-            .set_mutation_test_hook(Some(Arc::new(move |table: &str, phase| {
-                if table == "items" && phase == MutationTestPhase::IndexedReadChecked {
-                    count.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
         let server = Self {
             runtime,
             by_index,
             login: Default::default(),
             _directory: directory,
         };
+        server.at_phase(|_| {});
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
             "CREATE TABLE items (id INTEGER, v INTEGER, owner INTEGER, org TEXT)",
@@ -71,13 +69,31 @@ impl Server {
         server
     }
 
-    fn try_run(
+    /// Calls `action` at every step of a change of `items`.
+    pub(super) fn at_phase(&self, action: impl Fn(MutationTestPhase) + Send + Sync + 'static) {
+        let count = Arc::clone(&self.by_index);
+        let hook = move |table: &str, phase| {
+            if table != "items" {
+                return;
+            }
+            if phase == MutationTestPhase::IndexedReadChecked {
+                count.fetch_add(1, Ordering::SeqCst);
+                READS_BY_INDEX.set(READS_BY_INDEX.get() + 1);
+            }
+            action(phase);
+        };
+        self.runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(hook)));
+    }
+
+    pub(super) fn try_run(
         &self,
         connection: u64,
         sql: &str,
     ) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
         set_current_connection_id(71_500 + connection);
-        if self.login.get() {
+        if self.login.load(Ordering::Relaxed) {
             let role = if connection == 1 {
                 Role::Read
             } else {
@@ -91,13 +107,13 @@ impl Server {
         result
     }
 
-    fn run(&self, connection: u64, sql: &str) -> u64 {
+    pub(super) fn run(&self, connection: u64, sql: &str) -> u64 {
         self.try_run(connection, sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
             .affected_rows
     }
 
-    fn checkpoint(&self) {
+    pub(super) fn checkpoint(&self) {
         self.runtime.flush().expect("checkpoint");
     }
 
@@ -138,7 +154,7 @@ impl Server {
 }
 
 /// The rows of [`Server::start`] with this value.
-fn first_rows(v: i64) -> Vec<i64> {
+pub(super) fn first_rows(v: i64) -> Vec<i64> {
     (0..10).map(|n| v + n * 30).collect()
 }
 
@@ -153,7 +169,7 @@ fn without(mut ids: Vec<i64>, less: &[i64]) -> Vec<i64> {
     ids
 }
 
-const SETUPS: [(&str, bool); 4] = [
+pub(super) const SETUPS: [(&str, bool); 4] = [
     ("HASH", false),
     ("BTREE", false),
     ("HASH", true),
@@ -327,7 +343,7 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
             for sql in rules {
                 server.run(1, sql);
             }
-            server.login.set(!tenancy);
+            server.login.store(!tenancy, Ordering::Relaxed);
             if tenancy {
                 set_current_tenant("org1".to_string());
             }
