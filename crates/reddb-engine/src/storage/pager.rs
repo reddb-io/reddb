@@ -27,9 +27,65 @@ thread_local! {
 /// the read to another one. Well above what the change of thread costs: a fast
 /// disk answers sooner than the other thread starts.
 const SLOW_PAGE_READ_NANOS: u64 = 200_000;
-/// A longer read counts as this one, so a single one does not make a disk slow.
-#[cfg(not(target_arch = "wasm32"))]
+/// A longer read counts as this one in the mean, so a single one does not make
+/// a disk slow.
 const PAGE_READ_NANOS_MAX: u64 = 2_000_000;
+/// A disk with a limit of reads or bytes answers fast and then not at all until
+/// its next period starts. The mean does not show that. So after a read of this
+/// length the disk counts as slow for a hundred times as long: such stops then
+/// take at most about 1% of the time of a thread that must not wait.
+const PAGE_READ_STOP_NANOS: u64 = 10_000_000;
+const SLOW_AFTER_A_STOP_NANOS_MAX: u64 = 10_000_000_000;
+
+/// How long the pages of one file take to come from the disk. Two threads may
+/// lose one of their values: it is only an estimate.
+#[derive(Default)]
+struct PageReadTimes {
+    /// Running mean. Reads of sequential scans do not count: they cost less
+    /// than others.
+    mean: AtomicU64,
+    /// Until then, on the clock of the caller, the disk is slow after a stop.
+    slow_until: AtomicU64,
+}
+
+impl PageReadTimes {
+    fn note(&self, took: u64, now: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mean = self.mean.load(Relaxed);
+        if mean != u64::MAX {
+            let took = took.min(PAGE_READ_NANOS_MAX);
+            self.mean.store(mean - mean / 16 + took / 16, Relaxed);
+        }
+        if took >= PAGE_READ_STOP_NANOS {
+            let slow_for = took.saturating_mul(100).min(SLOW_AFTER_A_STOP_NANOS_MAX);
+            self.slow_until
+                .fetch_max(now.saturating_add(slow_for), Relaxed);
+        }
+    }
+
+    fn slow(&self, now: impl FnOnce() -> u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.mean.load(Relaxed) >= SLOW_PAGE_READ_NANOS {
+            return true;
+        }
+        let until = self.slow_until.load(Relaxed);
+        until != 0 && now() < until
+    }
+}
+
+/// Nanoseconds since the first call.
+#[cfg(not(target_arch = "wasm32"))]
+fn page_read_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// This target has no clock, so no disk is slow.
+#[cfg(target_arch = "wasm32")]
+fn page_read_clock() -> u64 {
+    0
+}
 
 /// While this lives and the disk is slow, a page that is not cached is an error
 /// on this thread instead of a read. For a thread that must not wait, such as
@@ -372,9 +428,7 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     /// Evicted dirty images that have reached the file. Equal to the cache's
     /// count of dirty evictions when none is between the cache and the file.
     evictions_written: AtomicU64,
-    /// Running mean of the time that one page takes to come from the file.
-    /// Reads of sequential scans do not count: they cost less than others.
-    page_read_nanos: AtomicU64,
+    page_read_times: PageReadTimes,
     /// Excludes page ownership changes while a host publishes an epoch.
     /// Reentrant so the publishing thread can use ordinary pager methods.
     ownership_mutations: parking_lot::ReentrantMutex<()>,
@@ -473,7 +527,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             freelist: RwLock::new(FreeList::new()),
             deferred_reclamation: Mutex::new(DeferredPageReclamation::default()),
             evictions_written: AtomicU64::new(0),
-            page_read_nanos: AtomicU64::new(0),
+            page_read_times: PageReadTimes::default(),
             ownership_mutations: parking_lot::ReentrantMutex::new(()),
             allocation_reused: std::sync::atomic::AtomicBool::new(false),
             allocation_fence_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1428,24 +1482,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.read_page_after_cache_miss(page_id, verify, strategy)
     }
 
-    /// Two threads may lose one of their values: it is only an estimate.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn note_page_read(&self, time: std::time::Duration) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let time = u64::try_from(time.as_nanos())
-            .unwrap_or(PAGE_READ_NANOS_MAX)
-            .min(PAGE_READ_NANOS_MAX);
-        let mean = self.page_read_nanos.load(Relaxed);
-        if mean != u64::MAX {
-            self.page_read_nanos
-                .store(mean - mean / 16 + time / 16, Relaxed);
-        }
-    }
-
     /// From now on this pager takes its disk for a slow one.
     #[doc(hidden)]
     pub fn assume_slow_disk_for_test(&self) {
-        self.page_read_nanos
+        self.page_read_times
+            .mean
             .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1455,30 +1496,23 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         verify: bool,
         mut strategy: Option<&mut RingBufferContext>,
     ) -> Result<Option<(Page, bool)>, PagerError> {
-        if CachedPagesOnly::active()
-            && self
-                .page_read_nanos
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= SLOW_PAGE_READ_NANOS
-        {
+        if CachedPagesOnly::active() && self.page_read_times.slow(page_read_clock) {
             CACHED_PAGES_ONLY.with(|only| only.set(Some(true)));
             return Err(PagerError::Io(std::io::ErrorKind::WouldBlock.into()));
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let single = strategy.is_none();
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
-            #[cfg(not(target_arch = "wasm32"))]
-            let started = single.then(std::time::Instant::now);
+            let started = single.then(page_read_clock);
             let page = if verify {
                 self.read_page_raw(page_id)
             } else {
                 // The same byte I/O without a page CRC check.
                 self.read_page_raw_no_checksum(page_id)
             };
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(started) = started {
-                self.note_page_read(started.elapsed());
+                let now = page_read_clock();
+                self.page_read_times.note(now - started, now);
             }
             page
         };
@@ -3478,7 +3512,6 @@ mod positional_io_tests {
     #[test]
     fn a_thread_that_must_not_wait_reads_from_a_fast_disk_only() {
         use reddb_file::{OpenMode, StdVfs, Vfs};
-        use std::time::Duration;
 
         let guard = TempFileGuard::new("slow-disk");
         let open = |create| {
@@ -3511,9 +3544,16 @@ mod positional_io_tests {
 
         let pager = open(false);
         // The real reads of this test must not decide.
+        let note = |micros: u64| {
+            pager
+                .page_read_times
+                .note(micros * 1_000, page_read_clock())
+        };
         let after_reads_of = |micros| {
+            let until = &pager.page_read_times.slow_until;
+            until.store(0, std::sync::atomic::Ordering::Relaxed);
             for _ in 0..200 {
-                pager.note_page_read(Duration::from_micros(micros));
+                note(micros);
             }
         };
         let read = |page: u32| {
@@ -3525,7 +3565,7 @@ mod positional_io_tests {
         after_reads_of(10);
         assert!(read(pages[0]), "a fast disk");
         after_reads_of(10);
-        pager.note_page_read(Duration::from_secs(5));
+        note(5_000);
         assert!(read(pages[1]), "one long read says nothing about the disk");
         after_reads_of(1_000);
         assert!(!read(pages[2]), "a slow disk");
@@ -3533,6 +3573,33 @@ mod positional_io_tests {
         pager.read_page(pages[2]).expect("a thread that may wait");
         after_reads_of(10);
         assert!(read(pages[3]), "the disk is fast again");
+    }
+
+    /// A disk with a limit answers fast and then stops until its next period.
+    #[test]
+    fn a_disk_that_stops_now_and_then_is_slow_for_some_time() {
+        const MS: u64 = 1_000_000;
+        let times = PageReadTimes::default();
+        let fast_reads = |now| {
+            for _ in 0..1_000 {
+                times.note(MS / 100, now);
+            }
+        };
+        fast_reads(0);
+        times.note(90 * MS, 100 * MS);
+        fast_reads(200 * MS);
+        assert!(times.slow(|| 9_000 * MS), "the next stop may come");
+        assert!(!times.slow(|| 9_101 * MS), "no other stop came");
+        times.note(60_000 * MS, 70_000 * MS);
+        fast_reads(70_000 * MS);
+        assert!(times.slow(|| 79_999 * MS));
+        assert!(
+            !times.slow(|| 80_001 * MS),
+            "one stop counts for 10 s at most"
+        );
+        times.note(9 * MS, 90_000 * MS);
+        fast_reads(90_000 * MS);
+        assert!(!times.slow(|| 90_001 * MS), "too short for a stop");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
