@@ -176,6 +176,34 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
     }
 }
 
+/// A consumer uses `event_id` to notice an event it has already handled.
+#[test]
+fn two_rows_with_the_same_id_have_two_events() {
+    let rt = table(false, RedDBOptions::in_memory());
+    run(
+        &rt,
+        2,
+        "INSERT INTO t (id, name) VALUES (1, 'b') SUPPRESS EVENTS",
+    );
+    run(&rt, 1, "BEGIN");
+    run(&rt, 1, "DELETE FROM t WHERE id = 1");
+    run(&rt, 1, "COMMIT");
+    assert_eq!(events(&rt), ["delete 1", "delete 1"]);
+    let found = run(&rt, 2, "QUEUE PEEK q 100").result.records;
+    let ids: std::collections::HashSet<String> = found
+        .iter()
+        .map(|record| {
+            let Some(Value::Json(bytes)) = record.get("payload") else {
+                panic!("payload: {:?}", record.get("payload"))
+            };
+            let event: JsonValue = crate::json::from_slice(bytes).expect("payload");
+            let id = event.get("event_id").and_then(JsonValue::as_str);
+            id.expect("event_id").to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+}
+
 /// The event is stored with the row, not only in memory.
 #[test]
 fn an_event_of_a_delete_in_a_transaction_survives_a_restart() {
