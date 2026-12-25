@@ -1096,6 +1096,9 @@ mod tests {
         for mode in ["hidden", "denied", "visible"] {
             let (runtime, _) = memory_fixture(0, 0, false);
             let store = runtime.db().store();
+            // Deleted by a transaction that has ended.
+            let deleted = runtime.snapshot_manager().begin();
+            runtime.snapshot_manager().commit(deleted);
             for collection in ["earlier_edges", "later_edges", "nodes"] {
                 store.get_or_create_collection(collection);
             }
@@ -1121,7 +1124,7 @@ mod tests {
                     1.0,
                     HashMap::new(),
                 );
-                edge.xmax = 1;
+                edge.xmax = deleted;
                 store.insert("earlier_edges", edge).expect("hidden prefix");
             }
             let mut first = UnifiedEntity::graph_edge(
@@ -1133,7 +1136,7 @@ mod tests {
                 HashMap::new(),
             );
             if mode == "hidden" {
-                first.xmax = 1;
+                first.xmax = deleted;
             }
             store
                 .insert("earlier_edges", first)
