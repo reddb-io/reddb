@@ -929,6 +929,10 @@ mod tests {
             );
             store.insert("links", edge).expect("insert edge");
         }
+        // The first name reads all of them, once after a start.
+        runtime
+            .graph_neighborhood("n0", RuntimeGraphDirection::Both, 1, None, None)
+            .expect("by name");
         let _budget = function_budget::Scope::enter(1_000, 10_000).expect("budget");
         for start in [nodes[500].raw().to_string(), "n500".to_string()] {
             let found = runtime
