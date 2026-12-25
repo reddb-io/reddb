@@ -3,11 +3,12 @@
 Single-row UPDATEs by key at a fixed rate, next to clients that read by key as fast as they can.
 Every 10 seconds: the old row versions left, the file size, the rate reached and the wait of the UPDATEs.
 """
-import json, multiprocessing as mp, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import json, multiprocessing as mp, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 RED, NAME = os.path.abspath(sys.argv[1]), sys.argv[2]
 ROWS, RATE, SECONDS, CORES = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
 WIRE, HTTP = 15050, 15000
+ORDER = os.environ.get('ORDER')
 WRITERS, THREADS, READERS = 4, 6, int(os.environ.get('READERS', 2))
 
 
@@ -58,7 +59,8 @@ def write(number, begin, waits):
         while due < begin + SECONDS:
             time.sleep(max(0, due - time.time()))
             sent = time.time()
-            w.ask(f"UPDATE t SET n = n + 1 WHERE id = {k * 7919 % ROWS + 1}")
+            key = random.randrange(ROWS) if ORDER == "random" else k * 7919 % ROWS
+            w.ask(f"UPDATE t SET n = n + 1 WHERE id = {key + 1}")
             mine.append((round(sent - begin, 3), round((time.time() - sent) * 1000, 2)))
             k += WRITERS * THREADS
             due += step

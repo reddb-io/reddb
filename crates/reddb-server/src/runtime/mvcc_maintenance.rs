@@ -193,7 +193,11 @@ impl RedDBRuntime {
             let behind = busy && did == Did::AllItCould;
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
             if reclaimed > 0 || (busy && worked) {
-                productive_ticks += 1;
+                productive_ticks = if behind && std::env::var_os("CALM").is_some() {
+                    0
+                } else {
+                    productive_ticks + 1
+                };
                 if productive_ticks >= ticks_max && !behind {
                     break;
                 }

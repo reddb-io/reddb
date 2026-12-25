@@ -35,10 +35,38 @@ jobs:
             grep -a SLICES server.log | tail -n 6 || true
             grep -a BEFORE server.log | tail -n 25 || true
           }
-          run rows16 new 16 500 10000 2000 300 0
-          run rows64 new 64 2000 10000 2000 300 0
-          READERS=0 run rows16-no-readers new 16 500 10000 2000 120 0
-          run rows16 new 16 500 100000 2000 300 0
+          run empty new 16 500 10000 2000 300 0
+          CALM=1 run empty-calm new 16 500 10000 2000 300 0
+          ORDER=random run empty-random new 16 500 10000 2000 300 0
+          run empty-large new 16 500 100000 2000 300 0
           [ -z "$bad" ]
       - if: ${{ !cancelled() }}
         run: cat out/backlog.jsonl >> "$GITHUB_STEP_SUMMARY"; tail -n 60 out/server.log
+  tests:
+    name: Tests of the cleanup and of scans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: validate/ttl-empty-code
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: cargo fmt --all -- --check
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run -p reddb-io-engine --locked --profile ci --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server --lib -- -D warnings
