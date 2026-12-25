@@ -1,7 +1,7 @@
 //! Admission for standalone UNIQUE indexes (HASH and BTREE), before row/WAL
 //! installation.
 
-use super::index_store::{unique_index_key, RegisteredIndex};
+use super::index_store::{key_kind, unique_index_key_and_kinds, KeyKind, RegisteredIndex};
 use crate::storage::EntityId;
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
@@ -42,11 +42,15 @@ thread_local! {
 }
 
 impl RedDBRuntime {
-    fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
+    fn index_key(
+        &self,
+        index: &RegisteredIndex,
+        fields: &[(String, Value)],
+    ) -> Option<(Vec<u8>, Vec<KeyKind>)> {
         // Match the physical writer exactly, including legacy numeric encodings.
         // Logical SQL equality is not its key representation. A composite index
-        // keys on every column; a NULL column reserves no key (`unique_index_key`).
-        unique_index_key(
+        // keys on every column; a NULL column reserves no key.
+        unique_index_key_and_kinds(
             &index.columns,
             &self
                 .index_store_ref()
@@ -85,8 +89,8 @@ impl RedDBRuntime {
             if !matches_target(&index, target) {
                 continue;
             }
-            if let Some(key) = self.index_key(&index, fields) {
-                if let Some(id) = self.unique_key_conflict(&index, &key, exclude)? {
+            if let Some((key, kinds)) = self.index_key(&index, fields) {
+                if let Some(id) = self.unique_key_conflict(&index, &key, &kinds, exclude)? {
                     return Ok(Some(id));
                 }
             }
@@ -127,7 +131,7 @@ impl RedDBRuntime {
                 && !has_uuid
                 && !self.index_store_ref().hash.is_paged(collection, &pocket)
             {
-                let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
+                let mut conflict_keys: Vec<(Vec<u8>, KeyKind)> = Vec::new();
                 self.index_store_ref()
                     .hash
                     .with_index(collection, &pocket, |opt_idx| {
@@ -141,13 +145,13 @@ impl RedDBRuntime {
                                 }
                                 let key = super::index_store::value_to_bytes_cow(val, &mut stack);
                                 if hash_idx.contains_key(&key) {
-                                    conflict_keys.push(key.into_owned());
+                                    conflict_keys.push((key.into_owned(), key_kind(val)));
                                 }
                             }
                         }
                     });
-                for key in conflict_keys {
-                    if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
+                for (key, kind) in conflict_keys {
+                    if let Some(id) = self.unique_key_conflict(&index, &key, &[kind], None)? {
                         return Ok(Some(id));
                     }
                 }
@@ -164,7 +168,8 @@ impl RedDBRuntime {
                         .bind_column_value(collection, column, val);
                     let val_ref = bound.as_ref().unwrap_or(val);
                     let key = super::index_store::value_to_bytes_cow(val_ref, &mut stack);
-                    if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
+                    let kinds = [key_kind(val_ref)];
+                    if let Some(id) = self.unique_key_conflict(&index, &key, &kinds, None)? {
                         return Ok(Some(id));
                     }
                 }
@@ -214,7 +219,7 @@ impl RedDBRuntime {
             .unique_indexes(collection)
             .into_iter()
             .find(|idx| matches_target(idx, Some(&target)))?;
-        match self.unique_key_holder(&index, &key, None) {
+        match self.unique_key_holder(&index, &key, &[key_kind(value)], None) {
             // The stale entries stay: removing them would show an empty pocket
             // to the next INSERT of this key.
             Ok((None, _)) => None,
@@ -244,7 +249,8 @@ impl RedDBRuntime {
                 .bind_column_value(collection, column, value);
             let val_ref = bound.as_ref().unwrap_or(value);
             let key = super::index_store::value_to_bytes_cow(val_ref, &mut stack);
-            if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
+            let kinds = [key_kind(val_ref)];
+            if let Some(id) = self.unique_key_conflict(&index, &key, &kinds, None)? {
                 return Ok(Some(id));
             }
         }
@@ -253,6 +259,7 @@ impl RedDBRuntime {
 
     /// A row other than `exclude` that reserves `key` in `index`. `exclude` is
     /// the version an UPDATE replaces: it never conflicts with its successor.
+    /// A row whose key has the same bytes and other `kinds` is no conflict.
     ///
     /// The caller holds the exclusive constraint lock until the row it admits
     /// is in the index.
@@ -260,9 +267,10 @@ impl RedDBRuntime {
         &self,
         index: &RegisteredIndex,
         key: &[u8],
+        kinds: &[KeyKind],
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
-        let (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
+        let (conflict, stale) = self.unique_key_holder(index, key, kinds, exclude)?;
         // Aborted/obsolete physical entries must not reject a replacement.
         let pocket = index.hash_lookup_name();
         for id in stale {
@@ -280,6 +288,7 @@ impl RedDBRuntime {
         &self,
         index: &RegisteredIndex,
         key: &[u8],
+        kinds: &[KeyKind],
         exclude: Option<EntityId>,
     ) -> RedDBResult<(Option<EntityId>, Vec<EntityId>)> {
         let store = self.db().store();
@@ -300,7 +309,10 @@ impl RedDBRuntime {
                                 .iter_fields()
                                 .map(|(name, value)| (name.to_string(), value.clone()))
                                 .collect();
-                            if self.index_key(index, &fields).as_deref() == Some(key) {
+                            if self
+                                .index_key(index, &fields)
+                                .is_some_and(|(held, of)| held == key && of == kinds)
+                            {
                                 conflict = Some(entity.id);
                                 return false;
                             }
@@ -338,6 +350,15 @@ impl RedDBRuntime {
             }
             if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
                 if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
+                    // The index stores bytes only, so the row tells what they
+                    // stand for. Its entry is right and stays.
+                    let fields = crate::application::ports::entity_row_fields_snapshot(&entity);
+                    if self
+                        .index_key(index, &fields)
+                        .is_some_and(|(_, held)| held != kinds)
+                    {
+                        continue;
+                    }
                     if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
                         return Err(crate::runtime::insert_wait::key_owned_by(entity.xmin, format!(
                             "serialization conflict: unique index '{}' is owned by active transaction {}; retry after it resolves",
@@ -400,7 +421,7 @@ impl RedDBRuntime {
                 matches!(index.method, super::index_store::IndexMethodKind::Hash)
                     && matches_target(index, Some(columns))
             })
-            .and_then(|index| Some((self.index_key(&index, fields)?, index)));
+            .and_then(|index| Some((self.index_key(&index, fields)?.0, index)));
         if let Some((key, index)) = candidates {
             let ids = self
                 .index_store_ref()
@@ -458,10 +479,13 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
     ) -> RedDBResult<()> {
         for index in self.index_store_ref().unique_indexes(collection) {
-            let Some(key) = self.index_key(&index, fields) else {
+            let Some((key, kinds)) = self.index_key(&index, fields) else {
                 continue;
             };
-            if self.unique_key_conflict(&index, &key, None)?.is_some() {
+            if self
+                .unique_key_conflict(&index, &key, &kinds, None)?
+                .is_some()
+            {
                 return Err(duplicate_key_error(&index, collection));
             }
         }
@@ -515,7 +539,11 @@ impl RedDBRuntime {
                             &pocket,
                             |opt_idx| opt_idx.is_some_and(|h| h.contains_key(&key)),
                         );
-                        if hit && self.unique_key_conflict(&index, &key, None)?.is_some() {
+                        if hit
+                            && self
+                                .unique_key_conflict(&index, &key, &[key_kind(val)], None)?
+                                .is_some()
+                        {
                             return Err(duplicate_key_error(&index, collection));
                         }
                     }
@@ -528,13 +556,17 @@ impl RedDBRuntime {
                 HashSet::new()
             };
             for row in rows {
-                let Some(key) = self.index_key(&index, &row.fields) else {
+                let Some((key, kinds)) = self.index_key(&index, &row.fields) else {
                     continue;
                 };
-                if has_existing && self.unique_key_conflict(&index, &key, None)?.is_some() {
+                if has_existing
+                    && self
+                        .unique_key_conflict(&index, &key, &kinds, None)?
+                        .is_some()
+                {
                     return Err(duplicate_key_error(&index, collection));
                 }
-                if rows.len() > 1 && !proposed.insert(key) {
+                if rows.len() > 1 && !proposed.insert((key, kinds)) {
                     return Err(duplicate_key_error(&index, collection));
                 }
             }
@@ -601,7 +633,7 @@ impl RedDBRuntime {
                 // Single read-lock probe across the whole batch when existing rows exist.
                 if has_existing {
                     if !is_paged {
-                        let mut conflict_keys: Vec<Vec<u8>> = Vec::new();
+                        let mut conflict_keys: Vec<(Vec<u8>, KeyKind)> = Vec::new();
                         self.index_store_ref()
                             .hash
                             .with_index(collection, &pocket, |opt_idx| {
@@ -617,13 +649,16 @@ impl RedDBRuntime {
                                         let key =
                                             super::index_store::value_to_bytes_cow(val, &mut stack);
                                         if hash_idx.contains_key(&key) {
-                                            conflict_keys.push(key.into_owned());
+                                            conflict_keys.push((key.into_owned(), key_kind(val)));
                                         }
                                     }
                                 }
                             });
-                        for key in conflict_keys {
-                            if self.unique_key_conflict(&index, &key, None)?.is_some() {
+                        for (key, kind) in conflict_keys {
+                            if self
+                                .unique_key_conflict(&index, &key, &[kind], None)?
+                                .is_some()
+                            {
                                 return Err(duplicate_key_error(&index, collection));
                             }
                         }
@@ -637,7 +672,10 @@ impl RedDBRuntime {
                                 continue;
                             }
                             let key = super::index_store::value_to_bytes_cow(val, &mut stack);
-                            if self.unique_key_conflict(&index, &key, None)?.is_some() {
+                            if self
+                                .unique_key_conflict(&index, &key, &[key_kind(val)], None)?
+                                .is_some()
+                            {
                                 return Err(duplicate_key_error(&index, collection));
                             }
                         }
@@ -650,7 +688,7 @@ impl RedDBRuntime {
                     enum IntraBatchState {
                         MonotonicI64(Option<i64>),
                         SetI64(HashSet<i64>),
-                        SetBytes(HashSet<Vec<u8>>),
+                        SetBytes(HashSet<(Vec<u8>, KeyKind)>),
                     }
                     let mut state = IntraBatchState::MonotonicI64(None);
                     let mut stack = [0u8; 16];
@@ -691,13 +729,13 @@ impl RedDBRuntime {
                                                 let k = super::index_store::value_to_bytes_cow(
                                                     p, &mut stack,
                                                 );
-                                                set.insert(k.into_owned());
+                                                set.insert((k.into_owned(), key_kind(p)));
                                             }
                                         }
                                     }
                                     let key =
                                         super::index_store::value_to_bytes_cow(val, &mut stack);
-                                    if !set.insert(key.into_owned()) {
+                                    if !set.insert((key.into_owned(), key_kind(val))) {
                                         return Err(duplicate_key_error(&index, collection));
                                     }
                                     state = IntraBatchState::SetBytes(set);
@@ -713,11 +751,11 @@ impl RedDBRuntime {
                                     let mut set =
                                         HashSet::with_capacity(set_i64.len() + rows.len());
                                     for &n in set_i64.iter() {
-                                        set.insert(n.to_le_bytes().to_vec());
+                                        set.insert((n.to_le_bytes().to_vec(), KeyKind::Whole));
                                     }
                                     let key =
                                         super::index_store::value_to_bytes_cow(val, &mut stack);
-                                    if !set.insert(key.into_owned()) {
+                                    if !set.insert((key.into_owned(), key_kind(val))) {
                                         return Err(duplicate_key_error(&index, collection));
                                     }
                                     state = IntraBatchState::SetBytes(set);
@@ -725,7 +763,7 @@ impl RedDBRuntime {
                             },
                             IntraBatchState::SetBytes(seen_bytes) => {
                                 let key = super::index_store::value_to_bytes_cow(val, &mut stack);
-                                if !seen_bytes.insert(key.into_owned()) {
+                                if !seen_bytes.insert((key.into_owned(), key_kind(val))) {
                                     return Err(duplicate_key_error(&index, collection));
                                 }
                             }
@@ -740,13 +778,17 @@ impl RedDBRuntime {
             for row in rows {
                 let fields: Vec<(String, Value)> =
                     schema.iter().cloned().zip(row.iter().cloned()).collect();
-                let Some(key) = self.index_key(&index, &fields) else {
+                let Some((key, kinds)) = self.index_key(&index, &fields) else {
                     continue;
                 };
-                if has_existing && self.unique_key_conflict(&index, &key, None)?.is_some() {
+                if has_existing
+                    && self
+                        .unique_key_conflict(&index, &key, &kinds, None)?
+                        .is_some()
+                {
                     return Err(duplicate_key_error(&index, collection));
                 }
-                if !proposed.insert(key) {
+                if !proposed.insert((key, kinds)) {
                     return Err(duplicate_key_error(&index, collection));
                 }
             }
@@ -769,7 +811,7 @@ impl RedDBRuntime {
         for index in unique_indexes {
             let mut proposed = HashSet::with_capacity(rows.len());
             for (previous, fields) in rows {
-                let Some(key) = self.index_key(&index, fields) else {
+                let Some((key, kinds)) = self.index_key(&index, fields) else {
                     continue;
                 };
                 // A row that keeps its exact existing key cannot newly violate
@@ -782,13 +824,16 @@ impl RedDBRuntime {
                                 crate::application::ports::entity_row_fields_snapshot(&entity);
                             self.index_key(&index, &prev_fields)
                         });
-                if previous_key.as_deref() == Some(key.as_slice()) {
+                if previous_key
+                    .as_ref()
+                    .is_some_and(|(held, of)| *held == key && *of == kinds)
+                {
                     continue;
                 }
                 if self
-                    .unique_key_conflict(&index, &key, Some(*previous))?
+                    .unique_key_conflict(&index, &key, &kinds, Some(*previous))?
                     .is_some()
-                    || !proposed.insert(key)
+                    || !proposed.insert((key, kinds))
                 {
                     return Err(duplicate_key_error(&index, collection));
                 }

@@ -235,7 +235,7 @@ impl RedDBRuntime {
             };
             // O(1) unique-index hash pocket lookup instead of scanning and
             // cloning every entity in the collection via `manager.query_all`.
-            if let Some(key_bytes) = super::index_store::unique_index_key(&index.columns, fields) {
+            if let Some(key_bytes) = super::index_store::hash_index_key(&index.columns, fields) {
                 let pocket = index.hash_lookup_name();
                 if let Ok(candidates) = self
                     .index_store_ref()

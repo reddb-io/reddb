@@ -6611,12 +6611,57 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
     Ok(Some(key))
 }
 
+/// What the bytes of an index key stand for. A text of eight characters and a
+/// number can have the same bytes, so equal bytes alone are no duplicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KeyKind {
+    Text,
+    Uuid,
+    Whole,
+    /// Above the signed range, where the bytes are those of a negative number.
+    LargeUnsigned,
+    Float,
+    Boolean,
+    /// The bytes name the type themselves.
+    Other,
+}
+
+pub(crate) fn key_kind(value: &Value) -> KeyKind {
+    match value {
+        Value::Text(_) => KeyKind::Text,
+        Value::Uuid(_) => KeyKind::Uuid,
+        Value::Integer(_) | Value::BigInt(_) => KeyKind::Whole,
+        Value::UnsignedInteger(n) if i64::try_from(*n).is_ok() => KeyKind::Whole,
+        Value::UnsignedInteger(_) => KeyKind::LargeUnsigned,
+        Value::Float(_) => KeyKind::Float,
+        Value::Boolean(_) => KeyKind::Boolean,
+        _ => KeyKind::Other,
+    }
+}
+
 /// Key a standalone UNIQUE index reserves for `fields`, or `None` when the row
-/// reserves nothing. Same bytes as [`hash_index_key`], except that a NULL
-/// single column reserves no key either: a NULL never equals another NULL, as
-/// in a composite key and in a declared UNIQUE constraint.
+/// reserves nothing: the bytes the index stores, and what they stand for.
+/// The bytes are those of [`hash_index_key`], except that a NULL single column
+/// reserves no key either: a NULL never equals another NULL, as in a composite
+/// key and in a declared UNIQUE constraint.
+pub(crate) fn unique_index_key_and_kinds(
+    columns: &[String],
+    fields: &[(String, Value)],
+) -> Option<(Vec<u8>, Vec<KeyKind>)> {
+    let key = unique_index_key_for_entity(columns, fields, false, EntityId::new(0))?;
+    let kinds = columns
+        .iter()
+        .map(|column| index_field_value(fields, column).map(|value| key_kind(&value)))
+        .collect::<Option<_>>()?;
+    Some((key, kinds))
+}
+
+/// The key of [`unique_index_key_and_kinds`] in one piece, to compare rows with
+/// each other. An index does not store it.
 pub(crate) fn unique_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
-    unique_index_key_for_entity(columns, fields, false, EntityId::new(0))
+    let (mut key, kinds) = unique_index_key_and_kinds(columns, fields)?;
+    key.extend(kinds.into_iter().map(|kind| kind as u8));
+    Some(key)
 }
 
 pub(crate) fn unique_index_key_for_entity(
@@ -6813,15 +6858,23 @@ mod tests {
             "a NULL never equals another NULL"
         );
         assert_eq!(
-            unique_index_key(&single, &row(&[("id", Value::Integer(7))])),
-            hash_index_key(&single, &row(&[("id", Value::Integer(7))])),
+            unique_index_key_and_kinds(&single, &row(&[("id", Value::Integer(7))])),
+            hash_index_key(&single, &row(&[("id", Value::Integer(7))]))
+                .map(|key| (key, vec![KeyKind::Whole])),
             "non-NULL keys keep the physical encoding"
         );
         let composite = vec!["a".to_string(), "b".to_string()];
         let full = row(&[("a", Value::text("x")), ("b", Value::text("1"))]);
         assert_eq!(
-            unique_index_key(&composite, &full),
-            hash_index_key(&composite, &full)
+            unique_index_key_and_kinds(&composite, &full),
+            hash_index_key(&composite, &full).map(|key| (key, vec![KeyKind::Text; 2]))
+        );
+        // Whole numbers of every width are one kind, up to where the bytes of
+        // an unsigned one are those of a negative number.
+        assert_eq!(key_kind(&Value::UnsignedInteger(7)), KeyKind::Whole);
+        assert_ne!(
+            unique_index_key(&single, &row(&[("id", Value::UnsignedInteger(u64::MAX))])),
+            unique_index_key(&single, &row(&[("id", Value::Integer(-1))]))
         );
     }
 
