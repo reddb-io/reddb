@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  entrance:
-    name: One entrance
+  off:
+    name: Tests that are switched off
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: be5171697712bc2c2e118fbda3a151c91234da3d
+          ref: f5b40fcc67988f58a1de881d632f4c97eaf64480
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,6 +37,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: The table
+      - name: Which
         if: always()
-        run: cargo test --locked -p reddb-io --test grouped_surface_contracts one_entrance -- --nocapture 2>&1 | tee ../table.txt; grep -qE '^running 1 test' ../table.txt; grep -q '^FIELDS' ../table.txt
+        run: echo aW1wb3J0IHN1YnByb2Nlc3MsIHN5cywgY29sbGVjdGlvbnMKZGVmIG5hbWVzKCpmZWF0dXJlcyk6CiAgICBvdXQgPSBzdWJwcm9jZXNzLnJ1bihbImNhcmdvIiwgIm5leHRlc3QiLCAibGlzdCIsICItLXdvcmtzcGFjZSIsICItLWxvY2tlZCIsICItLW1lc3NhZ2UtZm9ybWF0IiwgIm9uZWxpbmUiLCAqZmVhdHVyZXNdLCBjYXB0dXJlX291dHB1dD1UcnVlLCB0ZXh0PVRydWUpCiAgICBwcmludCgiICIuam9pbihmZWF0dXJlcykgb3IgIm5vIGZlYXR1cmVzIiwgImV4aXQiLCBvdXQucmV0dXJuY29kZSkKICAgIGlmIG91dC5yZXR1cm5jb2RlOgogICAgICAgIHByaW50KG91dC5zdGRlcnJbLTYwMDA6XSkKICAgICAgICBzeXMuZXhpdCgxKQogICAgcmV0dXJuIHNldChsaW5lLnN0cmlwKCkgZm9yIGxpbmUgaW4gb3V0LnN0ZG91dC5zcGxpdGxpbmVzKCkgaWYgIiAiIGluIGxpbmUuc3RyaXAoKSkKdXN1YWwgPSBuYW1lcygpCmZ1bGwgPSBuYW1lcygiLS1hbGwtZmVhdHVyZXMiKQpvZmYgPSBzb3J0ZWQoZnVsbCAtIHVzdWFsKQpwcmludCgiVVNVQUwiLCBsZW4odXN1YWwpLCAiQUxMIEZFQVRVUkVTIiwgbGVuKGZ1bGwpLCAiT0ZGIiwgbGVuKG9mZikpCmdyb3VwcyA9IGNvbGxlY3Rpb25zLmRlZmF1bHRkaWN0KGxpc3QpCmZvciBsaW5lIGluIG9mZjoKICAgIGJpbmFyeSwgdGVzdCA9IGxpbmUuc3BsaXQoIiAiLCAxKQogICAgZ3JvdXBzW2JpbmFyeV0uYXBwZW5kKHRlc3QpCmZvciBiaW5hcnksIHRlc3RzIGluIGdyb3Vwcy5pdGVtcygpOgogICAgcHJpbnQoIk9GRiIsIGxlbih0ZXN0cyksIGJpbmFyeSkKICAgIGZvciB0ZXN0IGluIHRlc3RzOiBwcmludCgiICAgT0ZGIFRFU1QiLCBiaW5hcnksIHRlc3QpCnByaW50KCJPTkxZIFdJVEhPVVQgRkVBVFVSRVMiLCBzb3J0ZWQodXN1YWwgLSBmdWxsKSkKZXhwciA9ICIgfCAiLmpvaW4oIihiaW5hcnlfaWQoPSVzKSAmICglcykpIiAlIChiLCAiIHwgIi5qb2luKCJ0ZXN0KD0lcykiICUgdCBmb3IgdCBpbiB0cykpIGZvciBiLCB0cyBpbiBncm91cHMuaXRlbXMoKSkKb3BlbigiLi4vb2ZmLnR4dCIsICJ3Iikud3JpdGUoZXhwcikK | base64 -d > ../off_tests.py; python3 -u ../off_tests.py
+      - name: What they say
+        if: always()
+        run: test -s ../off.txt; cargo nextest run --workspace --all-features --locked --no-fail-fast -E "$(cat ../off.txt)"
