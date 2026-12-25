@@ -196,7 +196,8 @@ Cluster members are symmetric and non-owner: no member can independently prove i
 
 - **Required pod anti-affinity (`1` pod per node) & composable node pinning:** Enabled by default (`podAntiAffinityPreset: hard`) for `cluster` and `primary-replica` (ensuring primary and replicas never co-locate on the same host). Use `placement.allowedHostnames` (e.g. `["worker-03", "worker-06", "worker-07"]`), `<role>.allowedHostnames`, `<role>.nodeAffinity`, or `<role>.affinity.nodeAffinity` to target dedicated database nodes while **preserving** the default required `podAntiAffinity`. Set `podAntiAffinityPreset: soft` or `none` on single-node local clusters (`kind`, `minikube`, `k3s`).
 - **`PodDisruptionBudget`:** Enabled by default (`maxUnavailable: 1`) whenever `cluster.replicaCount > 1` or `replica.replicaCount > 1`.
-- **Native HTTP health probes:** `/health/startup`, `/health/live`, and `/health/ready` against the in-pod HTTP listener (`probes.type: httpGet`).
+- **Native HTTP health probes:** `/health/startup`, `/health/live`, and `/health/ready` against the in-pod HTTP listener (`probes.type: httpGet`). The default startup probe allows about 30 minutes for local recovery. Readiness also waits for initial range copies and a quorum lease in a cluster.
+- **Exec probes** (`probes.type: exec`) run `red health --http` for both startup and liveness. They can pass during recovery. Readiness runs `red health ready --http`.
 - **Bounded disk residency:** Configure `storage.memoryBudget` (e.g. `"1536MiB"`, `"256MiB"` — uses `B`/`KiB`/`MiB`/`GiB` units) alongside container memory requests/limits. When unset, RedDB automatically detects the container cgroup memory limit.
 
 ## Plain Kubernetes Manifests

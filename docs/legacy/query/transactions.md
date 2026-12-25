@@ -55,14 +55,22 @@ in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
 
 **Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
-transaction is open, even an idle or read-only one, queries on other connections can't
-use indexes and read the whole table. The results stay right.
-[See the measured times](./make-queries-fast.md#keep-transactions-short).
+transaction is open, queries on other connections can't use the indexes of the tables that
+it has changed, and read these tables completely. The results stay right.
 
-**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
+**Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every
 `UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
 transaction only where several changes belong together. Check whether your framework or ORM opens
 a transaction for every request.
+
+## Statements outside a transaction
+
+`TRUNCATE`, `DROP` of a table or another collection, `DROP BRANCH`, `DROP TAG` and
+`ALTER TABLE ... DROP COLUMN` are errors between `BEGIN` and `COMMIT`, because a `ROLLBACK`
+can't undo them. Nothing is removed then. Run them outside the transaction, or use
+`DELETE FROM` to remove the rows.
+
+`TRUNCATE QUEUE` works in a transaction, and a `ROLLBACK` undoes it.
 
 ## Commit-time observable effects
 
