@@ -2399,8 +2399,6 @@ mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
-#[cfg(test)]
-mod large_update_tests;
 pub(crate) mod lease_files;
 pub mod lease_lifecycle;
 pub mod lease_loop;

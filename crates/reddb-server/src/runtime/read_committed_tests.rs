@@ -7,8 +7,8 @@ use reddb_types::Value;
 
 const LEVEL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const N: &str = "SELECT n FROM t WHERE id = 1";
-const KEY: &str = "KV GET k.a";
-const NEW_KEY: &str = "KV GET k.b";
+const KEY: &str = "KV GET settings.a";
+const NEW_KEY: &str = "KV GET settings.b";
 
 fn run(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<Vec<String>, String> {
     set_current_connection_id(client);
@@ -39,8 +39,8 @@ fn tables() -> RedDBRuntime {
         "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
         "CREATE INDEX t_n ON t (n)",
         "INSERT INTO t (id, n) VALUES (1, 1), (2, 1)",
-        "CREATE KV k",
-        "KV PUT k.a = 1",
+        "CREATE KV settings",
+        "KV PUT settings.a = 1",
     ] {
         ok(&runtime, 1, sql);
     }
@@ -64,8 +64,18 @@ fn a_statement_changes_what_others_have_committed_before_it() {
         (other, "DELETE FROM t WHERE id = 1", N, &[]),
         (again, "UPDATE t SET n = n + 1 WHERE id = 1", N, &["21"]),
         (again, "DELETE FROM t WHERE id < 2", N, &[]),
-        (&["KV PUT k.a = 2"], "KV PUT k.a = 3", KEY, &["3"]),
-        (&["KV PUT k.b = 2"], "KV PUT k.b = 3", NEW_KEY, &["3"]),
+        (
+            &["KV PUT settings.a = 2"],
+            "KV PUT settings.a = 3",
+            KEY,
+            &["3"],
+        ),
+        (
+            &["KV PUT settings.b = 2"],
+            "KV PUT settings.b = 3",
+            NEW_KEY,
+            &["3"],
+        ),
     ];
     for (others, statement, look, expected) in cases {
         for in_transaction in [false, true] {
@@ -114,7 +124,7 @@ fn a_snapshot_still_refuses_what_others_have_changed_since_begin() {
                 N,
                 "10",
             ),
-            ("KV PUT k.a = 2", "KV PUT k.a = 3", KEY, "2"),
+            ("KV PUT settings.a = 2", "KV PUT settings.a = 3", KEY, "2"),
         ] {
             let runtime = tables();
             ok(&runtime, 2, level);
@@ -144,7 +154,12 @@ fn a_change_after_the_statement_is_still_refused() {
             N,
             "50",
         ),
-        ("KV PUT k.b = 3", "KV PUT k.b = 50", NEW_KEY, "50"),
+        (
+            "KV PUT settings.b = 3",
+            "KV PUT settings.b = 50",
+            NEW_KEY,
+            "50",
+        ),
     ] {
         for afterwards in [None, Some("UPDATE t SET n = n + 1 WHERE id = 2")] {
             let runtime = tables();
