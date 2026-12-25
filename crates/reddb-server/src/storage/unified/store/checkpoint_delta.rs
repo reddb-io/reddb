@@ -3689,8 +3689,12 @@ mod tests {
     /// Updates a table without a checkpoint of its own, as a server does, and
     /// returns how many checkpoints its volume caused and which of them copied
     /// the table.
+    ///
+    /// Each of `indexes` has an entry for every row in two trees. Each of
+    /// `sparse` is one more tree, with entries for a few rows only.
     fn update_a_table_with_indexes(
         indexes: usize,
+        sparse: usize,
         memory: u64,
         text_bytes: usize,
         updates: usize,
@@ -3706,19 +3710,33 @@ mod tests {
         rt.stop_background_tasks_for_test();
         let text = |id: usize| format!("{id:0>width$}", width = text_bytes);
         let columns: Vec<_> = (0..indexes).map(|n| format!("c{n}")).collect();
+        let marks: Vec<_> = (0..sparse).map(|n| format!("m{n}")).collect();
+        let all_columns = [columns.as_slice(), marks.as_slice()].concat();
         rt.execute_query(&format!(
             "CREATE TABLE indexed (id INTEGER PRIMARY KEY, n INTEGER, {} TEXT)",
-            columns.join(" TEXT, ")
+            all_columns.join(" TEXT, ")
         ))
         .unwrap();
+        // An index on two columns has no entry for a row without one of them.
+        for mark in &marks {
+            rt.execute_query(&format!(
+                "CREATE INDEX with_{mark} ON indexed (c0, {mark}) USING HASH"
+            ))
+            .unwrap();
+        }
+        let marked = |id: usize| id % 100 == 0;
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
         for start in (0..rows).step_by(500) {
             let values: Vec<_> = (start..(start + 500).min(rows))
-                .map(|id| format!("({id}, 0{})", format!(", '{}'", text(id)).repeat(indexes)))
+                .map(|id| {
+                    let texts = format!(", '{}'", text(id)).repeat(indexes);
+                    let mark = if marked(id) { ", 'x'" } else { ", NULL" };
+                    format!("({id}, 0{texts}{})", mark.repeat(sparse))
+                })
                 .collect();
             rt.execute_query(&format!(
                 "INSERT INTO indexed (id, n, {}) VALUES {}",
-                columns.join(", "),
+                all_columns.join(", "),
                 values.join(", ")
             ))
             .unwrap();
@@ -3734,6 +3752,13 @@ mod tests {
 
         let store = rt.db().store();
         let manager = store.get_collection("indexed").unwrap();
+        if sparse > 0 {
+            // With fewer trees than this, a checkpoint that begins at a fixed
+            // number of rows has room for all their entries.
+            let trees = store.key_indices.read()["indexed"].secondary.len();
+            assert!(trees >= 2 * indexes + sparse, "{trees} trees");
+            assert!(trees * DELTA_CHECKPOINT_ROWS > 131_072, "{trees} trees");
+        }
         let mut checkpoints = 0;
         let mut pending = store.checkpoint_mutations("indexed", &manager);
         for start in (0..updates).step_by(100) {
@@ -3766,6 +3791,16 @@ mod tests {
                     assert_eq!(one(&sql), n);
                 }
             }
+            for mark in &marks {
+                for (id, n) in [(0, "1"), (updates - 100, "1"), (updates, "0")] {
+                    assert!(marked(id));
+                    let sql = format!(
+                        "SELECT n FROM indexed WHERE c0 = '{}' AND {mark} = 'x'",
+                        text(id)
+                    );
+                    assert_eq!(one(&sql), n, "{sql}");
+                }
+            }
         };
         answers(&rt);
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
@@ -3781,41 +3816,44 @@ mod tests {
         (checkpoints, copied)
     }
 
-    /// A checkpoint became due at a fixed number of rows. With seven indexes
-    /// those rows changed more index entries than a delta took, so every
-    /// checkpoint copied the whole table with its writers waiting.
+    /// A checkpoint became due at a fixed number of rows. With seven BTREE
+    /// indexes, which are fourteen trees, those rows changed more index
+    /// entries than a delta took, so every checkpoint copied the whole table
+    /// with its writers waiting.
+    ///
+    /// The limit counts a possible entry in every tree for each changed row.
+    /// So most trees here have entries for a few rows only, and the test does
+    /// not spend its time on writing them.
     #[test]
-    fn updates_of_a_table_with_seven_indexes_never_copy_it() {
-        updates_never_copy_it(7, 256);
-    }
-
-    #[test]
-    fn updates_of_a_table_with_eight_indexes_never_copy_it() {
-        updates_never_copy_it(8, 256);
-    }
-
-    #[test]
-    fn updates_of_a_table_with_twelve_indexes_never_copy_it() {
+    fn updates_of_a_table_with_fourteen_index_trees_never_copy_it() {
         updates_never_copy_it(12, 256);
     }
 
     #[test]
-    fn updates_of_a_table_with_twelve_indexes_and_more_memory_never_copy_it() {
-        updates_never_copy_it(12, 2_048);
+    fn updates_of_a_table_with_twenty_four_index_trees_never_copy_it() {
+        updates_never_copy_it(22, 256);
     }
 
-    fn updates_never_copy_it(indexes: usize, mebibytes: u64) {
+    #[test]
+    fn updates_of_a_table_with_twenty_four_index_trees_and_more_memory_never_copy_it() {
+        updates_never_copy_it(22, 2_048);
+    }
+
+    fn updates_never_copy_it(sparse: usize, mebibytes: u64) {
         let memory = mebibytes * 1024 * 1024;
-        let (checkpoints, copied) = update_a_table_with_indexes(indexes, memory, 8, 16_000);
-        assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
+        // Both versions of an updated row are changed rows: 16,000, enough for
+        // the fixed numbers too (12,288, and 14,336 with more memory).
+        let (checkpoints, copied) = update_a_table_with_indexes(1, sparse, memory, 8, 8_000);
         assert!(copied.is_empty(), "{copied:?}");
+        assert!(checkpoints >= 1, "no checkpoint by volume");
     }
 
     /// How long the keys are is known after the first delta that was too
     /// large. The ones after it begin in time.
     #[test]
     fn long_index_keys_copy_a_table_once_at_most() {
-        let (checkpoints, copied) = update_a_table_with_indexes(2, 256 * 1024 * 1024, 500, 20_000);
+        let (checkpoints, copied) =
+            update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 20_000);
         assert!(checkpoints >= 3, "{checkpoints} checkpoints by volume");
         assert!(copied.len() <= 1, "{copied:?}");
     }
