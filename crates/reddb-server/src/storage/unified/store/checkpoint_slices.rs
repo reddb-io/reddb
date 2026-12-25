@@ -73,6 +73,8 @@ pub(super) struct ListedDelta {
     previous_deferred: Arc<Vec<EntityId>>,
     revisions: Vec<(u64, u64)>,
     pub(super) rows: Vec<EntityId>,
+    /// How long the list stopped the writers.
+    held: Duration,
 }
 
 impl ListedDelta {
@@ -235,7 +237,7 @@ impl UnifiedStore {
         let mut refused: Option<Instant> = None;
         let mut pieces = 0_usize;
         let mut lost = 0_usize;
-        let mut held_total = Duration::ZERO;
+        let mut held_total = delta.held;
         let mut held_max = Duration::ZERO;
         let mut writers_run_until = started;
         while next < delta.rows.len() {
@@ -339,14 +341,18 @@ impl UnifiedStore {
         if !self.record_sliced_delta(name, manager, &delta, deferred) {
             return Ok(None);
         }
-        self.forget_written_references(name, manager, &delta.rows, &kept, &mut changed);
+        let end_held =
+            self.forget_written_references(name, manager, &delta.rows, &kept, &mut changed);
+        held_total += end_held;
         tracing::debug!(
             collection = %name,
             rows = delta.rows.len(),
             left_out = changed.rows.len(),
             pieces,
             held_max_ms = held_max.as_secs_f64() * 1e3,
-            held_total_ms = held_total.as_millis() as u64,
+            list_held_ms = delta.held.as_secs_f64() * 1e3,
+            end_held_ms = end_held.as_secs_f64() * 1e3,
+            held_total_ms = held_total.as_secs_f64() * 1e3,
             took_ms = started.elapsed().as_millis() as u64,
             "a delta went into its base in slices"
         );
@@ -391,6 +397,7 @@ impl UnifiedStore {
             return None;
         }
         let _publication = self.lock_publication_for_pages();
+        let began = Instant::now();
         let (previous_segments, previous_deferred) = {
             let versions = self.checkpoint_versions.read();
             let previous = versions.get(name)?;
@@ -426,6 +433,7 @@ impl UnifiedStore {
             previous_deferred,
             revisions,
             rows,
+            held: began.elapsed(),
         })
     }
 
@@ -445,13 +453,15 @@ impl UnifiedStore {
         written: &[EntityId],
         kept: &HashSet<EntityId>,
         changed: &mut ChangedSince,
-    ) {
+    ) -> Duration {
+        let mut held = Duration::ZERO;
         for rows in written.chunks(REFERENCES_AT_ONCE) {
             // A writer journals its rows before it logs them, and logs them
             // under this lock.
             let _publication = self.lock_publication_for_pages();
+            let began = Instant::now();
             let Some(newer) = manager.checkpoint_mutations_since(&changed.revisions) else {
-                return;
+                return held;
             };
             changed.rows.extend(newer);
             changed.revisions = manager.checkpoint_revisions();
@@ -461,7 +471,9 @@ impl UnifiedStore {
                     .filter(|id| !kept.contains(id) && !changed.rows.contains(id))
                     .copied(),
             );
+            held += began.elapsed();
         }
+        held
     }
 
     /// The base has the listed delta, all but what changed since and
