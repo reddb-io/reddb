@@ -3374,6 +3374,90 @@ impl GrowingSegment {
         self.dead_resident_count > 0 || !self.deleted.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn all_rows_flat(&self) -> bool {
+        self.use_flat && self.entities.is_empty() && self.hash_scan_ids.is_empty()
+    }
+
+    /// Whether the memory of the deleted rows is worth moving the others.
+    pub(crate) fn many_rows_deleted(&self) -> bool {
+        self.dead_resident_count >= 1_000
+            && self.dead_resident_count >= self.resident_entity_count() / 4
+    }
+
+    /// The main run and the further runs of rows with these ascending IDs, or
+    /// `None` if the rows must stay in the hash map.
+    fn flat_layout(&self, ids: &[EntityId]) -> Option<(usize, Vec<FlatIdRun>)> {
+        let mut main_len = 0;
+        let mut runs: Vec<FlatIdRun> = Vec::new();
+        let mut offset = 0;
+        for run in ids.chunk_by(|left, right| left.raw().checked_add(1) == Some(right.raw())) {
+            if offset == 0 {
+                main_len = run.len();
+            } else {
+                let twice = ids[offset - 1] == run[0];
+                let only_rows = matches!(self.kind_index, SegmentKindIndex::Homogeneous("table"));
+                if twice || !only_rows || runs.len() == FLAT_ID_RUNS_MAX {
+                    return None;
+                }
+                runs.push(FlatIdRun {
+                    base_entity_id: run[0].raw(),
+                    flat_offset: offset,
+                    len: run.len(),
+                });
+            }
+            offset += run.len();
+        }
+        (main_len > 0).then_some((main_len, runs))
+    }
+
+    /// Store all rows of the segment in flat storage, with a layout of
+    /// [`flat_layout`](Self::flat_layout) for their IDs.
+    fn store_flat(
+        &mut self,
+        mut rows: Vec<UnifiedEntity>,
+        (main_len, runs): (usize, Vec<FlatIdRun>),
+    ) {
+        rows.sort_unstable_by_key(|entity| entity.id.raw());
+        rows.shrink_to_fit();
+        self.base_entity_id = rows[0].id.raw();
+        self.flat_main_len = main_len;
+        self.flat_tail_run_idx = runs.len().checked_sub(1);
+        self.flat_runs = runs;
+        self.use_flat = true;
+        self.flat_headers = rows.iter().map(FlatRowHeader::from_entity).collect();
+        self.flat_entities = rows;
+        self.published_flat_len
+            .store(self.flat_entities.len(), Ordering::Release);
+    }
+
+    /// Move the rows out of the hash map, which needs a fifth more memory for
+    /// each. The start of a server puts them there one by one.
+    pub(crate) fn move_rows_to_flat(&mut self) {
+        if self.has_deleted_rows() {
+            self.compact_dead_tombstones(false);
+            return;
+        }
+        if self.entities.is_empty() {
+            return;
+        }
+        let mut ids: Vec<EntityId> = self
+            .flat_entities
+            .iter()
+            .map(|entity| entity.id)
+            .chain(self.entities.keys().copied())
+            .collect();
+        ids.sort_unstable_by_key(|id| id.raw());
+        if let Some(layout) = self.flat_layout(&ids) {
+            self.layout += 1;
+            self.hash_scan_ids = Vec::new();
+            let mut rows = std::mem::take(&mut self.flat_entities);
+            rows.reserve_exact(self.entities.len());
+            rows.extend(std::mem::take(&mut self.entities).into_values());
+            self.store_flat(rows, layout);
+        }
+    }
+
     /// Physically reclaim tombstoned flat slots and shrink container excess
     /// capacity (invoked by `VACUUM FULL`). Preserves all live entities,
     /// derived indexes, and memory accounting.
@@ -3405,24 +3489,10 @@ impl GrowingSegment {
             self.memory_bytes
                 .store(total_bytes as u64, Ordering::Relaxed);
 
-            let contiguous = !ids.is_empty()
-                && ids
-                    .windows(2)
-                    .all(|w| w[1].raw() == w[0].raw().wrapping_add(1));
             self.hash_scan_ids = Vec::new();
-            if contiguous {
+            if let Some(layout) = self.flat_layout(&ids) {
                 live.extend(std::mem::take(&mut self.entities).into_values());
-                live.sort_unstable_by_key(|entity| entity.id.raw());
-                self.base_entity_id = live[0].id.raw();
-                self.flat_main_len = live.len();
-                self.flat_runs.clear();
-                self.flat_tail_run_idx = None;
-                self.use_flat = true;
-                live.shrink_to_fit();
-                self.flat_headers = live.iter().map(FlatRowHeader::from_entity).collect();
-                self.flat_entities = live;
-                self.published_flat_len
-                    .store(self.flat_entities.len(), Ordering::Release);
+                self.store_flat(live, layout);
             } else {
                 self.base_entity_id = 0;
                 self.flat_main_len = 0;
