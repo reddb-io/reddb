@@ -2251,6 +2251,8 @@ pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 #[cfg(test)]
 mod entity_events_tests;
+#[cfg(test)]
+mod row_by_id_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
