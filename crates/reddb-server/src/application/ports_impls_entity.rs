@@ -2056,7 +2056,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        if self.vcs_is_versioned(&input.collection)?
+        // The edges to other nodes are rows of their own: all or none.
+        if !input.node_links.is_empty()
+            || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
             self.with_versioned_graph_insert(|| self.create_node_unchecked_inner(input))
@@ -2107,6 +2109,7 @@ impl RedDBRuntime {
             builder = builder.link_to_table(link.key, link.table);
         }
 
+        let with_links = !input.node_links.is_empty();
         for link in input.node_links {
             builder = builder.link_to_weighted(link.target, link.edge_label, link.weight);
         }
@@ -2122,6 +2125,20 @@ impl RedDBRuntime {
             id.raw(),
             "graph_node",
         )?;
+        if with_links {
+            let node = db.store().get(&input.collection, id);
+            let edges: Vec<_> = node
+                .iter()
+                .flat_map(|node| node.cross_refs())
+                .filter(|link| link.ref_type == crate::storage::RefType::RelatedTo)
+                .map(|link| link.target)
+                .collect();
+            self.cdc_emit_insert_batch_no_cache_invalidate(
+                &input.collection,
+                &edges,
+                "graph_edge",
+            )?;
+        }
         Ok(CreateEntityOutput {
             id,
             entity: db.store().get(&input.collection, id),
