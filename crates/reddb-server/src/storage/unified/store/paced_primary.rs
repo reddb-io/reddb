@@ -36,7 +36,7 @@ const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
 /// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
 /// of discarding the staged tree and forcing a full synchronous rebuild.
 const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
 /// collection so sustained write overload hands off or aborts promptly.
 /// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
@@ -651,7 +651,7 @@ impl PreparedCollection {
         let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<EntityId> = Vec::new();
         let mut entity_count_delta: i128 = 0;
-        let mut postings = PostingPlan::default();
+        let mut postings = PostingPlan::new(store.posting_limits());
         let mut probe = self.tree.sorted_probe();
         let decode_limit = 1024 * 1024;
 
@@ -1078,7 +1078,7 @@ impl PreparedCollection {
             let mut next_deferred_rows: Vec<EntityId> = Vec::new();
             let mut entity_count_delta: i128 = 0;
             let mut pass_encoded_bytes = 0usize;
-            let mut postings = PostingPlan::default();
+            let mut postings = PostingPlan::new(store.posting_limits());
             let mut probe = self.tree.sorted_probe();
             let format_version = self.version;
 
