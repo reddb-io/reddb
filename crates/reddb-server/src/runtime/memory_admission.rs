@@ -928,7 +928,9 @@ impl crate::RedDBRuntime {
             .background_tasks
             .as_ref()
             .is_some_and(|bg| !bg.is_stopped());
-        if copies
+        if outgrowing
+            .as_ref()
+            .is_some_and(|trigger| trigger.can_wait_for_worker())
             && !(eligible_off_lock_volume && has_worker)
             && store.wal_bytes() < store.wal_bytes_before_copy_max()
         {

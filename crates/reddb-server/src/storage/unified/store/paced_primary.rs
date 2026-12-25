@@ -111,6 +111,9 @@ pub(super) fn set_catchup_pass_hook(
     CatchupPassHookGuard
 }
 
+/// How often a checkpoint looks for collections to copy ahead.
+const COPY_ROUNDS_MAX: usize = 3;
+
 struct StagedCandidate {
     collection: String,
     manager: Arc<SegmentManager>,
@@ -916,6 +919,7 @@ impl PreparedCollection {
         primary_batch_rows: usize,
         batch_byte_limit: usize,
         read_limit: usize,
+        converged_rows: usize,
     ) -> Result<bool, StoreError> {
         let mut work_elapsed = std::time::Duration::ZERO;
         let mut cumulative_bytes = 0usize;
@@ -984,7 +988,7 @@ impl PreparedCollection {
                     let mut t = store.paced_primary_telemetry.lock();
                     t.max_changed_ids = t.max_changed_ids.max(delta_len as u64);
                 }
-                if delta_len <= OFF_LOCK_CONVERGED_ROWS {
+                if delta_len <= converged_rows {
                     return Ok(true);
                 }
                 let max_pass_ids = if used_drain {
@@ -1364,19 +1368,47 @@ impl UnifiedStore {
     /// freely between batches — even to the same collection being staged — and
     /// `persist_checkpoint_scoped` catches up only the bounded post-cutoff delta
     /// under the final lock.
+    ///
+    /// Then it looks again: while collections are copied, the log records of
+    /// another one may go, and the checkpoint would copy that one with the
+    /// writers waiting.
     pub(crate) fn prepare_paced_primary(
         &self,
         budget: usize,
     ) -> Result<Option<PreparedPrimary>, StoreError> {
+        let mut prepared = PreparedPrimary {
+            collections: HashMap::new(),
+            sparse_deltas: HashMap::new(),
+        };
+        let mut tried = HashSet::new();
+        for round in 1..=COPY_ROUNDS_MAX {
+            let last = round == COPY_ROUNDS_MAX;
+            if !self.prepare_round(budget, last, &mut tried, &mut prepared)? {
+                break;
+            }
+        }
+        let empty = prepared.collections.is_empty() && prepared.sparse_deltas.is_empty();
+        Ok((!empty).then_some(prepared))
+    }
+
+    /// Whether another round has to follow: this one copied collections and
+    /// left the deltas to the next.
+    fn prepare_round(
+        &self,
+        budget: usize,
+        last: bool,
+        tried: &mut HashSet<String>,
+        prepared: &mut PreparedPrimary,
+    ) -> Result<bool, StoreError> {
         if self.is_read_only()
             || self.config.resident_memory_bytes_max.is_none()
             || self.commit.is_none()
             || budget < 1024 * 1024
         {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(pager) = self.pager.as_ref() else {
-            return Ok(None);
+            return Ok(false);
         };
         let server_scale = budget >= 16 * 1024 * 1024;
         let primary_batch_rows = if server_scale {
@@ -1429,7 +1461,7 @@ impl UnifiedStore {
             let required = reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
                 | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION;
             if capabilities & required != required {
-                return Ok(None);
+                return Ok(false);
             }
             let (_, excluded, untracked_visibility_revision) =
                 self.snapshot_manager.get().map_or_else(
@@ -1451,7 +1483,11 @@ impl UnifiedStore {
             names.sort_unstable();
             let mut chosen = Vec::new();
             let mut sparse_candidates = Vec::new();
+            let mut left_to_hold = 0;
             for name in names {
+                if tried.contains(&name) {
+                    continue;
+                }
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
@@ -1477,12 +1513,21 @@ impl UnifiedStore {
                 // validated images and sorted postings.
                 let reason = match manager.checkpoint_mutations_since(before) {
                     None => "the mutation journal no longer reaches the previous checkpoint",
-                    Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
                     Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
                         None => {
-                            if manager.has_backing() {
+                            if ids.len() > CHECKPOINT_BATCH_ROWS && manager.has_backing() {
                                 sparse_candidates.push((name, manager));
                             }
+                            continue;
+                        }
+                        // Few rows changed, and the checkpoint copies all of
+                        // them: short collections, and only so many of them.
+                        Some(_)
+                            if ids.len() <= CHECKPOINT_BATCH_ROWS
+                                && left_to_hold + manager.count() as u64
+                                    <= super::super::checkpoint_delta::ROWS_COPIED_IN_HOLD_MAX =>
+                        {
+                            left_to_hold += manager.count() as u64;
                             continue;
                         }
                         Some(reason) => reason,
@@ -1552,8 +1597,11 @@ impl UnifiedStore {
             )
         };
 
-        if candidates.is_empty() && sparse_delta_candidates.is_empty() {
-            return Ok(None);
+        if candidates.is_empty()
+            && sparse_delta_candidates.is_empty()
+            && prepared.collections.len() < 2
+        {
+            return Ok(false);
         }
         if !candidates.is_empty() {
             let mut t = self.paced_primary_telemetry.lock();
@@ -1564,8 +1612,9 @@ impl UnifiedStore {
         // secondary indexes off-lock in paced durable batches, followed by
         // bounded multi-pass catch-up so concurrent writers stay within the
         // 16,384 changed-ID final cut window (`M-14` Stage 1).
-        let mut prepared_collections = HashMap::with_capacity(candidates.len());
+        let again = !candidates.is_empty() && !last;
         for candidate in candidates {
+            tried.insert(candidate.collection.clone());
             if let Some(staged) = self.stage_candidate_off_lock(
                 pager,
                 candidate,
@@ -1580,27 +1629,41 @@ impl UnifiedStore {
                 read_limit,
             )? {
                 self.paced_primary_telemetry.lock().staged_collections += 1;
-                prepared_collections.insert(staged.collection.clone(), staged);
+                prepared
+                    .collections
+                    .insert(staged.collection.clone(), staged);
+            }
+        }
+        if again {
+            return Ok(true);
+        }
+        // Writers went on with the first of them while the others were copied,
+        // and the checkpoint would take all of that in one hold, or copy the
+        // collection again. What one cannot catch up with stays for it.
+        if prepared.collections.len() > 1 {
+            let converged_rows = (OFF_LOCK_CONVERGED_ROWS / prepared.collections.len()).max(64);
+            for copy in prepared.collections.values_mut() {
+                if let Some(manager) = copy.manager.upgrade() {
+                    copy.catch_up_off_lock_bounded(
+                        self,
+                        &manager,
+                        primary_batch_rows,
+                        batch_byte_limit,
+                        read_limit,
+                        converged_rows,
+                    )?;
+                }
             }
         }
 
         // Phase 2b (`M-14` `c3`): pre-verify WAL images and pre-sort/probe
         // index postings off-lock for eligible published sparse deltas.
-        let mut prepared_sparse_deltas = HashMap::with_capacity(sparse_delta_candidates.len());
         for (name, manager) in sparse_delta_candidates {
             if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, budget)? {
-                prepared_sparse_deltas.insert(name, delta);
+                prepared.sparse_deltas.insert(name, delta);
             }
         }
-
-        if prepared_collections.is_empty() && prepared_sparse_deltas.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(PreparedPrimary {
-                collections: prepared_collections,
-                sparse_deltas: prepared_sparse_deltas,
-            }))
-        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1861,6 +1924,7 @@ impl UnifiedStore {
             primary_batch_rows,
             batch_byte_limit,
             read_limit,
+            OFF_LOCK_CONVERGED_ROWS,
         )? {
             return Ok(None);
         }
@@ -3387,6 +3451,202 @@ mod tests {
                 assert_eq!(after.cut_accepted, before.cut_accepted + 1, "{after:?}");
             }
             assert_later_rows(&path);
+        });
+    }
+
+    fn table_with_rows(rt: &RedDBRuntime, table: &str, rows: i64) {
+        rt.execute_query(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)"
+        ))
+        .expect("create table");
+        insert_rows(rt, table, 0..rows);
+    }
+
+    fn assert_rows(rt: &RedDBRuntime, table: &str, rows: i64) {
+        let answer = rt
+            .execute_query(&format!("SELECT COUNT(*) AS c FROM {table}"))
+            .expect("count");
+        assert_eq!(
+            answer.result.records[0].get("c").cloned(),
+            Some(Value::Integer(rows)),
+            "{table}"
+        );
+    }
+
+    /// The tables this thread copied since the last call with the writers
+    /// waiting.
+    fn copied_in_hold() -> Vec<String> {
+        super::super::take_republished_collections()
+            .into_iter()
+            .filter(|copied| !copied.starts_with("red."))
+            .filter(|copied| !copied.ends_with(": copied in staged batches"))
+            .collect()
+    }
+
+    fn forget_log_records(store: &UnifiedStore) {
+        *store.checkpoint_durable_rows.write() = Default::default();
+    }
+
+    /// The log records of many tables together passed their limit, and the
+    /// statement that found this took the checkpoint itself. It copied all of
+    /// them in one hold: 16 tables of 32,700 rows in 2.4 seconds.
+    #[test]
+    fn a_statement_does_not_copy_many_tables_with_the_writers_waiting() {
+        run_with_server_stack(|| {
+            const LARGE: i64 = 33_000;
+            const SMALL: i64 = 1_000;
+            const GROWN: i64 = 7_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("many.rdb");
+            let small: Vec<String> = (0..8).map(|n| format!("small_{n}")).collect();
+            let mut rows = LARGE;
+            {
+                let rt = RedDBRuntime::with_options(
+                    RedDBOptions::persistent(path.clone())
+                        .with_bounded_disk_residency(true)
+                        .with_memory_budget(1024 * 1024 * 1024)
+                        .with_auto_checkpoint(0),
+                )
+                .expect("open");
+                table_with_rows(&rt, "large", LARGE);
+                for table in &small {
+                    table_with_rows(&rt, table, SMALL);
+                }
+                rt.checkpoint().expect("first copies");
+                for from in (SMALL..GROWN).step_by(500) {
+                    for table in &small {
+                        insert_rows(&rt, table, from..from + 500);
+                    }
+                }
+                let store = rt.db().store();
+                let before = store.paced_primary_telemetry();
+                copied_in_hold();
+                let started = Instant::now();
+                while store.paced_primary_telemetry().cut_accepted < before.cut_accepted + 3 {
+                    store.reset_delta_sample_clock_for_test();
+                    insert_rows(&rt, "large", rows..rows + 20);
+                    rows += 20;
+                    let copied = copied_in_hold();
+                    assert!(copied.is_empty(), "with the writers waiting: {copied:?}");
+                    assert!(
+                        started.elapsed() < Duration::from_secs(60),
+                        "no checkpoint: {:?}",
+                        store.paced_primary_telemetry()
+                    );
+                    if rows > LARGE + 1_000 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                rt.graceful_shutdown(true).expect("shutdown");
+            }
+            let rt = open_disk_runtime(&path);
+            assert_rows(&rt, "large", rows);
+            for table in &small {
+                assert_rows(&rt, table, GROWN);
+            }
+            drop(rt);
+            assert_scrub_clean(&path, "many tables copied beside a writer");
+        });
+    }
+
+    /// Two tables that changed little, and have no log records of that any
+    /// more: the checkpoint copied both with the writers waiting. The second
+    /// one loses its records only while the first is copied.
+    #[test]
+    fn a_few_changed_rows_do_not_copy_a_table_with_the_writers_waiting() {
+        run_with_server_stack(|| {
+            const ROWS: i64 = 17_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("few.rdb");
+            {
+                let rt = open_disk_runtime(&path);
+                table_with_rows(&rt, "first", ROWS);
+                table_with_rows(&rt, "second", ROWS);
+                table_with_rows(&rt, "short", 600);
+                rt.checkpoint().expect("first copies");
+                let store = rt.db().store();
+                insert_rows(&rt, "first", ROWS..ROWS + 10);
+                forget_log_records(&store);
+                insert_rows(&rt, "second", ROWS..ROWS + 10);
+                insert_rows(&rt, "short", 600..610);
+                copied_in_hold();
+                let staged = store.paced_primary_telemetry().staged_collections;
+                let hook = {
+                    let store = Arc::clone(&store);
+                    set_catchup_pass_hook(move |_, _| forget_log_records(&store))
+                };
+                rt.checkpoint().expect("checkpoint");
+                drop(hook);
+                let copied = copied_in_hold();
+                assert!(
+                    copied.iter().all(|copied| copied.starts_with("short:")),
+                    "with the writers waiting: {copied:?}"
+                );
+                assert_eq!(copied.len(), 1, "a short table is not copied ahead");
+                assert_eq!(
+                    store.paced_primary_telemetry().staged_collections,
+                    staged + 2
+                );
+                rt.graceful_shutdown(false).expect("shutdown");
+            }
+            let rt = open_disk_runtime(&path);
+            for (table, rows) in [("first", ROWS + 10), ("second", ROWS + 10), ("short", 610)] {
+                assert_rows(&rt, table, rows);
+            }
+            drop(rt);
+            assert_scrub_clean(&path, "tables with few changed rows");
+        });
+    }
+
+    /// While the second table is copied, more rows of the first change than
+    /// the checkpoint takes into a finished copy. It copied the first again,
+    /// with the writers waiting.
+    #[test]
+    fn a_copy_catches_up_again_after_the_tables_copied_behind_it() {
+        run_with_server_stack(|| {
+            const FIRST: i64 = 2_000;
+            const MEANWHILE: i64 =
+                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("again.rdb");
+            {
+                let rt = open_disk_runtime(&path);
+                table_with_rows(&rt, "a", FIRST);
+                table_with_rows(&rt, "b", FIRST);
+                let hook = {
+                    let rt = rt.clone();
+                    let mut written = false;
+                    set_catchup_pass_hook(move |collection, _| {
+                        if collection != "b" || std::mem::replace(&mut written, true) {
+                            return;
+                        }
+                        std::thread::scope(|scope| {
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn_scoped(scope, || {
+                                    insert_rows(&rt, "a", FIRST..FIRST + MEANWHILE)
+                                })
+                                .expect("writer")
+                                .join()
+                                .expect("writer");
+                        });
+                    })
+                };
+                rt.checkpoint().expect("checkpoint");
+                drop(hook);
+                let paced = rt.db().store().paced_primary_telemetry();
+                assert_eq!(
+                    (paced.staged_collections, paced.cut_accepted),
+                    (2, 2),
+                    "{paced:?}"
+                );
+                rt.graceful_shutdown(false).expect("shutdown");
+            }
+            let rt = open_disk_runtime(&path);
+            assert_rows(&rt, "a", FIRST + MEANWHILE);
+            assert_rows(&rt, "b", FIRST);
+            drop(rt);
+            assert_scrub_clean(&path, "a copy that caught up again");
         });
     }
 

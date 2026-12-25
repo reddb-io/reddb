@@ -136,6 +136,11 @@ const WAL_BYTES_BEFORE_COPY_MAX: u64 = 500 * 1024 * 1024;
 /// Below that size a collection is copied when at least one row in this many
 /// has changed.
 const COPY_WORTH_ONE_CHANGE_IN: u64 = 16;
+/// Rows a checkpoint copies with the writers waiting, all its collections
+/// together: about 80 milliseconds. Past that the background worker copies
+/// them ahead. Each of 16 collections of 32,700 rows was short enough by
+/// itself, and one hold copied all of them: 2.4 seconds.
+pub(super) const ROWS_COPIED_IN_HOLD_MAX: u64 = 16_384;
 /// What a deferring checkpoint waits, before it holds the writers, for the
 /// scans of the large collections it is about to write: a short scan is
 /// cheaper to wait for than to keep a WAL for. Longer ones are deferred.
@@ -1572,13 +1577,20 @@ pub(crate) struct VolumeCheckpointTrigger<'a> {
     pub first_publication: bool,
     pub pending_rows: usize,
     pub headroom_critical: bool,
-    /// No delta can write the changes: the checkpoint copies the collection.
+    /// The checkpoint copies this collection, or others, for too long to do it
+    /// with the writers waiting.
     pub copies: bool,
     started: bool,
     handed_off: bool,
 }
 
 impl VolumeCheckpointTrigger<'_> {
+    /// Only a copy of this collection saves its changes, and waiting for the
+    /// background worker makes nothing worse.
+    pub(crate) fn can_wait_for_worker(&self) -> bool {
+        self.copies && self.pending_rows == 0
+    }
+
     pub(crate) fn into_handoff(
         mut self,
         store: Arc<UnifiedStore>,
@@ -2080,8 +2092,14 @@ impl UnifiedStore {
                 return None;
             }
             let pending_rows = known_rows.unwrap_or(0);
-            let headroom_critical =
-                !copies && (references_critical || pending_rows >= room.writers_wait);
+            let critical = references_critical || pending_rows >= room.writers_wait;
+            // A statement that takes the checkpoint itself holds every writer
+            // to its end, and copies what cannot be a delta meanwhile.
+            let copies = copies
+                || (critical
+                    && resident_limit.is_some()
+                    && (self.volume_deltas.is_copied(&name) || self.copies_much_in_hold()));
+            let headroom_critical = critical && !copies;
             if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
                 self.volume_deltas.note_coalesced();
                 return None;
@@ -2098,6 +2116,38 @@ impl UnifiedStore {
                 started: false,
                 handed_off: false,
             })
+        })
+    }
+
+    /// Whether a checkpoint taken now, without anything prepared, would copy
+    /// more than `ROWS_COPIED_IN_HOLD_MAX` rows of all collections together.
+    fn copies_much_in_hold(&self) -> bool {
+        let mut changed: Vec<(u64, String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .filter(|(name, manager)| self.checkpoint_mutations(name, manager) > 0)
+            .map(|(name, manager)| (manager.count() as u64, name.clone(), Arc::clone(manager)))
+            .collect();
+        if changed.iter().map(|(rows, ..)| rows).sum::<u64>() <= ROWS_COPIED_IN_HOLD_MAX {
+            return false;
+        }
+        // The largest first: they decide it with the fewest look-ups.
+        changed.sort_unstable_by_key(|(rows, ..)| std::cmp::Reverse(*rows));
+        let mut copied = 0;
+        changed.iter().any(|(rows, name, manager)| {
+            let ids = {
+                let versions = self.checkpoint_versions.read();
+                let previous = versions
+                    .get(name)
+                    .map_or(&[][..], |version| version.segments.as_slice());
+                manager.checkpoint_mutations_since(previous)
+            };
+            if ids.is_none_or(|ids| self.delta_not_ready(name, manager, &ids).is_some()) {
+                copied += rows;
+            }
+            copied > ROWS_COPIED_IN_HOLD_MAX
         })
     }
 
@@ -2386,8 +2436,10 @@ impl UnifiedStore {
             // ones after it is in the journal, so none is missed.
             let ended = self.volume_deltas.announced_rows_ended();
             let limit = self.announced_rows_limit(collection);
+            // A copy collects the changes itself and needs no room for them.
             let room = self
                 .rows_of_next_delta(collection, &manager)
+                .filter(|_| !self.volume_deltas.is_copied(collection))
                 .map(|changed| limit.saturating_sub(changed));
             // One that needs more than that would find no room in any journal.
             let rows = rows.min(limit / 2);
