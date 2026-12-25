@@ -10,6 +10,42 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
+  fulllog:
+    name: Full log of one file
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 48b7719c02af5914cc46f347ce1e0d5f7cdcc723
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Definitions
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(definitions_order_tests)'
+      - name: Embedded files and metadata
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(impl_metadata) | test(impl_registry) | test(embedded) | test(export) | test(single_file) | test(contract) | test(row_publication) | test(alter)'
+      - name: Without the repair
+        if: always()
+        run: echo cCA9ICdjcmF0ZXMvcmVkZGItc2VydmVyL3NyYy9zdG9yYWdlL3VuaWZpZWQvc3RvcmUvaW1wbF9lbnRpdGllcy5ycycKcyA9IG9wZW4ocCkucmVhZCgpCmEgPSAnJycgICAgICAgIHNlbGYucmVzaWRlbnQuc2V0X2F1eF9tZXRhZGF0YShieXRlcyk7CiAgICAgICAgbGV0IHdyaXR0ZW4gPSB3cml0ZSgpOwonJycKYXNzZXJ0IHMuY291bnQoYSkgPT0gMQpvcGVuKHAsICd3Jykud3JpdGUocy5yZXBsYWNlKGEsICcnJyAgICAgICAgbGV0IHdyaXR0ZW4gPSB3cml0ZSgpOwogICAgICAgIHNlbGYucmVzaWRlbnQuc2V0X2F1eF9tZXRhZGF0YShieXRlcyk7CicnJykpCg== | base64 -d > undo.py && python3 undo.py && cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(a_full_log_loses)' 2>&1 | tee out.txt; grep -E 'FAIL|PASS|panicked|left:|right:' -A1 out.txt; grep -q ' failed' out.txt
   onefile:
     name: Trees in one file
     runs-on: ubuntu-latest
@@ -19,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 088f709d440f5a9083fd944e1c850c9c1ce5ec07
+          ref: dc5a001f8426499a80ef2eeae1b2ef2545be28fc
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -52,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 088f709d440f5a9083fd944e1c850c9c1ce5ec07
+          ref: dc5a001f8426499a80ef2eeae1b2ef2545be28fc
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
