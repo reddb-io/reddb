@@ -2124,9 +2124,10 @@ impl RedDBRuntime {
                 .checked_add(index as u64 + 1)
                 .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
         }
+        // A record is freed once it is encoded: there can be very many.
         let durable_records: Vec<DurableLogicalRecord> = records
-            .iter()
-            .map(DurableLogicalRecord::from_record)
+            .into_iter()
+            .map(|record| DurableLogicalRecord::from_record(&record))
             .collect();
         if outbox_xid != 0
             && durable_records.iter().any(|record| {
