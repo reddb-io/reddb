@@ -677,11 +677,17 @@ impl UnifiedStore {
             .get(collection)
             .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
         let mut removed = 0;
+        let began = std::time::Instant::now();
+        let listed = changed.as_ref().map_or(-1, |rows| rows.len() as i64);
+        let count_before = manager.count();
+        let (mut seen, mut ended, mut kept, mut undeleted, mut no_fence) = (0u64, 0u64, 0u64, 0u64, false);
+        let (mut last_cutoff, mut oldest_kept) = (0u64, u64::MAX);
         for ids in changed
             .unwrap_or_default()
             .chunks(CHECKPOINT_ROWS_PER_SLICE)
         {
             let Some(publication) = self.maintenance_fence() else {
+                no_fence = true;
                 break;
             };
             if !self
@@ -693,7 +699,16 @@ impl UnifiedStore {
             let cutoff = cutoff(collection)?;
             let mut dead = Vec::new();
             let mut aborted = Vec::new();
+            last_cutoff = cutoff;
             manager.for_each_id(ids, |_, entity| {
+                seen += 1;
+                if entity.xmax != 0 {
+                    ended += 1;
+                    if !reclaimable(snapshots, cutoff, entity.xmin, entity.xmax) {
+                        kept += 1;
+                        oldest_kept = oldest_kept.min(entity.xmax);
+                    }
+                }
                 if matches!(entity.kind, EntityKind::TableRow { .. })
                     && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
                 {
@@ -709,9 +724,27 @@ impl UnifiedStore {
                 report_never_committed(collection, aborted, &deleted, &mut never_committed);
                 self.charge_maintenance(collection, deleted.len(), before);
                 removed += deleted.len();
+                undeleted += (dead.len() - deleted.len()) as u64;
             }
             publication.unlock_fair();
         }
+        tracing::info!(
+            collection,
+            listed,
+            seen,
+            ended,
+            removed,
+            kept,
+            undeleted,
+            no_fence,
+            count_before,
+            count_after = manager.count(),
+            last_cutoff,
+            oldest_kept,
+            next = snapshots.peek_next_xid(),
+            took_ms = began.elapsed().as_millis() as u64,
+            "WHYDEAD"
+        );
         Ok(removed)
     }
 
