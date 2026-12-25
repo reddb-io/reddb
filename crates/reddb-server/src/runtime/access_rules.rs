@@ -451,8 +451,7 @@ impl RedDBRuntime {
         ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
-        let delete =
-            || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
+        let delete = || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
         if self.primary_replication().is_none() {
             return delete();
         }
@@ -515,11 +514,10 @@ impl RedDBRuntime {
     /// dropped.
     fn remove_dropped_collection(&self, name: &str) -> RedDBResult<()> {
         let indexes = &self.inner.index_store;
-        let topology_lock = indexes.collection_topology_lock(name);
-        let _topology = topology_lock.write();
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let db = self.db();
         let store = db.store();
-        let _publication = store.vault_publication_lock.lock();
         for index in indexes.list_indices(name) {
             indexes.drop_index(&index.name, name);
         }

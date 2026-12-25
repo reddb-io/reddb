@@ -299,6 +299,18 @@ pub(crate) struct DeferredStoreWalActions {
 }
 
 impl DeferredStoreWalActions {
+    /// Whether these are only new versions of rows, and marks on old ones.
+    pub(crate) fn only_write_rows(&self) -> bool {
+        self.actions.iter().all(|action| {
+            matches!(
+                action,
+                StoreWalAction::UpsertEntityRecord { .. }
+                    | StoreWalAction::BulkUpsertEntityRecords { .. }
+                    | StoreWalAction::BulkStampXmax { .. }
+            )
+        })
+    }
+
     /// The first collection for which `wanted` holds and whose rows change.
     pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
         self.actions
@@ -4679,18 +4691,30 @@ pub(crate) struct PendingResultCacheAppend {
 }
 
 impl PendingResultCacheAppend {
-    /// A checkpoint takes each lane's exclusive epoch before it snapshots MVCC
-    /// visibility. Publish the XID under the shared epoch so a cut cannot drop
-    /// this WAL frame while still excluding its row. The callback must only
-    /// commit the XID and must never reacquire the store publication fence.
-    pub(crate) fn complete_document_insert(
+    /// Waits for the disk without the lock of the store, then lets
+    /// `publish_xid` commit the transaction number. Writers and checkpoints
+    /// share four rules:
+    ///
+    /// 1. `vault_publication_lock` comes first, then a lane's epoch. Nobody
+    ///    waits for the lock of the store while holding an epoch, so
+    ///    `publish_xid` must only commit the number.
+    /// 2. A writer changes its rows in memory before it puts its record in the
+    ///    log. It holds the lane's shared epoch from that record until its
+    ///    number is committed, or until its flush has failed.
+    /// 3. A checkpoint reads the end of the log under the exclusive epochs of
+    ///    all lanes. It reads the state of the transactions under the same
+    ///    epochs or later, never before. What it read earlier, to prepare, it
+    ///    checks again.
+    /// 4. So a number that is still open at the cut, with a record before it,
+    ///    belongs to a write that was never confirmed. A path that can't keep
+    ///    rule 2 marks the number with `note_logged` before it releases the
+    ///    epoch.
+    pub(crate) fn complete_before_visible(
         self,
         publish_xid: impl FnOnce(),
     ) -> Result<(), StoreError> {
         let PendingGroupedBackend::Paged(Some(paged)) = self.backend else {
-            return Err(StoreError::Io(io::Error::other(
-                "expected a paged document commit",
-            )));
+            return Err(StoreError::Io(io::Error::other("expected a paged commit")));
         };
         // Pin the enqueue-time guarantee even if live durability changes now.
         // Do not use the thread-local deferred fsync queue for an MVCC commit.
@@ -4856,21 +4880,25 @@ impl UnifiedStore {
         target
     }
 
+    /// Whether writes of this thread to `collection` go to a log of its own
+    /// file, where one flush can serve several of them.
+    fn groups_flushes_of(&self, collection: &str) -> bool {
+        self.commit.is_some()
+            && self.config.embedded_wal_path.is_none()
+            && !self.is_read_only()
+            && !Self::canonical_collection(collection).starts_with("red.")
+            && !Self::deferred_store_wal_capture_active()
+            && matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+            )
+    }
+
     /// True when single-collection writes to `collection` can run under a
     /// shared global barrier + per-collection stripe fence (`B-106`) instead
     /// of serializing behind the global exclusive publication lock.
     pub(crate) fn can_use_collection_publication_fence(&self, collection: &str) -> bool {
-        let collection = Self::canonical_collection(collection);
-        if self.commit.is_none()
-            || self.config.embedded_wal_path.is_some()
-            || self.is_read_only()
-            || collection.starts_with("red.")
-            || Self::deferred_store_wal_capture_active()
-            || !matches!(
-                self.effective_durability_mode(),
-                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
-            )
-        {
+        if !self.groups_flushes_of(collection) {
             return false;
         }
         if self.result_cache_epoch_active.load(Ordering::Acquire) {
@@ -5179,6 +5207,24 @@ impl UnifiedStore {
                 DurabilityMode::WalDurableGrouped
             )
             && self.collection_async_window_ms(table).is_none()
+            && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
+    }
+
+    /// Whether a transaction that wrote rows of `collection` may wait for the
+    /// disk after it has released the lock of the store. The caller holds that
+    /// lock, and only once. So stored query results are no obstacle, as they
+    /// are for [`Self::can_use_collection_publication_fence`]: their epoch goes
+    /// into the log under the exclusive lock, and stays pending until the
+    /// transaction is visible or its flush has failed.
+    pub(crate) fn can_wait_unlocked(&self, collection: &str) -> bool {
+        self.vault_publication_lock
+            .is_exclusively_owned_once_by_current_thread()
+            && self.groups_flushes_of(collection)
+            && matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped
+            )
+            && self.collection_async_window_ms(collection).is_none()
             && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
 
@@ -9401,7 +9447,7 @@ mod tests {
             });
         });
         pending
-            .complete_document_insert(|| {
+            .complete_before_visible(|| {
                 assert!(store.paged_wal_durable_lsn(lane, generation).unwrap() >= target);
                 assert!(commit.lanes[lane].queue.epoch.try_write().is_none());
             })

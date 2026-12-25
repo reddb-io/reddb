@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::record_search::StoredRows;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
@@ -768,14 +769,17 @@ impl RedDBRuntime {
     /// Store one plain row under the lock of its key. A statement with a login
     /// or a tenant comes this way. The rest of `execute_insert_inner` locks the
     /// table, and then the row waits for every point `UPDATE` that waits for
-    /// the disk. `None` when the statement or its table needs the rest.
+    /// the disk. An outer error says why the statement needs the rest.
     fn insert_row_with_key_lock(
         &self,
         raw_query: &str,
         query: &InsertQuery,
-    ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if self.current_xid().is_some() || super::execution_context::VisitorInsert::active() {
-            return None;
+    ) -> Result<RedDBResult<RuntimeQueryResult>, TableLockReason> {
+        if self.current_xid().is_some() {
+            return Err(TableLockReason::Transaction);
+        }
+        if super::execution_context::VisitorInsert::active() {
+            return Err(TableLockReason::Other);
         }
         let plan = self.bound_row_insert_plan(query)?;
         // The order of these checks is the order of the errors below.
@@ -786,32 +790,43 @@ impl RedDBRuntime {
         )
         .and_then(|()| self.check_insert_column_policy(query))
         {
-            return Some(Err(error));
+            return Ok(Err(error));
         }
-        let mut rows = effective_insert_rows(query).ok()?;
-        let row = rows.pop().filter(|row| {
-            rows.is_empty()
-                && row.len() == query.columns.len()
-                // `SECRET()` and `PASSWORD()` are resolved below.
-                && !row
-                    .iter()
-                    .any(crate::storage::unified::store::secret_guard::has_plaintext_marker)
-        })?;
+        let mut rows = effective_insert_rows(query).map_err(|_| TableLockReason::Other)?;
+        let row = rows
+            .pop()
+            .filter(|row| {
+                rows.is_empty()
+                    && row.len() == query.columns.len()
+                    // `SECRET()` and `PASSWORD()` are resolved below.
+                    && !row
+                        .iter()
+                        .any(crate::storage::unified::store::secret_guard::has_plaintext_marker)
+            })
+            .ok_or(TableLockReason::Other)?;
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&query.table);
-        Some(
-            self.create_single_row_columnar_fast(&plan, row)
-                .map(|inserted| {
-                    if inserted > 0 {
-                        self.note_table_write(&query.table);
-                    }
-                    RuntimeQueryResult::dml_result(
-                        raw_query.to_string(),
-                        inserted as u64,
-                        "insert",
-                        "runtime-dml",
-                    )
-                }),
-        )
+        let _table_lock = InsertTableLock::because(plan.table_lock);
+        let returning = query.returning.as_deref();
+        let given = || query.columns.iter().cloned().zip(row.iter().cloned());
+        let given = vec![returning.map_or_else(Vec::new, |_| given().collect())];
+        let stored = self.create_single_row_columnar_fast(&plan, row, returning.is_some());
+        Ok(stored.map(|(inserted, output)| {
+            if inserted > 0 {
+                self.note_table_write(&query.table);
+            }
+            let mut result = RuntimeQueryResult::dml_result(
+                raw_query.to_string(),
+                inserted as u64,
+                "insert",
+                "runtime-dml",
+            );
+            if let (Some(items), Some(output)) = (returning, output) {
+                let outputs = [output];
+                let rows = row_insert_returning_snapshots(&outputs, given);
+                result.result = build_returning_result(items, &rows, Some(&outputs));
+            }
+            result
+        }))
     }
 
     fn execute_insert_inner(
@@ -823,25 +838,29 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self.prepare_insert_policies(query)?;
-        if identity.is_empty() {
-            if let Some(result) = self.insert_row_with_key_lock(raw_query, query) {
-                return result;
+        let table_lock = if identity.is_empty() {
+            match self.insert_row_with_key_lock(raw_query, query) {
+                Ok(result) => return result,
+                Err(reason) => reason,
             }
-        }
+        } else {
+            TableLockReason::Identity
+        };
+        let _table_lock = InsertTableLock::because(table_lock);
         // A plain INSERT adds rows and index entries and removes none, so it
         // leaves no index behind a concurrent reader. An upsert can update.
         let _indexed_mutation = query
             .on_conflict
             .is_some()
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
-        let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
         // A key/value write takes the locks of its keys before these two.
         let keyed = query.entity_type == InsertEntityType::Kv;
-        let _branch_publication = (!keyed
+        let branch_locks = (!keyed
             && (versioned || self.needs_constraint_publication(&query.table)))
-        .then(|| branch_store.vault_publication_lock.lock());
-        let constraint_lock = (!keyed)
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
+        let constraint_lock = (!keyed || query.on_conflict.is_some())
             .then(|| {
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self,
@@ -851,10 +870,10 @@ impl RedDBRuntime {
             .flatten();
         // One writer below checks and stores all rows of a plain INSERT. It locks
         // what it needs, and waits for the disk without a lock where it can. A
-        // statement that also reads rows keeps the table from here on.
+        // statement that reads rows before it writes keeps the table from here on.
+        // `RETURNING` reads only the rows that the statement has stored.
         let keeps_table = !matches!(query.entity_type, InsertEntityType::Row)
             || query.on_conflict.is_some()
-            || query.returning.is_some()
             || query.auto_embed.is_some()
             || _branch_publication.is_some()
             || crate::runtime::blockchain_kind::try_is_chain_for_db(
@@ -1074,6 +1093,21 @@ impl RedDBRuntime {
         // discovery currently scans the collection, so the lock is not the
         // dominant cost; it closes the check-then-insert race for every model
         // until unique indexes become the atomic arbiter themselves.
+        let topology = self
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
+        let lock_topology = || {
+            super::mutation::RowIndexTopologyGuard::for_insert(&topology, || {
+                (query.columns.iter().any(|column| column == "id")
+                    || self.declares_column(&query.table, "id"))
+                    && self.index_store_ref().needs_auto_id_index_for_schema(
+                        &query.table,
+                        &["id".to_string()],
+                        store.config().auto_index_id,
+                    )
+            })
+        };
+        let _conflict_topology = query.on_conflict.is_some().then(lock_topology);
         let conflict_rmw_lock = query.on_conflict.as_ref().map(|_| {
             self.inner
                 .rmw_locks
@@ -1140,6 +1174,7 @@ impl RedDBRuntime {
             )?;
             let signed_mode =
                 crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)?;
+            let _chain_topology = chain_mode.then(lock_topology);
             let _chain_lock_arc: Option<Arc<super::RmwRowLock>> = if chain_mode {
                 Some(self.inner.rmw_locks.lock_for(&query.table, "__chain__"))
             } else {
@@ -1182,7 +1217,10 @@ impl RedDBRuntime {
                 && !chain_mode
                 && !signed_mode
                 && query.on_conflict.is_none()
-                && query.returning.is_none()
+                && (query.returning.is_none()
+                    || contract.as_ref().is_some_and(|contract| {
+                        !super::virtual_columns::contract_has_virtual_generated_columns(contract)
+                    }))
                 && query.auto_embed.is_none()
                 && query.ttl_ms.is_none()
                 && query.expires_at_ms.is_none()
@@ -1206,12 +1244,27 @@ impl RedDBRuntime {
                         )));
                     }
                 }
-                inserted_count += self.create_rows_batch_columnar_count(
+                let given = |row: &Vec<Value>| {
+                    let columns = query.columns.iter().cloned();
+                    columns.zip(row.iter().cloned()).collect::<Vec<_>>()
+                };
+                let given = query
+                    .returning
+                    .as_ref()
+                    .map(|_| effective_rows.iter().map(given).collect::<Vec<_>>());
+                let mut outputs = Vec::new();
+                let ids = self.create_rows_batch_columnar_ids(
                     query.table.clone(),
                     Arc::new(query.columns.clone()),
                     effective_rows,
                     query.suppress_events,
-                )? as u64;
+                    given.is_some().then_some(&mut outputs),
+                )?;
+                inserted_count += ids.len() as u64;
+                if let (Some(items), Some(given)) = (query.returning.as_deref(), given) {
+                    let rows = row_insert_returning_snapshots(&outputs, given);
+                    returning_result = Some(build_returning_result(items, &rows, Some(&outputs)));
+                }
             } else {
                 let mut rows = Vec::with_capacity(effective_rows.len());
                 let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
@@ -3136,10 +3189,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Update]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,
@@ -3449,7 +3502,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         let (result, _) = self.execute_update_inner_tracked_locked(
             raw_query,
             query,
@@ -3788,7 +3841,7 @@ impl RedDBRuntime {
 
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         if needs_rmw_lock {
             let result = self.execute_update_inner_tracked_locked(
                 raw_query,
@@ -3855,6 +3908,7 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &prepared);
         let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -3989,7 +4043,7 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
@@ -4031,6 +4085,7 @@ impl RedDBRuntime {
             lock_entries.dedup_by(|left, right| left.0 == right.0);
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
+        self.await_confirmed_rows(&query.table, ids_to_update);
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
         let stored = StoredRows::of(&self.db(), &query.table);
@@ -4088,6 +4143,7 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &applied_chunk);
         let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -4606,10 +4662,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Delete]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,

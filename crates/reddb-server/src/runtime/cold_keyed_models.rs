@@ -4330,7 +4330,14 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
             .persist()
             .expect("publish captured delete");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
-        let visible = || observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2");
+        // Only the column of the answer. The ways to read a row differ in the
+        // internal fields that a record carries along.
+        let visible = || -> Vec<_> {
+            observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2")
+                .into_iter()
+                .map(|mut row| row.remove("id"))
+                .collect()
+        };
         let expected = visible();
         let scope = super::delete_publication::DeletePublicationScope::begin();
         UnifiedStore::begin_deferred_store_wal_capture();
@@ -4904,6 +4911,9 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let (release_first_tx, release_first_rx) = mpsc::channel();
             let first_runtime = Arc::clone(&runtime);
             let first = std::thread::spawn(move || {
+                // As a DELETE with events does.
+                let locks = first_runtime.locks_before_keys("cold_dml_probe");
+                let _locks = locks.lock();
                 first_runtime.with_deferred_store_wal_for_dml(true, || {
                     let deleted =
                         first_runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")?;
@@ -4927,6 +4937,8 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let (release_second_tx, release_second_rx) = mpsc::channel();
             let second_runtime = Arc::clone(&runtime);
             let second = std::thread::spawn(move || {
+                let locks = second_runtime.locks_before_keys("cold_dml_probe");
+                let _locks = locks.lock();
                 second_runtime.with_deferred_store_wal_for_dml(true, || {
                     second_attempt_tx.send(()).expect("second attempt");
                     let deleted =
@@ -4946,9 +4958,9 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let early = second_ready_rx
                 .recv_timeout(Duration::from_millis(500))
                 .ok();
-            // Queue a DDL writer behind the second writer's topology reader.
-            // A predecessor waiting behind DDL for its final index maintenance
-            // would otherwise form a topology -> row -> topology wait cycle.
+            // Queue a DDL writer behind the topology readers of both. The
+            // first must not wait behind it for its final index maintenance:
+            // the second waits for the row of the first.
             let topology = runtime
                 .index_store_ref()
                 .collection_topology_lock("cold_dml_probe");

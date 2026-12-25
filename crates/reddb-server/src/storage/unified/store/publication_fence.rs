@@ -92,6 +92,12 @@ pub(crate) fn collection_stripe_index(collection: &str) -> usize {
     (mixed as usize) & (COLLECTION_STRIPES - 1)
 }
 
+/// Whether this thread holds a fence of any store, shared or exclusive.
+#[inline]
+pub(crate) fn held_by_current_thread() -> bool {
+    THREAD_FENCES.with(|cell| !cell.borrow().is_empty())
+}
+
 /// Two-level reentrant publication fence coordinating concurrent single-
 /// collection writes with global exclusive checkpoint/DDL barriers.
 pub(crate) struct PublicationFence {
@@ -397,6 +403,13 @@ impl PublicationFence {
     pub(crate) fn is_exclusively_owned_by_current_thread(&self) -> bool {
         let (exclusive_depth, _, _) = self.thread_state();
         exclusive_depth > 0
+    }
+
+    /// True when releasing one guard of the current thread frees the global
+    /// exclusive barrier for others.
+    #[inline]
+    pub(crate) fn is_exclusively_owned_once_by_current_thread(&self) -> bool {
+        self.thread_state().0 == 1
     }
 
     /// True when the current thread holds a per-collection shared publication

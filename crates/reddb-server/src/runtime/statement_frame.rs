@@ -529,6 +529,9 @@ impl StatementExecutionFrame {
             reject_unresolvable_as_of(expr)?;
         }
         let conn_id = current_connection_id();
+        // A transaction that is open here could be missing in the snapshot
+        // below, and committed when the frame asks again.
+        let no_open_writer = !uses_result_cache || runtime.result_cache_safe(conn_id);
         let tx_local_tenant = runtime.inner.transaction_state.local_tenant(conn_id);
         let tx_context = runtime.inner.transaction_state.context(conn_id);
         let mut own_xids = own_transaction_xids(tx_context.as_ref());
@@ -611,6 +614,7 @@ impl StatementExecutionFrame {
             && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
+            && no_open_writer
             && runtime.result_cache_safe(conn_id);
         // Capture identity + effective scope under the same
         // thread-local view that the cache key was built from, so
@@ -3136,12 +3140,8 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let blocker_rt = rt.clone();
         let blocker = std::thread::spawn(move || {
-            let store = blocker_rt.db().store();
-            let _publication = store.vault_publication_lock.lock();
-            let topology = blocker_rt
-                .index_store_ref()
-                .collection_topology_lock("busy_pub");
-            let _topology_guard = topology.write();
+            let locks = blocker_rt.locks_to_change("busy_pub");
+            let _locks = locks.lock();
             ready_tx.send(()).expect("signal ready");
             let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });

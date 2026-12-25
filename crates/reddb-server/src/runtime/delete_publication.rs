@@ -195,9 +195,12 @@ impl DeletePublication {
         // Before the transaction opens: a reader of the collection scans for
         // as long as one it cannot see is open.
         let admission = runtime.index_store_ref().admit_mutation();
-        let autocommit_xid = active_xid
-            .is_none()
-            .then(|| runtime.snapshot_manager().begin_in(collection));
+        let autocommit_xid = active_xid.is_none().then(|| {
+            let manager = runtime.snapshot_manager();
+            let xid = manager.begin_listed_in(collection);
+            manager.will_close(xid, collection, preimages.iter().map(|row| row.id));
+            xid
+        });
         Self {
             runtime: runtime.clone(),
             collection: collection.into(),
@@ -414,10 +417,7 @@ impl DeletePublication {
     }
 
     fn commit(mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         self.runtime
@@ -450,10 +450,7 @@ impl DeletePublication {
     }
 
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         let mut failure = None;
@@ -532,7 +529,10 @@ impl DeletePublicationScope {
 
     /// Take topology readers only after callbacks finish. Hold them and the
     /// checkpoint fence through validation, WAL append and visibility/index
-    /// publication. Any failure drops the rollback owner inside that fence.
+    /// publication. Any failure drops the rollback owner inside that fence, and
+    /// with it the captured updates, so their collections are among them. The
+    /// captured deletions still hold their row locks: the statement has their
+    /// topology already (`with_deferred_store_wal_for_delete`).
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,
@@ -551,12 +551,15 @@ impl DeletePublicationScope {
                             .collection_topology_lock(&deletion.collection)
                     });
             }
+            for collection in super::mvcc_lifecycle::captured_update_collections() {
+                let topology = runtime
+                    .index_store_ref()
+                    .collection_topology_lock(&collection);
+                topologies.entry(collection).or_insert(topology);
+            }
             topologies.into_values().collect::<Vec<_>>()
         });
-        let _topology_guards: Vec<_> = topologies
-            .iter()
-            .map(|lock| lock.read_recursive())
-            .collect();
+        let _topology_guards: Vec<_> = topologies.iter().map(|lock| lock.read()).collect();
         let store = runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         (|| {
