@@ -1,5 +1,7 @@
 # @reddb-io/client
 
+## 1.62.27
+
 ## 1.62.26
 
 ### Patch Changes

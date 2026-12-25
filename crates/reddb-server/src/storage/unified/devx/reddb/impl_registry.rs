@@ -557,11 +557,31 @@ impl RedDB {
         Ok(())
     }
 
+    /// Save a contract. The first one of a collection also stores the tenant
+    /// that creates it, however it does: with a statement or a first row.
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
-        let saved = self.save_received_contract(contract)?;
+        let name = &contract.name;
+        let saved = {
+            let _publication = self.store.vault_publication_lock.lock();
+            // Old collections can have rows and no contract. Whoever writes to
+            // one now did not create it.
+            let created = self.collection_contract_arc(name).is_none()
+                && self
+                    .store
+                    .get_collection(name)
+                    .is_none_or(|rows| rows.count() == 0);
+            if created {
+                // Before the contract, so that a server that stops in between
+                // leaves no collection that its creator cannot change.
+                let tenant = crate::runtime::tenant_of_new_collection(name);
+                let created_at = contract.created_at_unix_ms;
+                crate::runtime::set_collection_tenant(&self.store, name, tenant, created_at)?;
+            }
+            self.save_received_contract(contract)?
+        };
         crate::runtime::access_rules::contract_saved(self, &saved.name);
         Ok(saved)
     }

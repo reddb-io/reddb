@@ -1632,12 +1632,9 @@ impl RedDBRuntime {
             // Primary CDC identities are allocated before the durable outbox
             // captures their restart frontier.
             if self.primary_replication().is_none() {
-                self.inner.cdc.emit(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    &collection,
-                    id.raw(),
-                    "entity",
-                );
+                let delete = crate::replication::cdc::ChangeOperation::Delete;
+                self.note_deleted_tenants(delete, &collection, &[id]);
+                self.inner.cdc.emit(delete, &collection, id.raw(), "entity");
             }
         }
     }

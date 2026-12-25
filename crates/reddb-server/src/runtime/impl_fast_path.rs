@@ -5512,7 +5512,7 @@ impl RedDBRuntime {
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
         let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Insert(insert) = parsed else {
+        let QueryExpr::Insert(insert) = self.resolve_keyword_columns(parsed) else {
             return None;
         };
         if insert.entity_type != reddb_rql::ast::InsertEntityType::Row

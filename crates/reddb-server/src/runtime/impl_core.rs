@@ -2400,7 +2400,9 @@ impl RedDBRuntime {
             QueryExpr::CreateSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                if store.get_config(&key).is_some() {
+                // `DROP SCHEMA` leaves an empty value.
+                let stored = store.try_get_config(&key)?;
+                if stored.is_some_and(|value| value != Value::Null) {
                     if q.if_not_exists {
                         return Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
@@ -2423,7 +2425,8 @@ impl RedDBRuntime {
             QueryExpr::DropSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                let existed = store.get_config(&key).is_some();
+                let stored = store.try_get_config(&key)?;
+                let existed = stored.is_some_and(|value| value != Value::Null);
                 if !existed && !q.if_exists {
                     return Err(RedDBError::Internal(format!(
                         "schema {} does not exist",
@@ -3414,7 +3417,11 @@ impl RedDBRuntime {
     /// `tq.table` matches a registered view name with the view's stored
     /// body. Recurses through joins so `SELECT ... FROM t JOIN myview ...`
     /// resolves correctly. Pure operation — no side effects.
+    ///
+    /// Every statement passes here before its rights are checked, so this is
+    /// also where a write gets the declared names of its keyword columns.
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
+        let expr = self.resolve_keyword_columns(expr);
         let views = self.inner.views.read();
         // Fast path: no views registered → return original expression.
         if views.is_empty() {
@@ -5170,6 +5177,14 @@ fn starts_with_dml_keyword(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("DELETE")
 }
 
+/// An estimate of a plan, or NULL when it was left out for the caller.
+fn estimate_value(estimate: f64) -> Value {
+    if estimate.is_nan() {
+        return Value::Null;
+    }
+    Value::Float(estimate)
+}
+
 fn walk_plan_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     depth: usize,
@@ -5185,11 +5200,11 @@ fn walk_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(Arc::from("depth"), Value::Integer(depth as i64));
     if vector_details {
@@ -5226,11 +5241,11 @@ fn walk_analyze_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(
         Arc::from("actual_rows"),

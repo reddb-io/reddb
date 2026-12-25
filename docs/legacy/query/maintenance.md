@@ -53,7 +53,8 @@ DROP SCHEMA IF EXISTS staging CASCADE;  -- CASCADE accepted; tables untouched
 ```
 
 Schemas are persisted as `schema.{name}` keys in `red.config` and survive
-restart.
+restart. Only `CREATE SCHEMA` and `DROP SCHEMA` change these keys: `SET CONFIG`
+refuses every key below `schema`.
 
 ## Sequences
 

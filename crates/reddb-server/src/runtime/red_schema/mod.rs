@@ -927,6 +927,111 @@ impl RedDBRuntime {
     }
 }
 
+/// The column with the collection of a listing, and the columns that count its
+/// rows or take something from them.
+fn columns_from_rows(kind: VirtualTableKind) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match kind {
+        VirtualTableKind::Tables => ("name", &["row_count"]),
+        VirtualTableKind::Documents => ("name", &["document_count", "inferred_field_count"]),
+        VirtualTableKind::Kv => ("name", &["entries"]),
+        VirtualTableKind::Vectors => ("name", &["vector_count"]),
+        VirtualTableKind::Graphs => (
+            "name",
+            &["node_count", "edge_count", "node_labels", "edge_labels"],
+        ),
+        VirtualTableKind::Timeseries => (
+            "name",
+            &["chunk_count", "row_count", "oldest_ts_ms", "newest_ts_ms"],
+        ),
+        VirtualTableKind::Queues => ("name", &["depth", "total_pending", "oldest_pending_age"]),
+        VirtualTableKind::Retention => (
+            "name",
+            &[
+                "oldest_row_ts",
+                "expired_row_count_estimate",
+                "rows_swept_total",
+                "segments_retired_total",
+                "current_rows_pending_sweep_estimate",
+                "ttl_rows_swept_total",
+                "ttl_pending_sweep_estimate",
+            ],
+        ),
+        VirtualTableKind::MaterializedViews => ("name", &["current_row_count"]),
+        VirtualTableKind::Subscriptions => ("collection", &["dlq_count"]),
+        VirtualTableKind::ShowIndexes => ("table", &["entries_indexed"]),
+        _ => return None,
+    })
+}
+
+/// A listing shows no number and no name from rows that the caller can't read.
+fn leave_out_row_counts(
+    runtime: &RedDBRuntime,
+    kind: VirtualTableKind,
+    records: &mut [UnifiedRecord],
+) {
+    let Some((name, columns)) = columns_from_rows(kind) else {
+        return;
+    };
+    for record in records {
+        let limited = matches!(record.get(name), Some(Value::Text(collection))
+            if super::rls_injection::caller_reads_a_part(runtime, collection));
+        if limited {
+            for column in columns {
+                record.set(column, Value::Null);
+            }
+        }
+    }
+}
+
+/// Labels of nodes and edges and names of metrics are stored values. A listing
+/// leaves them out where they are masked for the caller.
+fn leave_out_masked_names(
+    runtime: &RedDBRuntime,
+    kind: VirtualTableKind,
+    records: &mut Vec<UnifiedRecord>,
+) {
+    let name = match kind {
+        VirtualTableKind::Graphs => "name",
+        VirtualTableKind::Stats => "collection",
+        _ => return,
+    };
+    if !runtime.has_masked_tables() {
+        return;
+    }
+    let mut plans = HashMap::new();
+    records.retain_mut(|record| {
+        let Some(Value::Text(collection)) = record.get(name) else {
+            return true;
+        };
+        let plan = plans
+            .entry(collection.to_string())
+            .or_insert_with_key(|collection| runtime.masking_plan_for_caller(collection));
+        let Some(plan) = plan else {
+            return true;
+        };
+        let masked = |column: &str| plan.function_for(column).is_some();
+        // A node without a type repeats its label there.
+        let nodes = masked("label") || masked("node_type");
+        if matches!(kind, VirtualTableKind::Graphs) {
+            for (column, hidden) in [("node_labels", nodes), ("edge_labels", masked("label"))] {
+                if hidden {
+                    record.set(column, Value::Null);
+                }
+            }
+            return true;
+        }
+        let Some(Value::Text(metric)) = record.get("metric") else {
+            return true;
+        };
+        !match metric.as_ref() {
+            "node_label_count" => nodes,
+            "edge_label_count" => masked("label"),
+            "metric_point_count" => masked("metric"),
+            _ => false,
+        }
+    });
+}
+
 pub(super) fn red_query(
     runtime: &RedDBRuntime,
     virtual_name: &str,
@@ -1087,6 +1192,8 @@ pub(super) fn red_query(
         VirtualTableKind::Conflicts => vcs_views::conflicts_snapshot(runtime)?,
         VirtualTableKind::Versioned => vcs_views::versioned_snapshot(runtime, visible_collections)?,
     };
+    leave_out_row_counts(runtime, virtual_kind, &mut records);
+    leave_out_masked_names(runtime, virtual_kind, &mut records);
 
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref();
@@ -1484,8 +1591,8 @@ mod control_event_reads;
 mod governance_views;
 pub(crate) use governance_views::render_filter_for_catalog;
 mod helpers;
-pub(crate) use helpers::set_collection_tenant;
 pub(in crate::runtime) use helpers::{collection_creator, creator_key, CREATOR_KEYS};
+pub(crate) use helpers::{set_collection_tenant, tenant_of_new_collection};
 mod model_views;
 mod ops_views;
 mod vcs_views;

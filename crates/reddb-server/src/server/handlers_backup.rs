@@ -16,8 +16,9 @@ impl RedDBServer {
         let mut events = self.runtime.cdc_poll(since_lsn, limit);
         // The cursor also moves past the changes this caller may not see.
         let next_lsn = events.last().map(|e| e.lsn).unwrap_or(since_lsn);
-        self.runtime
-            .retain_listable(&mut events, |event| Some(event.collection.as_str()));
+        if let Err(err) = self.runtime.retain_readable_changes(&mut events) {
+            return json_error(500, err.to_string());
+        }
 
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));

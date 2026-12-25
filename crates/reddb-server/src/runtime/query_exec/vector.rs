@@ -28,6 +28,20 @@ pub(crate) fn execute_runtime_vector_query(
         execute_runtime_canonical_vector_node(runtime, &plan.root, query, &mut vector_stats)?;
 
     vector_stats.rows_returned = records.len() as u64;
+    if crate::runtime::rls_injection::caller_reads_a_part(runtime, &query.collection) {
+        // These numbers also count the vectors that the policy refused.
+        vector_stats = VectorQueryStats {
+            operators: Vec::new(),
+            approximate_distance_evaluations: 0,
+            peak_topk_entries: 0,
+            candidates_examined: vector_stats.rows_returned,
+            metadata_rejected: 0,
+            rls_rejected: 0,
+            visibility_rejected: 0,
+            exact_distance_evaluations: 0,
+            ..vector_stats
+        };
+    }
     Ok(UnifiedResult {
         columns: collect_visible_columns(&records),
         records,

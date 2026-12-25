@@ -6,6 +6,7 @@ use crate::storage::unified::manager::SegmentManager;
 use crate::storage::unified::segment::GraphEntityKind;
 pub(super) mod memory;
 mod pathfinding;
+mod walk;
 use memory::GraphMemory;
 
 struct SearchGraphNodeLocation {

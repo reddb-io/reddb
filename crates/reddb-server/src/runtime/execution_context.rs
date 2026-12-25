@@ -588,6 +588,30 @@ impl ForTenantGuard {
     }
 }
 
+/// Runs work as another user, and then puts back the caller.
+pub(crate) struct RunAsGuard {
+    identity: Option<(String, crate::auth::Role)>,
+    principal: Option<crate::auth::UserId>,
+}
+
+impl RunAsGuard {
+    pub(crate) fn install(user: crate::auth::UserId, role: crate::auth::Role) -> Self {
+        let caller = Self {
+            identity: current_auth_identity(),
+            principal: current_auth_principal(),
+        };
+        set_current_auth_principal(user, role);
+        caller
+    }
+}
+
+impl Drop for RunAsGuard {
+    fn drop(&mut self) {
+        CURRENT_AUTH_IDENTITY.replace(self.identity.take());
+        CURRENT_AUTH_PRINCIPAL.replace(self.principal.take());
+    }
+}
+
 /// Read the current-thread auth identity, honouring per-statement
 /// `WITHIN ... USER '<u>' AS ROLE '<r>'` overrides. The override only
 /// supplies projected strings — it never grants additional privilege —

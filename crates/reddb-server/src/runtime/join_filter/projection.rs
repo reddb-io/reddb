@@ -35,15 +35,37 @@ pub(in crate::runtime) fn project_runtime_record_with_db(
         table_name,
         table_alias,
     };
-    reddb_engine::query::runtime::projection::project_runtime_record_with_host(
-        &host,
-        source,
-        projections,
-        table_name,
-        table_alias,
-        document_projection,
-        entity_projection,
-    )
+    let project = |source: &UnifiedRecord, projections: &[Projection]| {
+        reddb_engine::query::runtime::projection::project_runtime_record_with_host(
+            &host,
+            source,
+            projections,
+            table_name,
+            table_alias,
+            document_projection,
+            entity_projection,
+        )
+    };
+    let whole = |projection: &Projection| matches!(projection, Projection::All);
+    let seen = with_absent_shown_fields(db, source, table_name, table_alias, |visit| {
+        for projection in projections {
+            visit_projection_fields(projection, visit);
+        }
+    });
+    if !projections.iter().any(whole) || matches!(seen, std::borrow::Cow::Borrowed(_)) {
+        return project(&seen, projections);
+    }
+    // `*` shows the fields of the row and none that was added here.
+    let named: Vec<Projection> = projections
+        .iter()
+        .filter(|projection| !whole(projection))
+        .cloned()
+        .collect();
+    let mut record = project(source, &[Projection::All])?;
+    for (name, value) in project(&seen, &named)?.iter_fields() {
+        record.set(name, value.clone());
+    }
+    Ok(record)
 }
 
 pub(in crate::runtime) use reddb_engine::query::labels::{field_ref_name, projection_name};

@@ -48,6 +48,9 @@ pub struct ChangeEvent {
     /// Optional KV-specific payload for WATCH subscribers. Boxed so non-KV
     /// table/graph/vector events do not carry 144 bytes of inline KV fields.
     pub kv: Option<Box<KvWatchEvent>>,
+    /// For a deletion: the tenant that the row belonged to, if its table has a
+    /// tenant column. The row itself can't be tested any more.
+    pub tenant: Option<Arc<str>>,
 }
 
 impl ChangeEvent {
@@ -192,6 +195,7 @@ struct StoredChangeEventAux {
     kv: Option<Box<KvWatchEvent>>,
     overflow_collection: Option<Arc<str>>,
     overflow_entity_kind: Option<Arc<str>>,
+    tenant: Option<Arc<str>>,
 }
 
 /// Compact ring-resident representation of a [`ChangeEvent`] (40 bytes inline,
@@ -277,6 +281,7 @@ impl StoredChangeEvent {
                 .and_then(|a| a.changed_columns.as_ref())
                 .map(|cols| cols.to_vec()),
             kv: aux.and_then(|a| a.kv.clone()),
+            tenant: aux.and_then(|a| a.tenant.clone()),
         }
     }
 }
@@ -288,6 +293,8 @@ struct CdcRingState {
     kv_payload_bytes: usize,
     intern_vec: Vec<Arc<str>>,
     intern_map: std::collections::HashMap<Arc<str>, u16>,
+    /// Collection and tenant of rows whose deletion comes next, by entity.
+    deleted_tenants: std::collections::HashMap<u64, (Arc<str>, Arc<str>)>,
 }
 
 impl CdcRingState {
@@ -297,7 +304,23 @@ impl CdcRingState {
             kv_payload_bytes: 0,
             intern_vec: Vec::new(),
             intern_map: std::collections::HashMap::new(),
+            deleted_tenants: std::collections::HashMap::new(),
         }
+    }
+
+    /// The tenant noted for this event, if it is a deletion.
+    #[inline]
+    fn take_tenant(
+        &mut self,
+        operation: ChangeOperation,
+        collection: &str,
+        entity_id: u64,
+    ) -> Option<Arc<str>> {
+        if operation != ChangeOperation::Delete || self.deleted_tenants.is_empty() {
+            return None;
+        }
+        let (noted, tenant) = self.deleted_tenants.remove(&entity_id)?;
+        (*noted == *collection).then_some(tenant)
     }
 
     #[inline]
@@ -401,6 +424,33 @@ impl CdcBuffer {
         self.max_size
     }
 
+    /// Keep the tenants of rows for the deletions that follow. An event has its
+    /// tenant from the start: a reader's cursor passes each event only once.
+    pub(crate) fn note_deleted_tenants(
+        &self,
+        collection: &str,
+        rows: Vec<(u64, Option<Arc<str>>)>,
+    ) {
+        if self.max_size == 0 || rows.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        // Notes of deletions that failed stay behind.
+        if state.deleted_tenants.len() >= self.max_size {
+            state.deleted_tenants.clear();
+        }
+        let collection: Arc<str> = Arc::from(collection);
+        for (id, tenant) in rows {
+            // A row without a tenant must not keep an older note.
+            match tenant {
+                Some(tenant) => state
+                    .deleted_tenants
+                    .insert(id, (Arc::clone(&collection), tenant)),
+                None => state.deleted_tenants.remove(&id),
+            };
+        }
+    }
+
     /// Emit a change event into the buffer. `changed_columns`
     /// defaults to `None` for backwards compatibility; call sites
     /// that have a damage vector available should use
@@ -450,7 +500,9 @@ impl CdcBuffer {
             Ok(id) => (id, None),
             Err(s) => (CDC_STR_OVERFLOW, Some(s)),
         };
+        let tenant = state.take_tenant(operation, collection, entity_id);
         let aux = if changed_columns.is_some()
+            || tenant.is_some()
             || overflow_collection.is_some()
             || overflow_entity_kind.is_some()
         {
@@ -459,6 +511,7 @@ impl CdcBuffer {
                 kv: None,
                 overflow_collection,
                 overflow_entity_kind,
+                tenant,
             }))
         } else {
             None
@@ -543,12 +596,14 @@ impl CdcBuffer {
         }
 
         for (idx, entity_id) in iter.enumerate().skip(skip) {
-            let aux = if has_overflow {
+            let tenant = state.take_tenant(operation, collection, entity_id);
+            let aux = if has_overflow || tenant.is_some() {
                 Some(Box::new(StoredChangeEventAux {
                     changed_columns: None,
                     kv: None,
                     overflow_collection: overflow_collection.clone(),
                     overflow_entity_kind: overflow_entity_kind.clone(),
+                    tenant,
                 }))
             } else {
                 None
@@ -650,6 +705,7 @@ impl CdcBuffer {
                 kv: Some(Box::new(kv)),
                 overflow_collection,
                 overflow_entity_kind,
+                tenant: None,
             })),
             kv_payload_bytes: incoming_bytes,
             collection_id,
@@ -957,6 +1013,51 @@ mod tests {
                 "ring buffer must stay strictly LSN-ordered under concurrent emitters"
             );
         }
+    }
+
+    #[test]
+    fn a_noted_tenant_goes_to_the_deletion_of_the_same_collection() {
+        let buf = CdcBuffer::new(4);
+        let acme: Arc<str> = Arc::from("acme");
+        let note = |collection: &str, id: u64, tenant: Option<&Arc<str>>| {
+            buf.note_deleted_tenants(collection, vec![(id, tenant.cloned())]);
+        };
+        let last_tenant = || {
+            let event = buf.poll(0, 10).pop().expect("event");
+            event.tenant.as_deref().map(str::to_string)
+        };
+
+        note("notes", 1, Some(&acme));
+        buf.emit(ChangeOperation::Update, "notes", 1, "entity");
+        assert_eq!(last_tenant(), None);
+        buf.emit(ChangeOperation::Delete, "notes", 1, "entity");
+        assert_eq!(last_tenant().as_deref(), Some("acme"));
+        // Used once.
+        buf.emit(ChangeOperation::Delete, "notes", 1, "entity");
+        assert_eq!(last_tenant(), None);
+
+        note("notes", 2, Some(&acme));
+        buf.emit(ChangeOperation::Delete, "others", 2, "entity");
+        assert_eq!(last_tenant(), None);
+
+        // The row lost its tenant before it was deleted.
+        note("notes", 3, Some(&acme));
+        note("notes", 3, None);
+        buf.emit_batch_same_collection(
+            ChangeOperation::Delete,
+            "notes",
+            "entity",
+            std::iter::once(3),
+        );
+        assert_eq!(last_tenant(), None);
+        note("notes", 4, Some(&acme));
+        buf.emit_batch_same_collection(
+            ChangeOperation::Delete,
+            "notes",
+            "entity",
+            std::iter::once(4),
+        );
+        assert_eq!(last_tenant().as_deref(), Some("acme"));
     }
 
     #[test]

@@ -752,6 +752,10 @@ pub(super) fn stats_snapshot(
             "last_checkpoint_duration_ms",
             Value::UnsignedInteger(checkpoint_stats.last_checkpoint_duration_ms),
         ));
+        // The rest counts rows and names fields, labels and metrics of all rows.
+        if crate::runtime::rls_injection::caller_reads_a_part(runtime, &collection.name) {
+            continue;
+        }
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
 
         match collection.model {

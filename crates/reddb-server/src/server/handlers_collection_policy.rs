@@ -33,9 +33,10 @@ impl RedDBServer {
     ///
     /// `action` is one of the action-catalog verbs (`select`, `insert`,
     /// `update`, `delete`) and `collection` is the resource name. The
-    /// resource kind is fixed to `"collection"` to match how the Red
-    /// UI probes via `/auth/can` and how `check_ddl_collection_privilege`
-    /// resolves resources in the runtime layer.
+    /// resource kind is `"collection"`, as in the probes of Red UI via
+    /// `/auth/can` and in `check_ddl_collection_privilege`. For reading and
+    /// changing data a right on `table:<name>` counts too, because `GRANT`
+    /// writes it under that name. A denial under either name wins.
     pub(crate) fn check_collection_http_policy(
         &self,
         headers: &BTreeMap<String, String>,
@@ -86,10 +87,20 @@ impl RedDBServer {
             principal_is_platform_scoped: principal.tenant.is_none(),
         };
 
-        if auth_store.check_policy_authz_with_role(&principal, action, &resource, &ctx, role)
-            && !crate::runtime::authz::privilege::denied_under_other_name(
-                auth_store, &principal, role, action, &resource,
+        let allowed = |resource: &ResourceRef| {
+            auth_store.check_policy_authz_with_role(&principal, action, resource, &ctx, role)
+        };
+        let denied_under_other_name = |resource: &ResourceRef| {
+            crate::runtime::authz::privilege::denied_under_other_name(
+                auth_store, &principal, role, action, resource,
             )
+        };
+        let mut table = resource.clone();
+        table.kind = "table".to_string();
+        let changes_or_reads_data = matches!(action, "select" | "insert" | "update" | "delete");
+        if (allowed(&resource) || (changes_or_reads_data && allowed(&table)))
+            && !denied_under_other_name(&resource)
+            && !denied_under_other_name(&table)
         {
             None
         } else {
@@ -208,6 +219,45 @@ mod b155_tests {
             assert_eq!(refusal.status, 403, "{kind}");
             assert!(check("insert", "b155_kv").is_none(), "{kind}");
             assert!(check("select", "b155_other").is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn b290_a_grant_counts_for_the_requests_on_a_collection() {
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        for (user, more) in [
+            ("granted", ""),
+            (
+                "denied",
+                r#",{"effect":"deny","actions":["insert"],"resources":["collection:b290"]}"#,
+            ),
+        ] {
+            let policy = format!(
+                r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["insert","drop"],"resources":["table:b290"]}}{more}]}}"#
+            );
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth.create_user(user, "pw", Role::Write).expect("user");
+            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+            let token = auth.authenticate(user, "pw").expect("login").token;
+            let headers =
+                BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
+            let check = |action, name| server.check_collection_http_policy(&headers, action, name);
+
+            assert_eq!(check("insert", "b290").is_none(), user == "granted");
+            assert!(check("insert", "b290_other").is_some(), "{user}");
+            assert!(check("delete", "b290").is_some(), "{user}");
+            // Dropping a collection still needs the right on the collection.
+            assert!(check("drop", "b290").is_some(), "{user}");
         }
     }
 }

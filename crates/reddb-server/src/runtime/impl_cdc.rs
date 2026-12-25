@@ -117,6 +117,146 @@ impl RedDBRuntime {
         (!record.is_without_row()).then(|| record.encode_compact())
     }
 
+    /// Keep the tenant of rows for the events of their deletion, so that
+    /// `/changes` can show it to the users of that tenant. Call it before the
+    /// rows leave the store; rows that only got a deletion mark can still be
+    /// read afterwards. Free for a table without a tenant column.
+    pub(crate) fn note_deleted_tenants(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        ids: &[EntityId],
+    ) {
+        if operation != crate::replication::cdc::ChangeOperation::Delete
+            || !super::rls_injection::rls_is_enabled(self, collection)
+        {
+            return;
+        }
+        let Some(column) = self.tenant_column(collection) else {
+            return;
+        };
+        let db = self.inner.db.snapshot();
+        let Some(manager) = db.store().get_collection(collection) else {
+            return;
+        };
+        // The feed keeps only the newest events.
+        let first = ids.len().saturating_sub(self.inner.cdc.max_size());
+        let mut last: Option<Arc<str>> = None;
+        let mut rows = Vec::new();
+        for id in &ids[first..] {
+            // Gone already: the note was made before.
+            let Some(entity) = manager.get(*id) else {
+                continue;
+            };
+            let mut tenant = super::query_exec::stored_text(&db, &entity, collection, &column);
+            // Most rows of one statement share a tenant: keep its text once.
+            if tenant.is_some() && tenant == last {
+                tenant.clone_from(&last);
+            } else {
+                last.clone_from(&tenant);
+            }
+            rows.push((id.raw(), tenant));
+        }
+        self.inner.cdc.note_deleted_tenants(collection, rows);
+    }
+
+    /// Drop the changes of rows that the caller can't read.
+    pub(crate) fn retain_readable_changes(
+        &self,
+        events: &mut Vec<crate::replication::cdc::ChangeEvent>,
+    ) -> RedDBResult<()> {
+        self.retain_listable(events, |event| Some(event.collection.as_str()));
+        let mut limited: Vec<&str> = events
+            .iter()
+            .map(|event| event.collection.as_str())
+            .collect();
+        limited.sort_unstable();
+        limited.dedup();
+        limited.retain(|collection| super::rls_injection::caller_reads_a_part(self, collection));
+        if limited.is_empty() {
+            return Ok(());
+        }
+        // One scope for all: a policy that fails hides the rows it protects.
+        let _policies = self.row_policy_scope();
+        for collection in limited {
+            super::rls_injection::admitted(
+                self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])
+                    .map(|_| ()),
+            );
+        }
+        let (snapshot, _retention) = self.native_read_snapshot()?;
+        let _snapshot = super::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
+        // One row often has several events.
+        let mut known = std::collections::HashMap::<(String, u64), bool>::new();
+        for event in std::mem::take(events) {
+            let readable = if !super::rls_injection::caller_reads_a_part(self, &event.collection) {
+                true
+            } else if let Some(kv) = &event.kv {
+                super::rls_injection::admitted(super::rls_injection::kv_watch_event_passes_rls(
+                    self, kv,
+                ))
+            } else if event.operation == crate::replication::cdc::ChangeOperation::Delete {
+                event.tenant.is_some()
+                    && event.tenant.as_deref()
+                        == super::execution_context::current_tenant().as_deref()
+                    && self.only_the_tenant_limits_reads(&event.collection)
+            } else {
+                let row = (event.collection.clone(), event.entity_id);
+                match known.get(&row) {
+                    Some(readable) => *readable,
+                    None => {
+                        let readable = self.changed_row_is_readable(&row.0, row.1, &snapshot)?;
+                        known.insert(row, readable);
+                        readable
+                    }
+                }
+            };
+            if readable {
+                events.push(event);
+            }
+        }
+        Ok(())
+    }
+
+    /// Test the stored row of an event with the policy. Without a walk through
+    /// the collection: a row that isn't found this way is left out.
+    fn changed_row_is_readable(
+        &self,
+        collection: &str,
+        id: u64,
+        snapshot: &super::impl_core::SnapshotContext,
+    ) -> RedDBResult<bool> {
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(collection) else {
+            return Ok(false);
+        };
+        let id = EntityId::new(id);
+        let visible = |entity: &UnifiedEntity| {
+            super::impl_core::entity_visible_with_context(Some(snapshot), entity)
+        };
+        let stored = manager.try_get(id, usize::MAX)?;
+        let row = stored.as_ref().map_or(id, UnifiedEntity::logical_id);
+        let mut entity = stored.filter(visible);
+        if entity.is_none() {
+            // An `UPDATE` stored the row under another number.
+            entity = manager
+                .try_hinted_live_row_version(row, usize::MAX)?
+                .filter(visible);
+        }
+        manager.restore_owned_row_schemas(entity.iter_mut());
+        match entity {
+            Some(entity) => Ok(super::rls_injection::admitted(
+                super::rls_injection::entity_passes_rls_action(
+                    self,
+                    collection,
+                    reddb_rql::ast::PolicyAction::Select,
+                    &entity,
+                ),
+            )),
+            None => Ok(false),
+        }
+    }
+
     /// Emit a CDC record without invalidating the result cache.
     ///
     /// Used by `MutationEngine::append_batch` which calls
@@ -129,6 +269,7 @@ impl RedDBRuntime {
         entity_id: u64,
         entity_kind: &str,
     ) -> RedDBResult<u64> {
+        self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
 
         // Append to logical WAL replication buffer (if primary mode)
@@ -191,6 +332,7 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         }
 
+        self.note_deleted_tenants(operation, collection, ids);
         // Reserve all CDC LSNs under one lock regardless of replication mode.
         let lsns = self.log_changes(
             operation,
@@ -283,6 +425,7 @@ impl RedDBRuntime {
         replaced_id: Option<EntityId>,
         old_key: Option<Vec<(String, String)>>,
     ) -> RedDBResult<u64> {
+        self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         // Perf: prior to this we called `invalidate_result_cache()`
         // which wipes EVERY cached query, across every table, under
@@ -785,5 +928,155 @@ impl RedDBRuntime {
 
     pub(crate) fn kv_watch_idle_timeout_ms(&self) -> u64 {
         self.config_u64("kv.watch.idle_timeout_ms", 60_000)
+    }
+}
+
+#[cfg(test)]
+mod hidden_rows_tests {
+    use super::super::execution_context::{clear_current_tenant, set_current_tenant};
+    use super::super::masking::tests::{as_user, setup_auth_runtime};
+    use super::*;
+    use crate::auth::Role;
+    use crate::replication::cdc::ChangeOperation;
+    use reddb_types::Value;
+
+    fn as_tenant<R>(tenant: &str, run: impl FnOnce() -> R) -> R {
+        as_user("writer", Role::Write, || {
+            set_current_tenant(tenant.to_string());
+            let result = run();
+            clear_current_tenant();
+            result
+        })
+    }
+
+    /// Two rows of `acme`, three of `globex`.
+    fn shared_table() -> RedDBRuntime {
+        let (runtime, _auth) = setup_auth_runtime();
+        for sql in [
+            "CREATE TABLE notes (org TEXT, n INT)",
+            "INSERT INTO notes (org, n) VALUES ('acme', 1), ('acme', 2)",
+            "INSERT INTO notes (org, n) VALUES ('globex', 1), ('globex', 2), ('globex', 3)",
+            "CREATE TABLE open_notes (n INT)",
+            "INSERT INTO open_notes (n) VALUES (1)",
+            "ALTER TABLE notes ENABLE TENANCY ON (org)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime
+    }
+
+    fn changes(runtime: &RedDBRuntime, operation: ChangeOperation) -> usize {
+        let mut events = runtime.cdc_poll(0, 1_000);
+        runtime
+            .retain_readable_changes(&mut events)
+            .expect("changes");
+        events
+            .iter()
+            .filter(|event| event.collection == "notes" && event.operation == operation)
+            .count()
+    }
+
+    fn cell(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
+        let answer = runtime.execute_query(sql).expect(sql);
+        answer.result.records[0]
+            .get(column)
+            .cloned()
+            .expect("column")
+    }
+
+    #[test]
+    fn changes_name_only_rows_that_the_caller_can_read() {
+        let runtime = shared_table();
+        let inserted = |runtime: &RedDBRuntime| changes(runtime, ChangeOperation::Insert);
+        assert_eq!(inserted(&runtime), 5);
+        assert_eq!(as_tenant("acme", || inserted(&runtime)), 2);
+        assert_eq!(as_tenant("globex", || inserted(&runtime)), 3);
+
+        // The new version of the row has another number.
+        let sql = "UPDATE notes SET n = 20 WHERE n = 2";
+        let answer = as_tenant("acme", || runtime.execute_query(sql)).expect(sql);
+        assert_eq!(answer.affected_rows, 1);
+        assert_eq!(as_tenant("acme", || inserted(&runtime)), 2);
+        assert_eq!(as_tenant("globex", || inserted(&runtime)), 3);
+    }
+
+    #[test]
+    fn a_deletion_is_listed_for_the_tenant_of_the_row() {
+        let runtime = shared_table();
+        let deleted = |runtime: &RedDBRuntime| changes(runtime, ChangeOperation::Delete);
+        // Without a tenant a statement changes no row of this table.
+        for (tenant, sql) in [
+            ("acme", "DELETE FROM notes WHERE n = 2"),
+            ("globex", "DELETE FROM notes WHERE n = 2"),
+            ("globex", "DELETE FROM notes WHERE n = 3"),
+        ] {
+            let answer = as_tenant(tenant, || runtime.execute_query(sql)).expect(sql);
+            assert_eq!(answer.affected_rows, 1, "{tenant}: {sql}");
+        }
+        assert_eq!(deleted(&runtime), 3);
+        assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
+        assert_eq!(as_tenant("globex", || deleted(&runtime)), 2);
+        assert_eq!(as_tenant("other", || deleted(&runtime)), 0);
+
+        // With another policy the tenant alone doesn't decide.
+        runtime
+            .execute_query("CREATE POLICY small ON notes FOR SELECT USING (n < 2)")
+            .expect("policy");
+        assert_eq!(as_tenant("acme", || deleted(&runtime)), 0);
+        assert_eq!(deleted(&runtime), 3);
+    }
+
+    #[test]
+    fn listings_and_plans_leave_out_counts_of_hidden_rows() {
+        let runtime = shared_table();
+        let rows = |table: &str| {
+            let sql = format!("SELECT row_count FROM red.tables WHERE name = '{table}'");
+            cell(&runtime, &sql, "row_count")
+        };
+        let estimate = |table: &str| {
+            let sql = format!("EXPLAIN SELECT * FROM {table}");
+            cell(&runtime, &sql, "estimated_rows")
+        };
+        let whole = rows("notes");
+        assert_ne!(whole, Value::Null);
+        assert_ne!(estimate("notes"), Value::Null);
+        as_tenant("acme", || {
+            assert_eq!(rows("notes"), Value::Null);
+            assert_ne!(rows("open_notes"), Value::Null);
+            assert_eq!(estimate("notes"), Value::Null);
+            assert_ne!(estimate("open_notes"), Value::Null);
+
+            let catalog = runtime.catalog_for_caller();
+            let count = |name: &str| {
+                catalog
+                    .collections
+                    .iter()
+                    .find(|item| item.name == name)
+                    .expect("listed")
+                    .entities
+            };
+            assert_eq!(count("notes"), crate::catalog::COUNT_LEFT_OUT);
+            assert_eq!(count("open_notes"), 1);
+            assert_eq!(
+                catalog.summary.total_entities,
+                crate::catalog::COUNT_LEFT_OUT
+            );
+        });
+        assert_eq!(rows("notes"), whole);
+    }
+
+    #[test]
+    fn totals_of_all_tenants_are_left_out_for_a_tenant() {
+        let runtime = shared_table();
+        let total = |runtime: &RedDBRuntime| runtime.stats_for_caller().store.total_entities;
+        let all = runtime.stats().store.total_entities;
+        assert!(all >= 6);
+        assert_eq!(total(&runtime), all);
+        assert_eq!(as_user("writer", Role::Write, || total(&runtime)), all);
+        let member = crate::auth::UserId::scoped("acme", "member");
+        super::super::execution_context::set_current_auth_principal(member, Role::Admin);
+        let seen = total(&runtime);
+        super::super::execution_context::clear_current_auth_identity();
+        assert_eq!(seen, crate::catalog::COUNT_LEFT_OUT);
     }
 }

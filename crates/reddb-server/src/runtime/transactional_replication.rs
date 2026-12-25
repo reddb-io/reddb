@@ -1129,12 +1129,11 @@ impl RedDBRuntime {
                 if outbox_xid == 0 {
                     outbox_xid = *xid;
                 }
-                let cdc_lsn = self.inner.cdc.emit(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    collection,
-                    id.raw(),
-                    "entity",
-                );
+                self.note_deleted_tenants(ChangeOperation::Delete, collection, &[*id]);
+                let cdc_lsn =
+                    self.inner
+                        .cdc
+                        .emit(ChangeOperation::Delete, collection, id.raw(), "entity");
                 if staged_deletes.contains(&(*xid, collection.clone(), id.raw())) {
                     continue;
                 }

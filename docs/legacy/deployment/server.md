@@ -164,7 +164,7 @@ WantedBy=timers.target
 
 Without `--operations`, `red tick` also makes a checkpoint. Do that only while no updates are running.
 
-Start it with `systemctl enable --now reddb-tick.timer`. With `--require-auth`, `/tick` needs
-a login: use `curl` with a token instead of `red tick`.
+Start it with `systemctl enable --now reddb-tick.timer`. With authentication on, `/tick` needs
+a login, also without `--require-auth`: use `curl` with a token instead of `red tick`.
 
 For Kubernetes, run the same command as a `CronJob` that targets the service DNS name.

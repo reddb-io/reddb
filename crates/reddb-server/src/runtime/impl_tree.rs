@@ -1559,6 +1559,8 @@ impl RedDBRuntime {
 
     fn delete_tree_row(&self, collection: &str, id: EntityId) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
+        let delete = crate::replication::cdc::ChangeOperation::Delete;
+        self.note_deleted_tenants(delete, collection, &[id]);
         let deleted = store
             .delete(collection, id)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;

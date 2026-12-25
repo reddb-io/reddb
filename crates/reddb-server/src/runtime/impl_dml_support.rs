@@ -380,7 +380,7 @@ pub(super) fn resolve_edge_endpoint(
 /// After a start, the label index misses the nodes that only the file has.
 /// The first edge that names a node by label reads them, once per graph: a
 /// label in memory doesn't tell that the file has no second node with it.
-fn complete_graph_labels(
+pub(super) fn complete_graph_labels(
     store: &crate::storage::unified::UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
     collection: &str,

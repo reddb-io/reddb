@@ -21,7 +21,7 @@ pub(crate) fn index_json(index: &crate::PhysicalIndexState) -> JsonValue {
     object.insert("enabled".to_string(), JsonValue::Bool(index.enabled));
     object.insert(
         "entries".to_string(),
-        JsonValue::Number(index.entries as f64),
+        crate::presentation::catalog_json::count_json(index.entries),
     );
     object.insert(
         "estimated_memory_bytes".to_string(),
