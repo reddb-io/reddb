@@ -235,6 +235,9 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     /// Insert a pre-encoded raw single-column key directly into the sharded
     /// overlay (`M-14` fast update path).
     fn overlay_insert_raw(&self, _key: &[u8], _entity_id: EntityId) {}
+    /// Let the overlay answer for a published row that is about to change.
+    fn overlay_adopt_raw(&self, _key: &[u8], _entity_id: EntityId) {}
+    fn overlay_adopt(&self, _entity_id: EntityId, _fields: &[(String, reddb_types::Value)]) {}
     /// Mark a superseded/rolled-back row removed in the sharded overlay (`M-14`).
     fn overlay_delete_raw(&self, _entity_id: EntityId) {}
     /// Insert a batch of pre-encoded raw keys into the sharded overlay (`M-14`).
@@ -1677,6 +1680,16 @@ impl ShardedHashIndex {
         }
     }
 
+    /// Call this before `old_id` gets the stamp of an update. A lookup cannot
+    /// trust a stamped row of the saved index: it would wait for the publication
+    /// lock and read the whole collection, for as long as the update waits for
+    /// the disk. From here on, the overlay answers for the row.
+    pub(crate) fn adopt_for_update(&self, key: &[u8], old_id: EntityId) {
+        if let Some(provider) = &self.paged {
+            provider.overlay_adopt_raw(key, old_id);
+        }
+    }
+
     /// Publish `new_id` under `key` before committing an MVCC update (`M-14`).
     /// Works identically on resident and paged sharded overlays.
     pub(crate) fn insert_for_update(
@@ -2071,6 +2084,19 @@ impl HashIndexManager {
     ) {
         for provider in self.paged_providers(Some(collection)) {
             provider.overlay_insert(entity_id, fields);
+        }
+    }
+
+    /// [`ShardedHashIndex::adopt_for_update`] for every paged HASH index whose
+    /// whole key is in `fields`.
+    pub(crate) fn paged_overlay_adopt(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, reddb_types::Value)],
+    ) {
+        for provider in self.paged_providers(Some(collection)) {
+            provider.overlay_adopt(entity_id, fields);
         }
     }
 
