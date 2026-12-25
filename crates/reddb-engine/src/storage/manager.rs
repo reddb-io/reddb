@@ -3572,11 +3572,36 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn checkpoint_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
         let backing = self.backing.try_read()?;
-        let mut rows = backing.as_ref().map_or(0, |base| base.removed.len());
+        let removed = backing.as_ref().map_or(0, |base| base.removed.len());
         drop(backing);
         if self.consolidation.try_read()?.is_some() {
             return None;
         }
+        Some(removed.saturating_add(self.resident_row_bound(before)?))
+    }
+
+    /// As [`Self::checkpoint_row_bound`], for a caller that must not take a
+    /// busy base for an unknown count. A checkpoint holds the base again and
+    /// again while writers run. Its removals are left out then.
+    #[doc(hidden)]
+    pub fn checkpoint_row_bound_beside_base(&self, before: &[(u64, u64)]) -> Option<usize> {
+        let removed = self
+            .backing
+            .try_read()
+            .and_then(|backing| backing.as_ref().map(|base| base.removed.len()))
+            .unwrap_or(0);
+        if self
+            .consolidation
+            .try_read()
+            .is_some_and(|consolidation| consolidation.is_some())
+        {
+            return None;
+        }
+        Some(removed.saturating_add(self.resident_row_bound(before)?))
+    }
+
+    fn resident_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
+        let mut rows = 0_usize;
         let previous: HashMap<_, _> = before.iter().copied().collect();
         let growing = self.growing.read();
         let sealed = self.sealed.read();
