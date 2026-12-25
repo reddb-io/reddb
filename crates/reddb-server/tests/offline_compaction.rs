@@ -3361,6 +3361,30 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     pager.sync().unwrap();
     drop(pager);
 
+    // v1.62.28 and older lost such pages in a kill (B-1000): blocks that were
+    // written, and none of the rows names them.
+    let pager = Pager::open(
+        &source,
+        PagerConfig {
+            disk_residency: true,
+            ..PagerConfig::default()
+        },
+    )
+    .expect("allocate lost blocks");
+    for _ in 0..3 {
+        let page = pager.allocate_page(PageType::ColumnBlock).unwrap();
+        pager.write_page(page.page_id(), page).unwrap();
+    }
+    pager.sync().unwrap();
+    drop(pager);
+    let recovered = directory.path().join("recovered-without-blocks");
+    let report = salvage_paged_indexes(&source, &recovered).expect("lost blocks are left out");
+    assert_eq!(report.lost_blocks, 3);
+    let saved = std::fs::read_to_string(recovered.join("salvage.json")).expect("loss report");
+    assert!(saved.contains("\"lost_blocks\":3"), "{saved}");
+    let checked = scrub_paged(&recovered.join("source.rdb")).expect("scrub");
+    assert_eq!(checked.unclassified_pages, 0);
+
     // An allocation with unknown ownership must not be silently discarded.
     let pager = Pager::open(
         &source,
