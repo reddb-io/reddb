@@ -9359,6 +9359,50 @@ mod aggregate_numeric_route_parity_tests {
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
+    /// The rule, as in PostgreSQL: a name in `GROUP BY` is a column of the table
+    /// first, and only then a name of the `SELECT` list. `HAVING` follows it
+    /// too. This covers aggregates. Another computed column with the name of a
+    /// real one still wins (B-984).
+    #[test]
+    fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
+        let runtime = runtime_with_table("INTEGER");
+        for (bucket, value) in [("red", -10), ("red", 10), ("blue", 20), ("green", 30)] {
+            insert(&runtime, bucket, Value::Integer(value));
+        }
+        for (having, expected) in [
+            ("", vec![("blue", 1), ("green", 1), ("red", 2)]),
+            (
+                "HAVING COUNT(*) > 0",
+                vec![("blue", 1), ("green", 1), ("red", 2)],
+            ),
+            (
+                "HAVING NOT (MIN(value) = 20)",
+                vec![("green", 1), ("red", 2)],
+            ),
+            ("HAVING MAX(value) < 30", vec![("blue", 1), ("red", 2)]),
+        ] {
+            let sql = format!(
+                "SELECT MIN(bucket) AS bucket, COUNT(*) AS n FROM samples GROUP BY bucket {having}"
+            );
+            let result = runtime.execute_query(&sql).expect(&sql).result;
+            assert_eq!(result.columns, ["bucket", "n"], "{sql}");
+            let mut rows: Vec<_> = result
+                .records
+                .iter()
+                .map(|row| {
+                    let value = |column| row.get(column).expect(column);
+                    (value("bucket").plain_text(), number(value("n")))
+                })
+                .collect();
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(bucket, n)| (bucket.to_string(), f64::from(n)))
+                .collect();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
     #[test]
     fn shared_shape_validation_retains_native_h3_admission() {
         let runtime = runtime_with_table("BIGINT");
