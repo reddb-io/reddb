@@ -228,7 +228,11 @@ impl Cluster {
     }
 
     fn owner(&self) -> (String, u64) {
-        let catalog = self.coords[0].catalog.read();
+        self.owner_known_to(0)
+    }
+
+    fn owner_known_to(&self, node: usize) -> (String, u64) {
+        let catalog = self.coords[node].catalog.read();
         let range = catalog
             .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
             .unwrap();
@@ -393,6 +397,35 @@ async fn a_new_owner_has_every_confirmed_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_owner_heard_again_has_every_confirmed_write() {
     assert_eq!(owner_replaced_after_a_write(true).await, 0);
+}
+
+/// The network holds the last heartbeats back until the leader has replaced
+/// the owner. When they arrive, the former owner must not write again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeats_that_were_held_back_give_no_lease() {
+    let cluster = Cluster::start().await;
+    cluster.insert(1).await.unwrap();
+    cluster.heartbeats.hold();
+    tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
+    cluster.sups[0].broadcast_heartbeat_once().await;
+    let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+    assert_eq!(changed, 1);
+    let before = cluster.owner_known_to(2);
+    cluster.heartbeats.release();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cluster.owner_known_to(2) == before && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cluster.owner_known_to(2), cluster.owner(), "none arrived");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!cluster.sups[2].has_valid_cluster_lease());
+
+    for _ in 0..2 {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(cluster.sups[2].has_valid_cluster_lease());
+    cluster.stop().await;
 }
 
 /// Eight clients that write to one node all the time.
