@@ -112,8 +112,8 @@ def case(disk, red, turn, kind, queues, inserts, waiting=1000):
     return result
 
 
-CASES = [("push", 1, 0), ("push", 8, 0), ("push", 48, 0), ("work", 1, 0), ("work", 8, 0), ("work", 48, 0),
-         ("work", 0, 8), ("work", 8, 8), ("push", 8, 8)]
+CASES = [("push", 1, 0), ("push", 8, 0), ("push", 48, 0), ("work", 1, 0)]
+
 found = {}
 for turn in range(int(sys.argv[2])):
     for which in CASES if turn % 2 == 0 else CASES[::-1]:

@@ -3,87 +3,38 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  build:
-    name: Build, ${{ matrix.name }}
+  speed:
+    name: Queue speed again, ${{ matrix.what }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: base, commit: 01cdab8728d3f8a0faa26ae32e18a66bb67d9a3e }
-          - { name: head, commit: 6277a1a6fd62eadf4da47af615e36815567c5aa8 }
+        what: [one, two]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - env:
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          git checkout -qf --detach ${{ matrix.commit }}
-          cargo build --locked --profile release-pgo -p reddb-io --bin red
-          mkdir "$RUNNER_TEMP/w"; cp target/release-pgo/red "$RUNNER_TEMP/w/red-${{ matrix.name }}"
-          sha256sum "$RUNNER_TEMP"/w/red-*; tar -C "$RUNNER_TEMP/w" -czf "$RUNNER_TEMP/w.tgz" .
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: b855-${{ matrix.name }}
-          path: ${{ runner.temp }}/w.tgz
-          retention-days: 30
-  check:
-    name: ${{ matrix.what }}
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        what: [kills, speed]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: b855-*
-          path: ${{ runner.temp }}/d
-      - run: |
-          mkdir "$RUNNER_TEMP/w"; cd "$RUNNER_TEMP/w"
+          mkdir "$RUNNER_TEMP/w" "$RUNNER_TEMP/d"; cd "$RUNNER_TEMP/w"
+          for n in base head; do gh run download 51785802696 -R "$GITHUB_REPOSITORY" -n b855-$n -D "$RUNNER_TEMP/d/$n"; done
           for a in $(find "$RUNNER_TEMP/d" -name w.tgz); do tar -xzf "$a"; done
           cp "$GITHUB_WORKSPACE"/.github/q*.py .; ls -l
           rustc --edition 2021 -O -o client "$GITHUB_WORKSPACE/.github/q855.rs"
           { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; df -T . /dev/shm; } | tee machine.txt
-      - name: ACK, NACK and keys, a single server
-        if: matrix.what == 'kills' && !cancelled()
-        run: cd "$RUNNER_TEMP/w"; python3 -u queue_acks.py ./red-head 150
-      - name: ACK, NACK and keys, a primary
-        if: matrix.what == 'kills' && !cancelled()
-        run: cd "$RUNNER_TEMP/w"; python3 -u queue_acks.py ./red-head 60 --role primary
-      - name: PUSH and POP, a single server
-        if: matrix.what == 'kills' && !cancelled()
-        run: cd "$RUNNER_TEMP/w"; python3 -u queue_kills.py ./red-head 150
-      - name: Does the check find the old program right too
-        if: matrix.what == 'kills' && !cancelled()
-        run: cd "$RUNNER_TEMP/w"; python3 -u queue_acks.py ./red-base 60
-      - name: Speed
-        if: matrix.what == 'speed'
-        run: |
+      - run: |
           cd "$RUNNER_TEMP/w"; set -o pipefail
-          for n in base head head base; do echo "PROGRAM $n"; python3 -u q855.py ./client 2 $n=./red-$n; done 2>&1 | tee result.txt
-          test "$(grep -c '^END' result.txt)" = 4
+          for n in base head head base base head head base base head head base base head head base; do echo "PROGRAM $n"; python3 -u q855.py ./client 1 $n=./red-$n; done 2>&1 | tee result.txt
+          test "$(grep -c '^END' result.txt)" = 16
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: result-b855-${{ matrix.what }}
+          name: result-b855-again-${{ matrix.what }}
           path: ${{ runner.temp }}/w/*.txt
           retention-days: 30
