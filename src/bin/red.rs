@@ -4884,7 +4884,12 @@ fn build_server_config(
 
     // Phase 6 logging: assemble the TelemetryConfig from --log-* flags,
     // falling back to a path-derived default when flags are absent.
-    let telemetry = build_telemetry_config(flags, path.as_deref());
+    let mut telemetry = build_telemetry_config(flags, path.as_deref());
+    // `red server` writes `pretty` unless something else is asked for. `red
+    // replica` has no log options and keeps the choice by terminal.
+    if forced_role != Some("replica") && !telemetry.format_explicit {
+        telemetry.format = reddb::telemetry::LogFormat::Pretty;
+    }
 
     // gRPC TLS knobs come exclusively via env (REDDB_GRPC_TLS_BIND /
     // REDDB_GRPC_TLS_CERT / REDDB_GRPC_TLS_KEY / REDDB_GRPC_TLS_CLIENT_CA,
@@ -7760,6 +7765,69 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         assert_eq!(limits.execution_workers_env, Some(12));
         assert_eq!(limits.handler_timeout_ms_env, Some(7_000));
         assert_eq!(limits.retry_after_secs_env, Some(9));
+    }
+
+    /// B-507: an option that isn't given must stay unset. A default in the
+    /// option's definition hid the variable and the stored setting.
+    #[test]
+    fn http_limits_that_are_not_given_leave_the_variables_in_charge() {
+        let _lock = env_lock().lock().unwrap();
+        let _guard = EnvGuard::set(&[
+            ("REDDB_HTTP_HANDLER_TIMEOUT_MS", "7000"),
+            ("REDDB_HTTP_RETRY_AFTER_SECS", "9"),
+        ]);
+        for command in ["server", "replica"] {
+            let limits = build_http_limits_cli_input(&parsed_flags(command, &[])).unwrap();
+            assert_eq!(limits.handler_timeout_ms_flag, None, "{command}");
+            assert_eq!(limits.handler_timeout_ms_env, Some(7_000), "{command}");
+            assert_eq!(limits.retry_after_secs_flag, None, "{command}");
+            assert_eq!(limits.retry_after_secs_env, Some(9), "{command}");
+        }
+    }
+
+    /// B-660: the same for the log options and the stored `logging.*`.
+    #[test]
+    fn log_options_that_are_not_given_leave_the_stored_settings_in_charge() {
+        use reddb::telemetry::LogFormat;
+        let _lock = env_lock().lock().unwrap();
+        let telemetry = |options: &[&str]| {
+            build_server_config(&parsed_flags("server", options), None)
+                .unwrap()
+                .telemetry
+                .unwrap()
+        };
+        let unset = telemetry(&[]);
+        assert!(!unset.level_explicit);
+        assert!(!unset.format_explicit);
+        assert!(!unset.rotation_keep_days_explicit);
+        // The documented defaults stay.
+        assert_eq!(unset.format, LogFormat::Pretty);
+        assert_eq!(unset.rotation_keep_days, 14);
+
+        let given = telemetry(&[
+            "--log-level=debug",
+            "--log-format=json",
+            "--log-keep-days=3",
+        ]);
+        assert!(given.level_explicit && given.format_explicit);
+        assert!(given.rotation_keep_days_explicit);
+        assert_eq!(given.level_filter, "debug");
+        assert_eq!(given.format, LogFormat::Json);
+        assert_eq!(given.rotation_keep_days, 3);
+    }
+
+    /// The options of `red <command> <options>`, read by the real parser.
+    fn parsed_flags(command: &str, options: &[&str]) -> HashMap<String, FlagValue> {
+        let args: Vec<String> = std::iter::once(&command)
+            .chain(options)
+            .map(|arg| arg.to_string())
+            .collect();
+        let tokens = cli::token::tokenize(&args);
+        let parser =
+            cli::schema::SchemaParser::new(cli::commands::flags_for_command(Some(command)));
+        let result = parser.parse(&tokens);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.flags
     }
 
     #[test]
