@@ -1,7 +1,8 @@
 """Compare two builds of `red`, in pairs, with pgbench."""
-import json, os, re, shutil, socket, statistics, subprocess, sys, tempfile, time, urllib.request
+import json, os, random, re, shutil, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
-BUILDS = {"main": sys.argv[1], "branch": sys.argv[2]}
+# "again" is `main` once more: it shows how far two equal builds are apart.
+BUILDS = {"main": sys.argv[1], "branch": sys.argv[2], "again": sys.argv[1]}
 PAIRS, ROWS = int(sys.argv[3]), 20000
 PGBENCH = sys.argv[4]
 SCRIPTS = {
@@ -9,8 +10,8 @@ SCRIPTS = {
     "update": f"\set id random(1, {ROWS})\n\set v random(1, 1000)\nUPDATE items SET n = :v WHERE id = :id;\n",
     "insert": "\set id random(1, 9000000000000)\nINSERT INTO fresh (id, n, name) VALUES (:id, 1, 'x');\n",
 }
-COUNT = {"select": 60000, "update": 40000, "insert": 40000}
-CELLS = [(k, m, c) for k in SCRIPTS for m in ("extended", "prepared") for c in (1, 4)]
+COUNT = {"select": 60000, "update": 80000, "insert": 40000}
+CELLS = [("update", "extended", 4), ("update", "prepared", 4)]
 
 
 def free():
@@ -72,17 +73,21 @@ scripts = {}
 for kind, text in SCRIPTS.items():
     scripts[kind] = f"{files}/{kind}.sql"
     open(scripts[kind], "w").write(text)
-found = {cell: {"main": [], "branch": []} for cell in CELLS}
+found = {cell: {name: [] for name in BUILDS} for cell in CELLS}
 for pair in range(PAIRS):
-    order = ["main", "branch"] if pair % 2 == 0 else ["branch", "main"]
+    names = list(BUILDS)
+    order = names[pair % 3:] + names[:pair % 3]
+    order = order if pair % 2 == 0 else order[::-1]
     for name in order:
         for cell, tps in run(BUILDS[name], scripts).items():
             found[cell][name].append(tps)
     print("pair", pair + 1, "done", flush=True)
-print("statement mode clients | main | branch | branch/main median | each pair")
-for cell, both in found.items():
-    ratios = [b / a for a, b in zip(both["main"], both["branch"])]
-    print(
-        *cell, "|", round(statistics.median(both["main"])), "|", round(statistics.median(both["branch"])), "|",
-        f"{statistics.median(ratios):.3f}", "|", " ".join(f"{r:.3f}" for r in ratios),
-    )
+print("statement mode clients build | median tps | median ratio to main | 95% interval of that median | each round")
+for cell, builds in found.items():
+    for name in ("branch", "again"):
+        ratios = [b / a for a, b in zip(builds["main"], builds[name])]
+        draws = sorted(statistics.median(random.choices(ratios, k=len(ratios))) for _ in range(10000))
+        print(
+            *cell, name, "|", round(statistics.median(builds["main"])), round(statistics.median(builds[name])), "|",
+            f"{statistics.median(ratios):.3f} | {draws[250]:.3f} to {draws[9750]:.3f} |", " ".join(f"{r:.3f}" for r in ratios),
+        )
