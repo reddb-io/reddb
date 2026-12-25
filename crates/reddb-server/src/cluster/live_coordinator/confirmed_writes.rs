@@ -77,6 +77,8 @@ struct Cluster {
     heartbeats: Link,
     /// Writes of the owner to the leader's mirror.
     writes: Link,
+    /// Writes of the owner to the mirror on `n2`.
+    other_writes: Link,
     _dir: tempfile::TempDir,
 }
 
@@ -102,6 +104,7 @@ impl Cluster {
         let urls: Vec<_> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let heartbeats = Link::to(addrs[2].clone()).await;
         let writes = Link::to(addrs[0].clone()).await;
+        let other_writes = Link::to(addrs[1].clone()).await;
 
         let mut cluster = Self {
             runtimes: Vec::new(),
@@ -110,6 +113,7 @@ impl Cluster {
             servers: Vec::new(),
             heartbeats,
             writes,
+            other_writes,
             _dir: dir,
         };
         for (i, listener) in listeners.into_iter().enumerate() {
@@ -128,6 +132,7 @@ impl Cluster {
             }
             if i == 2 {
                 members[0] = cluster.writes.url.clone();
+                members[1] = cluster.other_writes.url.clone();
             }
             let times = Times::from_env();
             let mut sup_cfg = SupervisorConfig::from_failover_profile(
@@ -252,6 +257,24 @@ impl Cluster {
         (node_id_from_identity(range.owner()), range.epoch().value())
     }
 
+    /// The owner is gone, and the leader has not heard of it for long enough.
+    async fn lose_owner(&self) {
+        self.sups[2].stop();
+        self.servers[2].abort();
+        let silence = Duration::from_millis(Times::from_env().failover_ms);
+        while self.sups[0].recently_seen_peers(silence).contains("n3") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The leader asks the copies and decides, as in its own loop.
+    async fn ask_and_decide(&self) -> usize {
+        for _ in 0..2 {
+            self.sups[0].broadcast_heartbeat_once().await;
+        }
+        self.coords[0].failover_unreachable_member("n3").await
+    }
+
     /// Wait until the three nodes hold the same rows and stay that way.
     async fn settle(&self) -> bool {
         self.settle_nodes(&[0, 1, 2]).await
@@ -292,6 +315,7 @@ impl Cluster {
     async fn stop(self) {
         self.heartbeats.release();
         self.writes.release();
+        self.other_writes.release();
         for sup in &self.sups {
             sup.stop();
         }
@@ -471,19 +495,19 @@ async fn a_copy_that_reports_late_keeps_its_confirmed_writes() {
             }
         }
         assert!(confirmed.len() > 20, "the owner had no lease any more");
-        cluster.sups[2].stop();
-        cluster.servers[2].abort();
-
-        while cluster.sups[0].recently_seen_peers(silence).contains("n3") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        cluster.lose_owner().await;
         assert!(cluster.sups[0].recently_seen_peers(silence).contains("n2"));
-        let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+        // What the leader knows is from before the owner's last writes.
+        let mut changed = cluster.coords[0].failover_unreachable_member("n3").await;
+        if changed == 0 {
+            changed = cluster.ask_and_decide().await;
+        }
         let (owner, epoch) = cluster.owner();
         let node = NODES.iter().position(|name| *name == owner).unwrap();
         let missing = cluster.missing(&confirmed);
         println!(
-            "ROUND {round} late_report changed={changed} owner={owner} epoch={epoch}              confirmed={} missing={missing:?}",
+            "ROUND {round} late_report changed={changed} owner={owner} epoch={epoch} \
+             confirmed={} missing={missing:?}",
             confirmed.len(),
         );
         assert_eq!((changed, epoch), (1, 2), "nobody took over");
@@ -492,6 +516,166 @@ async fn a_copy_that_reports_late_keeps_its_confirmed_writes() {
     }
     println!("SUM late_report: {lost} rounds lost confirmed rows");
     assert_eq!(lost, 0);
+}
+
+/// Only `n2` has the owner's last writes, and it can't tell its position. The
+/// other copy must not become the owner, and nobody else is needed when `n2`
+/// answers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_waits_for_a_copy_that_may_have_more() {
+    let cluster = Cluster::start_quiet().await;
+    let mut confirmed = BTreeSet::new();
+    for id in 1..=20 {
+        cluster.insert(id).await.unwrap();
+        confirmed.insert(id);
+    }
+    assert!(cluster.settle().await, "the first rows did not arrive");
+    cluster.writes.hold();
+    for id in 21..=25 {
+        cluster.insert(id).await.unwrap();
+        confirmed.insert(id);
+    }
+    // As after a restart of `n2`, before an owner has checked its copy.
+    let end = PRODUCTION_HASH_SLOT_COUNT;
+    let n2 = &cluster.coords[1];
+    n2.snapshot_installs.begin(None, TABLE, 1, end).unwrap();
+    cluster.lose_owner().await;
+    assert_eq!(cluster.ask_and_decide().await, 0, "without an answer");
+
+    // Its position on the disk is newer, but it still can't become the owner.
+    let copy = n2.range_mirror_state(TABLE, 1);
+    copy.state.lock().resume_epoch = Some(1);
+    let position = n2.unchecked_copies_proto().pop().unwrap();
+    assert_eq!((position.row_epoch, position.applied_lsn), (Some(1), 25));
+    assert_eq!(cluster.ask_and_decide().await, 0, "with a newer copy");
+
+    copy.state.lock().resume_epoch = None;
+    n2.finish_snapshot_install(None, TABLE, 1, end).unwrap();
+    assert_eq!(cluster.ask_and_decide().await, 1);
+    assert_eq!(cluster.owner(), ("n2".into(), 2));
+    assert!(cluster.missing(&confirmed)[1].is_empty());
+    cluster.stop().await;
+}
+
+/// The copies store a write when the owner's lease is over. The leader may
+/// have asked them before, so the client must not hear that it is safe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_is_stored_after_the_lease_is_not_confirmed() {
+    let cluster = Cluster::start_quiet().await;
+    cluster.insert(1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(Times::from_env().lease_ms * 2 / 3)).await;
+    cluster.writes.hold();
+    cluster.other_writes.hold();
+    let coord = Arc::clone(&cluster.coords[2]);
+    let write = tokio::task::spawn_blocking(move || insert(&coord, 2));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(cluster.sups[2].has_valid_cluster_lease());
+    while cluster.sups[2].has_valid_cluster_lease() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cluster.writes.release();
+    cluster.other_writes.release();
+    let answer = write.await.unwrap();
+    println!("ROUND 1 stored_late answer={answer:?}");
+    assert!(answer.is_err());
+    cluster.stop().await;
+}
+
+/// A takeover that is in the leader's log may still happen. The former owner
+/// gets no lease before that is clear, although it answers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_gets_no_lease_while_its_takeover_is_open() {
+    let cluster = Cluster::start_quiet().await;
+    let leader = &cluster.sups[0];
+    let ranges = vec![WireRangeOwnership {
+        collection: TABLE.into(),
+        range_id: 1,
+        slot_start: 0,
+        slot_end: PRODUCTION_HASH_SLOT_COUNT,
+        owner_id: "n2".into(),
+        hot_mirror_replicas: vec!["n1".into()],
+        replication_factor: 3,
+        ownership_epoch: 2,
+        catalog_version: 2,
+        shard_key_mode: "hash".into(),
+    }];
+    let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges }).unwrap();
+    let kind = DurableControlPlaneKind::OwnershipTransition;
+    leader
+        .control_log()
+        .append(leader.current_term(), kind, payload)
+        .unwrap();
+    let limit = Duration::from_millis(Times::from_env().lease_ms * 2);
+    let started = Instant::now();
+    while cluster.sups[2].has_valid_cluster_lease() {
+        assert!(started.elapsed() < limit, "it still gets leases");
+        leader.broadcast_heartbeat_once().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(cluster.owner_known_to(2), ("n3".into(), 1));
+
+    let mut seen = None;
+    for _ in 0..2 {
+        leader.finish_open_decision(&mut seen).await;
+    }
+    for _ in 0..3 {
+        leader.broadcast_heartbeat_once().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(cluster.owner_known_to(2), ("n2".into(), 2));
+    assert!(cluster.sups[2].has_valid_cluster_lease());
+    cluster.stop().await;
+}
+
+#[test]
+fn enough_copies_answer_to_find_every_confirmed_row() {
+    // Copies in the configuration, copies besides the owner, answers.
+    for (replication_factor, copies, needed) in [
+        (1, 0, 1),
+        (2, 1, 1),
+        (3, 2, 2),
+        (3, 1, 1),
+        (4, 3, 2),
+        (5, 4, 3),
+        (5, 3, 2),
+    ] {
+        assert_eq!(answers_for_takeover(replication_factor, copies), needed);
+        // Any `needed` copies share one with any that confirmed a row.
+        assert!(needed + replication_factor / 2 > copies);
+    }
+}
+
+#[test]
+fn the_newest_copy_is_the_one_with_the_newest_rows() {
+    let copy = |name: &str, row_epoch: Option<u64>, lsn, unchecked| {
+        let position = CopyPosition {
+            row_epoch,
+            lsn,
+            unchecked,
+        };
+        (node_identity_for_id(name), position)
+    };
+    let chosen = |answers: &[(NodeIdentity, CopyPosition)]| {
+        newest_copies(answers, 2).map(|(ids, _)| {
+            let names = ids.iter().map(node_id_from_identity);
+            names.collect::<Vec<_>>().join(" ")
+        })
+    };
+    // `a` owned the range before and has rows that nobody confirmed.
+    let former = copy("a", Some(1), 30, false);
+    let current = copy("b", Some(2), 28, false);
+    assert_eq!(chosen(&[former.clone(), current.clone()]).unwrap(), "b");
+    assert_eq!(chosen(std::slice::from_ref(&current)), None, "one answer");
+    let equal = copy("c", Some(2), 28, false);
+    assert_eq!(chosen(&[current.clone(), equal]).unwrap(), "b c");
+    // After its restart a copy only says how far it is.
+    let behind = copy("c", Some(2), 27, true);
+    assert_eq!(chosen(&[current.clone(), behind]).unwrap(), "b");
+    let ahead = copy("c", Some(2), 29, true);
+    assert_eq!(chosen(&[current.clone(), ahead]), None);
+    // An older node says no epoch.
+    let older = copy("c", None, 29, false);
+    assert_eq!(chosen(&[current, older]).unwrap(), "c");
 }
 
 /// Eight clients that write to one node all the time.
