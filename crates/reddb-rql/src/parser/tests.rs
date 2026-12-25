@@ -1408,6 +1408,14 @@ fn test_parse_table_join_variants_and_from_subquery() {
     assert_eq!(join.join_type, JoinType::FullOuter);
     assert!(join.filter.is_some());
 
+    // B-626: a query that begins with FROM refused parameters here.
+    let query = parse("FROM ANY LIMIT $1 OFFSET $2").unwrap();
+    let QueryExpr::Table(table) = query else {
+        panic!("Expected TableQuery");
+    };
+    assert_eq!((table.limit, table.limit_param), (None, Some(0)));
+    assert_eq!((table.offset, table.offset_param), (None, Some(1)));
+
     let query = parse("FROM users u CROSS JOIN regions r LIMIT 5 OFFSET 2").unwrap();
     let QueryExpr::Join(join) = query else {
         panic!("Expected JoinQuery");

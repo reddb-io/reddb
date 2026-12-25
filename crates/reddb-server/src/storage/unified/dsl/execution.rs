@@ -424,13 +424,14 @@ pub fn execute_text_query(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
 ) -> Result<QueryResult, ExecutionError> {
-    execute_text_query_filtered(query, store, None, |_| true)
+    execute_text_query_filtered(query, store, None, None, |_| true)
 }
 
 pub(crate) fn execute_text_query_filtered(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
     snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+    stored: Option<&crate::runtime::StoredRows>,
     mut allowed: impl FnMut(&UnifiedEntity) -> bool,
 ) -> Result<QueryResult, ExecutionError> {
     let start = Instant::now();
@@ -449,13 +450,18 @@ pub(crate) fn execute_text_query_filtered(
             RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;
 
-                // Evaluate policy outside segment locks and before scoring/limiting.
-                if !allowed(&entity) {
-                    return true;
-                }
+                let text = {
+                    let row = stored.map(|stored| stored.read(&entity));
+                    let row = row.as_deref().unwrap_or(&entity);
 
-                // Extract searchable text from entity
-                let text = extract_searchable_text(&entity);
+                    // Evaluate policy outside segment locks and before scoring/limiting.
+                    if !allowed(row) {
+                        return true;
+                    }
+
+                    // Extract searchable text from entity
+                    extract_searchable_text(row)
+                };
                 let text_lower = text.to_lowercase();
 
                 // Calculate match score
