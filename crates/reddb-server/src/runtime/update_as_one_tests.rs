@@ -1,0 +1,331 @@
+//! An `UPDATE` of many rows is one change (B-1102): others see all of it or
+//! nothing, and an `UPDATE` that is refused leaves nothing.
+use super::index_store::MutationTestPhase;
+use super::mvcc::set_current_connection_id;
+use super::RedDBRuntime;
+use crate::replication::ReplicationConfig;
+use crate::RedDBOptions;
+use reddb_types::Value;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::time::Duration;
+
+const BLOCK: i64 = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE as i64;
+/// More rows than three of the blocks in which they are stored.
+const MANY: i64 = 3 * BLOCK + 5;
+const INDEX: &str = "CREATE INDEX by_v ON t (v)";
+const ADD_ONE: &str = "UPDATE t SET v = v + 1";
+
+fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
+    set_current_connection_id(client);
+    runtime
+        .execute_query(sql)
+        .map(|answer| answer.affected_rows)
+        .map_err(|error| error.to_string())
+}
+
+/// The only column of the answer, sorted.
+fn numbers(runtime: &RedDBRuntime, client: u64, sql: &str, column: &str) -> Vec<i64> {
+    set_current_connection_id(client);
+    let answer = runtime.execute_query(sql).expect(sql);
+    let number = |value: Option<&Value>| match value {
+        Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+        Some(Value::UnsignedInteger(n)) => *n as i64,
+        Some(Value::Float(n)) => *n as i64,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let rows = answer.result.records.iter();
+    let mut all: Vec<i64> = rows.map(|row| number(row.get(column))).collect();
+    all.sort_unstable();
+    all
+}
+
+fn table(options: RedDBOptions, rows: i64, more: &[&str]) -> Arc<RedDBRuntime> {
+    let runtime = Arc::new(RedDBRuntime::with_options(options).expect("runtime"));
+    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, other INTEGER)";
+    for sql in [create].iter().chain(more) {
+        on(&runtime, 1, sql).expect(sql);
+    }
+    for first in (0..rows).step_by(500) {
+        let values: Vec<String> = (first..rows.min(first + 500))
+            .map(|id| format!("({id}, 0, {id})"))
+            .collect();
+        let sql = format!("INSERT INTO t (id, v, other) VALUES {}", values.join(", "));
+        on(&runtime, 1, &sql).expect("rows");
+    }
+    runtime
+}
+
+fn in_memory() -> RedDBOptions {
+    RedDBOptions::in_memory().with_memory_budget(512 * 1024 * 1024)
+}
+
+/// The numbers of the writers whose versions are the newest ones of `name`.
+fn writers(runtime: &RedDBRuntime, name: &str) -> BTreeSet<u64> {
+    let rows = runtime.db().store().get_collection(name).expect(name);
+    let newest = rows.query_all(|row| row.xmax == 0);
+    newest.iter().map(|row| row.xmin).collect()
+}
+
+#[test]
+fn all_rows_of_an_update_carry_one_number() {
+    for more in [&[][..], &[INDEX][..]] {
+        for rows in [2, 100, BLOCK, BLOCK + 1, MANY] {
+            let case = format!("{rows} rows, {more:?}");
+            let runtime = table(in_memory(), rows, more);
+            let before = writers(&runtime, "t");
+            assert_eq!(on(&runtime, 1, ADD_ONE), Ok(rows as u64), "{case}");
+            let after = writers(&runtime, "t");
+            assert_eq!(after.len(), 1, "{case}: {} numbers", after.len());
+            assert!(before.is_disjoint(&after), "{case}");
+            for (value, expected) in [(1, rows), (0, 0)] {
+                let sql = format!("SELECT id FROM t WHERE v = {value}");
+                let found = numbers(&runtime, 2, &sql, "id").len();
+                assert_eq!(found as i64, expected, "{case}: {sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn all_documents_of_an_update_carry_one_number() {
+    let runtime = RedDBRuntime::with_options(in_memory()).expect("runtime");
+    on(&runtime, 1, "CREATE DOCUMENT d").expect("documents");
+    for first in (0..MANY).step_by(500) {
+        let values: Vec<String> = (first..MANY.min(first + 500))
+            .map(|n| format!(r#"({{"n": {n}, "v": 0}})"#))
+            .collect();
+        let sql = format!("INSERT INTO d DOCUMENT VALUES {}", values.join(", "));
+        on(&runtime, 1, &sql).expect("documents");
+    }
+    let changed = on(&runtime, 1, "UPDATE d DOCUMENTS SET v = 1");
+    assert_eq!(changed, Ok(MANY as u64));
+    assert_eq!(writers(&runtime, "d").len(), 1);
+}
+
+#[test]
+fn a_reader_finds_an_update_whole_or_not_at_all() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("one.rdb");
+    let on_disk = RedDBOptions::persistent(path).with_auto_checkpoint(0);
+    for (rows, updates, options) in [
+        (2, 3000, in_memory()),
+        (MANY, 25, in_memory()),
+        (MANY, 25, on_disk),
+    ] {
+        let runtime = table(options, rows, &[INDEX]);
+        let done = Arc::new(AtomicBool::new(false));
+        let sum_of = |runtime: &RedDBRuntime| {
+            let sql = "SELECT SUM(v) AS s FROM t";
+            numbers(runtime, 2, sql, "s")[0]
+        };
+        let reader = {
+            let (runtime, done) = (Arc::clone(&runtime), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let (mut answers, mut parts) = (0, Vec::new());
+                while !done.load(Ordering::Acquire) {
+                    let sum = sum_of(&runtime);
+                    answers += 1;
+                    if sum % rows != 0 {
+                        parts.push(sum);
+                    }
+                }
+                (answers, parts)
+            })
+        };
+        for _ in 0..updates {
+            assert_eq!(on(&runtime, 1, ADD_ONE), Ok(rows as u64));
+        }
+        done.store(true, Ordering::Release);
+        let (answers, parts) = reader.join().expect("reader");
+        let part = parts.len();
+        println!("RESULT {rows} rows: {answers} answers, {part} in part");
+        assert!(answers > 5, "{answers} answers prove nothing");
+        assert!(parts.is_empty(), "{rows} rows: {:?}", &parts[..part.min(5)]);
+        assert_eq!(sum_of(&runtime), rows * updates);
+    }
+}
+
+/// Another client changes the last row when the `UPDATE` has prepared it.
+fn refused_in_its_last_block(is_primary: bool, events: bool) {
+    let case = format!("primary: {is_primary}, events: {events}");
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("refused.rdb");
+    let options = || {
+        let options = RedDBOptions::persistent(&path).with_auto_checkpoint(0);
+        if is_primary {
+            options.with_replication(ReplicationConfig::primary())
+        } else {
+            options
+        }
+    };
+    let mut more = vec![INDEX];
+    more.extend(events.then_some("ALTER TABLE t ENABLE EVENTS (UPDATE) TO changes"));
+    let runtime = table(options(), MANY, &more);
+    on(&runtime, 3, "BEGIN").expect("begin");
+    let (ask, asked) = mpsc::channel();
+    let (answer, answered) = mpsc::channel::<()>();
+    let other = {
+        let runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            asked.recv_timeout(Duration::from_secs(60)).expect("asked");
+            let last = *numbers(&runtime, 3, "SELECT rid FROM t", "rid")
+                .last()
+                .expect("rows");
+            let sql = format!("UPDATE t SET v = 7 WHERE rid = {last}");
+            assert_eq!(on(&runtime, 3, &sql), Ok(1));
+            answer.send(()).expect("the test waits");
+        })
+    };
+    let prepared = AtomicUsize::new(0);
+    let answered = Mutex::new(answered);
+    let hook = move |name: &str, phase| {
+        if name == "t"
+            && phase == MutationTestPhase::DmlPostImageCandidate
+            && prepared.fetch_add(1, Ordering::Relaxed) + 1 == MANY as usize
+        {
+            ask.send(()).expect("the other client waits");
+            let answered = answered.lock().expect("one user");
+            let limit = Duration::from_secs(60);
+            answered.recv_timeout(limit).expect("changed");
+        }
+    };
+    let indexes = runtime.index_store_ref();
+    indexes.set_mutation_test_hook(Some(Arc::new(hook)));
+    let refused = on(&runtime, 1, ADD_ONE).expect_err("a conflict");
+    assert!(refused.contains("conflict"), "{case}: {refused}");
+    other.join().expect("other client");
+    indexes.set_mutation_test_hook(None);
+    on(&runtime, 3, "ROLLBACK").expect("rollback");
+    let check = |runtime: &RedDBRuntime, value: i64, step: &str| {
+        for condition in [format!("v = {value}"), format!("v + 0 = {value}")] {
+            let sql = format!("SELECT id FROM t WHERE {condition}");
+            let found = numbers(runtime, 2, &sql, "id").len();
+            assert_eq!(found as i64, MANY, "{case}, {step}: {condition}");
+        }
+        let all = numbers(runtime, 2, "SELECT COUNT(*) AS n FROM t", "n");
+        assert_eq!(all, [MANY], "{case}, {step}");
+    };
+    check(&runtime, 0, "after the refusal");
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(options()).expect("start again");
+    check(&runtime, 0, "after a start");
+    assert_eq!(on(&runtime, 1, ADD_ONE), Ok(MANY as u64), "{case}");
+    check(&runtime, 1, "after the next one");
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(options()).expect("start again");
+    check(&runtime, 1, "after a second start");
+}
+
+#[test]
+fn an_update_refused_in_its_last_block_leaves_nothing() {
+    refused_in_its_last_block(false, false);
+}
+
+#[test]
+fn an_update_refused_in_its_last_block_leaves_nothing_with_events() {
+    refused_in_its_last_block(false, true);
+}
+
+#[test]
+fn an_update_refused_in_its_last_block_leaves_nothing_on_a_primary() {
+    refused_in_its_last_block(true, false);
+}
+
+#[test]
+fn an_update_refused_in_its_last_block_leaves_nothing_on_a_primary_with_events() {
+    refused_in_its_last_block(true, true);
+}
+
+/// `other` is unique by an index, `id` by its key.
+#[test]
+fn a_unique_column_holds_over_all_blocks() {
+    const UNIQUE: &str = "CREATE UNIQUE INDEX one_other ON t (other)";
+    let start: Vec<i64> = (0..MANY).collect();
+    let moved: Vec<i64> = start.iter().map(|n| n + 1).collect();
+    for (column, more) in [("other", &[UNIQUE][..]), ("id", &[][..])] {
+        let runtime = table(in_memory(), MANY, more);
+        let set = |value: &str| {
+            let sql = format!("UPDATE t SET {column} = {value}");
+            on(&runtime, 1, &sql)
+        };
+        let all = || {
+            let sql = format!("SELECT {column} FROM t");
+            numbers(&runtime, 2, &sql, column)
+        };
+        // Onto values that no row has, and back.
+        for value in ["+ 1000000", "- 1000000"] {
+            let changed = set(&format!("{column} {value}"));
+            assert_eq!(changed, Ok(MANY as u64), "{column} {value}");
+        }
+        assert_eq!(all(), start, "{column}");
+        // Every row onto the value of the next one.
+        let by_one = set(&format!("{column} + 1"));
+        println!("RESULT {column}: each onto the next: {by_one:?}");
+        let expected = if by_one.is_ok() { &moved } else { &start };
+        assert_eq!(&all(), expected, "{column}: {by_one:?}");
+        // One value in the first block and in the last.
+        let (low, high) = (all()[0], all()[MANY as usize - 1]);
+        let twice = set(&format!(
+            "CASE WHEN {column} = {high} THEN {low} ELSE {column} END"
+        ));
+        println!("RESULT {column}: twice the same: {twice:?}");
+        assert!(twice.is_err(), "{column}: two equal values");
+        assert_eq!(&all(), expected, "{column}: refused, and changed");
+    }
+}
+
+#[test]
+fn updates_of_the_same_rows_are_all_kept() {
+    const TURNS: i64 = 8;
+    let runtime = table(in_memory(), MANY, &[INDEX]);
+    let start = Arc::new(Barrier::new(3));
+    let clients: Vec<_> = [11, 12, 13]
+        .into_iter()
+        .map(|client| {
+            let (runtime, start) = (Arc::clone(&runtime), Arc::clone(&start));
+            std::thread::spawn(move || {
+                let mut refused = 0;
+                start.wait();
+                for _ in 0..TURNS {
+                    while let Err(error) = on(&runtime, client, ADD_ONE) {
+                        refused += 1;
+                        let goes_on = error.contains("conflict") && refused < 1000;
+                        assert!(goes_on, "{error}");
+                    }
+                }
+                refused
+            })
+        })
+        .collect();
+    let clients = clients.into_iter().map(|client| client.join());
+    let refused: Vec<i32> = clients.map(|client| client.expect("client")).collect();
+    println!("RESULT three clients, the same rows: refused {refused:?}");
+    let sql = format!("SELECT id FROM t WHERE v = {}", 3 * TURNS);
+    assert_eq!(numbers(&runtime, 2, &sql, "id").len() as i64, MANY);
+    let all = numbers(&runtime, 2, "SELECT COUNT(*) AS n FROM t", "n");
+    assert_eq!(all, [MANY]);
+}
+
+/// A transaction that began before keeps the old values, also in an index.
+#[test]
+fn an_older_snapshot_keeps_the_old_values() {
+    let runtime = table(in_memory(), MANY, &[INDEX]);
+    on(&runtime, 5, "BEGIN").expect("begin");
+    let count = |client: u64, value: i64| {
+        let sql = format!("SELECT id FROM t WHERE v = {value}");
+        numbers(&runtime, client, &sql, "id").len() as i64
+    };
+    assert_eq!(count(5, 0), MANY);
+    for value in 1..=3 {
+        assert_eq!(on(&runtime, 1, ADD_ONE), Ok(MANY as u64));
+        runtime.try_reclaim_history_tick();
+        let old = (count(5, 0), count(5, value));
+        assert_eq!(old, (MANY, 0), "turn {value}");
+        let new = (count(2, 0), count(2, value));
+        assert_eq!(new, (0, MANY), "turn {value}");
+    }
+    on(&runtime, 5, "COMMIT").expect("commit");
+    assert_eq!((count(5, 0), count(5, 3)), (0, MANY));
+}

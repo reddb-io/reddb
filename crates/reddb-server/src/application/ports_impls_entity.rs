@@ -613,6 +613,7 @@ impl RedDBRuntime {
         mut entity: crate::storage::UnifiedEntity,
         payload: JsonValue,
         operations: Vec<PatchEntityOperation>,
+        statement: &crate::application::entity::StatementUpdate,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
         let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
@@ -1300,13 +1301,8 @@ impl RedDBRuntime {
         } else {
             self.write_xid(&collection)
         };
-        let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = (patch_versions && current_xid.is_none())
+            .then(|| statement.number_for(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid = if patch_versions {
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
         } else {
@@ -1352,6 +1348,7 @@ impl RedDBRuntime {
         row_contract_plan: Option<&RowUpdateContractPlan>,
         row_modified_columns_template: &[String],
         row_touches_unique_columns: bool,
+        statement: &crate::application::entity::StatementUpdate,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
         let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
@@ -1550,13 +1547,9 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        let autocommit_update = current_xid.is_none().then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = current_xid
+            .is_none()
+            .then(|| statement.number_for(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid =
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid));
         if let Some(xid) = versioned_update_xid {
@@ -2003,8 +1996,13 @@ impl RedDBRuntime {
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         send_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
-        let applied =
-            self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
+        let applied = self.apply_loaded_patch_entity_core(
+            collection,
+            entity,
+            payload,
+            operations,
+            &Default::default(),
+        )?;
         if !crate::runtime::rls_injection::changed_entity_passes_rls(
             self,
             &applied.collection,

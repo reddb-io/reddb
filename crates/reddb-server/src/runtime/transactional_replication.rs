@@ -379,6 +379,11 @@ pub(crate) struct StatementRecords<'a> {
 }
 
 impl StatementRecords<'_> {
+    /// The rows and records of the statement are logged up to this position.
+    pub(super) fn logged(&mut self, last_lsn: u64) {
+        self.last_lsn = self.last_lsn.max(last_lsn);
+    }
+
     /// The end of a statement that updated only this one entity. Returns the
     /// position of the change in the change log.
     pub(crate) fn announce_update(
