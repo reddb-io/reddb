@@ -49,6 +49,11 @@ fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
         (READ_HIDDEN, int(&[99]), false),
         ("UPDATE t SET n = n + 1 WHERE id = 1", vec![], true),
         ("UPDATE t SET n = n + 1 WHERE id = 99", vec![], false),
+        ("UPDATE t SET n = 5 WHERE id = 1", vec![], true),
+        ("UPDATE t SET n = 5 WHERE id = 99", vec![], false),
+        ("UPDATE t SET hidden = 7 WHERE id = 1", vec![], true),
+        ("UPDATE t SET n = 6, hidden = 8 WHERE id = 1", vec![], true),
+        ("UPDATE t SET n = 'no number' WHERE id = 1", vec![], false),
         (INSERT, int(&[1, 1, 1]), true),
         (
             "INSERT INTO t (id, n, hidden) VALUES (1, 1, 1)",
@@ -170,9 +175,25 @@ impl Pair {
         }
     }
 
+    /// Two primaries, each with a file of its own in `directory`.
+    fn primaries(directory: &std::path::Path) -> Self {
+        let number = std::cell::Cell::new(0);
+        Self::new(|| {
+            number.set(number.get() + 1);
+            let path = directory.join(format!("{}.rdb", number.get()));
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
+            )
+            .expect("primary")
+        })
+    }
+
     fn with_users(mode: PolicyEnforcementMode) -> Self {
-        let pair = Self::in_memory();
-        for runtime in &pair.0 {
+        Self::in_memory().add_users(mode)
+    }
+
+    fn add_users(self, mode: PolicyEnforcementMode) -> Self {
+        for runtime in &self.0 {
             let store = Arc::new(AuthStore::new(AuthConfig {
                 enabled: true,
                 require_auth: true,
@@ -193,7 +214,7 @@ impl Pair {
             }
             runtime.set_auth_store(store);
         }
-        pair
+        self
     }
 }
 
@@ -447,15 +468,21 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
     let one = [Value::Integer(1)];
     let row = "SELECT id, n, hidden FROM t WHERE id = 1";
     for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
-        for saved in [false, true] {
-            let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
+        for (primary, saved) in [(false, false), (false, true), (true, false), (true, true)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let pair = if primary {
+                Pair::primaries(directory.path())
+            } else {
+                Pair::in_memory()
+            };
+            let pair = pair.add_users(PolicyEnforcementMode::LegacyRbac);
             if saved {
                 for runtime in &pair.0 {
                     runtime.checkpoint().expect("checkpoint");
                 }
             }
             set_current_connection_id(1);
-            let what = format!("{level}, saved {saved}");
+            let what = format!("{level}, primary {primary}, saved {saved}");
             let old = pair.run(None, row, &[]).expect("row");
 
             // An older reader keeps the version that it has read.
@@ -529,16 +556,8 @@ fn a_locked_row_makes_the_short_way_wait() {
 /// The replicas get the same record, and readers of changes the same event.
 #[test]
 fn a_primary_records_the_same_change() {
-    let dirs = tempfile::tempdir().expect("directory");
-    let number = std::cell::Cell::new(0);
-    let pair = Pair::new(|| {
-        number.set(number.get() + 1);
-        let path = dirs.path().join(format!("{}.rdb", number.get()));
-        RedDBRuntime::with_options(
-            RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
-        )
-        .expect("primary")
-    });
+    let directory = tempfile::tempdir().expect("directory");
+    let pair = Pair::primaries(directory.path());
     for runtime in &pair.0 {
         runtime.checkpoint().expect("checkpoint");
     }
@@ -569,11 +588,64 @@ fn a_primary_records_the_same_change() {
         (records, events)
     };
     let (before, _) = changes(&pair.0[0]);
-    // Only the full executor logs the new version and its record together.
     for _ in 0..3 {
-        assert!(!pair.takes_short_way(ANN, ADD, &[Value::Integer(1)]));
+        assert!(pair.takes_short_way(ANN, ADD, &[Value::Integer(1)]));
     }
     let [short, long] = [&pair.0[0], &pair.0[1]].map(changes);
     assert_eq!(short, long);
     assert_eq!(short.0.len(), before.len() + 3, "one record per change");
+}
+
+/// Another writer replaces the row after the short way has read it. The short
+/// way then leaves everything as it is, and the full executor decides.
+#[test]
+fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
+    for (primary, saved) in [(false, false), (false, true), (true, false)] {
+        let what = format!("primary {primary}, saved {saved}");
+        let directory = tempfile::tempdir().expect("directory");
+        let mut options = RedDBOptions::persistent(directory.path().join("replaced.rdb"));
+        if primary {
+            options = options.with_replication(ReplicationConfig::primary());
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+            "INSERT INTO t (id, n) VALUES (1, 10)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let manager = runtime.db().store().get_collection("t").expect("table");
+        let id = manager.query_all(|_| true)[0].id;
+        if saved {
+            runtime.checkpoint().expect("checkpoint");
+            assert!(manager.get_with(id, |_| ()).is_none(), "the row is on disk");
+        }
+        let mark = move |manager: &crate::storage::SegmentManager, xid| {
+            let mut row = manager.try_get(id, usize::MAX).expect("read").expect("row");
+            row.set_xmax(xid);
+            manager.update(row).expect("mark");
+        };
+        let other = runtime.snapshot_manager().begin_in("t");
+        let writer = manager.clone();
+        super::FAST_UPDATE_READ.set(Some(Box::new(move || mark(&writer, other))));
+        let update = || runtime.try_fast_param_update(ADD, &[Value::Integer(1)]);
+        let before = runtime.primary_logical_head_lsn();
+        assert!(update().is_none(), "{what}: the short way overwrote it");
+        let versions = manager.query_all(|_| true);
+        assert_eq!(versions.len(), 1, "{what}");
+        assert_eq!(versions[0].xmax, other, "{what}: the other mark stays");
+        assert_eq!(runtime.primary_logical_head_lsn(), before, "{what}");
+
+        // The other writer gives up.
+        mark(&manager, 0);
+        runtime.snapshot_manager().rollback(other);
+        let answer = update().expect("the short way").expect("update");
+        assert_eq!(answer.affected_rows, 1, "{what}");
+        let rows = runtime.execute_query("SELECT n FROM t").expect("rows");
+        assert_eq!(rows.result.records.len(), 1, "{what}");
+        let n = rows.result.records[0].get("n").cloned();
+        assert_eq!(n, Some(Value::Integer(11)), "{what}");
+        let records = runtime.primary_logical_head_lsn() - before;
+        assert_eq!(records, u64::from(primary), "{what}");
+    }
 }
