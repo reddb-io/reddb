@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  defs:
-    name: Definitions
+  marks:
+    name: Marks on the group
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7bc73e564a4c72f9e0be98b6febedf01f724a717
+          ref: dffc033f7528ef13ca645d77a3b843b6ce408d9a
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,14 +37,20 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: New tests
+      - name: Marks in the file format
         if: always()
-        run: echo cD0iY3JhdGVzL3JlZGRiLXNlcnZlci9zcmMvcnVudGltZS9kZWZpbml0aW9uc19vcmRlcl90ZXN0cy5ycyIKcz1vcGVuKHAsZW5jb2Rpbmc9InV0ZjgiKS5yZWFkKCkKYT1zLmluZGV4KCcgICAgJlsiRFJPUCBUUkVFIG9sZCBJTiB7dH0iXSwnKTsgYj1zLmluZGV4KCcgICAgJlsiSU5TRVJUIElOVE8ge25ld30gRE9DVU1FTlQnKQpzPXNbOmFdK3NbYjpdOyBhc3NlcnQgIlsmWyZzdHJdOyA5XSIgaW4gcwpvcGVuKHAsInciLGVuY29kaW5nPSJ1dGY4Iikud3JpdGUocy5yZXBsYWNlKCJbJlsmc3RyXTsgOV0iLCJbJlsmc3RyXTsgN10iKSkK | base64 -d | python3 -; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(definitions_order)'
-      - name: Trees and transactions
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file
+      - name: Power cuts
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(definitions_order) | test(impl_tree) | test(transaction) | test(metadata) | test(contract) | test(hypertable) | test(replication)'
-  old:
-    name: Definitions, without the repair
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | test(power_cut) | test(wal_) | test(torn)'
+      - name: The three grouped tests
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
+      - name: All grouped tests of transactions and kills
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions --test grouped_chaos_drill_persistence
+  marks2:
+    name: Marks on 4276
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -52,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7bc73e564a4c72f9e0be98b6febedf01f724a717
+          ref: 1ff719cee964583139d5d2d50d8528d8c52b3e45
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -70,11 +76,17 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: The new tests fail
+      - name: Marks in the file format
         if: always()
-        run: echo cD0iY3JhdGVzL3JlZGRiLXNlcnZlci9zcmMvcnVudGltZS9kZWZpbml0aW9uc19vcmRlcl90ZXN0cy5ycyIKcz1vcGVuKHAsZW5jb2Rpbmc9InV0ZjgiKS5yZWFkKCkKYT1zLmluZGV4KCcgICAgJlsiRFJPUCBUUkVFIG9sZCBJTiB7dH0iXSwnKTsgYj1zLmluZGV4KCcgICAgJlsiSU5TRVJUIElOVE8ge25ld30gRE9DVU1FTlQnKQpzPXNbOmFdK3NbYjpdOyBhc3NlcnQgIlsmWyZzdHJdOyA5XSIgaW4gcwpvcGVuKHAsInciLGVuY29kaW5nPSJ1dGY4Iikud3JpdGUocy5yZXBsYWNlKCJbJlsmc3RyXTsgOV0iLCJbJlsmc3RyXTsgN10iKSkK | base64 -d | python3 -; git fetch -q --depth 1 origin 8a525fdde73ff6c66cb44600ef6038a9c710195b; git checkout -q 8a525fdde73ff6c66cb44600ef6038a9c710195b -- crates/reddb-server/src/storage/unified/store/commit.rs crates/reddb-server/src/storage/unified/devx/reddb/impl_metadata.rs crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs; if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(definitions_order)'; then exit 1; fi
-  clippy:
-    name: Definitions, Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file
+      - name: Power cuts
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | test(power_cut) | test(wal_) | test(torn)'
+      - name: The three grouped tests
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
+  marksclippy:
+    name: Marks, Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -82,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7bc73e564a4c72f9e0be98b6febedf01f724a717
+          ref: dffc033f7528ef13ca645d77a3b843b6ce408d9a
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
@@ -101,8 +113,8 @@ jobs:
       - name: Clippy
         if: always()
         run: cargo clippy --locked --all -- -D warnings
-  all:
-    name: Definitions, all server tests
+  b886:
+    name: New rows on the group, all server tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -110,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7bc73e564a4c72f9e0be98b6febedf01f724a717
+          ref: 82634d530774632e32f59455b8fd6bef29b0169a
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -130,4 +142,32 @@ jobs:
       - run: rm -rf target/nextest
       - name: Tests
         if: always()
-        run: echo cD0iY3JhdGVzL3JlZGRiLXNlcnZlci9zcmMvcnVudGltZS9kZWZpbml0aW9uc19vcmRlcl90ZXN0cy5ycyIKcz1vcGVuKHAsZW5jb2Rpbmc9InV0ZjgiKS5yZWFkKCkKYT1zLmluZGV4KCcgICAgJlsiRFJPUCBUUkVFIG9sZCBJTiB7dH0iXSwnKTsgYj1zLmluZGV4KCcgICAgJlsiSU5TRVJUIElOVE8ge25ld30gRE9DVU1FTlQnKQpzPXNbOmFdK3NbYjpdOyBhc3NlcnQgIlsmWyZzdHJdOyA5XSIgaW4gcwpvcGVuKHAsInciLGVuY29kaW5nPSJ1dGY4Iikud3JpdGUocy5yZXBsYWNlKCJbJlsmc3RyXTsgOV0iLCJbJlsmc3RyXTsgN10iKSkK | base64 -d | python3 -; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
+  b886clippy:
+    name: New rows on the group, Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 82634d530774632e32f59455b8fd6bef29b0169a
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all -- -D warnings
