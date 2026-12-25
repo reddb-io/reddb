@@ -80,7 +80,11 @@ impl RedDBRuntime {
                 "HAVING EXISTS requires an ordinary outer table",
             ));
         }
-        let groups = prepare_aggregate_group_bindings(&table).map_err(query_error)?;
+        let db = self.inner.db.snapshot();
+        let groups = prepare_aggregate_group_bindings(&table, &|name| {
+            super::where_subquery::table_has_column(&db, &table, name)
+        })
+        .map_err(query_error)?;
         let outer = Relation::new(self, &table)?;
         let outer_query = written_table(&table.table, table.alias.as_deref());
         let mut outer_columns = BTreeSet::new();

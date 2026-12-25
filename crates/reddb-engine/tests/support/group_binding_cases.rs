@@ -31,6 +31,9 @@ impl AggregateShapeHost for ShapeHost {
             Ok(())
         }
     }
+    fn is_column(&self, _: &str) -> bool {
+        false
+    }
     fn query_error(&self, message: String) -> String {
         self.calls.borrow_mut().push("query_error");
         message
@@ -51,7 +54,8 @@ fn column(name: &str) -> Expr {
 
 pub(super) fn alias_resolution() {
     let aliased = query("SELECT category AS tenant, COUNT(*) AS n FROM orders GROUP BY TENANT");
-    let bindings = prepare_aggregate_group_bindings(&aliased).expect("case-insensitive alias");
+    let bindings =
+        prepare_aggregate_group_bindings(&aliased, &|_| false).expect("case-insensitive alias");
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].expression, column("category"));
     assert_eq!(bindings[0].key.as_deref(), Some("category"));
@@ -60,8 +64,8 @@ pub(super) fn alias_resolution() {
         .expect("aliased group shape");
     let qualified =
         query("SELECT category AS tenant, COUNT(*) AS n FROM orders AS o GROUP BY o.tenant");
-    let binding =
-        prepare_aggregate_group_bindings(&qualified).expect("qualified field stays a field");
+    let binding = prepare_aggregate_group_bindings(&qualified, &|_| false)
+        .expect("qualified field stays a field");
     assert!(
         matches!(&binding[0].expression, Expr::Column { field: FieldRef::TableColumn { table, column }, .. } if table == "o" && column == "tenant")
     );
@@ -72,14 +76,16 @@ pub(super) fn alias_resolution() {
     let mut legacy = aliased.clone();
     legacy.group_by_exprs.clear();
     legacy.group_by = vec!["TENANT".into()];
-    let binding = prepare_aggregate_group_bindings(&legacy).expect("legacy GROUP BY authority");
+    let binding =
+        prepare_aggregate_group_bindings(&legacy, &|_| false).expect("legacy GROUP BY authority");
     assert_eq!(binding[0].key.as_deref(), Some("category"));
     legacy.group_by_exprs = vec![column("category")];
     legacy.group_by = vec!["ignored".into()];
     assert_eq!(
-        prepare_aggregate_group_bindings(&legacy).expect("canonical group authority")[0]
-            .key
-            .as_deref(),
+        prepare_aggregate_group_bindings(&legacy, &|_| false).expect("canonical group authority")
+            [0]
+        .key
+        .as_deref(),
         Some("category")
     );
 }
@@ -92,7 +98,8 @@ pub(super) fn expression_labels() {
         let query = query(sql);
         validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &query)
             .expect("function grouping");
-        let plan = prepare_aggregate_runtime_plan(&query).expect("prepared function binding");
+        let plan =
+            prepare_aggregate_runtime_plan(&query, &|_| false).expect("prepared function binding");
         assert_eq!(plan.group_bindings[0].key.as_deref(), Some("ABS(quantity)"));
         assert_eq!(plan.group_bindings[0].output_label, "magnitude");
     }
@@ -100,7 +107,7 @@ pub(super) fn expression_labels() {
         query("SELECT o.meta.tenant AS tenant, COUNT(*) AS n FROM orders AS o GROUP BY tenant");
     validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &json)
         .expect("JSON alias shape");
-    let binding = prepare_aggregate_group_bindings(&json).expect("JSON alias binding");
+    let binding = prepare_aggregate_group_bindings(&json, &|_| false).expect("JSON alias binding");
     assert_eq!(binding[0].output_label, "tenant");
     assert_eq!(
         binding[0].key,
@@ -122,7 +129,8 @@ pub(super) fn expression_labels() {
     legacy.group_by = vec!["TIME_BUCKET(1h,timestamp_ns)".into()];
     validate_aggregate_projection_shape_with_host(&ShapeHost::default(), &legacy)
         .expect("legacy TIME_BUCKET matching");
-    let binding = prepare_aggregate_group_bindings(&legacy).expect("legacy time binding");
+    let binding =
+        prepare_aggregate_group_bindings(&legacy, &|_| false).expect("legacy time binding");
     assert_eq!(
         binding[0].key.as_deref(),
         Some("TIME_BUCKET(1h,timestamp_ns)")
@@ -192,8 +200,8 @@ pub(super) fn depth_limits() {
         unreachable!()
     };
     *expr = nested;
-    assert!(prepare_aggregate_group_bindings(&query).is_err());
-    assert!(prepare_aggregate_runtime_plan(&query).is_err());
+    assert!(prepare_aggregate_group_bindings(&query, &|_| false).is_err());
+    assert!(prepare_aggregate_runtime_plan(&query, &|_| false).is_err());
     let host = ShapeHost::default();
     assert!(validate_aggregate_projection_shape_with_host(&host, &query).is_err());
     assert_eq!(
@@ -205,7 +213,7 @@ pub(super) fn depth_limits() {
 
 pub(super) fn result_metadata() {
     let query = query("SELECT SUM(quantity) AS amount, category AS tenant, region AS zone FROM orders GROUP BY tenant, zone");
-    let runtime = prepare_aggregate_runtime_plan(&query).expect("multi-group metadata");
+    let runtime = prepare_aggregate_runtime_plan(&query, &|_| false).expect("multi-group metadata");
     let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("slot plan");
     let (_, state) = state(
         &runtime.aggregate_projections,

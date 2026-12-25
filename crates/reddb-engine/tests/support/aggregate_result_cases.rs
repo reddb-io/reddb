@@ -94,7 +94,8 @@ fn run_query(
     inputs: &[(&str, &[i64])],
     sensitive: Option<&UnifiedRecord>,
 ) -> Result<UnifiedResult, String> {
-    let runtime = prepare_aggregate_runtime_plan(query).expect("fixture aggregate planning");
+    let runtime =
+        prepare_aggregate_runtime_plan(query, &|_| false).expect("fixture aggregate planning");
     let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("fixture slots");
     let projections = effective_table_projections(query);
     let groups = make_groups(&runtime.aggregate_projections, inputs);
@@ -135,7 +136,8 @@ fn group_ref(group: &Group) -> AggregateGroupRef<'_> {
 pub(super) fn partitioned_groups_use_global_order_and_pagination() {
     let host = ResultHost::default();
     let query = query("SELECT tenant, SUM(quantity) AS total FROM orders GROUP BY tenant HAVING MAX(quantity) > 2 ORDER BY total DESC LIMIT 1 OFFSET 1");
-    let runtime = prepare_aggregate_runtime_plan(&query).expect("fixture aggregate planning");
+    let runtime =
+        prepare_aggregate_runtime_plan(&query, &|_| false).expect("fixture aggregate planning");
     let slots = CompiledAggPlan::compile(&runtime.aggregate_projections).expect("fixture slots");
     let projections = effective_table_projections(&query);
     let groups = make_groups(

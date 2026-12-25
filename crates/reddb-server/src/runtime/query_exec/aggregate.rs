@@ -16,7 +16,7 @@ pub(crate) mod table_scan;
 
 use reddb_engine::query::planning::aggregation::{
     prepare_aggregate_runtime_plan, validate_aggregate_projection_shape_with_host,
-    AggregateGroupBinding, AggregateShapeHost,
+    AggregateGroupBinding, AggregateRuntimePlan, AggregateShapeHost,
 };
 use reddb_engine::query::runtime::aggregate_results::{
     finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext, AggregateResults,
@@ -42,6 +42,7 @@ use crate::runtime::join_filter::{
     ExistsEvaluator,
 };
 use crate::runtime::record_search::runtime_table_record_from_entity_ref_with_schema;
+use crate::runtime::where_subquery::table_has_column;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Filter, OrderByClause, Projection};
@@ -55,8 +56,11 @@ use reddb_types::Value;
 use super::TableQuery;
 use crate::runtime::index_store::IndexStore;
 
-struct NativeAggregateShapeHost;
-impl AggregateShapeHost for NativeAggregateShapeHost {
+struct NativeAggregateShapeHost<'a> {
+    db: &'a RedDB,
+    query: &'a TableQuery,
+}
+impl AggregateShapeHost for NativeAggregateShapeHost<'_> {
     type Error = RedDBError;
     fn validate_projection(&self, projection: &Projection) -> RedDBResult<()> {
         validate_h3_projection_resolutions(projection)
@@ -67,6 +71,16 @@ impl AggregateShapeHost for NativeAggregateShapeHost {
     fn query_error(&self, message: String) -> RedDBError {
         RedDBError::Query(message)
     }
+    fn is_column(&self, name: &str) -> bool {
+        table_has_column(self.db, self.query, name)
+    }
+}
+
+/// The groups and aggregates of `query`, after its `SELECT` list is checked.
+fn plan_aggregates(db: &RedDB, query: &TableQuery) -> RedDBResult<AggregateRuntimePlan> {
+    validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost { db, query }, query)?;
+    prepare_aggregate_runtime_plan(query, &|name| table_has_column(db, query, name))
+        .map_err(|message| RedDBError::Query(message.into()))
 }
 
 pub(super) struct NativeAggregateHost;
@@ -452,9 +466,7 @@ pub(super) fn aggregate_materialized_records(
         finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext,
     };
 
-    validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
-    let runtime_plan = prepare_aggregate_runtime_plan(query)
-        .map_err(|message| RedDBError::Query(message.into()))?;
+    let runtime_plan = plan_aggregates(db, query)?;
     let projections = effective_table_projections(query);
     let slots = CompiledAggPlan::compile(&runtime_plan.aggregate_projections)
         .ok_or_else(|| RedDBError::Query("aggregate projection exceeds nesting limit".into()))?;
@@ -579,7 +591,7 @@ fn aggregate_rows(
     indexed: Option<IndexedAggregateRows<'_>>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<Option<UnifiedResult>> {
-    validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
+    let runtime_plan = plan_aggregates(db, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
     let contract = db.collection_contract(&query.table);
     let declared_table = contract
@@ -701,8 +713,6 @@ fn aggregate_rows(
 
     let effective_projections = effective_table_projections(query);
     let effective_filter = super::bound_table_filter(db, query);
-    let runtime_plan = prepare_aggregate_runtime_plan(query)
-        .map_err(|message| RedDBError::Query(message.into()))?;
     let all_aggregate_projections = &runtime_plan.aggregate_projections;
     let effective_group_by = &runtime_plan.group_bindings;
 
@@ -9359,10 +9369,7 @@ mod aggregate_numeric_route_parity_tests {
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
-    /// The rule, as in PostgreSQL: a name in `GROUP BY` is a column of the table
-    /// first, and only then a name of the `SELECT` list. `HAVING` follows it
-    /// too. This covers aggregates. Another computed column with the name of a
-    /// real one still wins (B-984).
+    /// More cases are in `tests/names_in_group_by.rs`.
     #[test]
     fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
         let runtime = runtime_with_table("INTEGER");

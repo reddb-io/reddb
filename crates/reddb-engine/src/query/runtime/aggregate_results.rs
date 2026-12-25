@@ -141,7 +141,7 @@ fn append_group_records<'a, H: AggregateResultHost>(
                 if !columns.contains(label) {
                     columns.push(label.clone());
                 }
-                record.set(binding.key.as_deref().unwrap_or(label), value.clone());
+                record.set(&binding.record_name, value.clone());
                 record.set(label, value);
             }
         }
@@ -202,6 +202,9 @@ fn finish_group_records<H: AggregateResultHost>(
         sensitivity_source,
     } = context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
+    if let Some(selected) = &runtime_plan.columns {
+        columns.clone_from(selected);
+    }
 
     // If no input rows matched, return a single aggregate row.
     let empty_state = SlottedAggState::new(agg_plan);

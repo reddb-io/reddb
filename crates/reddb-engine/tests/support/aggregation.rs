@@ -444,8 +444,8 @@ pub fn verify_recovered(
     use reddb_rql::sql_lowering::effective_table_projections;
     use std::collections::HashMap;
     let query = super::record_filters::table_query("SELECT o.meta.tenant AS tenant, COUNT(*) AS n, SUM(total) AS amount, AVG(total) AS mean, MEDIAN(total) AS middle FROM orders AS o WHERE quantity > 0 GROUP BY tenant HAVING MAX(total) >= 15 ORDER BY MAX(quantity) DESC, tenant ASC LIMIT 1 OFFSET 1");
-    let runtime =
-        prepare_aggregate_runtime_plan(&query).expect("recovered native aggregate planning");
+    let runtime = prepare_aggregate_runtime_plan(&query, &|_| false)
+        .expect("recovered native aggregate planning");
     let all_visible_projections = effective_table_projections(&query);
     let visible_projections: Vec<_> = all_visible_projections
         .clone()

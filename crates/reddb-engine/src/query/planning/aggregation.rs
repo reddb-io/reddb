@@ -1,5 +1,6 @@
 //! Canonical native aggregate reference planning over an admitted query AST.
 //! This plans output references; it does not admit reads or execute expressions.
+use crate::query::parameters::visit_expr;
 use crate::query::runtime::aggregation::{
     aggregate_argument_key, aggregate_output_name, base_function_name,
     computed_aggregate_projection, has_aggregate_projections, is_aggregate_function,
@@ -12,7 +13,8 @@ use reddb_rql::ast::{
 use reddb_rql::projection_literal::{literal_text, typed_literal};
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
-    function_args_to_projections, postgres_text_argument, projection_to_expr, sum_distinct_input,
+    expr_to_filter, filter_to_expr, function_args_to_projections, postgres_text_argument,
+    projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
 
@@ -22,6 +24,9 @@ pub struct AggregateRuntimePlan {
     pub aggregate_projections: Vec<Projection>,
     pub hidden_aggregates: Vec<Projection>,
     pub computed_outputs: Vec<(String, Expr)>,
+    /// The columns in the order of the `SELECT` list, if a computed output
+    /// reads only grouped columns.
+    pub columns: Option<Vec<String>>,
     pub having: Option<Filter>,
     pub order_by: Vec<OrderByClause>,
 }
@@ -35,9 +40,35 @@ struct HiddenAggregateRegistry {
     outputs_by_signature: std::collections::HashMap<String, String>,
     /// Names of the grouped expressions in the result, such as `UPPER(name)`.
     group_outputs: std::collections::HashSet<String>,
+    /// The grouped columns, while names mean columns and not outputs.
+    group_columns: Vec<GroupedColumn>,
+    /// The computed outputs, for `HAVING`, which runs before them.
+    computed: Vec<(String, Expr)>,
 }
 
 impl HiddenAggregateRegistry {
+    fn grouped_column(&self, field: &FieldRef) -> Option<&GroupedColumn> {
+        self.group_columns.iter().find(|group| group.is(field))
+    }
+
+    fn computed_output(&self, field: &FieldRef) -> Option<&Expr> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        self.computed
+            .iter()
+            .find(|(label, _)| table.is_empty() && label.eq_ignore_ascii_case(column))
+            .map(|(_, expression)| expression)
+    }
+
+    /// What `HAVING` reads instead of `field`, if that is not the field itself.
+    fn in_having(&self, field: &FieldRef) -> Option<Expr> {
+        if let Some(group) = self.grouped_column(field) {
+            return (group.in_record != *field).then(|| Expr::col(group.in_record.clone()));
+        }
+        self.computed_output(field).cloned()
+    }
+
     fn ensure_output_name(&mut self, func_name: &str, args: &[Expr]) -> Option<String> {
         let signature = aggregate_expr_signature(func_name, args)?;
         if let Some(output_name) = self.outputs_by_signature.get(&signature) {
@@ -75,6 +106,7 @@ impl HiddenAggregateRegistry {
 
 pub fn prepare_aggregate_runtime_plan(
     query: &TableQuery,
+    is_column: &dyn Fn(&str) -> bool,
 ) -> Result<AggregateRuntimePlan, &'static str> {
     validate_aggregate_planning_depth(query)?;
     let effective_projections = effective_table_projections(query);
@@ -85,7 +117,7 @@ pub fn prepare_aggregate_runtime_plan(
             .map(Node::Projection)
             .chain(effective_having.iter().map(Node::Filter)),
     )?;
-    let group_bindings = compile_group_bindings(query, &effective_projections)?;
+    let group_bindings = compile_group_bindings(query, &effective_projections, is_column)?;
     let visible_outputs = effective_projections
         .iter()
         .filter_map(visible_aggregate_output_name_unchecked)
@@ -108,6 +140,7 @@ pub fn prepare_aggregate_runtime_plan(
     }
     for binding in &group_bindings {
         reserved_outputs.insert(binding.output_label.clone());
+        reserved_outputs.insert(binding.record_name.clone());
         if let Some(key) = &binding.key {
             reserved_outputs.insert(key.clone());
         }
@@ -124,25 +157,71 @@ pub fn prepare_aggregate_runtime_plan(
             })
             .filter_map(|binding| binding.key.clone())
             .collect(),
+        group_columns: group_bindings
+            .iter()
+            .filter_map(|binding| GroupedColumn::of(query, binding))
+            .collect(),
         ..Default::default()
     };
 
     let mut computed_outputs = Vec::new();
+    let mut computes_groups = false;
     for projection in &effective_projections {
-        if let Some((expr, label)) = computed_aggregate_projection(projection) {
+        let computed = computed_aggregate_projection(projection).or_else(|| {
+            let computed = computed_group_projection(query, &group_bindings, projection);
+            computes_groups |= computed.is_some();
+            computed
+        });
+        if let Some((expr, label)) = computed {
             let expression = rewrite_aggregate_expr_refs(&expr, &visible_outputs, &mut hidden);
             computed_outputs.push((label, expression));
         }
     }
+    let columns = computes_groups.then(|| {
+        let mut columns = Vec::with_capacity(effective_projections.len());
+        for projection in &effective_projections {
+            let name = output_name(projection);
+            if !columns.contains(&name) {
+                columns.push(name);
+            }
+        }
+        columns
+    });
 
-    let having = effective_having
-        .as_ref()
-        .map(|filter| rewrite_aggregate_filter_refs(filter, &visible_outputs, &mut hidden));
-    let order_by = query
+    hidden.computed.clone_from(&computed_outputs);
+    let having = effective_having.as_ref().map(|filter| {
+        let expression = filter_to_expr(filter);
+        let mut renamed = false;
+        visit_expr(&expression, &mut |part| {
+            if let Expr::Column { field, .. } = part {
+                renamed |= hidden.in_having(field).is_some();
+            }
+        });
+        if renamed {
+            let expression =
+                rewrite_aggregate_expr_refs(&expression, &visible_outputs, &mut hidden);
+            expr_to_filter(&expression)
+        } else {
+            rewrite_aggregate_filter_refs(filter, &visible_outputs, &mut hidden)
+        }
+    });
+    hidden.computed.clear();
+    let grouped_columns = std::mem::take(&mut hidden.group_columns);
+    let mut order_by: Vec<_> = query
         .order_by
         .iter()
         .map(|clause| rewrite_aggregate_order_by_refs(clause, &visible_outputs, &mut hidden))
         .collect();
+    // `ORDER BY name` is the name of the `SELECT` list first, `t.name` is not.
+    for clause in &mut order_by {
+        let qualified =
+            matches!(&clause.field, FieldRef::TableColumn { table, .. } if !table.is_empty());
+        if qualified && clause.expr.is_none() {
+            if let Some(group) = grouped_columns.iter().find(|group| group.is(&clause.field)) {
+                clause.field = group.in_record.clone();
+            }
+        }
+    }
 
     if hidden.depth_error {
         return Err(DEPTH_ERROR);
@@ -167,6 +246,7 @@ pub fn prepare_aggregate_runtime_plan(
         aggregate_projections,
         hidden_aggregates: hidden.projections,
         computed_outputs,
+        columns,
         having,
         order_by,
     })
@@ -363,6 +443,7 @@ fn rewrite_aggregate_expr_refs(
             negated: *negated,
             span: *span,
         },
+        Expr::Column { field, .. } => hidden.in_having(field).unwrap_or_else(|| expr.clone()),
         other => other.clone(),
     }
 }
@@ -858,6 +939,61 @@ pub struct AggregateGroupBinding {
     pub expression: Expr,
     pub key: Option<String>,
     pub output_label: String,
+    /// The name of the value in the record of a group. It is `key`, unless
+    /// another output of the `SELECT` list has that name.
+    pub record_name: String,
+}
+
+/// A column in `GROUP BY`, and how to read its value from the record of a group.
+struct GroupedColumn {
+    /// The name without its table, if it is a column of the table in `FROM`.
+    own: Option<String>,
+    written: FieldRef,
+    in_record: FieldRef,
+    relation: [String; 2],
+}
+
+impl GroupedColumn {
+    fn of(query: &TableQuery, binding: &AggregateGroupBinding) -> Option<Self> {
+        let Expr::Column { field, .. } = &binding.expression else {
+            return None;
+        };
+        let relation = relation_names(query);
+        let shadowed = binding.key.as_ref() != Some(&binding.record_name);
+        Some(Self {
+            own: own_column(&relation, field).map(str::to_string),
+            written: field.clone(),
+            in_record: if shadowed {
+                FieldRef::column("", &binding.record_name)
+            } else {
+                field.clone()
+            },
+            relation,
+        })
+    }
+
+    fn is(&self, field: &FieldRef) -> bool {
+        *field == self.written
+            || self.own.as_deref().is_some_and(|own| {
+                own_column(&self.relation, field).is_some_and(|name| name.eq_ignore_ascii_case(own))
+            })
+    }
+}
+
+/// The names that the query may write before a column of its table.
+fn relation_names(query: &TableQuery) -> [String; 2] {
+    let alias = query.alias.as_ref().unwrap_or(&query.table);
+    [query.table.clone(), alias.clone()]
+}
+
+/// The name of `field` without its table, if it is a column of that table.
+fn own_column<'a>(relation: &[String; 2], field: &'a FieldRef) -> Option<&'a str> {
+    match field {
+        FieldRef::TableColumn { table, column } if table.is_empty() || relation.contains(table) => {
+            Some(column.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// Backend-specific expression admission (for example native H3 resolution checks).
@@ -867,18 +1003,23 @@ pub trait AggregateShapeHost {
     fn validate_projection(&self, projection: &Projection) -> Result<(), Self::Error>;
     fn validate_group_expression(&self, expression: &Expr) -> Result<(), Self::Error>;
     fn query_error(&self, message: String) -> Self::Error;
+    /// Whether the table in `FROM` has a column `name`.
+    fn is_column(&self, name: &str) -> bool;
 }
 
+/// `is_column` tells whether the table in `FROM` has a column with a name.
 pub fn prepare_aggregate_group_bindings(
     query: &TableQuery,
+    is_column: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<AggregateGroupBinding>, &'static str> {
     validate_aggregate_planning_depth(query)?;
-    compile_group_bindings(query, &effective_table_projections(query))
+    compile_group_bindings(query, &effective_table_projections(query), is_column)
 }
 
 fn compile_group_bindings(
     query: &TableQuery,
     projections: &[Projection],
+    is_column: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<AggregateGroupBinding>, &'static str> {
     let group_by = effective_table_group_by_exprs(query);
     validate_nodes(
@@ -887,20 +1028,191 @@ fn compile_group_bindings(
             .map(Node::Projection)
             .chain(group_by.iter().map(Node::Expr)),
     )?;
-    let resolved = resolve_group_by_aliases(projections, group_by);
+    let mut resolved = resolve_group_by_names(query, projections, &group_by, is_column);
     validate_nodes(resolved.iter().map(Node::Expr))?;
-    Ok(resolved
-        .into_iter()
-        .map(|expression| {
+    let bindings = bind_groups(projections, &resolved);
+    // `SELECT id AS name … GROUP BY name` can't mean the column `name`, because
+    // `id` would not be grouped. Then it is the name of the `SELECT` list.
+    let mut changed = false;
+    for (written, resolved) in group_by.iter().zip(&mut resolved) {
+        let Some(name) = bare_name(written) else {
+            continue;
+        };
+        let selected = projections.iter().find(|projection| {
+            projection_name(projection).eq_ignore_ascii_case(name)
+                && !has_aggregate_projections(std::slice::from_ref(projection))
+        });
+        if let Some(projection) = selected.filter(|projection| {
+            !is_grouped(&bindings, projection)
+                && computed_group_projection(query, &bindings, projection).is_none()
+        }) {
+            if let Some((expression, _)) = projection_to_expr(projection) {
+                *resolved = expression;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(bindings);
+    }
+    validate_nodes(resolved.iter().map(Node::Expr))?;
+    Ok(bind_groups(projections, &resolved))
+}
+
+/// The name in `GROUP BY name`, which has no table.
+fn bare_name(expression: &Expr) -> Option<&str> {
+    match expression {
+        Expr::Column {
+            field: FieldRef::TableColumn { table, column },
+            ..
+        } if table.is_empty() => Some(column.as_str()),
+        _ => None,
+    }
+}
+
+fn bind_groups(projections: &[Projection], groups: &[Expr]) -> Vec<AggregateGroupBinding> {
+    groups
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, expression)| {
             let key = group_expr_key(&expression);
             let output_label = group_output_label(projections, &expression);
+            let is_column = matches!(expression, Expr::Column { .. });
+            let shadowed = key.as_ref().filter(|_| is_column).is_some_and(|key| {
+                projections.iter().any(|projection| {
+                    output_name(projection).eq_ignore_ascii_case(key)
+                        && projection_group_key(projection)
+                            .is_none_or(|own| !own.eq_ignore_ascii_case(key))
+                })
+            });
+            let record_name = match &key {
+                Some(_) if shadowed => format!("__reddb_group_{index}"),
+                Some(key) => key.clone(),
+                None => output_label.clone(),
+            };
             AggregateGroupBinding {
                 expression,
                 key,
                 output_label,
+                record_name,
             }
         })
-        .collect())
+        .collect()
+}
+
+/// The name of a `SELECT` item in the answer.
+fn output_name(projection: &Projection) -> String {
+    visible_aggregate_output_name_unchecked(projection)
+        .map_or_else(|| projection_name(projection), |(_, name)| name)
+}
+
+/// Whether the query has a column `name`: the table has it, or the `SELECT`
+/// list reads it. A collection of documents doesn't say which fields it has.
+fn names_column(
+    query: &TableQuery,
+    projections: &[Projection],
+    is_column: &dyn Fn(&str) -> bool,
+    name: &str,
+) -> bool {
+    if is_column(name) {
+        return true;
+    }
+    let relation = relation_names(query);
+    projections.iter().any(|projection| {
+        let mut reads = false;
+        if let Some((expression, _)) = projection_to_expr(projection) {
+            visit_expr(&expression, &mut |part| {
+                if let Expr::Column { field, .. } = part {
+                    reads |= own_column(&relation, field)
+                        .is_some_and(|column| column.eq_ignore_ascii_case(name));
+                }
+            });
+        }
+        reads
+    })
+}
+
+/// The first column in `expression` that is not grouped and that `counts`.
+/// The arguments of an aggregate may read every column.
+fn ungrouped_column(
+    query: &TableQuery,
+    bindings: &[AggregateGroupBinding],
+    expression: &Expr,
+    counts: &dyn Fn(&FieldRef) -> bool,
+) -> Option<String> {
+    let columns: Vec<_> = bindings
+        .iter()
+        .filter_map(|binding| GroupedColumn::of(query, binding))
+        .collect();
+    let mut found = None;
+    let _ = inspect_nodes([Node::Expr(expression)], |node| {
+        let Node::Expr(part) = node else {
+            return Ok(true);
+        };
+        match part {
+            Expr::Column { field, .. } => {
+                if found.is_none() && !columns.iter().any(|group| group.is(field)) && counts(field)
+                {
+                    found = Some(field_ref_name(field));
+                }
+            }
+            Expr::FunctionCall { name, .. }
+                if is_aggregate_function(&name.to_ascii_uppercase()) =>
+            {
+                return Ok(false);
+            }
+            Expr::Literal { .. } => {}
+            _ => {
+                let grouped = render_expr_signature_unchecked(part).is_some_and(|signature| {
+                    bindings
+                        .iter()
+                        .any(|binding| binding.key.as_ref() == Some(&signature))
+                });
+                return Ok(!grouped);
+            }
+        }
+        Ok(true)
+    });
+    found
+}
+
+/// A `SELECT` item computed from grouped columns only, such as `UPPER(name)`
+/// with `GROUP BY name`.
+fn computed_group_projection(
+    query: &TableQuery,
+    bindings: &[AggregateGroupBinding],
+    projection: &Projection,
+) -> Option<(Expr, String)> {
+    if bindings.is_empty()
+        || has_aggregate_projections(std::slice::from_ref(projection))
+        || is_grouped(bindings, projection)
+    {
+        return None;
+    }
+    let (expression, alias) = projection_to_expr(projection)?;
+    let mut computable = !matches!(expression, Expr::Column { .. });
+    visit_expr(&expression, &mut |part| match part {
+        Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => computable = false,
+        Expr::FunctionCall { name, .. } if is_aggregate_function(&name.to_ascii_uppercase()) => {
+            computable = false;
+        }
+        _ => {}
+    });
+    if !computable || ungrouped_column(query, bindings, &expression, &|_| true).is_some() {
+        return None;
+    }
+    let label = alias.unwrap_or_else(|| projection_name(projection));
+    Some((expression, label))
+}
+
+fn is_grouped(bindings: &[AggregateGroupBinding], projection: &Projection) -> bool {
+    projection_group_key(projection).is_some_and(|group_key| {
+        bindings
+            .iter()
+            .filter_map(|binding| binding.key.as_ref())
+            .any(|entry| entry.eq_ignore_ascii_case(&group_key))
+    })
 }
 
 pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
@@ -909,7 +1221,8 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
 ) -> Result<(), H::Error> {
     validate_aggregate_planning_depth(query).map_err(|message| host.query_error(message.into()))?;
     let effective_projections = effective_table_projections(query);
-    let bindings = compile_group_bindings(query, &effective_projections)
+    let is_column = |name: &str| host.is_column(name);
+    let bindings = compile_group_bindings(query, &effective_projections, &is_column)
         .map_err(|message| host.query_error(message.into()))?;
     let has_group_by = !bindings.is_empty();
 
@@ -948,13 +1261,8 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
             continue;
         }
 
-        if has_group_by
-            && projection_group_key(projection).is_some_and(|group_key| {
-                bindings
-                    .iter()
-                    .filter_map(|binding| binding.key.as_ref())
-                    .any(|entry| entry.eq_ignore_ascii_case(&group_key))
-            })
+        if is_grouped(&bindings, projection)
+            || computed_group_projection(query, &bindings, projection).is_some()
         {
             continue;
         }
@@ -974,31 +1282,74 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
         host.validate_group_expression(&binding.expression)?;
     }
 
+    if let Some(having) = effective_table_having_filter(query) {
+        // A column that is not grouped has no value here. PostgreSQL refuses
+        // `SUM(v) AS v … HAVING v > 20`, here it is the name of the output.
+        let relation = relation_names(query);
+        let is_column = |field: &FieldRef| match field {
+            FieldRef::TableColumn { table, column } if table.is_empty() => {
+                let is_output = effective_projections
+                    .iter()
+                    .any(|projection| output_name(projection).eq_ignore_ascii_case(column));
+                !is_output && names_column(query, &effective_projections, &is_column, column)
+            }
+            field => own_column(&relation, field).is_some(),
+        };
+        if let Some(column) =
+            ungrouped_column(query, &bindings, &filter_to_expr(&having), &is_column)
+        {
+            return Err(host.query_error(format!(
+                "column `{column}` in HAVING must appear in GROUP BY or be used in an aggregate"
+            )));
+        }
+    }
+
     Ok(())
 }
 
-/// Rows can't be grouped by an aggregate, so `MIN(id) AS id … GROUP BY id`
-/// means the column.
-fn resolve_group_by_aliases(projections: &[Projection], group_by: Vec<Expr>) -> Vec<Expr> {
+/// A name in `GROUP BY` is a column of the table first, and only then a name of
+/// the `SELECT` list, as in PostgreSQL.
+fn resolve_group_by_names(
+    query: &TableQuery,
+    projections: &[Projection],
+    group_by: &[Expr],
+    is_column: &dyn Fn(&str) -> bool,
+) -> Vec<Expr> {
+    let relation = relation_names(query);
+    let is_the_column = |projection: &Projection, name: &str| {
+        projection_to_expr(projection).is_some_and(|(expression, _)| {
+            matches!(&expression, Expr::Column { field, .. }
+                if own_column(&relation, field)
+                    .is_some_and(|column| column.eq_ignore_ascii_case(name)))
+        })
+    };
+    let has_name = |projection: &Projection, name: &str| {
+        projection_name(projection).eq_ignore_ascii_case(name)
+    };
     group_by
-        .into_iter()
+        .iter()
         .map(|expr| {
-            let Expr::Column {
-                field: FieldRef::TableColumn { table, column },
-                ..
-            } = &expr
-            else {
-                return expr;
+            let Some(column) = bare_name(expr) else {
+                return expr.clone();
             };
-            if !table.is_empty() {
-                return expr;
-            }
-            projections
-                .iter()
-                .filter(|projection| !has_aggregate_projections(std::slice::from_ref(projection)))
-                .find(|projection| projection_name(projection).eq_ignore_ascii_case(column))
+            let selected = if names_column(query, projections, is_column, column) {
+                // The `SELECT` list can write the same column as `t.name`.
+                let mut same = projections
+                    .iter()
+                    .filter(|projection| is_the_column(projection, column));
+                same.clone()
+                    .find(|projection| has_name(projection, column))
+                    .or_else(|| same.next())
+            } else {
+                // Rows can't be grouped by an aggregate.
+                projections
+                    .iter()
+                    .filter(|item| !has_aggregate_projections(std::slice::from_ref(item)))
+                    .find(|projection| has_name(projection, column))
+            };
+            selected
                 .and_then(|projection| projection_to_expr(projection).map(|(expr, _)| expr))
-                .unwrap_or(expr)
+                .unwrap_or_else(|| expr.clone())
         })
         .collect()
 }

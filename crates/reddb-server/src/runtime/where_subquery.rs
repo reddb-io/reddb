@@ -719,6 +719,68 @@ pub(super) fn table_may_read(db: &RedDB, table: &TableQuery, name: &str) -> bool
         }
 }
 
+/// Whether the rows of `table` have a column `name` for certain. A collection
+/// that takes any field doesn't say so.
+pub(super) fn table_has_column(db: &RedDB, table: &TableQuery, name: &str) -> bool {
+    use crate::catalog::SchemaMode;
+
+    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
+    match &table.source {
+        None | Some(TableSource::Name(_)) => {
+            declares(db, &table.table, name) == Some(true)
+                || db
+                    .collection_contract_arc(&table.table)
+                    .is_some_and(|contract| {
+                        contract.schema_mode == SchemaMode::SemiStructured
+                            && may_have_undeclared_field(db, &contract, name)
+                    })
+        }
+        Some(TableSource::Subquery(select)) => gives(db, select, name),
+        Some(TableSource::SetOperation { left, .. }) => gives(db, left, name),
+        Some(TableSource::Values { columns, .. }) => columns.iter().any(is_name),
+        Some(TableSource::Unnest {
+            column, ordinality, ..
+        }) => is_name(column) || ordinality.iter().any(is_name),
+        Some(TableSource::Recursive {
+            columns, anchor, ..
+        }) => columns.iter().any(is_name) || columns.is_empty() && gives(db, anchor, name),
+        Some(_) => false,
+    }
+}
+
+/// Whether the rows of `query` have a column `name` for certain.
+fn gives(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    let reads = || has_column(db, query, name);
+    let columns = output_columns(query);
+    columns.is_empty() && reads()
+        || columns.iter().any(|item| match item {
+            SelectItem::Wildcard => reads(),
+            SelectItem::Expr {
+                alias: Some(alias), ..
+            } => alias.eq_ignore_ascii_case(name),
+            SelectItem::Expr {
+                expr:
+                    Expr::Column {
+                        field: FieldRef::TableColumn { column, .. },
+                        ..
+                    },
+                ..
+            } => column.eq_ignore_ascii_case(name),
+            SelectItem::Expr { .. } => false,
+        })
+}
+
+/// Whether the FROM of `query` has a column `name` for certain.
+fn has_column(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    match query {
+        QueryExpr::Table(table) => table_has_column(db, table, name),
+        QueryExpr::Join(join) => {
+            has_column(db, &join.left, name) || has_column(db, &join.right, name)
+        }
+        _ => false,
+    }
+}
+
 /// Whether the rows of `query` can have a column `name`.
 fn may_give(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     let columns = output_columns(query);
