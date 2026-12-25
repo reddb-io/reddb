@@ -647,9 +647,9 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "application/ports_impls_entity.rs",
         "try_create_rows_batch_columnar_parallel",
     ),
-    ("runtime/mutation.rs", "append_batch"),
     ("runtime/mutation.rs", "append_one"),
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
+    ("runtime/mutation.rs", "store_batch"),
     // Other models, with their own permission and write checks.
     ("runtime/impl_dml.rs", "insert_timeseries_point_inner"),
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
