@@ -158,7 +158,7 @@ fn run(cases: &[Case]) {
         let options = RedDBOptions::persistent(directory.path().join("d.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
         let runtime = RedDBRuntime::with_options(options).expect("open");
-        let execute = |runtime: &RedDBRuntime, statements: &str| {
+        let execute = move |runtime: &RedDBRuntime, statements: &str| {
             for statement in statements.split(';').filter(|text| !text.is_empty()) {
                 let done = runtime.execute_query(statement);
                 done.unwrap_or_else(|error| panic!("{name}, {statement}: {error}"));

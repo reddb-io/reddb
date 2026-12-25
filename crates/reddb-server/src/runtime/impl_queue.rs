@@ -1509,7 +1509,7 @@ impl RedDBRuntime {
                 collection: query.name.clone(),
             },
         );
-        drop(_publication);
+        drop(_held);
         if self.primary_replication().is_some() && !deleted_meta_ids.is_empty() {
             self.cdc_emit_batch_no_cache_invalidate(
                 crate::replication::cdc::ChangeOperation::Delete,

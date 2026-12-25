@@ -2863,7 +2863,6 @@ impl RedDBRuntime {
         // They can read rows, so before any lock of the write.
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        let store = self.db().store();
         let (output, lsn) = loop {
             // A checkpoint holds its gate while it waits for the store lock, so the
             // gate comes first.
