@@ -1,0 +1,223 @@
+"""One UPDATE of many rows as one commit: what it costs, and what a kill or a full disk leaves.
+usage: whole_statement.py PART OLD NEW
+
+PART kind    200,000 rows changed in a table of 2,000,000: time, memory, waits of another table, the save after it
+     two     2,000,000 rows changed in a container with 2 GB, budget found by the server; kills, and the start after them
+     two1    the same with a budget of 1 GiB
+     disk    400,000 rows, a disk that gets full inside the statement, and kills late in the statement
+     diskp   the same on a primary
+     small   1, 2, 10, 100 and 2,000 rows, old and new in turns
+Every sum has to be the one before or the one after the statement. A refusal is reported, never passed over."""
+import collections, os, re, shutil, subprocess, sys, tempfile, threading, time
+import psycopg2
+import bench_common as common
+
+PART, OLD, NEW = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+PORT = 56700
+RED = {"old": OLD, "new": NEW}
+bad = []
+def say(text): print(text, flush=True)
+def sh(*a, check=True): return subprocess.run(a, check=check, capture_output=True, text=True).stdout.strip()
+
+class Server:
+    """In a container, so that a limit of the memory is a real one."""
+    def __init__(self, which, folder, port=PORT, limit=None, budget=None, role=None):
+        self.which, self.folder, self.port, self.limit, self.budget, self.role = which, folder, port, limit, budget, role
+        self.name = f"red{port}"; self.starts = 0; self.start()
+    def start(self):
+        sh("docker", "rm", "-f", self.name, check=False)
+        a = ["docker", "run", "-d", "--name", self.name, "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{self.folder}:/data", "-v", f"{RED[self.which]}:/red:ro"]
+        if self.limit: a += ["-m", self.limit, "--memory-swap", self.limit]
+        if self.budget: a += ["-e", f"REDDB_MEMORY_BUDGET={self.budget}"]
+        a += ["ubuntu:24.04", "/red", "server", "--path", "/data/data.rdb", *([] if self.role else ["--bounded-disk-residency"]), "--no-log-file", "--pg-bind", f"127.0.0.1:{self.port}", "--http-bind", f"127.0.0.1:{self.port + 1}"]
+        if self.role: a += ["--role", self.role]
+        begin = time.monotonic(); sh(*a); self.starts += 1
+        self.pid = sh("docker", "inspect", "-f", "{{.State.Pid}}", self.name)
+        while True:
+            try: common.cursor(self.port).connection.close(); break
+            except psycopg2.Error as error:
+                if not self.alive() or time.monotonic() - begin > 900:
+                    self.show("the start failed"); raise SystemExit(f"FAILED: no start of {self.which}: {error} {self.state()}")
+                time.sleep(0.2)
+        self.took = time.monotonic() - begin
+    def alive(self): return sh("docker", "inspect", "-f", "{{.State.Running}}", self.name, check=False) == "true"
+    def state(self): return sh("docker", "inspect", "-f", "exit {{.State.ExitCode}}, out of memory {{.State.OOMKilled}}", self.name, check=False)
+    def peak(self):
+        try: return int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{self.pid}/status").read())[1]) // 1024
+        except (OSError, TypeError): return -1
+    def log(self): r = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True); return (r.stdout + r.stderr).splitlines()
+    def show(self, why):
+        say(f"  --- log, {why}: {self.state()}")
+        for line in self.log()[-25:]: say("  LOG " + line[:400])
+    def kill(self): sh("docker", "kill", "-s", "KILL", self.name, check=False); sh("docker", "wait", self.name, check=False)
+    def stop(self): sh("docker", "stop", "-t", "600", self.name, check=False); sh("docker", "rm", "-f", self.name, check=False)
+
+def fill(port, first, end, table="a"):
+    cur = common.cursor(port)
+    for x in range(first, end, 5000):
+        for turn in range(60):
+            try: cur.execute(f"INSERT INTO {table} (id, v, note) VALUES " + ", ".join(f"({i}, 1, 'note {i}')" for i in range(x, min(end, x + 5000)))); break
+            except psycopg2.Error as error:
+                if turn == 59: raise
+                say(f"  INSERT refused, again: {str(error).splitlines()[0][:200]}"); time.sleep(1)
+    cur.connection.close()
+
+def tables(port, rows):
+    cur = common.cursor(port)
+    for t in "ao": cur.execute(f"CREATE TABLE {t} (id BIGINT PRIMARY KEY, v INTEGER NOT NULL, note TEXT NOT NULL)")
+    begin = time.monotonic(); fill(port, 0, rows); loaded = time.monotonic() - begin
+    say(f"  loaded {rows:,} rows in {loaded:.0f} s, save {common.save(port):.1f} s")
+
+def total(port):
+    cur = common.cursor(port); cur.execute("SELECT COUNT(*), SUM(v) FROM a"); a = cur.fetchone(); cur.connection.close()
+    return int(a[0]), int(a[1])
+
+class Update(threading.Thread):
+    def __init__(self, port, first, rows):
+        super().__init__(daemon=True); self.rows, self.sql, self.error = rows, f"UPDATE a SET v = v + 1 WHERE id >= {first} AND id < {first + rows}", None
+        self.cur = common.cursor(port); self.done = threading.Event(); self.took = 0
+    def run(self):
+        begin = time.monotonic()
+        try:
+            self.cur.execute(self.sql)
+            if self.cur.rowcount != self.rows: self.error = f"{self.cur.rowcount} rows instead of {self.rows}"
+        except psycopg2.Error as error: self.error = (str(error).splitlines() or ["connection lost"])[0]
+        self.took = time.monotonic() - begin; self.done.set()
+
+class Beside(threading.Thread):
+    """One client that inserts into another table. The longest wait of each phase."""
+    ids = 0
+    def __init__(self, port):
+        super().__init__(daemon=True); self.cur, self.stop, self.phase = common.cursor(port), threading.Event(), "?"
+        self.longest, self.count, self.error = collections.defaultdict(float), collections.Counter(), None
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                Beside.ids += 1; phase, begin = self.phase, time.monotonic()
+                self.cur.execute(f"INSERT INTO o (id, v, note) VALUES ({Beside.ids}, 1, 'x')")
+                self.longest[phase] = max(self.longest[phase], time.monotonic() - begin); self.count[phase] += 1
+        except psycopg2.Error as error: self.error = str(error).splitlines()[0]
+
+SAVES = ("checkpoint held writers", "republishes a whole collection", "a whole collection is copied ahead", "applied cold delta")
+def saves(lines):
+    """How often each kind of save ran on table `a`, and the longest time it held the writers."""
+    found, held = collections.Counter(), 0
+    for line in lines:
+        if "held_ms=" in line and SAVES[0] in line: held = max(held, int(re.search(r"held_ms=(\d+)", line)[1])); found["saves"] += 1
+        for text, name in ((SAVES[1], "whole copies of a"), (SAVES[2], "copied ahead a"), (SAVES[3], "small saves of a")):
+            if text in line and re.search(r'collection="?a"?[ ,]|collection="?a"?$', line): found[name] += 1
+    return dict(found), held
+
+def kind():
+    ROWS, CHANGED = 2_000_000, 200_000
+    out = []
+    for run, which in enumerate(("old", "new", "new", "old")):
+        with tempfile.TemporaryDirectory() as folder:
+            server = Server(which, folder); say(f"== {which}, run {run}"); tables(PORT, ROWS)
+            for turn in range(3):
+                before = total(PORT); at = len(server.log()); beside = Beside(PORT); beside.phase = "before"; beside.start(); time.sleep(2)
+                beside.phase = "statement"; u = Update(PORT, turn * CHANGED, CHANGED); u.start(); u.join()
+                time.sleep(0.2); in_statement = saves(server.log()[at:]); at = len(server.log())
+                beside.phase = "save"; save = common.save(PORT); time.sleep(1); beside.stop.set(); beside.join()
+                after_it = saves(server.log()[at:])
+                if u.error or beside.error: raise SystemExit(f"FAILED: {u.error} {beside.error}")
+                if total(PORT) != (before[0], before[1] + CHANGED): raise SystemExit("FAILED: wrong sum")
+                say(f"KIND {which} | run {run}, turn {turn} | UPDATE {u.took:.1f} s | save after it {save:.1f} s | longest wait of another table: before {beside.longest['before']:.2f} s, in the statement {beside.longest['statement']:.2f} s, in the save {beside.longest['save']:.2f} s | in the statement {in_statement[0]}, held {in_statement[1]} ms | after it {after_it[0]}, held {after_it[1]} ms | peak {server.peak()} MB")
+                out.append((which, u.took, save, beside.longest["statement"], beside.longest["save"], in_statement[1] / 1000, after_it[1] / 1000, after_it[0].get("whole copies of a", 0), server.peak()))
+            for line in server.log():
+                if any(text in line for text in SAVES[1:3]) and re.search(r'collection="?a"?[ ,]', line): say("  LOG " + line[:330])
+            server.stop()
+    names = ("UPDATE", "save after it", "longest wait in the statement", "longest wait in the save", "longest hold in the statement", "longest hold after it", "whole copies after it", "peak MB")
+    say("\n| | old, middle (longest) | new, middle (longest) |\n|---|---:|---:|")
+    for n, name in enumerate(names, 1):
+        cells = []
+        for which in RED: v = sorted(x[n] for x in out if x[0] == which); cells.append(f"{v[len(v) // 2]:.1f} ({v[-1]:.1f})")
+        say(f"| {name} | {cells[0]} | {cells[1]} |")
+
+def check(server, before, after, what, confirmed):
+    now = total(server.port); state = "before" if now == before else "after" if now == after else "IN PART"
+    wrong = state == "IN PART" or (confirmed and state != "after")
+    if wrong: bad.append(f"{server.which}: {what}: {state}, confirmed {confirmed}")
+    say(f"  {'WRONG' if wrong else 'right'}: {what} | confirmed {confirmed} | {state} {now} | before {before}, after {after}")
+    return now
+
+def two(budget):
+    ROWS, CHANGED = 2_200_000, 2_000_000
+    for which in ("new", "old"):
+        folder = tempfile.mkdtemp()
+        server = Server(which, folder, limit="2g", budget=budget); say(f"== {which}, container 2 GB, budget {budget or 'found by the server'}"); tables(PORT, ROWS)
+        for line in server.log():
+            if "budget" in line.lower(): say("  LOG " + line[:300]); break
+        now = total(PORT); took = None
+        for what, share in (("no kill", None), ("kill after the answer", 1), ("kill at 30%", 0.3), ("kill at 60%", 0.6), ("kill at 85%", 0.85), ("kill at 97%", 0.97)):
+            before, after = now, (now[0], now[1] + CHANGED); beside = Beside(PORT); beside.phase = "x"; beside.start()
+            u = Update(PORT, 0, CHANGED); u.start()
+            if share in (None, 1): u.done.wait(3600)
+            else: u.done.wait(took * share)
+            peak, alive, answered = server.peak(), server.alive(), u.done.is_set()
+            if share is None and u.error is None: took = u.took
+            say(f"TWO {which} | {what} | answered {answered}, {u.took:.0f} s, error {u.error if answered else None} | server runs {alive} {'' if alive else server.state()} | peak {peak} MB | longest wait of another table {beside.longest['x']:.1f} s")
+            if answered and u.error:
+                bad.append(f"{which}: {what}: refused: {u.error}")
+                if not alive: server.show("the server ended")
+            beside.stop.set()
+            if share is not None or not alive:
+                server.kill(); u.done.wait(60); server.start()
+                say(f"  start after it: {server.took:.1f} s, peak {server.peak()} MB of 2048")
+            now = check(server, before, after, what, answered and not u.error)
+            if share is None: say(f"  save after it: {common.save(PORT):.1f} s, peak {server.peak()} MB")
+            if took is None: took = 60.0
+        server.stop(); shutil.rmtree(folder, ignore_errors=True)
+
+def disk(role):
+    ROWS = CHANGED = 400_000
+    for which in ("new", "old"):
+        image = tempfile.mkdtemp(dir=os.environ.get("RUNNER_TEMP")); folder = f"{image}/disk"; os.mkdir(folder)
+        sh("fallocate", "-l", "6G", f"{image}/image"); sh("mkfs.ext4", "-q", "-m", "0", f"{image}/image")
+        sh("sudo", "mount", "-o", "loop", f"{image}/image", folder); sh("sudo", "chown", f"{os.getuid()}:{os.getgid()}", folder)
+        server = Server(which, folder, role=role); say(f"== {which}, role {role or 'standalone'}"); tables(PORT, ROWS)
+        now = total(PORT); u = Update(PORT, 0, CHANGED); u.start(); u.join()
+        if u.error: raise SystemExit(f"FAILED: the first UPDATE: {u.error}")
+        took = u.took; now = check(server, now, (now[0], now[1] + CHANGED), f"no fault, {took:.1f} s", True)
+        for left in (8, 24, 48, 96):
+            common.save(PORT); before, after = now, (now[0], now[1] + CHANGED)
+            free = shutil.disk_usage(folder).free // 2**20; filler = f"{folder}/filler"
+            if free > left: sh("fallocate", "-l", f"{free - left}M", filler)
+            u = Update(PORT, 0, CHANGED); u.start(); u.done.wait(600)
+            say(f"DISK {which} | {left} MB free of {free} | answered {u.done.is_set()}, {u.took:.1f} s, error {u.error} | server runs {server.alive()} | free now {shutil.disk_usage(folder).free // 2**20} MB")
+            ok = u.done.is_set() and not u.error
+            if server.alive():
+                try: check(server, before, after, f"{left} MB free, still running", ok)
+                except psycopg2.Error as error: say(f"  the sum is refused: {str(error).splitlines()[0][:200]}")
+            server.kill(); os.path.exists(filler) and os.remove(filler); server.start()
+            now = check(server, before, after, f"{left} MB free, after a start", ok)
+        for turn in range(12):
+            before, after = now, (now[0], now[1] + CHANGED); u = Update(PORT, 0, CHANGED); u.start()
+            u.done.wait(took * (0.5 + 0.045 * turn)); server.kill(); ok = u.done.wait(60) and not u.error; server.start()
+            now = check(server, before, after, f"kill at {50 + 4.5 * turn:.0f}%", ok)
+        server.stop(); sh("sudo", "umount", folder); shutil.rmtree(image, ignore_errors=True)
+
+def small():
+    import random
+    folders = {w: tempfile.mkdtemp() for w in RED}; servers = {w: Server(w, folders[w], PORT + 10 * n) for n, w in enumerate(RED)}
+    for s in servers.values(): tables(s.port, 100_000)
+    out = collections.defaultdict(list)
+    for rows in (1, 2, 10, 100, 2000):
+        for turn in range(8):
+            for w in (("old", "new") if turn % 2 else ("new", "old")):
+                cur = common.cursor(servers[w].port); common.save(servers[w].port); r = random.Random(turn); done = 0; begin = time.monotonic()
+                while time.monotonic() - begin < 6:
+                    first = r.randrange(100_000 - rows); cur.execute(f"UPDATE a SET v = v + 1 WHERE id >= {first} AND id < {first + rows}")
+                    if cur.rowcount != rows: raise SystemExit(f"FAILED: {cur.rowcount} rows instead of {rows}")
+                    done += 1
+                out[rows, w].append(done / (time.monotonic() - begin)); cur.connection.close()
+        a, b = ([x[n] for n in range(8)] for x in (out[rows, "old"], out[rows, "new"])); ratio = sorted(y / x for x, y in zip(a, b))
+        say(f"SMALL {rows} rows | old {sorted(a)[4]:.0f}/s | new {sorted(b)[4]:.0f}/s | new to old, turn by turn: middle {(ratio[3] + ratio[4]) / 2 - 1:+.1%}, from {ratio[0] - 1:+.1%} to {ratio[-1] - 1:+.1%}")
+    for s in servers.values(): s.stop()
+
+{"kind": kind, "two": lambda: two(None), "two1": lambda: two(1 << 30), "disk": lambda: disk(None), "diskp": lambda: disk("primary"), "small": small}[PART]()
+say(f"\n{len(bad)} faults"); [say("FAULT " + b) for b in bad]
+# Faults of the old one are what the check looks for. Those of the new one end it.
+new = [b for b in bad if b.startswith("new")]
+say(f"RESULT done, faults of the new one: {len(new)}")
+sys.exit(1 if new else 0)
