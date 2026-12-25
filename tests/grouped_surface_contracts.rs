@@ -39,5 +39,8 @@ mod smoke_embedded;
 #[path = "grouped/surface_contracts/cross_transport_result_equivalence.rs"]
 mod cross_transport_result_equivalence;
 
+#[path = "grouped/surface_contracts/one_entrance.rs"]
+mod one_entrance;
+
 #[path = "nextest_lane_config.rs"]
 mod nextest_lane_config;
