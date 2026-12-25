@@ -1865,21 +1865,24 @@ impl RedDBRuntime {
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if params.is_empty() {
+            let cached = reddb_engine::storage::pager::CachedPagesOnly::install();
             if let Some(result) = self.try_fast_entity_lookup(query) {
-                return Some(result);
+                return (!cached.missed()).then_some(result);
             }
-            if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
-                return Some(result);
-            }
-            return self.try_fast_literal_in_lookup(query);
         }
-        self.try_fast_param_indexed_lookup(query, params)
+        if let Some(result) = self.try_point_read_from_memory(query, params) {
+            return Some(result);
+        }
+        if !params.is_empty() {
+            return None;
+        }
+        // Answers only while the table has no rows on disk.
+        self.try_fast_literal_in_lookup(query)
     }
 
-    /// Like [`Self::try_fast_point_select_inline`], for a thread that must not
-    /// wait: `None` also when a page is not cached or the rows are large. Then
-    /// nothing was answered, and the caller runs the statement on a thread that
-    /// may wait. The checks before the read are the same.
+    /// A read by one key for a thread that must not wait: `None` when a page
+    /// is not cached or the rows are large. Then nothing was answered, and the
+    /// caller runs the statement on a thread that may wait.
     pub(crate) fn try_point_read_from_memory(
         &self,
         query: &str,
@@ -4190,6 +4193,14 @@ impl RedDBRuntime {
                 super::record_search::StoredRows::of(&self.inner.db.snapshot(), table_name)
                     .read_owned(entity)
             });
+        if reddb_engine::storage::pager::CachedPagesOnly::active()
+            && entity.as_ref().is_some_and(|entity| {
+                crate::storage::unified::memory_size::entity_bytes(entity)
+                    > POINT_READ_FROM_MEMORY_BYTES_MAX
+            })
+        {
+            return None;
+        }
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
@@ -7627,6 +7638,21 @@ mod tests {
         ))
         .expect("large row");
 
+        let mut rows = Vec::new();
+        rt.db()
+            .store()
+            .get_collection("memory_reads")
+            .expect("table")
+            .try_for_each_entity(usize::MAX, &mut |row| {
+                rows.push(row.id.raw());
+                true
+            })
+            .expect("row IDs");
+        assert_eq!(rows.len() as i64, ROWS + 1);
+        // Without the large row.
+        rows.sort_unstable();
+        rows.pop();
+
         for reopened in [false, true] {
             if reopened {
                 rt.checkpoint().expect("checkpoint");
@@ -7634,13 +7660,26 @@ mod tests {
                 rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
                 rt.stop_background_tasks_for_test();
             }
+            // By row ID: a page that is not cached is no missing row.
+            let mut left = 0;
+            for &row in rows.iter().step_by(401) {
+                let query = format!("SELECT * FROM memory_reads WHERE _entity_id = {row}");
+                match rt.try_fast_point_select_inline(&query, &[]) {
+                    Some(result) => {
+                        assert_eq!(result.expect("read").result.records.len(), 1, "{query}");
+                    }
+                    None => left += 1,
+                }
+            }
+            assert_eq!(left > 0, reopened, "{left} rows needed the disk");
+
             let mut left = 0;
             for id in (0..ROWS).step_by(397) {
                 let key = [Value::Integer(id)];
                 let check = |result: RuntimeQueryResult| {
                     assert_eq!(ids(&result), [Value::Integer(id)], "reopened {reopened}");
                 };
-                match rt.try_point_read_from_memory(BY_ID, &key) {
+                match rt.try_fast_point_select_inline(BY_ID, &key) {
                     Some(result) => check(result.expect("read")),
                     None => left += 1,
                 }
@@ -7651,8 +7690,8 @@ mod tests {
                 // Now its pages are cached.
                 let literal = format!("SELECT id, note FROM memory_reads WHERE id = {id}");
                 for hit in [
-                    rt.try_point_read_from_memory(BY_ID, &key),
-                    rt.try_point_read_from_memory(&literal, &[]),
+                    rt.try_fast_point_select_inline(BY_ID, &key),
+                    rt.try_fast_point_select_inline(&literal, &[]),
                 ] {
                     check(hit.expect("the pages are cached").expect("read"));
                 }
@@ -7663,7 +7702,7 @@ mod tests {
                 let key = [Value::Integer(key)];
                 for _ in 0..2 {
                     assert!(
-                        rt.try_point_read_from_memory(query, &key).is_none(),
+                        rt.try_fast_point_select_inline(query, &key).is_none(),
                         "{query}, reopened {reopened}"
                     );
                     let full = rt
@@ -7675,11 +7714,11 @@ mod tests {
             let pair = [Value::Integer(100 + 5_000)];
             let full = rt.execute_query_with_params(BY_GROUP, &pair).expect("pair");
             assert_eq!(full.result.records.len(), 2);
-            if let Some(result) = rt.try_point_read_from_memory(BY_GROUP, &pair) {
+            if let Some(result) = rt.try_fast_point_select_inline(BY_GROUP, &pair) {
                 assert_eq!(ids(&result.expect("read")), ids(&full));
             }
             let missing = [Value::Integer(-1)];
-            if let Some(result) = rt.try_point_read_from_memory(BY_ID, &missing) {
+            if let Some(result) = rt.try_fast_point_select_inline(BY_ID, &missing) {
                 assert!(result.expect("read").result.records.is_empty());
             }
         }
