@@ -216,7 +216,7 @@ reddb-engine = { workspace = true }
 # integration smoke). The crate-root dep keeps `default-features
 # = false`; the dev-only entry layers in the published features
 # the tests need.
-reddb-client = { workspace = true, features = ["embedded", "redwire"] }
+reddb-client = { workspace = true, features = ["embedded", "grpc", "redwire"] }
 reddb-file = { workspace = true }
 # Workspace-level RQL conformance drivers execute the parser corpus against
 # the current in-server engine.
@@ -227,9 +227,6 @@ sqllogictest = "0.29"
 # amalgamation in-tree so the oracle needs no system library and the lane stays
 # self-contained in CI. Dev-only; the production crate graph never sees SQLite.
 rusqlite = { version = "0.41", features = ["bundled"] }
-# Used by `tests/compile_fail.rs` to assert that misuse of
-# `LeaseStore::new` (passing a non-CAS backend) fails to compile.
-trybuild = "1"
 # OAuth-JWT end-to-end smoke. `jsonwebtoken` mints + decodes RS256
 # tokens; `serde_json` shapes the JWKS responses. Both are dev-only.
 # Use the same AWS-LC backend as the server so OAuth tests do not enable

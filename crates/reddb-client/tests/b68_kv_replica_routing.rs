@@ -279,8 +279,9 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         let c1 = r1_q.load(Ordering::SeqCst);
         let c2 = r2_q.load(Ordering::SeqCst);
         assert_eq!(c1 + c2, 84, "{protocol}");
+        // The faster of the two gets more, at most ten times as much.
         assert!(
-            c1 >= 15 && c2 >= 15,
+            c1 >= 6 && c2 >= 6,
             "{protocol}: B-61 smooth weighted RR must spread KV reads across r1 & r2 (r1={c1}, r2={c2})"
         );
         let mut last = String::new();

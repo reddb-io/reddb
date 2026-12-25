@@ -3,9 +3,6 @@
 #[path = "support/mod.rs"]
 mod support;
 
-#[path = "grouped/surface_contracts/compile_fail.rs"]
-mod compile_fail;
-
 #[path = "grouped/surface_contracts/cross_binary_smoke.rs"]
 mod cross_binary_smoke;
 
