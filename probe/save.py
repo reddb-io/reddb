@@ -56,6 +56,7 @@ def run(name, memory, stop_after=None, stacks=False):
     took = time.time() - t; r["save_s"] = round(took, 1); r["answers"] = answers
     if stacks: subprocess.run(["sudo", "pkill", "-INT", "perf"]); perf.wait()
     if not stop_after: r["peak_mb"] = status(pid, "VmHWM") // 1024; r["written_mb"] = (written(pid) - io) // 1000000; c.stdin.close()
+    else: c.stdin.close()
     pulse = json.loads(c.stdout.read()); c.wait(); r["changes"] = pulse
     lines = said()[mark:]; r["publications"] = sum("publication retired_ms" in l or "publication steps" in l or "resume_ms" in l for l in lines); r["copied"] = [l[-160:] for l in lines if "copied ahead" in l]
     r["publication_ms"] = {k: sum(int(x) for l in lines for x in re.findall(k + r"_ms=(\d+)", l) if "resume_ms" in l) for k in ("retired", "proofs", "resume", "catalog_switch", "release")}
@@ -73,23 +74,18 @@ def run(name, memory, stop_after=None, stacks=False):
 found = {}
 for turn in range(ROUNDS):
     for name in list(PROGRAMS)[:: 1 if turn % 2 == 0 else -1]:
-        for memory in ("2G", "768M"):
-            if memory == "768M" or turn < 3: found.setdefault((name, memory), []).append(run(name, memory))
+        for memory in ("1G", "768M"):
+            found.setdefault((name, memory), []).append(run(name, memory))
 for (name, memory), v in found.items(): print(f"LOADS THAT ENDED {name} {memory}: {v.count(None)} of {len(v)}", flush=True)
 found = {k: [x for x in v if x] for k, v in found.items()}; found = {k: v for k, v in found.items() if v}
 for name in PROGRAMS:
-    for part in (.15, .33, .5, .66, .85): run(name, "2G", max(.3, sorted(x["save_s"] for x in found[name, "2G"])[len(found[name, "2G"]) // 2] * part))
+    for part in (.15, .33, .5, .66, .85): run(name, "768M", max(.3, sorted(x["save_s"] for x in found[name, "768M"])[len(found[name, "768M"]) // 2] * part))
 print("\n| program | memory | load, s | save, s | publications | longest wait t, ms | longest wait s, ms | p99 t, ms | memory before / peak, MB | written, MB | file, MB | start, s |"); print("|" + "---|" * 12)
 mid = lambda v: sorted(v)[len(v) // 2]
 for (name, memory), v in found.items():
     print(f"| {name} | {memory} | " + " | ".join(str(x) for x in (mid([x["load_s"] for x in v]), [x["save_s"] for x in v], [x["publications"] for x in v], [x["changes"]["t"]["max"] for x in v], [x["changes"]["s"]["max"] for x in v], mid([x["changes"]["t"]["p99"] for x in v]), f'{mid([x["rss_before_mb"] for x in v])} / {mid([x["peak_mb"] for x in v])}', mid([x["written_mb"] for x in v]), mid([x["file_mb"] for x in v]), mid([x["start_s"] for x in v]))) + " |")
-print("MEASURED", flush=True)
-for name in PROGRAMS:
-    print("\n#### who waits for the disk:", name, flush=True); run(name, "2G", stacks=True)
-    text = subprocess.run(["sudo", "perf", "script", "-i", "sync.data", "--no-inline", "-F", "event,ip,sym"], capture_output=True, text=True, errors="replace").stdout; seen = {}
-    for block in text.split("\n\n"):
-        own = [re.sub(r"::h[0-9a-f]{16}$", "", re.sub(r"^\s*[0-9a-f]+\s+", "", l)) for l in block.splitlines()[1:]]; own = [f.split("::", 1)[-1] if f.startswith("<") else f for f in own if "reddb" in f][:9]
-        if own: seen[" < ".join(f[-70:] for f in own)] = seen.get(" < ".join(f[-70:] for f in own), 0) + 1
-    print("waits", sum(seen.values()))
-    for k, n in sorted(seen.items(), key=lambda x: -x[1])[:16]: print(f"{n:6} {k}")
+print("Only saves with a whole copy")
+for (name, memory), v in found.items():
+    v = [x for x in v if x["copied"]]
+    if v: print(f"COPY {name} {memory} rounds {len(v)}: save_s {mid([x['save_s'] for x in v])} written_mb {mid([x['written_mb'] for x in v])} publications {mid([x['publications'] for x in v])} longest t {mid([x['changes']['t']['max'] for x in v])} p99 t {mid([x['changes']['t']['p99'] for x in v])} p50 t {mid([x['changes']['t']['p50'] for x in v])} changes {mid([x['changes']['t']['n'] for x in v])} catalog_switch_ms {mid([x['publication_ms']['catalog_switch'] for x in v])}")
 print("END")

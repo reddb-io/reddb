@@ -12,7 +12,7 @@ jobs:
   measure:
     name: First save before and after
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -26,8 +26,8 @@ jobs:
           github-token: ${{ github.token }}
       - run: cp probe/save.py pkg/ && chmod +x pkg/red-* pkg/save && sha256sum pkg/red-*
       - run: |
-          set -o pipefail; sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null
-          cd pkg; python3 -u save.py ./save 1000000 5 main=red-main new=red-new 2>&1 | tee result.txt
+          set -o pipefail; true
+          cd pkg; python3 -u save.py ./save 1000000 9 main=red-main new=red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
