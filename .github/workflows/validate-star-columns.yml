@@ -1,0 +1,51 @@
+name: Validate star columns
+on:
+  push:
+    branches: [validate/star-columns]
+permissions:
+  contents: read
+jobs:
+  restarted:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [all]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
+      - name: Engine
+        if: always()
+        shell: bash
+        run: cargo test --locked -p reddb-io-engine --no-fail-fast -- record projection unified columns
+      - name: Library
+        if: always()
+        shell: bash
+        run: cargo test --locked -p reddb-io-server --lib --no-fail-fast -- query_exec record_search document presentation entity join rpc_stdio query_result unified foreign grpc timeseries graph queue vector impl_dml rls
+      - name: Integration
+        if: always()
+        shell: bash
+        run: cargo test --locked -p reddb-io-server --no-fail-fast --test star_shows_every_column --test subqueries_over_documents --test joined_selects --test view_select --test adr_0087_canonical_taxonomy --test dotted_collection_names --test hotfix_and_wave_regressions --test join_min_max --test join_subqueries --test joined_view_in_subquery --test native_rowref_join --test no_metadata_sidecars --test numeric_overflow --test order_by_keys --test result_cache_answers --test row_policy_outer_join --test row_policy_typed_columns --test runtime_query_behavior --test sql_result_parity --test statement_reuse --test unknown_functions --test vault_join_contract --test view_joins_and_writes --test whole_number_conditions --test window_rows --test with_column_names --test denied_columns --test function_permissions --test columnar_read_bridge_e2e --test graph_cold_endpoint --test queue_transaction_recovery --test queue_delayed_messages --test row_policy_messages --test row_policy_keys --test vector_search_parameters
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all -- -D warnings
