@@ -5916,6 +5916,44 @@ impl PlainPg {
     fn run(&mut self, sql: &str) -> Result<String, String> {
         self.copy(sql, "")
     }
+
+    /// The first column of every row, for a statement with integer parameters
+    /// that is prepared as drivers do it.
+    fn prepared(&mut self, sql: &str, values: &[i64]) -> Result<Vec<String>, String> {
+        let count = (values.len() as u16).to_be_bytes();
+        let mut parse = format!(" {sql} ").into_bytes();
+        parse.extend_from_slice(&count);
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&count);
+        for value in values {
+            parse.extend_from_slice(&20u32.to_be_bytes());
+            let text = value.to_string();
+            bind.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            bind.extend_from_slice(text.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        self.send(b'P', &parse);
+        self.send(b'B', &bind);
+        self.send(b'E', &[0; 5]);
+        self.send(b'S', b"");
+        let mut answer = Ok(Vec::new());
+        loop {
+            match self.read() {
+                (b'D', body) => {
+                    let length = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
+                    let value = &body[6..6 + length as usize];
+                    if let Ok(rows) = &mut answer {
+                        rows.push(String::from_utf8_lossy(value).to_string());
+                    }
+                }
+                (b'E', body) => {
+                    answer = Err(String::from_utf8_lossy(&body).replace(' ', " "));
+                }
+                (b'Z', _) => return answer,
+                _ => {}
+            }
+        }
+    }
 }
 
 async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle<()>) {
@@ -6260,6 +6298,68 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         }
         pg_task.abort();
         wire_task.abort();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// B-919: a prepared read by key over PostgreSQL looked only at the rows of the
+/// server that got it, and answered with no row if another one had it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn reads_by_key_find_the_rows_of_other_servers() {
+    const ROWS: i64 = 60;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let (port, runtime) = (nodes[0].http_port, nodes[0].runtime.clone());
+    tokio::task::spawn_blocking(move || {
+        let two_copies = r#"{"collection":"part","replication_factor":2}"#;
+        let path = "/cluster/tiering/policy";
+        let (status, _, body) = http_request(port, "POST", path, Some(two_copies));
+        assert_eq!(status, 200, "{body}");
+        for sql in [
+            "CREATE TABLE part (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, n BIGINT NOT NULL)",
+            "CREATE INDEX part_grp ON part (grp, n)",
+        ] {
+            exec_sql(&runtime, sql).expect(sql);
+        }
+        for id in 1..=ROWS {
+            let sql = format!("INSERT INTO part (id, grp, n) VALUES ({id}, 7, {id})");
+            exec_sql(&runtime, &sql).expect("row");
+        }
+    })
+    .await
+    .expect("table");
+    let hold_a_part = nodes.iter().filter(|node| {
+        let table = node.runtime.db().store().get_collection("part");
+        table.expect("table").count() < ROWS as usize
+    });
+    assert!(hold_a_part.count() >= 2, "every server has every row");
+    for node in &nodes {
+        let (pg_port, pg_task) = serve_postgres(&node.runtime).await;
+        let (name, http_port) = (node.node_id.clone(), node.http_port);
+        tokio::task::spawn_blocking(move || {
+            let mut pg = PlainPg::connect(pg_port, "reddb", None);
+            for id in 1..=ROWS {
+                let row = Ok(vec![id.to_string()]);
+                let sql = "SELECT n FROM part WHERE id = $1";
+                assert_eq!(pg.prepared(sql, &[id]), row, "{name}, prepared");
+                let sql = format!("SELECT n FROM part WHERE id = {id}");
+                assert_eq!(pg.run(&sql), Ok("SELECT 1".into()), "{name}, plain, {id}");
+                let body = format!(
+                    r#"{{"query":"SELECT n AS found FROM part WHERE id = $1","params":[{id}]}}"#
+                );
+                let (status, _, body) = http_request(http_port, "POST", "/query", Some(&body));
+                assert_eq!(status, 200, "{body}");
+                assert!(body.contains(&format!(r#""found":{id}"#)), "{name}: {body}");
+            }
+            let sql = "SELECT n FROM part WHERE grp = $1 AND n BETWEEN $2 AND $3                        ORDER BY n ASC LIMIT 100";
+            let wanted: Vec<String> = (11..=50).map(|n| n.to_string()).collect();
+            assert_eq!(pg.prepared(sql, &[7, 11, 50]), Ok(wanted), "{name}, range");
+        })
+        .await
+        .expect("reads");
+        pg_task.abort();
     }
     for node in nodes {
         node.kill();

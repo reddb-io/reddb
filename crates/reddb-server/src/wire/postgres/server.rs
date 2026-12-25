@@ -2117,8 +2117,10 @@ fn execute_pg_query_result(
     // indexed point lookups and 3-parameter composite range+LIMIT pagination:
     // avoid cloning the prepared AST and allocating `QueryRequestExecutor`
     // bindings when the compiled plan can satisfy the query directly with
-    // identical MVCC/DDL/auth/RLS guards.
+    // identical MVCC/DDL/auth/RLS guards. In a cluster this server may hold only
+    // a part of the rows, so the executor asks the owners of the others.
     if matches!(params.len(), 1 | 3)
+        && !runtime.has_cluster_coordinator()
         && sql
             .trim_start()
             .get(..6)
