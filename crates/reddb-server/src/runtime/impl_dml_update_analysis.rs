@@ -185,11 +185,12 @@ impl<'a> UpdatePreImages<'a> {
         {
             return Ok(Some(entity));
         }
-        // Fallback for non-table-row entities (graph nodes/edges, etc.) where
-        // entity_id == logical_id and the MVCC table-row resolver doesn't apply.
+        // Not a row: a node or an edge. In a graph that keeps old versions each
+        // change stores one under a new number, and `logical_id` stays the
+        // number of the first, which is closed.
         Ok(self
             .store
-            .try_get(self.table, logical_id, usize::MAX)?
+            .try_get(self.table, selected, usize::MAX)?
             .filter(|entity| !matches!(entity.kind, EntityKind::TableRow { .. })))
     }
 }
