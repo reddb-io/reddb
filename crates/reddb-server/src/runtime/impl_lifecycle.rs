@@ -721,10 +721,13 @@ impl RedDBRuntime {
                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
                 pending_logical_records: parking_lot::Mutex::new(HashMap::new()),
+                pending_changes: parking_lot::Mutex::new(HashMap::new()),
                 pending_commit_policies: parking_lot::Mutex::new(HashMap::new()),
                 logical_publication: parking_lot::ReentrantMutex::new(()),
+                logical_sending: parking_lot::ReentrantMutex::new(()),
                 logical_allocated_lsn: std::sync::atomic::AtomicU64::new(0),
                 pending_outbox_lsns: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+                changes_to_announce: std::sync::atomic::AtomicU64::new(0),
                 pending_outbox_cv: parking_lot::Condvar::new(),
                 outbox_tracker: parking_lot::Mutex::new(
                     transactional_replication::PrimaryOutboxTracker::default(),
@@ -1102,6 +1105,7 @@ impl RedDBRuntime {
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
             runtime.move_old_sketches()?;
+            runtime.repair_keyword_indexes();
         }
         if matches!(
             options.replication.role,

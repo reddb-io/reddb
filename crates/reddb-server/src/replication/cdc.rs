@@ -480,6 +480,13 @@ impl CdcBuffer {
         event_lsn
     }
 
+    /// Take `count` positions that never get an entry, and return the first.
+    /// A change in an open transaction needs one of its own: its entry comes
+    /// with the commit, at a later position, or never.
+    pub(crate) fn reserve(&self, count: usize) -> u64 {
+        self.next_lsn.fetch_add(count as u64, Ordering::AcqRel) + 1
+    }
+
     /// Emit many same-collection events with one LSN reservation and one
     /// ring-buffer lock. This is used by bulk insert paths that do not need
     /// per-row logical-WAL records.

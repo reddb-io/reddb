@@ -943,6 +943,9 @@ pub struct CreateIndexQuery {
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,
+    /// Those of `columns` that start with a keyword without quotes. They are in
+    /// lower case, as in a condition; the table may declare another spelling.
+    pub keyword_columns: Vec<String>,
     pub method: IndexMethod,
     pub unique: bool,
     pub if_not_exists: bool,
