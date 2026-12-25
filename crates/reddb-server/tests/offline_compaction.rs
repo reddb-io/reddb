@@ -3362,7 +3362,8 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     drop(pager);
 
     // v1.62.28 and older lost such pages in a kill (B-1000): blocks that were
-    // written, and none of the rows names them.
+    // written, and none of the rows names them, and pages from the free list
+    // that still have the content of a dropped table.
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3371,17 +3372,21 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         },
     )
     .expect("allocate lost blocks");
-    for _ in 0..3 {
-        let page = pager.allocate_page(PageType::ColumnBlock).unwrap();
+    for kind in [
+        PageType::ColumnBlock,
+        PageType::BTreeLeaf,
+        PageType::Overflow,
+    ] {
+        let page = pager.allocate_page(kind).unwrap();
         pager.write_page(page.page_id(), page).unwrap();
     }
     pager.sync().unwrap();
     drop(pager);
-    let recovered = directory.path().join("recovered-without-blocks");
-    let report = salvage_paged_indexes(&source, &recovered).expect("lost blocks are left out");
-    assert_eq!(report.lost_blocks, 3);
+    let recovered = directory.path().join("recovered-without-lost-pages");
+    let report = salvage_paged_indexes(&source, &recovered).expect("lost pages are left out");
+    assert_eq!(report.lost_pages, 3);
     let saved = std::fs::read_to_string(recovered.join("salvage.json")).expect("loss report");
-    assert!(saved.contains("\"lost_blocks\":3"), "{saved}");
+    assert!(saved.contains("\"lost_pages\":3"), "{saved}");
     let checked = scrub_paged(&recovered.join("source.rdb")).expect("scrub");
     assert_eq!(checked.unclassified_pages, 0);
 
@@ -3394,7 +3399,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         },
     )
     .expect("allocate unclassified page");
-    let page = pager.allocate_page(PageType::Overflow).unwrap();
+    let page = pager.allocate_page(PageType::Vault).unwrap();
     pager.write_page(page.page_id(), page).unwrap();
     pager.sync().unwrap();
     drop(pager);

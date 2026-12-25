@@ -279,27 +279,39 @@ impl Source {
             .filter(|owner| **owner == 0)
             .count() as u64
     }
-    /// Count the column blocks without an owner. A server that was killed
-    /// left them before v1.62.29 (B-1000). They are copies of rows. Any other
-    /// page without an owner is an error, except vectors if `vectors` is set.
-    pub fn lost_blocks(&self, vectors: bool) -> Result<u64> {
+    /// Count the pages without an owner. Older versions lost pages in a kill
+    /// (B-1000): column blocks, and pages that were taken from the free list
+    /// and still have the content of their last owner. `left_out` says which
+    /// kinds the output may do without; any other one is an error.
+    pub fn lost_pages(&self, left_out: impl Fn(PageType) -> bool) -> Result<u64> {
         let mut lost = 0;
         for id in FIRST_ALLOCATABLE_PAGE..self.header.page_count {
             if self.ownership.lock()[id as usize] != 0 {
                 continue;
             }
-            let page = self.raw_page(id, true).ok();
-            match page.and_then(|page| page.page_type().ok()) {
-                Some(PageType::ColumnBlock) => lost += 1,
-                Some(PageType::Vector) if vectors => {}
-                _ => {
-                    return Err(
-                        "unclassified source pages require separate recovery verification".into(),
-                    )
-                }
+            let kind = match self.raw_page(id, true) {
+                Ok(page) => page.page_type().ok(),
+                // Taken at the end of the file and never written.
+                Err(_) if self.is_empty(id)? => Some(PageType::Free),
+                Err(_) => None,
+            };
+            if !kind.is_some_and(&left_out) {
+                return Err(format!(
+                    "unclassified source pages require separate recovery verification: page {id}, {}",
+                    kind.map_or_else(|| "damaged".into(), |kind| format!("{kind:?}"))
+                )
+                .into());
             }
+            lost += 1;
         }
         Ok(lost)
+    }
+    fn is_empty(&self, id: u32) -> Result<bool> {
+        let mut bytes = [0; PAGE_SIZE];
+        let mut file = self.file.lock();
+        file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes.iter().all(|byte| *byte == 0))
     }
     /// A deferred page. After a kill, a row can name a block that the catalog
     /// still lists.
