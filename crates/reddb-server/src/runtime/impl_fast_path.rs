@@ -110,6 +110,8 @@ pub(crate) struct FastParamUpdatePlan {
     /// ID replacement stays on the fast path instead of falling back to generic
     /// UPDATE whenever a table carries e.g. `idx_accounts_tenant`.
     unmodified_secondary_cols: Vec<(String, usize)>,
+    /// The statement as it was parsed, for the rights of its caller.
+    statement: QueryExpr,
 }
 
 pub(crate) struct FastParamInsertPlan {
@@ -129,6 +131,8 @@ pub(crate) struct FastParamInsertPlan {
     pub(crate) indexed_schema: Vec<String>,
     pub(crate) indexed_slots: Vec<usize>,
     pub(crate) has_cached_indexed_slots: bool,
+    /// The statement as it was parsed, for the rights of its caller.
+    statement: QueryExpr,
 }
 
 enum RangeAccessPlan {
@@ -332,6 +336,13 @@ thread_local! {
         std::cell::RefCell::new(TlsPlanCache::default());
     #[cfg(test)]
     static FAST_PARAM_INSERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread sends its one-row writes to the full executor.
+    pub(crate) static SHORT_WRITES_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    /// One-row UPDATEs that this thread ran on the short way.
+    pub(crate) static FAST_PARAM_UPDATE_HITS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FAST_PARAM_INSERT_TX_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
@@ -1956,18 +1967,23 @@ impl RedDBRuntime {
         self.execute_fast_int_in_lookup_plan(query, &plan, &ints)
     }
 
+    /// Nothing about this session changes what a statement does or may do,
+    /// apart from a login.
     #[inline]
-    fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
-        if has_scope_override_active()
+    fn fast_path_session_is_plain(&self, conn_id: u64) -> bool {
+        !(has_scope_override_active()
             || self.inner.query_audit.has_rules()
             || self.resource_limits().read_execution_limits_enabled()
             || crate::runtime::function_budget::stored_function_active()
             || current_tenant().is_some()
-            || current_auth_identity().is_some()
             || super::execution_context::anonymous_request_active()
             || self.graph_insert_xid().is_some()
-            || self.inner.transaction_state.local_tenant(conn_id).is_some()
-        {
+            || self.inner.transaction_state.local_tenant(conn_id).is_some())
+    }
+
+    #[inline]
+    fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
+        if !self.fast_path_session_is_plain(conn_id) || current_auth_identity().is_some() {
             return false;
         }
         if self
@@ -1986,6 +2002,47 @@ impl RedDBRuntime {
         true
     }
 
+    /// The same for a write by key, which a caller with a login may also send.
+    /// Its plan must ask `caller_may_write` at every execution. Reads must not
+    /// use this: nothing on their short way applies policies or masks.
+    #[inline]
+    fn fast_write_context_eligible(&self, conn_id: u64) -> bool {
+        #[cfg(test)]
+        if SHORT_WRITES_OFF.get() {
+            return false;
+        }
+        if current_auth_identity().is_none() {
+            return self.fast_path_base_context_eligible(conn_id);
+        }
+        self.fast_path_session_is_plain(conn_id)
+            && super::execution_context::current_auth_principal()
+                .is_none_or(|user| user.tenant.is_none())
+    }
+
+    /// Whether the caller may run `statement`, a write to `table`, on the short
+    /// way. These are the checks of the full executor, called again for every
+    /// execution, so a right that was taken away counts at once. Whatever they
+    /// refuse goes to the full executor, which answers with the error.
+    ///
+    /// Call it with the statement lock held and the plan's `ddl_epoch`
+    /// compared, and before anything looks for the row.
+    fn caller_may_write(&self, table: &str, statement: &QueryExpr) -> bool {
+        let Some((_, role)) = current_auth_identity() else {
+            return true;
+        };
+        super::statement_frame::Privilege::Write.is_satisfied_by(role)
+            && !self.has_masked_tables()
+            && !self.is_rls_enabled(table)
+            && self
+                .validate_model_operations_before_auth(statement)
+                .is_ok()
+            && self.check_query_privilege(statement).is_ok()
+            && match statement {
+                QueryExpr::Insert(insert) => self.check_insert_column_policy(insert).is_ok(),
+                _ => true,
+            }
+    }
+
     #[inline]
     pub(crate) fn fast_point_lookup_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
@@ -1996,7 +2053,7 @@ impl RedDBRuntime {
     #[inline]
     fn fast_param_insert_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
-        if !self.fast_path_base_context_eligible(conn_id)
+        if !self.fast_write_context_eligible(conn_id)
             || super::execution_context::VisitorInsert::active()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
         {
@@ -2013,6 +2070,16 @@ impl RedDBRuntime {
             return false;
         }
         true
+    }
+
+    #[inline]
+    fn fast_param_update_context_eligible(&self) -> bool {
+        // An UPDATE in a transaction needs its snapshot and its undo record.
+        !self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id())
+            && self.fast_param_insert_context_eligible()
     }
 
     /// Statement lock for writes that run without a `StatementExecutionFrame`,
@@ -4195,6 +4262,9 @@ impl RedDBRuntime {
     /// Compiled zero-parse fast path for single-PK autocommit relational
     /// `UPDATE <table> SET <non_indexed_cols> = <expr> WHERE <pk> = $p` (`M-14`).
     ///
+    /// Also for a caller with a login (`caller_may_write`), beside open
+    /// transactions of other connections and on a primary (`B-888`).
+    ///
     /// Skips per-statement RQL lexing/parsing, `compile_update_plan`, `Snapshot`
     /// allocation, `DmlTargetScan`, and `RowPublicationQueue`, releasing
     /// `vault_publication_lock` BEFORE `fdatasync` so concurrent updates coalesce
@@ -4211,22 +4281,7 @@ impl RedDBRuntime {
         if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
-            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-            || super::execution_context::VisitorInsert::active()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
-            return None;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if !self.fast_param_update_context_eligible() {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -4251,22 +4306,7 @@ impl RedDBRuntime {
         if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
-            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-            || super::execution_context::VisitorInsert::active()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
-            return None;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if !self.fast_param_update_context_eligible() {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -4368,8 +4408,8 @@ impl RedDBRuntime {
         sql: &str,
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamUpdatePlan>, ()>> {
-        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Update(uq) = parsed else {
+        let statement = reddb_rql::modes::parse_multi(sql).ok()?;
+        let QueryExpr::Update(uq) = statement.clone() else {
             return None;
         };
         if uq.target != reddb_rql::ast::UpdateTarget::Rows
@@ -4626,6 +4666,7 @@ impl RedDBRuntime {
             pk_hash_index,
             pk_hash_index_gen,
             unmodified_secondary_cols,
+            statement,
         })))
     }
 
@@ -4642,6 +4683,7 @@ impl RedDBRuntime {
             || plan.manager.has_any_metadata_expiry_versions()
             || plan.manager.column_schema_epoch() != plan.schema_epoch
             || !self.inner.pending_claim_locks.read().is_empty()
+            || !self.caller_may_write(&plan.table, &plan.statement)
         {
             return None;
         }
@@ -4779,6 +4821,13 @@ impl RedDBRuntime {
             }
         }
         let logical_id = target_logical?;
+        // Waits for a transaction that locked the row with `FOR UPDATE`, and
+        // makes such a read wait for this statement.
+        let _row_reservation =
+            match self.reserve_table_rows(&plan.table, vec![logical_id], false, false) {
+                Ok(rows) => rows,
+                Err(error) => return Some(Err(error)),
+            };
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
 
@@ -4980,6 +5029,14 @@ impl RedDBRuntime {
         new_version.set_xmax(0);
         new_version.set_logical_id(logical_id);
 
+        // What the change record for the replicas holds.
+        let replicated = self.primary_replication().is_some().then(|| {
+            (
+                new_version.clone(),
+                crate::application::ports::entity_row_fields_snapshot(&old_version),
+            )
+        });
+
         // Extract only the unmodified secondary-index column values (if any)
         // before moving `new_version` into the segment/WAL installer.
         let secondary_fields: Vec<(String, Value)> = if plan.unmodified_secondary_cols.is_empty() {
@@ -5000,6 +5057,18 @@ impl RedDBRuntime {
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
         let persist_res = {
             let publication = store.lock_publication_for_collection(&plan.table);
+            // Under this lock nobody else replaces a version. Another writer may
+            // have done it since the row was read: the full executor then
+            // reports the conflict.
+            let still_current = match &cold_old_hint {
+                Some((_, revision)) => plan.manager.is_cold_unchanged(old_id, *revision),
+                None => plan.manager.get_with(old_id, |old| old.xmax == 0) == Some(true),
+            };
+            if !still_current {
+                drop(publication);
+                snap_mgr.rollback(xid);
+                return None;
+            }
             match store.install_versioned_table_row_update_enqueued_with_cold_hint(
                 &plan.table,
                 old_version,
@@ -5068,16 +5137,36 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
 
-        if let Err(err) = self.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Update,
-            &plan.table,
-            new_id.raw(),
-            "row",
-            Some(old_id),
-        ) {
-            return Some(Err(err));
+        // The same event and the same record as the full executor.
+        match &replicated {
+            Some((entity, previous_fields)) => {
+                if let Err(err) = self.cdc_emit_prebuilt_with_columns(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &plan.table,
+                    entity,
+                    "row",
+                    None,
+                    false,
+                    None,
+                    previous_fields,
+                ) {
+                    return Some(Err(err));
+                }
+            }
+            None => {
+                self.inner.cdc.emit_with_columns(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &plan.table,
+                    logical_id.raw(),
+                    "row",
+                    None,
+                );
+            }
         }
+        self.invalidate_result_cache_for_table(&plan.table);
         self.note_table_write_with_ranges(&plan.table, true);
+        #[cfg(test)]
+        FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
 
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
@@ -5171,6 +5260,10 @@ impl RedDBRuntime {
     ) -> Option<RedDBResult<u64>> {
         let _statement_lock = self.try_fast_write_lock()?;
         if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
+            return None;
+        }
+        // A plan or a token can come from another caller.
+        if !self.caller_may_write(&plan.table, &plan.statement) {
             return None;
         }
         if params.len() != plan.expected_param_count {
@@ -5506,10 +5599,15 @@ impl RedDBRuntime {
         sql: &str,
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
-        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Insert(insert) = parsed else {
+        let mut statement = reddb_rql::modes::parse_multi(sql).ok()?;
+        let QueryExpr::Insert(insert) = statement.clone() else {
             return None;
         };
+        // The rights depend on the table and the columns, not on the rows.
+        if let QueryExpr::Insert(kept) = &mut statement {
+            kept.value_exprs.truncate(1);
+            kept.values.truncate(1);
+        }
         if insert.entity_type != reddb_rql::ast::InsertEntityType::Row
             || insert.source.is_some()
             || insert.on_conflict.is_some()
@@ -5691,6 +5789,7 @@ impl RedDBRuntime {
             indexed_schema,
             indexed_slots,
             has_cached_indexed_slots,
+            statement,
         })))
     }
 
