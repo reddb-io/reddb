@@ -48,6 +48,7 @@ mod graph_commands;
 mod hybrid;
 mod index_ddl;
 mod join;
+pub mod joined_select;
 mod kv;
 pub mod limits;
 mod migration;

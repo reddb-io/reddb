@@ -2,6 +2,7 @@
 
 use super::error::ParseError;
 use super::filter::chain_filters;
+use super::joined_select::{check_joined_selects, JOINED_SELECT};
 use super::Parser;
 use crate::ast::{
     CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
@@ -30,7 +31,8 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(Token::RParen)?;
                 vector.alias = self.parse_join_rhs_alias()?;
-                return self.parse_join_query(QueryExpr::Vector(vector));
+                let join = self.parse_join_query(QueryExpr::Vector(vector))?;
+                return self.with_checked_selects(join);
             }
             if !self.check(&Token::Select) {
                 return Err(ParseError::new(
@@ -86,7 +88,8 @@ impl<'a> Parser<'a> {
 
         // Check for JOIN
         if self.is_join_keyword() {
-            return self.parse_join_query(QueryExpr::Table(table_query));
+            let join = self.parse_join_query(QueryExpr::Table(table_query))?;
+            return self.with_checked_selects(join);
         }
 
         // Parse optional WHERE clause
@@ -119,6 +122,15 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::Table(table_query))
+    }
+
+    /// `join`, unless it uses the columns of a SELECT that it joins in a way
+    /// that has no answer.
+    pub(super) fn with_checked_selects(&self, join: QueryExpr) -> Result<QueryExpr, ParseError> {
+        match check_joined_selects(&join) {
+            Ok(()) => Ok(join),
+            Err(message) => Err(ParseError::new(message, self.position())),
+        }
     }
 
     /// Check if current token is a join keyword
@@ -252,7 +264,7 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
-        let (source, table) = if lateral {
+        let (source, mut table) = if lateral {
             if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
                 return Err(ParseError::new(
                     "LATERAL requires CROSS JOIN or LEFT JOIN",
@@ -261,6 +273,16 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
             self.expect(Token::LParen)?;
+            let inner = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            (Some(inner), String::new())
+        } else if self.consume(&Token::LParen)? {
+            if !self.check(&Token::Select) {
+                return Err(ParseError::new(
+                    "a subquery after JOIN must start with SELECT",
+                    self.position(),
+                ));
+            }
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             (Some(inner), String::new())
@@ -276,6 +298,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if source.is_some() && !lateral {
+            let Some(name) = &alias else {
+                return Err(ParseError::new(
+                    "a SELECT after JOIN needs a name: JOIN (SELECT ...) AS name",
+                    self.position(),
+                ));
+            };
+            table = format!("{JOINED_SELECT}{name}");
+        }
 
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
@@ -351,7 +382,11 @@ impl<'a> Parser<'a> {
             }
         };
         let table_query = if let Some(inner) = source {
-            TableQuery::from_subquery(inner, alias)
+            let mut query = TableQuery::from_subquery(inner, alias);
+            if !lateral {
+                query.table = table;
+            }
+            query
         } else {
             let mut query = TableQuery::new(&table);
             query.alias = alias;
