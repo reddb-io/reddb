@@ -571,18 +571,18 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("log-dir").with_description(
             "Directory for rotating log files (defaults to the parent of --path / ./logs)",
         ),
-        FlagSchema::new("log-level")
-            .with_description(
-                "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression",
-            )
-            .with_default("info"),
+        FlagSchema::new("log-level").with_description(
+            "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression \
+             (red.config: logging.level; default: info)",
+        ),
         FlagSchema::new("log-format")
-            .with_description("Log output format")
-            .with_choices(&["pretty", "json"])
-            .with_default("pretty"),
-        FlagSchema::new("log-keep-days")
-            .with_description("Number of rotated log files to keep")
-            .with_default("14"),
+            .with_description(
+                "Log output format (red.config: logging.format; default: pretty)",
+            )
+            .with_choices(&["pretty", "json"]),
+        FlagSchema::new("log-keep-days").with_description(
+            "Number of rotated log files to keep (red.config: logging.keep_days; default: 14)",
+        ),
         FlagSchema::boolean("no-log-file")
             .with_description("Disable rotating file logs (stderr only)"),
         FlagSchema::new("http-max-handlers").with_description(
@@ -595,18 +595,14 @@ fn server_flags() -> Vec<FlagSchema> {
              requests wait FIFO (env: REDDB_HTTP_EXECUTION_WORKERS; \
              red.config: http.execution_workers; default: num_cpus)",
         ),
-        FlagSchema::new("http-handler-timeout-ms")
-            .with_description(
-                "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
-             red.config: http.handler_timeout_ms)",
-            )
-            .with_default("30000"),
-        FlagSchema::new("http-retry-after-secs")
-            .with_description(
-                "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
-             red.config: http.retry_after_secs; clamped to [1, 30])",
-            )
-            .with_default("5"),
+        FlagSchema::new("http-handler-timeout-ms").with_description(
+            "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
+             red.config: http.handler_timeout_ms; default: 30000)",
+        ),
+        FlagSchema::new("http-retry-after-secs").with_description(
+            "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
+             red.config: http.retry_after_secs; clamped to [1, 30]; default: 5)",
+        ),
         FlagSchema::new("http-max-inflight-per-principal").with_description(
             "Max concurrent in-flight HTTP requests per principal; over-cap requests \
              get a structured 429 (env: REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL; \
@@ -663,18 +659,14 @@ fn replica_flags() -> Vec<FlagSchema> {
              requests wait FIFO (env: REDDB_HTTP_EXECUTION_WORKERS; \
              red.config: http.execution_workers; default: num_cpus)",
         ),
-        FlagSchema::new("http-handler-timeout-ms")
-            .with_description(
-                "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
-                 red.config: http.handler_timeout_ms)",
-            )
-            .with_default("30000"),
-        FlagSchema::new("http-retry-after-secs")
-            .with_description(
-                "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
-                 red.config: http.retry_after_secs; clamped to [1, 30])",
-            )
-            .with_default("5"),
+        FlagSchema::new("http-handler-timeout-ms").with_description(
+            "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
+             red.config: http.handler_timeout_ms; default: 30000)",
+        ),
+        FlagSchema::new("http-retry-after-secs").with_description(
+            "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
+             red.config: http.retry_after_secs; clamped to [1, 30]; default: 5)",
+        ),
         FlagSchema::new("http-max-inflight-per-principal").with_description(
             "Max concurrent in-flight HTTP requests per principal; over-cap requests \
              get a structured 429 (env: REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL; \

@@ -1337,17 +1337,20 @@ impl RedDBRuntime {
                 if !deploy_matches {
                     seed_storage_deploy_config(store.as_ref(), options.storage_profile);
                 }
-                crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
 
                 // Config file overlay — mounted `/etc/reddb/config.json`
-                // (override path via REDDB_CONFIG_FILE). Writes keys with
-                // write-if-absent semantics so a later user `SET CONFIG`
-                // always wins. Missing file = silent no-op.
+                // (override path via REDDB_CONFIG_FILE). On the first start
+                // it replaces the defaults stored above. Later it only fills
+                // in what is missing, so a user's `SET CONFIG` always wins.
+                // It comes before the healing below, or the default of a new
+                // critical key would win. Missing file = silent no-op.
                 let overlay_path = crate::runtime::config_overlay::config_file_path();
                 let _ = crate::runtime::config_overlay::apply_config_file(
                     store.as_ref(),
                     &overlay_path,
+                    !config_already_seeded,
                 );
+                crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
                 })
             });
 
