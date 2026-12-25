@@ -1,6 +1,8 @@
 use super::*;
 use crate::application::SearchContextInput;
-use crate::storage::unified::context_index::{entity_tokens_for_search, tokenize_query};
+use crate::storage::unified::context_index::{
+    entity_tokens_for_search, tokenize_query, ContextSearchHit,
+};
 use reddb_rql::ast::Expr;
 
 #[path = "ask_budget.rs"]
@@ -959,29 +961,31 @@ impl RedDBRuntime {
         let result_limit = limit.unwrap_or(25).max(1);
 
         let store = self.inner.db.snapshot().store();
-        let fetch_limit = result_limit.saturating_mul(2).max(32);
         let mut rls_cache = HashMap::new();
 
         // Use the dedicated ContextIndex instead of _mm_index metadata
-        let hits = store
-            .context_index()
-            .search(&query, fetch_limit, allowed_collections.as_ref());
-        let mut scored: HashMap<u64, (UnifiedEntity, usize)> = HashMap::new();
-        for hit in &hits {
-            if let Some(entity) = store.get(&hit.collection, hit.entity_id) {
-                if !self.search_entity_allowed(
-                    &hit.collection,
-                    &entity,
-                    &view.snapshot,
-                    &mut rls_cache,
-                ) {
-                    continue;
-                }
-                scored
-                    .entry(hit.entity_id.raw())
-                    .or_insert((entity, hit.matched_tokens));
-            }
-        }
+        let hits = visible_hits(
+            result_limit,
+            |count| {
+                store
+                    .context_index()
+                    .search(&query, count, allowed_collections.as_ref())
+            },
+            |hit| {
+                store.get(&hit.collection, hit.entity_id).filter(|entity| {
+                    self.search_entity_allowed(
+                        &hit.collection,
+                        entity,
+                        &view.snapshot,
+                        &mut rls_cache,
+                    )
+                })
+            },
+        );
+        let mut scored: HashMap<u64, (UnifiedEntity, usize)> = hits
+            .into_iter()
+            .map(|(hit, entity)| (hit.entity_id.raw(), (entity, hit.matched_tokens)))
+            .collect();
         let index_hits = scored.len();
 
         // Fallback: global scan if ContextIndex returned nothing
@@ -1099,17 +1103,32 @@ impl RedDBRuntime {
                     .collect()
             });
         let result_limit = limit.unwrap_or(25).max(1);
-        let fetch_limit = result_limit.saturating_mul(2).max(32);
 
         let store = self.inner.db.snapshot().store();
 
         // Use the dedicated ContextIndex field-value lookup instead of _mm_field_index metadata
-        let hits = store.context_index().search_field(
-            &index,
-            &value,
-            exact,
-            fetch_limit,
-            allowed_collections.as_ref(),
+        let mut rls_cache = HashMap::new();
+        let hits = visible_hits(
+            result_limit,
+            |count| {
+                store.context_index().search_field(
+                    &index,
+                    &value,
+                    exact,
+                    count,
+                    allowed_collections.as_ref(),
+                )
+            },
+            |hit| {
+                store.get(&hit.collection, hit.entity_id).filter(|entity| {
+                    self.search_entity_allowed(
+                        &hit.collection,
+                        entity,
+                        &view.snapshot,
+                        &mut rls_cache,
+                    )
+                })
+            },
         );
         if hits.is_empty() {
             // Fallback to multimodal token search
@@ -1122,32 +1141,19 @@ impl RedDBRuntime {
             );
         }
 
-        let mut rls_cache = HashMap::new();
         let matches: Vec<ScoredMatch> = hits
             .into_iter()
-            .filter_map(|hit| {
-                store
-                    .get(&hit.collection, hit.entity_id)
-                    .and_then(|entity| {
-                        self.search_entity_allowed(
-                            &hit.collection,
-                            &entity,
-                            &view.snapshot,
-                            &mut rls_cache,
-                        )
-                        .then_some(ScoredMatch {
-                            entity,
-                            score: hit.score,
-                            components: MatchComponents {
-                                text_relevance: Some(hit.score),
-                                structured_match: Some(hit.score),
-                                filter_match: true,
-                                final_score: Some(hit.score),
-                                ..Default::default()
-                            },
-                            path: None,
-                        })
-                    })
+            .map(|(hit, entity)| ScoredMatch {
+                entity,
+                score: hit.score,
+                components: MatchComponents {
+                    text_relevance: Some(hit.score),
+                    structured_match: Some(hit.score),
+                    filter_match: true,
+                    final_score: Some(hit.score),
+                    ..Default::default()
+                },
+                path: None,
             })
             .collect();
         let index_hits = matches.len();
@@ -7566,6 +7572,34 @@ mod citation_wedge_tests {
     }
 }
 
+/// The best hits of the word index that `admit` accepts, twice as many as
+/// `limit` or all there are. The index also holds rows that the caller can't
+/// see: without a second look they take the places of rows that the caller can.
+fn visible_hits(
+    limit: usize,
+    search: impl Fn(usize) -> Vec<ContextSearchHit>,
+    mut admit: impl FnMut(&ContextSearchHit) -> Option<UnifiedEntity>,
+) -> Vec<(ContextSearchHit, UnifiedEntity)> {
+    let mut count = limit.saturating_mul(2).max(32);
+    let mut visited = HashSet::new();
+    let mut found = Vec::new();
+    loop {
+        let hits = search(count);
+        let all = hits.len() < count;
+        for hit in hits {
+            if visited.insert(hit.entity_id) {
+                if let Some(entity) = admit(&hit) {
+                    found.push((hit, entity));
+                }
+            }
+        }
+        if all || found.len() >= limit {
+            return found;
+        }
+        count = count.saturating_mul(4);
+    }
+}
+
 /// `runtime_filter_dsl_result` for one entity, for searches that cut their
 /// result before it is complete.
 fn search_result_accepted(
@@ -8198,6 +8232,34 @@ mod search_scan_tests {
         execute(&runtime, "COMMIT");
         clear_current_connection_id();
         check("after the commit", 1);
+    }
+
+    /// Rows that nobody committed took the places of the ones to return.
+    #[test]
+    fn b945_a_search_finds_all_it_can_behind_uncommitted_rows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        execute(&runtime, "CREATE TABLE people (name TEXT)");
+        // Of two equal matches, the older row comes first.
+        set_current_connection_id(7);
+        execute(&runtime, "BEGIN");
+        for _ in 0..200 {
+            execute(&runtime, "INSERT INTO people (name) VALUES ('needle')");
+        }
+        clear_current_connection_id();
+        for _ in 0..60 {
+            execute(&runtime, "INSERT INTO people (name) VALUES ('needle')");
+        }
+        let check = |when: &str| {
+            for (search, found) in found_by_each_search(&runtime, "people", "needle", "name") {
+                assert_eq!(found, 50, "{search}, {when}");
+            }
+        };
+        check("behind an open transaction");
+        set_current_connection_id(7);
+        execute(&runtime, "ROLLBACK");
+        clear_current_connection_id();
+        check("behind an undone transaction");
     }
 
     /// A search without a statement keeps to the tenant of its session.
