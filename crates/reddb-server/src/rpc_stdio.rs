@@ -25,6 +25,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::application::entity::{CreateRowInput, CreateRowsBatchInput};
 use crate::application::ports::RuntimeEntityPort;
+use crate::application::ttl_payload::LIFETIME_NAMES;
 use crate::json::{self as json, Value};
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
@@ -1442,6 +1443,10 @@ fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
         };
         if !reserved {
             properties.insert(key.clone(), value.clone());
+            // A name for the lifetime counts as both.
+            if !LIFETIME_NAMES.contains(&key.as_str()) {
+                normalized.remove(key);
+            }
         }
     }
     if !properties.is_empty() {
@@ -2891,6 +2896,13 @@ mod tests {
         );
         assert!(query.contains("\"alice\""), "got: {query}");
         assert!(query.contains("\"bob\""), "got: {query}");
+
+        // With `properties` the item is no flat one.
+        let resp = handle(
+            &rt,
+            r#"{"jsonrpc":"2.0","id":4,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","properties":{"name":"eve"},"age":3}]}}"#,
+        );
+        assert!(resp.contains("unknown name 'age'"), "got: {resp}");
     }
 
     #[test]

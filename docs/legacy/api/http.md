@@ -250,6 +250,9 @@ bulk insert of the client libraries. There are two limits:
 - **In a cluster,** the items before the refused one stay. If you send the list again, give its rows a
   `PRIMARY KEY`, so that none is stored twice.
 
+An item with a name that the endpoint doesn't know is refused. Write your own values into `fields`
+(rows), `properties` (nodes and edges), `metadata` (vectors) or `body` (documents).
+
 ### Bulk Insert Performance
 
 The `/collections/{name}/bulk/rows` endpoint uses a fast path with single-lock batching when the paged storage engine is active. For maximum throughput from non-Rust clients, prefer bulk endpoints over individual row inserts.
