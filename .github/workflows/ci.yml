@@ -12,11 +12,10 @@ defaults:
   run:
     shell: bash
 jobs:
-  kill:
-    name: Kills inside a save, disk ${{ matrix.disk }}, turn ${{ matrix.turn }}
+  kept:
+    name: The kept folder, four programs
     runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    strategy: { fail-fast: false, matrix: { disk: [slow], turn: [1, 2, 3] } }
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - env: { GH_TOKEN: "${{ github.token }}" }
@@ -25,17 +24,8 @@ jobs:
           get 51782603662 red-main main
           get 51786168004 red main_repaired
           get 51780050097 linux-x86_64 v28
-          sha256sum red-*; lscpu | grep "Model name"; free -m | head -2
-          if [ ${{ matrix.disk }} = slow ]; then
-            part=$(findmnt -no SOURCE -T /tmp); disk=$(lsblk -no PKNAME "$part" | head -1); number=$(lsblk -dno MAJ:MIN "/dev/${disk:-$(basename "$part")}" | tr -d ' ')
-            echo +io | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
-            sudo mkdir -p /sys/fs/cgroup/slow; echo "$number wiops=1500 wbps=60000000" | sudo tee /sys/fs/cgroup/slow/io.max
-            echo $$ | sudo tee /sys/fs/cgroup/slow/cgroup.procs >/dev/null; cat /proc/self/cgroup
-          fi
-          dd if=/dev/zero of=/tmp/probe bs=4k count=2000 oflag=dsync 2>&1 | tail -1; rm /tmp/probe
-          python3 -u kill_inside.py 25 v28=./red-v28 main=./red-main main_repaired=./red-main_repaired
-      - if: ${{ failure() }}
-        run: ls -la /tmp/kill-* || true; tar czf kept.tgz -C /tmp $(cd /tmp && ls -d kill-*) || true
-      - if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "kept-${{ matrix.disk }}-${{ matrix.turn }}", path: kept.tgz }
+          gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64 -O red-v27; chmod +x red-v27; ./red-v27 --version
+          sha256sum red-*
+          gh run download 51797903270 -R reddb-io/reddb -n kept-slow-1 -D kept; tar xzf kept/kept.tgz -C /tmp; folder=$(ls -d /tmp/kill-*); du -sh "$folder"
+          (cd "$folder" && sha256sum data.rdb data.rdb-uwal)
+          python3 -u open_kept.py "$folder" 3 v27=./red-v27 v28=./red-v28 main=./red-main main_repaired=./red-main_repaired
