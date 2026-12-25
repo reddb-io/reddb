@@ -28,6 +28,8 @@ const EXCHANGE_HOLD: Duration = Duration::from_millis(5);
 const PIECE_PAGES_FIRST: usize = 512;
 const PIECE_PAGES_MIN: usize = 64;
 const PIECE_PAGES_MAX: usize = 4_096;
+/// Pieces in a row that others may take the epoch from, a definition each.
+const PIECES_LOST_MAX: usize = 8;
 /// Writers run as long as a slice held them, and shorter when they change rows
 /// faster than the slices write them.
 const PAUSE_MIN: Duration = Duration::from_millis(1);
@@ -97,6 +99,8 @@ pub(super) enum SliceOutcome {
     Written(Vec<EntityId>),
     /// A reader holds the base.
     Refused,
+    /// Another checkpoint took the pages back. The rows are still to be written.
+    Lost,
     /// The checkpoint has to do the rest its own way.
     Stopped(&'static str),
 }
@@ -210,10 +214,15 @@ impl UnifiedStore {
         let mut pages_max = PIECE_PAGES_FIRST;
         let mut refused: Option<Instant> = None;
         let mut pieces = 0_usize;
+        let mut lost = 0_usize;
         let mut held_total = Duration::ZERO;
         let mut held_max = Duration::ZERO;
         let mut writers_run_until = started;
         while next < delta.rows.len() {
+            if lost > PIECES_LOST_MAX {
+                tracing::info!(collection = %name, next, "others end the pieces of a delta");
+                return Ok(None);
+            }
             if built.is_none() {
                 match self.build_piece(
                     pager,
@@ -226,6 +235,10 @@ impl UnifiedStore {
                     &mut changed,
                 )? {
                     Build::Finished(piece) => built = Some(piece),
+                    Build::Lost => {
+                        lost += 1;
+                        continue;
+                    }
                     Build::Stopped(reason) => {
                         tracing::info!(collection = %name, next, reason, "the pieces of a delta end early");
                         return Ok(None);
@@ -261,6 +274,7 @@ impl UnifiedStore {
                     deferred.extend(rows);
                     next = piece.end;
                     refused = None;
+                    lost = 0;
                     pieces += 1;
                     let ratio = EXCHANGE_HOLD.as_secs_f64() / held.as_secs_f64().max(1e-6);
                     // One that was small for lack of rows says little.
@@ -282,6 +296,10 @@ impl UnifiedStore {
                     deferred.extend_from_slice(&delta.rows[next..]);
                     self.record_sliced_delta(name, manager, &delta, deferred);
                     return Ok(None);
+                }
+                SliceOutcome::Lost => {
+                    lost += 1;
+                    built = None;
                 }
                 SliceOutcome::Stopped(reason) => {
                     tracing::info!(collection = %name, next, reason, "the pieces of a delta end early");
