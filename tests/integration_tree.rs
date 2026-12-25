@@ -178,6 +178,8 @@ fn a_tree_works_after_a_restart() {
             .expect("forest")
             .try_for_each_entity(usize::MAX, |entity| {
                 match entity.kind {
+                    // A removed row that waits for the next cleaning.
+                    _ if entity.xmax != 0 => {}
                     EntityKind::GraphNode(_) => nodes += 1,
                     EntityKind::GraphEdge(_) => edges += 1,
                     _ => {}

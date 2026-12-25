@@ -20,6 +20,7 @@
 
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
+use super::tree_writer::TreeWriter;
 use super::*;
 use crate::replication::cdc::ChangeRecord;
 
@@ -198,6 +199,33 @@ impl Drop for DeferredUpdate {
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
+        }
+    }
+}
+
+/// What a statement that deletes rows locks before it begins.
+enum LocksOfDelete {
+    All(crate::runtime::lock_order::CollectionLocks),
+    Rows(crate::runtime::lock_order::LocksBeforeKeys),
+}
+
+/// Held for the whole statement.
+#[allow(dead_code)]
+enum HeldLocksOfDelete<'a> {
+    All(crate::runtime::lock_order::HeldCollectionLocks<'a>),
+    Rows(
+        (
+            Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
+            crate::runtime::lock_order::TopologyRead<'a>,
+        ),
+    ),
+}
+
+impl LocksOfDelete {
+    fn lock(&self) -> HeldLocksOfDelete<'_> {
+        match self {
+            Self::All(locks) => HeldLocksOfDelete::All(locks.lock()),
+            Self::Rows(locks) => HeldLocksOfDelete::Rows(locks.lock()),
         }
     }
 }
@@ -526,12 +554,15 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_insert_writer(None, f)
+        self.with_insert_writer(None, None, f)
     }
 
-    fn with_insert_writer<T>(
+    /// `document` is the statement of a document insert, `tree` a command that
+    /// changes a tree.
+    pub(super) fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
+        tree: Option<&TreeWriter<'_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
@@ -568,6 +599,40 @@ impl RedDBRuntime {
             return result;
         }
         self.checkpoint_before_statement()?;
+        let locks = match tree {
+            Some(tree) => Some(self.locks_to_delete_from(tree.collection)?),
+            None => None,
+        };
+        let mut last_lsn = 0;
+        let result = {
+            let _locks = locks.as_ref().map(LocksOfDelete::lock);
+            // The locks of a change let no other command in anyway.
+            let _turn = match (tree, &locks) {
+                (Some(tree), Some(LocksOfDelete::Rows(_))) => Some(tree.wait_for_turn(self)),
+                _ => None,
+            };
+            let result = self.write_as_inserts(document, tree.is_some(), &mut last_lsn, f);
+            if let Some(tree) = tree {
+                tree.finish(result.is_ok());
+            }
+            result
+        };
+        let sent = self.send_logged_records(last_lsn);
+        let value = result?;
+        sent?;
+        Ok(value)
+    }
+
+    /// The part of [`Self::with_insert_writer`] that needs its locks. Sets
+    /// `last_lsn` to the last record for the replicas.
+    fn write_as_inserts<T>(
+        &self,
+        document: Option<&InsertQuery>,
+        one_record: bool,
+        last_lsn: &mut u64,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let connection_id = current_connection_id();
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
@@ -581,7 +646,7 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
-            records,
+            mut records,
             mut graph_writer,
         } = capture.finish();
         if result.is_err() {
@@ -607,7 +672,6 @@ impl RedDBRuntime {
                 && matches!(self.vcs_is_versioned(&query.table), Ok(false))
         });
         let mut pending = None;
-        let mut last_lsn = 0;
         let published = deletions
             .publish(self, || {
                 updates.prepare()?;
@@ -625,8 +689,12 @@ impl RedDBRuntime {
                     updates.commit();
                     return Ok(());
                 }
+                if one_record {
+                    super::transactional_replication::forget_outdated_rows(&store, &mut records)?;
+                    records = super::queue_records::join(records);
+                }
                 let logged = self.log_rows_and_records(actions, records, 0)?;
-                last_lsn = self.finish_logged_records(logged)?;
+                *last_lsn = self.finish_logged_records(logged)?;
                 self.publish_turbo_batch(connection_id);
                 if let Some(writer) = &mut graph_writer {
                     writer.commit();
@@ -650,9 +718,7 @@ impl RedDBRuntime {
                 Ok(())
             });
         self.flush_deferred_cache_invalidation();
-        let sent = self.send_logged_records(last_lsn);
         published?;
-        sent?;
         result
     }
 
@@ -676,7 +742,7 @@ impl RedDBRuntime {
                         c.declared_model == crate::catalog::CollectionModel::Document
                     }));
         if is_document_insert {
-            self.with_insert_writer(Some(query), f)
+            self.with_insert_writer(Some(query), None, f)
         } else if Self::is_vector_batch(query)
             || (matches!(
                 query.entity_type,
@@ -901,6 +967,17 @@ impl RedDBRuntime {
         )
     }
 
+    /// The same choice as in `execute_delete`.
+    fn locks_to_delete_from(&self, table: &str) -> RedDBResult<LocksOfDelete> {
+        Ok(
+            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
+                LocksOfDelete::All(self.locks_to_change(table))
+            } else {
+                LocksOfDelete::Rows(self.locks_before_keys(table))
+            },
+        )
+    }
+
     /// A whole statement, and then its records for the replicas.
     fn with_deferred_store_wal_and_records<T>(
         &self,
@@ -971,17 +1048,11 @@ impl RedDBRuntime {
             return f();
         }
 
-        // The same choice as in `execute_delete`.
-        let (mut all_locks, mut row_locks) = (None, None);
-        if let Some(table) = deletes_from {
-            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
-                all_locks = Some(self.locks_to_change(table));
-            } else {
-                row_locks = Some(self.locks_before_keys(table));
-            }
-        }
-        let _all_locks = all_locks.as_ref().map(|locks| locks.lock());
-        let _row_locks = row_locks.as_ref().map(|locks| locks.lock());
+        let locks = match deletes_from {
+            Some(table) => Some(self.locks_to_delete_from(table)?),
+            None => None,
+        };
+        let _locks = locks.as_ref().map(LocksOfDelete::lock);
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
