@@ -104,6 +104,8 @@ thread_local! {
     pub(super) static BETWEEN_SLICES: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
     pub(super) static SLICES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Slices that stopped the writers, written or not.
+    pub(super) static SLICES_BEGUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl UnifiedStore {
@@ -207,16 +209,28 @@ impl UnifiedStore {
         while next < delta.rows.len() {
             let end = delta.rows.len().min(next + slice_rows);
             let mut held = Duration::ZERO;
-            let outcome = self.publish_delta_slice(
-                pager,
-                commit,
-                name,
-                manager,
-                &delta,
-                &delta.rows[next..end],
-                &mut changed,
-                &mut held,
-            )?;
+            // A long read is waited for here, where writers go on. The slice
+            // itself waits only for a reader that comes in between.
+            let free = super::checkpoint_delta::readers_leave(
+                super::checkpoint_delta::READER_PIN_WAIT,
+                || self.readers_hold_trees(name, manager),
+            );
+            let outcome = if free {
+                #[cfg(test)]
+                SLICES_BEGUN.with(|begun| begun.set(begun.get() + 1));
+                self.publish_delta_slice(
+                    pager,
+                    commit,
+                    name,
+                    manager,
+                    &delta,
+                    &delta.rows[next..end],
+                    &mut changed,
+                    &mut held,
+                )?
+            } else {
+                SliceOutcome::Refused
+            };
             held_total += held;
             held_max = held_max.max(held);
             match outcome {
@@ -278,6 +292,24 @@ impl UnifiedStore {
             "a delta went into its base in slices"
         );
         Ok(Some(delta.rows.len()))
+    }
+
+    /// Whether a read is using a tree that a slice of `name` would change. The
+    /// slice checks each of them again with the writers stopped.
+    fn readers_hold_trees(&self, name: &str, manager: &SegmentManager) -> bool {
+        let shared = |tree: &Arc<BTree>, owners: usize| {
+            Arc::strong_count(tree) > owners || tree.has_retirement_readers()
+        };
+        // The store and the base of the collection each hold one. One lock
+        // at a time: a slice takes them in an order of its own.
+        let data = self
+            .btree_indices
+            .read()
+            .get(name)
+            .is_some_and(|tree| shared(tree, 2));
+        data || self.key_indices.read().get(name).is_some_and(|keys| {
+            shared(&keys.tree, 2) || keys.secondary.values().any(|index| shared(&index.tree, 1))
+        }) || !manager.backing_is_free()
     }
 
     fn list_delta(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<ListedDelta> {
