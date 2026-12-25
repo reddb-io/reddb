@@ -3544,6 +3544,38 @@ mod receipt_tests {
         });
     }
 
+    /// A primary keeps all rows in memory. When a new version does not fit,
+    /// the short way leaves the statement to the long way, which refuses it.
+    #[test]
+    fn the_short_way_asks_for_memory_on_a_primary() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("memory.rdb"));
+        one_row_update_table(&rt);
+        let update = || {
+            rt.try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+        };
+        let base = rt.primary_logical_head_lsn();
+        let mut full = Vec::new();
+        let mut bytes = rt.memory_accounting().budget().resolved_bytes;
+        while bytes > 0 {
+            match rt.try_reserve_memory_growth(bytes) {
+                Some(part) => full.push(part),
+                None => bytes /= 2,
+            }
+        }
+        assert!(update().is_none(), "the short way without memory");
+        assert_eq!(rt.primary_logical_head_lsn(), base);
+
+        drop(full);
+        update().expect("the short way").unwrap();
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base + 1);
+    }
+
     /// A primary that lost its lease refuses the short way like every write.
     #[test]
     fn a_primary_without_its_lease_refuses_the_short_way() {
