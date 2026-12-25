@@ -508,6 +508,59 @@ fn a_checkpoint_during_the_slices_of_another_one_is_complete() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// What a power cut can leave of pages that a checkpoint was writing: any of
+/// their blocks may be new while the others are old. Every page whose image
+/// the log keeps can be such a page. Answers with their number.
+fn tear_the_pages_a_checkpoint_changed(path: &Path) -> usize {
+    use crate::storage::engine::PAGE_SIZE;
+    use crate::storage::wal::{WalReader, WalRecord};
+    use reddb_file::page_ownership_journal::PageOwnershipRecord;
+    const BLOCK: usize = 4_096;
+    let mut images = BTreeMap::new();
+    let log = reddb_file::layout::unified_wal_path(path);
+    for record in WalReader::open(&log).expect("log").iter() {
+        match record {
+            Ok((_, WalRecord::FullPageImage { page_id, data, .. })) => {
+                images.insert(page_id, data);
+            }
+            Ok((_, WalRecord::PageOwnership { record })) => {
+                if matches!(
+                    record,
+                    PageOwnershipRecord::Begin { .. } | PageOwnershipRecord::Finish { .. }
+                ) {
+                    images.clear();
+                }
+            }
+            Ok(_) => {}
+            // The kill cut the last write.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let mut file = std::fs::read(path).expect("pages");
+    for (number, (&id, image)) in images.iter().enumerate() {
+        let at = id as usize * PAGE_SIZE;
+        let page = &mut file[at..at + PAGE_SIZE];
+        page.copy_from_slice(image);
+        let new = match number % 5 {
+            // The header is old, and one or all of the other blocks are new.
+            0 => BLOCK..PAGE_SIZE,
+            1 => PAGE_SIZE - BLOCK..PAGE_SIZE,
+            // The header is new, and the rest old.
+            2 => 0..BLOCK,
+            // A single byte, the last one.
+            3 => PAGE_SIZE - 1..PAGE_SIZE,
+            // Nothing of it was written.
+            _ => 0..0,
+        };
+        for byte in &mut page[new] {
+            *byte ^= 0x5a;
+        }
+    }
+    std::fs::write(path, file).expect("half-written pages");
+    images.len()
+}
+
 const KILL: &str = "REDDB_TEST_KILL_IN_SLICES";
 const STORE: &str = "REDDB_TEST_KILL_IN_SLICES_STORE";
 
@@ -523,7 +576,20 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         .expect("module of a crate")
         .1;
     let test = format!("{module}::a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit");
-    for kill in ["0", "1", "2", "4", "9", "collections", "published", "cut"] {
+    let mut torn_pages = Vec::new();
+    for (kill, torn) in [
+        ("0", false),
+        ("1", false),
+        ("2", false),
+        ("4", false),
+        ("9", false),
+        ("collections", false),
+        ("published", false),
+        ("cut", false),
+        ("4", true),
+        ("9", true),
+        ("collections", true),
+    ] {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("slices.rdb");
         let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -550,6 +616,12 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         for gap in 0..kill.parse::<usize>().map_or(GAPS, |gap| gap + 1) {
             committed.between_slices(gap);
         }
+        if torn {
+            torn_pages.push((kill, tear_the_pages_a_checkpoint_changed(&path)));
+        }
+        let kill = format!("{kill}, half-written pages: {torn}");
+        // For a store that does not open.
+        eprintln!("killed at {kill}: {torn_pages:?}");
         let store = open(&path);
         check(&store, &committed.rows, &format!("killed at {kill}"));
         store.checkpoint().expect("checkpoint after the kill");
@@ -563,4 +635,9 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         drop(store);
         assert_file_is_clean(&path);
     }
+    // Every way to tear a page was used.
+    assert!(
+        torn_pages.iter().any(|(_, pages)| *pages >= 5),
+        "{torn_pages:?}"
+    );
 }
