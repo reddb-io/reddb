@@ -96,6 +96,30 @@ mod tests {
     }
 
     #[test]
+    fn graph_rules_are_seen_as_soon_as_a_definition_changes() {
+        let cache = CollectionContractCache::default();
+        let without = fixture();
+        let mut with = without.clone();
+        with.graph_contract = Some(Default::default());
+        let asks = |loaded: &CollectionContract| {
+            cache.has_graph_rules_or_bypass(false, || vec![loaded.clone()])
+        };
+
+        assert!(!asks(&without));
+        assert!(!asks(&with), "the answer is kept while nothing changes");
+        cache.insert(with.clone());
+        assert!(asks(&without));
+        cache.insert(without.clone());
+        assert!(!asks(&with));
+        cache.replace([(with.name.clone(), Arc::new(with.clone()))].into());
+        assert!(asks(&without));
+        cache.remove(&with.name);
+        assert!(!asks(&with));
+        cache.invalidate();
+        assert!(asks(&with), "the definitions are read again");
+    }
+
+    #[test]
     fn contract_cache_coalesces_reconnect_storm_into_single_load() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let cache = Arc::new(CollectionContractCache::default());

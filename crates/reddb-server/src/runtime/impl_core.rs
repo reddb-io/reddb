@@ -2164,11 +2164,7 @@ impl RedDBRuntime {
                             });
                         let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
-                        let has_graph_contracts = self
-                            .db()
-                            .collection_contracts()
-                            .iter()
-                            .any(|contract| contract.graph_contract.is_some());
+                        let has_graph_contracts = self.db().has_graph_rules();
                         let has_foreign_keys = self.db().has_foreign_keys(None);
                         // A COMMIT that fails undoes its updates while it holds the
                         // keys and the store lock.

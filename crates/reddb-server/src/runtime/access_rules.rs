@@ -2213,6 +2213,55 @@ mod tests {
         check(&replica);
     }
 
+    /// The database that follows has answered "no graph has rules" once.
+    #[test]
+    fn the_first_rules_of_a_graph_reach_the_next_commit_of_a_replica() {
+        use reddb_engine::catalog::GraphContract;
+        let directory = tempfile::tempdir().expect("directory");
+        let path = |name: &str| directory.path().join(name);
+        let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
+        let (replica, _copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        primary.execute_query("CREATE GRAPH people").expect("graph");
+        follow(&primary, &replica, &applier);
+        let on = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            let answer = replica.execute_query(sql).map(|_| ());
+            clear_current_connection_id();
+            answer
+        };
+        let nodes = "INSERT INTO people NODE (label, node_type)                      VALUES ('alice', 'Person'), ('acme', 'Company')";
+        for sql in ["BEGIN", nodes, "COMMIT"] {
+            on(1, sql).expect(sql);
+        }
+        assert!(!replica.db().has_graph_rules());
+
+        let rules = r#"{"vertex_types": {"Person": {"properties": {}}, "Company": {"properties": {}}},
+            "edge_types": {"WORKS_AT": {"from_type": "Person", "to_type": "Company", "properties": {}}}}"#;
+        let rules = GraphContract::from_json(rules).expect("rules");
+        primary
+            .set_graph_contract("people", Some(rules.clone()))
+            .expect("rules");
+        follow(&primary, &replica, &applier);
+        let received = replica.db().collection_contract("people").expect("graph");
+        assert_eq!(received.graph_contract, Some(rules));
+        assert!(replica.db().has_graph_rules());
+
+        // Each transaction is right alone; together they leave an edge to nothing.
+        let edge = "INSERT INTO people EDGE (label, \"from\", \"to\")                     VALUES ('WORKS_AT', 'alice', 'acme')";
+        for (connection, sql) in [
+            (1, "BEGIN"),
+            (2, "BEGIN"),
+            (2, "DELETE FROM people WHERE label = 'acme'"),
+            (1, edge),
+            (1, "COMMIT"),
+        ] {
+            on(connection, sql).expect(sql);
+        }
+        let error = on(2, "COMMIT").expect_err("an edge without its company");
+        assert!(error.to_string().contains("missing endpoint"), "{error}");
+    }
+
     #[test]
     fn settings_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");
