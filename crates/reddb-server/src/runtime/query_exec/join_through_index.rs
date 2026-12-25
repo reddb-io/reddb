@@ -20,7 +20,6 @@
 use super::*;
 use crate::catalog::{CollectionModel, SchemaMode};
 use crate::physical::CollectionContract;
-use crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for;
 use crate::runtime::impl_core::{capture_current_snapshot, CurrentSnapshotGuard, SnapshotContext};
 use crate::runtime::index_store::{
     value_to_sorted_key, IndexMethodKind, IndexStore, RegisteredIndex,
@@ -624,7 +623,7 @@ impl Reader<'_> {
         let table = side.table.table.as_str();
         let (indexes, snapshot) = (self.indexes, &self.snapshot);
         if !super::super::runtime_indexes_queryable(table, indexes)
-            || snapshot_requires_index_fallback_for(snapshot, table)
+            || snapshot.index_is_behind(table)
         {
             return Ok(None);
         }
@@ -632,9 +631,7 @@ impl Reader<'_> {
         let current = || {
             !indexes.indexed_mutation_active_for(table)
                 && generation == indexes.indexed_mutation_generation_for(table)
-                && !snapshot
-                    .manager
-                    .real_writer_of_began_after(&snapshot.snapshot, table)
+                && !snapshot.writer_began_after(table)
         };
         if !current() || !indexes.await_insert_publications(table, Some(&snapshot.snapshot)) {
             return Ok(None);

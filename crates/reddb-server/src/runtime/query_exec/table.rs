@@ -1629,7 +1629,8 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     ) else {
         return execute_runtime_canonical_table_query_indexed(db, query, queryable);
     };
-    // A transaction, AS OF or a branch pins the snapshot: nothing to wait for.
+    // A transaction, AS OF or a branch pins the snapshot: nothing to wait
+    // for, and no newer one to read with.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
         || !indexed_query_can_retry(db, query, store)
         || crate::runtime::function_budget::stored_function_active()
@@ -1668,14 +1669,12 @@ fn try_indexed_table_query(
     index_store: &super::index_store::IndexStore,
     mut snapshot: crate::runtime::impl_core::SnapshotContext,
 ) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
-    if crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-        &snapshot,
-        &query.table,
-    ) {
+    if snapshot.index_is_behind(&query.table) {
         return None;
     }
-    // Any hidden writers change other collections: for this read the indexes
-    // are current. The executor consults the installed snapshot.
+    // Any hidden writers change other collections, and a transaction's own
+    // changes are in the indexes: for this read they are current. The executor
+    // consults the installed snapshot, which still tells the versions apart.
     snapshot.requires_index_fallback = false;
     snapshot.hidden_writers_only = false;
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
@@ -1686,7 +1685,7 @@ fn try_indexed_table_query(
         || crate::runtime::function_budget::stored_function_active()
         || index_store.indexed_mutation_active_for(&query.table)
         || !index_store.await_insert_publications(&query.table, Some(&snapshot.snapshot))
-        || snapshot_index_is_stale(&snapshot, &query.table)
+        || snapshot.writer_began_after(&query.table)
     {
         return None;
     }
@@ -1705,7 +1704,7 @@ fn try_indexed_table_query(
     // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
-        || snapshot_index_is_stale(&snapshot, &query.table)
+        || snapshot.writer_began_after(&query.table)
     {
         return None;
     }
@@ -1767,7 +1766,7 @@ fn try_geo_index_query(
         || query.having_expr.is_some()
         || !effective_table_group_by_exprs(query).is_empty()
         || crate::runtime::function_budget::stored_function_active()
-        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(snapshot, table)
+        || snapshot.index_is_behind(table)
     {
         return None;
     }
@@ -1788,7 +1787,7 @@ fn try_geo_index_query(
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
     if index_store.indexed_mutation_active_for(table)
         || !index_store.await_insert_publications(table, Some(&snapshot.snapshot))
-        || snapshot_index_is_stale(snapshot, table)
+        || snapshot.writer_began_after(table)
     {
         return None;
     }
@@ -2066,17 +2065,6 @@ fn indexed_pure_expr(expr: &reddb_rql::ast::Expr) -> bool {
         } => indexed_pure_expr(target) && indexed_pure_expr(low) && indexed_pure_expr(high),
         _ => false,
     }
-}
-
-/// Whether writers that started after the snapshot was taken may have left
-/// the secondary indexes behind it.
-fn snapshot_index_is_stale(
-    snapshot: &crate::runtime::impl_core::SnapshotContext,
-    table: &str,
-) -> bool {
-    snapshot
-        .manager
-        .real_writer_of_began_after(&snapshot.snapshot, table)
 }
 
 // A plain TEXT prefix has the same byte order in LIKE and in the index.
