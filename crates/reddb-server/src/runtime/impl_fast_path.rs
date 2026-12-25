@@ -119,13 +119,19 @@ impl FastParamUpdatePlan {
     /// what `try_get_cold_with_metadata` gave for it, if it came from disk.
     /// Ask under the publication lock: nobody else replaces a version then. If
     /// another writer was first, the full executor reports the conflict.
+    ///
+    /// A row from disk has a copy in memory as soon as anybody marks it. The
+    /// file itself, and with it the revision, stays the same.
     fn is_still_current(
         &self,
         id: crate::storage::unified::EntityId,
         cold: &Option<(Option<crate::storage::Metadata>, u64)>,
     ) -> bool {
         match cold {
-            Some((_, revision)) => self.manager.is_cold_unchanged(id, *revision),
+            Some((_, revision)) => {
+                self.manager.get_with(id, |_| ()).is_none()
+                    && self.manager.is_cold_unchanged(id, *revision)
+            }
             None => self.manager.get_with(id, |old| old.xmax == 0) == Some(true),
         }
     }
