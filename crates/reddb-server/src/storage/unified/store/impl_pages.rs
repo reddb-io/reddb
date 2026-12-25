@@ -3677,6 +3677,14 @@ impl UnifiedStore {
         self.save_holds_writers.load(Ordering::Acquire)
     }
 
+    /// A tree is about to be changed in place: no read may be able to take it.
+    fn assert_trees_shut(&self) {
+        debug_assert!(
+            self.btree_indices.try_read().is_none(),
+            "a read can take a tree while it is changed in place"
+        );
+    }
+
     pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
@@ -4026,6 +4034,7 @@ impl UnifiedStore {
                 .filter(|_| !repack && !row_blocks.contains_key(name))
             {
                 let caught_up = btree_indices.without_reads(|_| {
+                    self.assert_trees_shut();
                     prepared_col.catch_up_in_checkpoint(
                         self,
                         manager,
@@ -4063,6 +4072,7 @@ impl UnifiedStore {
                 {
                     let prepared_delta = prepared.and_then(|p| p.sparse_delta(name));
                     let sparse = btree_indices.without_reads(|trees| {
+                        self.assert_trees_shut();
                         let tree = &trees[name];
                         let sparse = self.sparse_checkpoint_tree(
                             name,
