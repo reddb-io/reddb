@@ -1303,14 +1303,10 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
     }
 
     let repl = primary.primary_replication().expect("primary replication");
-    let (current_lsn, durable_lsn, syncs_total, records_total) = repl.projection_stats();
+    let (current_lsn, durable_lsn, syncs_total, _) = repl.projection_stats();
     assert!(
         current_lsn >= 20,
         "expected at least 20 logical records, got {current_lsn}"
-    );
-    assert!(
-        records_total >= 20,
-        "expected projection_records_total >= 20, got {records_total}"
     );
     assert!(
         syncs_total <= 2,
@@ -1323,8 +1319,13 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
 
     // Explicit flush must advance durable_projection_lsn to current_lsn.
     primary.flush().expect("flush should sync projections");
-    let (after_cur, after_dur, _, _) = repl.projection_stats();
+    let (after_cur, after_dur, _, records_total) = repl.projection_stats();
     assert_eq!(after_dur, after_cur);
+    // Counted when a worker has written them, a moment after each INSERT.
+    assert!(
+        records_total >= 20,
+        "expected projection_records_total >= 20, got {records_total}"
+    );
 
     // Clean drop + reopen must preserve every record in both WAL segment and spool.
     drop(primary);
