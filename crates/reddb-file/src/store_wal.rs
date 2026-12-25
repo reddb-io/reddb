@@ -627,6 +627,22 @@ pub fn visit_store_wal_entity_records(
     Ok(())
 }
 
+/// Whether `bytes`, which may be cut off, are the beginning of an action:
+/// version, kind and the name of its collection.
+pub(crate) fn begins_as_store_wal_action(bytes: &[u8]) -> bool {
+    let [STORE_WAL_ACTION_VERSION, 1..=9, rest @ ..] = bytes else {
+        return false;
+    };
+    let mut position = 0;
+    let Ok(length) = read_u32(rest, &mut position) else {
+        return false;
+    };
+    let name = position
+        .checked_add(length as usize)
+        .and_then(|end| rest.get(position..end));
+    name.is_some_and(|name| std::str::from_utf8(name).is_ok())
+}
+
 pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionFrame> {
     if bytes.len() < 2 {
         return Err(io::Error::new(
