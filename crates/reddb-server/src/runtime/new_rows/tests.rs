@@ -328,3 +328,56 @@ fn removed_rows_reach_the_replicas_once() {
         assert_eq!(ids(&primary(&directory)), after, "{setup:?}");
     }
 }
+
+/// The rows of a refresh and what replicas get are one write.
+#[test]
+fn a_refresh_whose_write_fails_keeps_the_rows_from_before() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE TABLE s (id INT, n INT)");
+    run(&runtime, "INSERT INTO s (id, n) VALUES (1, 5)");
+    run(
+        &runtime,
+        "CREATE MATERIALIZED VIEW t AS SELECT id, n FROM s",
+    );
+    run(&runtime, "REFRESH MATERIALIZED VIEW t");
+    run(&runtime, "INSERT INTO s (id, n) VALUES (2, 6), (3, 6)");
+    let from = runtime
+        .primary_replication()
+        .expect("primary")
+        .current_logical_lsn();
+    let refreshes = |runtime: &RedDBRuntime| {
+        let primary = runtime.primary_replication().expect("primary");
+        primary.sync_durable_projections().expect("sent");
+        let spool = primary.logical_wal_spool.as_ref().expect("records");
+        let records = spool.read_since(from, 10_000).expect("records");
+        let records = records
+            .iter()
+            .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"));
+        let mut records: Vec<_> = records
+            .filter(|record| record.operation == ChangeOperation::Refresh)
+            .collect();
+        records.retain(|record| record.collection == "t");
+        assert!(records.iter().all(|record| record.metadata.is_some()));
+        records
+            .iter()
+            .map(|record| record.refresh_records.as_ref().expect("rows").len())
+            .collect::<Vec<_>>()
+    };
+    let store = runtime.db().store();
+    let fail = &store.test_fail_deferred_wal_append;
+    fail.store(true, Ordering::Release);
+    runtime
+        .execute_query("REFRESH MATERIALIZED VIEW t")
+        .expect_err("a failed write");
+    assert!(!fail.load(Ordering::Acquire));
+    drop(store);
+    assert_eq!(run(&runtime, "SELECT id FROM t"), 1);
+    assert_eq!(refreshes(&runtime), Vec::<usize>::new());
+
+    run(&runtime, "REFRESH MATERIALIZED VIEW t");
+    assert_eq!(run(&runtime, "SELECT id FROM t"), 3);
+    assert_eq!(refreshes(&runtime), [3]);
+    drop(runtime);
+    assert_eq!(run(&primary(&directory), "SELECT id FROM t"), 3);
+}
