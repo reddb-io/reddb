@@ -1,9 +1,5 @@
 # CLI logical JSON export
 
-> [!IMPORTANT]
-> **These steps need a version after v1.62.24.** With v1.62.24 or earlier, follow
-> [the page of v1.62.24](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md).
-
 `red dump` writes the current rows of tables, documents and key-value
 collections as JSON lines, together with their definitions. `red restore` creates the
 tables from it and imports the rows. It is not a full copy: for recovery or moving a

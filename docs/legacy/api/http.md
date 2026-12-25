@@ -117,9 +117,9 @@ The engine's result cache defaults to a 30-second TTL and 1,000 entries, configu
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `GET` | `/health` | Health with details. `503` when degraded |
-| `GET` | `/health/live` | Does the process answer? For restarts |
-| `GET` | `/health/ready` | Can the server take requests? For traffic |
-| `GET` | `/health/startup` | Has the start finished? |
+| `GET` | `/health/live` | Can answer during [recovery](../reference/health.md#during-recovery) |
+| `GET` | `/health/ready` | Send queries when this returns 200 |
+| `GET` | `/health/startup` | Local startup has finished, even if the member still needs a quorum lease or its first range copies |
 | `GET` | `/ready` | Readiness probe |
 | `GET` | `/ready/query` | Query readiness |
 | `GET` | `/ready/write` | Write readiness |
@@ -215,8 +215,8 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 ## Entity CRUD
 
 > [!WARNING]
-> In a cluster, create the table first and write only with SQL over `POST /query`.
-> Other writes [can be lost](../reference/limitations.md#known-issues).
+> In a cluster, create the table first, and write with SQL. Calls without SQL
+> [are refused there](../reference/limitations.md#known-issues).
 
 | Method | Path | Description |
 |:-------|:-----|:------------|
@@ -1106,8 +1106,7 @@ RedDB ID `rid`, source `collection`, and item `kind`. Use `next_lsn` as the
 | `POST` | `/backup/trigger` | Force an immediate backup outside the scheduled interval |
 
 These backups need a remote store and a database in a single file without a
-vault. Check that the answer has `"uploaded": true`. With a folder as the store, also
-[check where the backups are](../operations/backup.md#check-where-your-online-backups-are).
+vault. Check that the answer has `"uploaded": true`.
 For all other setups, use a [stopped copy](../operations/backup.md).
 
 Check backup status:
@@ -1139,7 +1138,8 @@ curl http://127.0.0.1:5000/recovery/restore-points
 You can enable and tune backups and CDC through the runtime configuration endpoint:
 
 ```bash
-# Enable one online backup a day. Restart the server after this.
+# Enable one online backup a day, and keep the newest 14
+curl -X PUT localhost:5000/config/backup.retention_count -d '{"value": 14}'
 curl -X PUT localhost:5000/config/backup.enabled -d '{"value": true}'
 curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 
@@ -1147,11 +1147,11 @@ curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 curl localhost:5000/config/cdc
 ```
 
-The server never removes old backups, and each one is a full copy. See
+Each backup is a full copy. Without `backup.retention_count`, the server keeps them all. See
 [Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
-The log archive doesn't let you restore to a chosen time yet. You can only go
-back to the moment of a backup.
+A single server can only go back to the moment of a backup. A primary can also go back to
+[a moment between two backups](../operations/backup.md#which-moments-you-can-go-back-to).
 
 See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 

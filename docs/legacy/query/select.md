@@ -57,6 +57,26 @@ FROM wallets
 SELECT * FROM users WHERE age > $1 AND active = $2
 ```
 
+### Filtering on a calculated integer
+
+Keep both operands as integers when comparing large identifiers. These
+two values differ by one, but converting them to `FLOAT` can lose that
+difference.
+
+```sql
+CREATE TABLE n (id INT, big BIGINT);
+INSERT INTO n (id, big) VALUES (1, 9007199254740992), (2, 9007199254740993);
+SELECT id AS v FROM n WHERE big + 1 = 9007199254740994;
+```
+
+Only row 2 matches. With integer operands, `+`, `-`, `*` and `%` keep the
+calculation exact in the filter, including for `BIGINT` and `UNSIGNED`.
+The same condition in `UPDATE` or `DELETE` selects the same row.
+
+If you bind large values over HTTP, use the
+[exact integer representation](../api/http.md#exact-numeric-body-representation)
+so the client preserves the digits before the server evaluates the filter.
+
 ### Universal SELECT Without FROM
 
 ```sql
