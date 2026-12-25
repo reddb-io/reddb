@@ -143,6 +143,12 @@ const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 thread_local! {
+    /// Statements of this thread let the WAL grow past its limit.
+    static LOG_LIMIT_IGNORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
@@ -1914,6 +1920,10 @@ impl UnifiedStore {
     /// next one is then due when the WAL has grown by the same amount again.
     fn log_at_its_limit(&self) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        if LOG_LIMIT_IGNORED.with(std::cell::Cell::get) {
+            return None;
+        }
         // A store that keeps all rows in memory takes no checkpoint by volume.
         self.config.resident_memory_bytes_max?;
         let wal_bytes = self.wal_bytes();
