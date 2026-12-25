@@ -59,7 +59,7 @@ override knobs via:
 
 Map: `REDDB_<matrix_key_with_dots_as_underscores_uppercase>`. The durability is an
 exception: use `REDDB_DURABILITY`. `REDDB_DURABILITY_MODE` has no effect; see
-[Known Issues](../reference/limitations.md#known-issues).
+[Durability of the server](../getting-started/configuration.md#durability-of-the-server).
 
 ```bash
 # Durability: sync (default) vs async. With async, a crash can lose confirmed rows
@@ -85,7 +85,7 @@ doesn't replace a stored value later.
 
 The classic path — writes directly into `red.config`, persists across
 restarts, lowest priority vs env but higher than matrix default. `durability.mode` is
-an exception: [it lasts only until the next restart](../reference/limitations.md#known-issues).
+an exception: [the newer decision wins](../getting-started/configuration.md#durability-of-the-server).
 
 ```sql
 SET CONFIG storage.bulk_insert.max_buffered_rows = 2000;

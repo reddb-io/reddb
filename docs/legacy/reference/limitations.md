@@ -76,8 +76,8 @@ DELETE FROM orders WHERE id IN (2, 3);
   ignored completely.
 
   Two settings never come from the file: set the durability mode with `REDDB_DURABILITY`, and
-  the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. `SHOW CONFIG` shows the stored
-  value, which the server doesn't use for these two.
+  the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. For the slow queries,
+  `SHOW CONFIG` shows the stored value, which the server doesn't use.
 - **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
   `RED_ADMIN_TOKEN` is set,** even with the right token. A database that
   you created with `red bootstrap` already has a policy. In this state, policies can't be
@@ -118,26 +118,6 @@ DELETE FROM orders WHERE id IN (2, 3);
   with it can lose its fraction.** There is no error. With `n` = 5, `n / two` is 2 instead
   of 2.5, also in `WHERE` and `UPDATE ... SET`. Write `n / CAST(two AS FLOAT)`. A
   parameter `2.0` keeps its type.
-- **A switch to `sync` with `SET CONFIG durability.mode` is lost at a restart, and a
-  crash can then lose confirmed rows.**
-  This happens if the server starts with `REDDB_DURABILITY=async_window(1000)` or
-  `async`. After the restart it uses that mode again, but `SHOW CONFIG durability.mode`
-  still shows `sync`. In our test with `async_window(1000)`, a killed server lost all 40
-  rows that it had just confirmed. With `async`, rows can be lost too.
-
-  **To change the mode for good, change `REDDB_DURABILITY` and restart the server.**
-  Without this variable, the server starts with `sync`, which is safe.
-
-  | Way to set the mode | Result |
-  |---|---|
-  | `REDDB_DURABILITY` | works at every start |
-  | `SET CONFIG durability.mode` | lasts only until the next restart |
-  | `PUT /config/durability.mode` | no effect, although the answer is `200` |
-  | `durability.mode` in the configuration file | no effect |
-  | `REDDB_DURABILITY_MODE` | no effect |
-
-  `SHOW CONFIG` shows the saved value, not the active mode. The option of a table,
-  `WITH (durability = '...')`, is separate.
 - **A database created by a single server can't be started as a primary.** With
   `--role primary`, the start stops with
   `Invalid database: prepared disk-resident database requires a disk-resident writer`. This

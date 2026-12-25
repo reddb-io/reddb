@@ -1141,7 +1141,7 @@ impl StoreCommitCoordinator {
             0
         }));
 
-        let mut effective_config = config;
+        let mut effective_config = Self::synced_options(mode, config);
         if effective_config.window_ms == 0 {
             if let Some(ms) = fs_recommended_window_ms {
                 effective_config.window_ms = ms;
@@ -1756,6 +1756,19 @@ impl StoreCommitCoordinator {
         let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
         std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
         Ok(reddb_file::decode_wal_file_header(&header)?.version)
+    }
+
+    /// The options for commits that wait for the disk. After a start with
+    /// `Async`, `window_ms` says how long rows may stay in memory. A commit that
+    /// waits, after `SET CONFIG durability.mode = 'sync'`, must not wait that long.
+    fn synced_options(
+        start: DurabilityMode,
+        mut options: crate::api::GroupCommitOptions,
+    ) -> crate::api::GroupCommitOptions {
+        if matches!(start, DurabilityMode::Async) {
+            options.window_ms = 0;
+        }
+        options
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -5814,7 +5827,10 @@ impl UnifiedStore {
         let session = self
             .embedded_commit_session
             .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-        let options = self.config.group_commit;
+        let options = StoreCommitCoordinator::synced_options(
+            self.config.durability_mode,
+            self.config.group_commit,
+        );
         let grouped = self.effective_durability_mode() == DurabilityMode::WalDurableGrouped;
         let window = if grouped {
             StoreCommitCoordinator::resolve_window(&options)

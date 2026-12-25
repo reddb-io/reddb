@@ -1673,20 +1673,9 @@ impl RedDBRuntime {
                     super::control_events_retention::parse_retention(&raw)
                         .map_err(RedDBError::Query)?;
                 }
-                let parsed_live_durability = if key == "durability.mode" {
-                    let raw = match value {
-                        Value::Text(text) => text.to_string(),
-                        other => other.to_string(),
-                    };
-                    let parsed = crate::api::DurabilityMode::parse_spec(&raw).ok_or_else(|| {
-                        RedDBError::Query(format!(
-                            "invalid durability.mode '{raw}': expected strict, sync, async, everysec, or async_window(<ms>)"
-                        ))
-                    })?;
-                    Some(parsed)
-                } else {
-                    None
-                };
+                let durability = (key == super::durability_setting::SETTING)
+                    .then(|| super::durability_setting::parse(value))
+                    .transpose()?;
                 let parsed_admission_reserve = if key
                     == crate::transport::execution_admission::ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY
                 {
@@ -1758,10 +1747,8 @@ impl RedDBRuntime {
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
-                        if let Some((mode, window_ms)) = parsed_live_durability {
-                            store
-                                .set_live_durability(mode, window_ms)
-                                .map_err(RedDBError::from)?;
+                        if let Some(mode) = durability {
+                            self.use_durability(mode)?;
                         }
                         if let Some((is_analytics_max, val)) = parsed_admission_reserve {
                             let admission = self.execution_admission();

@@ -401,7 +401,25 @@ For any setting, RedDB checks in order:
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file sets the values of a new
 database at its first start. Later it only fills in settings that are not stored yet. The log
 names the settings of the file that don't count. To change a stored value, use `SET CONFIG`.
-The file can't set the durability: use `REDDB_DURABILITY`.
+The file can't set the durability: see the next part.
+
+### Durability of the server
+
+Start the server with `REDDB_DURABILITY=<mode>`, or change the mode while it runs:
+
+```sql
+SET CONFIG durability.mode = 'sync';
+```
+
+| Mode | A write is confirmed |
+|---|---|
+| `sync` (default) | when it is safe on disk; writers share one sync |
+| `strict` | when it is safe on disk; every commit has its own sync |
+| `async_window(<ms>)` | at once; a crash can lose the writes of the last `<ms>` milliseconds, from 1 to 60,000 |
+
+**The newer decision wins.** A mode from `SET CONFIG` also counts after a restart. It ends when
+the server starts with another `REDDB_DURABILITY` than before. `SHOW CONFIG durability.mode`
+shows the mode in use.
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
