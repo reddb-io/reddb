@@ -47,8 +47,8 @@ jobs:
                       found.push(format!("PROBE {prepare} | {sql} | {outcome:?} | {left} of 2 left, {nine} changed"));
                   }
               }
-              panic!("{}", found.join("
-"));
+              for line in &found { println!("{line}"); }
+              panic!("see above");
           }
           E
           cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --retries 0 --failure-output final --test runtime_query_behavior -E 'test(joined_writes_read) + test(probe_unq)' 2>&1 | tee old.txt || true
