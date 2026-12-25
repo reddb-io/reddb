@@ -27,6 +27,9 @@ server starts twice, saves, and `red scrub-paged` looks for a page with two owne
 cuts in front of a lost begin are followed by a second recording from there, whose saves use the same
 number again. With --old a third of the folders are first opened by that older version.
 
+With --vectors the clients also add, change and delete vectors. After each start every vector has to be
+there like a row, and an exact search with its values has to find it at distance 0.
+
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
 import argparse, collections, copy, importlib.util, json, os, pathlib, random, shutil, signal, struct, subprocess, sys, threading, time
@@ -56,6 +59,7 @@ CLASSES = ("begin", "first pages", "pages", "retire", "slot", "between slots", "
 RECORD, KINDS = b"RDOJ\x01", {1: "begin", 2: "reserve", 3: "retire", 4: "finish", 5: "detach"}
 PAGE, FIRST_PAGE, TRUNK = 16384, 67, 5      # pages below the first one are the header and the double-write zone
 ZEROS = "[" + ", ".join(["0.0"] * 1024) + "]"
+EMB, DIM = "emb", 128
 
 
 # --------------------------------------------------------------------------- the clients
@@ -68,12 +72,24 @@ def apply(rows, change):
             rows[key] = row
 
 
+def values(key, ver):
+    """The vector of this key in this version, exact in 32 bits."""
+    rng = random.Random(f"{key}/{ver}")
+    return [rng.randrange(-64, 65) / 8 for _ in range(DIM)]
+
+
+def emb_name(key, row):
+    return f"e{-key}/{row[0]}/{row[1]}"
+
+
 class Client(threading.Thread):
     """`done` holds what each statement changes; the first `sure` of them have an answer."""
 
     loaded = 0      # rows of each client before it does anything else
     plain = False   # no vector collection: even an empty one loses 64 pages at a restart (B-1068)
     shrink = False  # large deletes, so that VACUUM FULL finds something to cut
+    vectors = False # vectors beside the rows, their keys are negative
+    back = 0        # the vector that the next statement brings back with new values
 
     def __init__(self, number, seed):
         super().__init__(daemon=True)
@@ -97,8 +113,25 @@ class Client(threading.Thread):
         self.next += count
         return {key: (ver, self.rng.randrange(1000), self.note(key, ver)) for key in keys}
 
+    def vector(self, ver):
+        """A new vector, one less, or a change of one. No UPDATE changes a vector and no transaction deletes
+        one, so a change is a DELETE, and an INSERT of the same key as the next statement."""
+        old = [key for key in self.rows if key < 0]
+        if old and not self.back and self.rng.random() < 0.55:
+            key = self.rng.choice(old)
+            self.back = key if self.rng.random() < 0.7 else 0
+            return "vector delete", [f"DELETE FROM {EMB} WHERE content = '{emb_name(key, self.rows[key])}'"], {key: None}
+        key, kind, self.back = self.back, "vector changed" if self.back else "vector", 0
+        if not key:
+            key = -(self.c * SPAN + self.next + 1)
+            self.next += 1
+        row = (ver, self.rng.randrange(1000), "")
+        return kind, [f"INSERT INTO {EMB} VECTOR (dense, content) VALUES ({values(key, ver)}, '{emb_name(key, row)}')"], {key: row}
+
     def statement(self):
         rng, ver = self.rng, len(self.done) + 1
+        if self.vectors and self.rows and (self.back or rng.random() < 0.3):
+            return self.vector(ver)
         choice = rng.random() if len(self.rows) > 20 else 0
         few = [3, 40, 40, 300]
         if self.loaded and len(self.rows) < self.loaded:
@@ -111,7 +144,7 @@ class Client(threading.Thread):
                 f"({key}, {self.c}, {row[0]}, {row[1]}, '{row[2]}')" for key, row in change.items())], change
         if self.shrink and choice > 0.97 and len(self.rows) > 100:
             low = rng.randrange(500)
-            gone = {key: None for key, row in self.rows.items() if low <= row[1] < low + 500}
+            gone = {key: None for key, row in self.rows.items() if key >= 0 and low <= row[1] < low + 500}
             return "delete many", [f"DELETE FROM item WHERE owner = {self.c} AND v >= {low} AND v < {low + 500}"], gone
         if choice < 0.50 and self.plain:
             choice = 0.6
@@ -164,7 +197,29 @@ def read(line):
         have[int(key) // SPAN][int(key)] = (int(ver), int(v), note)
     for (content,) in [] if Client.plain else crash.must(line, "SELECT content FROM zeros"):
         have[int(content[1:]) // SPAN][-int(content[1:])] = (0, 0, "")
+    for (content,) in crash.must(line, f"SELECT content FROM {EMB}") if Client.vectors else []:
+        key, ver, v = (int(part) for part in content[1:].split("/"))
+        if -key in have[key // SPAN]:
+            raise RuntimeError(f"vector {key} is there twice")
+        have[key // SPAN][-key] = (ver, v, "")
     return have
+
+
+def searched(server, have, rng):
+    """Look for the newest vector of each client and for some others. Says what an exact search misses."""
+    every = [(key, row) for rows in have for key, row in rows.items() if key < 0]
+    newest = [max(((key, row) for key, row in rows.items() if key < 0), key=lambda one: one[1][0], default=None) for rows in have]
+    look = {key: row for key, row in [*filter(None, newest), *rng.sample(every, min(len(every), 32))]}
+    http, missed = crash.Http(server.http), []
+    for key, row in look.items():
+        status, text = http.post("/query", {"query": f"VECTOR SEARCH {EMB} SIMILAR TO {values(key, row[0])} MODE EXACT LIMIT 1"})
+        found = []
+        if status == 200:
+            body = json.loads(text) if isinstance(text, (str, bytes)) else text
+            found = [record["values"] for record in body["result"]["records"]]
+        if [(one["content"], one["distance"]) for one in found] != [(emb_name(key, row), 0)]:
+            missed.append(f"{emb_name(key, row)}: {status} {str(found or text)[:200]}")
+    return missed
 
 
 def fits(done, have, least):
@@ -358,7 +413,7 @@ class Main:
         self.work.mkdir(parents=True)
         self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
         self.bad = ("wrong rows",) if o.damage else ("refuses to start", "wrong rows")
-        self.kept, self.where = 0, []
+        self.kept, self.where, self.vectors_seen = 0, [], 0
 
     def marking(self, recording, clients, stop):
         """What has an answer now is on the disk at the mark that follows."""
@@ -423,6 +478,8 @@ class Main:
             elif part == 0:
                 for sql in SETUP[:2] if Client.plain else SETUP:
                     crash.must(line, sql)
+                if Client.vectors:
+                    crash.must(line, f"CREATE VECTOR {EMB} DIM {DIM} METRIC l2")
                 recording.mark("ready")
             else:       # the statement without an answer: is it there or not?
                 recording.mark(f"started-{part}")
@@ -624,11 +681,14 @@ class Main:
             line = server.wait_ready()
         except RuntimeError as error:
             return server, "refuses to start", f"{name}: {str(error)[-700:]}"
-        wrong = []
-        for client, have in zip(clients, read(line)):
+        wrong, held = [], read(line)
+        for client, have in zip(clients, held):
             m, why = fits(client.done, have, least[client.c])
             if m is None:
                 wrong.append(f"client {client.c}: {why}")
+        if Client.vectors:
+            self.vectors_seen = max(self.vectors_seen, sum(key < 0 for rows in held for key in rows))
+            wrong += [f"the search misses {one}" for one in searched(server, held, self.rng)]
         line.close()
         return server, "wrong rows" if wrong else "ok", f"{name}: " + "; ".join(wrong)[:900]
 
@@ -773,6 +833,10 @@ class Main:
         tally = collections.Counter(f["result"] for f in results)
         print("cuts opened by the older version first:", sum(f.get("starts", [""])[0] == "old" for f in results),
               "- second recordings with the same number again:", self.used_again)
+        if Client.vectors:
+            print("most vectors after a start:", self.vectors_seen)
+            if not self.vectors_seen:
+                return 1
         print("RESULT:", dict(tally), f"seed {self.o.seed}", flush=True)
         bad = sum(tally[b] for b in self.bad)
         if self.o.must_find:
@@ -840,12 +904,14 @@ if __name__ == "__main__":
     parser.add_argument("--inside", action="store_true", help="cut the power inside a checkpoint of many changed rows")
     parser.add_argument("--epochs", action="store_true", help="cut the power around the records and pages of a save")
     parser.add_argument("--vacuum", action="store_true", help="with --epochs: every second save is a VACUUM FULL")
+    parser.add_argument("--vectors", action="store_true", help="with --epochs: vectors beside the rows")
     parser.add_argument("--old", default="", help="with --epochs: an older version that opens a third of the folders first")
     parser.add_argument("--again", type=int, default=3, help="with --epochs: recordings that go on behind a lost begin")
     parser.add_argument("--again-cuts", type=int, default=32, help="cuts in each of them")
     options = parser.parse_args()
     if options.epochs:
         Client.plain, Client.shrink, Client.loaded = True, options.vacuum, 300
+        Client.vectors = options.vectors
     if options.inside:
         options.env.append(SLICES_LOG)
         Client.loaded = 1200

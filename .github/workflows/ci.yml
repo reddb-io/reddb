@@ -112,6 +112,7 @@ jobs:
                   gh release download -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-old && chmod +x bin/red-old && bin/red-old --version
                   more+=(--epochs --old bin/red-old --minutes 75) ;; esac
               case "$CASE" in *vacuum*) more+=(--vacuum) ;; esac
+              case "$CASE" in *vectors*) more+=(--vectors) ;; esac     # cuts-epochs-vectors1
               case "$CASE" in *strict*) more+=(--env REDDB_DURABILITY=strict) ;; *async*) more+=(--env REDDB_DURABILITY=async --no-floor) ;; esac
               exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
             flush-*)
