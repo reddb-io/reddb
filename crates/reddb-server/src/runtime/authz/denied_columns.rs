@@ -36,7 +36,7 @@ pub(crate) struct DeniedColumns {
     /// `body` for a document and `properties` for a graph: the field that
     /// holds all the others.
     container: Option<&'static str>,
-    policies: Vec<Arc<Policy>>,
+    policies: Arc<[Arc<Policy>]>,
     context: EvalContext,
     /// Fields that a policy names for this very collection. Present or not,
     /// they refuse a whole row.
