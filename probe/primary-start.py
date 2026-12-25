@@ -26,7 +26,7 @@ for case in ("as-is", "first", "at-end"):
     n = must(P, "SELECT COUNT(*) AS c FROM t")[0]["c"]
     print(f"START {case}: {took:.1f} s, {cpu_s:.1f} s of CPU, read {int(io['rchar']) / 2**20:.0f} MB, written {int(io['wchar']) / 2**20:.0f} MB, {n} rows", flush=True)
     if n != total: raise SystemExit("WRONG")
-    print("---- with what they call"); profile(f"{case}.data", ["--children", "--comm", "red-one", "--sort", "symbol"])
-    print("---- alone"); profile(f"{case}.data", ["--no-children", "--comm", "red-one", "--sort", "symbol"])
+    print("---- threads"); profile(f"{case}.data", ["--no-children", "--pid", str(q.pid), "--sort", "comm"]); print("---- with what they call"); profile(f"{case}.data", ["--children", "--pid", str(q.pid), "--sort", "symbol"])
+    print("---- alone"); profile(f"{case}.data", ["--no-children", "--pid", str(q.pid), "--sort", "symbol"])
     q.kill(); q.wait()
 print("END")
