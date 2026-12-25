@@ -1372,26 +1372,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// A thread that keeps the ownership lock while it reads, such as one that
     /// writes a checkpoint, may have changed a part of the pages. If it gives
     /// up there, nobody can write before a reopen. So it asks a disk that did
-    /// not answer three times more, within 0.4 s. Other reads fail at once.
+    /// not answer again. Other reads fail at once.
     fn ask_again_inside_an_epoch<T>(
         &self,
         inside: bool,
         read: impl Fn() -> Result<T, PagerError>,
     ) -> Result<T, PagerError> {
-        let mut result = read();
-        for pause_ms in [5, 50, 350] {
-            match &result {
-                Err(PagerError::Io(error))
-                    if inside && error.kind() != std::io::ErrorKind::UnexpectedEof => {}
-                _ => break,
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
-            #[cfg(target_arch = "wasm32")]
-            let _ = pause_ms;
-            result = read();
+        if !inside {
+            return read();
         }
-        result
+        pager_io::ask_again(read, |error| match error {
+            PagerError::Io(error) => Some(error),
+            _ => None,
+        })
     }
 
     fn read_page_after_cache_miss(
