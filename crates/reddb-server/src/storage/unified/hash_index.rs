@@ -158,6 +158,11 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     ) -> Result<Option<HashCandidates>, HashIndexError> {
         Ok(None)
     }
+    /// The entries under `key`, counted to `entries_max` and without reading a
+    /// row, so old versions may count too. `None` when it cannot tell.
+    fn entries_at_most(&self, _key: &[u8], _entries_max: usize) -> Option<usize> {
+        None
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
@@ -2316,6 +2321,21 @@ impl HashIndexManager {
     ) -> Result<HashCandidates, HashIndexError> {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
+    }
+
+    /// See [`PagedHashIndex::entries_at_most`]. Only for choosing an index.
+    pub(crate) fn entries_at_most(
+        &self,
+        collection: &str,
+        index_name: &str,
+        key: &[u8],
+        entries_max: usize,
+    ) -> Option<usize> {
+        let handle = self.get_index_handle(collection, index_name).ok()?;
+        match &handle.paged {
+            Some(provider) => provider.entries_at_most(key, entries_max),
+            None => Some(handle.shard_for(key).read().get(key).len().min(entries_max)),
+        }
     }
 
     pub(crate) fn lookup_join_batch(
