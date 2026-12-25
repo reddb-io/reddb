@@ -232,9 +232,9 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
     const CHILD: &str = "REDDB_TEST_PAUSED_PRIMARY_DATABASE";
     const ACKNOWLEDGED: i32 = 72;
     const BLOCKED: i32 = 73;
-    // More rows than a delta takes, so the checkpoint copies table A in
-    // staged batches, and a budget whose staging share holds them.
-    const ROWS: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX + 1024;
+    // The checkpoint copies table A in staged batches, as after more changes
+    // than the journal holds, and with a budget whose staging share holds them.
+    const ROWS: usize = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED + 1024;
     let open = |path: &Path| open_with_budget(path, 256 * 1024 * 1024);
     if let Some(path) = std::env::var_os(CHILD) {
         let db = Arc::new(open(Path::new(&path)));
@@ -247,6 +247,11 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             ))
             .unwrap();
         }
+        db.db()
+            .store()
+            .get_collection("checkpoint_a")
+            .unwrap()
+            .forget_checkpoint_mutations();
         let (ready, paused) = mpsc::channel();
         let (resume, can_resume) = mpsc::channel();
         let checkpoint = Arc::clone(&db);
