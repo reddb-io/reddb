@@ -512,16 +512,18 @@ fn views_defined_twice_at_once() {
             let (runtime, finished) = (runtime.clone(), finished.clone());
             std::thread::spawn(move || {
                 crate::runtime::mvcc::set_current_connection_id(3_000 + client as u64);
-                let mut done = 0;
+                let (mut done, mut longest) = (0, Duration::ZERO);
                 // Each client starts at another statement.
                 for statement in statements.iter().cycle().skip(client) {
-                    if std::time::Instant::now() > end {
+                    let asked = std::time::Instant::now();
+                    if asked > end {
                         break;
                     }
                     done += u64::from(runtime.execute_query(statement).is_ok());
+                    longest = longest.max(asked.elapsed());
                 }
                 finished.send(()).expect("the end of a client");
-                done
+                (done, longest)
             })
         })
         .collect();
@@ -535,8 +537,8 @@ fn views_defined_twice_at_once() {
         );
     }
     for (client, thread) in threads.into_iter().enumerate() {
-        let done = thread.join().expect("client");
-        println!("client {client}: {done} statements");
+        let (done, longest) = thread.join().expect("client");
+        println!("client {client}: {done} statements, longest {longest:?}");
         assert!(done > 0, "client {client}");
     }
 }
