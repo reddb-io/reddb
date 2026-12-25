@@ -27,6 +27,7 @@ pub mod ai;
 pub mod api;
 pub mod application;
 pub mod auth;
+mod b891;
 pub mod backup_bootstrap;
 #[cfg(target_os = "wasi")]
 #[path = "server/browser.rs"]

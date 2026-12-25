@@ -771,6 +771,16 @@ impl<V: Vfs> WalWriter<V> {
             self.sync()?;
             return Ok(self.current_lsn);
         }
+        if let Some(us) = crate::b891::switches().sync_us {
+            // Test only: the time of a disk instead of a disk. Nothing is durable.
+            let start = self.append_bytes(bytes)?;
+            self.file.flush()?;
+            if us > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(us));
+            }
+            self.durable_lsn = self.current_lsn;
+            return Ok(start);
+        }
         #[cfg(target_os = "linux")]
         {
             let record_lsn = self.current_lsn;

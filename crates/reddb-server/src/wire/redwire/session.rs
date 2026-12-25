@@ -1355,7 +1355,9 @@ where
                             // to `spawn_blocking` instead of `block_in_place` so
                             // Tokio's I/O reactor workers are never evicted or
                             // stalled under Mixed OLTP on 2-vCPU containers.
-                            let inline_hit = if redwire_is_fast_point_select(&frame) {
+                            let b891_started = std::time::Instant::now();
+                            let b891_read = redwire_is_fast_point_select(&frame);
+                            let inline_hit = if b891_read {
                                 let _watchdog =
                                     fast_watchdog.arm(runtime.execution_queue_timeout());
                                 let _cancellation_scope =
@@ -1370,6 +1372,11 @@ where
                                 None
                             };
                             if let Some(hit) = inline_hit {
+                                crate::b891::add("hits", 1);
+                                crate::b891::add(
+                                    "hit_ns",
+                                    b891_started.elapsed().as_nanos() as u64,
+                                );
                                 drop(permit);
                                 hit
                             } else {
@@ -1379,7 +1386,13 @@ where
                                 let watchdog_c = Arc::clone(&fast_watchdog);
                                 let op_ctx_c = base_op_ctx.clone();
                                 let peer = crate::runtime::execution_context::current_peer_ip();
-                                match tokio::task::spawn_blocking(move || {
+                                let b891_sent = std::time::Instant::now();
+                                let work = move || {
+                                    crate::b891::add(
+                                        "start_ns",
+                                        b891_sent.elapsed().as_nanos() as u64,
+                                    );
+                                    let b891_exec = std::time::Instant::now();
                                     let _permit = permit;
                                     let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
                                     let _watchdog =
@@ -1405,11 +1418,32 @@ where
                                             _ => unreachable!(),
                                         },
                                     );
-                                    (moved_stmts, resp)
-                                })
-                                .await
-                                {
-                                    Ok((returned_stmts, resp)) => {
+                                    let took = b891_exec.elapsed().as_nanos() as u64;
+                                    crate::b891::add(
+                                        if b891_read { "off_reads" } else { "off_writes" },
+                                        1,
+                                    );
+                                    crate::b891::add(
+                                        if b891_read {
+                                            "exec_read_ns"
+                                        } else {
+                                            "exec_write_ns"
+                                        },
+                                        took,
+                                    );
+                                    (moved_stmts, resp, std::time::Instant::now())
+                                };
+                                let joined = match crate::b891::switches().writes {
+                                    1 => Ok(tokio::task::block_in_place(work)),
+                                    2 => Ok(work()),
+                                    _ => tokio::task::spawn_blocking(work).await,
+                                };
+                                match joined {
+                                    Ok((returned_stmts, resp, b891_done)) => {
+                                        crate::b891::add(
+                                            "back_ns",
+                                            b891_done.elapsed().as_nanos() as u64,
+                                        );
                                         prepared_stmts = returned_stmts;
                                         resp
                                     }
