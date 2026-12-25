@@ -20,6 +20,7 @@ thread_local! {
 pub(super) struct PreparedRows {
     blocks: Vec<Vec<AppliedEntityMutation>>,
     rows: usize,
+    table: Option<Arc<crate::storage::SegmentManager>>,
     /// The number of the statement, if its rows keep versions.
     number: Option<u64>,
     versioned: bool,
@@ -43,10 +44,11 @@ pub(super) struct RowsToStore {
 }
 
 impl PreparedRows {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(table: Option<Arc<crate::storage::SegmentManager>>) -> Self {
         Self {
             blocks: Vec::new(),
             rows: 0,
+            table,
             number: None,
             versioned: true,
             stored: Vec::new(),
@@ -55,8 +57,14 @@ impl PreparedRows {
         }
     }
 
-    pub(super) fn push(&mut self, row: AppliedEntityMutation) {
+    pub(super) fn push(&mut self, mut row: AppliedEntityMutation) {
         self.rows += 1;
+        // Not in a small statement: it has the memory, and would pay in time.
+        if self.rows > super::impl_dml::UPDATE_APPLY_CHUNK_SIZE {
+            if let Some(table) = &self.table {
+                row.give_up_copies(table);
+            }
+        }
         match &row.autocommit_update {
             Some(update) => self.number = self.number.or(Some(update.xid)),
             None => self.versioned = false,

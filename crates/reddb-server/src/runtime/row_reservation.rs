@@ -195,6 +195,10 @@ impl RowReservationState {
     fn reserve(&mut self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) {
         let held = self.owners.entry(row.clone()).or_default();
         if !held.contains(&(owner, locking_read)) {
+            if held.is_empty() {
+                // Nearly always the only one, and an UPDATE has many rows.
+                held.reserve_exact(1);
+            }
             held.push((owner, locking_read));
             self.locking_read_count += usize::from(locking_read);
         }

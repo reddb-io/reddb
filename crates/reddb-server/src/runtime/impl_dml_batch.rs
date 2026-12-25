@@ -25,6 +25,9 @@ thread_local! {
     /// The next refresh of the index entries of this thread fails.
     pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// An UPDATE of this thread can't store the block after so many others.
+    pub(super) static FAIL_BLOCK_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 /// The indexed fields of a row before and after an update.
 pub(super) struct IndexChange {
@@ -742,7 +745,7 @@ impl RedDBRuntime {
                 item.metadata.as_ref(),
                 false,
                 None,
-                &item.pre_mutation_fields,
+                &item.pre_mutation_fields(),
             )?;
             lsns.push(lsn);
         }
@@ -805,7 +808,7 @@ impl RedDBRuntime {
                         &item.entity,
                         kind(self, &item.collection, &item.entity),
                         item.metadata.as_ref(),
-                        &item.pre_mutation_fields,
+                        &item.pre_mutation_fields(),
                     )
                 })
                 .collect::<RedDBResult<Vec<_>>>()?;
@@ -824,6 +827,13 @@ impl RedDBRuntime {
         applied: &[AppliedEntityMutation],
         records: Option<&mut StatementRecords<'_>>,
     ) -> RedDBResult<()> {
+        #[cfg(test)]
+        if let Some(before) = FAIL_BLOCK_AFTER.get() {
+            FAIL_BLOCK_AFTER.set(before.checked_sub(1));
+            if before == 0 {
+                return Err(RedDBError::Internal("injected block failure".to_string()));
+            }
+        }
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
@@ -996,7 +1006,8 @@ impl RedDBRuntime {
 
     /// `None` if no index has to learn of the change.
     fn indexed_images(&self, applied: &AppliedEntityMutation) -> Option<IndexedImages> {
-        if applied.pre_mutation_fields.is_empty() {
+        let before = applied.pre_mutation_fields();
+        if before.is_empty() {
             return None;
         }
         let post = entity_row_fields_snapshot(&applied.entity);
@@ -1030,7 +1041,7 @@ impl RedDBRuntime {
             .augment_body_derived_index_fields_for_entity(
                 &applied.collection,
                 pre_logical_id,
-                &applied.pre_mutation_fields,
+                &before,
                 &indexed_cols,
             );
         let post = self
