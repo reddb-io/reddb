@@ -1823,6 +1823,122 @@ mod tests {
         assert_eq!(count(&replica, "notes"), Some(1));
     }
 
+    /// A primary becomes a replica without a restart while a client has an open
+    /// transaction. Afterwards it has to hold what the new primary holds.
+    #[test]
+    fn a_former_primary_with_an_open_transaction_follows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        const CLIENT: u64 = 71;
+        let mut wrong = Vec::new();
+        let mut cases = 0;
+        for open_change in ["nothing", "INSERT", "UPDATE"] {
+            for change in ["INSERT", "UPDATE", "both in one transaction"] {
+                // When the client ends its transaction.
+                for end in ["COMMIT after", "ROLLBACK after", "ROLLBACK before", "never"] {
+                    cases += 1;
+                    let case = format!("open {open_change}|new primary {change}|{end}");
+                    let directory = tempfile::tempdir().expect("directory");
+                    let options = small(
+                        &directory.path().join("first.rdb"),
+                        ReplicationConfig::primary(),
+                    )
+                    .with_replica_loop_enabled(false);
+                    let (first, _users) = open_with(options);
+                    let (second, _copied) = open(
+                        &directory.path().join("second.rdb"),
+                        ReplicationConfig::primary(),
+                    );
+                    let rows = |from: usize, to: usize, n: usize| -> String {
+                        let rows: Vec<_> = (from..to).map(|id| format!("({id}, {n})")).collect();
+                        format!("INSERT INTO t (id, n) VALUES {}", rows.join(", "))
+                    };
+                    clear_current_connection_id();
+                    for sql in [
+                        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)".to_string(),
+                        rows(0, 400, 0),
+                    ] {
+                        first.execute_query(&sql).expect(&sql);
+                    }
+                    follow(&first, &second, &LogicalChangeApplier::new(0));
+
+                    set_current_connection_id(CLIENT);
+                    let run = |sql: &str| {
+                        set_current_connection_id(CLIENT);
+                        let result = first.execute_query(sql).map(|_| "ok");
+                        clear_current_connection_id();
+                        result.map_err(|error| error.to_string())
+                    };
+                    if open_change != "nothing" {
+                        run("BEGIN").expect("BEGIN");
+                        run(&match open_change {
+                            "INSERT" => rows(5_000, 5_300, 1),
+                            _ => "UPDATE t SET n = 1 WHERE id < 300".to_string(),
+                        })
+                        .expect("change of the client");
+                    }
+                    let mut ended = None;
+                    if end == "ROLLBACK before" && open_change != "nothing" {
+                        ended = Some(run("ROLLBACK"));
+                    }
+                    first
+                        .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
+                        .expect("becomes a replica");
+                    clear_current_connection_id();
+                    let position = second.primary_logical_head_lsn();
+                    let update = "UPDATE t SET n = 2 WHERE id >= 200".to_string();
+                    let changes = match change {
+                        "INSERT" => vec![rows(1_000, 1_100, 2)],
+                        "UPDATE" => vec![update],
+                        _ => vec![
+                            "BEGIN".into(),
+                            update,
+                            rows(1_000, 1_100, 2),
+                            "COMMIT".into(),
+                        ],
+                    };
+                    for sql in &changes {
+                        set_current_connection_id(CLIENT + 1);
+                        second.execute_query(sql).expect(sql);
+                    }
+                    clear_current_connection_id();
+                    follow(&second, &first, &LogicalChangeApplier::new(position));
+                    if end.ends_with("after") && open_change != "nothing" {
+                        ended = Some(run(end.split(' ').next().expect("command")));
+                    }
+                    let read = |runtime: &RedDBRuntime| {
+                        let mut rows: Vec<_> = answer(runtime, "SELECT id, n FROM t")
+                            .into_iter()
+                            .map(|row| {
+                                let cell = |at: usize| row[at].as_ref().and_then(Value::as_integer);
+                                (cell(0), cell(1))
+                            })
+                            .collect();
+                        rows.sort();
+                        rows
+                    };
+                    let (expected, found) = (read(&second), read(&first));
+                    let missing = expected.iter().filter(|row| !found.contains(row)).count();
+                    let extra = found.iter().filter(|row| !expected.contains(row)).count();
+                    let state = if missing + extra == 0 {
+                        "right"
+                    } else {
+                        "WRONG"
+                    };
+                    let line = format!(
+                        "{case}|{state}|{} rows, missing {missing}, extra {extra}|{ended:?}",
+                        expected.len()
+                    );
+                    println!("RESULT {line}");
+                    if missing + extra > 0 {
+                        wrong.push(line);
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 36);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn dropped_and_emptied_collections_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");
