@@ -390,7 +390,12 @@ class Main:
         unit = self.rng.choice([512, 4096])
         parts = player.cut(begin, begin + 1 if self.o.damage else moment, unit, target)
         if self.o.damage:
+            # debugfs doesn't read the journal of the file system. Mounting it once brings all of it to its place.
+            crash.root("mount", "-o", "loop", str(target), str(folder))
+            crash.root("umount", str(folder))
             parts = player.damage(target, "/db")
+            if parts is None:
+                return {"cut": number, "after entry": begin, "result": "nothing damaged"}
         seen = next((int(e.mark) for e in reversed(player.entries[:begin + 1]) if e.mark and e.mark.isdigit()), 0)
         least = [0] * CLIENTS if self.o.no_floor else self.marks[seen]
         found = {"cut": number, "after entry": begin, "to": moment, "pieces of": unit, "writes": parts, "answers before": sum(least)}
@@ -459,6 +464,9 @@ class Main:
         if self.o.must_find:
             print("found, as it must" if bad else "NOT AS EXPECTED: nothing found")
             return 0 if bad else 1
+        if self.o.damage:
+            print("damage:", dict(collections.Counter((f["writes"]["damage"], f["result"]) for f in results if f.get("writes"))))
+            return 1 if bad or tally["nothing damaged"] * 2 > len(results) else 0
         return 1 if bad or not tally["ok"] else 0
 
 
