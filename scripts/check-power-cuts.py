@@ -413,7 +413,7 @@ class Main:
         self.work.mkdir(parents=True)
         self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
         self.bad = ("wrong rows",) if o.damage else ("refuses to start", "wrong rows")
-        self.kept, self.where, self.vectors_seen = 0, [], 0
+        self.kept, self.kept_nobody, self.where, self.vectors_seen = 0, 0, [], 0
 
     def marking(self, recording, clients, stop):
         """What has an answer now is on the disk at the mark that follows."""
@@ -724,6 +724,9 @@ class Main:
         if findings:
             self.keep(folder / "db", logs)
             return found | {"result": "damaged file", "why": str(findings)[:900]}
+        if nobody and self.kept_nobody < 4:
+            self.kept_nobody += 1
+            shutil.copytree(folder / "db", logs / "db", ignore_dangling_symlinks=True)
         return found | {"result": "pages of nobody" if nobody else "ok", "pages of nobody": nobody}
 
     def one(self, number, player, begin, moment, clients, folder, target, how=None):
