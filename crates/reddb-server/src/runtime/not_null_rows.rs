@@ -1,4 +1,4 @@
-//! `ALTER TABLE … ALTER COLUMN … SET NOT NULL` looks at the stored rows first.
+//! `ALTER TABLE` looks at the stored rows before a column gets `NOT NULL`.
 
 use reddb_rql::ast::AlterOperation;
 use reddb_types::Value;
@@ -10,7 +10,10 @@ use crate::physical::CollectionContract;
 use crate::storage::unified::{EntityData, SegmentManager};
 
 impl RedDBRuntime {
-    /// Refuses `SET NOT NULL` for a column in which a stored row has no value.
+    /// Refuses `SET NOT NULL`, and `ADD COLUMN … NOT NULL` without a default,
+    /// for a column in which a stored row has no value. A row can have one for
+    /// a new column too, a document for example.
+    ///
     /// The caller holds the locks that keep writers out. A column that already
     /// is `NOT NULL` is not looked at: an older version may have let rows
     /// without a value through, and they stay.
@@ -26,8 +29,9 @@ impl RedDBRuntime {
         if super::old_index_entries::write_old_trees() {
             return Ok(());
         }
-        let Some(before) = before else {
-            return Ok(());
+        let old_column = |name: &str| {
+            let mut columns = before?.declared_columns.iter();
+            columns.find(|column| column.name == name)
         };
         let is_set = |name: &str| {
             operations.iter().any(|operation| {
@@ -37,24 +41,31 @@ impl RedDBRuntime {
                 )
             })
         };
-        let stays_not_null = |name: &str| {
-            let mut columns = after.declared_columns.iter();
-            columns.any(|column| column.name == name && column.not_null)
+        let is_added_without_default = |name: &str| {
+            operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    AlterOperation::AddColumn(column) if column.name == name && column.default.is_none()
+                )
+            })
         };
         // A virtual column is computed for each read, no row stores it.
-        let columns: Vec<&str> = before
+        let columns: Vec<&str> = after
             .declared_columns
             .iter()
-            .filter(|column| !column.not_null && !column.primary_key)
+            .filter(|column| column.not_null || column.primary_key)
             .filter(|column| !column.generated.as_ref().is_some_and(|of| of.is_virtual()))
             .map(|column| column.name.as_str())
-            .filter(|&name| is_set(name) && stays_not_null(name))
+            .filter(|&name| match old_column(name) {
+                Some(old) => !old.not_null && !old.primary_key && is_set(name),
+                None => is_added_without_default(name),
+            })
             .collect();
         if columns.is_empty() {
             return Ok(());
         }
 
-        let is_document = before.declared_model == CollectionModel::Document;
+        let is_document = after.declared_model == CollectionModel::Document;
         let common_schema = rows.column_schema();
         let snapshots = self.snapshot_manager();
         let mut without_value = vec![0_u64; columns.len()];
@@ -105,9 +116,12 @@ impl RedDBRuntime {
             return Ok(());
         };
         let rows = if count == 1 { "row has" } else { "rows have" };
+        let help = match old_column(column) {
+            Some(_) => "Give them a value first",
+            None => "Add the column with a DEFAULT, or without NOT NULL",
+        };
         Err(RedDBError::Query(format!(
-            "column '{column}' in '{table}' can't be NOT NULL: {count} {rows} no value in it. \
-             Give them a value first"
+            "column '{column}' in '{table}' can't be NOT NULL: {count} {rows} no value in it. {help}"
         )))
     }
 }
