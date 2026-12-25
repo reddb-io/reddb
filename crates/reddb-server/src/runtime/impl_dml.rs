@@ -3883,6 +3883,7 @@ impl RedDBRuntime {
         } else {
             None
         };
+        let statement = crate::application::entity::StatementUpdate::default();
         let mut prepared = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
@@ -3903,6 +3904,7 @@ impl RedDBRuntime {
                     entity,
                     &compiled_plan,
                     assignments,
+                    &statement,
                 )?;
                 reservations.admit(&applied)?;
                 touched_ids.push(applied.id);
@@ -3922,7 +3924,7 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>(),
         )?;
         let affected = prepared.len() as u64;
-        let mut published = 0;
+        let published = std::cell::Cell::new(0);
         let _update_publication = self.begin_update_publication(&query.table, &prepared);
         let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
@@ -3936,37 +3938,44 @@ impl RedDBRuntime {
             // timeout with only a prefix of its chunks committed.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, prepared.len());
-            for chunk in prepared.chunks(UPDATE_APPLY_CHUNK_SIZE) {
-                if compiled_plan.row_touches_unique_columns
-                    || compiled_plan
-                        .row_contract_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.has_expressions)
-                {
-                    let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
-                    for item in chunk {
-                        let fields =
-                            crate::application::ports::entity_row_fields_snapshot(&item.entity);
-                        let previous_id =
-                            item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                        let previous = (!item.pre_mutation_fields.is_empty())
-                            .then_some(item.pre_mutation_fields.as_slice());
-                        contract.enforce_updated_row_uniqueness(
-                            &fields,
-                            previous,
-                            Some(previous_id),
-                        )?;
+            let mut last_lsn = 0;
+            let stored = self.store_update_as_one(&prepared, &published, &mut last_lsn, || {
+                for chunk in prepared.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+                    if compiled_plan.row_touches_unique_columns
+                        || compiled_plan
+                            .row_contract_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.has_expressions)
+                    {
+                        let db = self.db();
+                        let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
+                        for item in chunk {
+                            let fields =
+                                crate::application::ports::entity_row_fields_snapshot(&item.entity);
+                            let previous_id =
+                                item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
+                            let previous = (!item.pre_mutation_fields.is_empty())
+                                .then_some(item.pre_mutation_fields.as_slice());
+                            contract.enforce_updated_row_uniqueness(
+                                &fields,
+                                previous,
+                                Some(previous_id),
+                            )?;
+                        }
                     }
+                    self.persist_update_chunk(chunk, records.as_mut())?;
+                    published.set(published.get() + chunk.len());
                 }
-                self.persist_update_chunk(chunk, records.as_mut())?;
-                published += chunk.len();
+                Ok(())
+            });
+            if let Some(records) = &mut records {
+                records.logged(last_lsn);
             }
-            Ok(())
+            stored
         })();
-        // A later storage/constraint error must still finish index and CDC
-        // maintenance for earlier published chunks, as the chunked path did.
-        let published_mutations = &prepared[..published];
+        // An error undid the rows. Only changes in place stay as far as they
+        // came: finish their indexes and events before returning it.
+        let published_mutations = &prepared[..published.get()];
         let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
@@ -4106,6 +4115,7 @@ impl RedDBRuntime {
             .flatten();
 
         let stored = StoredRows::of(&self.db(), &query.table);
+        let statement = crate::application::entity::StatementUpdate::default();
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _, selected) in &lock_entries {
@@ -4142,6 +4152,7 @@ impl RedDBRuntime {
                 entity,
                 compiled_plan,
                 assignments,
+                &statement,
             )?;
             reservations.admit(&applied)?;
             touched_ids.push(applied.id);
@@ -4164,7 +4175,7 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>(),
         )?;
         let affected = applied_chunk.len() as u64;
-        let mut published = 0;
+        let published = std::cell::Cell::new(0);
         let _update_publication = self.begin_update_publication(&query.table, &applied_chunk);
         let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
@@ -4175,54 +4186,44 @@ impl RedDBRuntime {
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
-            // A retryable conflict must precede the first durable chunk. All
-            // row RMW and topology locks have already been acquired.
-            let multi_chunk_autocommit = applied_chunk.len() > UPDATE_APPLY_CHUNK_SIZE
-                && applied_chunk
-                    .iter()
-                    .any(|item| item.autocommit_update.is_some());
-            let _publication = multi_chunk_autocommit.then(|| store.vault_publication_lock.lock());
-            if multi_chunk_autocommit {
-                let manager = store
-                    .get_collection(&query.table)
-                    .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-                self.check_autocommit_update_predecessors(
-                    &manager,
-                    self.vcs_writer_epoch(&query.table)?,
-                    &applied_chunk,
-                )?;
-            }
-            for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
-                if compiled_plan.row_touches_unique_columns
-                    || compiled_plan
-                        .row_contract_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.has_expressions)
-                {
-                    let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
-                    for item in chunk {
-                        let fields =
-                            crate::application::ports::entity_row_fields_snapshot(&item.entity);
-                        let previous_id =
-                            item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                        let previous = (!item.pre_mutation_fields.is_empty())
-                            .then_some(item.pre_mutation_fields.as_slice());
-                        contract.enforce_updated_row_uniqueness(
-                            &fields,
-                            previous,
-                            Some(previous_id),
-                        )?;
+            let mut last_lsn = 0;
+            let stored = self.store_update_as_one(&applied_chunk, &published, &mut last_lsn, || {
+                for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+                    if compiled_plan.row_touches_unique_columns
+                        || compiled_plan
+                            .row_contract_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.has_expressions)
+                    {
+                        let db = self.db();
+                        let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
+                        for item in chunk {
+                            let fields =
+                                crate::application::ports::entity_row_fields_snapshot(&item.entity);
+                            let previous_id =
+                                item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
+                            let previous = (!item.pre_mutation_fields.is_empty())
+                                .then_some(item.pre_mutation_fields.as_slice());
+                            contract.enforce_updated_row_uniqueness(
+                                &fields,
+                                previous,
+                                Some(previous_id),
+                            )?;
+                        }
                     }
+                    self.persist_update_chunk(chunk, records.as_mut())?;
+                    published.set(published.get() + chunk.len());
                 }
-                self.persist_update_chunk(chunk, records.as_mut())?;
-                published += chunk.len();
+                Ok(())
+            });
+            if let Some(records) = &mut records {
+                records.logged(last_lsn);
             }
-            Ok(())
+            stored
         })();
-        // Earlier chunks may have been published when a later constraint
-        // check fails. Finish their indexes and events before returning it.
-        let published_mutations = &applied_chunk[..published];
+        // An error undid the rows. Only changes in place stay as far as they
+        // came: finish their indexes and events before returning it.
+        let published_mutations = &applied_chunk[..published.get()];
         let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
@@ -4595,6 +4596,7 @@ impl RedDBRuntime {
         entity: UnifiedEntity,
         compiled_plan: &CompiledUpdatePlan,
         mut assignments: MaterializedUpdateAssignments,
+        statement: &crate::application::entity::StatementUpdate,
     ) -> RedDBResult<AppliedEntityMutation> {
         if matches!(query.target, UpdateTarget::Kv)
             && !compiled_plan
@@ -4625,6 +4627,7 @@ impl RedDBRuntime {
                 compiled_plan.row_contract_plan.as_ref(),
                 &compiled_plan.row_modified_columns,
                 compiled_plan.row_touches_unique_columns,
+                statement,
             )?
         } else {
             if self.current_xid().is_some()
@@ -4648,6 +4651,7 @@ impl RedDBRuntime {
                 entity,
                 crate::json::Value::Null,
                 operations,
+                statement,
             )?
         };
         if let Some(policy) = &compiled_plan.post_image_policy {
