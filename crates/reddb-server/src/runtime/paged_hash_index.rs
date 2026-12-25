@@ -3435,6 +3435,105 @@ mod tests {
         assert_eq!(read(by_id, 3), (Vec::new(), 0));
     }
 
+    /// The index now offers a row whose writer has not finished. Which version
+    /// a read by key returns still depends on its own snapshot alone.
+    #[test]
+    fn a_read_by_key_beside_a_waiting_write_follows_its_snapshot() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        const OLD: u64 = 78;
+        const NEW: u64 = 77;
+        const WRITER: u64 = 5;
+        let directory = tempfile::tempdir().expect("snapshot fixture");
+        let path = directory.path().join("snapshot.rdb");
+        {
+            let seed = replay_runtime(&path);
+            for sql in [
+                "CREATE TABLE seen (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
+                "CREATE INDEX seen_code ON seen (code) USING HASH",
+                "INSERT INTO seen (id, code, n) VALUES (1, 10, 0), (2, 20, 0)",
+            ] {
+                seed.execute_query(sql).expect(sql);
+            }
+            seed.flush().expect("publish the base");
+        }
+        let runtime = replay_runtime(&path);
+        let run = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            runtime.execute_query(sql).expect(sql);
+        };
+        // The numbers of the row, found by its primary key and by its code.
+        let read = |connection: u64, id: i64, code: i64| {
+            set_current_connection_id(connection);
+            runtime.invalidate_result_cache();
+            let [by_id, by_code] = [("id", id), ("code", code)].map(|(column, key)| {
+                let sql = format!("SELECT n FROM seen WHERE {column} = $1");
+                let answer = runtime
+                    .execute_query_with_params(&sql, &[Value::Integer(key)])
+                    .expect(&sql);
+                let rows = answer.result.records.iter();
+                rows.map(|row| row.get("n").cloned()).collect::<Vec<_>>()
+            });
+            assert_eq!(by_id, by_code, "connection {connection}, row {id}");
+            by_id
+        };
+        let found = |n: i64| vec![Some(Value::Integer(n))];
+        let nothing: Vec<Option<Value>> = Vec::new();
+
+        // A transaction that begins while the update waits for the disk.
+        let (logged, is_logged) = channel();
+        let (go_on, may_go_on) = channel::<()>();
+        std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let writer = scope.spawn(move || {
+                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).expect("test waits");
+                    let _ = may_go_on.recv_timeout(Duration::from_secs(20));
+                })));
+                runtime.execute_query_with_params(
+                    "UPDATE seen SET n = n + 1 WHERE id = $1",
+                    &[Value::Integer(1)],
+                )
+            });
+            is_logged
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the update took the one-row way");
+            run(OLD, "BEGIN");
+            assert_eq!(read(OLD, 1, 10), found(0), "while the update waits");
+            assert_eq!(read(NEW, 1, 10), found(0), "while the update waits");
+            go_on.send(()).expect("writer waits");
+            writer.join().expect("writer").expect("update");
+        });
+        assert_eq!(read(OLD, 1, 10), found(0), "the snapshot is older");
+        assert_eq!(read(NEW, 1, 10), found(1));
+
+        // Writes of a transaction, before and after it commits.
+        for sql in [
+            "BEGIN",
+            "UPDATE seen SET n = 7 WHERE id = 2",
+            "INSERT INTO seen (id, code, n) VALUES (4, 40, 9)",
+        ] {
+            run(WRITER, sql);
+        }
+        for reader in [OLD, NEW] {
+            assert_eq!(read(reader, 2, 20), found(0), "before the commit");
+            assert_eq!(read(reader, 4, 40), nothing, "before the commit");
+        }
+        assert_eq!(read(WRITER, 2, 20), found(7), "its own write");
+        assert_eq!(read(WRITER, 4, 40), found(9), "its own write");
+        run(WRITER, "COMMIT");
+        assert_eq!(read(OLD, 2, 20), found(0), "the snapshot is older");
+        assert_eq!(read(OLD, 4, 40), nothing, "the snapshot is older");
+        assert_eq!(read(NEW, 2, 20), found(7));
+        assert_eq!(read(NEW, 4, 40), found(9));
+
+        run(OLD, "COMMIT");
+        for (id, code, n) in [(1, 10, 1), (2, 20, 7), (4, 40, 9)] {
+            assert_eq!(read(OLD, id, code), found(n), "a new snapshot");
+        }
+    }
+
     #[test]
     fn overlay_memory_is_kept_current_without_recounting() {
         let overlay = OverlayHash::default();
