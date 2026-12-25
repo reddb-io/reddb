@@ -485,6 +485,11 @@ fn switch_paged_catalog(
             prefix.parse().expect("catalog home prefix"),
         );
     }
+    // Neither the released pages nor the catalog are on the disk yet.
+    #[cfg(test)]
+    if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PREPARATION").is_some() {
+        std::process::exit(181);
+    }
     // Publish only after all children, data pages and proof paths are durable.
     let started = std::time::Instant::now();
     let prepare_ms = started.duration_since(preparing).as_millis() as u64;
@@ -5013,6 +5018,7 @@ mod checkpoint_work_tests {
         const CHILD: &str = "REDDB_TEST_GC_PUBLICATION_DB";
         const BEFORE: &str = "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION";
         const AFTER: &str = "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION";
+        const PREPARED: &str = "REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PREPARATION";
         if let Some(path) = std::env::var_os(CHILD) {
             let store = UnifiedStore::open(path).expect("open database");
             for id in 1..=3 {
@@ -5026,7 +5032,7 @@ mod checkpoint_work_tests {
                 .expect("remove published row");
             panic!("GC did not publish its verified tree");
         }
-        for (hook, code) in [(BEFORE, 197), (AFTER, 198)] {
+        for (hook, code) in [(PREPARED, 181), (BEFORE, 197), (AFTER, 198)] {
             let directory = tempfile::tempdir().expect("temporary store");
             let path = directory.path().join("gc.rdb");
             let status = std::process::Command::new(std::env::current_exe().expect("test binary"))

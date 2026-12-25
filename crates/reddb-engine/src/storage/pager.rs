@@ -2081,7 +2081,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 ));
             }
             // The host waits for this record only once the generation is
-            // published: see `WalBarrier::retire_deferred_page`.
+            // published: see `WalBarrier::retire_deferred_pages`.
             self.record_ownership(|wal| wal.retire_deferred_pages(&[page_id]))?;
             // Keep dirty forwarding/empty nodes until publication. An
             // incidental flush must leave the previous root traversable.
