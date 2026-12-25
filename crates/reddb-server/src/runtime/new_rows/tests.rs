@@ -328,3 +328,152 @@ fn removed_rows_reach_the_replicas_once() {
         assert_eq!(ids(&primary(&directory)), after, "{setup:?}");
     }
 }
+
+fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("folder");
+    for entry in std::fs::read_dir(from).expect("files") {
+        let entry = entry.expect("file");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_files(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+const THREE_POINTS: &str = "INSERT INTO t (metric, value, tags, timestamp) VALUES \
+    ('a', 1.5, '{\"host\":\"x\"}', 1000), ('b', 1.5, '{\"host\":\"y\"}', 2000), \
+    ('c', 1.5, '{\"host\":\"z\"}', 3000)";
+
+/// A checkpoint between two points of a statement, and then a kill.
+#[test]
+fn a_kill_never_leaves_a_part_of_a_statement_with_points() {
+    use crate::runtime::MutationTestPhase;
+    use std::sync::{atomic::AtomicUsize, Arc};
+    for replicated in [true, false] {
+        let open = |directory: &tempfile::TempDir| {
+            if replicated {
+                return primary(directory);
+            }
+            let options = RedDBOptions::persistent(directory.path().join("primary.rdb"));
+            RedDBRuntime::with_options(options).expect("server")
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let killed = Arc::new(tempfile::tempdir().expect("directory"));
+        let runtime = open(&directory);
+        run(&runtime, "CREATE TIMESERIES t");
+        let points = Arc::new(AtomicUsize::new(0));
+        let hook = {
+            let (runtime, points, killed) = (runtime.clone(), points.clone(), killed.clone());
+            let from = directory.path().to_path_buf();
+            move |table: &str, phase| {
+                if table != "t"
+                    || phase != MutationTestPhase::PointStored
+                    || points.fetch_add(1, Ordering::AcqRel) != 1
+                {
+                    return;
+                }
+                let other = runtime.clone();
+                std::thread::spawn(move || {
+                    other.checkpoint().expect("checkpoint");
+                    assert_eq!(run(&other, "SELECT metric FROM t"), 0);
+                })
+                .join()
+                .expect("another connection");
+                copy_files(&from, killed.path());
+            }
+        };
+        let indexes = runtime.index_store_ref();
+        indexes.set_mutation_test_hook(Some(Arc::new(hook)));
+        run(&runtime, THREE_POINTS);
+        runtime.index_store_ref().set_mutation_test_hook(None);
+        assert_eq!(points.load(Ordering::Acquire), 3);
+        assert_eq!(run(&runtime, "SELECT metric FROM t"), 3);
+        let restarted = open(&killed);
+        assert_eq!(run(&restarted, "SELECT metric FROM t"), 0, "{replicated}");
+        drop(runtime);
+        assert_eq!(run(&open(&directory), "SELECT metric FROM t"), 3);
+    }
+}
+
+/// The first point of a refused statement goes too, but its series stays: a
+/// later point uses it, and has its tags after a kill.
+#[test]
+fn a_refused_statement_leaves_no_points() {
+    let directory = tempfile::tempdir().expect("directory");
+    let killed = tempfile::tempdir().expect("directory");
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE TIMESERIES t");
+    let from = runtime
+        .primary_replication()
+        .expect("primary")
+        .current_logical_lsn();
+    let refused = "INSERT INTO t (metric, value, tags, timestamp) VALUES \
+        ('a', 1.5, '{\"host\":\"x\"}', 1000), (NULL, 1.5, '{\"host\":\"y\"}', 2000)";
+    runtime.execute_query(refused).expect_err("no metric");
+    assert_eq!(run(&runtime, "SELECT metric FROM t"), 0);
+    assert_eq!(sent_after(&runtime, from), []);
+    let point = "INSERT INTO t (metric, value, tags, timestamp) VALUES \
+        ('a', 2.5, '{\"host\":\"x\"}', 3000)";
+    run(&runtime, point);
+    copy_files(directory.path(), killed.path());
+    let restarted = primary(&killed);
+    let tagged = "SELECT metric FROM t WHERE tags.host = 'x'";
+    assert_eq!(run(&runtime, tagged), 1);
+    assert_eq!(run(&restarted, tagged), 1);
+    assert_eq!(run(&restarted, "SELECT metric FROM t"), 1);
+}
+
+/// The rows of a refresh and what replicas get are one write.
+#[test]
+fn a_refresh_whose_write_fails_keeps_the_rows_from_before() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE TABLE s (id INT, n INT)");
+    run(&runtime, "INSERT INTO s (id, n) VALUES (1, 5)");
+    run(
+        &runtime,
+        "CREATE MATERIALIZED VIEW t AS SELECT id, n FROM s",
+    );
+    run(&runtime, "REFRESH MATERIALIZED VIEW t");
+    run(&runtime, "INSERT INTO s (id, n) VALUES (2, 6), (3, 6)");
+    let from = runtime
+        .primary_replication()
+        .expect("primary")
+        .current_logical_lsn();
+    let refreshes = |runtime: &RedDBRuntime| {
+        let primary = runtime.primary_replication().expect("primary");
+        primary.sync_durable_projections().expect("sent");
+        let spool = primary.logical_wal_spool.as_ref().expect("records");
+        let records = spool.read_since(from, 10_000).expect("records");
+        let records = records
+            .iter()
+            .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"));
+        let mut records: Vec<_> = records
+            .filter(|record| record.operation == ChangeOperation::Refresh)
+            .collect();
+        records.retain(|record| record.collection == "t");
+        assert!(records.iter().all(|record| record.metadata.is_some()));
+        records
+            .iter()
+            .map(|record| record.refresh_records.as_ref().expect("rows").len())
+            .collect::<Vec<_>>()
+    };
+    let store = runtime.db().store();
+    let fail = &store.test_fail_deferred_wal_append;
+    fail.store(true, Ordering::Release);
+    runtime
+        .execute_query("REFRESH MATERIALIZED VIEW t")
+        .expect_err("a failed write");
+    assert!(!fail.load(Ordering::Acquire));
+    drop(store);
+    assert_eq!(run(&runtime, "SELECT id FROM t"), 1);
+    assert_eq!(refreshes(&runtime), []);
+
+    run(&runtime, "REFRESH MATERIALIZED VIEW t");
+    assert_eq!(run(&runtime, "SELECT id FROM t"), 3);
+    assert_eq!(refreshes(&runtime), [3]);
+    drop(runtime);
+    assert_eq!(run(&primary(&directory), "SELECT id FROM t"), 3);
+}

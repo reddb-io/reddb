@@ -2960,6 +2960,9 @@ impl RedDBRuntime {
             .snapshot()
             .hypertables()
             .route(collection, timestamp_ns);
+        #[cfg(test)]
+        self.index_store_ref()
+            .mutation_test_hook(collection, crate::runtime::MutationTestPhase::PointStored);
 
         self.announce_new_row(collection, "timeseries", id, records)?;
 
