@@ -32,6 +32,13 @@ pub(super) struct StatementRows<'a> {
     transient_table: Option<std::sync::Arc<str>>,
 }
 
+/// One row, held by a call that names it by its id. As long as it is, nobody
+/// else changes the row, so the version the call reads is the one it changes.
+pub(crate) struct HeldRow<'a> {
+    pub(super) locks: super::delete_publication::DeleteRowLocks,
+    pub(super) reservation: StatementRows<'a>,
+}
+
 impl Drop for StatementRows<'_> {
     fn drop(&mut self) {
         if let Some(table) = self.transient_table.take() {
@@ -150,6 +157,15 @@ impl RedDBRuntime {
             transient: Vec::new(),
             transient_table: Some(table),
         })
+    }
+
+    /// Holds the row `id` of `collection` the way an `UPDATE` or a `DELETE`
+    /// does. The caller has the topology already and no snapshot yet: the one
+    /// it takes now shows what the last holder has written.
+    pub(crate) fn hold_row(&self, collection: &str, id: EntityId) -> RedDBResult<HeldRow<'_>> {
+        let locks = super::delete_publication::lock_delete_rows(self, collection, &[id])?;
+        let reservation = self.reserve_table_rows(collection, vec![id], false, false)?;
+        Ok(HeldRow { locks, reservation })
     }
 
     pub(super) fn reserve_table_rows(
