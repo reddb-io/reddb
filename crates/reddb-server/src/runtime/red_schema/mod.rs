@@ -16,7 +16,7 @@ use crate::catalog::{CollectionModel, SchemaMode};
 use crate::runtime::mvcc::current_connection_id;
 use crate::storage::unified::EntityData;
 use crate::storage::unified::UnifiedStore;
-use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, PolicyAction, UnaryOp};
+use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, PolicyAction, TableSource, UnaryOp};
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::DataType;
 
@@ -1063,6 +1063,18 @@ pub(super) fn red_query(
         )));
     }
     let virtual_kind = virtual_table_kind(virtual_name)?;
+    // `COUNT`, `GROUP BY`, `DISTINCT` and window functions run on the finished
+    // rows, and what comes after them, like `ORDER BY` and `LIMIT`, does too.
+    let steps = super::view_select::needs_all_rows(query).then_some(query);
+    let every_row = steps.map(|query| TableQuery {
+        select_items: vec![reddb_rql::ast::SelectItem::Wildcard],
+        columns: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        ..query.clone()
+    });
+    let query = every_row.as_ref().unwrap_or(query);
 
     let caller_is_admin = frame.identity().is_some_and(|(_, role)| role.can_admin())
         || (frame.identity().is_none() && frame.effective_scope().is_none());
@@ -1233,6 +1245,10 @@ pub(super) fn red_query(
         }
     }
 
+    if let Some(steps) = steps {
+        return run_steps(&db, steps, virtual_kind, &records);
+    }
+
     if !control_events && !query.order_by.is_empty() {
         // Issue #769 — cap the materialized sort buffer.
         crate::runtime::materialization_limit::guard(db.as_ref(), "sort", records.len())?;
@@ -1302,6 +1318,37 @@ pub(super) fn red_query(
         records,
         pre_serialized_json: None,
     })
+}
+
+/// Run `query` on the rows of a list. They are filtered already.
+fn run_steps(
+    db: &crate::RedDB,
+    query: &TableQuery,
+    kind: VirtualTableKind,
+    records: &[UnifiedRecord],
+) -> RedDBResult<UnifiedResult> {
+    super::materialization_limit::guard(db, "system view", records.len())?;
+    super::query_budget::charge(u64::try_from(records.len()).unwrap_or(u64::MAX))?;
+    let names = kind.columns();
+    let value = |record: &UnifiedRecord, name: &str| {
+        Expr::lit(record.get(name).cloned().unwrap_or(Value::Null))
+    };
+    let query = TableQuery {
+        source: Some(TableSource::Values {
+            columns: names.iter().map(|name| name.to_string()).collect(),
+            rows: records
+                .iter()
+                .map(|record| names.iter().map(|name| value(record, name)).collect())
+                .collect(),
+        }),
+        alias: Some(query.alias.clone().unwrap_or_else(|| query.table.clone())),
+        where_expr: None,
+        filter: None,
+        ..query.clone()
+    };
+    let mut result = super::query_exec::execute_runtime_table_query(db, &query, None)?;
+    result.stats.rows_scanned = records.len() as u64;
+    Ok(result)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1617,6 +1664,10 @@ mod ops_views;
 mod vcs_views;
 
 use helpers::*;
+
+#[cfg(test)]
+#[path = "aggregates_tests.rs"]
+mod aggregates_tests;
 
 #[cfg(test)]
 mod tests {
