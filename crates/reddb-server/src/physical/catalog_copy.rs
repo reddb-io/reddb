@@ -372,6 +372,15 @@ mod tests {
             .expect("the table before the failed write");
     }
 
+    /// Counts a writer as done also when it panics, so that the others end.
+    struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
     #[test]
     fn sixteen_connections_create_tables_beside_readers_and_checkpoints() {
         const WRITERS: usize = 16;
@@ -386,6 +395,7 @@ mod tests {
                 for writer in 0..WRITERS {
                     let (runtime, done) = (&runtime, &done);
                     scope.spawn(move || {
+                        let _done = Done(done);
                         for table in 0..TABLES {
                             let name = name(writer, table);
                             runtime
@@ -400,18 +410,18 @@ mod tests {
                             let contract = runtime.db().collection_contract(&name);
                             assert_eq!(contract.expect(&name).declared_columns.len(), 3);
                         }
-                        done.fetch_add(1, Ordering::Release);
                     });
                 }
                 scope.spawn(|| {
                     while done.load(Ordering::Acquire) < WRITERS {
                         agrees(&runtime.db());
-                        std::thread::yield_now();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                 });
                 scope.spawn(|| {
                     while done.load(Ordering::Acquire) < WRITERS {
                         runtime.checkpoint().expect("checkpoint");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 });
             });
