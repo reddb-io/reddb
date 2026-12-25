@@ -12,6 +12,16 @@ use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
 const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
 const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
+
+/// Whether `collection` keeps the series themselves: their names and tags.
+pub(super) fn is_series_catalog(collection: &str) -> bool {
+    [
+        TIMESERIES_SERIES_COLLECTION,
+        TIMESERIES_TAG_INDEX_COLLECTION,
+    ]
+    .contains(&collection)
+}
+
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
 

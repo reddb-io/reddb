@@ -95,7 +95,7 @@ impl RedDBRuntime {
             fence: RefCell::new(None),
             before: RefCell::new(Vec::new()),
         };
-        let result = self.with_insert_writer(None, Some(&writer), || {
+        let result = self.with_insert_writer(None, Some(&writer), None, || {
             let _snapshot = self
                 .current_xid()
                 .is_none()
