@@ -1,7 +1,7 @@
 name: Many changes of one row at once
 on:
   push:
-    branches: [validate/patches-at-once]
+    branches: [validate/patches-at-once-chain]
 permissions:
   contents: read
 jobs:
@@ -13,8 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: main
-            ref: 01cdab8728d3f8a0faa26ae32e18a66bb67d9a3e
           - name: chain
             ref: b7939d3a21a6c6d732ce0fe3550457f2ebcf9db5
     env:
@@ -39,5 +37,8 @@ jobs:
         shell: bash
         working-directory: source
         run: |
+          # The chain calls a function that another change brings.
+          sed -i 's/\.await_confirmed(writer);/.await_finished(writer, std::time::Duration::from_secs(1));/' crates/reddb-server/src/application/ports_impls_entity.rs
+          git diff --stat
           cp ../test/crates/reddb-server/tests/patches_at_once.rs crates/reddb-server/tests/
           cargo test --locked -p reddb-io-server --test patches_at_once --no-fail-fast -- --nocapture --test-threads=2
