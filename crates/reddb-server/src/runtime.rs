@@ -2220,6 +2220,7 @@ mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
 mod dump;
+mod durability_setting;
 pub(crate) mod engine_config_keys;
 pub use dump::{RestoredOwners, RowExpiry};
 mod event_filter;

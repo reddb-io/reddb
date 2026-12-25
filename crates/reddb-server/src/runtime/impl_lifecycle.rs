@@ -1389,6 +1389,7 @@ impl RedDBRuntime {
         }
         runtime.apply_execution_admission_reserve_config();
         runtime.apply_dashboard_dedupe_config();
+        runtime.use_saved_durability()?;
 
         // VCS ("Git for Data") — create the `red_*` metadata
         // collections on first boot. Idempotent: `get_or_create_collection`

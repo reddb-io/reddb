@@ -1567,6 +1567,12 @@ mod tests {
     }
 
     fn server_with_open_store() -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
+        open_server(RedDBOptions::in_memory())
+    }
+
+    fn open_server(
+        options: RedDBOptions,
+    ) -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
         let store = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1578,7 +1584,7 @@ mod tests {
                 oauth: Default::default(),
             },
         ));
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
         runtime.set_auth_store(std::sync::Arc::clone(&store));
         let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&store));
         (server, store)
@@ -2565,6 +2571,65 @@ mod tests {
         runtime.db().store().get_or_create_collection("red_config");
         assert!(gauge(&server)
             .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+    }
+
+    /// The answer was 200, but the mode of the durability did not change.
+    #[test]
+    fn a_durability_set_over_http_counts() {
+        use crate::api::DurabilityMode::{Async, Strict, WalDurableGrouped};
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("mode.rdb");
+        let (server, store) = open_server(RedDBOptions::persistent(&path));
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        for (method, path, body, status, expected) in [
+            (
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"strict"}"#,
+                200,
+                Strict,
+            ),
+            (
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"fast"}"#,
+                400,
+                Strict,
+            ),
+            (
+                "PUT",
+                "/config/durability",
+                r#"{"value":{"mode":"sync"}}"#,
+                200,
+                WalDurableGrouped,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"durability":{"mode":"everysec"}}}"#,
+                200,
+                Async,
+            ),
+        ] {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), &boss);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            assert_eq!(
+                server.route(request).status,
+                status,
+                "{method} {path} {body}"
+            );
+            let mode = server.runtime.db().store().effective_durability_mode();
+            assert_eq!(mode, expected, "{method} {path} {body}");
+        }
+        drop(server);
+        let (server, _) = open_server(RedDBOptions::persistent(&path));
+        let mode = server.runtime.db().store().effective_durability_mode();
+        assert_eq!(mode, Async, "after a restart");
     }
 
     /// Security review: the HTTP config API, the keyed `PUT CONFIG
