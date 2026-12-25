@@ -4,7 +4,7 @@
 //! 2. The topology of a collection ([`CollectionTopology`]): shared for a write
 //!    to its rows, exclusive for a change of the collection itself (`DROP`,
 //!    `TRUNCATE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`).
-//! 3. Row locks.
+//! 3. Row and key locks (`rmw_locks`).
 //! 4. The store lock (`vault_publication_lock`), shared or exclusive.
 //! 5. The epoch of a log lane.
 //!
@@ -27,7 +27,12 @@ use std::sync::Arc;
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::application::collection_contract_enforcer::{
+    row_constraint_lock, row_constraint_lock_for_manager, RowConstraintGuard, RowConstraintLock,
+};
 use crate::storage::unified::store::publication_fence;
+use crate::storage::unified::UnifiedStore;
+use crate::RedDBRuntime;
 
 thread_local! {
     /// The topologies this thread holds, and whether exclusively.
@@ -71,6 +76,10 @@ impl CollectionTopology {
 
     fn note(&self, exclusive: bool) {
         HELD.with(|held| held.borrow_mut().push((self.key(), exclusive)));
+    }
+
+    pub(crate) fn shared_by_this_thread(&self) -> bool {
+        self.held() == Some(false)
     }
 
     /// Shared, for a write to rows of the collection.
@@ -152,6 +161,81 @@ impl<'a> TopologyWrite<'a> {
             topology: self.topology,
             guard,
             _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+/// The locks 1, 2 and 4 of some collections, taken together. For a change of a
+/// collection, and for a write that keeps the store lock from its first check
+/// to its last row (versioned collections, foreign keys, graph contracts).
+///
+/// The topology is exclusive for such a write too, because the write may have
+/// to create the index of the `id` column.
+pub(crate) struct CollectionLocks {
+    constraints: Vec<RowConstraintLock>,
+    topologies: Vec<CollectionTopology>,
+    store: Arc<UnifiedStore>,
+}
+
+/// Given back from top to bottom.
+pub(crate) struct HeldCollectionLocks<'a> {
+    _store: publication_fence::PublicationFenceGuard<'a>,
+    _topologies: Vec<TopologyWrite<'a>>,
+    _constraints: Vec<RowConstraintGuard<'a>>,
+}
+
+impl CollectionLocks {
+    pub(crate) fn lock(&self) -> HeldCollectionLocks<'_> {
+        let constraints = self.constraints.iter().map(RowConstraintLock::lock);
+        let constraints = constraints.collect();
+        let topologies = self.topologies.iter().map(CollectionTopology::write);
+        let topologies = topologies.collect();
+        HeldCollectionLocks {
+            _store: self.store.vault_publication_lock.lock(),
+            _topologies: topologies,
+            _constraints: constraints,
+        }
+    }
+}
+
+/// The locks 1 and 2 for a write that locks rows or keys itself, before it
+/// calls the functions that store them.
+pub(crate) struct LocksBeforeKeys {
+    constraint: Option<RowConstraintLock>,
+    topology: CollectionTopology,
+}
+
+impl LocksBeforeKeys {
+    pub(crate) fn lock(&self) -> (Option<RowConstraintGuard<'_>>, TopologyRead<'_>) {
+        let constraint = self.constraint.as_ref().map(RowConstraintLock::lock);
+        (constraint, self.topology.read())
+    }
+}
+
+impl RedDBRuntime {
+    pub(crate) fn locks_before_keys(&self, collection: &str) -> LocksBeforeKeys {
+        LocksBeforeKeys {
+            constraint: row_constraint_lock(self, collection),
+            topology: self.index_store_ref().collection_topology_lock(collection),
+        }
+    }
+
+    /// The locks for a change of `collection`, together with those of the
+    /// tables that lose rows with it through `ON DELETE CASCADE`.
+    pub(crate) fn locks_to_change(&self, collection: &str) -> CollectionLocks {
+        let store = self.db().store();
+        let names = self.cascade_tables(collection);
+        CollectionLocks {
+            constraints: names
+                .iter()
+                .filter_map(|name| store.get_collection(name))
+                .map(|rows| row_constraint_lock_for_manager(&rows))
+                .collect(),
+            topologies: names
+                .iter()
+                .map(|name| self.index_store_ref().collection_topology_lock(name))
+                .collect(),
+            store,
         }
     }
 }

@@ -1435,6 +1435,25 @@ impl RedDBRuntime {
         }
     }
 
+    /// The collections with updates of the open transaction, sorted by name.
+    pub(crate) fn topologies_of_updates(
+        &self,
+        conn_id: u64,
+    ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+        let updates = self.inner.pending_versioned_updates.read();
+        let collections: std::collections::BTreeSet<&String> = updates
+            .get(&conn_id)
+            .into_iter()
+            .flatten()
+            .map(|(collection, ..)| collection)
+            .collect();
+        let indexes = self.index_store_ref();
+        collections
+            .into_iter()
+            .map(|collection| indexes.collection_topology_lock(collection))
+            .collect()
+    }
+
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
         let Some(pending) = self
             .inner

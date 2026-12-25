@@ -2363,10 +2363,10 @@ impl RuntimeEntityPort for RedDBRuntime {
         )?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
+        let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&input.collection));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &input.collection,
@@ -2865,10 +2865,8 @@ impl RedDBRuntime {
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let store = self.db().store();
         let (output, lsn) = loop {
-            // The publication lock comes before the constraint lock, as in SQL
-            // INSERT. In the opposite order the two can wait for each other, and
-            // every write of the store then waits for them. A checkpoint holds its
-            // gate while it waits for the publication lock, so the gate comes first.
+            // A checkpoint holds its gate while it waits for the store lock, so the
+            // gate comes first.
             let publication_first = self.vcs_is_versioned(&input.collection)?
                 || self.needs_constraint_publication(&input.collection);
             if publication_first {
@@ -2876,7 +2874,8 @@ impl RedDBRuntime {
                 self.checkpoint_before_statement()?;
             }
             let _admission = self.index_store_ref().admit_mutation();
-            let _publication = publication_first.then(|| store.vault_publication_lock.lock());
+            let branch_locks = publication_first.then(|| self.locks_to_change(&input.collection));
+            let _publication = branch_locks.as_ref().map(|locks| locks.lock());
             let constraint_lock =
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self,
@@ -3080,10 +3079,10 @@ impl RedDBRuntime {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
+        let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&input.collection));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &input.collection,
@@ -3148,10 +3147,10 @@ impl RedDBRuntime {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
+        let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&input.collection));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &input.collection,
@@ -3336,11 +3335,11 @@ impl RedDBRuntime {
                     }
                 }
             }
-            let branch_store = self.db().store();
             let (inserted_count, pending_wal) = {
-                let _branch_publication = self
+                let branch_locks = self
                     .needs_constraint_publication(&collection)
-                    .then(|| branch_store.vault_publication_lock.lock());
+                    .then(|| self.locks_to_change(&collection));
+                let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
                 let constraint_lock =
                     crate::application::collection_contract_enforcer::row_constraint_lock(
                         self,
@@ -4204,10 +4203,10 @@ impl RedDBRuntime {
     )> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&input.collection)?
+        let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&input.collection));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &input.collection,

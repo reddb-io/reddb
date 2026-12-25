@@ -2153,6 +2153,10 @@ impl RedDBRuntime {
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
                         let has_foreign_keys = self.db().has_foreign_keys(None);
+                        // A COMMIT that fails undoes its updates while it holds the
+                        // keys and the store lock.
+                        let updated = self.topologies_of_updates(conn_id);
+                        let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
                         let _vault_guard =
                             (has_vault_writes || has_graph_contracts || has_foreign_keys)
@@ -2271,6 +2275,7 @@ impl RedDBRuntime {
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
+                                drop(updated);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {
