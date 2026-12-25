@@ -6972,6 +6972,127 @@ mod tests {
         assert_eq!(entries.len(), 80);
     }
 
+    /// How long writers wait for a cut with `kept` MiB of commits and the page
+    /// images of a whole checkpoint behind its boundary. Prints, checks counts.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_cut_with_a_long_log_behind_it() {
+        use reddb_file::page_ownership_journal::PageOwnershipRecord;
+        const IMAGES: u32 = 8_000;
+        const COMMIT_ACTIONS: u64 = 40;
+        let commit = |number: u64| -> Vec<StoreWalAction> {
+            // One key for the lane, as the statements of one row have.
+            (0..COMMIT_ACTIONS)
+                .map(|_| StoreWalAction::DeleteEntityRecord {
+                    collection: "rows".into(),
+                    entity_id: number,
+                })
+                .collect()
+        };
+        for lanes in [1usize, 4] {
+            for kept in [0u64, 8, 32, 64] {
+                for ahead in [false, true] {
+                    let directory = tempfile::tempdir().unwrap();
+                    let path = directory.path().join("data.wal");
+                    let coordinator = Arc::new(
+                        StoreCommitCoordinator::open_with_options(
+                            &path,
+                            DurabilityMode::Async,
+                            GroupCommitOptions::default(),
+                            lanes,
+                            None,
+                        )
+                        .unwrap(),
+                    );
+                    let size = WalRecord::TxCommitBatch {
+                        tx_id: 1,
+                        actions: commit(1).iter().map(StoreWalAction::encode).collect(),
+                    }
+                    .encode()
+                    .len() as u64;
+                    let commits = kept * 1024 * 1024 / size;
+                    let boundary = coordinator.checkpoint_boundary();
+                    coordinator
+                        .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 1 })
+                        .unwrap();
+                    let mut written = 0u64;
+                    for step in 0..IMAGES / 16 {
+                        let mut bytes = Vec::new();
+                        for page_id in 100 + step * 16..100 + (step + 1) * 16 {
+                            let mut page = crate::storage::engine::Page::new(
+                                crate::storage::engine::PageType::BTreeLeaf,
+                                page_id,
+                            );
+                            page.update_checksum();
+                            WalRecord::FullPageImage {
+                                tx_id: 0,
+                                page_id,
+                                ckpt_epoch: 1,
+                                data: page.as_bytes().to_vec(),
+                            }
+                            .encode_into(&mut bytes);
+                        }
+                        coordinator.append_durable_ownership_bytes(bytes).unwrap();
+                        while written < commits * u64::from(step + 1) / u64::from(IMAGES / 16) {
+                            coordinator.append_actions(&commit(written)).unwrap();
+                            written += 1;
+                        }
+                    }
+                    coordinator
+                        .append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 })
+                        .unwrap();
+                    coordinator.release_completed_ownership_wal().unwrap();
+                    coordinator.sync_pending().unwrap();
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    // About 4,000 commits a second go on beside the copy.
+                    let writer = {
+                        let (coordinator, stop) = (Arc::clone(&coordinator), Arc::clone(&stop));
+                        std::thread::spawn(move || {
+                            let (mut number, mut longest) = (0u64, Duration::ZERO);
+                            while !stop.load(Ordering::Acquire) {
+                                let started = Instant::now();
+                                coordinator.append_actions(&commit(number)).unwrap();
+                                longest = longest.max(started.elapsed());
+                                number += 1;
+                                std::thread::sleep(Duration::from_micros(200));
+                            }
+                            (number, longest)
+                        })
+                    };
+                    let copying = Instant::now();
+                    let copied = ahead
+                        .then(|| coordinator.copy_wal_ahead(boundary, true))
+                        .flatten();
+                    let copy_ms = copying.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(copied.is_some(), ahead);
+                    let cutting = Instant::now();
+                    coordinator
+                        .truncate_behind_writers(boundary, true, copied)
+                        .unwrap()
+                        .expect("nobody else cut it");
+                    let cut_ms = cutting.elapsed().as_secs_f64() * 1e3;
+                    stop.store(true, Ordering::Release);
+                    let (more, longest) = writer.join().unwrap();
+                    coordinator.sync_pending().unwrap();
+                    let mut left = 0u64;
+                    for lane in 0..lanes {
+                        let file = reddb_file::unified_wal_lane_path(&path, lane);
+                        for entry in WalReader::open(&file).unwrap().iter() {
+                            if matches!(entry.unwrap().1, WalRecord::TxCommitBatch { .. }) {
+                                left += 1;
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "CUT lanes={lanes} kept_mib={kept} ahead={ahead} copy_ms={copy_ms:.1} cut_ms={cut_ms:.1} longest_append_ms={:.1} commits={left}",
+                        longest.as_secs_f64() * 1e3
+                    );
+                    assert_eq!(left, written + more);
+                }
+            }
+        }
+    }
+
     #[test]
     fn checkpoint_boundary_preserves_later_transactions_and_runtime_frames() {
         use reddb_file::page_ownership_journal::PageOwnershipRecord;
