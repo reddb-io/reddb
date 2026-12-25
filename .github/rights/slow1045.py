@@ -188,10 +188,13 @@ def again(red, process):
 def saves(since):
     """Every hold of the writers since line `since` of the log: the saves, and the slices of the joined head."""
     lines = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in open(WORK + "/log", errors="replace")]
-    held, slices, sliced_ms, sliced_max, rows, listed, ended = [], 0, 0, 0.0, 0, 0, 0
+    held, cuts, slices, sliced_ms, sliced_max, rows, listed, ended = [], [], 0, 0, 0.0, 0, 0, 0
     for line in lines[since:]:
         if "checkpoint held writers" in line and (m := re.search(r"held_ms=(\d+)", line)):
             held.append(int(m.group(1)))
+        elif "checkpoint wrote its pages while writers ran" in line and (m := re.search(r"cut_ms=(\d+)", line)):
+            # The writers wait a second time, while the log is cut.
+            cuts.append(int(m.group(1)))
         elif "a delta went into its base in slices" in line:
             at = dict(re.findall(r"(\w+)=([\d.]+)", line))
             slices += int(at.get("slices") or at["pieces"])
@@ -200,8 +203,8 @@ def saves(since):
             ended += float(at["end_held_ms"])
             sliced_ms += float(at["held_total_ms"])
             sliced_max = max(sliced_max, float(at["held_max_ms"]))
-    return len(lines), dict(saves=len(held), held_ms=sum(held), over_50=sum(h > 50 for h in held), longest_ms=max(held, default=0),
-                            slices=slices, slices_ms=round(sliced_ms), list_ms=round(listed), end_ms=round(ended), slices_longest_ms=round(sliced_max, 1), rows=rows, us_per_row=round(sliced_ms * 1000 / max(rows, 1), 2), all_ms=round(sum(held) + sliced_ms))
+    return len(lines), dict(saves=len(held), held_ms=sum(held), over_50=sum(h > 50 for h in held), longest_ms=max(held, default=0), cuts=len(cuts), cuts_ms=sum(cuts), cuts_longest_ms=max(cuts, default=0),
+                            slices=slices, slices_ms=round(sliced_ms), list_ms=round(listed), end_ms=round(ended), slices_longest_ms=round(sliced_max, 1), rows=rows, us_per_row=round(sliced_ms * 1000 / max(rows, 1), 2), all_ms=round(sum(held) + sum(cuts) + sliced_ms))
 
 
 def why(since):

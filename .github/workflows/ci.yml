@@ -4,8 +4,10 @@ on:
 permissions:
   contents: read
 env:
-  OLD: f5b40fcc67988f58a1de881d632f4c97eaf64480
-  NEW: e6728d8bc177b9c48fd543447f0dbff157239d0f
+  MAIN: 2a0a453062e9bd653967f8c21b677a4aba59b333
+  LIST: dfe88001445c0116fd344a325a9ccc770ab33a3a
+  EXCHANGE: 67a3dd4a4e8ddc42806057c437fe55aecdfc5a16
+  BOTH: 383e0a23492791c0ced46f79f3c050512f4de676
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
   RUST_MIN_STACK: 8388608
@@ -15,9 +17,9 @@ defaults:
     shell: bash
 jobs:
   speed:
-    name: Saves that wait less for the log, 10 ms for each flush
+    name: Four ways of a save, 16 tables, 48 connections
     runs-on: ubuntu-24.04
-    timeout-minutes: 170
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 0 }
@@ -28,53 +30,46 @@ jobs:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build both
-        run: |
-          bash .github/rights/build1.sh "$OLD" red-old
-          bash .github/rights/build1.sh "$NEW" red-new
-          rm -rf target
-          rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          chmod +x red-*; sha256sum red-*; ./red-old --version; ./red-new --version
-          lscpu | grep "Model name"; df -h . | tail -1
-      - name: A disk that needs 10 ms to confirm a write
+      - name: They compile
         run: |
           set -euo pipefail
-          sudo modprobe dm-delay || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-delay; }
-          truncate -s 40G "$RUNNER_TEMP/slow.img"
-          dev=$(sudo losetup --show -f --direct-io=on "$RUNNER_TEMP/slow.img")
-          # Read, write, flush: only a flush waits.
-          echo "0 $(sudo blockdev --getsz "$dev") delay $dev 0 0 $dev 0 0 $dev 0 10" | sudo dmsetup create slow
-          sudo dmsetup table slow
-          sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/slow
-          mkdir slow; sudo mount /dev/mapper/slow slow; sudo chown "$USER" slow
-          python3 - <<'E'
-          import os, statistics, time
-          f = os.open("slow/try", os.O_CREAT | os.O_WRONLY)
-          took = []
-          for n in range(60):
-              os.pwrite(f, b"x" * 4096, 4096 * (n % 8))
-              began = time.perf_counter()
-              os.fdatasync(f)
-              took.append((time.perf_counter() - began) * 1000)
-          print("FLUSH median", round(statistics.median(took[10:]), 2), "ms, longest", round(max(took), 2), "ms")
-          assert 9 < statistics.median(took[10:]) < 25
-          E
-      - name: Small statements on 16 tables, before and after a restart
-        if: ${{ success() }}
+          bad=0
+          for commit in "$LIST" "$EXCHANGE" "$BOTH"; do
+            echo "CHECK $commit"
+            git checkout -q "$commit" -- crates Cargo.lock Cargo.toml
+            git clean -qfd crates
+            cargo check --locked --bin red > check.txt 2>&1 || { bad=1; grep -E -A14 "^error" check.txt | head -200; }
+          done
+          rm -rf target
+          exit $bad
+      - name: Build the four
+        run: |
+          set -euo pipefail
+          for one in main=$MAIN list=$LIST exchange=$EXCHANGE both=$BOTH; do
+            echo "BUILD $one"
+            bash .github/rights/build1.sh "${one#*=}" "red-${one%%=*}"
+          done
+          rm -rf target
+          rustc --edition 2021 -O -o forms .github/rights/forms.rs
+          chmod +x red-*; sha256sum red-*
+          test "$(sha256sum red-* | cut -c1-64 | sort -u | wc -l)" = 4
+          lscpu | grep "Model name"; df -h . | tail -1
+      - name: The same load for each, in both orders
         env:
           PERF: "true"
           PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
-          top=$PWD; cd slow
-          ! cmp -s "$top/red-old" "$top/red-new" || exit 1
-          for order in "old=$top/red-old new=$top/red-new" "new=$top/red-new old=$top/red-old"; do
-            python3 -u "$top/.github/rights/slow1045.py" "$top/forms" 2 $order > one.txt 2>&1 || { tail -40 one.txt; exit 1; }
+          for order in "main=./red-main list=./red-list exchange=./red-exchange both=./red-both" "both=./red-both exchange=./red-exchange list=./red-list main=./red-main"; do
+            python3 -u .github/rights/slow1045.py forms 2 $order > one.txt 2>&1 || { tail -40 one.txt; exit 1; }
             cat one.txt >> result.txt
-            grep -E "^(PROGRAM|DISK|CASE|SECONDS)|^  (CHECKPOINT|started)|/s .* held " one.txt | cut -c1-900
+            grep -E "^(PROGRAM|DISK|CASE|SECONDS)|^  (CHECKPOINT|started)|/s .* held " one.txt | cut -c1-1000
             grep -q '^END' one.txt
             mkdir -p whole2; for f in whole/*.log; do mv "$f" "whole2/$(date +%H%M%S)-$(basename "$f")"; done
           done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "whole-log", path: "slow/whole2/*\nslow/result.txt", retention-days: 30, if-no-files-found: ignore }
+        with: { name: "whole-log", path: "whole2/*\nresult.txt", retention-days: 30, if-no-files-found: ignore }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "far-programs", path: "red-*", retention-days: 14, if-no-files-found: ignore }
