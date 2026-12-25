@@ -490,7 +490,9 @@ mod tests {
                 .changed
                 .iter()
                 .all(|page| old_images.contains(&page.page_id)));
-            assert!(exchange.changed_pages() > 20 && exchange.added_pages() > 0);
+            assert!(exchange.changed_pages() > 20);
+            // Only the first change brings new keys, so only it has to split leaves.
+            assert!(generation > 1 || exchange.added_pages() > 0);
             assert!(tree.exchange(exchange).expect("exchanged"));
 
             let plain_proof = plain.seal_page_proofs().expect("sealed").expect("proof");
