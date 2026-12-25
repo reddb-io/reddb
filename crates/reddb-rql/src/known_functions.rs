@@ -5,65 +5,89 @@ use reddb_types::DataType;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+/// How a function answers the same call a second time, for the same caller and
+/// while no table that the statement names has changed.
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    /// With the same value, so one answer can serve two callers.
+    Same,
+    /// Maybe with another one: it makes a new value, reads the clock or a state
+    /// of its own, or changes something.
+    Anew,
+}
+
 /// Functions outside the signature catalog: aggregates, functions that need
 /// the database or the session, and internal names.
-const UNCATALOGED: &[&str] = &[
-    "ADD",
-    "SUB",
-    "MUL",
-    "DIV",
-    "MOD",
-    "CASE",
-    "CAST",
-    "CURRENT_TIME",
-    "USER",
-    "GEO_DISTANCE_VINCENTY",
-    "GEO_MIDPOINT",
-    "__COLLATE_C",
-    "LIKE",
-    "ILIKE",
-    "ENDS_WITH",
-    "CRON_OCCURRENCES",
-    "CONFIG",
-    "KV",
-    "__SECRET_REF",
-    "__KV_REF",
-    "PG_ADVISORY_LOCK",
-    "PG_TRY_ADVISORY_LOCK",
-    "PG_ADVISORY_UNLOCK",
-    "PG_ADVISORY_UNLOCK_ALL",
-    "EMBED",
-    "ML_CLASSIFY",
-    "ML_PREDICT_PROBA",
-    "SEMANTIC_CACHE_GET",
-    "SEMANTIC_CACHE_PUT",
-    "CA_REGISTER",
-    "CA_DROP",
-    "CA_STATE",
-    "CA_LIST",
-    "CA_REFRESH",
-    "CA_QUERY",
-    "TS_ADAPTIVE_STATS",
-    "TS_ADAPTIVE_RESET",
-    "TS_ADAPTIVE_WINDOW",
-    "TS_HLL_MERGE_EVAL",
-    "LIST_HYPERTABLES",
-    "SHOW_HYPERTABLES",
-    "LIST_MODELS",
-    "SHOW_MODELS",
-    "HYPERTABLE_PRUNE_CHUNKS",
-    "HYPERTABLE_DROP_CHUNKS_BEFORE",
-    "HYPERTABLE_SWEEP_EXPIRED",
-    "HYPERTABLE_SHOW_CHUNKS",
-    "HYPERTABLE_SWEEP_ALL_EXPIRED",
-    "HYPERTABLE_SET_TTL",
-    "HYPERTABLE_GET_TTL",
-    "HYPERTABLE_CHUNKS_EXPIRING_WITHIN",
-    "HLL_COUNT",
-    "TDIGEST_QUANTILE",
-    "MODEL_REGISTER",
-    "MODEL_DROP",
-    "RED.LCA",
+const UNCATALOGED: &[(&str, Again)] = {
+    use Again::{Anew, Same};
+    &[
+        ("ADD", Same),
+        ("SUB", Same),
+        ("MUL", Same),
+        ("DIV", Same),
+        ("MOD", Same),
+        ("CASE", Same),
+        ("CAST", Same),
+        ("CURRENT_TIME", Anew),
+        ("USER", Same),
+        ("GEO_DISTANCE_VINCENTY", Same),
+        ("GEO_MIDPOINT", Same),
+        ("__COLLATE_C", Same),
+        ("LIKE", Same),
+        ("ILIKE", Same),
+        ("ENDS_WITH", Same),
+        ("CRON_OCCURRENCES", Same),
+        ("CONFIG", Anew),
+        ("KV", Anew),
+        ("__SECRET_REF", Anew),
+        ("__KV_REF", Anew),
+        ("PG_ADVISORY_LOCK", Anew),
+        ("PG_TRY_ADVISORY_LOCK", Anew),
+        ("PG_ADVISORY_UNLOCK", Anew),
+        ("PG_ADVISORY_UNLOCK_ALL", Anew),
+        ("EMBED", Same),
+        ("ML_CLASSIFY", Anew),
+        ("ML_PREDICT_PROBA", Anew),
+        ("SEMANTIC_CACHE_GET", Anew),
+        ("SEMANTIC_CACHE_PUT", Anew),
+        ("CA_REGISTER", Anew),
+        ("CA_DROP", Anew),
+        ("CA_STATE", Anew),
+        ("CA_LIST", Anew),
+        ("CA_REFRESH", Anew),
+        ("CA_QUERY", Anew),
+        ("TS_ADAPTIVE_STATS", Anew),
+        ("TS_ADAPTIVE_RESET", Anew),
+        ("TS_ADAPTIVE_WINDOW", Anew),
+        ("TS_HLL_MERGE_EVAL", Same),
+        ("LIST_HYPERTABLES", Anew),
+        ("SHOW_HYPERTABLES", Anew),
+        ("LIST_MODELS", Anew),
+        ("SHOW_MODELS", Anew),
+        ("HYPERTABLE_PRUNE_CHUNKS", Anew),
+        ("HYPERTABLE_DROP_CHUNKS_BEFORE", Anew),
+        ("HYPERTABLE_SWEEP_EXPIRED", Anew),
+        ("HYPERTABLE_SHOW_CHUNKS", Anew),
+        ("HYPERTABLE_SWEEP_ALL_EXPIRED", Anew),
+        ("HYPERTABLE_SET_TTL", Anew),
+        ("HYPERTABLE_GET_TTL", Anew),
+        ("HYPERTABLE_CHUNKS_EXPIRING_WITHIN", Anew),
+        ("HLL_COUNT", Same),
+        ("TDIGEST_QUANTILE", Same),
+        ("MODEL_REGISTER", Anew),
+        ("MODEL_DROP", Anew),
+        ("RED.LCA", Anew),
+    ]
+};
+
+/// Functions that the catalog calls volatile because of the planner. For one
+/// caller and the same arguments they have one answer.
+const SAME_FOR_A_CALLER: &[&str] = &[
+    "CURRENT_ROLE",
+    "CURRENT_TENANT",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "VERIFY_PASSWORD",
 ];
 
 /// Names with a meaning in one place only: `= ANY(…)`, `= SOME(…)`,
@@ -203,7 +227,7 @@ pub fn is_function(name: &str) -> bool {
         reddb_types::function_catalog::FUNCTION_CATALOG
             .iter()
             .map(|entry| entry.name)
-            .chain(UNCATALOGED.iter().copied())
+            .chain(UNCATALOGED.iter().map(|(name, _)| *name))
             .collect()
     });
     let upper = name.to_ascii_uppercase();
@@ -217,6 +241,74 @@ pub fn is_function(name: &str) -> bool {
         || reddb_types::sql_array::is_array_function(name)
         || sql_lowering::is_sql_json_function(name)
         || sql_lowering::is_sql_temporal_function(name)
+}
+
+/// Whether a second call of `name` must run for itself, because the answer of
+/// the first one may not be its own. In any letter case.
+pub fn answers_anew(name: &str) -> bool {
+    static NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        use reddb_types::function_catalog::{FunctionKind, FUNCTION_CATALOG};
+        FUNCTION_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == FunctionKind::Volatile)
+            .map(|entry| entry.name)
+            .filter(|name| !SAME_FOR_A_CALLER.contains(name))
+            .chain(
+                UNCATALOGED
+                    .iter()
+                    .filter(|(_, again)| *again == Again::Anew)
+                    .map(|(name, _)| *name),
+            )
+            // `RED.LCA`, and the word before its parenthesis.
+            .flat_map(|name| [Some(name), name.rsplit_once('.').map(|(_, last)| last)])
+            .flatten()
+            .collect()
+    });
+    // Longer than every name in the list.
+    let mut upper = [0; 48];
+    let Some(upper) = upper.get_mut(..name.len()) else {
+        return false;
+    };
+    upper.copy_from_slice(name.as_bytes());
+    upper.make_ascii_uppercase();
+    std::str::from_utf8(upper).is_ok_and(|name| NAMES.contains(name))
+}
+
+/// Whether a statement may call such a function, or reads a setting, a secret
+/// or a key with `$config`, `$secret` or `$kv`. It looks at the words only, so
+/// it can say yes without a reason, for a word in a text or a comment.
+pub fn may_answer_anew(sql: &str) -> bool {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut rest = sql;
+    // One pass, because every hit of the result cache runs this.
+    while let Some(start) = rest.as_bytes().iter().position(is_word) {
+        let reference = start > 0 && rest.as_bytes()[start - 1] == b'$';
+        let from_word = &rest[start..];
+        let end = from_word.bytes().position(|byte| !is_word(&byte));
+        let (word, after) = from_word.split_at(end.unwrap_or(from_word.len()));
+        rest = after;
+        if reference && word.as_bytes()[0].is_ascii_alphabetic() {
+            return true;
+        }
+        // The name can stand in quotes. A space, also one that is not ASCII, or
+        // a comment can stand before the parenthesis.
+        let after = after.as_bytes();
+        let after = after.strip_prefix(b"\"").unwrap_or(after);
+        let is_call = matches!(
+            after.trim_ascii_start().first(),
+            Some(b'(' | b'/' | b'-' | 0x0b | 0x80..)
+        );
+        // `CURRENT_DATE` needs no parenthesis.
+        let alone = || {
+            word.as_bytes()
+                .get(..8)
+                .is_some_and(|start| start.eq_ignore_ascii_case(b"current_"))
+        };
+        if (is_call || alone()) && answers_anew(word) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How many arguments a call of `name` takes, at least and at most. `None` when
@@ -299,7 +391,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     reddb_types::function_catalog::FUNCTION_CATALOG
         .iter()
         .map(|entry| entry.name)
-        .chain(UNCATALOGED.iter().copied())
+        .chain(UNCATALOGED.iter().map(|(name, _)| *name))
         .chain([
             "JSONB_SET",
             "DATE_TRUNC",
@@ -325,6 +417,57 @@ pub(crate) fn may_be_called(name: &str) -> bool {
 mod tests {
     use crate::parser::{parse, parse_stored};
     use crate::ParseErrorKind;
+
+    /// Every function that must run for each caller is found in a statement, in
+    /// every spelling that the parser takes.
+    #[test]
+    fn a_call_that_answers_anew_is_found_behind_any_space() {
+        let mut found = 0;
+        for name in super::names() {
+            let anew = super::answers_anew(name);
+            found += usize::from(anew);
+            let lower = name.to_ascii_lowercase();
+            for call in [
+                format!("{name}("),
+                format!("{lower}("),
+                format!("{lower} ("),
+                format!("{lower}\n("),
+                format!("{lower}\u{0b}("),
+                format!("{lower}\u{2003}("),
+                format!("{lower}/* note */("),
+                format!("{lower} -- note\n("),
+                format!("\"{lower}\"("),
+            ] {
+                let sql = format!("SELECT length({call}'a')) FROM t WHERE id = 1");
+                assert_eq!(super::may_answer_anew(&sql), anew, "{sql:?}");
+            }
+        }
+        assert!(found > 30, "{found}");
+        for name in [
+            "UUIDV7",
+            "gen_random_uuid",
+            "NOW",
+            "KV",
+            "PG_TRY_ADVISORY_LOCK",
+        ] {
+            assert!(super::answers_anew(name), "{name}");
+        }
+        for (sql, anew) in [
+            ("SELECT CURRENT_DATE", true),
+            ("SELECT current_timestamp FROM t", true),
+            ("SELECT red . lca('a', 'b')", true),
+            ("SELECT id FROM t WHERE v = $config.a.b", true),
+            ("SELECT $red.secret.a", true),
+            ("SELECT 1", false),
+            ("SELECT id, balance FROM t WHERE id = $1", false),
+            ("SELECT my_kv(1)", false),
+            ("SELECT kv_id, count(*) FROM t", false),
+            ("SELECT kv FROM t", false),
+            ("SELECT CURRENT_USER, current_tenant()", false),
+        ] {
+            assert_eq!(super::may_answer_anew(sql), anew, "{sql}");
+        }
+    }
 
     #[test]
     fn every_schema_function_and_every_catalog_entry_can_be_called() {
