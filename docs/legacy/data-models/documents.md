@@ -391,7 +391,8 @@ the [full name](#fields-inside-an-object) of a field inside an object. Compound 
 requires an existing, non-null numeric field; missing, null, non-numeric, or
 arithmetic errors abort the whole statement.
 
-Full document body replacement remains available through `body` without `operations`:
+`body` without `operations` merges fields into the document. Fields that you leave out
+stay, and `null` removes a field:
 
 ```bash
 curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \
