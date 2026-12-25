@@ -232,7 +232,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
 
     fn copy_prefix(&mut self, previous: &BTree, count: usize) -> Result<(), StoreError> {
         let mut cursor = previous
-            .cursor_first()
+            .cursor_first_frozen()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         for _ in 0..count {
             let record = cursor
@@ -821,7 +821,7 @@ impl UnifiedStore {
             return Ok((builder.tree, Some(builder.count)));
         }
         let mut cursor = previous
-            .map(|tree| tree.cursor_first())
+            .map(|tree| tree.cursor_first_frozen())
             .transpose()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let mut matched = 0;
@@ -1123,7 +1123,7 @@ impl UnifiedStore {
                     // published physical keys, not the live manager's cardinality.
                     let mut cursor = tree
                         .expect("invariant: nonzero root has a tree")
-                        .cursor_first()
+                        .cursor_first_frozen()
                         .map_err(|error| {
                             StoreError::Io(std::io::Error::other(error.to_string()))
                         })?;
@@ -2825,7 +2825,7 @@ impl UnifiedStore {
                         let btree = restore_published_tree(pager, root_page, proofs.as_ref())?;
 
                         // Load all entities from B-tree into the collection
-                        let mut cursor = btree.cursor_first().map_err(|err| {
+                        let mut cursor = btree.cursor_first_frozen().map_err(|err| {
                             page_integrity(root_page, Some(name.clone()), err.to_string())
                         })?;
                         let hydrate_read_only =
@@ -5631,6 +5631,57 @@ mod checkpoint_work_tests {
                 entity.data.as_row().unwrap().columns,
                 vec![Value::Integer(id as i64), Value::text(payload.clone())]
             );
+        }
+    }
+
+    #[test]
+    fn a_saved_page_is_read_and_proved_once_for_all_its_rows() {
+        const ROWS: u64 = 4000;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.rdb");
+        let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);
+        let store = UnifiedStore::open_with_config(&path, config()).unwrap();
+        for id in 1..=ROWS {
+            store.insert_auto("rows", row(id, 1)).unwrap();
+        }
+        store.persist().unwrap();
+        // Too long for the kept row proof, and in the last row: the replay
+        // compares all rows with the saved ones, then copies all but this one.
+        let payload = replay_test_payload(64 * 1024);
+        let changed = UnifiedEntity::table_row(
+            EntityId::new(ROWS),
+            "rows",
+            ROWS,
+            vec![Value::text(payload)],
+        );
+        let action = StoreWalAction::upsert_entity("rows", &changed, None, store.format_version());
+        store
+            .commit
+            .as_ref()
+            .unwrap()
+            .append_actions(&[action])
+            .unwrap();
+        drop(store);
+        REPLAY_SERIALIZED_ROWS.with(|count| count.set(0));
+        let (recovered, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            UnifiedStore::open_with_config(&path, config()).unwrap()
+        });
+        assert!(REPLAY_SERIALIZED_ROWS.with(|count| count.get()) >= ROWS as usize);
+        assert!(
+            (1..ROWS).contains(&metrics.logical_page_reads),
+            "{} page reads for {ROWS} rows",
+            metrics.logical_page_reads
+        );
+        assert_eq!(
+            recovered.get_collection("rows").unwrap().count(),
+            ROWS as usize
+        );
+        for (id, columns) in [
+            (1, vec![Value::Integer(1)]),
+            (ROWS, changed.data.as_row().unwrap().columns.clone()),
+        ] {
+            let entity = recovered.get("rows", EntityId::new(id)).unwrap();
+            assert_eq!(entity.data.as_row().unwrap().columns, columns);
         }
     }
 
