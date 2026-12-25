@@ -136,7 +136,7 @@ impl RedDBRuntime {
             }
             let _lock = self
                 .checkpoint_before_statement_for(WritePaceScope::Collection(&copy.table))
-                .and_then(|()| lock_statement(self, &insert))
+                .and_then(|()| lock_statement(self, &insert, false))
                 .map_err(|error| stopped(error, stored))?;
             let now = match self.db().store().get_collection(&copy.table) {
                 Some(rows) if table.has(&rows) => rows.truncations(),

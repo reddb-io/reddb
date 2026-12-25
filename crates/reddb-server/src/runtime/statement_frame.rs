@@ -1095,14 +1095,25 @@ impl StatementExecutionFrame {
         if matches!(<Self as ReadFrame>::lock_intent(self), LockIntent::None) {
             return Ok(None);
         }
-        lock_statement(runtime, expr)
+        self.lock_statement(runtime, expr)
+    }
+
+    /// The locks of `expr`, whatever the text of the frame says.
+    pub(super) fn lock_statement(
+        &self,
+        runtime: &RedDBRuntime,
+        expr: &QueryExpr,
+    ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
+        lock_statement(runtime, expr, self.branch.is_some())
     }
 }
 
-/// The locks of the statement `expr`.
+/// The locks of the statement `expr`. A read `on_a_branch` looks at more than
+/// the tables that it names.
 pub(super) fn lock_statement(
     runtime: &RedDBRuntime,
     expr: &QueryExpr,
+    on_a_branch: bool,
 ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
     use crate::runtime::lock_manager::LockMode;
     use crate::runtime::locking::{LockerGuard, Resource};
@@ -1125,6 +1136,13 @@ pub(super) fn lock_statement(
             LockMode::IntentShared | LockMode::IntentExclusive
         )
     {
+        // A read that is known to touch only the tables it names stops
+        // definitions of those tables and no others.
+        if !on_a_branch {
+            if let Some(guard) = runtime.try_fast_read_lock(expr) {
+                return Ok(Some(guard));
+            }
+        }
         if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2) {
             return Ok(Some(guard));
         }
@@ -1139,6 +1157,9 @@ pub(super) fn lock_statement(
         })
     };
     let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+    if let Some(tables) = super::named_tables::only_changed_tables(expr) {
+        guard.only_changes(tables);
+    }
     // DDL can be waiting for a write that waits for these rows, so this
     // transaction must be able to finish first.
     if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {

@@ -2249,6 +2249,7 @@ mod impl_sql_set_operations;
 pub(crate) mod insert_table_lock;
 #[cfg(test)]
 mod locked_rows_tests;
+mod named_tables;
 mod row_reservation;
 #[cfg(test)]
 mod rows_after_begin_tests;
