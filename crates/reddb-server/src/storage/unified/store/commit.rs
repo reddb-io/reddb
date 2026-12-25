@@ -2291,7 +2291,19 @@ impl StoreCommitCoordinator {
     /// Write the queue out once it is long. The images are in log order and are
     /// durable earlier than they have to be.
     fn flush_long_ownership_queue(&self) -> io::Result<()> {
-        if self.primary().queue.queued_bytes() < QUEUED_IMAGE_BYTES_MAX {
+        // TRIAL: a setting for comparisons only. 0 is the queue without an end.
+        static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            match std::env::var("REDDB_TRIAL_IMAGE_WAVE_MB")
+                .ok()
+                .and_then(|mb| mb.parse().ok())
+            {
+                Some(0) => u64::MAX,
+                Some(mb) => mb * 1024 * 1024 - 64 * 1024,
+                None => QUEUED_IMAGE_BYTES_MAX,
+            }
+        });
+        if self.primary().queue.queued_bytes() < most {
             return Ok(());
         }
         self.flush_deferred_page_ownership()
