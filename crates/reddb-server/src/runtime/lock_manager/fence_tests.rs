@@ -21,7 +21,7 @@ fn define(manager: &Arc<LockManager>, names: Option<TableFences>) -> LockResult 
     let manager = Arc::clone(manager);
     let define = move || {
         let result = manager.acquire_on(1, CATALOG, LockMode::Exclusive, names);
-        manager.release_all(1);
+        manager.release(1, CATALOG);
         result
     };
     std::thread::spawn(define).join().expect("definition")
@@ -151,7 +151,7 @@ fn no_statement_is_inside_while_its_table_is_defined() {
                             assert_eq!(inside[at].load(Ordering::SeqCst), 0);
                             assert_eq!(any.load(Ordering::SeqCst), 0);
                         }
-                        manager.release_all(id);
+                        manager.release(id, CATALOG);
                     }
                 })
             })

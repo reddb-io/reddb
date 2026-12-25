@@ -15,7 +15,7 @@ const TABLES: &[&str] = &[
     "CREATE POLICY own ON guarded FOR SELECT USING (id IN (SELECT id FROM other))",
     "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
     "CREATE TABLE parent (id INT PRIMARY KEY)",
-    "CREATE TABLE child (id INT, up INT REFERENCES parent(id) ON DELETE CASCADE)",
+    "CREATE TABLE child (id INT, up INT, FOREIGN KEY (up) REFERENCES parent (id) ON DELETE CASCADE)",
     "INSERT INTO parent (id) VALUES (1), (2)",
     "CREATE TABLE source (id INT) WITH EVENTS TO made",
     "CREATE TABLE numbered (id INT, n INT DEFAULT 7, \

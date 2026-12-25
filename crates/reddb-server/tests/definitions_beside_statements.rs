@@ -194,15 +194,25 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
                 client,
                 own: [0; TABLES / CLIENTS + 1],
             };
-            let (mut turn, mut longest) = (0, Duration::ZERO);
+            // Definitions, writes and reads: how many, how long, the longest.
+            let mut times = [(0, Duration::ZERO, Duration::ZERO); 3];
+            let mut turn = 0;
             let mut result = Ok(());
             while result.is_ok() && !stop.load(Ordering::Relaxed) {
                 let began = Instant::now();
                 result = one.step(turn);
-                longest = longest.max(began.elapsed());
+                let kind = match turn % 8 {
+                    0 => 0,
+                    1 | 2 => 1,
+                    _ => 2,
+                };
+                let (count, sum, longest) = &mut times[kind];
+                *count += 1;
+                *sum += began.elapsed();
+                *longest = began.elapsed().max(*longest);
                 turn += 1;
             }
-            let _ = finished.send((client, turn, longest, one.own.iter().sum::<usize>(), result));
+            let _ = finished.send((client, times, result));
         });
     }
     let end = Instant::now() + Duration::from_secs(seconds);
@@ -218,13 +228,17 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
                     .expect("a client hangs")
             }
         };
-        let (client, turns, longest, definitions, result) = one;
-        println!("client {client}: {turns} turns, {definitions} definitions, longest {longest:?}");
+        let (client, times, result) = one;
+        for (kind, (count, sum, longest)) in ["definitions", "writes", "reads"].iter().zip(times) {
+            let mean = sum / count.max(1);
+            println!("client {client}: {count} {kind}, mean {mean:?}, longest {longest:?}");
+        }
         if let Err(fault) = result {
             stop.store(true, Ordering::Relaxed);
+            println!("client {client}: refused: {fault}");
             faults.push(fault);
         } else {
-            assert!(definitions > 0, "client {client}");
+            assert!(times[0].0 > 0, "client {client}");
         }
     }
     assert!(faults.is_empty(), "{faults:#?}");
