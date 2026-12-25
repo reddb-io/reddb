@@ -43,7 +43,7 @@ def turn(number, name, red):
         rows = int(re.search(rb'"total":\s*(\d+)', w.query(frame("SELECT COUNT(*) AS total FROM t")))[1])
         text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()); tier = re.findall(r"storage_tier=\"?(\w+)", text)
         for (kind, size), v in took.items():
-            v.sort(); print("EDGE", json.dumps(dict(turn=number, program=name, disk=tier, statement=kind, keys=size, below=size <= LIMIT, p50_ms=round(v[len(v) // 2]), least_ms=round(v[0]), most_ms=round(v[-1]), right=total == changed and rows == left))), flush=True)
+            v.sort(); print("EDGE", json.dumps(dict(turn=number, program=name, disk=tier, statement=kind, keys=size, below=size <= LIMIT, p50_ms=round(v[len(v) // 2]), least_ms=round(v[0]), most_ms=round(v[-1]), right=total == changed and rows == left)), flush=True)
         return total == changed and rows == left
     except Exception as e:
         print("EDGEFAIL", name, repr(e)[:700], open(D + "/log", errors="replace").read()[-600:], flush=True); return False
