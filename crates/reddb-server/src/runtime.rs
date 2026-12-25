@@ -1576,10 +1576,19 @@ struct RuntimeInner {
     >,
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
+    pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
+    /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
+    /// Held while logged records go into the log for the replicas, after the
+    /// two locks above if a thread needs them too. A writer that only logs its
+    /// rows holds `vault_publication_lock` and must not wait for this one.
+    logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// Rows of running statements that are logged and get their change event
+    /// afterwards. See `cdc_lsn_to_keep`.
+    changes_to_announce: std::sync::atomic::AtomicU64,
     pending_outbox_cv: parking_lot::Condvar,
     outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
     /// Transaction-scoped table UPDATE CLAIM ownership.
@@ -2205,6 +2214,8 @@ pub(crate) mod statement_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
+#[cfg(test)]
+mod entity_events_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2220,6 +2231,7 @@ mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
+mod insert_wait;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2247,7 +2259,10 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
-mod transactional_replication;
+mod transaction_changes;
+#[cfg(test)]
+mod transaction_events_tests;
+pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
@@ -2279,6 +2294,7 @@ pub(crate) use impl_timeseries::{
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
 mod impl_tree;
 mod impl_vcs;
+mod index_columns;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
@@ -2304,6 +2320,8 @@ mod cold_keyed_models;
 mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
+#[cfg(test)]
+mod index_columns_tests;
 #[cfg(test)]
 mod index_intersection_memory;
 #[cfg(test)]
@@ -2346,6 +2364,7 @@ pub(crate) mod mvcc_lifecycle;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
+mod nested_from;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;
@@ -2371,6 +2390,7 @@ pub(crate) mod queue_lifecycle;
 mod queue_policies;
 #[cfg(test)]
 mod queue_progress_tests;
+mod queue_records;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;

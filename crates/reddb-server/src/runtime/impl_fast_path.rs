@@ -4297,7 +4297,6 @@ impl RedDBRuntime {
         }
         if !self.fast_point_lookup_context_eligible()
             || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             || super::execution_context::VisitorInsert::active()
         {
@@ -4337,7 +4336,6 @@ impl RedDBRuntime {
         }
         if !self.fast_point_lookup_context_eligible()
             || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             || super::execution_context::VisitorInsert::active()
         {
@@ -5090,7 +5088,18 @@ impl RedDBRuntime {
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
-        let persist_res = {
+        let mut records = self.statement_records(1);
+        let persist_res = if let Some(records) = &mut records {
+            self.log_point_update_with_record(
+                plan,
+                old_version,
+                new_version,
+                cold_old_hint,
+                coerced_pk.as_ref(),
+                xid,
+            )
+            .map(|last_lsn| records.last_lsn = last_lsn)
+        } else {
             let publication = store.lock_publication_for_collection(&plan.table);
             match store.install_versioned_table_row_update_enqueued_with_cold_hint(
                 &plan.table,
@@ -5111,6 +5120,7 @@ impl RedDBRuntime {
                 }
                 Err(error) => Err(error),
             }
+            .map_err(|error| RedDBError::Internal(error.to_string()))
         };
         if let Err(error) = persist_res {
             let _ = self.revive_versioned_update(
@@ -5121,7 +5131,7 @@ impl RedDBRuntime {
                 0,
                 topology_lock.read_recursive(),
             );
-            return Some(Err(RedDBError::Internal(error.to_string())));
+            return Some(Err(error));
         }
 
         #[cfg(test)]
@@ -5160,13 +5170,28 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
 
-        if let Err(err) = self.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Update,
-            &plan.table,
-            new_id.raw(),
-            "row",
-            Some(old_id),
-        ) {
+        let announced = match records {
+            Some(records) => {
+                self.invalidate_result_cache_for_table(&plan.table);
+                self.inner.cdc.emit(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &plan.table,
+                    logical_id.raw(),
+                    "row",
+                );
+                records.send()
+            }
+            None => self
+                .cdc_emit_with_replaced_id(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &plan.table,
+                    new_id.raw(),
+                    "row",
+                    Some(old_id),
+                )
+                .map(|_| ()),
+        };
+        if let Err(err) = announced {
             return Some(Err(err));
         }
         self.note_table_write_with_ranges(&plan.table, true);
@@ -5177,6 +5202,62 @@ impl RedDBRuntime {
             "update",
             "runtime-dml-fast",
         )))
+    }
+
+    /// On a primary: stores the new version of a row and logs what the replicas
+    /// get for it in the same batch, so a crash keeps both or neither (B-452).
+    ///
+    /// Returns the position of the record when the batch is on disk. After an
+    /// error the caller takes the row back.
+    fn log_point_update_with_record(
+        &self,
+        plan: &FastParamUpdatePlan,
+        old_version: crate::storage::UnifiedEntity,
+        new_version: crate::storage::UnifiedEntity,
+        cold_old_hint: Option<(Option<crate::storage::Metadata>, u64)>,
+        key: &Value,
+        xid: u64,
+    ) -> RedDBResult<u64> {
+        let store = self.inner.db.snapshot().store();
+        let new_id = new_version.id;
+        let logged = {
+            // Until both are in the log: no checkpoint may see only the row.
+            let _publication = store.vault_publication_lock.lock();
+            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            let installed = store.install_versioned_table_row_update_enqueued_with_cold_hint(
+                &plan.table,
+                old_version,
+                new_version,
+                None,
+                cold_old_hint,
+            );
+            let actions = capture.finish();
+            installed.map_err(|error| RedDBError::Internal(error.to_string()))?;
+            let row = plan
+                .manager
+                .get(new_id)
+                .ok_or_else(|| RedDBError::Internal("the updated row is missing".into()))?;
+            // An UPDATE with an assignment to the key does not come here, so
+            // the key of the old version is the one of the statement.
+            let previous_key = [(
+                plan.expected_row_schema[plan.pk_col_idx].clone(),
+                key.clone(),
+            )];
+            let mut record = self.prebuilt_record(
+                0,
+                crate::replication::cdc::ChangeOperation::Update,
+                &plan.table,
+                &row,
+                "row",
+                None,
+                &previous_key,
+            )?;
+            self.capture_publication(&mut record);
+            let logged = self.log_rows_and_records(actions, vec![record], 0)?;
+            self.snapshot_manager().note_logged(xid);
+            logged
+        };
+        self.finish_logged_records(logged)
     }
 
     /// Compiled zero-parse fast path for parameterized relational
