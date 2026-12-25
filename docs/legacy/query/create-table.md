@@ -77,10 +77,12 @@ rejected at CREATE time. The generated result must satisfy its declared type and
 NOT NULL constraint. CHECK evaluates the final record: FALSE rejects the write,
 while TRUE or NULL passes. Use NOT NULL when an absent value must be rejected.
 
-INSERT, UPDATE, PATCH, upsert and bulk writes use this contract. Generated values
-supplied by callers or carried from a previous version are recomputed. Definitions
-and stored values survive reopening the database. A semantically invalid persisted
-contract prevents reopening rather than silently removing validation.
+INSERT, UPDATE, PATCH, upsert and bulk writes use this contract. An INSERT or
+UPDATE statement that names a generated column to write it is refused. In a PATCH,
+a bulk write, a `COPY` from a file or the restore of a dump, a supplied generated
+value is recomputed. Definitions and stored values survive reopening the database.
+A semantically invalid persisted contract prevents reopening rather than silently
+removing validation.
 
 This first version supports local scalar operators, CAST, CASE, IN, BETWEEN and
 null predicates. Functions, parameters, subqueries, virtual fields and schemas for

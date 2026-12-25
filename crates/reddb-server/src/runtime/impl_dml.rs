@@ -490,6 +490,17 @@ impl RedDBRuntime {
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let on_conflict = query.on_conflict.as_ref().map(|clause| &clause.action);
+        let updated = match on_conflict {
+            Some(OnConflictAction::DoUpdate { assignments, .. }) => assignments.as_slice(),
+            _ => &[],
+        };
+        let written = query.columns.iter();
+        let written = written.chain(updated.iter().map(|(column, _)| column));
+        if let Err(error) = self.refuse_generated_columns(&query.table, written) {
+            self.check_insert_column_policy(query)?;
+            return Err(error);
+        }
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
@@ -2854,6 +2865,36 @@ impl RedDBRuntime {
         Ok(result)
     }
 
+    /// A generated column takes its value only from its expression (B-1172).
+    /// Dumps and exported files name such columns: their value is ignored.
+    pub(super) fn refuse_generated_columns<'a>(
+        &self,
+        table: &str,
+        mut columns: impl Iterator<Item = &'a String>,
+    ) -> RedDBResult<()> {
+        if self.importing_dump(table) || super::copy_from::storing_a_file() {
+            return Ok(());
+        }
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        let generated: Vec<&String> = contract
+            .declared_columns
+            .iter()
+            .filter(|column| column.generated.is_some())
+            .map(|column| &column.name)
+            .collect();
+        if generated.is_empty() {
+            return Ok(());
+        }
+        match columns.find(|column| generated.contains(column)) {
+            Some(column) => Err(RedDBError::Query(format!(
+                "generated column '{column}' cannot be assigned"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
         let Some((username, outcome)) =
             self.write_column_outcome("insert", &query.table, || query.columns.clone())
@@ -3181,6 +3222,10 @@ impl RedDBRuntime {
         crate::reserved_fields::ensure_not_moderation_mark(
             query.assignment_exprs.iter().map(|(name, _)| name.as_str()),
             &query.table,
+        )?;
+        self.refuse_generated_columns(
+            &query.table,
+            query.assignment_exprs.iter().map(|(column, _)| column),
         )?;
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
