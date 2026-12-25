@@ -1044,6 +1044,10 @@ impl RedDBRuntime {
             )));
         }
 
+        if let Some(command) = super::session_isolation::parse_isolation_command(query)? {
+            return self.execute_isolation_command(query, command).map(Some);
+        }
+
         if super::red_schema::is_system_schema_write(query) {
             return Err(RedDBError::Query(
                 super::red_schema::READ_ONLY_ERROR.to_string(),
@@ -2147,12 +2151,16 @@ impl RedDBRuntime {
                         }
                         let isolation = requested_isolation
                             .map(IsolationLevel::from)
-                            .unwrap_or(IsolationLevel::SnapshotIsolation);
+                            .unwrap_or_else(|| self.default_isolation());
                         let xid = self
                             .inner
                             .transaction_state
                             .begin_with_access_mode(conn_id, isolation, read_only);
-                        ("begin", format!("BEGIN — xid={xid} (snapshot isolation)"))
+                        let level = match isolation {
+                            IsolationLevel::SnapshotIsolation => "snapshot isolation",
+                            other => super::session_isolation::level_name(other),
+                        };
+                        ("begin", format!("BEGIN — xid={xid} ({level})"))
                     }
                     TxnControl::Commit => {
                         let has_vault_writes = self
