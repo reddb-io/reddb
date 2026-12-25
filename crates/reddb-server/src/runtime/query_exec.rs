@@ -16,6 +16,7 @@ mod cron_occurrences;
 pub(crate) mod dashboard_dedupe;
 mod document_scan;
 mod enhanced_select;
+mod equality_index;
 mod expression_residual;
 mod filter_compiled;
 mod helpers;
@@ -38,6 +39,7 @@ mod vector;
 // `pub(crate)` is needed for the two helpers because wire/listener.rs
 // reaches them via `crate::runtime::query_exec::X` (cross-module path,
 // not just super-path).
+pub(crate) use equality_index::{find_equality_index, EqualityIndex};
 pub(crate) use expression_residual::before_session_tests;
 pub(super) use filter_compiled::is_geo_test;
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
