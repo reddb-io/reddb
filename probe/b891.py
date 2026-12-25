@@ -5,19 +5,13 @@ red, load, rounds = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), 
 P = 17100; W = os.path.abspath("w891"); CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_", "B891_"))}
 MIX = "75,15,10"; SYNC = {"B891_SYNC_US": "270"}
 CASES = [  # name, server CPUs, connections, mix, environment, arguments
-    ("mix", "1-3", 48, MIX, SYNC, []), ("mix, 2 CPUs", "2-3", 48, MIX, SYNC, []), ("mix, 1 CPU", "3", 48, MIX, SYNC, []),
-    ("mix, free disk", "1-3", 48, MIX, {"B891_SYNC_US": "0"}, []), ("mix, real disk", "1-3", 48, MIX, {}, []),
-    ("reads", "1-3", 48, "100,0,0", SYNC, []), ("writes", "1-3", 48, "0,60,40", SYNC, []), ("writes, free disk", "1-3", 48, "0,60,40", {"B891_SYNC_US": "0"}, []),
-    ("mix, leader waits 16/150", "1-3", 48, MIX, {**SYNC, "B891_WAIT_TARGET": "16", "B891_WAIT_US": "150"}, []),
-    ("mix, leader waits 16/400", "1-3", 48, MIX, {**SYNC, "B891_WAIT_TARGET": "16", "B891_WAIT_US": "400"}, []),
-    ("mix, wake only own wave", "1-3", 48, MIX, {**SYNC, "B891_HERD": "1"}, []),
-    ("mix, block_in_place", "1-3", 48, MIX, {**SYNC, "B891_WRITES": "1"}, []),
-    ("mix, write on worker, 48 workers", "1-3", 48, MIX, {**SYNC, "B891_WRITES": "2"}, ["--workers", "48"]),
-    ("mix, write on worker, 48 workers, own wave", "1-3", 48, MIX, {**SYNC, "B891_WRITES": "2", "B891_HERD": "1"}, ["--workers", "48"]),
-    ("mix, 8 workers", "1-3", 48, MIX, SYNC, ["--workers", "8"]),
-    ("1 client", "1-3", 1, MIX, SYNC, []), ("1 client, leader waits 16/150", "1-3", 1, MIX, {**SYNC, "B891_WAIT_TARGET": "16", "B891_WAIT_US": "150"}, []),
-    ("1 client, wake only own wave", "1-3", 1, MIX, {**SYNC, "B891_HERD": "1"}, []),
-    ("1 client, write on worker, 48 workers", "1-3", 1, MIX, {**SYNC, "B891_WRITES": "2"}, ["--workers", "48"]),
+    *[(f"reads, {w} workers", "1-3", 48, "100,0,0", SYNC, ["--workers", str(w)]) for w in (2, 3, 4, 6)],
+    *[(f"mix, {w} workers", "1-3", 48, MIX, SYNC, ["--workers", str(w)]) for w in (2, 3, 4, 6)],
+    *[(f"mix, {w} workers, own wave", "1-3", 48, MIX, {**SYNC, "B891_HERD": "1"}, ["--workers", str(w)]) for w in (3, 4)],
+    # The server has a core of its own, the client the other one.
+    *[(f"reads, {w} workers, server on 2 CPUs", "2-3", 48, "100,0,0", {**SYNC, "CLIENT": "0-1"}, ["--workers", str(w)]) for w in (1, 2, 3)],
+    *[(f"mix, {w} workers, server on 2 CPUs", "2-3", 48, MIX, {**SYNC, "CLIENT": "0-1"}, ["--workers", str(w)]) for w in (1, 2, 3)],
+    ("1 client, 2 workers", "1-3", 1, MIX, SYNC, ["--workers", "2"]), ("1 client, 3 workers", "1-3", 1, MIX, SYNC, ["--workers", "3"]),
 ]
 def cpu(pid): f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split(); return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 def switches(pid):
@@ -37,7 +31,7 @@ def run(case, seconds=8, during=None):
         try: urllib.request.urlopen(f"http://127.0.0.1:{P}/health", timeout=5).read(); break
         except OSError: time.sleep(.1)
     subprocess.run([load, f"127.0.0.1:{P+2}", "setup", "16", "5000"], check=True)
-    c = subprocess.Popen(["taskset", "-c", "0", load, f"127.0.0.1:{P+2}", "run", "16", "5000", str(conns), str(seconds), mix, "10000000"], stdout=subprocess.PIPE, text=True)
+    c = subprocess.Popen(["taskset", "-c", env.get("CLIENT", "0"), load, f"127.0.0.1:{P+2}", "run", "16", "5000", str(conns), str(seconds), mix, "10000000"], stdout=subprocess.PIPE, text=True)
     if c.stdout.readline() != "ON\n": raise SystemExit("client " + open(log).read()[-900:])
     a, sa, ca, k, t = cpu(p.pid), switches(p.pid), cpu(c.pid), counters(log), time.time()
     if during: during(p.pid)
@@ -90,5 +84,5 @@ if __name__ == "__main__":
     for case in CASES:
         v = found[case[0]]; print(f"{case[0]:46}" + "".join(f"{mid([x[k] for x in v]):>12}" for k in keys) + "   " + "  ".join("/".join(str(mid([x[k][i] for x in v])) for i in (0, 1)) for k in ("read_ms", "update_ms", "insert_ms")))
     print("offloaded reads", {c: [x["off_reads"] for x in v] for c, v in found.items()})
-    for name in ("mix", "mix, write on worker, 48 workers", "reads"): print("\n#### sleeps:", name, flush=True); off_cpu(name)
+    for name in ("reads, 2 workers", "mix, 2 workers", "mix, 3 workers"): print("\n#### sleeps:", name, flush=True); off_cpu(name)
     print("END")

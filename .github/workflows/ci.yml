@@ -3,57 +3,33 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  build:
-    name: Program with counters
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - run: mkdir pkg && rustc -O --edition 2021 -o pkg/load probe/load.rs && cp probe/b891.py pkg/
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Release build with symbols
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-          CARGO_PROFILE_RELEASE_STRIP: none
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: 3
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
-        run: |
-          cargo build --locked --release --bin red
-          cp target/release/red pkg/red-b891; ls -la pkg
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: red-b891
-          path: pkg/
-          retention-days: 14
   measure:
     name: What holds the mixed load back
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red-b891
           path: pkg
+          run-id: 51707500419
+          github-token: ${{ github.token }}
       - run: |
           sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null; perf --version
-          cd pkg && chmod +x red-b891 load && sha256sum red-b891
+          cp probe/b891.py pkg/; cd pkg && chmod +x red-b891 load && sha256sum red-b891
           python3 -u b891.py $PWD/red-b891 $PWD/load 3 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: b891
+          name: b891-workers
           path: |
             pkg/result.txt
             pkg/w891/log
