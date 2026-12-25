@@ -6001,7 +6001,7 @@ mod b187_tests {
     /// with the rights of the previous owner.
     #[test]
     fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let (runtime, _auth) = seed();
         let create = |tenant: &str, user: &str| {
@@ -6016,14 +6016,22 @@ mod b187_tests {
             .expect("replace");
         };
         create("acme", "ann");
-        let done = AtomicBool::new(false);
+        let (done, refreshed) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let drop = |tenant: &str, user: &str| {
                     let statement = "DROP MATERIALIZED VIEW b187_race";
                     run(&runtime, Some(tenant), user, statement).expect("drop");
                 };
-                for _ in 0..150 {
+                let began = std::time::Instant::now();
+                // A refresh fails when its turn comes after a drop, by chance
+                // many times in a row.
+                for round in 0.. {
+                    let waits =
+                        refreshed.load(Ordering::Acquire) == 0 && began.elapsed().as_secs() < 60;
+                    if round >= 150 && !waits {
+                        break;
+                    }
                     drop("acme", "ann");
                     create("victim", "vic");
                     drop("victim", "vic");
@@ -6031,9 +6039,9 @@ mod b187_tests {
                 }
                 done.store(true, Ordering::Release);
             });
-            let mut refreshed = 0;
             while !done.load(Ordering::Acquire) {
-                refreshed += usize::from(scheduled_refresh(&runtime, "b187_race").is_ok());
+                let ran = scheduled_refresh(&runtime, "b187_race").is_ok();
+                refreshed.fetch_add(usize::from(ran), Ordering::AcqRel);
                 // Between a drop and the next create there is no view.
                 let Ok(seen) = run(&runtime, None, "root", "SELECT * FROM b187_race") else {
                     continue;
@@ -6043,7 +6051,7 @@ mod b187_tests {
                     assert!(!mixed, "{seen}");
                 }
             }
-            assert!(refreshed > 0, "no refresh ran");
+            assert!(refreshed.load(Ordering::Acquire) > 0, "no refresh ran");
         });
     }
 
