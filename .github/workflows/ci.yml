@@ -107,7 +107,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { ref: 6936b2ff391f4a01c2961ab77eebfb9a82ac8b6d }
+        with: { ref: 5de034821b364438d269f132b9bc0806796b70fb }
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with: { components: clippy }
       - uses: ./.github/actions/install-protoc
