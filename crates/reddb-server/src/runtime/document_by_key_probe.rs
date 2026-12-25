@@ -76,3 +76,23 @@ fn document_by_key_probe() {
         .join()
         .unwrap();
 }
+
+#[test]
+#[ignore = "a measurement"]
+fn unique_index_probe() {
+    for (field, name) in [("k", "k"), ("k", "\"k\""), ("code", "code"), ("level", "level")] {
+        for kind in ["HASH", "BTREE"] {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            rt.execute_query("CREATE DOCUMENT docs").unwrap();
+            rt.execute_query(&format!("CREATE UNIQUE INDEX docs_k ON docs ({name}) USING {kind}"))
+                .unwrap();
+            let insert = format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"{field}":1}})"#);
+            rt.execute_query(&insert).unwrap();
+            let second = match rt.execute_query(&insert) {
+                Ok(_) => "stored".to_string(),
+                Err(error) => format!("refused: {error}"),
+            };
+            println!("UNIQUE name={name} kind={kind} second={second}");
+        }
+    }
+}

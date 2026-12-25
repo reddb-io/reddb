@@ -31,31 +31,5 @@ jobs:
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - name: Space
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build
-        env:
-          RUSTFLAGS: -C force-frame-pointers=yes -C link-arg=-fuse-ld=mold
-          CARGO_PROFILE_RELEASE_STRIP: 'none'
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          cargo test --locked --release -p reddb-io-server --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json" || { jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered' "$RUNNER_TEMP/build.json"; exit 1; }
-          cp "$(jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable // empty' "$RUNNER_TEMP/build.json" | tail -1)" "$RUNNER_TEMP/probe.bin"
-      - name: Time and counts
-        run: |
-          set -uo pipefail
-          test="--ignored --exact runtime::document_by_key_probe::document_by_key_probe --nocapture"
-          export DISK INDEX STATEMENT DOCUMENTS FIELD
-          for names in "k k" "k \"k\"" "code code" "level level"; do
-            read -r FIELD NAME <<< "$names"
-            for STATEMENT in "UPDATE docs SET v = 'new' WHERE $NAME = <k>" "DELETE FROM docs WHERE $NAME = <k>"; do
-              for KIND in HASH BTREE; do
-                INDEX="UNIQUE INDEX docs_k ON docs ($NAME) USING $KIND"
-                for DISK in yes saved; do
-                  for DOCUMENTS in 16000 64000; do
-                    "$RUNNER_TEMP/probe.bin" $test 2>&1 | grep -E "^PROBE|panicked|left|right|Error" || echo "FAILED $STATEMENT $INDEX $DISK $DOCUMENTS"
-                  done
-                done
-              done
-            done
-          done
+      - name: Duplicates
+        run: cargo test --locked -p reddb-io-server --lib -- --ignored --exact runtime::document_by_key_probe::unique_index_probe --nocapture
