@@ -228,6 +228,11 @@ fn prometheus_remote_write_retries_original_replica_commit() {
                 .expect("metrics contract"),
         )
         .expect("seed replica catalog as in snapshot bootstrap");
+    primary
+        .primary_replication()
+        .expect("primary")
+        .sync_durable_projections()
+        .expect("the records of the start reach the file");
     let spool = LogicalWalSpool::open(&primary_path).expect("primary logical WAL");
     let records = spool.read_since(0, 20).expect("read logical WAL");
     let applier = LogicalChangeApplier::new(0);
