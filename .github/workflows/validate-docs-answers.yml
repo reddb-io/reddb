@@ -1,0 +1,23 @@
+name: Validate documented answers
+on:
+  push:
+    branches: [validate/docs-answers]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stored:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Answers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51703326429 -n red -D new
+          gh release download v1.62.26 -p red-linux-x86_64 -D old
+          chmod +x new/red old/red-linux-x86_64
+          old/red-linux-x86_64 --version || true
+          python3 .github/docs-probe8.py old/red-linux-x86_64 new/red
