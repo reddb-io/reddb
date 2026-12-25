@@ -14,6 +14,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub type ConnId = u64;
 
@@ -28,6 +29,9 @@ pub struct AdvisoryLocks {
 }
 
 impl AdvisoryLocks {
+    /// How often a waiting statement asks whether it has ended.
+    const ASK_EVERY: Duration = Duration::from_millis(50);
+
     fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
@@ -55,16 +59,22 @@ impl AdvisoryLocks {
 
     /// Acquire `key` for `conn`, blocking until the current owner
     /// (if any) releases. Reentrant within the same connection.
-    pub fn acquire(&self, key: i64, conn: ConnId) {
+    ///
+    /// Gives up and returns `false` once `goes_on` says that the statement has
+    /// ended: its client is gone, cancelled it, or its time is over.
+    pub fn acquire(&self, key: i64, conn: ConnId, goes_on: impl Fn() -> bool) -> bool {
         let mut map = self.state.lock();
         loop {
             match map.get(&key).copied() {
-                Some(owner) if owner == conn => return,
-                Some(_) => self.cv.wait(&mut map),
+                Some(owner) if owner == conn => return true,
+                Some(_) if !goes_on() => return false,
+                Some(_) => {
+                    self.cv.wait_for(&mut map, Self::ASK_EVERY);
+                }
                 None => {
                     map.insert(key, conn);
                     self.held.store(map.len(), Ordering::Release);
-                    return;
+                    return true;
                 }
             }
         }
@@ -142,6 +152,25 @@ mod tests {
         assert!(!locks.is_held(1));
         assert!(!locks.is_held(2));
         assert!(locks.is_held(3));
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_statement() {
+        use std::sync::atomic::AtomicBool;
+
+        let locks = AdvisoryLocks::new();
+        let goes_on = AtomicBool::new(true);
+        assert!(locks.try_acquire(1, 100));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| locks.acquire(1, 200, || goes_on.load(Ordering::Acquire)));
+            std::thread::sleep(AdvisoryLocks::ASK_EVERY * 2);
+            assert!(!waiting.is_finished(), "another connection has the lock");
+            goes_on.store(false, Ordering::Release);
+            assert!(!waiting.join().expect("waiting thread"));
+        });
+        assert_eq!(locks.release_all(100), 1);
+        assert!(!locks.is_held(1), "nobody waits for it any more");
+        assert!(locks.acquire(1, 200, || false), "a free lock needs no wait");
     }
 
     #[test]

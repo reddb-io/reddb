@@ -657,9 +657,6 @@ fn grpc_json_bind_to_param_value(value: &str) -> Result<ParamValue, Status> {
         JsonValue::Null => ParamValue::Null,
         JsonValue::Bool(value) => ParamValue::Bool(value),
         JsonValue::Integer(value) => ParamValue::Int64(value),
-        JsonValue::Number(value) if value.fract() == 0.0 && value.abs() < i64::MAX as f64 => {
-            ParamValue::Int64(value as i64)
-        }
         JsonValue::Number(value) => ParamValue::Float64(value),
         JsonValue::String(value) => ParamValue::Text(value),
         other => ParamValue::Text(json_to_string(&other).unwrap_or_default()),
@@ -696,6 +693,15 @@ fn grpc_query_request_error(error: crate::api::RedDBError) -> Status {
 mod grpc_query_value_tests {
     use super::*;
     use proto::query_value::Kind;
+
+    #[test]
+    fn a_refused_statement_is_no_internal_error() {
+        let code =
+            |message: &str| to_status(crate::api::RedDBError::Query(message.to_string())).code();
+        let refusal = "permission denied: principal=`alice` cannot select table `t`";
+        assert_eq!(code(refusal), tonic::Code::PermissionDenied);
+        assert_eq!(code("column `n` not found"), tonic::Code::Internal);
+    }
 
     fn mutation_field(name: &str, kind: Kind) -> proto::MutationField {
         proto::MutationField {

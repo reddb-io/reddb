@@ -211,6 +211,29 @@ impl<'a> KvReadResolver<'a> {
         })
     }
 
+    /// The rows of `key` that a write by the caller removes, newest first: all
+    /// that they see and may change. An older server could store a key twice.
+    pub(super) fn rows_to_remove(
+        &self,
+        key: &str,
+        action: PolicyAction,
+    ) -> RedDBResult<Vec<UnifiedEntity>> {
+        let mut rows = self.live_rows(key)?;
+        if !rows.is_empty() && rls_is_enabled(self.runtime, self.collection) {
+            let _row_policies = self
+                .runtime
+                .prepare_entity_policies(self.collection, &[PolicyAction::Select, action])?;
+            let mut admitted = Vec::with_capacity(rows.len());
+            for row in rows {
+                if self.admits(PolicyAction::Select, &row)? && self.admits(action, &row)? {
+                    admitted.push(row);
+                }
+            }
+            rows = admitted;
+        }
+        Ok(rows)
+    }
+
     /// Refuse a write to a key when the caller may see none of its rows or,
     /// when `replaces`, may not change the one they see. A write never
     /// replaces a hidden row and never adds a second one beside it. The

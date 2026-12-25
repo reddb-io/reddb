@@ -11,16 +11,18 @@ pub(super) fn relation_scopes_for_query(query: &QueryExpr) -> Vec<String> {
     scopes
 }
 
+/// The names that a nested SELECT can give to a row of `table`.
+pub(super) fn table_scopes(table: &TableQuery) -> Vec<String> {
+    let mut scopes = Vec::from_iter(table.alias.clone());
+    if !table.table.is_empty() {
+        scopes.push(table.table.clone());
+    }
+    scopes
+}
+
 fn collect_relation_scopes(query: &QueryExpr, scopes: &mut Vec<String>) {
     match query {
-        QueryExpr::Table(table) => {
-            if !table.table.is_empty() {
-                scopes.push(table.table.clone());
-            }
-            if let Some(alias) = &table.alias {
-                scopes.push(alias.clone());
-            }
-        }
+        QueryExpr::Table(table) => scopes.extend(table_scopes(table)),
         QueryExpr::Join(join) => {
             collect_relation_scopes(&join.left, scopes);
             collect_relation_scopes(&join.right, scopes);
@@ -60,6 +62,16 @@ impl<'a> OuterScope<'a> {
 pub(super) fn written_table(table: &str, alias: Option<&str>) -> QueryExpr {
     let mut query = TableQuery::new(table);
     query.alias = alias.map(str::to_string);
+    QueryExpr::Table(query)
+}
+
+/// `relation` with the columns of a row that no collection holds.
+pub(super) fn derived_row(relation: &str, columns: &[String]) -> QueryExpr {
+    let mut query = TableQuery::new(relation);
+    query.source = Some(reddb_rql::ast::TableSource::Values {
+        columns: columns.to_vec(),
+        rows: Vec::new(),
+    });
     QueryExpr::Table(query)
 }
 
@@ -168,6 +180,15 @@ fn hidden_names(query: &QueryExpr) -> Vec<String> {
 /// Whether `query` names a table of the outer query, or a subquery in its
 /// expressions names one of its own tables. Neither can run on its own.
 pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
+    names_scope(query, outer_scopes, true)
+}
+
+/// Whether `query`, or a SELECT inside it, names a table of the outer query.
+pub(super) fn names_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
+    names_scope(query, outer_scopes, false)
+}
+
+fn names_scope(query: &QueryExpr, outer_scopes: &[String], or_own_rows: bool) -> bool {
     let named = |scopes: &[String], name: &str| scopes.iter().any(|s| s.eq_ignore_ascii_case(name));
     let hidden = hidden_names(query);
     let mut visible: Vec<String> = outer_scopes
@@ -182,15 +203,17 @@ pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[St
             if !table.is_empty() && named(&visible, table))
     }) || selects_in_from(query)
         .into_iter()
-        .any(|select| query_references_outer_scope(select, &visible))
+        .any(|select| names_scope(select, &visible, or_own_rows))
     {
         return true;
     }
-    visible.extend(relation_scopes_for_query(query));
+    if or_own_rows {
+        visible.extend(relation_scopes_for_query(query));
+    }
     reads
         .subqueries
         .iter()
-        .any(|select| query_references_outer_scope(select, &visible))
+        .any(|select| names_scope(select, &visible, or_own_rows))
 }
 
 pub(super) fn first_column_values(

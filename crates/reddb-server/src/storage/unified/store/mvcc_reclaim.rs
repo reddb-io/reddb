@@ -364,6 +364,7 @@ impl UnifiedStore {
             cursor,
             snapshots,
             |_| Ok(cutoff),
+            |_, _| {},
             scan_budget,
             reclaim_budget,
             usize::MAX,
@@ -383,11 +384,16 @@ impl UnifiedStore {
     /// resume immediately via `try_lock` so idle dead-version drains retain full
     /// throughput; when a writer claims the fence, the tick returns cleanly with
     /// exact cursor position preserved (`B-102`).
+    ///
+    /// `never_committed` gets the removed rows whose transaction was rolled
+    /// back, with the fence still held.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reclaim_mvcc_tick_with(
         &self,
         cursor: &mut MvccReclaimCursor,
         snapshots: &SnapshotManager,
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
+        mut never_committed: impl FnMut(&str, &[EntityId]),
         scan_budget: usize,
         reclaim_budget: usize,
         slices_max: usize,
@@ -454,6 +460,7 @@ impl UnifiedStore {
             let mut slice_scanned = 0_usize;
             let mut slice_budget_hit = false;
             let mut reclaim = Vec::with_capacity(slice_reclaim_budget);
+            let mut aborted = Vec::new();
 
             while scan_left > 0 && reclaim.len() < slice_reclaim_budget && !cursor.scan.finished() {
                 let stride = if test_slice_max_rows > 0 {
@@ -478,6 +485,9 @@ impl UnifiedStore {
                         && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
                         reclaim.push(entity.id);
+                        if snapshots.is_aborted(entity.xmin) {
+                            aborted.push(entity.id);
+                        }
                     }
                 });
                 if (test_slice_max_rows > 0 && slice_scanned >= test_slice_max_rows)
@@ -600,6 +610,9 @@ impl UnifiedStore {
                                 && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                             {
                                 reclaim.push(id);
+                                if snapshots.is_aborted(entity.xmin) {
+                                    aborted.push(id);
+                                }
                             }
                         }
                         if slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX {
@@ -618,9 +631,9 @@ impl UnifiedStore {
                 reclaim.sort_unstable();
                 reclaim.dedup();
                 let before = self.mutations_since_checkpoint(&cursor.collection);
-                let reclaimed = self
-                    .delete_batch_between_walks(&cursor.collection, &reclaim)?
-                    .len();
+                let deleted = self.delete_batch_between_walks(&cursor.collection, &reclaim)?;
+                let reclaimed = deleted.len();
+                report_never_committed(&cursor.collection, aborted, &deleted, &mut never_committed);
                 self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
@@ -652,6 +665,7 @@ impl UnifiedStore {
         collection: &str,
         snapshots: &SnapshotManager,
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
+        mut never_committed: impl FnMut(&str, &[EntityId]),
     ) -> Result<usize, StoreError> {
         let collection = Self::canonical_collection(collection);
         let Some(manager) = self.get_collection(collection) else {
@@ -678,18 +692,23 @@ impl UnifiedStore {
             }
             let cutoff = cutoff(collection)?;
             let mut dead = Vec::new();
+            let mut aborted = Vec::new();
             manager.for_each_id(ids, |_, entity| {
                 if matches!(entity.kind, EntityKind::TableRow { .. })
                     && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
                 {
                     dead.push(entity.id);
+                    if snapshots.is_aborted(entity.xmin) {
+                        aborted.push(entity.id);
+                    }
                 }
             });
             if !dead.is_empty() {
                 let before = self.mutations_since_checkpoint(collection);
-                let deleted = self.delete_batch_between_walks(collection, &dead)?.len();
-                self.charge_maintenance(collection, deleted, before);
-                removed += deleted;
+                let deleted = self.delete_batch_between_walks(collection, &dead)?;
+                report_never_committed(collection, aborted, &deleted, &mut never_committed);
+                self.charge_maintenance(collection, deleted.len(), before);
+                removed += deleted.len();
             }
             publication.unlock_fair();
         }
@@ -712,6 +731,24 @@ fn has_versions(kind: &EntityKind) -> bool {
             | EntityKind::GraphNode(_)
             | EntityKind::GraphEdge(_)
     )
+}
+
+/// Names the rows of `aborted` that were removed. A walk of the collection can
+/// keep a row in place, which then keeps its index entries too.
+fn report_never_committed(
+    collection: &str,
+    mut aborted: Vec<EntityId>,
+    deleted: &[EntityId],
+    report: &mut impl FnMut(&str, &[EntityId]),
+) {
+    if aborted.is_empty() {
+        return;
+    }
+    let deleted: std::collections::HashSet<_> = deleted.iter().collect();
+    aborted.retain(|id| deleted.contains(id));
+    if !aborted.is_empty() {
+        report(collection, &aborted);
+    }
 }
 
 fn reclaimable(snapshots: &SnapshotManager, cutoff: u64, xmin: u64, xmax: u64) -> bool {
@@ -1247,6 +1284,7 @@ mod tests {
                     &mut cursor,
                     &snapshots,
                     |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
+                    |_, _| {},
                     8_192,
                     1_024,
                     usize::MAX,
@@ -1508,6 +1546,7 @@ mod tests {
                     &mut cursor,
                     &snapshots,
                     |_| Ok(cutoff_read.load(Ordering::SeqCst)),
+                    |_, _| {},
                     512,
                     512,
                     usize::MAX,

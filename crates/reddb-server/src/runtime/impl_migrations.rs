@@ -14,12 +14,45 @@ use reddb_rql::ast::{
     ApplyMigrationQuery, ApplyMigrationTarget, CreateMigrationQuery, ExplainMigrationQuery,
     RollbackMigrationQuery,
 };
+use reddb_rql::lexer::{Lexer, Token};
 
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// The statements of a migration body. A `;` inside a text, a quoted name or a
+/// comment ends none (B-649).
+fn split_statements(body: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut has_token = false;
+    let mut lexer = Lexer::new(body);
+    loop {
+        match lexer.next_token() {
+            Ok(token) if matches!(token.token, Token::Semi | Token::Eof) => {
+                let end = token.start.offset as usize;
+                if has_token {
+                    statements.push(body[start..end].trim());
+                }
+                if token.token == Token::Eof {
+                    break;
+                }
+                start = token.end.offset as usize;
+                has_token = false;
+            }
+            Ok(_) => has_token = true,
+            // Bodies stored before B-649 can have lost the quote in a text.
+            Err(_) => {
+                let rest = body[start..].split(';').map(str::trim);
+                statements.extend(rest.filter(|statement| !statement.is_empty()));
+                break;
+            }
+        }
+    }
+    statements
 }
 
 fn val_text(v: &Value) -> Option<&str> {
@@ -595,15 +628,10 @@ impl RedDBRuntime {
         }
     }
 
-    /// Execute a (possibly multi-statement) DDL body by splitting on `;`.
+    /// Execute a DDL body, one statement after the other.
     /// Returns Ok(0) — row count not tracked for DDL.
     fn apply_statements(&self, name: &str, body: &str) -> RedDBResult<u64> {
-        let statements: Vec<&str> = body
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for stmt in statements {
+        for stmt in split_statements(body) {
             self.execute_query(stmt).map_err(|e| {
                 RedDBError::Query(format!("statement in migration '{name}' failed: {e}"))
             })?;
@@ -743,6 +771,45 @@ mod tests {
                 .with_durability_mode(DurabilityMode::Strict),
         )
         .expect("runtime")
+    }
+
+    #[test]
+    fn a_semicolon_ends_a_statement_only_between_tokens() {
+        assert_eq!(
+            split_statements(
+                "INSERT INTO t (a) VALUES ('a;b'); -- one; two'\n UPDATE t SET \"x;y\" = 'it''s';;"
+            ),
+            [
+                "INSERT INTO t (a) VALUES ('a;b')",
+                "-- one; two'\n UPDATE t SET \"x;y\" = 'it''s'"
+            ]
+        );
+        assert_eq!(split_statements("a; 'open; b"), ["a", "'open", "b"]);
+        assert!(split_statements(" ; -- nothing").is_empty());
+    }
+
+    /// Texts with `;` or a quote broke the statement, and `2.0` became `2`
+    /// (B-649).
+    #[test]
+    fn a_migration_keeps_its_text() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .result
+                .records
+        };
+        run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
+        run(
+            "CREATE MIGRATION seed AS INSERT INTO notes (id, note) VALUES (5, 'a;b'), \
+             (6, 'it''s'); UPDATE notes SET half = id / 2.0",
+        );
+        run("APPLY MIGRATION seed");
+        let rows = run("SELECT note, half FROM notes ORDER BY id");
+        assert_eq!(rows[0].get("note"), Some(&Value::text("a;b")));
+        assert_eq!(rows[0].get("half"), Some(&Value::Float(2.5)));
+        assert_eq!(rows[1].get("note"), Some(&Value::text("it's")));
     }
 
     /// The message of a statement, or its error.

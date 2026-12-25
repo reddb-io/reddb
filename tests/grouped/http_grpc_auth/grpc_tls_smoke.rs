@@ -27,12 +27,10 @@ use reddb::{GrpcServerOptions, GrpcTlsOptions, RedDBGrpcServer};
 
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 
-/// Bind on `127.0.0.1:0` and return both the bound listener and its
-/// resolved port — gives the server a free TCP port without races.
-fn pick_port() -> (std::net::TcpListener, u16) {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = l.local_addr().unwrap().port();
-    (l, port)
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 /// Generate a fresh self-signed cert/key pair for this test run.
@@ -70,8 +68,7 @@ async fn wait_for_port(port: u16, max_ms: u64) {
 
 #[tokio::test]
 async fn grpc_tls_handshake_and_health_call() {
-    let (listener, port) = pick_port();
-    drop(listener); // tonic binds the port itself; we just reserved it.
+    let (listener, port) = bind_port();
 
     let (cert_pem, key_pem) = fresh_cert();
     let tls = GrpcTlsOptions {
@@ -82,7 +79,7 @@ async fn grpc_tls_handshake_and_health_call() {
 
     let (_db, server) = make_server(format!("127.0.0.1:{port}"), Some(tls));
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -114,8 +111,7 @@ async fn grpc_tls_rejects_plaintext_client() {
     // Sanity: a plaintext (h2c) client should not be able to handshake
     // against a TLS-only listener. tonic surfaces this as a connect
     // error within ~1s.
-    let (listener, port) = pick_port();
-    drop(listener);
+    let (listener, port) = bind_port();
 
     let (cert_pem, key_pem) = fresh_cert();
     let tls = GrpcTlsOptions {
@@ -126,7 +122,7 @@ async fn grpc_tls_rejects_plaintext_client() {
 
     let (_db, server) = make_server(format!("127.0.0.1:{port}"), Some(tls));
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 

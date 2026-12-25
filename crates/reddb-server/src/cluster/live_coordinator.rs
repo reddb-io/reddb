@@ -1799,6 +1799,13 @@ impl RangeMirror {
     }
 }
 
+/// Why a batch stopped waiting for another batch of its range.
+enum MirrorWait {
+    Woken,
+    TimedOut,
+    Stopped,
+}
+
 /// Completion verdict returned from a per-`(collection, range_id, peer_addr)`
 /// ordered coalescing mirror shipper to synchronous (`QUORUM`/`AckN`/`RemoteWal`)
 /// writers waiting on their batch.
@@ -2712,10 +2719,17 @@ impl SnapshotApplyGate {
         self.limit.load(Ordering::Acquire)
     }
 
-    fn acquire(&self, timeout: Duration) -> Option<SnapshotApplyGuard<'_>> {
+    fn acquire(
+        &self,
+        timeout: Duration,
+        stopped: impl Fn() -> bool,
+    ) -> Option<SnapshotApplyGuard<'_>> {
         let deadline = Instant::now() + timeout;
         let mut active = self.active.lock();
         while *active >= self.limit.load(Ordering::Acquire) {
+            if stopped() {
+                return None;
+            }
             if self.cv.wait_until(&mut active, deadline).timed_out()
                 && *active >= self.limit.load(Ordering::Acquire)
             {
@@ -2725,6 +2739,12 @@ impl SnapshotApplyGate {
         *active += 1;
         self.active_count.store(*active, Ordering::Release);
         Some(SnapshotApplyGuard { gate: self })
+    }
+
+    /// Let every waiting receiver test again whether the node was stopped.
+    fn wake_all(&self) {
+        let _guard = self.active.lock();
+        self.cv.notify_all();
     }
 }
 
@@ -2792,6 +2812,9 @@ pub struct LiveClusterCoordinator {
     range_lsn_counters: Arc<Mutex<HashMap<String, HashMap<u64, u64>>>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
     range_mirrors: Arc<RangeMirrors>,
+    /// One entry for each batch that waits for another batch, also when its
+    /// mirror already left `range_mirrors`.
+    waiting_mirrors: Mutex<Vec<Arc<RangeMirror>>>,
     snapshot_installs: snapshot_installs::SnapshotInstalls,
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
@@ -2948,6 +2971,7 @@ impl LiveClusterCoordinator {
             handoff_fences: Mutex::default(),
             range_lsn_counters: Arc::new(Mutex::new(HashMap::new())),
             range_mirrors: Default::default(),
+            waiting_mirrors: Mutex::new(Vec::new()),
             snapshot_installs: Default::default(),
             recovery_wal: Default::default(),
             mirror_base: Default::default(),
@@ -3486,6 +3510,57 @@ impl LiveClusterCoordinator {
     pub(crate) fn clear_mirror_shippers(&self) {
         self.mirror_shippers.write().clear();
         self.mirror_frame_share_cache.clear();
+    }
+
+    /// End the waits that nothing else would end once the supervisor is
+    /// stopped. Call it after the stop flag is set.
+    pub(crate) fn wake_waits_of_stopped_node(&self) {
+        self.catalog_applied.notify_waiters();
+        self.snapshot_apply_gate.wake_all();
+        let waiting = self.waiting_mirrors.lock().clone();
+        for mirror in waiting {
+            // A batch holds this lock from its test of the stop flag until it
+            // sleeps, so the signal cannot fall between the two.
+            drop(mirror.state.lock());
+            mirror.applied_cv.notify_all();
+        }
+    }
+
+    /// Wait until another batch of this range made progress, the deadline
+    /// passed or the node was stopped.
+    fn wait_for_mirror(
+        &self,
+        mirror: &Arc<RangeMirror>,
+        state: &mut parking_lot::MutexGuard<'_, RangeMirrorState>,
+        deadline: Instant,
+    ) -> MirrorWait {
+        // Register before the test: a stop either finds this entry or has
+        // already set the flag.
+        self.waiting_mirrors.lock().push(Arc::clone(mirror));
+        let timed_out = !self.supervisor.is_stopped()
+            && mirror.applied_cv.wait_until(state, deadline).timed_out();
+        {
+            let mut waiting = self.waiting_mirrors.lock();
+            if let Some(at) = waiting.iter().position(|m| Arc::ptr_eq(m, mirror)) {
+                waiting.swap_remove(at);
+            }
+        }
+        if self.supervisor.is_stopped() {
+            MirrorWait::Stopped
+        } else if timed_out {
+            MirrorWait::TimedOut
+        } else {
+            MirrorWait::Woken
+        }
+    }
+
+    /// The writer must not read an outcome into this: neither an
+    /// acknowledgement nor a fence.
+    fn stopped_batch_reply() -> ClusterRangeBatchReply {
+        ClusterRangeBatchReply {
+            error: "node stopped while the batch waited".into(),
+            ..Default::default()
+        }
     }
 
     fn runtime_ref(&self) -> RedDBResult<&RedDBRuntime> {
@@ -10275,8 +10350,12 @@ impl LiveClusterCoordinator {
         owner: &NodeIdentity,
         until: Instant,
     ) -> bool {
-        while Instant::now() < until && !self.supervisor.is_stopped() {
+        while Instant::now() < until {
+            // Listen before the test, or a stop between the two goes unseen.
             let applied = self.catalog_applied.notified();
+            if self.supervisor.is_stopped() {
+                break;
+            }
             let changed = {
                 let catalog = self.catalog.read();
                 ranges.iter().any(|&id| {
@@ -15088,8 +15167,13 @@ impl LiveClusterCoordinator {
         let _snapshot_apply_permit = if req.is_range_snapshot
             && (!req.change_records_binary.is_empty() || !req.change_records_json.is_empty())
         {
-            match self.snapshot_apply_gate.acquire(SNAPSHOT_CHUNK_TIMEOUT) {
+            let stopped = || self.supervisor.is_stopped();
+            match self
+                .snapshot_apply_gate
+                .acquire(SNAPSHOT_CHUNK_TIMEOUT, stopped)
+            {
                 Some(guard) => Some(guard),
+                None if stopped() => return Self::stopped_batch_reply(),
                 None => {
                     return ClusterRangeBatchReply {
                         accepted: false,
@@ -15197,10 +15281,13 @@ impl LiveClusterCoordinator {
         while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
             mirror.waiting_for_base.fetch_add(1, Ordering::Relaxed);
             self.blocked_mirror_writes.fetch_add(1, Ordering::Release);
-            let wait = mirror.applied_cv.wait_until(&mut state, wait_deadline);
+            let wait = self.wait_for_mirror(&mirror, &mut state, wait_deadline);
             self.blocked_mirror_writes.fetch_sub(1, Ordering::Release);
             mirror.waiting_for_base.fetch_sub(1, Ordering::Relaxed);
-            if wait.timed_out() || !still_current(&state) {
+            if matches!(wait, MirrorWait::Stopped) {
+                return Self::stopped_batch_reply();
+            }
+            if matches!(wait, MirrorWait::TimedOut) || !still_current(&state) {
                 return ClusterRangeBatchReply {
                     error: "waiting for range snapshot to finish".into(),
                     ..Default::default()
@@ -15599,20 +15686,20 @@ impl LiveClusterCoordinator {
             if target_lsn == 0 || state.applier.last_applied_lsn() >= target_lsn {
                 break;
             }
-            if mirror
-                .applied_cv
-                .wait_until(&mut state, wait_deadline)
-                .timed_out()
-            {
-                return ClusterRangeBatchReply {
-                    accepted: false,
-                    range_applied_lsn: state.applier.last_applied_lsn(),
-                    fenced: false,
-                    error: format!(
-                        "timed out waiting for preceding range LSN before {target_lsn} (applied={})",
-                        state.applier.last_applied_lsn()
-                    ),
-                };
+            match self.wait_for_mirror(&mirror, &mut state, wait_deadline) {
+                MirrorWait::Woken => {}
+                MirrorWait::Stopped => return Self::stopped_batch_reply(),
+                MirrorWait::TimedOut => {
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: state.applier.last_applied_lsn(),
+                        fenced: false,
+                        error: format!(
+                            "timed out waiting for preceding range LSN before {target_lsn} (applied={})",
+                            state.applier.last_applied_lsn()
+                        ),
+                    };
+                }
             }
             // Report uncertainty, never a definitive fence that could trigger rollback.
             if !still_current(&state) || !matches!(state.snapshot, SnapshotInstall::Idle) {
@@ -23743,7 +23830,7 @@ mod tests {
         {
             let _guard = coord
                 .snapshot_apply_gate
-                .acquire(Duration::from_millis(50))
+                .acquire(Duration::from_millis(50), || false)
                 .expect("acquire gate");
             assert_eq!(coord.snapshot_apply_gate.active_count(), 1);
             assert!(coord.snapshot_install_active());
@@ -25176,6 +25263,100 @@ mod tests {
         );
     }
 
+    /// Stop the node of a batch that waits, and give its reply back. The batch
+    /// would wait for five seconds.
+    fn reply_after_stop(
+        peer: &Arc<LiveClusterCoordinator>,
+        ack: std::thread::JoinHandle<ClusterRangeBatchReply>,
+    ) -> ClusterRangeBatchReply {
+        peer.supervisor.attach_cluster_coordinator(peer);
+        let stopped = Instant::now();
+        peer.supervisor.stop();
+        let ack = ack.join().unwrap();
+        let waited = stopped.elapsed();
+        assert!(
+            waited < Duration::from_millis(2_500),
+            "waited {waited:?} after the stop"
+        );
+        assert!(
+            !ack.accepted && !ack.fenced,
+            "expected uncertain outcome, got {ack:?}"
+        );
+        assert!(peer.waiting_mirrors.lock().is_empty());
+        ack
+    }
+
+    #[test]
+    fn stopping_the_node_ends_the_wait_for_a_preceding_batch() {
+        let peer = mirror_replica();
+        let ack = wait_for_missing_predecessor(&peer);
+        let ack = reply_after_stop(&peer, ack);
+        assert!(ack.error.contains("node stopped"), "{}", ack.error);
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+
+        // A batch that arrives after the stop does not start to wait either.
+        let started = Instant::now();
+        let late = peer.handle_replicate_range_batch(mirror_batch(&[mirror_row(3, 1)], 1));
+        assert!(!late.accepted && !late.fenced, "{late:?}");
+        assert!(started.elapsed() < Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn stopping_the_node_ends_the_wait_on_a_mirror_that_was_replaced() {
+        let peer = mirror_replica();
+        let ack = wait_for_missing_predecessor(&peer);
+        peer.range_mirrors.lock().remove(&("kv".to_owned(), 0));
+        reply_after_stop(&peer, ack);
+    }
+
+    #[test]
+    fn stopping_the_node_ends_the_wait_for_a_base_snapshot() {
+        let peer = mirror_replica();
+        peer.snapshot_installs.begin(None, "kv", 0, 8192).unwrap();
+        let local = ("node-1".to_owned(), "kv".to_owned(), 0);
+        let receiver = Arc::clone(&peer);
+        let ack = std::thread::spawn(move || {
+            receiver.handle_replicate_range_batch(mirror_batch(&[mirror_row(2, 1)], 1))
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !peer.blocks_live_wal(&local) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        reply_after_stop(&peer, ack);
+        assert!(!peer.blocks_live_wal(&local));
+        assert_eq!(peer.blocked_mirror_writes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn stopping_the_node_ends_the_wait_for_a_new_owner() {
+        let peer = mirror_replica();
+        peer.supervisor.attach_cluster_coordinator(&peer);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let id = CollectionId::new("kv").unwrap();
+        let owner = peer
+            .catalog_snapshot()
+            .range(&id, RangeId::new(0))
+            .unwrap()
+            .owner()
+            .clone();
+        let started = Instant::now();
+        let changed = rt.block_on(async {
+            let until = Instant::now() + Duration::from_secs(20);
+            let wait = peer.wait_for_read_reassignment(&id, &[0], &owner, until);
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                peer.supervisor.stop();
+            };
+            tokio::join!(wait, stop).0
+        });
+        assert!(!changed);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn newer_snapshot_cannot_acknowledge_a_waiting_write_from_an_old_epoch() {
         let peer = mirror_replica();
@@ -26380,19 +26561,19 @@ mod tests {
     fn snapshot_apply_gate_bounds_concurrency_and_unblocks_on_drop() {
         let gate = Arc::new(SnapshotApplyGate::new(2));
         let p1 = gate
-            .acquire(Duration::from_millis(50))
+            .acquire(Duration::from_millis(50), || false)
             .expect("first permit");
         let p2 = gate
-            .acquire(Duration::from_millis(50))
+            .acquire(Duration::from_millis(50), || false)
             .expect("second permit");
         assert!(
-            gate.acquire(Duration::from_millis(30)).is_none(),
+            gate.acquire(Duration::from_millis(30), || false).is_none(),
             "third concurrent snapshot apply must wait/timeout when saturated"
         );
         let gate_bg = Arc::clone(&gate);
         let handle = std::thread::spawn(move || {
             let _p3 = gate_bg
-                .acquire(Duration::from_secs(2))
+                .acquire(Duration::from_secs(2), || false)
                 .expect("unblocked once a permit drops");
         });
         std::thread::sleep(Duration::from_millis(25));
@@ -26492,26 +26673,45 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_apply_gate_lets_waiters_go_when_the_node_stops() {
+        let gate = SnapshotApplyGate::new(1);
+        let _held = gate.acquire(Duration::from_millis(50), || false).unwrap();
+        let stopped = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                gate.acquire(Duration::from_secs(20), || stopped.load(Ordering::Acquire))
+                    .is_none()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            stopped.store(true, Ordering::Release);
+            gate.wake_all();
+            assert!(waiter.join().unwrap());
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn snapshot_apply_gate_set_limit_updates_capacity_and_wakes_waiters() {
         let gate = SnapshotApplyGate::new(1);
         assert_eq!(gate.current_limit(), 1);
         let _g1 = gate
-            .acquire(Duration::from_millis(20))
+            .acquire(Duration::from_millis(20), || false)
             .expect("first slot acquired");
         assert!(
-            gate.acquire(Duration::from_millis(10)).is_none(),
+            gate.acquire(Duration::from_millis(10), || false).is_none(),
             "second slot should block while limit=1"
         );
         gate.set_limit(3);
         assert_eq!(gate.current_limit(), 3);
         let _g2 = gate
-            .acquire(Duration::from_millis(20))
+            .acquire(Duration::from_millis(20), || false)
             .expect("second slot acquired after raising limit");
         let _g3 = gate
-            .acquire(Duration::from_millis(20))
+            .acquire(Duration::from_millis(20), || false)
             .expect("third slot acquired after raising limit");
         assert!(
-            gate.acquire(Duration::from_millis(10)).is_none(),
+            gate.acquire(Duration::from_millis(10), || false).is_none(),
             "fourth slot should block while limit=3"
         );
     }

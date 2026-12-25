@@ -433,6 +433,7 @@ impl RedDBRuntime {
             elapsed_ms = stop_started.elapsed().as_millis() as u64,
             "shutdown phase ended"
         );
+        self.inner.write_gate.begin_stop();
 
         // Flush WAL + run any pending checkpoint. Local fsync is
         // unconditional — even a lease-lost replica needs its WAL on
@@ -444,7 +445,7 @@ impl RedDBRuntime {
         if let Some(repl) = self.primary_replication() {
             repl.flush_dirty_slots();
         }
-        let flush_res = self.db().flush_local_only();
+        let flush_res = self.flush_local_for_shutdown();
         tracing::info!(
             target: "reddb::lifecycle",
             phase = "local_flush",
@@ -535,9 +536,20 @@ impl RedDBRuntime {
         }
 
         if let Some(lease) = self.lease_lifecycle() {
+            // Once the lease has ended, a successor can have started before the
+            // last segments arrived.
+            let still_held = lease.is_held();
+            if let Some(archive) = self.serverless_wal_archive().filter(|_| still_held) {
+                archive.archive_last_writes(self);
+            }
             let _ = lease.release();
-            if published_at == Some(self.inner.cdc.current_lsn()) {
-                lease.note_clean_stop();
+            match self.serverless_wal_archive() {
+                Some(archive) if still_held => archive.note_clean_stop(self),
+                Some(_) => {}
+                None if published_at == Some(self.inner.cdc.current_lsn()) => {
+                    lease.note_clean_stop();
+                }
+                None => {}
             }
         }
         let completed_ms = std::time::SystemTime::now()

@@ -859,6 +859,34 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// A write to a view would land in a collection that `SELECT` never shows,
+    /// or in rows that the next refresh replaces.
+    ///
+    /// An older version could store a materialized view over a table that
+    /// existed first. `SELECT` reads that table, so it stays writable.
+    pub(crate) fn refuse_write_to_a_view(&self, name: &str) -> RedDBResult<()> {
+        let materialized = match self.inner.views.read().get(name) {
+            Some(view) => view.materialized,
+            None => return Ok(()),
+        };
+        if super::retention_sweeper::is_retention_delete(name) {
+            return Ok(());
+        }
+        if materialized
+            && self
+                .inner
+                .db
+                .snapshot()
+                .collection_contract_arc(name)
+                .is_some_and(|contract| !may_be_made_for_a_view(&contract))
+        {
+            return Ok(());
+        }
+        Err(RedDBError::InvalidOperation(format!(
+            "{name} is a view and takes no writes; write to the collections it reads"
+        )))
+    }
+
     /// Whether the collection `name` was made for a materialized view, so that
     /// a refresh may replace its rows and `DROP` may delete it.
     ///
@@ -869,7 +897,6 @@ impl RedDBRuntime {
     /// contract. In doubt it is a table: a view that is not refreshed is
     /// better than lost rows.
     pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
-        use crate::catalog::CollectionModel;
         use crate::runtime::continuous_materialized_view::view_ownership;
 
         let db = self.inner.db.snapshot();
@@ -878,11 +905,10 @@ impl RedDBRuntime {
             return Ok(false);
         }
         let contract = db.collection_contract_arc(name);
-        if contract.as_ref().is_some_and(|contract| {
-            contract.origin != crate::physical::ContractOrigin::Implicit
-                || contract.declared_model != CollectionModel::TABLE
-                || contract.table_def.is_some()
-        }) {
+        if contract
+            .as_ref()
+            .is_some_and(|contract| !may_be_made_for_a_view(contract))
+        {
             return Ok(false);
         }
         let Some(manager) = store.get_collection(name) else {
@@ -1055,6 +1081,13 @@ impl RedDBRuntime {
             }
         }
     }
+}
+
+/// Whether `contract` is like the one of `ensure_materialized_view_backing`.
+fn may_be_made_for_a_view(contract: &crate::physical::CollectionContract) -> bool {
+    contract.origin == crate::physical::ContractOrigin::Implicit
+        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+        && contract.table_def.is_none()
 }
 
 /// Why a view over a table that existed first is not refreshed.

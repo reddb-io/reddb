@@ -1669,7 +1669,9 @@ impl RedDB {
             .retain(|export| export.name != descriptor.name);
         metadata.exports.push(descriptor.clone());
         self.prune_export_registry(&mut metadata.exports);
-        self.persist_physical_metadata_record(&metadata)?;
+        // The file header counts the exports too. Written only here, the two
+        // differ and the health check fails until the next checkpoint.
+        self.persist_native_physical_header(&metadata)?;
 
         Ok(descriptor)
     }

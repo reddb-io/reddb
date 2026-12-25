@@ -110,7 +110,7 @@ impl Drop for RuntimeConnection {
                 false
             }
         };
-        runtime.end_branch_position(self.id);
+        runtime.end_connection(self.id);
         let mut pool = self
             .inner
             .pool

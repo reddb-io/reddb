@@ -275,18 +275,24 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             regex_cache: self.regex_cache,
             exists: self.exists,
         };
+        let tables = [(self.table_name, self.table_alias)];
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expr, &row) {
             Ok(value) => Ok(Some(value)),
             Err(crate::storage::query::evaluator::EvalError::UnknownFunction { .. })
                 if !crate::runtime::where_subquery::contains_subquery(expr) =>
             {
-                super::expr_eval::try_evaluate_runtime_expr_with_db(
+                super::expr_eval::try_evaluate_condition_expr_with_db(
                     self.db,
                     expr,
                     self.record,
-                    self.table_name,
-                    self.table_alias,
+                    &tables,
                 )
+            }
+            Err(error)
+                if error.is_wrong_type()
+                    && super::expr_eval::has_odd_value(self.db, expr, self.record, &tables) =>
+            {
+                Ok(None)
             }
             Err(error) => Err(crate::RedDBError::Query(
                 if expression_uses_secret(expr, self.record, self.table_name, self.table_alias)

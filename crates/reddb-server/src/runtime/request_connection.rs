@@ -71,9 +71,11 @@ pub(crate) fn lasting_connection_id() -> u64 {
 }
 
 impl RedDBRuntime {
-    /// Forget the branch position of a connection that closes, with the merge
-    /// that waits on it. Call it before anyone else can get the number.
-    pub(crate) fn end_branch_position(&self, connection: u64) {
+    /// Forget what belongs to a connection that closes: its advisory locks and
+    /// its branch position, with the merge that waits on it. Call it before
+    /// anyone else can get the number.
+    pub(crate) fn end_connection(&self, connection: u64) {
+        crate::auth::locks::global().release_all(connection);
         self.db().store().open_positions.lock().remove(&connection);
     }
 
@@ -167,6 +169,75 @@ mod tests {
         }
         assert!(locks.try_acquire(key, 1));
         assert!(locks.release(key, 1));
+    }
+
+    #[test]
+    fn advisory_locks_end_with_their_connection() {
+        let runtime = std::sync::Arc::new(runtime());
+        let previous = current_connection_id();
+        let try_lock = |id: u64, key: i64| {
+            set_current_connection_id(id);
+            let sql = format!("SELECT pg_try_advisory_lock({key}) AS got");
+            let answer = runtime.execute_query(&sql).expect("lock").result;
+            set_current_connection_id(previous);
+            answer.records[0].get("got").cloned() == Some(reddb_types::Value::Boolean(true))
+        };
+        let keys = [305_001, 305_002];
+        let other = 305_000;
+
+        let connection = runtime.acquire().expect("connection");
+        let first = connection.id();
+        for key in keys {
+            assert!(try_lock(first, key));
+            assert!(!try_lock(other, key), "the connection is open");
+        }
+        drop(connection);
+        assert!(try_lock(other, keys[0]), "the connection is closed");
+        // The next one gets the number, not the lock.
+        let connection = runtime.acquire().expect("connection");
+        assert_eq!(connection.id(), first);
+        assert!(!try_lock(first, keys[0]));
+        drop(connection);
+        assert!(!try_lock(other + 1, keys[0]), "not a lock of that one");
+
+        let mut session =
+            crate::rpc_stdio::EmbeddedRpcSession::new(std::sync::Arc::clone(&runtime));
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"sql":"SELECT pg_try_advisory_lock({})"}}}}"#,
+            keys[1]
+        );
+        let (answer, _) = session.handle(&request);
+        assert!(!answer.contains("error"), "{answer}");
+        assert!(!try_lock(other, keys[1]), "the session is open");
+        drop(session);
+        assert!(try_lock(other, keys[1]), "the session is closed");
+        crate::auth::locks::global().release_all(other);
+    }
+
+    /// A client that leaves while it waits must not get the lock later.
+    #[test]
+    fn a_cancelled_statement_stops_waiting_for_its_lock() {
+        use super::super::query_budget::RequestCancellation;
+
+        let runtime = runtime();
+        let locks = crate::auth::locks::global();
+        let (key, owner, waiting) = (305_003, 305_010, 305_011);
+        assert!(locks.try_acquire(key, owner));
+        let request = RequestCancellation::new();
+        std::thread::scope(|scope| {
+            let statement = scope.spawn(|| {
+                let _request = request.install();
+                set_current_connection_id(waiting);
+                runtime.execute_query(&format!("SELECT pg_advisory_lock({key})"))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!statement.is_finished(), "another client has the lock");
+            request.cancel();
+            let error = statement.join().expect("thread").expect_err("cancelled");
+            assert!(error.to_string().contains("cancelled"), "{error}");
+        });
+        assert!(locks.release(key, owner));
+        assert!(!locks.is_held(key));
     }
 
     #[test]

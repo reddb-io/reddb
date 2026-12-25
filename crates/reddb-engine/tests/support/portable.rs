@@ -47,13 +47,17 @@ pub fn scalar_failures() {
             "{sql}"
         );
     }
-    for sql in ["SELECT 1 / 0", "SELECT no_such_function(1)", "SELECT $1"] {
+    for sql in ["SELECT 1 / 0", "SELECT PG_ADVISORY_LOCK(1)", "SELECT $1"] {
         assert!(
             matches!(scalar::execute(sql), Err(ScalarError::Evaluation(_))),
             "{sql}"
         );
     }
-    for sql in ["SELECT FROM WHERE", "SELECT 1; SELECT 2"] {
+    for sql in [
+        "SELECT FROM WHERE",
+        "SELECT 1; SELECT 2",
+        "SELECT no_such_function(1)",
+    ] {
         assert!(
             matches!(scalar::execute(sql), Err(ScalarError::Parse(_))),
             "{sql}"
