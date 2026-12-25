@@ -2934,11 +2934,14 @@ impl UnifiedStore {
         max_wait: std::time::Duration,
     ) {
         let deadline = std::time::Instant::now() + max_wait;
+        let mut looked = false;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
+            // Look once also without any time to wait.
+            if looked && left.is_zero() {
                 return;
             }
+            looked = true;
             let writers_wait = self.delta_room(name).writers_wait;
             let references = || {
                 self.checkpoint_durable_rows
