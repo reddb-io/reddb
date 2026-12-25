@@ -1569,6 +1569,9 @@ impl RedDBRuntime {
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query, delete)
                 }),
+            _ if self.removal_in_transaction(&expr).is_some() => Err(self
+                .removal_in_transaction(&expr)
+                .expect("invariant: the guard found the refusal")),
             // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
