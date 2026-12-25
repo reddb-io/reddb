@@ -263,10 +263,6 @@ thread_local! {
     pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// A commit looks at no more versions that others closed than this before it
-/// walks the collection instead.
-const CLOSED_VERSIONS_CHECKED: usize = 1_024;
-
 /// Resident versions by collection and logical row.
 type WrittenRowVersions =
     HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
@@ -1316,8 +1312,8 @@ impl RedDBRuntime {
     ///
     /// Whoever makes a new version of a row closes the one before it, and the
     /// snapshot manager lists what is closed in a table. `false` if the list
-    /// does not reach back that far, a writer did not list its changes or one
-    /// of the versions is no longer in memory.
+    /// does not reach back that far, a writer did not list its changes or it
+    /// did not say of which row a version is that is no longer in memory.
     fn no_other_writer_closed(
         &self,
         collection: &str,
@@ -1333,11 +1329,17 @@ impl RedDBRuntime {
             })
             && self
                 .snapshot_manager()
-                .closed_since(snapshot, own_xids, collection, CLOSED_VERSIONS_CHECKED)
+                .closed_since(
+                    snapshot,
+                    own_xids,
+                    collection,
+                    crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
+                )
                 .is_some_and(|closed| {
-                    closed.into_iter().all(|id| {
-                        manager
-                            .get_with(id, |version| version.logical_id())
+                    closed.into_iter().all(|version| {
+                        version
+                            .row
+                            .or_else(|| manager.get_with(version.id, |row| row.logical_id()))
                             .is_some_and(|row| !rows.contains(&row))
                     })
                 })
@@ -2160,7 +2162,7 @@ impl RedDBRuntime {
         closes: I,
     ) -> Option<crate::storage::transaction::snapshot::Xid>
     where
-        I: IntoIterator<Item = crate::storage::EntityId>,
+        I: IntoIterator<Item = crate::storage::transaction::snapshot::ClosedVersion>,
         I::IntoIter: ExactSizeIterator,
     {
         let xid = self

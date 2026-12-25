@@ -572,6 +572,10 @@ impl RedDBRuntime {
         operations: Vec<PatchEntityOperation>,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
+        let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
+            id,
+            row: Some(entity.logical_id()),
+        });
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
         let operations = normalize_ttl_patch_operations(operations)?;
@@ -1226,7 +1230,7 @@ impl RedDBRuntime {
         // in persist installs the new row and tombstones the old one;
         // `record_pending_versioned_update` arms first-committer-wins.
         let current_xid = if patch_versions {
-            self.write_xid_closing(&collection, Some(id))
+            self.write_xid_closing(&collection, closes)
         } else {
             self.write_xid(&collection)
         };
@@ -1234,7 +1238,7 @@ impl RedDBRuntime {
             crate::application::entity::AutocommitUpdate::new(
                 self.snapshot_manager(),
                 &collection,
-                Some(id),
+                closes,
             )
         });
         let versioned_update_xid = if patch_versions {
@@ -1284,9 +1288,13 @@ impl RedDBRuntime {
         row_touches_unique_columns: bool,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
+        let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
+            id,
+            row: Some(entity.logical_id()),
+        });
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-        let current_xid = self.write_xid_closing(&collection, Some(id));
+        let current_xid = self.write_xid_closing(&collection, closes);
         if current_xid.is_none() {
             self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
         }
@@ -1480,7 +1488,7 @@ impl RedDBRuntime {
             crate::application::entity::AutocommitUpdate::new(
                 self.snapshot_manager(),
                 &collection,
-                Some(id),
+                closes,
             )
         });
         let versioned_update_xid =
