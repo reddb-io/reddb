@@ -1560,6 +1560,21 @@ fn execute_candidate_scan(
     Ok(records)
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it.
+fn execute_geo_candidate_scan(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    effective_projections: &[Projection],
+    candidates: &[EntityId],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    // A change since the snapshot can have moved a row away from its cell.
+    let moved =
+        || crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(&query.table);
+    execute_candidate_scan(db, query, filter, effective_projections, candidates, moved)
+}
+
 /// How long a statement keeps looking for a moment without writers of its
 /// table before it scans instead.
 const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1754,14 +1769,12 @@ fn try_geo_index_query(
     if cluster_scatter_read_scoped(table) {
         cluster_scatter_read_reset(table);
     }
-    Some(execute_candidate_scan(
+    Some(execute_geo_candidate_scan(
         db,
         query,
         &filter,
         &effective_table_projections(query),
         &candidates,
-        // A change since the snapshot can have moved a row away from its cell.
-        || crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table),
     ))
 }
 
