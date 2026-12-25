@@ -419,6 +419,10 @@ impl UnifiedStore {
         if let Some((id, epoch, _)) = self.read_result_cache_epoch_marker()? {
             self.result_cache_epoch.id.store(id.raw(), Ordering::SeqCst);
             self.result_cache_epoch.epoch.store(epoch, Ordering::SeqCst);
+            // Under the exclusive lock: a pending write hides the epoch from
+            // whoever asks later.
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
             return Ok(epoch);
         }
         let reserved_id = self.result_cache_epoch.id.load(Ordering::SeqCst);
@@ -435,6 +439,8 @@ impl UnifiedStore {
         self.sync_control_metadata()?;
         self.result_cache_epoch.id.store(id.raw(), Ordering::SeqCst);
         self.result_cache_epoch.epoch.store(1, Ordering::SeqCst);
+        self.result_cache_epoch_active
+            .store(true, Ordering::Release);
         Ok(1)
     }
 

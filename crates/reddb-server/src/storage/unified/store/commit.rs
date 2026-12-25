@@ -4880,21 +4880,25 @@ impl UnifiedStore {
         target
     }
 
+    /// Whether writes of this thread to `collection` go to a log of its own
+    /// file, where one flush can serve several of them.
+    fn groups_flushes_of(&self, collection: &str) -> bool {
+        self.commit.is_some()
+            && self.config.embedded_wal_path.is_none()
+            && !self.is_read_only()
+            && !Self::canonical_collection(collection).starts_with("red.")
+            && !Self::deferred_store_wal_capture_active()
+            && matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+            )
+    }
+
     /// True when single-collection writes to `collection` can run under a
     /// shared global barrier + per-collection stripe fence (`B-106`) instead
     /// of serializing behind the global exclusive publication lock.
     pub(crate) fn can_use_collection_publication_fence(&self, collection: &str) -> bool {
-        let collection = Self::canonical_collection(collection);
-        if self.commit.is_none()
-            || self.config.embedded_wal_path.is_some()
-            || self.is_read_only()
-            || collection.starts_with("red.")
-            || Self::deferred_store_wal_capture_active()
-            || !matches!(
-                self.effective_durability_mode(),
-                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
-            )
-        {
+        if !self.groups_flushes_of(collection) {
             return false;
         }
         if self.result_cache_epoch_active.load(Ordering::Acquire) {
@@ -5208,11 +5212,14 @@ impl UnifiedStore {
 
     /// Whether a transaction that wrote rows of `collection` may wait for the
     /// disk after it has released the lock of the store. The caller holds that
-    /// lock, and only once.
+    /// lock, and only once. So stored query results are no obstacle, as they
+    /// are for [`Self::can_use_collection_publication_fence`]: their epoch goes
+    /// into the log under the exclusive lock, and stays pending until the
+    /// transaction is visible or its flush has failed.
     pub(crate) fn can_wait_unlocked(&self, collection: &str) -> bool {
         self.vault_publication_lock
             .is_exclusively_owned_once_by_current_thread()
-            && self.can_use_collection_publication_fence(collection)
+            && self.groups_flushes_of(collection)
             && matches!(
                 self.effective_durability_mode(),
                 DurabilityMode::WalDurableGrouped
