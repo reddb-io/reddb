@@ -1978,6 +1978,20 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             body,
             "reddb_primary_wal_projection_records_total {records_total}"
         );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_primary_wal_projection_failures_total Background writes of the replication log files that failed. Their records stay in the main log and are written again."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_primary_wal_projection_failures_total counter"
+        );
+        let failures_total = primary.projection_failures_total();
+        let _ = writeln!(
+            body,
+            "reddb_primary_wal_projection_failures_total {failures_total}"
+        );
     }
 
     // M-14 Stage 2/3 elastic slab pool & SQL projection telemetry (c5 observability).

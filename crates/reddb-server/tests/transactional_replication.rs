@@ -22,6 +22,10 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
 fn every_logical_record(
     runtime: &RedDBRuntime,
 ) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
+    let primary = runtime.primary_replication().expect("primary");
+    primary
+        .sync_durable_projections()
+        .expect("the records reach the files");
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let path = plan.wal_segment_path(1);
     if !path.exists() {
@@ -414,9 +418,66 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         "INSERT INTO changed (id, n) VALUES (100, 1)",
     ),
     (
+        "insert of a row that expires",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        "insert of a row with history",
+        &[
+            "CREATE TABLE changed (id INT, n INT)",
+            "ALTER TABLE changed SET VERSIONED = true",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert of a row with a foreign key",
+        &[
+            "CREATE TABLE upper (id INT PRIMARY KEY)",
+            "CREATE TABLE changed (id INT, n INT, up INT, FOREIGN KEY (up) REFERENCES upper (id))",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert of several rows",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1), (102, 1)",
+    ),
+    (
+        "insert of several rows with a key and an index",
+        &[
+            "CREATE TABLE changed (id INT PRIMARY KEY, n INT)",
+            "CREATE INDEX changed_n ON changed (n) USING BTREE",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1), (102, 1)",
+    ),
+    (
+        "insert of several rows that expire",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        "insert of several rows with history",
+        &[
+            "CREATE TABLE changed (id INT, n INT)",
+            "ALTER TABLE changed SET VERSIONED = true",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1)",
+    ),
+    (
+        "insert of selected rows",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) SELECT id, n FROM changed",
+    ),
+    (
         "insert with events",
         &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
         "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert of several rows with events",
+        &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1)",
     ),
     (
         "update with events",
@@ -427,6 +488,66 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         "delete with events",
         &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
         "DELETE FROM changed WHERE id <= 3",
+    ),
+    (
+        "a new counter",
+        &["CREATE KV changed"],
+        "KV INCR changed.new",
+    ),
+    (
+        "a known counter",
+        &["CREATE KV changed"],
+        "KV INCR changed.k7",
+    ),
+    (
+        "a known counter that expires",
+        &["CREATE KV changed"],
+        "KV INCR changed.k7 EXPIRE 1 h",
+    ),
+    (
+        "new keys",
+        &["CREATE KV changed"],
+        "INSERT INTO changed KV (key, value) VALUES ('a', 1), ('b', 1)",
+    ),
+    (
+        "new and known keys",
+        &["CREATE KV changed"],
+        "INSERT INTO changed KV (key, value) VALUES ('k7', 1), ('b', 1)",
+    ),
+    (
+        "a node",
+        &["CREATE GRAPH changed"],
+        "INSERT INTO changed NODE (label, n) VALUES ('a', 1)",
+    ),
+    (
+        "nodes that expire",
+        &["CREATE GRAPH changed"],
+        "INSERT INTO changed NODE (label, n) VALUES ('a', 1), ('b', 1) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        "an edge",
+        &["CREATE GRAPH changed"],
+        "INSERT INTO changed EDGE (label, from, to) VALUES ('knows', 'k1', 'k2')",
+    ),
+    (
+        "a vector",
+        &["CREATE VECTOR changed DIM 2 METRIC cosine"],
+        "INSERT INTO changed VECTOR (dense, content) VALUES ([0, 1], 'a')",
+    ),
+    (
+        "vectors",
+        &["CREATE VECTOR changed DIM 2 METRIC cosine"],
+        "INSERT INTO changed VECTOR (dense, content) VALUES ([0, 1], 'a'), ([1, 1], 'b')",
+    ),
+    (
+        "a point in time",
+        &["CREATE TIMESERIES changed RETENTION 90 d"],
+        "INSERT INTO changed (metric, value) VALUES ('m', 1.0)",
+    ),
+    (
+        "a setting",
+        &["CREATE CONFIG changed"],
+        "PUT CONFIG changed k7 = 1",
     ),
 ];
 
@@ -440,7 +561,7 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             .execute_query(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
     };
-    let rows = |runtime: &RedDBRuntime| -> Vec<String> {
+    let rows_of_table = |runtime: &RedDBRuntime| -> Vec<String> {
         run(runtime, "SELECT id, n FROM changed ORDER BY id")
             .result
             .records
@@ -451,6 +572,19 @@ fn a_statement_and_its_records_survive_a_crash_together() {
                     .join("=")
             })
             .collect()
+    };
+    // The numbers of the entities. A replica keeps a removed one for its older
+    // readers.
+    let entities = |runtime: &RedDBRuntime| -> Vec<String> {
+        let store = runtime.db().store();
+        let collection = store.get_collection("changed").expect("collection");
+        let mut ids: Vec<u64> = collection
+            .query_all(|entity| entity.xmax == 0)
+            .into_iter()
+            .map(|entity| entity.id.raw())
+            .collect();
+        ids.sort_unstable();
+        ids.iter().map(u64::to_string).collect()
     };
     // The numbers of the change events, as a subscriber reads them.
     let events = |runtime: &RedDBRuntime| -> Vec<u64> {
@@ -476,16 +610,33 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             let options =
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
             let with_events = setup[0].contains("EVENTS");
+            let kind = setup[0].split(' ').nth(1).expect("kind");
+            let rows = |runtime: &RedDBRuntime| match kind {
+                "TABLE" => rows_of_table(runtime),
+                _ => entities(runtime),
+            };
             let (before, events_before) = {
                 let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
                 for sql in *setup {
                     run(&primary, sql);
                 }
                 for id in 1..=60 {
-                    run(
-                        &primary,
-                        &format!("INSERT INTO changed (id, n) VALUES ({id}, 0)"),
-                    );
+                    let sql = match kind {
+                        "TABLE" => format!("INSERT INTO changed (id, n) VALUES ({id}, 0)"),
+                        "KV" => format!("KV PUT changed.k{id} = 0"),
+                        "CONFIG" => format!("PUT CONFIG changed k{id} = 0"),
+                        "GRAPH" => {
+                            format!("INSERT INTO changed NODE (label, n) VALUES ('k{id}', 0)")
+                        }
+                        "VECTOR" => format!(
+                            "INSERT INTO changed VECTOR (dense, content) VALUES ([1, 0], 'k{id}')"
+                        ),
+                        "TIMESERIES" => {
+                            format!("INSERT INTO changed (metric, value) VALUES ('m', {id}.5)")
+                        }
+                        other => panic!("{other}"),
+                    };
+                    run(&primary, &sql);
                 }
                 let events = if with_events {
                     events(&primary)
@@ -817,21 +968,26 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (1)")
         .expect("insert");
-    let commit_error = primary
-        .execute_query("COMMIT")
-        .expect_err("publication fails");
+    // The records are safe in the log, so this doesn't wait for the files.
+    primary.execute_query("COMMIT").expect("stored");
     clear_current_connection_id();
+    // The error is counted without a later statement.
+    let replication = primary.primary_replication().expect("primary replication");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while replication.projection_failures_total() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no error is counted");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let insert_error = primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
-        .expect_err("publication still fails");
-    // B-571: the client learns that both writes are stored. The cause, which
-    // can name files, stays in the server's log.
-    for (error, lsn) in [(commit_error, schema + 1), (insert_error, schema + 2)] {
-        assert_eq!(
-            reddb_server::api::client_facing_message(&error),
-            format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
-        );
-    }
+        .expect_err("publication failed");
+    // B-571: the client learns that the write is stored. The cause, which can
+    // name files, stays in the server's log.
+    let lsn = schema + 2;
+    assert_eq!(
+        reddb_server::api::client_facing_message(&insert_error),
+        format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
+    );
     assert_eq!(
         primary
             .execute_query("SELECT * FROM durable_rows")

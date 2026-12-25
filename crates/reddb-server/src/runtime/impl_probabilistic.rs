@@ -297,8 +297,8 @@ impl RedDBRuntime {
                 }
                 true
             })?;
-            // A kill can come after a row and before its record for the replicas.
-            // The first checkpoint of a primary writes every row again.
+            // Older versions could be killed after a row and before its record
+            // for the replicas. The first checkpoint writes every row again.
             let send_again = self.primary_replication().is_some();
             for (name, (_, kind, payload)) in latest_by_name {
                 self.install_probabilistic_state(&kind, &name, payload.as_deref());
@@ -894,17 +894,9 @@ impl RedDBRuntime {
     }
 
     fn remove_sketch_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
-        let store = self.inner.db.snapshot().store();
-        for id in ids {
-            store.delete(collection, *id)?;
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "probabilistic_state",
-            )?;
-        }
-        Ok(())
+        let kind = "probabilistic_state";
+        let (removed, records) = self.remove_rows(collection, kind, ids)?;
+        self.announce_removed_rows(collection, kind, &removed, records)
     }
 
     /// Stores the whole state of a sketch, `None` once it is dropped. The new
@@ -925,17 +917,15 @@ impl RedDBRuntime {
         let (old_rows, max_version) = self.sketch_state_rows(name)?;
         let entity = Self::sketch_state_row(kind_tag, name, max_version.saturating_add(1), bytes);
         let store = self.inner.db.snapshot().store();
-        let id = store
-            .insert_auto(SKETCHES_STATE_COLLECTION, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            SKETCHES_STATE_COLLECTION,
-            id.raw(),
-            "probabilistic_state",
-        )?;
+        let (collection, kind) = (SKETCHES_STATE_COLLECTION, "probabilistic_state");
+        let (id, records) = self.add_row(collection, kind, false, || {
+            store
+                .insert_auto(collection, entity)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
+        self.announce_new_row(collection, kind, id, records)?;
         self.mark_sketch_saved(kind_tag, name);
-        self.remove_sketch_rows(SKETCHES_STATE_COLLECTION, &old_rows)
+        self.remove_sketch_rows(collection, &old_rows)
     }
 
     fn sketch_state_row(

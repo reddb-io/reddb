@@ -6843,6 +6843,9 @@ mod tests {
         replica: &RedDBRuntime,
         applied_lsn: &mut u64,
     ) {
+        // The background worker writes this file after the statement has answered.
+        let sent = primary.primary_replication().expect("primary");
+        sent.sync_durable_projections().expect("write the file");
         let plan = primary.primary_replica_file_plan().expect("file plan");
         let wal_path = plan.wal_segment_path(1);
         if !wal_path.exists() {
