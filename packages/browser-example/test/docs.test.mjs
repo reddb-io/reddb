@@ -14,7 +14,7 @@ import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
 import { collectionGroups, families } from '../../docs-site/catalog.mjs'
-import { demoFlights, functionGroups } from '../../docs-site/functions.mjs'
+import { functionChecks, functionGroups, functionSetup } from '../../docs-site/functions.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 import { verifyCloudLogin } from './docs-cloud.mjs'
 
@@ -812,27 +812,18 @@ test('every documented function call returns its documented result', async () =>
     : value.$uint ?? value.$decimal ?? JSON.stringify(value)
   const failures = []
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async () => {}, async db => {
-    for (const statement of demoFlights.split(';').filter(part => part.trim())) await db.query(statement)
-    await db.query('CREATE TABLE demo_logins (pw PASSWORD)')
-    await db.query('CREATE TABLE demo_points (position GEOPOINT)')
-    for (const { table, window, run, sql, intro, functions } of functionGroups) {
-      const example = run?.[1] ?? sql.split(';').filter(part => part.trim()).at(-1)
-      const [, mark] = /<mark>(.*?)<\/mark>/.exec(intro)
-      const { rows } = await db.query(example)
-      if (!rows.flat().map(show).includes(mark)) failures.push(example + ' → ' + JSON.stringify(rows, (_, v) => show(v)))
-      for (const [call, , expected, , options] of functions) {
-        const query = window ? `SELECT ${call} AS v, id FROM demo_flights ORDER BY id`
-          : table ? `SELECT ${call} AS v FROM ${options?.from ?? 'demo_flights'}`
-          : call.startsWith('GEO_WITHIN') ? `SELECT position FROM demo_points WHERE ${call}`
-          : call.startsWith('VERIFY_PASSWORD') ? `SELECT ${call} AS v FROM demo_logins`
-          : `SELECT ${call} AS v`
-        try {
-          const { columns, rows } = await db.query(query)
-          const column = Math.max(columns.indexOf('v'), 0)
-          const actual = rows.map(row => show(row[column])).join(', ')
-          if (expected !== undefined && actual !== expected) failures.push(`${call} → ${actual}, documented as ${expected}`)
-        } catch (error) { failures.push(call + ' → ' + error.message) }
-      }
+    for (const statement of functionSetup) await db.query(statement)
+    for (const { query, call, expected, includes } of functionChecks) {
+      try {
+        const { columns, rows } = await db.query(query)
+        if (includes !== undefined) {
+          if (!rows.flat().map(show).includes(includes)) failures.push(query + ' → ' + JSON.stringify(rows, (_, v) => show(v)))
+          continue
+        }
+        const column = Math.max(columns.indexOf('v'), 0)
+        const actual = rows.map(row => show(row[column])).join(', ')
+        if (expected !== undefined && actual !== expected) failures.push(`${call} → ${actual}, documented as ${expected}`)
+      } catch (error) { failures.push((call ?? query) + ' → ' + error.message) }
     }
   })
   assert.deepEqual(failures, [])

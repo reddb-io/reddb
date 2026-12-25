@@ -384,11 +384,7 @@ impl PhysicalMetadataFile {
             )?,
             pg_publication_names: envelope.pg_publication_names,
             collection_ttl_defaults_ms: envelope.collection_ttl_defaults_ms,
-            collection_contracts: parse_document_fragments(
-                &envelope.collection_contracts_json,
-                "collection_contracts",
-                collection_contract_from_json,
-            )?,
+            collection_contracts: parse_collection_contracts(&envelope.collection_contracts_json)?,
             hypertables: parse_document_fragments(
                 &envelope.hypertables_json,
                 "hypertables",
@@ -494,6 +490,25 @@ fn canonicalize_map_keys<T>(map: &mut BTreeMap<String, T>, label: &str) -> io::R
 fn parse_document_fragment(json: &str, field: &'static str) -> io::Result<JsonValue> {
     crate::json::from_str::<JsonValue>(json)
         .map_err(|err| invalid_data(format!("invalid physical metadata field '{field}': {err}")))
+}
+
+fn parse_collection_contracts(fragments: &[String]) -> io::Result<Vec<CollectionContract>> {
+    let items = fragments
+        .iter()
+        .map(|fragment| parse_document_fragment(fragment, "collection_contracts"))
+        .collect::<io::Result<Vec<_>>>()?;
+    reddb_engine::catalog::codec::collection_contracts_from_json(&items)
+}
+
+/// Refuse a database whose collections this version can't read. Recovery asks
+/// this before its first write, so that the version that wrote the database can
+/// still open it.
+pub(crate) fn check_collection_models(document: &str) -> io::Result<()> {
+    // Damage of another kind is reported by the full decoder later in the start.
+    let Ok(envelope) = reddb_file::decode_physical_metadata_document_root_json(document) else {
+        return Ok(());
+    };
+    parse_collection_contracts(&envelope.collection_contracts_json).map(drop)
 }
 
 fn parse_document_fragments<T>(
