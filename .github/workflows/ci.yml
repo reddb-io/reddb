@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  ask:
-    name: The answer of a queue test
+  late:
+    name: Writes beside DROP
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 984a1d2fcd6b0dad66754df1e31b01459e56c3ee
+          ref: 098c13340a737a9560bf4f8a1fff66e5ad8ef1d1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,9 +37,45 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Build three
+      - name: New tests
         if: always()
-        run: set -e; cp $(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1) /tmp/after; sed -i 's/^        let _ = send.send(answer);$/&         std::thread::sleep(Duration::from_millis(20));/' crates/reddb-server/src/runtime/queue_wait_tests.rs; cp $(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1) /tmp/slowafter; sed -i '/^        drop(rt);$/d' crates/reddb-server/src/runtime/queue_wait_tests.rs; git diff crates | cat; cp $(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1) /tmp/slowbefore; git checkout crates; sed -i '/^        drop(rt);$/d' crates/reddb-server/src/runtime/queue_wait_tests.rs; git diff crates | cat; cp $(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1) /tmp/before
-      - name: 200 times each
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(dropped_beside_writes)'
+      - name: Without the repair they must fail
         if: always()
-        run: echo IyB0d29odW5kcmVkLnNoIE5BTUUgQklOQVJZICAgMjAwIHJ1bnMgb2Ygb25lIHRlc3QsIDI0IGF0IGEgdGltZSBvbiB0aGlzIG1hY2hpbmUKc2VxIDIwMCB8IHhhcmdzIC1QIDI0IC1Je30gc2ggLWMgIiQyIC0tZXhhY3QgcnVudGltZTo6cXVldWVfd2FpdF90ZXN0czo6b3RoZXJfd3JpdGVzX2dvX29uX3doaWxlX2FfcXVldWVfY29tbWFuZF93YWl0c19mb3JfdGhlX2Rpc2sgPiAvdG1wLyQxLXt9LnR4dCAyPiYxIHx8IGVjaG8ge30gPj4gL3RtcC8kMS1mYWlsZWQiCnRvdWNoIC90bXAvJDEtZmFpbGVkOyBlY2hvICJSRVNVTFQgJDE6ICQoZ3JlcCAtbCAnMSBwYXNzZWQnIC90bXAvJDEtKi50eHQgfCB3YyAtbCkgcGFzc2VkLCAkKHdjIC1sIDwgL3RtcC8kMS1mYWlsZWQpIGZhaWxlZCI7IGdyZXAgLWhvICdEYXRhYmFzZSBpcyBsb2NrZWQnIC90bXAvJDEtKi50eHQgfCBzb3J0IHwgdW5pcSAtYzsgZ3JlcCAtaCBwYW5pY2tlZCAvdG1wLyQxLSoudHh0IHwgc29ydCB8IHVuaXEgLWMgfCBoZWFkIC01Cg== | base64 -d > ../t.sh; cd crates/reddb-server; for n in before after slowbefore slowafter; do bash ../../../t.sh $n /tmp/$n; done
+        run: sed -i '/fn is_still/,/^    }/ s/^        store$/        if true { return true; } &/' crates/reddb-server/src/runtime/lock_order.rs; sed -i 's/^                _ => {$/                None => 0, _ if true => 0, _ => {/; s/if stored > 0 .. now != truncations/if false/' crates/reddb-server/src/runtime/copy_from.rs; git diff crates | cat; test $(git diff crates | grep -c '^+ ') = 3; cargo test --locked -p reddb-io-server --lib dropped_beside_writes 2>&1 | tee ../red.txt | tail -60; git checkout crates; grep -q '2 passed; 5 failed' ../red.txt
+      - name: Queues, COPY and locks
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(queue) | test(copy) | test(lock) | test(truncate) | test(drop) | binary(copy_from_file) | binary(administrator_work)'
+      - name: From outside
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'kind(test) & (test(queue) | test(copy) | test(truncate) | test(drop))'
+  cost:
+    name: What a push in a transaction costs
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 098c13340a737a9560bf4f8a1fff66e5ad8ef1d1
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Both builds in turn
+        if: always()
+        run: echo IyBwdXNoX2Nvc3Quc2ggTkVXIE9MRCAgIHB1c2hlcyBpbnNpZGUgYSB0cmFuc2FjdGlvbiBvbiB0d28gYnVpbGRzLCBpbiB0dXJuLCBvbiBvbmUgbWFjaGluZS4gLi4vcHVzaF9jb3N0LnJzIGlzIHRoZSB0ZXN0LgpzZXQgLWVvIHBpcGVmYWlsClQ9Y3JhdGVzL3JlZGRiLXNlcnZlci90ZXN0cy9wdXNoX2Nvc3QucnMKYnVpbGQoKSB7IChjZCAkMTsgQ0FSR09fVEFSR0VUX0RJUj0kMiBjYXJnbyB0ZXN0IC0tcmVsZWFzZSAtLWxvY2tlZCAtcCByZWRkYi1pby1zZXJ2ZXIgLS10ZXN0IHB1c2hfY29zdCAtLW5vLXJ1biAtLW1lc3NhZ2UtZm9ybWF0PWpzb24gfCBqcSAtciAnc2VsZWN0KC5leGVjdXRhYmxlICE9IG51bGwgYW5kIC50YXJnZXQubmFtZSA9PSAicHVzaF9jb3N0IikgfCAuZXhlY3V0YWJsZScgfCB0YWlsIC0xKTsgfQpnaXQgZmV0Y2ggLXEgb3JpZ2luICQyOyBnaXQgd29ya3RyZWUgYWRkIC1xIC0tZGV0YWNoIC4uL29sZCAkMjsgY3AgLi4vcHVzaF9jb3N0LnJzICRUOyBjcCAuLi9wdXNoX2Nvc3QucnMgLi4vb2xkLyRUCk5FV0I9JChidWlsZCAuIC90bXAvbmV3KTsgZWNobyAibmV3ICRORVdCIjsgY3AgJE5FV0IgL3RtcC9uZXctdGVzdDsgcm0gLXJmIC90bXAvbmV3Ck9MREI9JChidWlsZCAuLi9vbGQgL3RtcC9vbGQpOyBlY2hvICJvbGQgJE9MREIiOyBjcCAkT0xEQiAvdG1wL29sZC10ZXN0OyBybSAtcmYgL3RtcC9vbGQKbnByb2M7IGZvciBpIGluIDEgMiAzIDQgNSA2OyBkbwogIGlmIFsgJCgoaSAlIDIpKSA9IDEgXTsgdGhlbiBvPSJvbGQgbmV3IjsgZWxzZSBvPSJuZXcgb2xkIjsgZmkKICBmb3IgYiBpbiAkbzsgZG8gL3RtcC8kYi10ZXN0IC0tbm9jYXB0dXJlIGNvc3Rfb2ZfcHVzaGVzIHwgZ3JlcCBDT1NUIHwgc2VkICJzL14uKkNPU1QvJGkgfCAkYiB8IENPU1QvIiB8IHRlZSAtYSByZXN1bHQudHh0OyBkb25lCmRvbmUKcHl0aG9uMyAtIDw8J1BZJwppbXBvcnQgY29sbGVjdGlvbnMsIHN0YXRpc3RpY3MKZCA9IGNvbGxlY3Rpb25zLmRlZmF1bHRkaWN0KGxpc3QpCmZvciBsIGluIG9wZW4oInJlc3VsdC50eHQiKToKICAgIGksIGIsIGssIGMsIG8sIHIgPSBbeC5zdHJpcCgpIGZvciB4IGluIGwuc3BsaXQoInwiKV0KICAgIGRbKGsucmVwbGFjZSgiQ09TVCAiLCAiIiksIGMsIG8pLCBiXS5hcHBlbmQoZmxvYXQocikpCmFzc2VydCBsZW4oZCkgPT0gMjQsIGxlbihkKQpmb3IgayBpbiBkaWN0LmZyb21rZXlzKGsgZm9yIGssIF8gaW4gZCk6CiAgICBvbGQsIG5ldyA9IGRbaywgIm9sZCJdLCBkW2ssICJuZXciXTsgYSwgYiA9IHN0YXRpc3RpY3MubWVkaWFuKG9sZCksIHN0YXRpc3RpY3MubWVkaWFuKG5ldykKICAgIHByaW50KCJNRURJQU4iLCAqaywgZiJvbGQge2E6LjBmfSAoe21pbihvbGQpOi4wZn0te21heChvbGQpOi4wZn0pIG5ldyB7YjouMGZ9ICh7bWluKG5ldyk6LjBmfS17bWF4KG5ldyk6LjBmfSkgezEwMCooYi9hLTEpOisuMWZ9ICUiKQpQWQo= | base64 -d > ../cost.sh; echo Ly8hIFdoYXQgYSBwdXNoIGluc2lkZSBhIHRyYW5zYWN0aW9uIGNvc3RzLiBSdW5zIG9uIHR3byBidWlsZHMsIGluIHR1cm4uCnVzZSBzdGQ6OnN5bmM6OkFyYzsKdXNlIHN0ZDo6dGltZTo6e0R1cmF0aW9uLCBJbnN0YW50fTsKCnVzZSByZWRkYl9zZXJ2ZXI6OmFwaTo6RHVyYWJpbGl0eU1vZGU7CnVzZSByZWRkYl9zZXJ2ZXI6OnJ1bnRpbWU6Om12Y2M6OnNldF9jdXJyZW50X2Nvbm5lY3Rpb25faWQ7CnVzZSByZWRkYl9zZXJ2ZXI6OnN0b3JhZ2U6OntEZXBsb3lQcm9maWxlLCBTdG9yYWdlUGFja2FnaW5nLCBTdG9yYWdlUHJvZmlsZVNlbGVjdGlvbn07CnVzZSByZWRkYl9zZXJ2ZXI6OntSZWREQk9wdGlvbnMsIFJlZERCUnVudGltZX07CgovLy8gRWFjaCBjbGllbnQncyByYXRlIG9mIGB3b3JrYDsgYHdvcmtgIHNheXMgaG93IG1hbnkgaXQgaGFzIGRvbmUuCmZuIHJhdGUocnVudGltZTogJkFyYzxSZWREQlJ1bnRpbWU+LCB3b3JrczogVmVjPEJveDxkeW4gRm4odXNpemUpIC0+IHVzaXplICsgU2VuZD4+KSAtPiBWZWM8ZjY0PiB7CiAgICBsZXQgYmVnYW4gPSBJbnN0YW50Ojpub3coKTsKICAgIHN0ZDo6dGhyZWFkOjpzY29wZSh8c2NvcGV8IHsKICAgICAgICBsZXQgY2xpZW50czogVmVjPF8+ID0gd29ya3MKICAgICAgICAgICAgLmludG9faXRlcigpCiAgICAgICAgICAgIC5lbnVtZXJhdGUoKQogICAgICAgICAgICAubWFwKHwoY2xpZW50LCB3b3JrKXwgewogICAgICAgICAgICAgICAgbGV0IF8gPSBydW50aW1lOwogICAgICAgICAgICAgICAgc2NvcGUuc3Bhd24obW92ZSB8fCB7CiAgICAgICAgICAgICAgICAgICAgc2V0X2N1cnJlbnRfY29ubmVjdGlvbl9pZCg3OF8wMDAgKyBjbGllbnQgYXMgdTY0KTsKICAgICAgICAgICAgICAgICAgICBsZXQgKG11dCBkb25lLCBtdXQgdHVybikgPSAoMCwgMCk7CiAgICAgICAgICAgICAgICAgICAgd2hpbGUgYmVnYW4uZWxhcHNlZCgpIDwgRHVyYXRpb246OmZyb21fbWlsbGlzKDJfNTAwKSB7CiAgICAgICAgICAgICAgICAgICAgICAgIGRvbmUgKz0gd29yayh0dXJuKTsKICAgICAgICAgICAgICAgICAgICAgICAgdHVybiArPSAxOwogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICAgICBkb25lIGFzIGY2NCAvIGJlZ2FuLmVsYXBzZWQoKS5hc19zZWNzX2Y2NCgpCiAgICAgICAgICAgICAgICB9KQogICAgICAgICAgICB9KQogICAgICAgICAgICAuY29sbGVjdCgpOwogICAgICAgIGNsaWVudHMKICAgICAgICAgICAgLmludG9faXRlcigpCiAgICAgICAgICAgIC5tYXAofGNsaWVudHwgY2xpZW50LmpvaW4oKS5leHBlY3QoImNsaWVudCIpKQogICAgICAgICAgICAuY29sbGVjdCgpCiAgICB9KQp9CgpmbiBydW4ocnVudGltZTogJlJlZERCUnVudGltZSwgc3FsOiAmc3RyKSB7CiAgICBpZiBsZXQgRXJyKGVycm9yKSA9IHJ1bnRpbWUuZXhlY3V0ZV9xdWVyeShzcWwpIHsKICAgICAgICBwYW5pYyEoInt9OiB7ZXJyb3J9IiwgJnNxbFsuLnNxbC5sZW4oKS5taW4oODApXSk7CiAgICB9Cn0KCiNbdGVzdF0KZm4gY29zdF9vZl9wdXNoZXMoKSB7CiAgICBmb3IgKG1vZGUsIG5hbWUpIGluIFsKICAgICAgICAoRHVyYWJpbGl0eU1vZGU6OkFzeW5jLCAiYXN5bmMiKSwKICAgICAgICAoRHVyYWJpbGl0eU1vZGU6OldhbER1cmFibGVHcm91cGVkLCAiZ3JvdXBlZCIpLAogICAgXSB7CiAgICAgICAgbGV0IGZvbGRlciA9IHRlbXBmaWxlOjp0ZW1wZGlyKCkuZXhwZWN0KCJmb2xkZXIiKTsKICAgICAgICBsZXQgcHJvZmlsZSA9IFN0b3JhZ2VQcm9maWxlU2VsZWN0aW9uIHsKICAgICAgICAgICAgZGVwbG95X3Byb2ZpbGU6IERlcGxveVByb2ZpbGU6OkVtYmVkZGVkLAogICAgICAgICAgICBwYWNrYWdpbmc6IFN0b3JhZ2VQYWNrYWdpbmc6Ok9wZXJhdGlvbmFsRGlyZWN0b3J5LAogICAgICAgICAgICByZXBsaWNhX2NvdW50OiAwLAogICAgICAgICAgICBtYW5hZ2VkX2JhY2t1cDogZmFsc2UsCiAgICAgICAgICAgIHdhbF9yZXRlbnRpb246IGZhbHNlLAogICAgICAgIH07CiAgICAgICAgbGV0IG9wdGlvbnMgPSBSZWREQk9wdGlvbnM6OnBlcnNpc3RlbnQoZm9sZGVyLnBhdGgoKS5qb2luKCJkYXRhIikpCiAgICAgICAgICAgIC53aXRoX3N0b3JhZ2VfcHJvZmlsZShwcm9maWxlKQogICAgICAgICAgICAuZXhwZWN0KCJwcm9maWxlIikKICAgICAgICAgICAgLndpdGhfZHVyYWJpbGl0eV9tb2RlKG1vZGUpOwogICAgICAgIGxldCBydW50aW1lID0gQXJjOjpuZXcoUmVkREJSdW50aW1lOjp3aXRoX29wdGlvbnMob3B0aW9ucykuZXhwZWN0KCJvcGVuIikpOwogICAgICAgIHJ1bigmcnVudGltZSwgIkNSRUFURSBUQUJMRSBvdGhlciAoaWQgSU5ULCB2IElOVCkiKTsKICAgICAgICBsZXQgcHVzaCA9IHxxdWV1ZTogJnN0ciwgYmF0Y2g6IGJvb2x8IC0+IEJveDxkeW4gRm4odXNpemUpIC0+IHVzaXplICsgU2VuZD4gewogICAgICAgICAgICBsZXQgKHJ1bnRpbWUsIHF1ZXVlKSA9IChydW50aW1lLmNsb25lKCksIHF1ZXVlLnRvX3N0cmluZygpKTsKICAgICAgICAgICAgbGV0IG1lc3NhZ2VzID0gdmVjIVsiJ21lc3NhZ2UnIjsgMTAwXS5qb2luKCIsICIpOwogICAgICAgICAgICBCb3g6Om5ldyhtb3ZlIHxffCB7CiAgICAgICAgICAgICAgICBydW4oJnJ1bnRpbWUsICJCRUdJTiIpOwogICAgICAgICAgICAgICAgaWYgYmF0Y2ggewogICAgICAgICAgICAgICAgICAgIHJ1bigmcnVudGltZSwgJmZvcm1hdCEoIlFVRVVFIFBVU0gge3F1ZXVlfSBCQVRDSCAoe21lc3NhZ2VzfSkiKSk7CiAgICAgICAgICAgICAgICB9IGVsc2UgewogICAgICAgICAgICAgICAgICAgIGZvciBfIGluIDAuLjEwIHsKICAgICAgICAgICAgICAgICAgICAgICAgcnVuKCZydW50aW1lLCAmZm9ybWF0ISgiUVVFVUUgUFVTSCB7cXVldWV9ICdtZXNzYWdlJyIpKTsKICAgICAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICBydW4oJnJ1bnRpbWUsICJDT01NSVQiKTsKICAgICAgICAgICAgICAgIGlmIGJhdGNoIHsKICAgICAgICAgICAgICAgICAgICAxMDAKICAgICAgICAgICAgICAgIH0gZWxzZSB7CiAgICAgICAgICAgICAgICAgICAgMTAKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgfSkKICAgICAgICB9OwogICAgICAgIGZvciAoa2luZCwgYmF0Y2gpIGluIFsoInB1c2ggeDEwIiwgZmFsc2UpLCAoImJhdGNoIG9mIDEwMCIsIHRydWUpXSB7CiAgICAgICAgICAgIGZvciBjbGllbnRzIGluIFsxLCA0OF0gewogICAgICAgICAgICAgICAgbGV0IHF1ZXVlID0gZm9ybWF0ISgicXt9e2NsaWVudHN9IiwgYmF0Y2ggYXMgdTgpOwogICAgICAgICAgICAgICAgcnVuKCZydW50aW1lLCAmZm9ybWF0ISgiQ1JFQVRFIFFVRVVFIHtxdWV1ZX0iKSk7CiAgICAgICAgICAgICAgICBsZXQgcmF0ZXMgPSByYXRlKAogICAgICAgICAgICAgICAgICAgICZydW50aW1lLAogICAgICAgICAgICAgICAgICAgICgwLi5jbGllbnRzKS5tYXAofF98IHB1c2goJnF1ZXVlLCBiYXRjaCkpLmNvbGxlY3QoKSwKICAgICAgICAgICAgICAgICk7CiAgICAgICAgICAgICAgICBwcmludGxuISgKICAgICAgICAgICAgICAgICAgICAiQ09TVCB7a2luZH0gfCB7Y2xpZW50c30gY2xpZW50cyB8IHtuYW1lfSB8IHs6LjB9IiwKICAgICAgICAgICAgICAgICAgICByYXRlcy5pdGVyKCkuc3VtOjo8ZjY0PigpCiAgICAgICAgICAgICAgICApOwogICAgICAgICAgICB9CiAgICAgICAgfQogICAgICAgIC8vIE9uZSBjbGllbnQgaW5zZXJ0cyBpbnRvIGEgdGFibGUgd2hpbGUgdGhlIG90aGVycyBwdXNoLgogICAgICAgIGZvciBiYXRjaCBpbiBbZmFsc2UsIHRydWVdIHsKICAgICAgICAgICAgbGV0IHF1ZXVlID0gZm9ybWF0ISgiYmVzaWRle30iLCBiYXRjaCBhcyB1OCk7CiAgICAgICAgICAgIHJ1bigmcnVudGltZSwgJmZvcm1hdCEoIkNSRUFURSBRVUVVRSB7cXVldWV9IikpOwogICAgICAgICAgICBsZXQgd3JpdGVyID0gcnVudGltZS5jbG9uZSgpOwogICAgICAgICAgICBsZXQgbXV0IHdvcmtzOiBWZWM8Qm94PGR5biBGbih1c2l6ZSkgLT4gdXNpemUgKyBTZW5kPj4gPSB2ZWMhW0JveDo6bmV3KG1vdmUgfHR1cm58IHsKICAgICAgICAgICAgICAgIHJ1bigKICAgICAgICAgICAgICAgICAgICAmd3JpdGVyLAogICAgICAgICAgICAgICAgICAgICZmb3JtYXQhKCJJTlNFUlQgSU5UTyBvdGhlciAoaWQsIHYpIFZBTFVFUyAoe3R1cm59LCAxKSIpLAogICAgICAgICAgICAgICAgKTsKICAgICAgICAgICAgICAgIDEKICAgICAgICAgICAgfSldOwogICAgICAgICAgICB3b3Jrcy5leHRlbmQoKDAuLjgpLm1hcCh8X3wgcHVzaCgmcXVldWUsIGJhdGNoKSkpOwogICAgICAgICAgICBsZXQgcmF0ZXMgPSByYXRlKCZydW50aW1lLCB3b3Jrcyk7CiAgICAgICAgICAgIHByaW50bG4hKAogICAgICAgICAgICAgICAgIkNPU1QgaW5zZXJ0IGJlc2lkZSB7fSB8IDggY2xpZW50cyB8IHtuYW1lfSB8IHs6LjB9IiwKICAgICAgICAgICAgICAgIGlmIGJhdGNoIHsgImJhdGNoZXMiIH0gZWxzZSB7ICJwdXNoZXMiIH0sCiAgICAgICAgICAgICAgICByYXRlc1swXQogICAgICAgICAgICApOwogICAgICAgIH0KICAgIH0KfQo= | base64 -d > ../push_cost.rs; bash ../cost.sh 098c13340a737a9560bf4f8a1fff66e5ad8ef1d1 f2b673c8f885ebce7ff55c6a02e54d6d93612819
