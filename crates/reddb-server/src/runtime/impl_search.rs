@@ -341,7 +341,7 @@ impl RedDBRuntime {
         // A plan shows the row count of a table and, after ANALYZE, how many
         // rows hold a value. So it needs the privilege of the statement it
         // describes. SQL `EXPLAIN`, HTTP and gRPC all come through here.
-        self.check_query_privilege(&expr)
+        self.check_plan_privilege(&expr)
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         let statement = query_expr_name(&expr);
         let mut planner = QueryPlanner::with_stats_provider(Arc::new(
@@ -365,7 +365,7 @@ impl RedDBRuntime {
             CanonicalPlanner::new(&self.inner.db.snapshot()).build(&plan.optimized);
         self.apply_runtime_index_explain_hint(&plan.optimized, &mut logical_plan.root);
 
-        Ok(RuntimeQueryExplain {
+        let mut explain = RuntimeQueryExplain {
             query: query.to_string(),
             mode,
             statement,
@@ -377,7 +377,11 @@ impl RedDBRuntime {
             passes_applied: plan.passes_applied,
             logical_plan,
             cte_materializations: cte_names,
-        })
+        };
+        if super::impl_core_result_cache_scopes::plan_counts_hidden_rows(self, &expr) {
+            explain.leave_out_estimates();
+        }
+        Ok(explain)
     }
 
     fn apply_runtime_index_explain_hint(
@@ -3990,8 +3994,11 @@ impl RedDBRuntime {
                 crate::json::Value::Number(now.epoch_secs as f64),
             );
             payload.insert("usage".to_string(), crate::json::Value::Object(usage_json));
-            self.forward_ask_side_effects_to_primary(crate::json::Value::Object(payload))?;
-            return Ok(());
+            // The primary counts for all servers. If it doesn't take the cost,
+            // this server goes on alone: the limit then holds here.
+            if self.primary_took_ask_side_effects(crate::json::Value::Object(payload))? {
+                return Ok(());
+            }
         }
 
         let day_epoch_secs =
@@ -4230,7 +4237,7 @@ impl RedDBRuntime {
         });
         let runtime = self.clone();
         std::thread::spawn(move || {
-            let _ = runtime.forward_ask_side_effects_to_primary(payload);
+            let _ = runtime.primary_took_ask_side_effects(payload);
         });
     }
 
@@ -4407,7 +4414,7 @@ impl RedDBRuntime {
                 "command": "ask.side_effects.v1",
                 "audit_row": audit_row,
             });
-            self.forward_ask_side_effects_to_primary(payload)?;
+            self.primary_took_ask_side_effects(payload)?;
             return Ok(());
         }
 
@@ -4472,6 +4479,34 @@ impl RedDBRuntime {
         }
     }
 
+    /// Whether the primary took what an `ASK` on this replica leaves behind.
+    /// Only its answer that the daily limit is reached is an error. Everything
+    /// else is for the log, once until it works again: the answer to the
+    /// question doesn't depend on it.
+    fn primary_took_ask_side_effects(&self, payload: crate::json::Value) -> RedDBResult<bool> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+
+        match self.forward_ask_side_effects_to_primary(payload) {
+            Ok(()) => {
+                REPORTED.store(false, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(error @ RedDBError::QuotaExceeded(_)) => Err(error),
+            Err(error) => {
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        "the primary does not take the ASK side effects of this replica: answers \
+                         go on, their audit rows are missing on the primary, and the daily cost \
+                         limit counts per server"
+                    );
+                }
+                Ok(false)
+            }
+        }
+    }
+
     #[cfg(target_family = "wasm")]
     fn forward_ask_side_effects_to_primary(&self, _payload: crate::json::Value) -> RedDBResult<()> {
         Err(crate::RedDBError::InvalidConfig(
@@ -4486,11 +4521,14 @@ impl RedDBRuntime {
         })?;
         let payload_json = crate::json::to_string(&payload)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        // The primary takes these only from a server that follows its log.
+        let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()
+            .map_err(|err| RedDBError::InvalidConfig(err.to_string()))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        runtime.block_on(async move {
+        let send = async move {
             use crate::grpc::proto::red_db_client::RedDbClient;
             use crate::grpc::proto::JsonPayloadRequest;
 
@@ -4502,10 +4540,21 @@ impl RedDBRuntime {
                     ))
                 })?;
             client
-                .submit_ask_side_effects(tonic::Request::new(JsonPayloadRequest { payload_json }))
+                .submit_ask_side_effects(auth.request(JsonPayloadRequest { payload_json }))
                 .await
-                .map_err(|err| RedDBError::Query(format!("ask_primary_sync_unavailable: {err}")))?;
-            Ok(())
+                .map_err(ask_primary_refusal)?;
+            Ok::<(), RedDBError>(())
+        };
+        // The answer waits for this, so a primary that is silent must not
+        // hold it for long.
+        runtime.block_on(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), send)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RedDBError::Query(
+                        "ask_primary_sync_unavailable: no answer within 5 seconds".to_string(),
+                    ))
+                })
         })
     }
 
@@ -5171,6 +5220,18 @@ fn storage_value_i128(value: &Value) -> Option<i128> {
         Value::Float(value) if value.is_finite() => Some(*value as i128),
         _ => None,
     }
+}
+
+/// The primary's answer that the daily limit is reached stays that error. A
+/// primary that is busy also answers `ResourceExhausted`, so the code alone
+/// doesn't tell.
+#[cfg(not(target_family = "wasm"))]
+fn ask_primary_refusal(status: tonic::Status) -> RedDBError {
+    let daily_limit = crate::runtime::ai::cost_guard::LimitKind::DailyCostCap.field_name();
+    if status.code() == tonic::Code::ResourceExhausted && status.message().contains(daily_limit) {
+        return RedDBError::QuotaExceeded(status.message().to_string());
+    }
+    RedDBError::Query(format!("ask_primary_sync_unavailable: {status}"))
 }
 
 fn cost_guard_rejection_to_error(
@@ -7062,6 +7123,51 @@ mod citation_wedge_tests {
             .expect("tenant a resets after UTC midnight");
     }
 
+    /// A primary that refuses or can't be reached must not fail the answer.
+    /// The daily limit still holds: on the replica alone, or as the primary's
+    /// own answer.
+    #[test]
+    fn b449_a_replica_answers_when_the_primary_takes_no_side_effects() {
+        let refused = super::ask_primary_refusal(tonic::Status::permission_denied("no"));
+        assert!(matches!(refused, RedDBError::Query(_)), "{refused}");
+        let busy = tonic::Status::resource_exhausted("execution_queue_full");
+        assert!(matches!(
+            super::ask_primary_refusal(busy),
+            RedDBError::Query(_)
+        ));
+        let limit = tonic::Status::resource_exhausted("quota_exceeded:rate:daily_cost_cap_usd:x");
+        assert!(matches!(
+            super::ask_primary_refusal(limit),
+            RedDBError::QuotaExceeded(_)
+        ));
+
+        // Nothing listens on this port.
+        let rt = crate::runtime::RedDBRuntime::with_options(
+            crate::api::RedDBOptions::in_memory().with_replication(
+                crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
+            ),
+        )
+        .expect("replica");
+        assert!(rt.ask_primary_sync_endpoint().is_some());
+        let settings = crate::runtime::ai::cost_guard::Settings {
+            daily_cost_cap_usd: Some(0.000_020),
+            ..Default::default()
+        };
+        let usage = crate::runtime::ai::cost_guard::Usage {
+            estimated_cost_usd: 0.000_015,
+            ..Default::default()
+        };
+        let now = crate::runtime::ai::cost_guard::Now { epoch_secs: 1 };
+        rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect("the answer goes on");
+        rt.submit_ask_audit_row(std::collections::BTreeMap::new())
+            .expect("the answer goes on without its audit row");
+        let err = rt
+            .check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect_err("the replica counts alone");
+        assert!(err.to_string().contains("daily_cost_cap_usd"), "{err}");
+    }
+
     #[test]
     fn a_paid_reply_survives_a_higher_prompt_count_from_the_provider() {
         let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
@@ -8003,6 +8109,78 @@ mod search_scan_tests {
             assert_eq!(count("okapi", "cells"), 1, "{binary}");
             // The name of a field is not text.
             assert_eq!(count("author", "papers"), 0, "{binary}");
+        }
+    }
+
+    /// B-846: a policy found no value in a document that is saved as text.
+    #[test]
+    fn b846_every_search_applies_row_policies_to_documents_saved_as_text() {
+        for binary in [true, false] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            for query in [
+                &format!("SET CONFIG storage.binary_document_body = {binary}"),
+                "CREATE DOCUMENT papers",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"zebra\",\"n\":1})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"zebra\",\"n\":2})",
+                "ALTER TABLE papers ENABLE ROW LEVEL SECURITY",
+            ] {
+                execute(&runtime, query);
+            }
+            for (policy, expected) in [
+                ("n = 1", 1),
+                ("n <> 1", 1),
+                ("n IS NULL", 0),
+                ("NOT (n = 1)", 1),
+                ("n NOT IN (1, 2)", 0),
+            ] {
+                execute(
+                    &runtime,
+                    &format!("CREATE POLICY own ON papers USING ({policy})"),
+                );
+                let place = format!("{policy}, binary {binary}");
+                let scope = Some(vec!["papers".to_string()]);
+                assert_eq!(
+                    text(&runtime, "zebra", Some(&["papers"]), 25).len(),
+                    expected,
+                    "text: {place}"
+                );
+                let hybrid = runtime
+                    .search_hybrid(
+                        None,
+                        Some("zebra".into()),
+                        Some(10),
+                        scope.clone(),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("hybrid search");
+                assert_eq!(hybrid.matches.len(), expected, "hybrid: {place}");
+                let context = runtime
+                    .search_context(SearchContextInput {
+                        query: "zebra".into(),
+                        field: None,
+                        vector: None,
+                        collections: scope,
+                        graph_depth: None,
+                        graph_max_edges: None,
+                        max_cross_refs: None,
+                        follow_cross_refs: None,
+                        expand_graph: None,
+                        global_scan: None,
+                        reindex: None,
+                        limit: None,
+                        min_score: None,
+                    })
+                    .expect("context search");
+                let found = context.documents.len() + context.tables.len();
+                assert_eq!(found, expected, "context: {place}");
+                execute(&runtime, "DROP POLICY own ON papers");
+            }
         }
     }
 

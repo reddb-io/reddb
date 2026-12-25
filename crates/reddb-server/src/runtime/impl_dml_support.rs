@@ -315,7 +315,7 @@ pub(super) fn find_column_value_opt_string(
 /// `GRAPH NEIGHBORHOOD` / `GRAPH TRAVERSE` use at query time). Ambiguous
 /// labels error so callers can fall back to the numeric id form.
 pub(super) fn resolve_edge_endpoint(
-    store: &crate::storage::unified::UnifiedStore,
+    runtime: &RedDBRuntime,
     collection: &str,
     columns: &[String],
     values: &[Value],
@@ -331,8 +331,9 @@ pub(super) fn resolve_edge_endpoint(
                 return Ok(n);
             }
             let mut matches = Vec::new();
+            let store = runtime.db().store();
             if let Some(manager) = store.get_collection(collection) {
-                complete_graph_labels(store, &manager, collection)?;
+                complete_graph_labels(&store, &manager, collection)?;
                 let physical_ids = store.lookup_graph_nodes_by_label_in(collection, &s);
                 // Recovery may index several physical versions of one node.
                 // Only distinct logical nodes make a label ambiguous.
@@ -345,8 +346,13 @@ pub(super) fn resolve_edge_endpoint(
                     // A label never changes, so any version tells whether this
                     // statement may see the node: not if another transaction
                     // still has it open or rolled it back.
-                    if let Some((logical, writer)) = logical {
-                        if super::execution_context::xids_visible_under_current_snapshot(writer, 0)
+                    if let Some((logical, writer, ended)) = logical {
+                        let visible = super::execution_context::xids_visible_under_current_snapshot;
+                        // An ended version is an old one where an UPDATE keeps
+                        // it. Elsewhere a transaction deleted the node.
+                        if visible(writer, ended)
+                            || (visible(writer, 0)
+                                && runtime.update_keeps_old_version(collection)?)
                         {
                             matches.push(logical);
                         }
@@ -374,7 +380,7 @@ pub(super) fn resolve_edge_endpoint(
 /// After a start, the label index misses the nodes that only the file has.
 /// The first edge that names a node by label reads them, once per graph: a
 /// label in memory doesn't tell that the file has no second node with it.
-fn complete_graph_labels(
+pub(super) fn complete_graph_labels(
     store: &crate::storage::unified::UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
     collection: &str,
@@ -404,7 +410,7 @@ fn complete_graph_labels(
 }
 
 pub(super) fn resolve_edge_endpoint_any(
-    store: &crate::storage::unified::UnifiedStore,
+    runtime: &RedDBRuntime,
     collection: &str,
     columns: &[String],
     values: &[Value],
@@ -415,7 +421,7 @@ pub(super) fn resolve_edge_endpoint_any(
             .iter()
             .any(|column| column.eq_ignore_ascii_case(name))
         {
-            return resolve_edge_endpoint(store, collection, columns, values, name);
+            return resolve_edge_endpoint(runtime, collection, columns, values, name);
         }
     }
 

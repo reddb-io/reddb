@@ -496,6 +496,85 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     }
 }
 
+/// The server that splits a batch writes new SQL for the others. A declared
+/// column whose name is a keyword must get its values there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn split_inserts_write_to_a_declared_keyword_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            r#"CREATE TABLE logs (id INT PRIMARY KEY, "level" TEXT, note TEXT)"#,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        n.coordinator.catalog_snapshot().range_count() == 3
+            && n.runtime.db().collection_contract("logs").is_some()
+    }) {
+        assert!(Instant::now() < deadline, "missing ranges or definition");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Keys of the other two servers only, so this one owns none of the rows.
+    let mut keys = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1, 2);
+    keys.extend(keys_owned_by(
+        &nodes[0].coordinator,
+        "logs",
+        &nodes[2].node_id,
+        1,
+        2,
+    ));
+    let single = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1_000, 1);
+    let rows: Vec<String> = keys.iter().map(|k| format!("('warn', {k})")).collect();
+    keys.extend(&single);
+    let statements = [
+        format!("INSERT INTO logs (level, id) VALUES {}", rows.join(", ")),
+        format!(
+            "INSERT INTO logs (level, id) VALUES ('warn', {})",
+            single[0]
+        ),
+    ];
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for sql in &statements {
+            exec_sql(&rt, sql).expect(sql);
+        }
+    })
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for node in &nodes {
+        let store = node.runtime.db().store();
+        let logs = store.get_collection("logs").unwrap();
+        while logs.count() != keys.len() {
+            assert!(Instant::now() < deadline, "{} misses rows", node.node_id);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let rt = node.runtime.clone();
+        let expected = keys.len();
+        tokio::task::spawn_blocking(move || {
+            let result = exec_sql(&rt, r#"SELECT id, "level", "LEVEL" FROM logs"#).unwrap();
+            assert_eq!(result.result.records.len(), expected);
+            for record in &result.result.records {
+                assert_eq!(record.get("level"), Some(&Value::text("warn")));
+                assert!(matches!(record.get("LEVEL"), None | Some(Value::Null)));
+            }
+        })
+        .await
+        .unwrap();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
 fn val_as_i64(val: Option<&Value>) -> Option<i64> {
     match val? {
         Value::Integer(n) | Value::BigInt(n) => Some(*n),

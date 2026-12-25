@@ -247,10 +247,11 @@ impl RedDBRuntime {
 
     pub(crate) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
+        let column = self.tenant_column_name(table, column);
         self.inner
             .tenant_tables
             .write()
-            .insert(table.to_string(), column.to_string());
+            .insert(table.to_string(), column.clone());
 
         // Build the policy: col = CURRENT_TENANT()
         // Uses CompareExpr so the comparison happens at runtime against
@@ -260,7 +261,7 @@ impl RedDBRuntime {
         let lhs = Expr::Column {
             field: FieldRef::TableColumn {
                 table: table.to_string(),
-                column: column.to_string(),
+                column,
             },
             span: Span::synthetic(),
         };
@@ -316,16 +317,20 @@ impl RedDBRuntime {
         if column.contains('.') {
             return;
         }
+        let column = &self.tenant_column_name(table, column);
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
         let index_name = format!("__tenant_idx_{table}");
         let registry = self.inner.index_store.list_indices(table);
-        if registry.iter().any(|idx| idx.name == index_name) {
-            return;
+        if let Some(index) = registry.iter().find(|idx| idx.name == index_name) {
+            if index.columns.first() == Some(column) {
+                return;
+            }
+            self.inner.index_store.drop_index(&index_name, table);
         }
         if registry
             .iter()
-            .any(|idx| idx.columns.first().map(|c| c.as_str()) == Some(column))
+            .any(|idx| idx.columns.first() == Some(column) && idx.name != index_name)
         {
             return;
         }

@@ -264,6 +264,13 @@ pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
     runtime.inner.rls_enabled_tables.read().contains(table)
 }
 
+/// Whether the caller reads only a part of the rows of `table`. Listings and
+/// plans then leave out what they count or take from all its rows: counting
+/// with the policy would read the whole table each time.
+pub(crate) fn caller_reads_a_part(runtime: &RedDBRuntime, table: &str) -> bool {
+    !super::authz::privilege::caller_is_platform_admin() && rls_is_enabled(runtime, table)
+}
+
 pub(crate) fn entity_passes_rls_action(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -966,6 +973,23 @@ impl RedDBRuntime {
         self.inner.rls_enabled_tables.read().contains(table)
     }
 
+    /// Whether the tenant column alone decides which rows of `table` can be read.
+    pub(super) fn only_the_tenant_limits_reads(&self, table: &str) -> bool {
+        !self.inner.rls_requires_policy.read().contains(table)
+            && self
+                .inner
+                .rls_policies
+                .read()
+                .iter()
+                .all(|((name, _), policy)| {
+                    name != table
+                        || policy.name == "__tenant_iso"
+                        || policy
+                            .action
+                            .is_some_and(|action| action != PolicyAction::Select)
+                })
+    }
+
     /// Collect the USING predicates that apply to this `(table, role, action)`.
     ///
     /// Returned filters should be OR-combined (a row passes RLS when *any*
@@ -1064,7 +1088,10 @@ impl RedDBRuntime {
             }
             if (policy.target_kind == kind || policy.target_kind == PolicyTargetKind::Table)
                 && policy.action.is_none_or(|a| a == action)
-                && policy.role.as_deref().is_none_or(|r| Some(r) == role)
+                && policy
+                    .role
+                    .as_deref()
+                    .is_none_or(|r| Some(r) == role || r.eq_ignore_ascii_case("public"))
             {
                 allowed.push(Arc::clone(policy));
             }

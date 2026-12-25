@@ -97,6 +97,10 @@ pub struct CollectionDescriptor {
     pub attention_reasons: Vec<String>,
 }
 
+/// In a catalog for one caller: a count that the caller may not know. Answers
+/// show it as `null`.
+pub(crate) const COUNT_LEFT_OUT: usize = usize::MAX;
+
 #[derive(Debug, Clone)]
 pub struct CatalogModelSnapshot {
     pub summary: CatalogSnapshot,

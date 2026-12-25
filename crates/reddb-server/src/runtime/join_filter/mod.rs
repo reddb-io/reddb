@@ -1,5 +1,6 @@
 use super::*;
 
+mod absent_fields;
 mod field_resolution;
 mod filter;
 mod joins;
@@ -10,6 +11,7 @@ mod scalar_functions;
 mod typed_join;
 mod value_compare;
 
+pub(in crate::runtime) use absent_fields::*;
 pub(in crate::runtime) use field_resolution::*;
 pub(in crate::runtime) use filter::*;
 pub(crate) use joins::*;

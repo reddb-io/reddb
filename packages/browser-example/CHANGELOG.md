@@ -1,5 +1,11 @@
 # @reddb-io/browser-example
 
+## 0.0.57
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.27
+
 ## 0.0.56
 
 ### Patch Changes

@@ -370,6 +370,9 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
         mut metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        if model == crate::catalog::CollectionModel::KV {
+            super::kv_write::check_may_write_keys(self.runtime, collection, !if_not_exists)?;
+        }
         let versioned = self.is_versioned_collection(model, collection)?;
         self.ensure_keyed_collection(model, collection)?;
 
@@ -877,6 +880,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
@@ -1221,6 +1225,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         let new_value = self.runtime.resolve_crypto_sentinel(new_value)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
@@ -1334,6 +1339,14 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
+        // HTTP, gRPC and MCP come here without a statement.
+        self.runtime
+            .authorize_statement(&reddb_rql::ast::QueryExpr::KvCommand(
+                reddb_rql::ast::KvCommand::InvalidateTags {
+                    collection: collection.to_string(),
+                    tags: tags.to_vec(),
+                },
+            ))?;
         self.ensure_kv_collection(collection)?;
         if tags.is_empty() {
             return Ok(0);

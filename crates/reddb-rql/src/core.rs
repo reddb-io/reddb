@@ -943,6 +943,9 @@ pub struct CreateIndexQuery {
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,
+    /// Those of `columns` that start with a keyword without quotes. They are in
+    /// lower case, as in a condition; the table may declare another spelling.
+    pub keyword_columns: Vec<String>,
     pub method: IndexMethod,
     pub unique: bool,
     pub if_not_exists: bool,
@@ -2035,6 +2038,9 @@ pub struct InsertQuery {
     pub entity_type: InsertEntityType,
     /// Column names
     pub columns: Vec<String>,
+    /// Names in this statement that are keywords and stand without quotes. The
+    /// parser keeps a keyword, not how it was written: `level` becomes `LEVEL`.
+    pub keyword_names: Vec<String>,
     /// Canonical SQL rows of expressions.
     pub value_exprs: Vec<Vec<super::Expr>>,
     /// Rows of values (each inner Vec is one row)
@@ -2109,6 +2115,8 @@ pub struct UpdateQuery {
     pub with_metadata: Vec<(String, Value)>,
     /// Optional RETURNING clause items.
     pub returning: Option<Vec<ReturningItem>>,
+    /// As in `InsertQuery`, for `RETURNING` and the INSERT arm of MERGE.
+    pub keyword_names: Vec<String>,
     /// Optional Concurrent claim cardinality.
     pub claim_limit: Option<u64>,
     /// Require the claim cardinality to be fully satisfied before mutating.
@@ -2137,6 +2145,8 @@ pub struct DeleteQuery {
     pub filter: Option<Filter>,
     /// Optional RETURNING clause items.
     pub returning: Option<Vec<ReturningItem>>,
+    /// As in `InsertQuery`, for `RETURNING`.
+    pub keyword_names: Vec<String>,
     /// Skip event subscription emission for this statement (SUPPRESS EVENTS).
     pub suppress_events: bool,
 }

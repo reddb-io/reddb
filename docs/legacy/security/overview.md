@@ -79,10 +79,11 @@ a `TO` role apply to it, and `CURRENT_TENANT()` is `NULL`. It can't:
 - change, empty or drop a table that has
   [row policies or tenancy](rls.md#who-can-change-a-protected-table).
 
-It can still create, change and drop other tables. It can also call `/tick` and
-the `/serverless/` routes, over gRPC too, which start the server's normal
-cleanup and show its state and file paths, but no rows. With `--require-auth`
-they need a login.
+It can still create, change and drop other tables. It can also read the state of
+the server on the `/serverless/` routes, over gRPC too: file paths, but no rows.
+With `--require-auth` they need a login. `/tick`, `/serverless/reclaim` and
+`/serverless/warmup` always need one on a server with users, and so do the lists
+of users, tenants and access policies.
 
 ## What the administrator of a tenant can't do
 

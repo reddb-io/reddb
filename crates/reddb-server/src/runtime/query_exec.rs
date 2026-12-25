@@ -37,6 +37,7 @@ mod vector;
 // `pub(crate)` is needed for the two helpers because wire/listener.rs
 // reaches them via `crate::runtime::query_exec::X` (cross-module path,
 // not just super-path).
+pub(crate) use expression_residual::before_session_tests;
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
 #[cfg(test)]
 pub(crate) use helpers::evaluate_entity_filter;
@@ -45,13 +46,15 @@ pub(crate) use helpers::{
     evaluate_entity_filter_with_db, evaluate_vector_filter, extract_entity_id_from_filter,
     extract_select_column_names, extract_zone_predicates, hash_in_lookup_by_key,
     hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields, names_nested_field,
-    resolve_entity_document_path, resolve_entity_field, try_hash_eq_lookup,
+    resolve_entity_document_path, resolve_entity_field, stored_text, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
 pub(super) use join::execute_runtime_join_query;
 pub(crate) use json_writers::{decode_stored_tag_value, TIMESERIES_TAG_JSON_PREFIX};
 pub(super) use vector::{execute_runtime_vector_query, runtime_vector_matches};
+#[cfg(test)]
+pub(crate) use {aggregate::INDEXED_AGGREGATES, expression_residual::EXPRESSION_RESIDUAL_READS};
 
 // Private imports used by functions still in query_exec.rs.
 use aggregate::has_aggregate_projections;
@@ -270,7 +273,15 @@ fn execute_runtime_table_query_materialized_with_exists(
                 // entity-id path; the bare-`from_entity` materialiser
                 // only emits the lean envelope, so an explicitly named
                 // column would otherwise come back missing.
-                let explicit_cols = extract_select_column_names(&effective_projections);
+                // A new name or a path inside a value is not in the row itself.
+                let document_path =
+                    table::runtime_projections_use_document_path(&effective_projections, query);
+                // A path starts at its object, so it needs the whole row.
+                let explicit_cols = if document_path {
+                    Vec::new()
+                } else {
+                    extract_select_column_names(&effective_projections)
+                };
                 let whole_row = selects_whole_row(&effective_projections);
                 let mut records: Vec<UnifiedRecord> = if explicit_cols.is_empty() {
                     runtime_table_record_from_entity(entity)
@@ -284,9 +295,6 @@ fn execute_runtime_table_query_materialized_with_exists(
                     .into_iter()
                     .collect()
                 };
-                // A new name or a path inside a value is not in the row itself.
-                let document_path =
-                    table::runtime_projections_use_document_path(&effective_projections, query);
                 if document_path
                     || (explicit_cols.is_empty() && !whole_row)
                     || effective_projections.iter().any(|projection| {

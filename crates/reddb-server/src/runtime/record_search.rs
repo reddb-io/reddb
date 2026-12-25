@@ -52,9 +52,9 @@ impl StoredRows {
             self.store.as_ref(),
             entity,
         );
-        match self.documents.then(|| binary_body(&row)).flatten() {
-            Some(body) => std::borrow::Cow::Owned(with_body(row.into_owned(), body)),
-            None => row,
+        match self.documents.then(|| binary_body(&row)) {
+            Some(Ok(Some(body))) => std::borrow::Cow::Owned(with_body(row.into_owned(), body)),
+            _ => row,
         }
     }
 
@@ -67,19 +67,45 @@ impl StoredRows {
     }
 }
 
+/// A document whose body is kept as JSON text, with the fields that a condition
+/// can name. `None` for every other row: it can be tested as it is.
+pub(super) fn document_from_text(
+    db: &RedDB,
+    entity: &UnifiedEntity,
+) -> Result<Option<UnifiedEntity>, UnreadableBody> {
+    let row = entity.data.as_row();
+    let Some(Value::Json(bytes)) = row.and_then(|row| row.get_field("body")) else {
+        return Ok(None);
+    };
+    if crate::document_body::is_binary_container(bytes)
+        || !StoredRows::of(db, entity.kind.collection()).are_documents()
+    {
+        return Ok(None);
+    }
+    Ok(binary_body(entity)?.map(|body| with_body(entity.clone(), body)))
+}
+
+/// The body of a document is not JSON, so nobody knows its fields.
+pub(super) struct UnreadableBody;
+
 /// The body of a document kept as JSON text, in the form that every field
-/// lookup reads. `None` for a body that has it already or is no object.
-fn binary_body(entity: &UnifiedEntity) -> Option<Vec<u8>> {
-    let Some(Value::Json(bytes)) = entity.data.as_row()?.get_field("body") else {
-        return None;
+/// lookup reads. `None` for a body that has it already or is no object: a list
+/// or a plain value has no fields.
+fn binary_body(entity: &UnifiedEntity) -> Result<Option<Vec<u8>>, UnreadableBody> {
+    let row = entity.data.as_row();
+    let Some(Value::Json(bytes)) = row.and_then(|row| row.get_field("body")) else {
+        return Ok(None);
     };
     if crate::document_body::is_binary_container(bytes) {
-        return None;
+        return Ok(None);
     }
-    let body @ crate::json::Value::Object(_) = crate::json::from_slice(bytes).ok()? else {
-        return None;
-    };
-    crate::document_body::serialize_document_body(&body, true).ok()
+    let body: crate::json::Value = crate::json::from_slice(bytes).map_err(|_| UnreadableBody)?;
+    if !matches!(body, crate::json::Value::Object(_)) {
+        return Ok(None);
+    }
+    crate::document_body::serialize_document_body(&body, true)
+        .map(Some)
+        .map_err(|_| UnreadableBody)
 }
 
 fn with_body(mut entity: UnifiedEntity, body: Vec<u8>) -> UnifiedEntity {

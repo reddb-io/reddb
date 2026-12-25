@@ -72,6 +72,29 @@ impl RedDBRuntime {
         ))
     }
 
+    /// A ranking and an analytics source describe a collection as an index does
+    /// and need the rights of `CREATE INDEX`. Their parsers run before the
+    /// general one, so no other check sees these statements.
+    fn authorize_description(
+        &self,
+        name: &str,
+        collection: &str,
+        columns: Vec<String>,
+    ) -> RedDBResult<()> {
+        use reddb_rql::ast::{CreateIndexQuery, IndexMethod, QueryExpr};
+        self.authorize_statement(&QueryExpr::CreateIndex(CreateIndexQuery {
+            concurrently: false,
+            name: name.to_string(),
+            table: collection.to_string(),
+            columns,
+            // These parsers keep every name as it was written.
+            keyword_columns: Vec::new(),
+            method: IndexMethod::BTree,
+            unique: false,
+            if_not_exists: false,
+        }))
+    }
+
     /// `CREATE RANKING <name> ON <table> (<column> [ASC|DESC]) [TOP <k>]`
     /// — declare a Ranking capability over an ordinary table's score
     /// column (issue #918 / ADR 0035). Persists a WAL-backed catalog
@@ -83,6 +106,7 @@ impl RedDBRuntime {
         req: super::ranking_descriptor_catalog::CreateRankingRequest,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.authorize_description(&req.name, &req.table, vec![req.column.clone()])?;
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::create(store.as_ref(), &req)?;
         self.invalidate_result_cache();
@@ -101,7 +125,8 @@ impl RedDBRuntime {
     /// "prefer SELECT over admin verbs" rule).
     pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
-        let entries = super::ranking_descriptor_catalog::list(store.as_ref());
+        let mut entries = super::ranking_descriptor_catalog::list(store.as_ref());
+        self.retain_listable(&mut entries, |entry| Some(entry.table.as_str()));
         let columns = vec![
             "name".to_string(),
             "table".to_string(),
@@ -439,6 +464,12 @@ impl RedDBRuntime {
         query: super::analytics_source_catalog::CreateAnalyticsSourceProfile,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let columns = [&query.time_field, &query.event_field, &query.actor_field];
+        self.authorize_description(
+            &query.name,
+            &query.collection,
+            columns.into_iter().cloned().collect(),
+        )?;
         let store = self.inner.db.snapshot().store();
         let profile = super::analytics_source_catalog::create(
             store.as_ref(),

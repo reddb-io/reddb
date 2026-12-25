@@ -437,6 +437,12 @@ pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     out
 }
 
+/// Rows an `INSERT` has in its text. Those of a `SELECT` are not known before
+/// it has run.
+fn rows_written_out(insert: &reddb_rql::ast::InsertQuery) -> usize {
+    insert.values.len().max(insert.value_exprs.len())
+}
+
 impl RedDBRuntime {
     /// Execute a query under a typed scope override without embedding
     /// the tenant / user / role values into the SQL string. Use this
@@ -1545,8 +1551,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || self.execute_update(query, update)),
             QueryExpr::Update(ref update) => {
@@ -1619,9 +1627,13 @@ impl RedDBRuntime {
             ))),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query, cmd),
-            QueryExpr::CreateTree(ref tree) => self.execute_create_tree(query, tree),
-            QueryExpr::DropTree(ref tree) => self.execute_drop_tree(query, tree),
-            QueryExpr::TreeCommand(ref cmd) => self.execute_tree_command(query, cmd),
+            QueryExpr::CreateTree(ref tree) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_create_tree(query, tree)),
+            QueryExpr::DropTree(ref tree) => {
+                self.with_deferred_store_wal_if_transaction(|| self.execute_drop_tree(query, tree))
+            }
+            QueryExpr::TreeCommand(ref cmd) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
             // SET CONFIG key = value
             QueryExpr::SetConfig { ref key, ref value } => {
                 if key.starts_with("red.secret.") {
@@ -2388,7 +2400,9 @@ impl RedDBRuntime {
             QueryExpr::CreateSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                if store.get_config(&key).is_some() {
+                // `DROP SCHEMA` leaves an empty value.
+                let stored = store.try_get_config(&key)?;
+                if stored.is_some_and(|value| value != Value::Null) {
                     if q.if_not_exists {
                         return Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
@@ -2411,7 +2425,8 @@ impl RedDBRuntime {
             QueryExpr::DropSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                let existed = store.get_config(&key).is_some();
+                let stored = store.try_get_config(&key)?;
+                let existed = stored.is_some_and(|value| value != Value::Null);
                 if !existed && !q.if_exists {
                     return Err(RedDBError::Internal(format!(
                         "schema {} does not exist",
@@ -3402,7 +3417,11 @@ impl RedDBRuntime {
     /// `tq.table` matches a registered view name with the view's stored
     /// body. Recurses through joins so `SELECT ... FROM t JOIN myview ...`
     /// resolves correctly. Pure operation — no side effects.
+    ///
+    /// Every statement passes here before its rights are checked, so this is
+    /// also where a write gets the declared names of its keyword columns.
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
+        let expr = self.resolve_keyword_columns(expr);
         let views = self.inner.views.read();
         // Fast path: no views registered → return original expression.
         if views.is_empty() {
@@ -3459,6 +3478,19 @@ impl RedDBRuntime {
             return None;
         }
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
+    }
+
+    /// The SELECT of the view `name`, also of a materialized one, with the
+    /// views it reads replaced.
+    pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
+        let views = self.inner.views.read();
+        let Some(view) = views.get(name) else {
+            return Ok(None);
+        };
+        nesting::check_views(&view.query, &views).map_err(RedDBError::Query)?;
+        Ok(Some(
+            self.rewrite_view_refs_inner(&views, (*view.query).clone()),
+        ))
     }
 
     fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
@@ -3624,7 +3656,7 @@ impl RedDBRuntime {
 
     /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
     /// correlated subqueries, virtual columns or `red.*` tables.
-    fn runs_as_statement(&self, query: &QueryExpr) -> bool {
+    pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
         };
@@ -3935,6 +3967,7 @@ impl RedDBRuntime {
                 Ok(QueryExpr::Table(table))
             }
             QueryExpr::Join(mut join) => {
+                super::where_subquery::name_join_sides(&mut join);
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
                 self.resolve_join_subqueries(&mut join, frame)?;
@@ -4436,10 +4469,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || {
-                    self.execute_insert(query_str, insert)
-                }),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query_str, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)
@@ -5144,6 +5177,14 @@ fn starts_with_dml_keyword(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("DELETE")
 }
 
+/// An estimate of a plan, or NULL when it was left out for the caller.
+fn estimate_value(estimate: f64) -> Value {
+    if estimate.is_nan() {
+        return Value::Null;
+    }
+    Value::Float(estimate)
+}
+
 fn walk_plan_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     depth: usize,
@@ -5159,11 +5200,11 @@ fn walk_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(Arc::from("depth"), Value::Integer(depth as i64));
     if vector_details {
@@ -5200,11 +5241,11 @@ fn walk_analyze_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(
         Arc::from("actual_rows"),

@@ -478,6 +478,12 @@ fn collections_verify_chain(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     if !admin_token_ok(req.headers) {
         return Some(json_error(401, "verify-chain requires admin token"));
     }
+    // Without that token, a caller needs the right to read the ledger.
+    if read_admin_token().is_none() {
+        if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
+            return Some(deny);
+        }
+    }
     Some(handle_verify_chain(&server.runtime, collection))
 }
 
@@ -488,6 +494,14 @@ fn collections_clear_integrity_flag(
     let collection = req.matched.params.get("collection")?;
     if !admin_token_ok(req.headers) {
         return Some(json_error(401, "clear-integrity-flag requires admin token"));
+    }
+    if read_admin_token().is_none() {
+        if let Err(error) = server
+            .runtime
+            .check_server_administrator("clear the integrity flag of a ledger")
+        {
+            return Some(json_error(403, error.to_string()));
+        }
     }
     Some(handle_clear_integrity_flag(&server.runtime, collection))
 }
