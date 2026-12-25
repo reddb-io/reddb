@@ -1459,8 +1459,9 @@ def main():
     options = parser.parse_args()
     options.binary = str(pathlib.Path(options.binary).resolve())
     if options.case.startswith("big"):
-        global CLIENTS, WORKERS, BIG
+        global CLIENTS, WORKERS, BIG, SPAN
         CLIENTS, WORKERS, BIG = 8, 4, options.rows
+        SPAN = max(SPAN, BIG // CLIENTS * 4)    # the rows of two clients never share an id
     problems = Main(options).run()
     if options.must_find:
         found = any(p["kind"] in ("confirmed row lost", "rows differ", "counter", "stopped") for p in problems)
