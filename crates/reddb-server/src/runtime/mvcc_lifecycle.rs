@@ -248,6 +248,59 @@ impl Drop for EventPushes<'_> {
 
 struct DeferredUpdates;
 
+thread_local! {
+    /// The number of the autocommit UPDATE that stores its rows on this thread.
+    static STORING_UPDATE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+struct StoringUpdate(Option<u64>);
+
+impl StoringUpdate {
+    fn begin(applied: &[crate::application::entity::AppliedEntityMutation]) -> Self {
+        let update = applied
+            .iter()
+            .find_map(|item| item.autocommit_update.as_ref());
+        Self(STORING_UPDATE.with(|slot| slot.replace(update.map(|update| update.xid))))
+    }
+}
+
+impl Drop for StoringUpdate {
+    fn drop(&mut self) {
+        STORING_UPDATE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// How much this thread had collected when an UPDATE began to store its rows.
+struct CollectedBefore {
+    updates: usize,
+    actions: usize,
+    records: usize,
+}
+
+impl CollectedBefore {
+    fn now() -> Self {
+        Self {
+            updates: DEFERRED_UPDATES.with(|slot| slot.borrow().as_ref().map_or(0, Vec::len)),
+            actions: UnifiedStore::deferred_store_wal_len(),
+            records: DML_CAPTURE_RECORDS.with(|slot| slot.borrow().len()),
+        }
+    }
+
+    /// Undoes the rows stored since then, and forgets what they would log. The
+    /// caller does not hold the publication lock: undo takes the topology first.
+    fn take_back(self) {
+        let stored = DEFERRED_UPDATES.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.as_mut().map(|all| all.split_off(self.updates))
+        });
+        for update in stored.into_iter().flatten().rev() {
+            drop(update);
+        }
+        UnifiedStore::truncate_deferred_store_wal(self.actions);
+        DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().truncate(self.records));
+    }
+}
+
 /// What a commit needs of a resident version of a row it wrote.
 struct RowVersion {
     id: crate::storage::unified::entity::EntityId,
@@ -1067,6 +1120,65 @@ impl RedDBRuntime {
             CheckpointBoundary::Growth
         };
         self.with_deferred_store_wal(true, boundary, None, last_lsn, f)
+    }
+
+    /// Runs `store_blocks`, which stores the rows of one UPDATE block by block,
+    /// as one commit: others, and a start after a crash, find all of its
+    /// changes or none (B-1102). `stored` counts the rows of finished blocks.
+    ///
+    /// A failure undoes every row. Items that keep no versions change in place
+    /// and can't be undone: their blocks are logged one by one.
+    pub(crate) fn store_update_as_one(
+        &self,
+        applied: &[crate::application::entity::AppliedEntityMutation],
+        stored: &std::cell::Cell<usize>,
+        last_lsn: &mut u64,
+        store_blocks: impl FnOnce() -> RedDBResult<()>,
+    ) -> RedDBResult<()> {
+        let in_transaction = self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id());
+        let versioned = applied.iter().all(|item| item.autocommit_update.is_some());
+        if applied.len() < 2 || in_transaction || !versioned {
+            return store_blocks();
+        }
+        let store = self.inner.db.snapshot().store();
+        let finished = std::cell::Cell::new(false);
+        let all_blocks = || {
+            let before = CollectedBefore::now();
+            // Until the rows are logged. A checkpoint between two blocks would
+            // meet rows that no log entry covers yet.
+            let publication = (applied.len() > super::impl_dml::UPDATE_APPLY_CHUNK_SIZE)
+                .then(|| store.vault_publication_lock.lock());
+            let own_number = StoringUpdate::begin(applied);
+            let result = store_blocks();
+            drop(own_number);
+            match result {
+                Ok(()) => {
+                    finished.set(true);
+                    Ok(publication)
+                }
+                Err(error) => {
+                    drop(publication);
+                    before.take_back();
+                    stored.set(0);
+                    Err(error)
+                }
+            }
+        };
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            // The statement around it logs everything at its end.
+            return all_blocks().map(drop);
+        }
+        let result = self
+            .with_deferred_store_wal_for_dml_chunk(last_lsn, all_blocks)
+            .map(drop);
+        if result.is_err() && finished.get() {
+            // The log refused them, and that undid them.
+            stored.set(0);
+        }
+        result
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -2283,6 +2395,7 @@ impl RedDBRuntime {
         if let Some(xid) = self.graph_insert_xid() {
             xids.insert(xid);
         }
+        xids.extend(STORING_UPDATE.with(std::cell::Cell::get));
         xids
     }
 

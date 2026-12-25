@@ -5209,6 +5209,22 @@ impl UnifiedStore {
         f()
     }
 
+    /// The number of log entries this thread has collected so far.
+    pub(crate) fn deferred_store_wal_len() -> usize {
+        DEFERRED_STORE_WAL_ACTIONS
+            .with(|cell| cell.borrow().as_ref().map_or(0, |all| all.actions.len()))
+    }
+
+    /// Forgets the collected log entries from this one on. Their changes are
+    /// undone in memory.
+    pub(crate) fn truncate_deferred_store_wal(len: usize) {
+        DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
+            if let Some(all) = cell.borrow_mut().as_mut() {
+                all.actions.truncate(len);
+            }
+        });
+    }
+
     pub(crate) fn begin_deferred_store_wal_capture() {
         begin_deferred_store_wal_capture();
     }

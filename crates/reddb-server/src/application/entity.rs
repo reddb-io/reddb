@@ -40,6 +40,28 @@ impl AutocommitUpdate {
     }
 }
 
+/// The number of one autocommit UPDATE. All its rows share it, so that others
+/// see every one of its changes or none (B-1102). It begins with the first row.
+#[derive(Default)]
+pub(crate) struct StatementUpdate(std::cell::OnceCell<Arc<AutocommitUpdate>>);
+
+impl StatementUpdate {
+    /// The number for a change that replaces the row version `closes`.
+    pub(crate) fn number_for(
+        &self,
+        manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+        collection: &str,
+        closes: Option<crate::storage::transaction::snapshot::ClosedVersion>,
+    ) -> Arc<AutocommitUpdate> {
+        if let Some(update) = self.0.get() {
+            update.manager.will_close(update.xid, collection, closes);
+            return Arc::clone(update);
+        }
+        let first = || AutocommitUpdate::new(manager, collection, closes);
+        Arc::clone(self.0.get_or_init(first))
+    }
+}
+
 impl std::fmt::Debug for AutocommitUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AutocommitUpdate")

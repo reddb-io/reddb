@@ -801,12 +801,14 @@ impl RedDBRuntime {
         // completed before a later item fails.
         if let Some(records) = records {
             self.persist_updates_with_records(applied, update_cdc_item_kind, records)?;
+        } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
+            // The statement logs all its rows at its end, also a last block of
+            // one row.
+            self.persist_applied_entity_mutations(applied)?;
         } else if let [item] = applied {
             if !self.try_publish_grouped_update(item)? {
                 self.persist_applied_entity_mutations(applied)?;
             }
-        } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
-            self.persist_applied_entity_mutations(applied)?;
         } else {
             self.with_deferred_store_wal_for_dml_chunk(&mut 0, || {
                 self.persist_applied_entity_mutations(applied)
