@@ -166,6 +166,56 @@ fn inserts_beside_a_new_unique_index_keep_its_rule() {
     assert!(broken.is_empty(), "values twice under a rule: {broken:?}");
 }
 
+/// An `INSERT` that locks only its key has found the key free. The new rule for
+/// the other column comes before it stores its row.
+#[test]
+fn an_insert_with_only_its_key_locked_sees_a_new_unique_index() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = open(&directory);
+    for sql in [
+        "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code INTEGER)",
+        "INSERT INTO keyed (id, code) VALUES (1, 7)",
+    ] {
+        on(&runtime, 1, sql).expect(sql);
+    }
+    let (ready, is_ready) = mpsc::channel();
+    let server = Arc::clone(&runtime);
+    super::KEY_IS_FREE.set(Some(Box::new(move || {
+        let index = std::thread::spawn(move || {
+            on(&server, 2, "CREATE UNIQUE INDEX keyed_code ON keyed (code)")
+        });
+        // It has to wait for the topology only, and nobody holds that now.
+        let until = std::time::Instant::now() + LONG;
+        while !index.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = ready.send(index.is_finished());
+    })));
+    let insert = "INSERT INTO keyed (id, code) VALUES ($1, $2)";
+    let same_code = |id| [Value::Integer(id), Value::Integer(7)];
+    let second = runtime.execute_query_with_params(insert, &same_code(2));
+    let ready = is_ready.try_recv();
+    assert_eq!(
+        ready,
+        Ok(true),
+        "the INSERT did not stop, or the index waited"
+    );
+    assert!(has_index(&runtime, "keyed", "keyed_code"));
+    let third = runtime.execute_query_with_params(insert, &same_code(3));
+    let sevens = number(&runtime, "SELECT COUNT(*) AS n FROM keyed WHERE code = 7");
+    println!(
+        "2 of 3 INSERTs refused: {}, {}; rows {sevens}",
+        second.is_err(),
+        third.is_err()
+    );
+    assert_eq!(sevens, 1, "a value twice under a rule");
+    assert!(second.is_err() && third.is_err());
+    let other = [Value::Integer(4), Value::Integer(8)];
+    runtime
+        .execute_query_with_params(insert, &other)
+        .expect("another value");
+}
+
 /// B-1043. A row that somebody else stored after `BEGIN` is not there for a
 /// `SELECT` of the transaction, so its `UPDATE` and `DELETE` leave it alone.
 /// Under `READ COMMITTED` each statement sees it.
