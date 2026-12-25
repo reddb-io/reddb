@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [validate/write-cost]
+    branches: [validate/b888-cost]
 permissions:
   contents: read
 env:
@@ -10,13 +10,14 @@ env:
   PYTHONIOENCODING: utf8
 jobs:
   cost:
-    name: CPU of one write
+    name: CPU of one write, before and after
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -29,24 +30,23 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           rustup show active-toolchain || rustup toolchain install
-          mkdir "$RUNNER_TEMP/w"; cp .github/write.py "$RUNNER_TEMP/w/"
+          mkdir "$RUNNER_TEMP/w"; cp .github/pairs.py "$RUNNER_TEMP/w/"
           rustc --edition 2021 -O -o "$RUNNER_TEMP/w/writes" .github/writes.rs
-          cargo build --locked --profile release-pgo -p reddb-io --bin red
-          cp target/release-pgo/red "$RUNNER_TEMP/w/"; sha256sum "$RUNNER_TEMP/w/red"
-      - name: perf
-        run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq llvm linux-tools-common linux-tools-azure "linux-tools-$(uname -r)" || true
-          perf version; command -v llvm-symbolizer
+          for x in old=1da61d3c509e094aab7d5c8aef9db2bc459abe59 new=6e45b6114d0ce21f82b416b4f485908845d86d8c; do
+            git checkout -qf --detach ${x#*=}
+            cargo build --locked --profile release-pgo -p reddb-io --bin red
+            cp target/release-pgo/red "$RUNNER_TEMP/w/red-${x%%=*}"; echo "$x" | tee -a "$RUNNER_TEMP/w/source.txt"
+          done
+          sha256sum "$RUNNER_TEMP"/w/red-*
       - run: |
           cd "$RUNNER_TEMP/w"; { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; df -T . | tail -1; } | tee machine.txt
           set -o pipefail
-          python3 -u write.py ./red ./writes 2 2>&1 | tee result.txt
+          python3 -u pairs.py ./writes 6 old=./red-old new=./red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: write-cost
+          name: b888-cost
           path: |
             ${{ runner.temp }}/w/*.txt
-            ${{ runner.temp }}/w/*.txt.gz
           retention-days: 30
