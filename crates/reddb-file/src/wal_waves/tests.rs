@@ -54,9 +54,14 @@ fn read(log: &[u8]) -> (Vec<u64>, Option<io::ErrorKind>) {
 fn read_from(log: &[u8], restart: usize) -> (Vec<u64>, Option<io::ErrorKind>) {
     let mut image = log.to_vec();
     image.resize(log.len().next_multiple_of(BLOCK_SIZE) + 2 * BLOCK_SIZE, 0);
+    read_file(&image, restart)
+}
+
+/// As [`read_from`], for a file that ends where `image` does.
+fn read_file(image: &[u8], restart: usize) -> (Vec<u64>, Option<io::ErrorKind>) {
     let frames = || {
         let header = decode_wal_file_header(&image[..8].try_into().unwrap()).expect("header");
-        let mut file = Cursor::new(&image);
+        let mut file = Cursor::new(image);
         file.set_position(8);
         WalFrames::new(file, header, 1)
     };
@@ -148,6 +153,47 @@ fn the_last_wave_is_dropped_wherever_its_write_stopped() {
             assert_eq!(found, [1, 2, 3, 4], "{offset}, {stop}");
             assert_eq!(ends.is_none(), stop == end, "{offset}, {stop}");
             assert_ne!(ends, Some(InvalidData), "{offset}, {stop}");
+        }
+    }
+}
+
+/// The same without zeros behind the log: the end of the file is the proof,
+/// also when only a part of the last checksum is missing.
+#[test]
+fn the_last_wave_is_dropped_wherever_the_file_ends() {
+    for offset in [8, 100, 490, 505] {
+        let mut log = Log::new();
+        log.wave_up_to(1, offset);
+        let wave = log.wave(&three_commits());
+        for restart in [0, 1] {
+            assert_eq!(read_file(&log.0, restart), (vec![1, 2, 3, 4], None));
+            for stop in wave.clone() {
+                let (found, end) = read_file(&log.0[..stop], restart);
+                let context = format!("offset {offset}, stop {stop}, {found:?}, {end:?}");
+                assert!([1, 2, 3].starts_with(&found), "{context}");
+                assert!(!found.is_empty(), "{context}");
+                assert_ne!(end, Some(InvalidData), "{context}");
+            }
+        }
+    }
+}
+
+/// The missing end of a later write says nothing about the one before it.
+#[test]
+fn a_damaged_wave_is_not_dropped_because_the_next_one_was_cut_off() {
+    for offset in [8, 100, 490, 505] {
+        let mut log = Log::new();
+        log.wave_up_to(1, offset);
+        let damaged = log.wave(&[commit(2, 90)]);
+        let last = log.wave(&[commit(3, 40)]);
+        for at in damaged {
+            let mut image = log.0.clone();
+            image[at] ^= 0x80;
+            for stop in last.start..=last.end {
+                let (found, end) = read_file(&image[..stop], 0);
+                assert_eq!(found, [1], "offset {offset}, byte {at}, stop {stop}");
+                assert_eq!(end, Some(InvalidData), "{offset}, byte {at}, stop {stop}");
+            }
         }
     }
 }
