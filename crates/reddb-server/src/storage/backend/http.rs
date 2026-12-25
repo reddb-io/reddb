@@ -25,13 +25,12 @@
 //! universally available on every Linux/macOS/BSD distro.
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete, ConditionalPut,
-    RemoteBackend,
+    curl, AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete,
+    ConditionalPut, RemoteBackend,
 };
 
 /// Configuration for the generic HTTP backend.
@@ -101,38 +100,48 @@ impl HttpBackend {
         )
     }
 
+    /// The object of a request, for an error text. The address itself can
+    /// hold a password, and an error text goes to the server log.
+    fn place(&self, key: &str) -> String {
+        let server = crate::utils::server_of_address(&self.config.base_url);
+        format!("'{}{key}' on {server}", self.config.prefix)
+    }
+
+    /// What `curl` or the server answered, without the address.
+    fn answer(&self, text: &[u8]) -> String {
+        String::from_utf8_lossy(text).replace(&self.config.base_url, "the address")
+    }
+
     /// Run `curl` with the configured auth header and return its
     /// process output. The caller decides what to do with non-zero
     /// exit codes — for `download` a 404 is success-with-false, for
     /// `upload` any non-2xx is an error.
-    fn curl(&self, args: &[&str]) -> Result<std::process::Output, BackendError> {
-        let args = args.iter().map(|arg| (*arg).to_string()).collect();
-        self.curl_owned(args, &[])
+    fn curl(&self, args: &[&str], url: &str) -> Result<std::process::Output, BackendError> {
+        self.curl_with_headers(args, url, &[])
     }
 
-    fn curl_owned(
+    fn curl_with_headers(
         &self,
-        args: Vec<String>,
+        args: &[&str],
+        url: &str,
         extra_headers: &[(&str, &str)],
     ) -> Result<std::process::Output, BackendError> {
-        let mut cmd = Command::new("curl");
-        cmd.arg("-sS"); // silent + show errors
-        cmd.arg("-w").arg("HTTPSTATUS:%{http_code}");
-        if let Some(limit) = self.request_limit {
-            cmd.arg("--max-time")
-                .arg(format!("{:.3}", limit.as_secs_f64()));
+        let limit = self
+            .request_limit
+            .map(|limit| format!("{:.3}", limit.as_secs_f64()));
+        // Silent, but with errors.
+        let mut all = vec!["-sS", "-w", "HTTPSTATUS:%{http_code}"];
+        if let Some(limit) = &limit {
+            all.extend(["--max-time", limit.as_str()]);
         }
-        for a in args {
-            cmd.arg(a);
-        }
-        if let Some(ref auth) = self.config.auth_header {
-            cmd.arg("-H").arg(format!("Authorization: {}", auth));
-        }
-        for (name, value) in extra_headers {
-            cmd.arg("-H").arg(format!("{name}: {value}"));
-        }
-        cmd.output()
-            .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))
+        all.extend(args);
+        let auth = self.config.auth_header.as_deref();
+        let auth = auth.map(|value| ("Authorization", value));
+        let headers: Vec<_> = auth
+            .into_iter()
+            .chain(extra_headers.iter().copied())
+            .collect();
+        curl::run(&all, url, &headers, None)
     }
 
     /// Parse the trailing `HTTPSTATUS:NNN` token curl emits and
@@ -183,17 +192,18 @@ impl RemoteBackend for HttpBackend {
 
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let url = self.url_for(remote_key);
+        let place = self.place(remote_key);
         // Stream body to a temp file via -o; we still want HTTPSTATUS
         // in stdout for the success/404 distinction.
         let local_path_str = local_path.to_string_lossy().to_string();
-        let output = self.curl(&["-o", &local_path_str, "-X", "GET", &url])?;
+        let output = self.curl(&["-o", &local_path_str, "-X", "GET"], &url)?;
         if !output.status.success() {
             // curl exits non-zero on transport errors (DNS, connection
             // reset). Treat that as a hard failure regardless of HTTP
             // code, since stdout may be empty.
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = self.answer(&output.stderr);
             return Err(BackendError::Transport(format!(
-                "http GET {url}: curl failed: {stderr}"
+                "http GET {place}: curl failed: {stderr}"
             )));
         }
         let (code, _body) = Self::split_status(&output.stdout);
@@ -206,32 +216,28 @@ impl RemoteBackend for HttpBackend {
                 Ok(false)
             }
             _ => Err(BackendError::Transport(format!(
-                "http GET {url} returned status {code}"
+                "http GET {place} returned status {code}"
             ))),
         }
     }
 
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let url = self.url_for(remote_key);
+        let place = self.place(remote_key);
         let local_path_str = local_path.to_string_lossy().to_string();
-        let output = self.curl(&[
-            "-X",
-            "PUT",
-            "--data-binary",
-            &format!("@{}", local_path_str),
-            &url,
-        ])?;
+        let body = format!("@{local_path_str}");
+        let output = self.curl(&["-X", "PUT", "--data-binary", &body], &url)?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http PUT {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http PUT {place}: curl failed: {}",
+                self.answer(&output.stderr)
             )));
         }
         let (code, body) = Self::split_status(&output.stdout);
         if !(200..=299).contains(&code) {
             return Err(BackendError::Transport(format!(
-                "http PUT {url} returned status {code}: {}",
-                String::from_utf8_lossy(&body)
+                "http PUT {place} returned status {code}: {}",
+                self.answer(&body)
             )));
         }
         Ok(())
@@ -239,11 +245,12 @@ impl RemoteBackend for HttpBackend {
 
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         let url = self.url_for(remote_key);
-        let output = self.curl(&["-I", "-X", "HEAD", &url])?;
+        let place = self.place(remote_key);
+        let output = self.curl(&["-I", "-X", "HEAD"], &url)?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http HEAD {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http HEAD {place}: curl failed: {}",
+                self.answer(&output.stderr)
             )));
         }
         let (code, _) = Self::split_status(&output.stdout);
@@ -251,25 +258,26 @@ impl RemoteBackend for HttpBackend {
             200..=299 => Ok(true),
             404 => Ok(false),
             other => Err(BackendError::Transport(format!(
-                "http HEAD {url} returned status {other}"
+                "http HEAD {place} returned status {other}"
             ))),
         }
     }
 
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let url = self.url_for(remote_key);
-        let output = self.curl(&["-X", "DELETE", &url])?;
+        let place = self.place(remote_key);
+        let output = self.curl(&["-X", "DELETE"], &url)?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http DELETE {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http DELETE {place}: curl failed: {}",
+                self.answer(&output.stderr)
             )));
         }
         let (code, _) = Self::split_status(&output.stdout);
         match code {
             200..=299 | 404 => Ok(()),
             other => Err(BackendError::Transport(format!(
-                "http DELETE {url} returned status {other}"
+                "http DELETE {place} returned status {other}"
             ))),
         }
     }
@@ -286,7 +294,7 @@ impl RemoteBackend for HttpBackend {
             self.config.prefix.trim_end_matches('/'),
             urlencode_simple(prefix)
         );
-        let output = self.curl(&["-X", "GET", &url])?;
+        let output = self.curl(&["-X", "GET"], &url)?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -375,19 +383,13 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
         remote_key: &str,
     ) -> Result<Option<BackendObjectVersion>, BackendError> {
         let url = self.inner.url_for(remote_key);
-        let output = self.inner.curl(&[
-            "-D",
-            "-",
-            "-o",
-            HttpBackend::null_device(),
-            "-X",
-            "HEAD",
-            &url,
-        ])?;
+        let place = self.inner.place(remote_key);
+        let args = ["-D", "-", "-o", HttpBackend::null_device(), "-X", "HEAD"];
+        let output = self.inner.curl(&args, &url)?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http HEAD {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http HEAD {place}: curl failed: {}",
+                self.inner.answer(&output.stderr)
             )));
         }
         let (code, body) = HttpBackend::split_status(&output.stdout);
@@ -395,13 +397,13 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
             200..=299 => HttpBackend::header_value(&body, "etag")
                 .map(BackendObjectVersion::new)
                 .map(Some)
-                .ok_or_else(|| BackendError::Internal(format!("http HEAD {url} missing ETag"))),
+                .ok_or_else(|| BackendError::Internal(format!("http HEAD {place} missing ETag"))),
             404 => Ok(None),
             401 | 403 => Err(BackendError::Auth(format!(
-                "http HEAD {url} returned status {code}"
+                "http HEAD {place} returned status {code}"
             ))),
             other => Err(BackendError::Transport(format!(
-                "http HEAD {url} returned status {other}"
+                "http HEAD {place} returned status {other}"
             ))),
         }
     }
@@ -413,25 +415,22 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
         condition: ConditionalPut,
     ) -> Result<BackendObjectVersion, BackendError> {
         let url = self.inner.url_for(remote_key);
+        let place = self.inner.place(remote_key);
         let local_path_str = local_path.to_string_lossy().to_string();
         let condition_header = match &condition {
             ConditionalPut::IfAbsent => ("If-None-Match", "*"),
             ConditionalPut::IfVersion(version) => ("If-Match", version.token.as_str()),
         };
-        let output = self.inner.curl_owned(
-            vec![
-                "-X".into(),
-                "PUT".into(),
-                "--data-binary".into(),
-                format!("@{}", local_path_str),
-                url.clone(),
-            ],
+        let body = format!("@{local_path_str}");
+        let output = self.inner.curl_with_headers(
+            &["-X", "PUT", "--data-binary", &body],
+            &url,
             &[condition_header],
         )?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http conditional PUT {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http conditional PUT {place}: curl failed: {}",
+                self.inner.answer(&output.stderr)
             )));
         }
         let (code, body) = HttpBackend::split_status(&output.stdout);
@@ -440,15 +439,15 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
                 BackendError::Internal(format!("http object '{}' missing after upload", remote_key))
             }),
             404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
-                "http conditional PUT {url} returned status {code}: {}",
-                String::from_utf8_lossy(&body)
+                "http conditional PUT {place} returned status {code}: {}",
+                self.inner.answer(&body)
             ))),
             401 | 403 => Err(BackendError::Auth(format!(
-                "http conditional PUT {url} returned status {code}"
+                "http conditional PUT {place} returned status {code}"
             ))),
             other => Err(BackendError::Transport(format!(
-                "http conditional PUT {url} returned status {other}: {}",
-                String::from_utf8_lossy(&body)
+                "http conditional PUT {place} returned status {other}: {}",
+                self.inner.answer(&body)
             ))),
         }
     }
@@ -459,28 +458,30 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
         condition: ConditionalDelete,
     ) -> Result<(), BackendError> {
         let url = self.inner.url_for(remote_key);
+        let place = self.inner.place(remote_key);
         let ConditionalDelete::IfVersion(version) = condition;
-        let output = self.inner.curl_owned(
-            vec!["-X".into(), "DELETE".into(), url.clone()],
+        let output = self.inner.curl_with_headers(
+            &["-X", "DELETE"],
+            &url,
             &[("If-Match", version.token.as_str())],
         )?;
         if !output.status.success() {
             return Err(BackendError::Transport(format!(
-                "http conditional DELETE {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "http conditional DELETE {place}: curl failed: {}",
+                self.inner.answer(&output.stderr)
             )));
         }
         let (code, _) = HttpBackend::split_status(&output.stdout);
         match code {
             200..=299 => Ok(()),
             404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
-                "http conditional DELETE {url} returned status {code}"
+                "http conditional DELETE {place} returned status {code}"
             ))),
             401 | 403 => Err(BackendError::Auth(format!(
-                "http conditional DELETE {url} returned status {code}"
+                "http conditional DELETE {place} returned status {code}"
             ))),
             other => Err(BackendError::Transport(format!(
-                "http conditional DELETE {url} returned status {other}"
+                "http conditional DELETE {place} returned status {other}"
             ))),
         }
     }
@@ -541,6 +542,47 @@ mod tests {
     fn url_for_with_no_prefix() {
         let backend = HttpBackend::new(HttpBackendConfig::new("https://store.example"));
         assert_eq!(backend.url_for("a/b"), "https://store.example/a/b");
+    }
+
+    #[test]
+    fn error_texts_name_the_key_and_the_server_only() {
+        let base = "https://user:made-up@store.example:8443/files?signature=made-up";
+        let backend = HttpBackend::new(HttpBackendConfig::new(base).with_prefix("prod"));
+        let texts = [
+            backend.place("a/b"),
+            backend.answer(format!("no answer from {base}").as_bytes()),
+        ];
+        assert_eq!(texts[0], "'prod/a/b' on store.example:8443");
+        assert_eq!(texts[1], "no answer from the address");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_argument_of_curl_holds_a_secret() {
+        let mut config = HttpBackendConfig::new("https://user:made-up@store.example")
+            .with_auth_header("Bearer made-up")
+            .with_conditional_writes(true);
+        let atomic = AtomicHttpBackend::try_new(config.clone()).expect("backend");
+        let delete = || {
+            let version = BackendObjectVersion::new("\"v1\"");
+            atomic.delete_conditional("a/b", ConditionalDelete::IfVersion(version))
+        };
+        let (result, seen) = curl::tests::with_stand_in("HTTPSTATUS:204", delete);
+        result.expect("deleted");
+        assert!(!seen.args.contains("made-up"), "{}", seen.args);
+        assert!(seen.args.contains("-X\nDELETE\n"), "{}", seen.args);
+        assert_eq!(
+            seen.input,
+            r#"url = "https://user:made-up@store.example/a/b"
+header = "Authorization: Bearer made-up"
+header = "If-Match: \"v1\""
+"#
+        );
+
+        config.auth_header = Some("made-up\n".to_string());
+        let backend = HttpBackend::new(config);
+        let refused = backend.exists("a/b").expect_err("line break").to_string();
+        assert!(!refused.contains("made-up"), "{refused}");
     }
 
     #[test]

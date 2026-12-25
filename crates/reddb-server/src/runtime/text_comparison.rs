@@ -222,6 +222,13 @@ pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> 
     )
 }
 
+/// The same for the condition of a write after its subqueries ran. A row that
+/// meets such a value fails, and that would tell of rows that a policy hides.
+pub(super) fn refuse_filled(db: &RedDB, table: &str, condition: &Expr) -> Option<RedDBError> {
+    let columns = ColumnTypes::new(db, table, table);
+    unreadable(&columns, Some(condition), None, Refuse::Order)
+}
+
 /// The same for the condition of a row policy, also inside `NOT (...)`. A new
 /// policy follows the rules of a write.
 pub(super) fn refuse_policy(

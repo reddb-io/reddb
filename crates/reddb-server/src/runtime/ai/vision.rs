@@ -312,6 +312,7 @@ fn read_local_image(path: &str) -> RedDBResult<Vec<u8>> {
 }
 
 fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
+    let server = crate::utils::server_of_address(url);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_send_request(Some(Duration::from_secs(30)))
@@ -321,15 +322,15 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .build()
         .into();
 
-    let mut resp = agent
-        .get(url)
-        .call()
-        .map_err(|err| RedDBError::Internal(format!("HTTP GET image '{url}': {err}")))?;
+    let mut resp = agent.get(url).call().map_err(|err| {
+        let err = err.to_string().replace(url, "the address");
+        RedDBError::Internal(format!("HTTP GET image from '{server}': {err}"))
+    })?;
 
     let status = resp.status().as_u16();
     if status != 200 {
         return Err(RedDBError::Internal(format!(
-            "HTTP GET image '{url}': status {status}"
+            "HTTP GET image from '{server}': status {status}"
         )));
     }
 
@@ -339,10 +340,10 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .with_config()
         .limit(limit + 1)
         .read_to_vec()
-        .map_err(|err| RedDBError::Internal(format!("read image body from '{url}': {err}")))?;
+        .map_err(|err| RedDBError::Internal(format!("read image body from '{server}': {err}")))?;
     if bytes.len() as u64 > limit {
         return Err(RedDBError::Query(format!(
-            "image at '{url}' exceeds the {limit}-byte vision limit"
+            "image from '{server}' exceeds the {limit}-byte vision limit"
         )));
     }
     Ok(bytes)

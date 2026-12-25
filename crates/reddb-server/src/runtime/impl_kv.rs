@@ -935,22 +935,23 @@ impl<'a> KvAtomicOps<'a> {
         self.ensure_kv_collection(collection)?;
         self.check_key_write(model, collection, key, true)?;
         let existing = self.runtime.get_kv(collection, key)?;
+        // These texts go to the server log, so they never name the value.
+        let overflow = || RedDBError::Internal(format!("INCR overflow in '{collection}'"));
         let current: i64 = match existing.as_ref() {
             None => 0,
             Some((reddb_types::Value::Integer(n), _)) => *n,
-            Some((reddb_types::Value::Float(f), _)) => reddb_types::types::f64_to_i64(*f)
-                .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {f} + {by}")))?,
+            Some((reddb_types::Value::Float(f), _)) => {
+                reddb_types::types::f64_to_i64(*f).ok_or_else(overflow)?
+            }
             Some((other, _)) => {
                 return Err(RedDBError::Internal(format!(
-                    "INCR on non-integer value: {:?}",
-                    other
+                    "INCR on non-integer value of type {}",
+                    other.data_type()
                 )));
             }
         };
 
-        let next = current
-            .checked_add(by)
-            .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {current} + {by}")))?;
+        let next = current.checked_add(by).ok_or_else(overflow)?;
 
         // `KV INCR key [BY n] [EXPIRE dur]` has no TAGS clause, and EXPIRE is
         // optional, so the command cannot restate either. Non-versioned KV
@@ -5929,6 +5930,30 @@ mod tests {
             .incr(CollectionModel::KV, "kv_default", "name", 1, None)
             .unwrap_err();
         assert!(err.to_string().contains("non-integer"));
+        assert!(!err.to_string().contains("alice"), "{err}");
+
+        // The server log gets these texts, so they do not name the value.
+        let large = i64::MAX - 5;
+        for value in [
+            reddb_types::Value::Integer(large),
+            reddb_types::Value::Float(4e300),
+        ] {
+            ops.set(
+                CollectionModel::KV,
+                "kv_default",
+                "large",
+                value,
+                None,
+                false,
+            )
+            .unwrap();
+            let err = ops
+                .incr(CollectionModel::KV, "kv_default", "large", 10, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("INCR overflow in 'kv_default'"), "{err}");
+            assert!(!err.contains(&large.to_string()) && !err.contains("4000"));
+        }
     }
 
     // --- CAS tests ---

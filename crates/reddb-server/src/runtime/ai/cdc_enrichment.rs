@@ -677,7 +677,9 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let want_detections = vision_wants_detections(policy);
+        // A new field in a sealed row of a ledger would break its chain.
+        let want_detections = vision_wants_detections(policy)
+            && !crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?;
         let want_embedding = vision_wants_embedding(policy);
         if !want_detections && !want_embedding {
             return Ok(());
@@ -696,7 +698,7 @@ impl RedDBRuntime {
             // damage vector for this update covers only the derived field,
             // never `image_field`, so it cannot re-trigger vision.
             let detections_json = detections_to_json(&result.detections);
-            self.patch_entity(PatchEntityInput {
+            self.patch_derived_fields(PatchEntityInput {
                 collection: collection.to_string(),
                 id: entity.id,
                 payload: vision_detections_payload(detections_json),

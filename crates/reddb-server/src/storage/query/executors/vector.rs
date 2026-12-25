@@ -356,12 +356,12 @@ impl InMemoryVectorExecutor {
             // Apply metadata filter
             if let Some(ref filter) = query.filter {
                 let key = (query.collection.clone(), vector_id);
-                if let Some(meta) = self.metadata.get(&key) {
-                    if !evaluate_filter(filter, meta) {
-                        continue;
-                    }
-                } else {
-                    continue; // No metadata, filter fails
+                let matches = match self.metadata.get(&key) {
+                    Some(meta) => evaluate_filter(filter, meta),
+                    None => evaluate_filter(filter, &HashMap::new()),
+                };
+                if !matches {
+                    continue;
                 }
             }
 
@@ -471,71 +471,7 @@ impl Default for InMemoryVectorExecutor {
 
 /// Evaluate a metadata filter against metadata values
 fn evaluate_filter(filter: &MetadataFilter, metadata: &HashMap<String, MetadataValue>) -> bool {
-    match filter {
-        MetadataFilter::Eq(field, value) => metadata
-            .get(field)
-            .map(|candidate| candidate.matches_eq(value))
-            .unwrap_or(false),
-        MetadataFilter::Ne(field, value) => metadata
-            .get(field)
-            .map(|candidate| !candidate.matches_eq(value))
-            .unwrap_or(true),
-        MetadataFilter::Lt(field, value) => metadata
-            .get(field)
-            .and_then(|candidate| candidate.compare(value))
-            .map(|ord| ord == std::cmp::Ordering::Less)
-            .unwrap_or(false),
-        MetadataFilter::Lte(field, value) => metadata
-            .get(field)
-            .and_then(|candidate| candidate.compare(value))
-            .map(|ord| ord != std::cmp::Ordering::Greater)
-            .unwrap_or(false),
-        MetadataFilter::Gt(field, value) => metadata
-            .get(field)
-            .and_then(|candidate| candidate.compare(value))
-            .map(|ord| ord == std::cmp::Ordering::Greater)
-            .unwrap_or(false),
-        MetadataFilter::Gte(field, value) => metadata
-            .get(field)
-            .and_then(|candidate| candidate.compare(value))
-            .map(|ord| ord != std::cmp::Ordering::Less)
-            .unwrap_or(false),
-        MetadataFilter::In(field, values) => metadata
-            .get(field)
-            .map(|candidate| values.iter().any(|value| candidate.matches_eq(value)))
-            .unwrap_or(false),
-        MetadataFilter::NotIn(field, values) => metadata
-            .get(field)
-            .map(|candidate| !values.iter().any(|value| candidate.matches_eq(value)))
-            .unwrap_or(true),
-        MetadataFilter::Contains(field, substring) => {
-            if let Some(MetadataValue::String(s)) = metadata.get(field) {
-                s.contains(substring)
-            } else {
-                false
-            }
-        }
-        MetadataFilter::And(filters) => filters.iter().all(|f| evaluate_filter(f, metadata)),
-        MetadataFilter::Or(filters) => filters.iter().any(|f| evaluate_filter(f, metadata)),
-        MetadataFilter::Not(inner) => !evaluate_filter(inner, metadata),
-        MetadataFilter::StartsWith(field, prefix) => {
-            if let Some(MetadataValue::String(s)) = metadata.get(field) {
-                s.starts_with(prefix)
-            } else {
-                false
-            }
-        }
-        MetadataFilter::EndsWith(field, suffix) => {
-            if let Some(MetadataValue::String(s)) = metadata.get(field) {
-                s.ends_with(suffix)
-            } else {
-                false
-            }
-        }
-        MetadataFilter::GeoRadius { .. } => false,
-        MetadataFilter::Exists(field) => metadata.contains_key(field),
-        MetadataFilter::NotExists(field) => !metadata.contains_key(field),
-    }
+    filter.matches_with(&|key| metadata.get(key).and_then(MetadataValue::borrowed))
 }
 
 fn vector_subquery_reference(

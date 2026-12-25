@@ -4178,6 +4178,7 @@ impl AuthStore {
     ) -> std::collections::HashSet<String> {
         let key = super::scope_cache::ScopeKey::new(tenant, principal, role);
         let of = super::scope_cache::fingerprint(all_collections);
+        let version = self.visible_collections_cache.version();
         if let Some(hit) = self.visible_collections_cache.get(&key, of) {
             return hit;
         }
@@ -4195,8 +4196,10 @@ impl AuthStore {
                 visible.insert(collection.clone());
             }
         }
+        #[cfg(test)]
+        tests::rights_were_read("collections");
         self.visible_collections_cache
-            .insert(key, of, visible.clone());
+            .insert(key, of, version, visible.clone());
         visible
     }
 
@@ -4258,26 +4261,21 @@ impl AuthStore {
             }
         }
 
-        // Slow path: linear scan + rebuild cache as a side-effect.
-        let user_grants = self
-            .grants
-            .read()
-            .ok()
+        // Slow path: linear scan + rebuild cache as a side-effect. Both locks
+        // are held until the cache has the answer. A `REVOKE` changes the
+        // grants first and empties the cache after that, so without the locks
+        // its old answer could come in last and stay.
+        let grants = self.grants.read().ok();
+        let public = self.public_grants.read().ok();
+        let user_grants = grants
+            .as_ref()
             .and_then(|g| g.get(&uid).cloned())
             .unwrap_or_default();
         // `UNMASK` for one user must not take the role's rights from the rest.
-        let any_access_grants = self
-            .grants
-            .read()
-            .ok()
-            .map(|g| g.values().flatten().any(Grant::gives_access))
-            .unwrap_or(false);
-        let public_grants = self
-            .public_grants
-            .read()
-            .ok()
-            .map(|p| p.clone())
-            .unwrap_or_default();
+        let any_access_grants = grants
+            .as_ref()
+            .is_some_and(|g| g.values().flatten().any(Grant::gives_access));
+        let public_grants = public.as_ref().map(|p| p.to_vec()).unwrap_or_default();
         if user_grants.is_empty() && public_grants.is_empty() && any_access_grants {
             return Err(AuthzError::PermissionDenied {
                 action,
@@ -4301,6 +4299,8 @@ impl AuthStore {
                     .collect()
             };
             let pc = PermissionCache::build(&own(&user_grants), &own(&public_grants));
+            #[cfg(test)]
+            tests::rights_were_read("grants");
             if let Ok(mut cache) = self.permission_cache.write() {
                 cache.insert(uid, pc);
             }
@@ -6086,18 +6086,21 @@ impl AuthStore {
                 return hit.clone();
             }
         }
+        // The locks are held until the cache has the answer, as in
+        // `check_grant`: a change empties the cache after it has changed these.
         let policies = self.policies.read();
         let user_attachments = self.user_attachments.read();
         let group_attachments = self.group_attachments.read();
-        let mut groups = self
-            .user_attributes
-            .read()
+        let attributes = self.user_attributes.read();
+        let mut groups = attributes
+            .as_ref()
             .ok()
             .and_then(|m| m.get(user).map(|attrs| attrs.groups.clone()))
             .unwrap_or_default();
         groups.insert(0, PUBLIC_IAM_GROUP.to_string());
         let mut out: Vec<Arc<Policy>> = Vec::new();
-        if let (Ok(p_map), Ok(ua_map), Ok(ga_map)) = (policies, user_attachments, group_attachments)
+        if let (Ok(p_map), Ok(ua_map), Ok(ga_map)) =
+            (&policies, &user_attachments, &group_attachments)
         {
             for group in groups {
                 if let Some(ids) = ga_map.get(&group) {
@@ -6116,6 +6119,8 @@ impl AuthStore {
                 }
             }
         }
+        #[cfg(test)]
+        tests::rights_were_read("policies");
         if let Ok(mut cache) = self.iam_effective_cache.write() {
             cache.insert(user.clone(), out.clone());
         }
@@ -7106,6 +7111,207 @@ pub(crate) const LOGIN_ENDINGS: [(&str, fn(&AuthStore)); 6] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Hook = (&'static str, Box<dyn FnOnce()>);
+    thread_local! {
+        /// Runs once, after this thread has read the rights of that kind and
+        /// before a cache gets them.
+        static RIGHTS_WERE_READ: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn rights_were_read(kind: &'static str) {
+        let hook = RIGHTS_WERE_READ.with(|hook| {
+            let mut hook = hook.borrow_mut();
+            hook.take_if(|(wanted, _)| *wanted == kind)
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
+    /// Runs `ask` once with `change` on another thread, started when `ask` has
+    /// read the rights. Returns when both are done.
+    fn change_while_asking(
+        kind: &'static str,
+        change: impl FnOnce() + Send + 'static,
+        ask: impl FnOnce(),
+    ) {
+        let (started, thread) = std::sync::mpsc::channel();
+        let hook = move || {
+            let (done, changed) = std::sync::mpsc::channel();
+            let changing = std::thread::spawn(move || {
+                change();
+                let _ = done.send(());
+            });
+            // The change may have to wait for `ask`.
+            let _ = changed.recv_timeout(std::time::Duration::from_millis(300));
+            started.send(changing).unwrap();
+        };
+        RIGHTS_WERE_READ.with(|slot| *slot.borrow_mut() = Some((kind, Box::new(hook))));
+        ask();
+        let changing = thread.try_recv().expect("the rights were not read");
+        changing.join().unwrap();
+    }
+
+    /// A store in which ann may read `orders` by a grant and by a policy.
+    struct AnnReadsOrders(Arc<AuthStore>);
+
+    impl AnnReadsOrders {
+        fn new() -> Self {
+            let store = Arc::new(AuthStore::new(test_config()));
+            store
+                .create_user("ann", "made-up pass", Role::Read)
+                .unwrap();
+            // With a grant for somebody, the role alone gives nothing.
+            for user in ["bob", "ann"] {
+                let user = GrantPrincipal::User(UserId::platform(user));
+                let (root, orders) = (UserId::platform("root"), Self::orders());
+                let select = vec![Action::Select];
+                store
+                    .grant(&root, Role::Admin, user, orders, select, false, None)
+                    .unwrap();
+            }
+            let policy = r#"{"id":"orders","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
+            store
+                .put_policy(Policy::from_json_str(policy).unwrap())
+                .unwrap();
+            store
+                .attach_policy(PrincipalRef::User(Self::ann()), "orders")
+                .unwrap();
+            Self(store)
+        }
+
+        fn ann() -> UserId {
+            UserId::platform("ann")
+        }
+
+        fn orders() -> Resource {
+            Resource::table_from_name("orders")
+        }
+
+        fn has_the_grant(&self) -> bool {
+            let ctx = AuthzContext {
+                principal: "ann",
+                effective_role: Role::Read,
+                tenant: None,
+            };
+            self.0
+                .check_grant(&ctx, Action::Select, &Self::orders())
+                .is_ok()
+        }
+
+        fn sees_the_table(&self) -> bool {
+            let all = ["orders".to_string()];
+            !self
+                .0
+                .visible_collections_for_scope(None, Role::Read, "ann", &all)
+                .is_empty()
+        }
+
+        fn has_the_policy(&self) -> bool {
+            !self.0.effective_policies(&Self::ann()).is_empty()
+        }
+
+        /// `has` is true while `change` comes, and false after it.
+        fn loses(
+            &self,
+            kind: &'static str,
+            has: fn(&Self) -> bool,
+            change: impl FnOnce(&AuthStore) + Send + 'static,
+        ) {
+            let store = Arc::clone(&self.0);
+            change_while_asking(kind, move || change(&store), || assert!(has(self)));
+            assert!(!has(self), "{kind}: the old answer came back");
+        }
+    }
+
+    fn revoke_from_ann(store: &AuthStore) {
+        let (root, ann) = (UserId::platform("root"), AnnReadsOrders::ann());
+        let ann = GrantPrincipal::User(ann);
+        let orders = AnnReadsOrders::orders();
+        let removed = store.revoke(&root, Role::Admin, &ann, &orders, &[Action::Select]);
+        assert_eq!(removed.unwrap(), 1);
+    }
+
+    fn another_ann(store: &AuthStore) {
+        store.delete_user("ann").unwrap();
+        store
+            .create_user("ann", "another pass", Role::Read)
+            .unwrap();
+    }
+
+    /// What a replica does with a vault in which ann has no rights any more.
+    fn read_rights_without_ann(store: &AuthStore) {
+        let grants = format!("red.acl.grants.{}", encode_uid(&AnnReadsOrders::ann()));
+        let without_ann = |entries: Vec<(String, String)>| {
+            (entries.into_iter())
+                .filter(|(key, _)| *key != grants && key != "red.iam.attachments.users")
+                .collect()
+        };
+        store.set_vault_kv("red.acl.", without_ann(store.acl_kv_entries()));
+        store.set_vault_kv("red.iam.", without_ann(store.iam_kv_entries()));
+        store.rehydrate_acl();
+        store.rehydrate_iam();
+    }
+
+    #[test]
+    fn a_grant_taken_away_during_a_check_does_not_come_back() {
+        let store = AnnReadsOrders::new();
+        store.loses("grants", AnnReadsOrders::has_the_grant, revoke_from_ann);
+    }
+
+    #[test]
+    fn a_table_taken_away_during_a_check_does_not_come_back() {
+        let store = AnnReadsOrders::new();
+        store.loses(
+            "collections",
+            AnnReadsOrders::sees_the_table,
+            revoke_from_ann,
+        );
+    }
+
+    #[test]
+    fn a_policy_taken_away_during_a_check_does_not_come_back() {
+        let store = AnnReadsOrders::new();
+        store.loses("policies", AnnReadsOrders::has_the_policy, |store| {
+            store
+                .detach_policy(PrincipalRef::User(AnnReadsOrders::ann()), "orders")
+                .unwrap()
+        });
+    }
+
+    #[test]
+    fn a_later_user_does_not_get_the_grant_of_a_deleted_one() {
+        let store = AnnReadsOrders::new();
+        store.loses("grants", AnnReadsOrders::has_the_grant, another_ann);
+    }
+
+    #[test]
+    fn a_later_user_does_not_get_the_policy_of_a_deleted_one() {
+        let store = AnnReadsOrders::new();
+        store.loses("policies", AnnReadsOrders::has_the_policy, another_ann);
+    }
+
+    #[test]
+    fn a_grant_that_a_replica_reads_as_gone_does_not_come_back() {
+        let store = AnnReadsOrders::new();
+        store.loses(
+            "grants",
+            AnnReadsOrders::has_the_grant,
+            read_rights_without_ann,
+        );
+    }
+
+    #[test]
+    fn a_policy_that_a_replica_reads_as_gone_does_not_come_back() {
+        let store = AnnReadsOrders::new();
+        store.loses(
+            "policies",
+            AnnReadsOrders::has_the_policy,
+            read_rights_without_ann,
+        );
+    }
 
     fn test_config() -> AuthConfig {
         AuthConfig {

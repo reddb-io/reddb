@@ -151,12 +151,28 @@ impl<'a> Side<'a> {
         } else {
             None
         };
+        // A policy that needs the row of its own table is a part of its filter.
+        let folded = policy.as_ref().and_then(|policy| {
+            let policy = TableQuery {
+                filter: Some(policy.clone()),
+                where_expr: None,
+                ..table.clone()
+            };
+            bound_table_filter(db, &policy)
+        });
+        let own = bound_table_filter(db, table).and_then(|own| {
+            let of_policy = |part: &Filter| {
+                let mut parts = folded.iter().flat_map(conjuncts);
+                parts.any(|policy| policy == part)
+            };
+            all_of(conjuncts(&own).filter(|part| !of_policy(part)).cloned())
+        });
         let side = Self {
             table,
             contract,
             join_column,
             rows,
-            own: bound_table_filter(db, table),
+            own,
             policy,
         };
         let own_is_plain = side

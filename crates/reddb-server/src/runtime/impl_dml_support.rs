@@ -960,7 +960,7 @@ pub(super) fn dotted_tail_already_set(value: &Value, tail: &str) -> bool {
     !matches!(cursor, crate::json::Value::Null)
 }
 
-pub(super) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Option<String>> {
+pub(crate) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Option<String>> {
     let json = match value {
         Value::Null => return Ok(None),
         Value::Json(bytes) | Value::Blob(bytes) => {
@@ -1010,7 +1010,7 @@ pub(super) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Optio
 /// * `Value::text(s)` if `s` is valid JSON → same as Json
 /// * anything else → error (user supplied a scalar where we need
 ///   a JSON container)
-pub(super) fn merge_dotted_tenant(
+pub(crate) fn merge_dotted_tenant(
     current: Value,
     tail: &str,
     tenant_id: &str,

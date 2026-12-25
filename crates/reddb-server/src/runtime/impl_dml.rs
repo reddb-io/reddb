@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::record_search::StoredRows;
+use super::text_comparison::refuse_filled;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -2789,7 +2790,7 @@ impl RedDBRuntime {
 
     pub(super) fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
         let Some((username, outcome)) =
-            self.insert_column_outcome(&query.table, || query.columns.clone())
+            self.write_column_outcome("insert", &query.table, || query.columns.clone())
         else {
             return Ok(());
         };
@@ -3076,8 +3077,9 @@ impl RedDBRuntime {
         let mut outer = OuterScope::of([&target]);
         outer.names.push("excluded".to_string());
         self.refuse_wrong_subqueries(predicate, &outer.names)?;
-        self.resolve_where_subqueries(predicate.clone(), &outer, &self.ai_scope())
-            .map(Some)
+        let predicate =
+            self.resolve_where_subqueries(predicate.clone(), &outer, &self.ai_scope())?;
+        refuse_filled(&self.db(), &query.table, &predicate).map_or(Ok(Some(predicate)), Err)
     }
 
     /// Run the subqueries of an UPDATE's WHERE once, so that every path that
@@ -3098,6 +3100,9 @@ impl RedDBRuntime {
         let outer = OuterScope::of([&target]);
         self.refuse_wrong_subqueries(&predicate, &outer.names)?;
         let predicate = self.resolve_where_subqueries(predicate, &outer, &self.ai_scope())?;
+        if let Some(refusal) = refuse_filled(&self.db(), &query.table, &predicate) {
+            return Err(refusal);
+        }
         let mut resolved = query.clone();
         resolved.filter = Some(reddb_rql::sql_lowering::expr_to_filter(&predicate));
         resolved.where_expr = Some(predicate);

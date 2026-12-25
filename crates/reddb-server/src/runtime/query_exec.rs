@@ -38,6 +38,7 @@ mod vector;
 // reaches them via `crate::runtime::query_exec::X` (cross-module path,
 // not just super-path).
 pub(crate) use expression_residual::before_session_tests;
+pub(super) use filter_compiled::is_geo_test;
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
 #[cfg(test)]
 pub(crate) use helpers::evaluate_entity_filter;

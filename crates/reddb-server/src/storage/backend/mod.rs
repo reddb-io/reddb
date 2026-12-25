@@ -19,6 +19,7 @@
 //! }
 //! ```
 
+mod curl;
 #[cfg(feature = "backend-d1")]
 pub mod d1;
 pub mod http;

@@ -1151,13 +1151,33 @@ impl RedDBRuntime {
         if current_auth_identity().is_some() {
             self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         }
-        let Some((username, outcome)) = self.insert_column_outcome(collection, || {
+        // `admit_row_insert` decides about the table itself.
+        self.refuse_denied_columns("insert", collection, || {
             let columns: std::collections::BTreeSet<&str> = columns.collect();
             columns.into_iter().map(str::to_string).collect()
-        }) else {
+        })
+    }
+
+    /// The same for the columns that a patch by row id names. The caller has
+    /// already been checked for the table.
+    pub(in crate::runtime) fn check_update_columns(
+        &self,
+        collection: &str,
+        columns: &std::collections::BTreeSet<String>,
+    ) -> RedDBResult<()> {
+        self.refuse_denied_columns("update", collection, || columns.iter().cloned().collect())
+    }
+
+    fn refuse_denied_columns(
+        &self,
+        action: &str,
+        collection: &str,
+        columns: impl FnOnce() -> Vec<String>,
+    ) -> RedDBResult<()> {
+        let Some((username, outcome)) = self.write_column_outcome(action, collection, columns)
+        else {
             return Ok(());
         };
-        // `admit_row_insert` decides about the table itself.
         match outcome.columns.iter().find(|column| {
             matches!(
                 column.raw_decision,
@@ -1165,17 +1185,18 @@ impl RedDBRuntime {
             )
         }) {
             Some(denied) => Err(RedDBError::Query(format!(
-                "principal=`{username}` action=`insert` resource=`{}:{}` denied by IAM policy",
+                "principal=`{username}` action=`{action}` resource=`{}:{}` denied by IAM policy",
                 denied.resource.kind, denied.resource.name
             ))),
             None => Ok(()),
         }
     }
 
-    /// What the caller's policies say about inserting into `columns`. `None`
-    /// when no policy applies: no login, or a server without policies.
-    pub(in crate::runtime) fn insert_column_outcome(
+    /// What the caller's policies say about writing `columns`. `None` when no
+    /// policy applies: no login, or a server without policies.
+    pub(in crate::runtime) fn write_column_outcome(
         &self,
+        action: &str,
         table: &str,
         columns: impl FnOnce() -> Vec<String>,
     ) -> Option<(String, crate::auth::ColumnPolicyOutcome)> {
@@ -1187,7 +1208,7 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
         let request = crate::auth::ColumnAccessRequest {
-            action: "insert".to_string(),
+            action: action.to_string(),
             schema: None,
             table: table.to_string(),
             columns: columns(),
