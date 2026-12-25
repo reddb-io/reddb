@@ -1710,6 +1710,78 @@ mod tests {
         assert!(commits > 0, "no second writer came as far as its COMMIT");
     }
 
+    /// On a server with a memory limit, a checkpoint writes the old versions of
+    /// changed rows to the disk and gives their memory back. A COMMIT that has
+    /// to find out whether one of them was a version of its own rows used to
+    /// walk the table for that, once for each COMMIT.
+    #[test]
+    fn a_commit_needs_no_walk_when_old_versions_left_the_memory() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("left.rdb")).with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.stop_background_tasks_for_test();
+        let on = |connection: u64, query: &str| {
+            set_current_connection_id(connection);
+            runtime
+                .execute_query(query)
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+        };
+        on(63, "CREATE TABLE pairs (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values = (0..600)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        on(63, &format!("INSERT INTO pairs (id, n) VALUES {values}"));
+        runtime.checkpoint().unwrap();
+
+        let before = runtime.snapshot_manager().fresh_read_snapshot();
+        on(61, "BEGIN");
+        // Every way in which somebody else closes versions. The transaction has
+        // not written yet: a checkpoint keeps the changed rows of a table in
+        // memory while one of its writers is open.
+        for change in [
+            "UPDATE pairs SET n = 2 WHERE id = 100",
+            "UPDATE pairs SET n = 2 WHERE id > 100 AND id < 120",
+            "DELETE FROM pairs WHERE id = 200",
+            "DELETE FROM pairs WHERE id > 200 AND id < 220",
+        ] {
+            on(62, change);
+        }
+        on(62, "BEGIN");
+        on(62, "UPDATE pairs SET n = 2 WHERE id = 300");
+        on(62, "DELETE FROM pairs WHERE id = 301");
+        on(62, "COMMIT");
+        set_current_connection_id(63);
+        runtime.checkpoint().unwrap();
+        let manager = runtime.db().store().get_collection("pairs").unwrap();
+        let closed = runtime
+            .snapshot_manager()
+            .closed_since(&before, &Default::default(), "pairs", 1_000)
+            .expect("the list");
+        let left = |version: &&crate::storage::transaction::snapshot::ClosedVersion| {
+            manager.get_with(version.id, |_| ()).is_none()
+        };
+        let left = closed.iter().filter(left).count();
+        println!("{left} of {} old versions left the memory", closed.len());
+        assert!(left > 0, "this test needs one that left the memory");
+        assert!(closed.iter().all(|version| version.row.is_some()));
+
+        on(61, "UPDATE pairs SET n = 1 WHERE id = 1");
+        on(61, "UPDATE pairs SET n = 1 WHERE id = 2");
+        let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+        let walked = walks();
+        on(61, "COMMIT");
+        assert_eq!(walks() - walked, 0, "the COMMIT walked the table");
+        for (condition, rows) in [("n = 1", 2), ("n = 2", 21), ("n = 0", 556)] {
+            let found = on(63, &format!("SELECT id FROM pairs WHERE {condition}"));
+            assert_eq!(found.result.records.len(), rows, "{condition}");
+        }
+    }
+
     #[test]
     fn an_open_transaction_does_not_make_the_checkpoint_copy_its_table() {
         use crate::runtime::mvcc::set_current_connection_id;

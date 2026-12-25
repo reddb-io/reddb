@@ -22,7 +22,7 @@ impl AutocommitUpdate {
     pub(crate) fn new(
         manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
         collection: &str,
-        closes: Option<EntityId>,
+        closes: Option<crate::storage::transaction::snapshot::ClosedVersion>,
     ) -> Arc<Self> {
         let xid = manager.begin_cache_coherent_listed_in(collection);
         manager.will_close(xid, collection, closes);
