@@ -35,6 +35,11 @@ def run(p, clients, during=None, **env):
     if c.wait(): raise SystemExit("the client failed")
     return r, (b - a) / 8
 def end(p): p.kill(); p.wait()
+def logs(what):
+    for d, _, fs in os.walk(W + "/logs"):
+        for f in sorted(fs):
+            lines = [l for l in open(os.path.join(d, f), errors="replace") if "ERROR" in l or "WARN" in l or "rror" in l]
+            print("####", what, f, len(lines)); print("".join(l[:600] for l in lines[-12:]), flush=True)
 def user():
     root = json.loads(http("/auth/login", {"username": "root", "password": PW}))["token"]
     http("/auth/users", {"username": "reader", "password": PW, "role": "write"}, root)
@@ -45,7 +50,7 @@ def user():
 def profile(pid):
     time.sleep(2); subprocess.run(["sudo", "perf", "record", "-q", "-g", "-F", "997", "-p", str(pid), "-o", "cpu.data", "sleep", "4"], check=False)
 print("| program | role | login | BEGIN and COMMIT | clients | per s | server CPUs | CPU us per read | p50 ms | p99 ms |\n|---|---|---|---|---|---|---|---|---|---|", flush=True)
-for turn in range(4):
+for turn in range(0):
     for role in ("single", "primary"):
         for login in (False, True):
             for name, path in programs if turn % 2 == 0 else programs[::-1]:
@@ -55,13 +60,6 @@ for turn in range(4):
                     r, used = run(p, clients, TOKEN=token, TX=tx)
                     print(f"| {name} | {role} | {'yes' if login else 'no'} | {'yes' if tx else 'no'} | {clients} | {r['per_s']} | {used:.2f} | {used / r['per_s'] * 1e6:.1f} | {r['read']['p50']} | {r['read']['p99']} |", flush=True)
                 end(p)
-for name, path in programs:
-    for role in ("single", "primary"):
-        shutil.rmtree(W, True); p = start(path, role, True); root, token = user(); setup("setup", 16, 5000, TOKEN=root)
-        r, _ = run(p, 48, profile, TOKEN=token); end(p); print("\n#### with a login:", name, role, r["per_s"], flush=True)
-        for more in (["--no-children", "-g", "none", "--percent-limit", "0.7"], ["--children", "-g", "none", "--percent-limit", "3"]):
-            t = subprocess.run(["sudo", "perf", "report", "-i", "cpu.data", "--stdio", "--no-inline", "-F", "overhead,sym" if "--no-children" in more else "overhead_children,overhead,sym", *more], capture_output=True, text=True, errors="replace").stdout
-            print("\n".join(l[:170] for l in t.splitlines() if l.strip() and not l.startswith("#"))[:9000], "\n--", flush=True)
 # One connection reads rows from the disk while 47 read from memory. The same folder for every program: nothing here writes.
 shutil.rmtree(W, True); p = start(programs[0][1], "single"); setup("setup", 16, 5000); setup("fill", 4, BIG); http("/checkpoint", {}); p.terminate(); p.wait()
 print("\nfolder MB", sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(W) for f in fs) >> 20)
@@ -71,6 +69,10 @@ for turn in range(5):
     for cold in (0, BIG):
         for name, path in programs if turn % 2 == 0 else programs[::-1]:
             subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
-            p = start(path, "single", memory="700M"); a = reads(p.pid); r, _ = run(p, 48, COLD=cold, WARM=8); mb = (reads(p.pid) - a) >> 20; end(p)
+            p = start(path, "single", memory="700M"); a = reads(p.pid)
+            try: r, _ = run(p, 48, COLD=cold, WARM=8)
+            except ValueError:
+                print("FAILED", name, cold, "memory", http("/metrics").count(chr(10)), open(f"{G}/memory.peak").read().strip()); logs(name); end(p); continue
+            mb = (reads(p.pid) - a) >> 20; end(p)
             m, d = r["read"], r["cold"]; print(f"| {name} | {'yes' if cold else 'no'} | {m['n'] // 8} | {m['p50']} | {m['p99']} | {m['max']} | {d['n'] // 8} | {d['p50']} | {d['p99']} | {mb} |", flush=True)
 print("END")

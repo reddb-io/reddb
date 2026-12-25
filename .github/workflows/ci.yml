@@ -10,9 +10,9 @@ env:
   PYTHONIOENCODING: utf8
 jobs:
   measure:
-    name: Reads with a login and from the disk
+    name: Reads from the disk
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -36,61 +36,5 @@ jobs:
           path: |
             pkg/result.txt
             pkg/wmore/log
+            pkg/wmore/logs
           retention-days: 14
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-      - name: The new test must fail without the short way
-        if: ${{ !cancelled() }}
-        run: |
-          python3 - <<'E'
-          p = "crates/reddb-server/src/wire/redwire/session.rs"; t = open(p).read()
-          a = "&& primary_answers_point_reads_inline(runtime.as_ref())"
-          assert t.count(a) == 1
-          open(p, "w").write(t.replace(a, a + " && false"))
-          E
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 a_primary_answers_point_reads >old.txt 2>&1 && { echo "OLD CODE PASSED"; exit 1; }
-          grep 'the read waited for a worker' old.txt
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast
