@@ -430,17 +430,27 @@ fn read_usage(directory: &std::path::Path) -> Option<(u64, u64)> {
         .trim()
         .parse::<u64>()
         .ok()?;
-    // Cold file pages are reclaimable. Counting the whole filesystem cache
-    // as resident would permanently throttle a dataset larger than RAM.
-    let inactive = std::fs::read_to_string(directory.join("memory.stat"))
-        .ok()
-        .and_then(|stats| {
-            stats
-                .lines()
-                .find_map(|line| line.strip_prefix("inactive_file ")?.parse::<u64>().ok())
-        })
-        .unwrap_or(0);
-    (limit > 0).then_some((used.saturating_sub(inactive), limit))
+    // The kernel gives file pages back when memory is needed, also those read
+    // more than once (`active_file`). Counting them would make the server
+    // shrink its own caches for good when the data is larger than the memory.
+    // Pages that are not on disk yet can't be given back at once.
+    let stats = std::fs::read_to_string(directory.join("memory.stat")).unwrap_or_default();
+    let stat = |name: &str| {
+        stats
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    let unwritten = stat("file_dirty").saturating_add(stat("file_writeback"));
+    let reclaimable = stat("active_file")
+        .saturating_add(stat("inactive_file"))
+        .saturating_sub(unwritten);
+    (limit > 0).then_some((used.saturating_sub(reclaimable), limit))
 }
 
 fn release_unused_pages(used: u64, limit: u64) {
@@ -629,7 +639,11 @@ mod tests {
             usage_at(root, "0::/user.slice/engine.service\n"),
             Some((350, 400))
         );
-        fs::write(own.join("memory.stat"), "anon 100\ninactive_file 200\n").expect("file cache");
+        fs::write(
+            own.join("memory.stat"),
+            "anon 100\nfile_dirty 40\nfile_writeback 10\ninactive_file 150\nactive_file 100\n",
+        )
+        .expect("file cache");
         assert_eq!(
             usage_at(root, "0::/user.slice/engine.service\n"),
             Some((150, 400))
