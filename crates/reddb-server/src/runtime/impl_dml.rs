@@ -159,6 +159,36 @@ fn document_on_conflict_fields(
     Ok(fields)
 }
 
+/// A point of a time series that has been checked, but not stored.
+struct NewPoint {
+    metric: String,
+    tags: HashMap<String, String>,
+    timestamp_ns: u64,
+    value: f64,
+    fields: Vec<(String, Value)>,
+    metadata: Vec<(String, MetadataValue)>,
+}
+
+impl NewPoint {
+    /// What the indexes over `columns` need of it.
+    fn index_fields(&self, columns: &[String]) -> Vec<(String, Value)> {
+        let mut fields = self.fields.clone();
+        // A point keeps these outside its other fields.
+        for column in columns {
+            let own = match column.as_str() {
+                "metric" => Value::text(self.metric.as_str()),
+                "timestamp_ns" | "timestamp" | "time" => Value::UnsignedInteger(self.timestamp_ns),
+                "value" => Value::Float(self.value),
+                _ => continue,
+            };
+            if !fields.iter().any(|(name, _)| name == column) {
+                fields.push((column.clone(), own));
+            }
+        }
+        fields
+    }
+}
+
 impl RedDBRuntime {
     fn conflict_unique_indexes(
         &self,
@@ -2280,6 +2310,33 @@ impl RedDBRuntime {
                     #[cfg(test)]
                     tests::after_vector_insert(inserted_count);
                 }
+            } else if query.entity_type == InsertEntityType::Row {
+                if query.returning.is_some() {
+                    return Err(RedDBError::Query(
+                        "RETURNING is not yet supported for this INSERT path (TimeSeries)"
+                            .to_string(),
+                    ));
+                }
+                let mut points = Vec::with_capacity(effective_rows.len());
+                for row_values in &effective_rows {
+                    if row_values.len() != query.columns.len() {
+                        return Err(RedDBError::Query(format!(
+                            "INSERT column count ({}) does not match value count ({})",
+                            query.columns.len(),
+                            row_values.len()
+                        )));
+                    }
+                    let (fields, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    merge_with_clauses(
+                        &mut metadata,
+                        query.ttl_ms,
+                        query.expires_at_ms,
+                        &query.with_metadata,
+                    );
+                    points.push((fields, metadata));
+                }
+                inserted_count += self.insert_timeseries_points(&query.table, points)?.len() as u64;
             } else {
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
@@ -2292,25 +2349,7 @@ impl RedDBRuntime {
 
                     match query.entity_type {
                         InsertEntityType::Row => {
-                            if query.returning.is_some() {
-                                return Err(RedDBError::Query(
-                                "RETURNING is not yet supported for this INSERT path (TimeSeries)"
-                                    .to_string(),
-                            ));
-                            }
-                            let (fields, mut metadata) = split_insert_metadata(
-                                self,
-                                &secret_columns,
-                                &query.columns,
-                                row_values,
-                            )?;
-                            merge_with_clauses(
-                                &mut metadata,
-                                query.ttl_ms,
-                                query.expires_at_ms,
-                                &query.with_metadata,
-                            );
-                            self.insert_timeseries_point(&query.table, fields, metadata)?;
+                            unreachable!("points are stored together")
                         }
                         InsertEntityType::Node | InsertEntityType::Edge => {
                             unreachable!("NODE and EDGE are handled by the prepared graph path")
@@ -2840,24 +2879,33 @@ impl RedDBRuntime {
         fields: Vec<(String, Value)>,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<EntityId> {
+        Ok(self.insert_timeseries_points(collection, vec![(fields, metadata)])?[0])
+    }
+
+    /// Stores points, each with its fields and its metadata: all of them or none.
+    pub(crate) fn insert_timeseries_points(
+        &self,
+        collection: &str,
+        points: Vec<(Vec<(String, Value)>, Vec<(String, MetadataValue)>)>,
+    ) -> RedDBResult<Vec<EntityId>> {
         if self.vcs_is_versioned(collection)? {
             let store = self.db().store();
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
-                self.insert_timeseries_point_inner(collection, fields, metadata)
+                self.insert_timeseries_points_inner(collection, points)
             })
         } else {
-            self.insert_timeseries_point_inner(collection, fields, metadata)
+            self.insert_timeseries_points_inner(collection, points)
         }
     }
 
-    fn insert_timeseries_point_inner(
+    /// Checks the fields of a point. Writes nothing.
+    fn read_timeseries_point(
         &self,
         collection: &str,
         mut fields: Vec<(String, Value)>,
         mut metadata: Vec<(String, MetadataValue)>,
-    ) -> RedDBResult<EntityId> {
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
+    ) -> RedDBResult<NewPoint> {
         crate::runtime::mutation::enforce_tenant_fields(self, collection, &mut fields)?;
         apply_collection_default_ttl_metadata(self, collection, &mut metadata);
 
@@ -2942,10 +2990,39 @@ impl RedDBRuntime {
                 "payload",
             ],
         );
-        let mut index_fields = fields.clone();
-        let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
-            &metric, &tags, &fields,
-        );
+        Ok(NewPoint {
+            metric,
+            tags,
+            timestamp_ns,
+            value,
+            fields,
+            metadata,
+        })
+    }
+
+    fn insert_timeseries_points_inner(
+        &self,
+        collection: &str,
+        points: Vec<(Vec<(String, Value)>, Vec<(String, MetadataValue)>)>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let points = points
+            .into_iter()
+            .map(|(fields, metadata)| self.read_timeseries_point(collection, fields, metadata))
+            .collect::<RedDBResult<Vec<_>>>()?;
+        let growth = points
+            .iter()
+            .map(|point| {
+                crate::runtime::memory_admission::estimate_timeseries_point_growth(
+                    &point.metric,
+                    &point.tags,
+                    &point.fields,
+                )
+            })
+            .fold(0, u64::saturating_add);
         self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
@@ -2959,18 +3036,10 @@ impl RedDBRuntime {
             .into_iter()
             .flat_map(|index| index.columns)
             .collect::<Vec<_>>();
-        // A point keeps these outside its other fields.
-        for column in &indexed_columns {
-            let own = match column.as_str() {
-                "metric" => Value::text(metric.as_str()),
-                "timestamp_ns" | "timestamp" | "time" => Value::UnsignedInteger(timestamp_ns),
-                "value" => Value::Float(value),
-                _ => continue,
-            };
-            if !index_fields.iter().any(|(name, _)| name == column) {
-                index_fields.push((column.clone(), own));
-            }
-        }
+        let index_fields = points
+            .iter()
+            .map(|point| point.index_fields(&indexed_columns))
+            .collect::<Vec<_>>();
         let _index_reservation = if indexed_columns.is_empty() {
             None
         } else {
@@ -2978,43 +3047,25 @@ impl RedDBRuntime {
                 crate::storage::memory_pools::MemoryPool::IndexMemory,
                 &format!("index insert into {collection}"),
                 crate::runtime::memory_admission::estimate_index_growth(
-                    std::slice::from_ref(&index_fields),
+                    &index_fields,
                     &indexed_columns,
                 ),
             )?)
         };
-        let series_id = super::impl_timeseries::intern_timeseries_series(
-            self.inner.db.snapshot().store().as_ref(),
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        let series = super::impl_timeseries::intern_series_of_points(
+            store.as_ref(),
             collection,
-            &metric,
-            &tags,
+            points
+                .iter()
+                .map(|point| (point.metric.as_str(), &point.tags)),
         )?;
+        let times = points
+            .iter()
+            .map(|point| point.timestamp_ns)
+            .collect::<Vec<_>>();
 
-        let mut entity = UnifiedEntity::new(
-            EntityId::new(0),
-            EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
-                series: collection.to_string(),
-                metric: metric.clone(),
-            })),
-            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
-                metric,
-                series_id: Some(series_id),
-                timestamp_ns,
-                value,
-                tags: HashMap::new(),
-                fields: fields.into_iter().collect(),
-            })),
-        );
-        if !crate::runtime::rls_injection::entity_passes_rls_action(
-            self,
-            collection,
-            reddb_rql::ast::PolicyAction::Insert,
-            &entity,
-        )? {
-            return Err(RedDBError::Query(format!(
-                "insert into collection '{collection}' denied by row-level security"
-            )));
-        }
         // MVCC #30: stamp xmin with the active tx xid (inside a tx)
         // or an autocommit xid (allocated and committed up-front so
         // future snapshots see the row as soon as it lands).
@@ -3030,34 +3081,61 @@ impl RedDBRuntime {
                 xid
             }
         };
-        entity.set_xmin(writer_xid);
-        self.stamp_vcs_creation(collection, &mut entity)?;
+        let mut entities = Vec::with_capacity(points.len());
+        let mut metadata = Vec::with_capacity(points.len());
+        for (point, series_id) in points.into_iter().zip(series) {
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(0),
+                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                    series: collection.to_string(),
+                    metric: point.metric.clone(),
+                })),
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                    metric: point.metric,
+                    series_id: Some(series_id),
+                    timestamp_ns: point.timestamp_ns,
+                    value: point.value,
+                    tags: HashMap::new(),
+                    fields: point.fields.into_iter().collect(),
+                })),
+            );
+            if !crate::runtime::rls_injection::entity_passes_rls_action(
+                self,
+                collection,
+                reddb_rql::ast::PolicyAction::Insert,
+                &entity,
+            )? {
+                return Err(RedDBError::Query(format!(
+                    "insert into collection '{collection}' denied by row-level security"
+                )));
+            }
+            entity.set_xmin(writer_xid);
+            self.stamp_vcs_creation(collection, &mut entity)?;
+            entities.push(entity);
+            metadata.push(point.metadata);
+        }
 
-        let db = self.inner.db.snapshot();
-        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
-        let store = db.store();
-        let metadata =
-            (!metadata.is_empty()).then(|| Metadata::with_fields(metadata.into_iter().collect()));
-        let (id, records) = self.add_row(collection, "timeseries", metadata.is_some(), || {
-            store
-                .insert_auto_with_metadata(collection, entity, metadata)
-                .map_err(|err| RedDBError::Internal(err.to_string()))
-        })?;
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
+        let (ids, records) =
+            self.add_rows_with_metadata(collection, "timeseries", entities, metadata)?;
         self.inner
             .index_store
-            .index_entity_insert(collection, id, &index_fields)
+            .index_entity_insert_batch(
+                collection,
+                &ids.iter().copied().zip(index_fields).collect::<Vec<_>>(),
+            )
             .map_err(RedDBError::Internal)?;
+        for timestamp_ns in times {
+            let _ = db.hypertables().route(collection, timestamp_ns);
+        }
+        #[cfg(test)]
+        self.index_store_ref()
+            .mutation_test_hook(collection, crate::runtime::MutationTestPhase::PointsStored);
 
-        let _ = self
-            .inner
-            .db
-            .snapshot()
-            .hypertables()
-            .route(collection, timestamp_ns);
+        self.invalidate_result_cache_for_table(collection);
+        self.announce_new_rows(collection, "timeseries", &ids, records)?;
 
-        self.announce_new_row(collection, "timeseries", id, records)?;
-
-        Ok(id)
+        Ok(ids)
     }
 
     /// Run the subqueries of the row policies this INSERT will check.

@@ -713,6 +713,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_queue.rs",
         "insert_moved_queue_message_payload",
     ),
+    ("runtime/new_rows.rs", "add_rows_with_metadata"),
     ("server/handlers_metrics.rs", "insert_metrics_samples"),
     // Rows that the server writes for itself.
     ("application/topology_collections.rs", "refresh"),

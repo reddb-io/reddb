@@ -755,10 +755,8 @@ impl RedDBRuntime {
             // capture alone would leave a failed statement's prefix visible.
             self.with_versioned_graph_insert(f)
         } else {
-            // Batch multi-row autocommit INSERTs for TimeSeries models into a
-            // single atomic WAL commit instead of issuing one fsync per row
-            // (table rows already use `bulk_insert`).
-            let batch_multi_row_wal = (query.values.len() > 1 || query.value_exprs.len() > 1)
+            let events = self.insert_may_emit_events(query);
+            let points = events
                 && matches!(query.entity_type, InsertEntityType::Row)
                 && self
                     .inner
@@ -766,10 +764,14 @@ impl RedDBRuntime {
                     .snapshot()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|c| c.declared_model.is_timeseries());
-            self.with_deferred_store_wal_for_dml(
-                self.insert_may_emit_events(query) || batch_multi_row_wal,
-                f,
-            )
+            if points {
+                // Events are rows of other collections, and all of them go into
+                // the log at the end. Until then the transaction of the points
+                // is open, so a checkpoint in between leaves them out (B-1009).
+                self.with_versioned_graph_insert(f)
+            } else {
+                self.with_deferred_store_wal_for_dml(events, f)
+            }
         }
     }
 

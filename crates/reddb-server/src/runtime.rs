@@ -2283,6 +2283,8 @@ mod impl_probabilistic;
 pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTION};
 #[cfg(test)]
 mod definitions_order_tests;
+#[cfg(test)]
+mod points_of_one_statement_tests;
 pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;
