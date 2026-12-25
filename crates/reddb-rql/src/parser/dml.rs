@@ -8,7 +8,7 @@ use crate::ast::{
     SqlDmlSource, SqlMergeInsert, UpdateQuery, UpdateTarget,
 };
 use crate::lexer::{Spanned, Token, TokenRef};
-use crate::sql_lowering::{filter_to_expr, fold_expr_to_value};
+use crate::sql_lowering::{constant_value, filter_to_expr, fold_expr_to_value};
 use reddb_types::types::Value;
 
 /// Maximum nesting depth for JSON object literals — shared constant
@@ -571,7 +571,7 @@ impl<'a> Parser<'a> {
                 Some(op)
             };
             let expr = self.parse_expr()?;
-            let folded = fold_expr_to_value(expr.clone()).ok();
+            let folded = constant_value(&expr);
             assignment_exprs.push((col.clone(), expr));
             compound_assignment_ops.push(compound_op);
             if compound_op.is_none() {

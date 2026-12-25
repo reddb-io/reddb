@@ -434,11 +434,11 @@ fn columnar_writers_keep_rows_in_the_active_tenant() {
     }
 }
 
-/// The fast UPDATE path does not check permissions, so it is only for calls
-/// without a login. Both kinds of caller must still be refused by a server that
-/// does not accept writes.
+/// The fast UPDATE path asks for the rights of the caller at every execution
+/// and leaves the refusal to the normal path. Every caller must still be refused
+/// by a server that does not accept writes.
 #[test]
-fn a_logged_in_update_takes_the_normal_path() {
+fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     let (_dir, runtime) = runtime_with_tables();
     let refused_when_read_only = |who: &str, call: &dyn Fn(&str, &[Value]) -> bool| {
         runtime.write_gate().set_read_only(true);
@@ -464,13 +464,13 @@ fn a_logged_in_update_takes_the_normal_path() {
         .create_user("updater", "password", Role::Write)
         .expect("user");
     runtime.set_auth_store(Arc::clone(&store));
-    // With a login: never, also before the first grant or policy exists.
+    // The role decides before the first grant or policy exists.
     let updater = caller("updater", Role::Write);
     let no_grant = caller("no_grant", Role::Write);
     for user in [&updater, &no_grant] {
         assert_eq!(
             with_snapshot_bundle(user, || fast_updates(&runtime)),
-            vec![None; 3]
+            vec![Some(true); 3]
         );
     }
     store
@@ -487,10 +487,10 @@ fn a_logged_in_update_takes_the_normal_path() {
             "may_update",
         )
         .expect("attach policy");
-    for user in [&updater, &no_grant] {
+    for (user, answer) in [(&updater, Some(true)), (&no_grant, None)] {
         assert_eq!(
             with_snapshot_bundle(user, || fast_updates(&runtime)),
-            vec![None; 3]
+            vec![answer; 3]
         );
     }
     for (statement, params) in updates().into_iter().take(3) {
