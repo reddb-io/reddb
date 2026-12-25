@@ -1292,7 +1292,11 @@ impl ExecutionAdmission {
     /// Size execution admission directly from the boot-time [`AutoTuningPlan`]
     /// so containerized nodes scale concurrency to their real cgroup vCPU quota.
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
-        let active = plan.io_execution_workers.max(1);
+        let active = std::env::var("REDDB_EXPERIMENT_PLACES")
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .unwrap_or(plan.io_execution_workers)
+            .max(1);
         let queued = plan.http_max_handlers.saturating_sub(active);
         assert!(
             active <= EXEC_ACTIVE_MASK as usize,

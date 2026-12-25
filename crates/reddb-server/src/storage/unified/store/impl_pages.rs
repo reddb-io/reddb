@@ -1016,6 +1016,7 @@ impl UnifiedStore {
             }
         }
         let proofs_ms = lap();
+        reddb_engine::storage::pager::save_bytes::label(4);
         let (pending_pages, published_pages) = pager
             .deferred_reclamation_pages()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -1026,7 +1027,18 @@ impl UnifiedStore {
             || retired
                 .iter()
                 .any(|entry| entry.tree.has_retirement_readers());
+        let waiting_pages = published_pages.len();
         let released_pages = if readers { Vec::new() } else { published_pages };
+        tracing::info!(
+            readers = u8::from(readers),
+            waiting_pages,
+            released = released_pages.len(),
+            retired_trees = retired.len(),
+            reclaim = reclaim.len(),
+            pages_in_file = pager.page_count().unwrap_or(0),
+            free_pages = pager.free_page_count().unwrap_or(0),
+            "experiment free pages"
+        );
         let released: std::collections::HashSet<_> = released_pages.iter().copied().collect();
         let retained_pages: Vec<_> = pending_pages
             .into_iter()
@@ -3836,6 +3848,7 @@ impl UnifiedStore {
             .then(|| self.key_indices.read());
         for (name, manager) in ordered_collections {
             let _timing = CheckpointPhase::start("collection", name);
+            reddb_engine::storage::pager::save_bytes::label(1);
             super::checkpoint_delta::take_declined();
             let repack = match repack_scope {
                 RepackScope::None => false,
@@ -4326,6 +4339,7 @@ impl UnifiedStore {
             std::process::exit(183);
         }
         let catalog_ms = phase();
+        reddb_engine::storage::pager::save_bytes::label(2);
         let rebuilt_keys = if prepared_keys.is_empty() {
             self.checkpoint_key_indices(pager, &rebuilt_indices)?
         } else {
@@ -4382,6 +4396,7 @@ impl UnifiedStore {
                 self.volume_deltas.note_off_lock_overflow_reclaimed(count);
             }
         }
+        reddb_engine::storage::pager::save_bytes::label(3);
         let timing = CheckpointPhase::start("publish", "");
         self.publish_reclaimable_trees(
             pager,
@@ -4588,6 +4603,8 @@ impl UnifiedStore {
         let bases_ms = phase();
 
         let held_ms = held.elapsed().as_millis() as u64;
+        let wrote = reddb_engine::storage::pager::save_bytes::take();
+        tracing::info!("experiment save held={held_ms} {wrote}");
         self.volume_deltas.record_checkpoint_phases(
             held_ms,
             wal_sync_ms,

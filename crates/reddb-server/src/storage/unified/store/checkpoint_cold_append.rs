@@ -309,6 +309,8 @@ impl<'a> PostingPlan<'a> {
             }
             timing.inserted += bucket.added.len();
             timing.removed += bucket.removed.len();
+            reddb_engine::storage::pager::save_bytes::add(&reddb_engine::storage::pager::save_bytes::OTHER[2], bucket.added.len());
+            reddb_engine::storage::pager::save_bytes::add(&reddb_engine::storage::pager::save_bytes::OTHER[3], bucket.removed.len());
             if bucket.added.len() > 1 && is_strictly_past_tree_tail(bucket.tree, &bucket.added)? {
                 bucket
                     .tree
