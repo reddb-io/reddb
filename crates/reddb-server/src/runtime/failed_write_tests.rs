@@ -199,7 +199,7 @@ fn a_wrong_row_stops_the_whole_insert() {
     let cases = [
         (
             "CREATE TIMESERIES t",
-            "INSERT INTO t (metric, value, timestamp) VALUES ('a', 5, 1000), ('b', 'x', 2000)",
+            "INSERT INTO t (metric, value, timestamp) VALUES ('a', 5, 1000), ('b', 5, 'x')",
         ),
         (
             "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO sent",
