@@ -476,9 +476,15 @@ fn a_start_on_a_full_disk_loses_nothing() {
     assert!(!refused(&vfs));
     assert_eq!(records_of(&vfs), records);
 
-    // Its last write never finished: the mark behind the rest needs room.
-    let end = end - records[1].encode().len();
-    vfs.state.lock().unwrap().bytes.truncate(end);
+    // Its last write never finished. It is cut away, and what follows the cut
+    // needs room.
+    let first = end - records[1].encode().len();
+    vfs.state.lock().unwrap().bytes.truncate(end - 100);
+    let mut writer = open(&vfs).unwrap();
+    assert_eq!(writer.current_lsn(), first as u64);
+    let error = writer.truncate_incomplete_tail(first as u64).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    drop(writer);
     assert!(refused(&vfs));
     vfs.state.lock().unwrap().disk_full = false;
     open(&vfs).unwrap();

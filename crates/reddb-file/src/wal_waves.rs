@@ -334,7 +334,9 @@ impl<R: Read + Seek> WalFrames<R> {
             if mark_alone {
                 return Ok(Unreadable::Unfinished);
             }
-            if has_content(&mut self.reader, wave.end, None)? {
+            // Behind a cut, later waves stand in front of the end that the
+            // mark of the cut one still names.
+            if has_content(&mut self.reader, wave.end, None)? || self.mark_behind(at)? {
                 return Ok(Unreadable::Damaged("and a later write is there"));
             }
             let stopped = !has_content(&mut self.reader, wave.end - CHECKSUM_BYTES, None)?;

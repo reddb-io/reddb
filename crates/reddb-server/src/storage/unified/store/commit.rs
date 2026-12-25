@@ -2439,13 +2439,17 @@ impl StoreCommitCoordinator {
         if lane_id == 0 {
             self.wal_generation.fetch_add(1, Ordering::AcqRel);
         }
-        wal.truncate_incomplete_tail(valid_lsn)?;
+        let refused = |error: io::Error| {
+            crate::storage::wal::writer::refused_at_a_start(&lane.wal_path, &error)
+        };
+        wal.truncate_incomplete_tail(valid_lsn).map_err(refused)?;
         tracing::warn!(
             path = %lane.wal_path.display(),
             byte = valid_lsn,
             "the last write to the log never finished; the log was cut in front of it"
         );
-        wal.mark_end(false)?;
+        // The next write must not be judged by the mark of the one that was cut.
+        wal.mark_end(true).map_err(refused)?;
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
         drop(wal);

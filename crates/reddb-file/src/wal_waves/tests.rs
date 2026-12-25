@@ -259,6 +259,29 @@ fn a_wave_that_was_cut_does_not_judge_the_next_one() {
     }
 }
 
+/// The mark of a wave that a start cut still names its old end, and all that
+/// was written after that start can stand in front of it.
+#[test]
+fn a_damaged_mark_behind_a_cut_does_not_drop_later_waves() {
+    let mut log = Log::new();
+    let wave = log.wave(&three_commits());
+    let cut = wave.start + WAL_WAVE_MARK_BYTES + commit(2, 90).len();
+    log.0.truncate(cut);
+    let mark = log.wave(&[]);
+    log.wave(&[commit(5, 40)]);
+    assert!(log.0.len() < wave.end);
+    assert_eq!(read(&log.0), (vec![2, 5], None));
+    for at in mark {
+        for damage in [1, 0x80, log.0[at]] {
+            let mut image = log.0.clone();
+            image[at] ^= damage;
+            if image != log.0 {
+                assert_eq!(read(&image), (vec![2], Some(InvalidData)), "byte {at}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_log_without_marks_keeps_its_rules() {
     let mut log = crate::wal_header::encode_wal_file_header_v4().to_vec();

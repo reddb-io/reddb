@@ -183,7 +183,7 @@ struct ScannedLog {
     dropped_end: bool,
 }
 
-fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
+pub(crate) fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
         format!("cannot write to the log {}: {error}", log.display()),
@@ -968,7 +968,8 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Drop an ordinary record that recovery proved was interrupted at EOF.
     /// The caller must validate ownership state before invoking this method.
-    pub(crate) fn truncate_incomplete_tail(&mut self, valid_lsn: u64) -> io::Result<()> {
+    #[doc(hidden)]
+    pub fn truncate_incomplete_tail(&mut self, valid_lsn: u64) -> io::Result<()> {
         if valid_lsn < reddb_file::WAL_FILE_HEADER_BYTES as u64 || valid_lsn > self.current_lsn {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
