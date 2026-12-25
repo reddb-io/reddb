@@ -19,9 +19,12 @@ use super::checkpoint_exchange::{Build, Piece};
 use super::commit::StoreCommitCoordinator;
 use super::*;
 
-/// A delta below this is written by the checkpoint itself, with the writers
-/// stopped: about 20 milliseconds.
-const SLICED_FROM_ROWS: usize = 512;
+/// Changed rows that are left to the checkpoint itself, which writes them with
+/// the writers stopped. Shared by the collections that have any: 16 of them
+/// with 512 rows each were 100 to 200 milliseconds.
+const LEFT_ROWS: usize = 512;
+/// A delta below this is not worth the stops of a pass.
+const SLICED_FROM_ROWS_MIN: usize = 64;
 /// How long an exchange holds the writers. The pages of a piece follow from
 /// what the exchange before it took.
 const EXCHANGE_HOLD: Duration = Duration::from_millis(5);
@@ -135,13 +138,14 @@ impl UnifiedStore {
         names.sort_unstable();
         let mut any = false;
         for _ in 0..ROUNDS_MAX {
+            let sliced_from = self.sliced_from_rows(&names);
             let mut written = false;
             for name in &names {
                 let Some(manager) = self.get_collection(name) else {
                     continue;
                 };
                 if manager.has_backing() {
-                    written |= self.publish_passes(pager, commit, name, &manager)? > 0;
+                    written |= self.publish_passes(pager, commit, name, &manager, sliced_from)? > 0;
                 }
             }
             any |= written;
@@ -152,12 +156,26 @@ impl UnifiedStore {
         Ok(any)
     }
 
+    /// The length from which a delta goes in pieces, for each collection alike.
+    fn sliced_from_rows(&self, names: &[String]) -> usize {
+        let changing = names
+            .iter()
+            .filter_map(|name| Some((name, self.get_collection(name)?)))
+            .filter(|(name, manager)| {
+                manager.has_backing()
+                    && self.checkpoint_mutations(name, manager) >= SLICED_FROM_ROWS_MIN as u64
+            })
+            .count();
+        (LEFT_ROWS / changing.max(1)).max(SLICED_FROM_ROWS_MIN)
+    }
+
     fn publish_passes(
         &self,
         pager: &Pager,
         commit: &StoreCommitCoordinator,
         name: &str,
         manager: &Arc<SegmentManager>,
+        sliced_from: usize,
     ) -> Result<usize, StoreError> {
         struct EndOfSlices<'a>(&'a UnifiedStore, &'a str);
         impl Drop for EndOfSlices<'_> {
@@ -170,7 +188,8 @@ impl UnifiedStore {
         let mut share = 1.0;
         let mut passes = 0;
         while passes < PASSES_MAX {
-            let Some(rows) = self.publish_delta_in_slices(pager, commit, name, manager, share)?
+            let Some(rows) =
+                self.publish_delta_in_slices(pager, commit, name, manager, sliced_from, share)?
             else {
                 break;
             };
@@ -194,9 +213,10 @@ impl UnifiedStore {
         commit: &StoreCommitCoordinator,
         name: &str,
         manager: &Arc<SegmentManager>,
+        sliced_from: usize,
         share: f64,
     ) -> Result<Option<usize>, StoreError> {
-        let Some(delta) = self.list_delta(name, manager) else {
+        let Some(delta) = self.list_delta(name, manager, sliced_from) else {
             return Ok(None);
         };
         commit.sync_pending().map_err(StoreError::Io)?;
@@ -351,17 +371,22 @@ impl UnifiedStore {
         }) || !manager.backing_is_free()
     }
 
-    fn list_delta(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<ListedDelta> {
+    fn list_delta(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        sliced_from: usize,
+    ) -> Option<ListedDelta> {
         // An upper bound but for the removals from the base, without stopping
         // the writers of a quiet collection.
         if self.checkpoint_mutations(name, manager) + (manager.backing_removed_count() as u64)
-            < SLICED_FROM_ROWS as u64
+            < sliced_from as u64
             && self
                 .checkpoint_versions
                 .read()
                 .get(name)
                 .and_then(|version| version.deferred_rows.as_ref())
-                .is_none_or(|rows| rows.len() < SLICED_FROM_ROWS)
+                .is_none_or(|rows| rows.len() < sliced_from)
         {
             return None;
         }
@@ -391,7 +416,7 @@ impl UnifiedStore {
         let last = trees.get(name)?.last_key().ok()??;
         drop(trees);
         let changed = rows.partition_point(|id| id.raw().to_be_bytes()[..] <= last[..]);
-        if changed < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
+        if changed < sliced_from || self.delta_not_ready(name, manager, &rows).is_some() {
             return None;
         }
         let revisions = manager.checkpoint_revisions();
