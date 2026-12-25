@@ -98,6 +98,10 @@ CREATE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH
 DROP INDEX IF EXISTS idx_email ON users
 ```
 
+**Use a new name for every index.** Without `IF NOT EXISTS`, `CREATE INDEX` replaces an index
+of the same name on the same table, without an error. When the old one was `UNIQUE`, the table
+accepts duplicates from then on.
+
 ## Indexes and transactions
 
 **While a transaction is open, queries don't use indexes.** Run single statements without

@@ -50,6 +50,8 @@ The public envelope field names are reserved system fields. Do not define user
 columns or top-level document, KV, node, or edge properties named `rid`,
 `collection`, `kind`, `tenant`, `created_at`, or `updated_at`.
 
+[Views](../query/views.md#the-rid-of-a-row) return the `rid` when you ask for it by name.
+
 ## SELECT
 
 | Syntax | Example | Status |
@@ -74,14 +76,23 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `EXISTS` / `NOT EXISTS` | `SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)` | supported |
 | `IN (subquery)` | `SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)` | supported |
 | CTEs | `WITH active AS (SELECT * FROM users WHERE active = true) SELECT * FROM active` | supported |
+| CTEs with a column list | `WITH v (user_id) AS (SELECT user_id FROM orders) SELECT u.id FROM users u JOIN v ON v.user_id = u.id` | supported; a [`JOIN` needs the list](limitations.md#known-issues) |
+| Subquery in `FROM` | `SELECT q.id FROM (SELECT id, age FROM users) q WHERE q.age > 21` | supported |
 | Time travel `AS OF` | `SELECT * FROM orders AS OF TAG 'v1.0'` | supported |
 
 `ON` of an inner join takes the same conditions as `WHERE`. When none of them
 compares a column of one table with a column of the other, every combination of
 rows is read and tested, as in `CROSS JOIN ... WHERE`. In a `LEFT`, `RIGHT` or
 `FULL` join, and in a join with a graph, path or vector search, `ON` takes a
-single `column = column` comparison and refuses a value. A join doesn't support
-a subquery in `ON` or `WHERE`.
+single `column = column` comparison and refuses a value.
+
+With a join, `WHERE`, the select list and the `ON` of an inner join take `IN (SELECT ...)`,
+`NOT IN (SELECT ...)` and a comparison with a single value, such as
+`o.total > (SELECT AVG(total) FROM orders)`. `EXISTS` is a syntax error there, and so
+is a subquery on the right side of the `JOIN`.
+
+A column list after a `WITH` name must have as many names as its `SELECT` has columns, and
+that `SELECT` can't be `SELECT *`.
 
 ## DML
 
@@ -123,7 +134,7 @@ a subquery in `ON` or `WHERE`.
 | `SHOW SAMPLE <collection> [LIMIT n]` | `SHOW SAMPLE users LIMIT 5` | supported |
 | `SHOW STATS [collection]` | `SHOW STATS users` | supported |
 | `SCRUB [BACKGROUND BUDGET n]` | `SCRUB BACKGROUND BUDGET 128` | supported |
-| `CREATE VIEW` / `CREATE MATERIALIZED VIEW` | `CREATE VIEW active AS SELECT * FROM users WHERE active = true` | supported |
+| `CREATE VIEW` / `CREATE MATERIALIZED VIEW` | `CREATE VIEW active AS SELECT * FROM users WHERE active = true` | supported; a view takes no writes, and regular views are [gone after a restart](../query/views.md#limitations) |
 | `DROP [MATERIALIZED] VIEW` | `DROP MATERIALIZED VIEW active` | supported |
 | `REFRESH MATERIALIZED VIEW` | `REFRESH MATERIALIZED VIEW active` | supported |
 | `CREATE COLLECTION ... KIND ...` | `CREATE COLLECTION event_log KIND stream` (also `ledger`, `blockchain`, `vector.turbo DIM n`, `document`, `graph`, `metrics`) | supported |
@@ -152,6 +163,9 @@ a subquery in `ON` or `WHERE`.
 | `CASE WHEN ... THEN ... ELSE ... END` | `CASE WHEN age >= 18 THEN 'adult' ELSE 'minor' END` | common branch type | supported |
 
 ## Builtins and Aggregates
+
+An unknown function, or a scalar function with a wrong number of arguments, is an
+error, and the statement changes nothing. See [Scalar Functions](../query/scalar-functions.md).
 
 | Function | Signature | Example | Return type | Status |
 | --- | --- | --- | --- | --- |
