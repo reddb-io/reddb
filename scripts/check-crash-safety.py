@@ -354,6 +354,10 @@ class Client(threading.Thread):
         if self.style == "http":
             self.r.done[SHORT_WAY if answer.tag == "runtime-dml-fast" else "one-row UPDATE over HTTP, long way"] += 1
 
+    def as_text(self):
+        """The short way takes a sum with a constant, sent as text, and not a statement with values (51735353472)."""
+        return self.style == "text" or bool(self.state.get("short")) and self.rng.random() < 0.6
+
     def one_row(self):
         """An UPDATE by the key of columns without an index."""
         rows, state = self.state["rows"], self.state
@@ -364,7 +368,11 @@ class Client(threading.Thread):
         _, v, note = rows[key]
         changes = {key: (ver, v, note)}
         self.r.doubt = {"rows": changes, "ver": ver}
-        answer = self.ask("UPDATE item SET ver = $1, chk = $2 WHERE id = $3", [ver, checksum(key, ver, v), key], True)
+        if self.as_text():
+            more = ver - rows[key][0]
+            answer = self.ask(f"UPDATE item SET ver = ver + {more}, chk = chk + {more * 13} WHERE id = {key}")
+        else:
+            answer = self.ask("UPDATE item SET ver = $1, chk = $2 WHERE id = $3", [ver, checksum(key, ver, v), key], True)
         self.r.doubt = None
         if answer.error:
             self.refusal("update of one row", answer.error)
@@ -446,7 +454,8 @@ class Client(threading.Thread):
         """No update may get lost between clients."""
         key = self.rng.randrange(COUNTERS)
         self.r.doubt = {"counter": key}
-        answer = self.ask("UPDATE counter SET n = n + 1 WHERE id = $1", [key], True)
+        answer = (self.ask(f"UPDATE counter SET n = n + 1 WHERE id = {key}") if self.as_text() else
+                  self.ask("UPDATE counter SET n = n + 1 WHERE id = $1", [key], True))
         self.r.doubt = None
         if answer.error:
             self.refusal("counter", answer.error)
