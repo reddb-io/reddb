@@ -547,10 +547,9 @@ struct RunningCopy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyStage {
-    /// The rows are being written.
-    Rows,
-    /// The changes since are being written. Statements wait that long.
-    Changes(std::time::Duration),
+    /// The rows are being written, or the changes since, or another collection
+    /// of the same checkpoint.
+    Writing,
     /// It waits for its checkpoint, which has room for so many changes.
     Ready(usize),
     /// Its checkpoint holds the writers and wants nobody to wait outside.
@@ -561,8 +560,7 @@ impl RunningCopy {
     /// How long a statement that writes to the collection waits.
     fn wait(&self) -> std::time::Duration {
         let wait = match self.stage {
-            CopyStage::Rows => self.changes.entries() >= self.changes_max / 2,
-            CopyStage::Changes(wait) => return wait,
+            CopyStage::Writing => self.changes.entries() >= self.changes_max / 2,
             CopyStage::Ready(room) => self.changes.entries() >= room,
             CopyStage::Checkpoint => false,
         };
@@ -571,6 +569,41 @@ impl RunningCopy {
         } else {
             std::time::Duration::ZERO
         }
+    }
+}
+
+/// How fast statements go on with the collections that are being copied, all
+/// of them together. Each takes its turn, the turns are at even distances, and
+/// so all wait a little instead of some for long.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// From the turn of one row to the next.
+    apart: std::time::Duration,
+    next: std::time::Instant,
+    /// Nobody waits after that, if the copy forgets to say so.
+    until: std::time::Instant,
+}
+
+/// How long a pace counts after the copy last asked for it.
+const PACE_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Pace {
+    /// How long a statement with so many rows waits for its turn.
+    fn turn(&mut self, rows: usize, now: std::time::Instant) -> std::time::Duration {
+        if now >= self.until {
+            return std::time::Duration::ZERO;
+        }
+        // It alone may be faster than the copy, and waits for each of its rows.
+        if rows > ROWS_NOT_ANNOUNCED {
+            return copy_wait_for_rows(rows);
+        }
+        let turn = self.next.max(now);
+        let wait = turn - now;
+        if wait >= COPY_WAIT_MAX {
+            return COPY_WAIT_MAX;
+        }
+        self.next = turn + self.apart * rows.max(1) as u32;
+        wait
     }
 }
 
@@ -669,6 +702,10 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// each have their own changed rows (`M-14` Stage 1B).
     next_staging_id: u64,
     staging_first_pubs: HashMap<u64, RunningCopy>,
+    /// Rows of the statements that wrote to these collections since the first
+    /// of them was registered, as far as the statements know them.
+    rows_let_through: u64,
+    pace: Option<Pace>,
     prewrite: PrewriteEpochState,
     cur_sparse_validate_ms: u64,
     cur_sparse_data_ms: u64,
@@ -734,6 +771,10 @@ impl VolumeDeltaCoordinator {
         changes_max: usize,
     ) -> u64 {
         let mut state = self.state.lock();
+        if state.staging_first_pubs.is_empty() {
+            state.rows_let_through = 0;
+            state.pace = None;
+        }
         state.next_staging_id = state.next_staging_id.wrapping_add(1).max(1);
         let staging_id = state.next_staging_id;
         state.staging_first_pubs.insert(
@@ -743,7 +784,7 @@ impl VolumeDeltaCoordinator {
                 collection: collection.to_owned(),
                 changes,
                 changes_max,
-                stage: CopyStage::Rows,
+                stage: CopyStage::Writing,
             },
         );
         self.staging_in_flight_count.store(
@@ -772,6 +813,32 @@ impl VolumeDeltaCoordinator {
         self.changed.notify_all();
     }
 
+    pub(super) fn rows_let_through(&self) -> u64 {
+        self.state.lock().rows_let_through
+    }
+
+    /// Let statements write to the copied collections with so many rows a
+    /// second. `None`: as fast as they can. It counts for `PACE_KEPT`.
+    pub(super) fn set_pace(&self, rows_per_second: Option<f64>) {
+        let now = std::time::Instant::now();
+        let mut state = self.state.lock();
+        let next = state.pace.map_or(now, |pace| pace.next);
+        state.pace = rows_per_second.map(|rows| Pace {
+            apart: std::time::Duration::from_secs_f64(1.0 / rows.max(1.0)),
+            next,
+            until: now + PACE_KEPT,
+        });
+    }
+
+    pub(super) fn keep_pace(&self) {
+        let now = std::time::Instant::now();
+        if let Some(pace) = self.state.lock().pace.as_mut() {
+            if now < pace.until {
+                pace.until = now + PACE_KEPT;
+            }
+        }
+    }
+
     /// Let a statement that is about to write wait for the copy of its table,
     /// if that would not keep up otherwise. Call it with no lock held.
     fn wait_for_slow_copies(
@@ -782,16 +849,32 @@ impl VolumeDeltaCoordinator {
     ) {
         let thread = std::thread::current().id();
         let mut state = self.state.lock();
-        let slow: Vec<(u64, std::time::Duration)> = state
+        let touched: Vec<(u64, std::time::Duration)> = state
             .staging_first_pubs
             .iter()
-            .filter(|(_, copy)| copy.thread != thread)
+            .filter(|(_, copy)| copy.thread != thread && touches(&copy.collection))
             .map(|(id, copy)| (*id, copy.wait()))
-            .filter(|(id, wait)| {
-                !wait.is_zero() && touches(&state.staging_first_pubs[id].collection)
-            })
+            .collect();
+        if touched.is_empty() {
+            return;
+        }
+        state.rows_let_through += rows.max(1) as u64;
+        let slow: Vec<(u64, std::time::Duration)> = touched
+            .into_iter()
+            .filter(|(_, wait)| !wait.is_zero())
             .collect();
         let Some(wait) = slow.iter().map(|(_, wait)| *wait).max() else {
+            let now = std::time::Instant::now();
+            let wait = state
+                .pace
+                .as_mut()
+                .map_or(std::time::Duration::ZERO, |pace| pace.turn(rows, now))
+                .min(max_wait);
+            if !wait.is_zero() {
+                state.telemetry.note_copy_wait(wait);
+                drop(state);
+                std::thread::sleep(wait);
+            }
             return;
         };
         let wait = wait.max(copy_wait_for_rows(rows)).min(max_wait);
@@ -1516,14 +1599,25 @@ impl FirstPublicationTracker {
     }
 }
 
+/// While it lives no statement starts a copy of the collection.
+pub(super) struct StagingClaim {
+    tracker: Arc<parking_lot::Mutex<FirstPublicationTracker>>,
+    collection: String,
+}
+
+impl Drop for StagingClaim {
+    fn drop(&mut self) {
+        self.tracker.lock().release_staging_claim(&self.collection);
+    }
+}
+
 /// Held by `prepare_paced_primary` while it copies a collection and until the
 /// checkpoint has published the copy: concurrent foreground statements then
 /// launch no competing one (`M-14` Stage 1). It collects the rows that change
 /// meanwhile, for as long as the memory allows.
 pub(super) struct StagingFirstPublicationGuard {
-    tracker: Arc<parking_lot::Mutex<FirstPublicationTracker>>,
+    _claim: StagingClaim,
     coordinator: Arc<VolumeDeltaCoordinator>,
-    collection: String,
     staging_id: u64,
     pub(super) changes: Arc<crate::storage::unified::ChangeWatch>,
     pub(super) changes_max: usize,
@@ -1539,7 +1633,6 @@ impl Drop for StagingFirstPublicationGuard {
     fn drop(&mut self) {
         self.coordinator
             .unregister_first_pub_staging(self.staging_id);
-        self.tracker.lock().release_staging_claim(&self.collection);
     }
 }
 
@@ -2435,14 +2528,22 @@ impl UnifiedStore {
         true
     }
 
+    pub(super) fn claim_staging(&self, collection: &str) -> StagingClaim {
+        self.first_publications
+            .lock()
+            .acquire_staging_claim(collection);
+        StagingClaim {
+            tracker: Arc::clone(&self.first_publications),
+            collection: collection.to_owned(),
+        }
+    }
+
     pub(super) fn claim_staging_first_publication(
         &self,
         collection: &str,
         manager: &Arc<SegmentManager>,
     ) -> StagingFirstPublicationGuard {
-        self.first_publications
-            .lock()
-            .acquire_staging_claim(collection);
+        let claim = self.claim_staging(collection);
         let changes_max = self
             .config
             .resident_memory_bytes_max
@@ -2456,9 +2557,8 @@ impl UnifiedStore {
             changes_max,
         );
         StagingFirstPublicationGuard {
-            tracker: Arc::clone(&self.first_publications),
+            _claim: claim,
             coordinator: Arc::clone(&self.volume_deltas),
-            collection: collection.to_owned(),
             staging_id,
             changes,
             changes_max,
@@ -4343,6 +4443,32 @@ mod reader_deferral_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statements_take_turns_at_even_distances() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let new = || Pace {
+            apart: Duration::from_millis(1),
+            next: now,
+            until: now + PACE_KEPT,
+        };
+        let mut pace = new();
+        let waits: Vec<u128> = (0..5).map(|_| pace.turn(1, now).as_millis()).collect();
+        assert_eq!(waits, [0, 1, 2, 3, 4]);
+        assert_eq!(pace.turn(0, now).as_millis(), 5, "rows it does not know");
+        // Whoever comes later has not to wait for turns that went by.
+        assert!(pace.turn(1, now + Duration::from_millis(50)).is_zero());
+        // Nobody waits longer than that, however many are waiting.
+        let mut pace = new();
+        assert!((0..1_000).all(|_| pace.turn(1, now) <= COPY_WAIT_MAX));
+        // One with many rows waits for all of them, and nobody waits for it.
+        let mut pace = new();
+        assert_eq!(pace.turn(20_000, now), copy_wait_for_rows(20_000));
+        assert!(pace.turn(1, now).is_zero());
+        // It ends by itself.
+        assert!(new().turn(1, now + PACE_KEPT).is_zero());
+    }
 
     /// Reclaim is told its share from the bound while the bound allows it: one
     /// below the rows of the delta would let it outgrow the delta (B-516).
