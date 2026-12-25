@@ -658,6 +658,7 @@ struct ConfigReads {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
+mod log_batch;
 pub(crate) mod publication_fence;
 mod range_cursor;
 pub(crate) use range_cursor::RangeCursor;

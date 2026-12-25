@@ -398,3 +398,37 @@ fn a_freed_row_without_index_entries_is_still_found() {
         assert_eq!(numbers(&runtime, 2, &sql, "id").len() as i64, MANY, "{sql}");
     }
 }
+
+/// So many rows that the log batch gives them up before it is written. A
+/// start without a save, and one after a save, find all of them.
+#[test]
+fn an_update_whose_log_batch_is_freed_is_in_the_file() {
+    const ROWS: i64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 100;
+    for is_primary in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("batch.rdb");
+        let options = || {
+            let options = RedDBOptions::persistent(&path).with_auto_checkpoint(0);
+            if is_primary {
+                options.with_replication(ReplicationConfig::primary())
+            } else {
+                options
+            }
+        };
+        let mut runtime = table(options(), ROWS, &[INDEX]);
+        for (value, save) in [(1, false), (2, true)] {
+            let case = format!("primary: {is_primary}, value {value}, save: {save}");
+            assert_eq!(on(&runtime, 1, ADD_ONE), Ok(ROWS as u64), "{case}");
+            if save {
+                runtime.checkpoint().expect("save");
+            }
+            drop(runtime);
+            runtime = Arc::new(RedDBRuntime::with_options(options()).expect("start again"));
+            for condition in [format!("v = {value}"), format!("v + 0 = {value}")] {
+                let sql = format!("SELECT id FROM t WHERE {condition}");
+                let found = numbers(&runtime, 2, &sql, "id").len();
+                assert_eq!(found as i64, ROWS, "{case}: {condition}");
+            }
+        }
+    }
+}

@@ -1701,6 +1701,16 @@ struct PendingRows {
     rows: Option<usize>,
 }
 
+/// How many rows a log batch gives the next save to remember.
+pub(super) fn rows_to_remember(actions: &[StoreWalAction]) -> usize {
+    let rows = actions.iter().map(|action| match action {
+        StoreWalAction::UpsertEntityRecord { .. } => 1,
+        StoreWalAction::BulkUpsertEntityRecords { records, .. } => records.len(),
+        _ => 0,
+    });
+    rows.sum()
+}
+
 impl UnifiedStore {
     pub(super) fn posting_limits(&self) -> PostingLimits {
         PostingLimits::for_memory(self.config.resident_memory_bytes_max)
@@ -3145,6 +3155,25 @@ impl UnifiedStore {
             .carry_past_tail_cut(generation);
     }
 
+    /// [`Self::remember_checkpoint_rows`] for a batch whose rows can be freed
+    /// already: `freed` has their bytes then.
+    pub(super) fn remember_logged_batch(
+        &self,
+        actions: Vec<StoreWalAction>,
+        references: super::checkpoint_wal::CheckpointWalBatch,
+        freed: Option<super::log_batch::RowBytes>,
+    ) {
+        if self.pager.is_some() {
+            if let Some(freed) = freed {
+                let mut retained = self.checkpoint_durable_rows.write();
+                for (collection, bytes) in freed {
+                    retained.record_dirty_bytes(&collection, bytes);
+                }
+            }
+        }
+        self.remember_checkpoint_rows(actions, references);
+    }
+
     /// Called only after the WAL append succeeds. The ordinary inline KV path
     /// does not retain records here. The checkpoint's existing force_sync is
     /// the durability fence before any sparse projection changes pager pages.
@@ -3162,16 +3191,8 @@ impl UnifiedStore {
         let confirms_removals =
             self.config.resident_memory_bytes_max.is_some() && !self.is_read_only();
         let mut removed: Vec<(String, EntityId)> = Vec::new();
-        let total_records: usize = actions
-            .iter()
-            .map(|a| match a {
-                StoreWalAction::UpsertEntityRecord { .. } => 1,
-                StoreWalAction::BulkUpsertEntityRecords { records, .. } => records.len(),
-                _ => 0,
-            })
-            .sum();
         let skip_row_retention =
-            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            rows_to_remember(&actions) > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
