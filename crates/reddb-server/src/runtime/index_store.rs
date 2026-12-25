@@ -3498,7 +3498,11 @@ impl IndexStore {
         let mut failure: Option<crate::api::RedDBError> = None;
 
         manager.try_for_each_entity(read_bytes_max, |entity| {
-            if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+            if !matches!(
+                entity.kind,
+                crate::storage::EntityKind::TableRow { .. }
+                    | crate::storage::EntityKind::TimeSeriesPoint(_)
+            ) {
                 return true;
             }
             if check_row_bytes {
@@ -3509,6 +3513,21 @@ impl IndexStore {
                     )));
                     return false;
                 }
+            }
+            if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+                row_count += 1;
+                for index in &relevant {
+                    let columns = index.columns.iter();
+                    let fields: Vec<_> = columns
+                        .filter_map(|column| {
+                            let value = index_field_value_of_point(point, column)?;
+                            Some((column.clone(), value.into_owned()))
+                        })
+                        .collect();
+                    growth =
+                        growth.saturating_add(estimate_registered_index_growth(index, &fields));
+                }
+                return true;
             }
             let crate::storage::EntityData::Row(row) = &entity.data else {
                 return true;
@@ -3619,6 +3638,16 @@ impl IndexStore {
             }
         });
         if !all_direct {
+            return Ok(false);
+        }
+        // Only table rows take the short way. A time series has only points,
+        // so its first one tells.
+        let mut points = false;
+        manager.try_for_each_entity(read_bytes_max, |entity| {
+            points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
+            false
+        })?;
+        if points {
             return Ok(false);
         }
 
@@ -6542,6 +6571,38 @@ pub(crate) fn index_field_value_from<'a>(
     }
     let root_value = field_value(root)?;
     super::join_filter::resolve_runtime_document_path_from_value(root_value, tail).map(Cow::Owned)
+}
+
+/// A point keeps its metric, time and value outside its other fields.
+pub(crate) fn index_field_value_of_point<'a>(
+    point: &'a crate::storage::TimeSeriesData,
+    column: &str,
+) -> Option<Cow<'a, Value>> {
+    match column {
+        "metric" => Some(Cow::Owned(Value::text(point.metric.as_str()))),
+        "timestamp_ns" | "timestamp" | "time" => {
+            Some(Cow::Owned(Value::UnsignedInteger(point.timestamp_ns)))
+        }
+        "value" => Some(Cow::Owned(Value::Float(point.value))),
+        _ => index_field_value_from(column, |name| point.fields.get(name)),
+    }
+}
+
+/// Everything an index can read from `entity`.
+pub(crate) fn index_fields_snapshot(
+    entity: &crate::storage::UnifiedEntity,
+) -> Vec<(String, Value)> {
+    let crate::storage::EntityData::TimeSeries(point) = &entity.data else {
+        return crate::application::ports::entity_row_fields_snapshot(entity);
+    };
+    let own = ["metric", "timestamp_ns", "timestamp", "time", "value"];
+    let own = own.into_iter().filter_map(|column| {
+        let value = index_field_value_of_point(point, column)?;
+        Some((column.to_string(), value.into_owned()))
+    });
+    let others = point.fields.iter();
+    let others = others.map(|(name, value)| (name.clone(), value.clone()));
+    own.chain(others).collect()
 }
 
 fn derive_index_entities_for_column(

@@ -6,8 +6,8 @@ pub(crate) mod subtree_summary;
 pub use subtree_summary::{subtree_summary_stats, SubtreeSummaryStatsSnapshot};
 
 use super::index_store::{
-    index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
-    IndexMethodKind, IndexStore, RegisteredIndex,
+    index_field_value_for_entity, index_field_value_from_entity, IndexMethodKind, IndexStore,
+    RegisteredIndex,
 };
 use super::old_index_entries::OldEntries;
 use super::{RedDBRuntime, RuntimeInner};
@@ -377,14 +377,7 @@ impl BtreeProjection {
                     }
                 }
                 (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
-                    match column.as_str() {
-                        "metric" => Some(std::borrow::Cow::Owned(Value::text(ts.metric.as_str()))),
-                        "timestamp_ns" | "timestamp" | "time" => Some(std::borrow::Cow::Owned(
-                            Value::UnsignedInteger(ts.timestamp_ns),
-                        )),
-                        "value" => Some(std::borrow::Cow::Owned(Value::Float(ts.value))),
-                        _ => index_field_value_from(column, |name| ts.fields.get(name)),
-                    }
+                    super::index_store::index_field_value_of_point(ts, column)
                 }
                 _ => return Ok(None),
             };

@@ -2341,7 +2341,7 @@ mod secret_storage_tests;
 #[cfg(test)]
 mod short_write_tests;
 mod side_values;
-pub(crate) use index_store::value_to_bytes_cow;
+pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod old_index_entries;
 mod paged_btree_index;
 mod paged_count;
