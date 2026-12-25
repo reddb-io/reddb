@@ -2697,6 +2697,12 @@ impl StoreCommitCoordinator {
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Ok(None);
         }
+        // Definitions that ran beside the copy finished epochs of their own
+        // and left the validation to the next cut, which is this one. The
+        // caller has made sure that none is active.
+        if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
+            self.release_completed_ownership_wal()?;
+        }
         self.cut_wal(boundary, runtime_snapshots_durable, ahead)
             .map(Some)
     }
