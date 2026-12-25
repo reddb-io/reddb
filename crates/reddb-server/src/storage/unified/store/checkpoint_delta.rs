@@ -1863,13 +1863,20 @@ impl UnifiedStore {
         {
             return None;
         }
+        static LARGE_FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let large_from = *LARGE_FROM.get_or_init(|| {
+            std::env::var("REDDB_EXPERIMENT_LARGE_FROM")
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(MAINTENANCE_PACED_FROM_ROWS)
+        });
         let large: Vec<(String, Arc<SegmentManager>)> = self
             .resident
             .collections
             .read()
             .iter()
             .filter(|(name, _)| without_room.is_none_or(|one| one == name.as_str()))
-            .filter(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS)
+            .filter(|(_, manager)| manager.count() as u64 > large_from)
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
         if large.is_empty() {
