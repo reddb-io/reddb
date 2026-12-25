@@ -1490,6 +1490,9 @@ struct RuntimeInner {
     /// survive a restart. Persistence is a Phase 3 follow-up.
     views: parking_lot::RwLock<HashMap<String, Arc<reddb_rql::ast::CreateViewQuery>>>,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
+    /// Views whose collection may have the contract of a table by mistake, and
+    /// whose rows nobody has looked at yet.
+    altered_views: parking_lot::Mutex<HashSet<String>>,
     /// Per-collection retention sweeper state (issue #584 slice 12).
     /// Tracks `last_sweep_at_ms`, row/segment retirement totals, and
     /// the latest pending-rows estimate that feeds `red.retention`.
