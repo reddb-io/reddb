@@ -678,9 +678,6 @@ pub struct GrowingSegment {
     // same bounded set of physical IDs, including versions removed by GC.
     checkpoint_latest_mutations: HashMap<EntityId, u64>,
     checkpoint_mutation_floor: u64,
-    /// The revision at which a row that was here already changed or went away.
-    /// Rows that only arrive do not count.
-    last_row_change: u64,
     /// Approximate payload bytes of the entities physically resident in this
     /// segment. Resident means "still occupying memory", which includes
     /// tombstoned entities in flat mode (their slot must stay so positional
@@ -1023,7 +1020,6 @@ impl GrowingSegment {
             checkpoint_mutations: std::collections::VecDeque::new(),
             checkpoint_latest_mutations: HashMap::new(),
             checkpoint_mutation_floor: 0,
-            last_row_change: 0,
             memory_bytes: AtomicU64::new(0),
             dead_entity_bytes: 0,
             dead_resident_count: 0,
@@ -1116,18 +1112,6 @@ impl GrowingSegment {
             .push_back((self.checkpoint_revision, id));
     }
 
-    /// Like [`Self::mark_checkpoint_entity_dirty`], for a row that was in the
-    /// table before.
-    fn mark_changed_row_dirty(&mut self, id: EntityId) {
-        self.mark_checkpoint_entity_dirty(id);
-        self.last_row_change = self.checkpoint_revision;
-    }
-
-    /// Whether a row that was in the table already changed after `revision`.
-    pub(crate) fn rows_changed_since(&self, revision: u64) -> bool {
-        self.last_row_change > revision
-    }
-
     /// Constant-time bound for pacing. Only a fully covered suffix can use
     /// the journal cardinality. Entries predating the cut can overcount it.
     pub(crate) fn checkpoint_row_bound(&self, revision: u64) -> Option<usize> {
@@ -1215,7 +1199,7 @@ impl GrowingSegment {
         &mut self,
         entity: &UnifiedEntity,
     ) -> Result<UpdateIndexSnapshot, SegmentError> {
-        self.mark_changed_row_dirty(entity.id);
+        self.mark_checkpoint_entity_dirty(entity.id);
         let invalidate_unique = {
             let indexes = self.unique_key_lookup.read();
             !indexes.is_empty()
@@ -1382,7 +1366,7 @@ impl GrowingSegment {
                 hdr.xmax = updated_xmax;
             }
         }
-        self.mark_changed_row_dirty(id);
+        self.mark_checkpoint_entity_dirty(id);
         Some(postimage)
     }
 
@@ -1428,7 +1412,7 @@ impl GrowingSegment {
             }
         }
         if record_dirty {
-            self.mark_changed_row_dirty(id);
+            self.mark_checkpoint_entity_dirty(id);
         }
         true
     }
@@ -1441,7 +1425,6 @@ impl GrowingSegment {
             .checked_add(1)
             .expect("segment mutation counter must not overflow");
         self.checkpoint_mutation_floor = self.checkpoint_revision;
-        self.last_row_change = self.checkpoint_revision;
         self.checkpoint_latest_mutations.clear();
         self.checkpoint_mutations.clear();
     }
@@ -1459,7 +1442,7 @@ impl GrowingSegment {
 
     /// Preserve the first removal order, including repeated flat deletes.
     fn record_tombstone(&mut self, id: EntityId) -> bool {
-        self.mark_changed_row_dirty(id);
+        self.mark_checkpoint_entity_dirty(id);
         let ordinal = self.deleted.len();
         match self.deleted.entry(id) {
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2204,13 +2187,6 @@ impl GrowingSegment {
         self.mark_checkpoint_entity_dirty(id);
         self.adopt_entity(entity, metadata);
         self.last_write_at = current_unix_secs();
-    }
-
-    /// [`Self::adopt_dirty_entity`] for the new state of a row that is in the
-    /// published base.
-    pub(crate) fn adopt_changed_row(&mut self, entity: UnifiedEntity, metadata: Option<Metadata>) {
-        self.adopt_dirty_entity(entity, metadata);
-        self.last_row_change = self.checkpoint_revision;
     }
 
     /// Physically remove an entity without leaving a tombstone.
@@ -3710,7 +3686,7 @@ impl UnifiedSegment for GrowingSegment {
     fn get_mut(&mut self, id: EntityId) -> Option<&mut UnifiedEntity> {
         self.row_count.unavailable = true;
         self.publish_count();
-        self.mark_changed_row_dirty(id);
+        self.mark_checkpoint_entity_dirty(id);
         self.invalidate_unique_key_lookup();
         self.invalidate_graph_read_index();
         if self.deleted.contains_key(&id) || !self.state.is_writable() {
