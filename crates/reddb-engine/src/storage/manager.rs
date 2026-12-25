@@ -799,6 +799,8 @@ pub struct SegmentManager {
     row_constraint_stripe_gate: Arc<RwLock<()>>,
     row_constraint_stripes: Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]>,
     row_update_gate: Arc<RwLock<()>>,
+    /// How often `TRUNCATE` has emptied this collection since the start.
+    truncations: AtomicU64,
     /// Collection name
     collection: String,
     /// Configuration
@@ -912,6 +914,7 @@ impl SegmentManager {
             row_constraint_stripe_gate: Arc::new(RwLock::new(())),
             row_constraint_stripes: Arc::new(std::array::from_fn(|_| CachePaddedMutex::new())),
             row_update_gate: Arc::new(RwLock::new(())),
+            truncations: AtomicU64::new(0),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
@@ -977,6 +980,16 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn row_constraint_stripes(&self) -> Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]> {
         Arc::clone(&self.row_constraint_stripes)
+    }
+
+    #[doc(hidden)]
+    pub fn note_truncation(&self) {
+        self.truncations.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[doc(hidden)]
+    pub fn truncations(&self) -> u64 {
+        self.truncations.load(Ordering::Acquire)
     }
 
     #[doc(hidden)]
