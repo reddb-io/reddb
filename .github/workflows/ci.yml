@@ -18,9 +18,11 @@ jobs:
       matrix:
         include:
           - { name: main, ref: 12160112e802314d9174ade65089eb098a3def15 }
-          - { name: gate, ref: 017f99aa713b7b1b8a135f6773518b8bc7d679da }
-          - { name: both, ref: ebbdc59b62a6e7e35cddf94f27cc0ba60f2399ea }
-          - { name: stacks, ref: "${{ github.sha }}" }
+          - { name: main979, ref: 017f99aa713b7b1b8a135f6773518b8bc7d679da }
+          - { name: p4209, ref: 95719422d116733123320fea2497c1bf4cb188c7 }
+          - { name: p4209x979, ref: 936f23efea79180caa63dc0623283e86fd2bf818 }
+          - { name: p4248, ref: ff4a0d6552ba2a86a6f492430823fe9da77850a8 }
+          - { name: p4248x979, ref: 2f1fe35308792ee501ae013a9e62360d920a71a2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -29,10 +31,11 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - name: A checkpoint that waits long writes every stack
-        if: matrix.name == 'stacks'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { path: tools }
+      - name: Log the waits at the gate, the same for every program
         run: |
-          python3 probe/diag.py .
+          python3 tools/probe/diag3.py . && rm -rf tools && git diff --stat
           echo "CARGO_PROFILE_RELEASE_FAST_DEBUG=line-tables-only" >> $GITHUB_ENV
           echo "CARGO_PROFILE_RELEASE_FAST_STRIP=none" >> $GITHUB_ENV
           echo "RUSTFLAGS=-C force-frame-pointers=yes" >> $GITHUB_ENV
@@ -43,7 +46,7 @@ jobs:
     name: Longest pauses, machine ${{ matrix.machine }}
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -56,17 +59,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in main gate both stacks; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 4 ]
+          for n in main main979 p4209 p4209x979 p4248 p4248x979; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 6 ]
           lscpu | grep "Model name"; free -m | head -2
           cd probe; rustc -O --edition 2021 -o load load.rs
-          python3 -u pauses.py ./load 12 main=../red-main gate=../red-gate both=../red-both 2>&1 | tee result.txt
+          python3 -u pauses.py ./load 10 main=../red-main main979=../red-main979 p4209=../red-p4209 p4209x979=../red-p4209x979 p4248=../red-p4248 p4248x979=../red-p4248x979 2>&1 | tee result.txt
           grep -q '^END' result.txt
   stuck:
-    name: Who still waits at the gate
+    name: Who waits at the gate, ${{ matrix.program }}
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [main, main979, p4209, p4209x979, p4248, p4248x979]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -75,21 +82,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in main gate both stacks; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 4 ]
+          for n in main main979 p4209 p4209x979 p4248 p4248x979; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 6 ]
           lscpu | grep "Model name"; free -m | head -2
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq gdb >/dev/null
           cd probe; rustc -O --edition 2021 -o load load.rs
-          python3 -u stuck.py ./load ../red-stacks 45 2>&1 | tee result.txt
+          python3 -u stuck.py ./load ../red-${{ matrix.program }} 30 512,1024 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: stacks, path: probe/stacks, retention-days: 14, if-no-files-found: ignore }
+        with: { name: "stacks-${{ matrix.program }}", path: probe/stacks, retention-days: 14, if-no-files-found: ignore }
   wait:
     name: Longest write beside checkpoints
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -98,10 +105,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in main gate both stacks; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 4 ]
+          for n in main main979 p4209 p4209x979 p4248 p4248x979; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-*; [ "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 6 ]
           lscpu | grep "Model name"; free -m | head -2
-          python3 -u fence_wait.py 5 main=./red-main fixed=./red-gate 2>&1 | tee result.txt
+          python3 -u fence_wait.py 5 main=./red-main fixed=./red-main979 2>&1 | tee result.txt
           grep -q '^END fails 0' result.txt
   lib:
     name: Library tests and Clippy

@@ -45,14 +45,21 @@ def once(name, case):
                 for l in open(os.path.join(d, f), errors="replace"):
                     m = re.search(r"(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z", l)
                     if m: logs.append((datetime.fromisoformat(m[1][:26] + "+00:00").timestamp() * 1e3 - (time.time() - time.monotonic()) * 1e3, re.sub(r"\x1b\[[0-9;]*m", "", l.strip())))
+    shift = (time.time() - time.monotonic()) * 1e3; gate = []
+    for l in open(W + "/log", errors="replace"):
+        m = re.match(r"GATE at=(\d+) who=(\w+) ms=(\d+) got=(\w+) fence=(\w+)", l)
+        if m: gate.append((int(m[1]) - shift, int(m[3]), m[2], m[4] == "true", m[5] == "true"))
     seen = []
     for start, end, n in groups:
         inside = max((min(x + t, end) - max(x, start) for x, t in probe if x < end and x + t > start), default=0); s = [x for x in samples if start - 25 <= x[0] <= end + 25]
         diff = [s[-1][i] - s[0][i] for i in range(1, 7)] if len(s) > 1 else [0] * 6
         m = [x for x in memory if x[0] <= start][-1:] + [x for x in memory if x[0] > start and x[0] <= end + 400]
-        seen.append(dict(freed_times=round(m[-1][1] - m[0][1]) if m else None, freed_mb=round((m[-1][2] - m[0][2]) / 2**20, 1) if m else None, used_mb=round(m[0][3] / 2**20) if m else None, ms=round(end - start), writes=n, disk_wait_ms=round(inside), device_writes=diff[0], device_mb=diff[1], steal_ms=diff[4], server_cpu_ms=round(diff[5]), in_flight=max((x[4] for x in s), default=0)))
+        at_gate = [g for g in gate if g[0] - g[1] < end and g[0] > start]
+        over = {w: max((g[1] for g in at_gate if g[2] == w), default=0) for w in ("checkpoint", "statement")}
+        seen.append(dict(gate_checkpoint_ms=over["checkpoint"], gate_statement_ms=over["statement"], freed_times=round(m[-1][1] - m[0][1]) if m else None, freed_mb=round((m[-1][2] - m[0][2]) / 2**20, 1) if m else None, used_mb=round(m[0][3] / 2**20) if m else None, ms=round(end - start), writes=n, disk_wait_ms=round(inside), device_writes=diff[0], device_mb=diff[1], steal_ms=diff[4], server_cpu_ms=round(diff[5]), in_flight=max((x[4] for x in s), default=0)))
         if end - start > 250: print("  LONG", name, seen[-1], *["\n     " + l[:330] for t, l in logs if start - 300 <= t <= end + 50][:14], flush=True)
     r["freed"] = [round(memory[-1][1] - memory[0][1]), round((memory[-1][2] - memory[0][2]) / 2**20)]; r["most_used_mb"] = round(max(x[4] for x in memory) / 2**20); r["denied"] = round(memory[-1][5])
+    r["gate"] = [list(g[1:]) for g in gate]
     r.pop("late"); r["groups"] = seen; r["probe_p99"] = round(sorted(t for _, t in probe)[len(probe) * 99 // 100], 1); r["probe_max"] = round(max(t for _, t in probe), 1)
     return r
 CASES = [(f"answers of 60 KB, budget {m} MB", "1-3", "0", 48, "90,5,5", [], False, 58000, m << 20) for m in (512, 1024)]
@@ -66,4 +73,17 @@ print("\n| case | program | per s | update p99 | pauses | pauses above 100 ms | 
 for (case, name), v in found.items():
     g = [x for r in v for x in r["groups"]]; long = [x for x in g if x["ms"] > 100]; own = [x["ms"] for x in g if x["disk_wait_ms"] < x["ms"] / 2]; m = lambda k: statistics.median(r[k] for r in v)
     print(f"| {case} | {name} | {m('per_s')} | {m('update_p99')} | {m('pauses')} | {len(long)} | {sum(x['disk_wait_ms'] >= x['ms'] / 2 for x in long)} | {max((x['ms'] for x in g), default=0)} | {max(own, default=0)} | {max(r['peak_mb'] for r in v)} | {sum(r['refused'] for r in v)} |")
+print("\nWaits of 20 ms or more at the gate")
+print("| case | program | who | holds the fence | waits | above 200 ms | above 1 s | ended by the time limit | longest ms | all ms |\n" + "|---" * 10 + "|")
+for (case, name), v in found.items():
+    for who in ("checkpoint", "statement"):
+        for fence in (True, False):
+            g = [x for r in v for x in r["gate"] if x[1] == who and x[3] == fence]
+            print(f"| {case} | {name} | {who} | {'yes' if fence else 'no'} | {len(g)} | {sum(x[0] > 200 for x in g)} | {sum(x[0] > 1000 for x in g)} | {sum(not x[2] for x in g)} | {max((x[0] for x in g), default=0)} | {sum(x[0] for x in g)} |")
+print("\nPauses above 100 ms, and whether someone waited at the gate meanwhile")
+print("| case | program | pauses | with a checkpoint at the gate | with a statement at the gate | with neither | longest with neither ms | rounds with a longer own pause than main |\n" + "|---" * 8 + "|")
+own = lambda r: max((x["ms"] for x in r["groups"] if x["disk_wait_ms"] < x["ms"] / 2), default=0)
+for (case, name), v in found.items():
+    g = [x for r in v for x in r["groups"] if x["ms"] > 100]; none = [x["ms"] for x in g if not x["gate_checkpoint_ms"] and not x["gate_statement_ms"]]
+    print(f"| {case} | {name} | {len(g)} | {sum(x['gate_checkpoint_ms'] > 0 for x in g)} | {sum(x['gate_statement_ms'] > 0 for x in g)} | {len(none)} | {max(none, default=0)} | {sum(own(a) > own(b) for a, b in zip(v, found[case, names[0]]))} of {len(v)} |")
 print("END")
