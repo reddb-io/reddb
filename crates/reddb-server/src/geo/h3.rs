@@ -16,6 +16,8 @@ use h3o::{
     CellIndex, LatLng, Resolution,
 };
 
+use crate::geo::EARTH_RADIUS_KM;
+
 pub const MIN_RESOLUTION: i64 = 0;
 pub const MAX_RESOLUTION: i64 = 15;
 
@@ -102,6 +104,96 @@ pub fn grid_disk(cell: u64, k: u32) -> Vec<u64> {
             .collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// The cells that can hold a point at most `radius_km` away from `(lat, lon)`.
+///
+/// `None` for an invalid coordinate and for a cover past [`MAX_COVER_RING`].
+/// The caller then reads the whole table.
+pub fn radius_cover_cells(lat: f64, lon: f64, radius_km: f64, res: u8) -> Option<Vec<u64>> {
+    // Rounding of the distances, which grows towards the antipode.
+    let slack = 1e-6 + radius_km * 1e-7;
+    ring_cover(lat, lon, radius_km, res, |center, reach_km| {
+        let distance_km = crate::geo::haversine_km(lat, lon, center.0, center.1);
+        // A distance that rounds to NaN proves nothing, so its cell stays.
+        distance_km.is_nan() || distance_km <= radius_km + reach_km + slack
+    })
+}
+
+/// The cells that can hold a point of a box, given in degrees as
+/// `[min_lat, min_lon, max_lat, max_lon]`.
+///
+/// `None` as in [`radius_cover_cells`], and for a box wider than half the globe,
+/// whose farthest point may not be a corner.
+pub fn bbox_cover_cells(bbox: [f64; 4], res: u8) -> Option<Vec<u64>> {
+    let [min_lat, min_lon, max_lat, max_lon] = bbox;
+    if max_lon - min_lon > 180.0 {
+        return None;
+    }
+    let (lat, lon) = ((min_lat + max_lat) / 2.0, (min_lon + max_lon) / 2.0);
+    let radius_km = [min_lat, max_lat]
+        .into_iter()
+        .flat_map(|corner_lat| [(corner_lat, min_lon), (corner_lat, max_lon)])
+        .map(|corner| crate::geo::haversine_km(lat, lon, corner.0, corner.1))
+        .fold(0.0_f64, f64::max);
+    ring_cover(lat, lon, radius_km, res, |center, reach_km| {
+        let reach = reach_km / EARTH_RADIUS_KM + 1e-9;
+        let lat_reach = reach.to_degrees();
+        if center.0 + lat_reach < min_lat || center.0 - lat_reach > max_lat {
+            return false;
+        }
+        // The same reach spans more degrees of longitude towards a pole, and
+        // all of them around it.
+        if center.0.abs() + lat_reach >= 90.0 {
+            return true;
+        }
+        let lon_reach = (reach.sin() / center.0.to_radians().cos())
+            .min(1.0)
+            .asin()
+            .to_degrees();
+        [-360.0, 0.0, 360.0].into_iter().any(|turn| {
+            center.1 + turn + lon_reach >= min_lon && center.1 + turn - lon_reach <= max_lon
+        })
+    })
+}
+
+/// The cells of [`radius_cover_ring`] for which `may_touch(center, reach_km)`
+/// holds. All points of a cell are at most its reach away from its center.
+fn ring_cover(
+    lat: f64,
+    lon: f64,
+    radius_km: f64,
+    res: u8,
+    may_touch: impl Fn((f64, f64), f64) -> bool,
+) -> Option<Vec<u64>> {
+    let ring = radius_cover_ring(radius_km, res)?;
+    let center = CellIndex::try_from(lat_lng_to_cell(lat, lon, res)).ok()?;
+    let longest_reach = MAX_REACH_EDGES * edge_length_km(res);
+    let touches = |cell: &CellIndex| {
+        let center = LatLng::from(*cell);
+        let center = (center.lat(), center.lng());
+        // Most cells are clearly in or out. The corners decide only the rest.
+        may_touch(center, 0.0)
+            || (may_touch(center, longest_reach) && may_touch(center, cell_reach_km(*cell)))
+    };
+    let cells = center.grid_disk::<Vec<CellIndex>>(ring);
+    Some(cells.into_iter().filter(touches).map(u64::from).collect())
+}
+
+/// No corner is farther from the center of its cell than this many average
+/// edges. A regular hexagon has 1.
+const MAX_REACH_EDGES: f64 = 2.0;
+
+/// The distance from the center of a cell to its farthest corner. The edges
+/// are arcs of great circles, so no other point of the cell is farther.
+fn cell_reach_km(cell: CellIndex) -> f64 {
+    let center = LatLng::from(cell);
+    cell.boundary()
+        .iter()
+        .map(|corner| {
+            crate::geo::haversine_km(center.lat(), center.lng(), corner.lat(), corner.lng())
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Average hexagon edge length, in kilometres, for an H3 resolution.
@@ -317,6 +409,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_corner_is_farther_than_the_longest_reach() {
+        let mut longest = 0.0_f64;
+        for res in 0..=4 {
+            let resolution = clamp_resolution(res);
+            for cell in CellIndex::base_cells().flat_map(|base| base.children(resolution)) {
+                longest = longest.max(cell_reach_km(cell) / edge_length_km(res));
+            }
+        }
+        // The cells next to the pentagons differ most from the average.
+        for res in [7, 9, 12, 15] {
+            for base in CellIndex::base_cells() {
+                let cell = base.center_child(clamp_resolution(res)).expect("child");
+                for cell in cell.grid_disk::<Vec<CellIndex>>(4) {
+                    longest = longest.max(cell_reach_km(cell) / edge_length_km(res));
+                }
+            }
+        }
+        assert!(longest > 1.0 && longest < MAX_REACH_EDGES, "{longest}");
+    }
+
+    /// Centers with the date line, a pole or nothing special near.
+    const CENTERS: &[(f64, f64)] = &[
+        (PARIS_LAT, PARIS_LON),
+        (-23.55, -46.63),
+        (0.0, 0.0),
+        (0.001, 179.999),
+        (-17.0, -180.0),
+        (65.0, 180.0),
+        (90.0, 0.0),
+        (89.99, 120.0),
+        (-90.0, 45.0),
+        (-89.5, -179.9),
+    ];
+
+    /// [`CENTERS`] and the center of a pentagon, which is the same at each
+    /// resolution.
+    fn centers() -> Vec<(f64, f64)> {
+        let pentagon = CellIndex::base_cells()
+            .find(|cell| cell.is_pentagon())
+            .map(LatLng::from)
+            .expect("pentagon");
+        let mut centers = CENTERS.to_vec();
+        centers.push((pentagon.lat(), pentagon.lng()));
+        centers
+    }
+
+    /// Points in a spiral out to `radius_km`, with some on the border.
+    fn points_within(lat: f64, lon: f64, radius_km: f64) -> Vec<(f64, f64)> {
+        (0..600)
+            .map(|step| {
+                let share = (f64::from(step % 100) / 99.0).sqrt();
+                crate::geo::destination(lat, lon, f64::from(step) * 137.508, radius_km * share)
+            })
+            .map(|(lat, lon)| (lat, (lon + 540.0).rem_euclid(360.0) - 180.0))
+            .filter(|p| crate::geo::haversine_km(lat, lon, p.0, p.1) <= radius_km)
+            .collect()
+    }
+
+    #[test]
+    fn radius_cover_holds_the_circle_and_little_more() {
+        for (lat, lon) in centers() {
+            for res in [0, 3, 7, 9] {
+                for edges in [0.0, 0.01, 0.4, 1.0, 3.6, 12.0] {
+                    let radius_km = edges * edge_length_km(res);
+                    let cover = radius_cover_cells(lat, lon, radius_km, res).expect("cover");
+                    for (lat, lon) in points_within(lat, lon, radius_km) {
+                        assert!(
+                            cover.contains(&lat_lng_to_cell(lat, lon, res)),
+                            "res {res}, {radius_km} km around {lat} {lon}"
+                        );
+                    }
+                }
+            }
+        }
+        // 5 km at resolution 7: the ring has 91 cells.
+        let cover = radius_cover_cells(PARIS_LAT, PARIS_LON, 5.0, 7).expect("cover");
+        assert!((18..=32).contains(&cover.len()), "{} cells", cover.len());
+    }
+
+    #[test]
+    fn bbox_cover_holds_the_box_and_little_more() {
+        for (lat, lon) in centers() {
+            for res in [2, 7] {
+                for edges in [0.0, 0.5, 4.0] {
+                    let half = edges * edge_length_km(res) / 111.2;
+                    let (low, high) = ((lat - half).max(-90.0), (lat + half).min(90.0));
+                    let (left, right) = ((lon - half).max(-180.0), (lon + half).min(180.0));
+                    let bbox = [low, left, high, right];
+                    let cover = bbox_cover_cells(bbox, res).expect("cover");
+                    for step in 0..=400 {
+                        let (up, along) =
+                            (f64::from(step / 20) / 20.0, f64::from(step % 20) / 19.0);
+                        let point = (low + (high - low) * up, left + (right - left) * along);
+                        assert!(
+                            cover.contains(&lat_lng_to_cell(point.0, point.1, res)),
+                            "res {res}, {bbox:?} misses {point:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let cover = bbox_cover_cells([48.838, 2.330, 48.874, 2.374], 7).expect("cover");
+        assert!(cover.len() < 16, "{} cells", cover.len());
+        assert_eq!(bbox_cover_cells([-10.0, -100.0, 10.0, 100.0], 0), None);
     }
 
     #[test]

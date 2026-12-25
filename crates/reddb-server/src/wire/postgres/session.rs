@@ -241,7 +241,7 @@ impl Drop for Session {
                 tracing::error!(%error, "could not roll back disconnected PG session");
             }
         }
-        self.runtime.end_branch_position(self.connection_id);
+        self.runtime.end_connection(self.connection_id);
         self.sessions
             .lock()
             .expect("PG session registry")

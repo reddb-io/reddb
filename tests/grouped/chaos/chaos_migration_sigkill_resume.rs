@@ -14,9 +14,6 @@
 //! - **`VACUUM FULL` before kill** (durability gate) — forces a pager
 //!   sync so the seeded rows are guaranteed on disk regardless of
 //!   the autocommit-async-flush default.
-//! - **TcpListener bind+drop port allocation** — a window race exists
-//!   but in practice is fine for solo CI; the alternative
-//!   (`portpicker` crate) would add another dep we don't want.
 //! - **Linux-only** — `Child::kill()` on Unix sends SIGKILL with the
 //!   exact semantics we want; on Windows it maps to `TerminateProcess`
 //!   which has different finalisation behaviour. Test is gated to
@@ -38,15 +35,9 @@ use std::time::{Duration, Instant};
 use reddb::client::RedDBClient;
 use reddb::{RedDBOptions, RedDBRuntime};
 
-/// Pick an OS-allocated port via bind+drop. Race window between drop
-/// and the server's bind is small enough for serial CI runs; if it
-/// becomes flaky in practice, swap for `portpicker`.
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    let port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
-    port
-}
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 /// Spawn a `red server` child bound to `127.0.0.1:<port>` over gRPC
 /// with persistent storage at `data_path`. Returns the live `Child`.
@@ -95,7 +86,7 @@ fn wait_until_ready(port: u16) -> Result<(), String> {
 fn sigkill_mid_batched_migration_resumes_without_double_apply() {
     let temp = support::temp_data_dir("chaos-sigkill-migration");
     let data_path = temp.join("data.rdb");
-    let port = pick_port();
+    let port = free_port();
 
     let mut child = spawn_server(port, &data_path);
     wait_until_ready(port).expect("server ready");

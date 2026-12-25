@@ -92,7 +92,7 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
             panic!("sensitive output must remain encrypted: {sql}");
         };
         // Inspect encrypted output with the fixture's key to verify actual
-        // computation without adding unsupported nested JOIN execution.
+        // computation.
         let nonce: &[u8; 12] = payload[..12].try_into().expect("nonce");
         let plaintext = reddb_server::crypto::aes256_gcm_decrypt(
             &auth.vault_secret_key().expect("fixture key"),
@@ -105,14 +105,14 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
         assert_eq!(consumed, plaintext.len());
         assert_eq!(actual, expected, "{sql}");
     }
-    assert!(runtime
-        .execute_query(&format!(
-            "WITH sensitive AS (SELECT UPPER(p.token) AS value {join}) \
-             SELECT value FROM sensitive"
-        ))
-        .expect_err("nested JOIN source remains unsupported")
-        .to_string()
-        .contains("subquery of kind join is not yet supported"));
+    let sql = format!(
+        "WITH sensitive AS (SELECT UPPER(p.token) AS value {join}) SELECT value FROM sensitive"
+    );
+    let result = runtime.execute_query(&sql).expect(&sql);
+    assert_eq!(result.result.records.len(), 1, "{sql}");
+    let value = result.result.records[0].get("value").expect("value");
+    assert!(matches!(value, Value::Secret(_)), "{sql}: {value:?}");
+    assert_eq!(value.to_json().as_str(), Some("***"), "{sql}");
 
     let result = runtime
         .execute_query(&format!("SELECT p.id AS value {join}"))

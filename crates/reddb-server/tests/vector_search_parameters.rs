@@ -212,6 +212,12 @@ fn wrong_or_missing_values_are_refused() {
             .to_string();
         assert!(error.contains(message), "{sql} {params:?}: {error}");
     }
+    // JSON clients can write a count as `2.0`.
+    let two = "VECTOR SEARCH v SIMILAR TO [1, 0, 0, 0, 0, 0, 0, 0] LIMIT $1";
+    let found = runtime
+        .execute_query_with_params(two, &[Value::Float(2.0)])
+        .expect(two);
+    assert_eq!(found.result.records.len(), 2);
     // Without values the places are empty, and must not find every vector.
     for sql in [
         search,

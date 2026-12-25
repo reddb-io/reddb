@@ -200,17 +200,18 @@ fn env_override_wins_over_persisted_value_via_readers() {
 fn config_file_overlay_seeds_missing_keys() {
     use std::io::Write;
 
-    // Write a temporary config file that sets durability.mode to
-    // `async` (a Tier A key). Self-heal runs BEFORE the file
-    // overlay, so the file's value must NOT overwrite the matrix
-    // default — write-if-absent semantics. The test asserts that
-    // exact property: SHOW CONFIG still reports the matrix default.
+    // `durability.mode` is decided by the options of the start, so the
+    // file must not change what SHOW CONFIG reports. The others replace
+    // the defaults of a new database (B-578).
     let tmp_dir = support::temp_data_dir("e2e-config-overlay");
     let tmp = tmp_dir.join("overlay.json");
     {
         let mut f = std::fs::File::create(&tmp).unwrap();
         f.write_all(
             br#"{
+                "durability": { "mode": "async" },
+                "backup": { "interval_secs": 901 },
+                "concurrency": { "locking": { "deadlock_timeout_ms": 4321 } },
                 "storage": { "bulk_insert": { "max_buffered_rows": 42 } }
             }"#,
         )
@@ -222,7 +223,14 @@ fn config_file_overlay_seeds_missing_keys() {
     }
     let rt = open_runtime();
 
-    // Tier A key — healer got there first, file did NOT overwrite.
+    for (key, value) in [
+        ("backup.interval_secs", "901"),
+        ("concurrency.locking.deadlock_timeout_ms", "4321"),
+    ] {
+        let shown = show_value(&rt, key).unwrap();
+        assert!(shown.contains(value), "{key}: {shown}");
+    }
+
     let show_mode = show_value(&rt, "durability.mode").unwrap();
     assert!(
         show_mode.contains("sync"),
@@ -242,6 +250,63 @@ fn config_file_overlay_seeds_missing_keys() {
 
     unsafe {
         std::env::remove_var("REDDB_CONFIG_FILE");
+    }
+}
+
+/// A database that was created before the file counted (B-578) stored the
+/// defaults, whatever its file said. It must keep every one of them.
+#[test]
+fn a_configuration_file_does_not_change_an_existing_database() {
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
+    let folder = support::temp_data_dir("e2e-config-existing");
+    let file = folder.join("config.json");
+    unsafe { std::env::set_var("REDDB_CONFIG_FILE", &file) };
+    let open = || {
+        crate::config_tier_shared::open_runtime_with_options(
+            RedDBOptions::persistent(folder.join("data.rdb")),
+            "runtime should open on disk",
+        )
+    };
+    // `system.*` describes the running process.
+    let settings = |rt: &RedDBRuntime| -> std::collections::BTreeMap<String, String> {
+        let shown = rt.execute_query("SHOW CONFIG").expect("SHOW CONFIG");
+        let rows = shown.result.records.iter();
+        rows.map(|row| {
+            (
+                format!("{:?}", row.get("key")),
+                format!("{:?}", row.get("value")),
+            )
+        })
+        .filter(|(key, _)| !key.contains("\"system."))
+        .collect()
+    };
+
+    // The first start without the file stores what an older version stored.
+    let rt = open();
+    let before = settings(&rt);
+    assert!(before.len() > 50, "{before:?}");
+    drop(rt);
+
+    std::fs::write(
+        &file,
+        r#"{
+            "ai": { "timeout": { "read_secs": 91 } },
+            "auth": { "enabled": true, "session_ttl_secs": 3601 },
+            "backup": { "enabled": true, "interval_secs": 901 },
+            "concurrency": { "locking": { "enabled": false } },
+            "durability": { "mode": "async" },
+            "queue": { "default_max_attempts": 9 },
+            "server": { "max_body_size": 12345 },
+            "storage": { "deploy": { "profile": "cluster" }, "page_size": 8192 },
+            "wal": { "archive": { "enabled": true } }
+        }"#,
+    )
+    .expect("write the file");
+    for start in 1..=2 {
+        let rt = open();
+        assert_eq!(settings(&rt), before, "start {start} with the file");
     }
 }
 

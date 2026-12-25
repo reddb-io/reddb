@@ -11,7 +11,7 @@ QUEUE PUSH receipts 'order-42';
 QUEUE READ receipts GROUP mailers CONSUMER w1 COUNT 1;</code></pre>
 
 <h3 id="priority">Prioritize a job or publish row changes</h3>
-<p><code>LPUSH</code> puts urgent work at the front. A table with <code>WITH EVENTS</code> publishes changes that a subscription can deliver to a queue.</p>
+<p><code>LPUSH</code> puts urgent work at the front. On a <code>FANOUT</code> queue, once a group has finished a message, <code>LPUSH</code> puts the message behind the others, and every group gets it. A table with <code>WITH EVENTS</code> publishes changes that a subscription can deliver to a queue.</p>
 <pre><code class="language-sql">QUEUE LPUSH receipts 'order-43';
 CREATE TABLE orders (id TEXT, state TEXT) WITH EVENTS;
 INSERT INTO orders (id, state) VALUES ('order-44', 'paid');</code></pre>

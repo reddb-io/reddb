@@ -238,12 +238,26 @@ red pitr-restore --snapshot-prefix /mnt/backups/reddb/clusters/dev/snapshots \
 ```
 
 `--target-time 0` takes the newest backup. A server with an empty data folder
-can also fetch the newest backup itself when it starts with
+can also fetch the newest state itself when it starts with
 `RED_AUTO_RESTORE=true` and the same store settings.
+
+A server also uploads its whole database, as `data.rdb`, with every checkpoint and when it
+stops. From v1.62.27 on, a server with an empty data folder takes that file if it is newer than
+the newest online backup. Before, it took the online backup, and rows written after it were
+missing without an error.
+
+If the two come from different databases, nobody can say which one is newer, and the server doesn't
+start. This can also happen after a promotion or after `red compact`, until the next online backup.
+Choose one for the next start:
+
+- **The file of the last checkpoint:** `RED_AUTO_RESTORE=false`.
+- **The newest online backup:** `RED_RESTORE_TO_TIMESTAMP=9999999999999`.
+
+Remove the setting after the start, and make a new online backup.
 
 ### Which moments you can go back to
 
-Everything written after the newest backup is lost with the server's disk.
+Everything written after the newest online backup or checkpoint is lost with the server's disk.
 
 A single server can only go back to the moment of a backup. If you ask for a time
 between two backups, you get the earlier one.

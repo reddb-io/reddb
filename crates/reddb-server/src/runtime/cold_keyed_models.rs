@@ -5320,6 +5320,10 @@ fn cold_queue_position_reads_fail_before_enqueue_and_retry_preserves_order() {
         .persist()
         .expect("publish queue positions");
     install_indexed_cold(&runtime, "cold_position_probe", 4096);
+    // The positions are known from the pushes above: make the next push read them.
+    runtime
+        .queue_hot_index()
+        .invalidate_messages("cold_position_probe");
     assert!(
         runtime
             .enqueue_event_payload("cold_position_probe", Value::text("must not publish"))

@@ -292,7 +292,7 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
     }
     store
         .get_collection(collection)
-        .expect("queue version collection")
+        .ok_or_else(|| RedDBError::NotFound(format!("queue '{collection}' not found")))?
         .update(entity.clone())
         .map_err(|error| RedDBError::Internal(error.to_string()))?;
     store.persist_entities_to_pager_wal_only(collection, &[entity])?;

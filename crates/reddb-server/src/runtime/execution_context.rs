@@ -72,9 +72,8 @@ thread_local! {
     static CURRENT_CONFIG_RESOLVER: std::cell::RefCell<Option<ConfigResolver>> =
         const { std::cell::RefCell::new(None) };
 
-    /// Statement-local secret resolver. SQL expressions materialize the
-    /// vault KV snapshot lazily on first `$secret.*` access, then use
-    /// lock-free map reads for the rest of the statement.
+    /// Statement-local secret resolver. A statement looks its secrets up before
+    /// it reads rows, then uses lock-free map reads for the rest of its run.
     static CURRENT_SECRET_RESOLVER: std::cell::RefCell<Option<SecretResolver>> =
         const { std::cell::RefCell::new(None) };
 
@@ -626,17 +625,50 @@ pub(crate) fn current_secret_value(path: &str) -> Option<Value> {
 
 pub(crate) fn try_current_secret_value(path: &str) -> RedDBResult<Option<Value>> {
     let key = path.to_ascii_lowercase();
+    // The lookup writes an audit event, so the cell can't stay borrowed.
+    let runtime = CURRENT_SECRET_RESOLVER.with(|cell| {
+        let resolver = cell.borrow();
+        let resolver = resolver.as_ref()?;
+        Some(match resolver.values.secrets.get(&key) {
+            Some(value) => Ok(value.clone()),
+            None => Err(resolver.runtime.clone()),
+        })
+    });
+    let runtime = match runtime {
+        None => return Ok(None),
+        Some(Ok(value)) => return Ok(value),
+        Some(Err(runtime)) => runtime,
+    };
+    let value = runtime.query_secret_value(&key)?;
     CURRENT_SECRET_RESOLVER.with(|cell| {
-        let mut resolver = cell.borrow_mut();
-        let Some(resolver) = resolver.as_mut() else {
-            return Ok(None);
-        };
-        if let Some(value) = resolver.values.get(&key) {
-            return Ok(value.clone());
+        if let Some(resolver) = cell.borrow_mut().as_mut() {
+            resolver.values.secrets.insert(key, value.clone());
         }
-        let value = resolver.runtime.query_secret_value(&key)?;
-        resolver.values.insert(key, value.clone());
-        Ok(value)
+    });
+    Ok(value)
+}
+
+/// Keeps the embedding of a constant text for the rest of the statement.
+pub(super) fn keep_embedding(text: Value, provider: Option<Value>, embedding: Value) {
+    if kept_embedding(&text, provider.as_ref()).is_some() {
+        return;
+    }
+    CURRENT_SECRET_RESOLVER.with(|cell| {
+        if let Some(resolver) = cell.borrow_mut().as_mut() {
+            resolver.values.embeddings.push((text, provider, embedding));
+        }
+    });
+}
+
+pub(super) fn kept_embedding(text: &Value, provider: Option<&Value>) -> Option<Value> {
+    CURRENT_SECRET_RESOLVER.with(|cell| {
+        cell.borrow()
+            .as_ref()?
+            .values
+            .embeddings
+            .iter()
+            .find(|(known, by, _)| known == text && by.as_ref() == provider)
+            .map(|(_, _, embedding)| embedding.clone())
     })
 }
 
@@ -701,27 +733,45 @@ fn secret_value_from_snapshot(values: &HashMap<String, String>, key: &str) -> Op
     values.get(key).cloned()
 }
 
+/// What a statement got from outside of its tables. See `statement_values`.
+#[derive(Default)]
+struct StatementValues {
+    secrets: HashMap<String, Option<Value>>,
+    embeddings: Vec<(Value, Option<Value>, Value)>,
+}
+
 struct SecretResolver {
     runtime: super::RedDBRuntime,
-    values: HashMap<String, Option<Value>>,
+    values: StatementValues,
+    /// The tenant and the user that `values` belong to.
+    caller: (Option<String>, Option<(String, crate::auth::Role)>),
     read_secret: std::cell::Cell<bool>,
 }
 
 pub(crate) struct SecretStoreGuard {
     previous: Option<Box<SecretResolver>>,
+    /// The part of a statement that runs now has the values of the whole one.
+    lent: bool,
 }
 
 impl SecretStoreGuard {
     pub(super) fn install(runtime: &super::RedDBRuntime) -> Self {
-        let previous = CURRENT_SECRET_RESOLVER.with(|cell| {
+        let caller = (current_tenant(), current_auth_identity());
+        let mut previous = CURRENT_SECRET_RESOLVER.with(|cell| cell.take());
+        let whole = previous.as_mut().filter(|whole| whole.caller == caller);
+        let lent = whole.is_some();
+        let values = whole.map(|whole| std::mem::take(&mut whole.values));
+        CURRENT_SECRET_RESOLVER.with(|cell| {
             cell.replace(Some(SecretResolver {
                 runtime: runtime.clone(),
-                values: HashMap::new(),
+                values: values.unwrap_or_default(),
+                caller,
                 read_secret: std::cell::Cell::new(false),
             }))
         });
         Self {
             previous: previous.map(Box::new),
+            lent,
         }
     }
 }
@@ -731,9 +781,12 @@ impl Drop for SecretStoreGuard {
         let previous = self.previous.take().map(|boxed| *boxed);
         CURRENT_SECRET_RESOLVER.with(|cell| {
             let nested = cell.replace(previous);
-            if nested.is_some_and(|nested| nested.read_secret.get()) {
-                if let Some(outer) = cell.borrow().as_ref() {
+            if let (Some(nested), Some(outer)) = (nested, cell.borrow_mut().as_mut()) {
+                if nested.read_secret.get() {
                     outer.read_secret.set(true);
+                }
+                if self.lent {
+                    outer.values = nested.values;
                 }
             }
         });
@@ -925,10 +978,12 @@ pub(crate) fn update_current_config_value(path: &str, value: Value) {
     });
 }
 
-pub(crate) fn update_current_secret_value(_path: &str, _value: Option<String>) {
+/// Call it after a change of the vault: the rest of the statement looks its
+/// secrets up again.
+pub(crate) fn forget_current_secrets() {
     CURRENT_SECRET_RESOLVER.with(|cell| {
         if let Some(resolver) = cell.borrow_mut().as_mut() {
-            resolver.values.clear();
+            resolver.values.secrets.clear();
         }
     });
 }

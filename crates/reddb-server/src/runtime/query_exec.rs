@@ -24,6 +24,8 @@ pub(super) mod indexed_scan;
 mod join;
 mod json_writers;
 pub(super) mod lateral;
+#[cfg(test)]
+mod named_columns_tests;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
@@ -42,7 +44,8 @@ pub(crate) use helpers::{
     bind_typed_filter, bound_table_filter, evaluate_entity_filter_result_with_db,
     evaluate_entity_filter_with_db, evaluate_vector_filter, extract_entity_id_from_filter,
     extract_select_column_names, extract_zone_predicates, hash_in_lookup_by_key,
-    hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
+    hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields,
+    resolve_entity_document_path, resolve_entity_field, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
@@ -239,6 +242,9 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
+        // Only a collection can be read by `rid`. The rows of a subquery have
+        // the name of no collection.
+        && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
     {
         // `deep.rid = N` is a condition on a field of the document.
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)
@@ -320,7 +326,12 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     // The table scan applies its own pagination. Feed DISTINCT the entire
     // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    let unpaginated = if query.distinct
+    // A window function sees every row too.
+    let needs_all_rows = query.distinct
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }));
+    let unpaginated = if needs_all_rows
         && query.limit != Some(0)
         && (query.limit.is_some() || query.offset.is_some())
     {
@@ -368,6 +379,8 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+    }
+    if needs_all_rows {
         if let Some(offset) = query.offset {
             let offset = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -423,7 +436,18 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
     let mut hide_tenant = !universal && hides_tenant(&query.table);
     let mut hidden_tenants: HashMap<String, bool> = HashMap::new();
     // The rows of a scan mostly share one list of names: look at it once.
-    let mut checked: Option<(Arc<Vec<Arc<str>>>, Vec<(usize, usize)>)> = None;
+    struct Checked {
+        names: Arc<Vec<Arc<str>>>,
+        aliases: Vec<(usize, usize)>,
+        lost: Option<Lost>,
+    }
+    /// The places that a row of this `kind` loses, and the layout after that.
+    struct Lost {
+        kind: (usize, Value),
+        places: Vec<usize>,
+        rest: Arc<Vec<Arc<str>>>,
+    }
+    let mut checked: Option<Checked> = None;
     for record in records {
         if universal {
             hide_tenant = match record.get("rcollection") {
@@ -438,14 +462,23 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
             .is_none_or(HashMap::is_empty)
             .then(|| record.columnar_schema().cloned())
             .flatten();
-        if let (Some(names), Some((known, aliases)), false) = (&shared, &checked, hide_tenant) {
+        if let (Some(names), Some(known), false) = (&shared, &checked, hide_tenant) {
             let values = record.schema_values();
-            if Arc::ptr_eq(names, known)
-                && aliases
+            if Arc::ptr_eq(names, &known.names)
+                && values.len() == names.len()
+                && known
+                    .aliases
                     .iter()
                     .all(|(alias, own)| values.get(*alias) == values.get(*own))
             {
-                continue;
+                match &known.lost {
+                    None => continue,
+                    Some(lost) if values.get(lost.kind.0) == Some(&lost.kind.1) => {
+                        record.drop_places(&lost.places, &lost.rest);
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -487,14 +520,37 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
         for name in &unnamed {
             record.remove_column(name);
         }
-        if let (Some(names), true) = (shared, unnamed.is_empty()) {
+        if let Some(names) = shared.filter(|_| !hide_tenant) {
             let place = |name: &str| names.iter().rposition(|known| &**known == name);
+            let lost = if unnamed.is_empty() {
+                None
+            } else {
+                let mut places: Vec<_> = unnamed.iter().filter_map(|name| place(name)).collect();
+                places.sort_unstable_by(|a, b| b.cmp(a));
+                places.dedup();
+                let kind = place("rkind").zip(kind.map(Value::text));
+                let rest = record.columnar_schema().cloned();
+                match (kind, rest) {
+                    (Some(kind), Some(rest))
+                        if places.len() == unnamed.len()
+                            && rest.len() + places.len() == names.len()
+                            && record.schema_values().len() == rest.len() =>
+                    {
+                        Some(Lost { kind, places, rest })
+                    }
+                    _ => continue,
+                }
+            };
             let aliases = ALIASES
                 .iter()
                 .filter(|(alias, _)| !named(alias))
                 .filter_map(|(alias, own)| Some((place(alias)?, place(own)?)))
                 .collect();
-            checked = Some((names, aliases));
+            checked = Some(Checked {
+                names,
+                aliases,
+                lost,
+            });
         }
     }
 }
@@ -940,7 +996,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
-                return Ok(runtime.execute_query_expr(expr.clone())?.result.records);
+                let mut side = table.clone();
+                super::view_select::name_columns(&mut side, true);
+                let side = QueryExpr::Table(side);
+                return Ok(runtime.execute_query_expr(side)?.result.records);
             }
             let table_name = table.table.as_str();
             let table_alias = table.alias.as_deref().unwrap_or(table_name);
