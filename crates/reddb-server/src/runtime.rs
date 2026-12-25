@@ -1603,6 +1603,8 @@ struct RuntimeInner {
     /// Per-connection keys written by an open transaction, as `(xid,
     /// collection, key)`. COMMIT looks for rows that others stored for them.
     pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
+    /// Per connection: with which snapshot its open transaction changed what.
+    statement_snapshots: parking_lot::Mutex<HashMap<u64, statement_snapshots::StatementSnapshots>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,
@@ -2245,7 +2247,10 @@ pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
 #[cfg(test)]
 mod locked_rows_tests;
+#[cfg(test)]
+mod read_committed_tests;
 mod row_reservation;
+mod statement_snapshots;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
 mod view_select;

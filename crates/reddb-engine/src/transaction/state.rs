@@ -328,6 +328,17 @@ impl TransactionState {
         self.contexts.read().contains_key(&connection_id)
     }
 
+    /// Whether each statement of the connection's transaction reads what others
+    /// have committed by then.
+    pub fn reads_committed(&self, connection_id: u64) -> bool {
+        self.contexts_count.load(Ordering::Acquire) != 0
+            && self
+                .contexts
+                .read()
+                .get(&connection_id)
+                .is_some_and(|context| context.isolation == IsolationLevel::ReadCommitted)
+    }
+
     pub fn current_snapshot(&self, connection_id: u64) -> Snapshot {
         if let Some(context) = self.context(connection_id) {
             if context.isolation == IsolationLevel::ReadCommitted {

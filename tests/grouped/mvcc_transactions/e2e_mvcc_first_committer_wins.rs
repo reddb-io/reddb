@@ -589,7 +589,7 @@ fn queue_push_dedup_key_is_first_committer_wins_under_transactions() {
 }
 
 #[test]
-fn read_committed_stale_update_conflicts_with_concurrent_commit() {
+fn read_committed_update_follows_a_commit_from_before_the_statement() {
     let rt = rt();
     set_current_connection_id(43951);
     exec(&rt, "CREATE TABLE fcw_rc (id INT, label TEXT)");
@@ -611,11 +611,11 @@ fn read_committed_stale_update_conflicts_with_concurrent_commit() {
     set_current_connection_id(43952);
     exec(
         &rt,
-        &format!("UPDATE fcw_rc SET label = 'stale' WHERE rid = {eid}"),
+        &format!("UPDATE fcw_rc SET label = 'second' WHERE rid = {eid}"),
     );
-    assert_conflict(&exec_err(&rt, "COMMIT"));
+    exec(&rt, "COMMIT");
 
     set_current_connection_id(43954);
-    assert_eq!(label_for(&rt, "fcw_rc", eid).as_deref(), Some("first"));
+    assert_eq!(label_for(&rt, "fcw_rc", eid).as_deref(), Some("second"));
     clear_current_connection_id();
 }
