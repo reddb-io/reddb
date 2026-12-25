@@ -172,6 +172,11 @@ pub(crate) fn with_delete_limit<T>(
     f()
 }
 
+/// Whether this thread runs the server's own cleanup of old rows.
+pub(crate) fn is_cleaning() -> bool {
+    TIMESTAMP_CONTEXT.with(|slot| slot.borrow().is_some())
+}
+
 pub(crate) fn take_delete_limit() -> Option<usize> {
     DELETE_LIMIT.with(Cell::take)
 }

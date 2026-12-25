@@ -339,7 +339,7 @@ impl RedDBRuntime {
         } else {
             self.execute_query_inner("BEGIN")?;
         }
-        let outcome = execute();
+        let outcome = super::row_reservation::undone_on_error(execute);
         match (nested, outcome.is_ok()) {
             (false, true) => self.execute_query_inner("COMMIT")?,
             (false, false) => self.execute_query_inner("ROLLBACK")?,
