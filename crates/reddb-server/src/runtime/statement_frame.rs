@@ -1147,6 +1147,12 @@ impl StatementExecutionFrame {
         for collection in collections_referenced(expr) {
             acquire(&mut guard, Resource::Collection(collection), coll_mode)?;
         }
+        // A write to a parent looks for foreign keys only once. Reads go on.
+        if let QueryExpr::CreateTable(table) = expr {
+            for parent in super::foreign_key::parents_of(table) {
+                acquire(&mut guard, Resource::Collection(parent), LockMode::Shared)?;
+            }
+        }
         Ok(Some(guard))
     }
 }

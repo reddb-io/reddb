@@ -20,6 +20,12 @@ thread_local! {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PausePoint {
+    /// A statement knows whether foreign keys refer to its table, and has
+    /// changed nothing yet.
+    Decided,
+    /// No foreign key has refused the change of a statement, because none
+    /// refers to its table. The change is not visible yet.
+    Unreferenced,
     /// `COMMIT` has begun and doesn't hold the publication fence yet.
     BeforeFence,
     /// The keys are checked and the fence is still held.
@@ -42,6 +48,17 @@ pub(super) fn reached(point: PausePoint) {
 fn row_read() {
     #[cfg(test)]
     ROWS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The other tables that a new table refers to.
+pub(super) fn parents_of(
+    table: &reddb_rql::ast::CreateTableQuery,
+) -> std::collections::BTreeSet<String> {
+    let parents = table.foreign_keys.iter();
+    parents
+        .filter_map(|key| key.ref_table.clone())
+        .filter(|parent| *parent != table.name)
+        .collect()
 }
 
 fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {

@@ -14,7 +14,11 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn needs_constraint_publication(&self, collection: &str) -> bool {
-        self.has_graph_contract(collection) || self.participates_in_foreign_key(collection)
+        let needs =
+            self.has_graph_contract(collection) || self.participates_in_foreign_key(collection);
+        #[cfg(test)]
+        super::foreign_key::reached(super::foreign_key::PausePoint::Decided);
+        needs
     }
 
     /// Whether an UPDATE of a node or an edge writes a new version and keeps

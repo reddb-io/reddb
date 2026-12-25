@@ -238,8 +238,11 @@ impl RedDBRuntime {
     /// The locks for a change of `collection`, together with those of the
     /// tables that lose rows with it through `ON DELETE CASCADE`.
     pub(crate) fn locks_to_change(&self, collection: &str) -> CollectionLocks {
+        self.locks_of(&self.cascade_tables(collection))
+    }
+
+    pub(crate) fn locks_of(&self, names: &std::collections::BTreeSet<String>) -> CollectionLocks {
         let store = self.db().store();
-        let names = self.cascade_tables(collection);
         CollectionLocks {
             constraints: names
                 .iter()
@@ -252,6 +255,19 @@ impl RedDBRuntime {
                 .collect(),
             store,
         }
+    }
+
+    /// The store lock, if a constraint of `collection` has come after its
+    /// writer decided that none needs it. The writer holds the topology by now,
+    /// so no other one can come.
+    pub(crate) fn fence_for_new_constraint<'a>(
+        &self,
+        collection: &str,
+        store: &'a UnifiedStore,
+        has_it: bool,
+    ) -> Option<publication_fence::PublicationFenceGuard<'a>> {
+        (!has_it && self.needs_constraint_publication(collection))
+            .then(|| store.vault_publication_lock.lock())
     }
 
     /// Runs `change` with the locks 1, 2 and 4 of `collection`.

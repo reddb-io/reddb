@@ -4,10 +4,14 @@
 
 use super::{pause_at_next, PausePoint};
 use crate::api::RedDBOptions;
+use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
+use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::runtime::RedDBRuntime;
+use crate::storage::EntityId;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
 const STACK: usize = 8 * 1024 * 1024;
@@ -180,6 +184,189 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                         }
                     }
                 }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// How the parent with the key 1 goes away.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Delete,
+    Update,
+    DeleteById,
+    PatchById,
+}
+
+impl Loss {
+    fn run(self, runtime: &RedDBRuntime, id: EntityId) -> Outcome {
+        let collection = "parents".to_string();
+        let result = match self {
+            Self::Delete => return run(runtime, "DELETE FROM parents WHERE id = 1"),
+            Self::Update => return run(runtime, "UPDATE parents SET id = 99 WHERE id = 1"),
+            Self::DeleteById => runtime
+                .delete_entity(DeleteEntityInput { collection, id })
+                .map(|answer| assert!(answer.deleted)),
+            Self::PatchById => runtime
+                .patch_entity(PatchEntityInput {
+                    collection,
+                    id,
+                    payload: crate::json::from_str(r#"{"fields": {"id": 99}}"#).expect("payload"),
+                    operations: Vec::new(),
+                })
+                .map(|_| ()),
+        };
+        result.map_err(|error| format!("{self:?}: {error}"))
+    }
+}
+
+/// Where the parent's transaction or statement is when the first table that
+/// refers to the parent is created and gets its child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Created {
+    /// It has decided how to lock. The child comes when it has checked its keys.
+    Decided,
+    /// It has asked for foreign keys and found none.
+    Unreferenced,
+    /// The statement is done and the transaction is open.
+    Statement,
+    /// `COMMIT` has begun.
+    Commit,
+}
+
+/// Another connection that creates the table, and then, when it is told so,
+/// the child. It can be told before it has the table.
+struct NewTable {
+    told: Option<Sender<()>>,
+    done: Receiver<()>,
+    thread: std::thread::JoinHandle<(Outcome, Outcome)>,
+}
+
+impl NewTable {
+    fn start(runtime: &RedDBRuntime) -> Self {
+        let (told, wait) = channel();
+        let (note, done) = channel();
+        let runtime = runtime.clone();
+        let thread = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                set_current_connection_id(114_602);
+                let table = run(
+                    &runtime,
+                    "CREATE TABLE children (num INT, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))",
+                );
+                let _ = note.send(());
+                let _ = wait.recv();
+                let child = run(&runtime, "INSERT INTO children (num, parent) VALUES (1, 1)");
+                let _ = note.send(());
+                clear_current_connection_id();
+                (table, child)
+            })
+            .expect("thread");
+        Self {
+            told: Some(told),
+            done,
+            thread,
+        }
+    }
+
+    /// It can't end while the other one holds what it needs.
+    fn wait(&self) {
+        let _ = self.done.recv_timeout(Duration::from_secs(1));
+    }
+
+    fn insert(&mut self) {
+        self.told.take();
+        self.wait();
+    }
+}
+
+#[test]
+fn a_new_foreign_key_sees_a_parent_that_is_going_away() {
+    use Loss::*;
+    let mut wrong = Vec::new();
+    for loss in [Delete, Update, DeleteById, PatchById] {
+        for (created, transaction) in [
+            (Created::Decided, false),
+            (Created::Decided, true),
+            (Created::Unreferenced, false),
+            (Created::Unreferenced, true),
+            (Created::Statement, true),
+            (Created::Commit, true),
+        ] {
+            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            run(
+                &runtime,
+                "CREATE TABLE parents (id INT PRIMARY KEY, name TEXT)",
+            )
+            .unwrap();
+            run(
+                &runtime,
+                "INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')",
+            )
+            .unwrap();
+            let found = runtime
+                .execute_query("SELECT * FROM parents WHERE id = 1")
+                .expect("row 1");
+            let id = found.result.records[0].get("rid").expect("rid");
+            let id = EntityId::new(id.plain_text().parse().expect("a number"));
+
+            let peer = Rc::new(RefCell::new(None));
+            let start = {
+                let (peer, runtime) = (Rc::clone(&peer), runtime.clone());
+                move || {
+                    let mut table = NewTable::start(&runtime);
+                    table.wait();
+                    if created != Created::Decided {
+                        table.insert();
+                    }
+                    *peer.borrow_mut() = Some(table);
+                    if created == Created::Decided {
+                        pause_at_next(PausePoint::Checked, move || {
+                            peer.borrow_mut().as_mut().expect("peer").insert();
+                        });
+                    }
+                }
+            };
+            set_current_connection_id(114_601);
+            if transaction {
+                run(&runtime, "BEGIN").expect("BEGIN");
+            }
+            match created {
+                Created::Decided => pause_at_next(PausePoint::Decided, start),
+                Created::Unreferenced => pause_at_next(PausePoint::Unreferenced, start),
+                Created::Commit => pause_at_next(PausePoint::BeforeFence, start),
+                Created::Statement => {
+                    loss.run(&runtime, id).expect("alone");
+                    start();
+                }
+            }
+            let mut result = match created {
+                Created::Statement => Ok(()),
+                _ => loss.run(&runtime, id),
+            };
+            if transaction {
+                result = result.and_then(|()| run(&runtime, "COMMIT"));
+                if result.is_err() {
+                    let _ = run(&runtime, "ROLLBACK");
+                }
+            }
+            super::PAUSE.take();
+            clear_current_connection_id();
+            let mut table = peer.borrow_mut().take().expect("the table was created");
+            table.told.take();
+            let (table, child) = table.thread.join().expect("peer");
+            let whole = runtime.check_imported_references();
+            if table.is_err() || result.is_ok() == child.is_ok() || whole.is_err() {
+                wrong.push(format!(
+                    "{loss:?}, {created:?}, in a transaction: {transaction}\n  parent: {result:?}\n  table: {table:?}\n  child: {child:?}\n  all rows: {whole:?}"
+                ));
             }
         }
     }

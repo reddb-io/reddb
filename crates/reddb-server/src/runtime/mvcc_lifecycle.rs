@@ -1800,22 +1800,31 @@ impl RedDBRuntime {
         }
     }
 
-    /// The collections with updates of the open transaction, sorted by name.
-    pub(crate) fn topologies_of_updates(
+    /// The collections in which the open transaction has updated or deleted
+    /// rows, sorted by name.
+    pub(crate) fn topologies_of_changes(
         &self,
         conn_id: u64,
     ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+        let mut collections = std::collections::BTreeSet::<String>::new();
         let updates = self.inner.pending_versioned_updates.read();
-        let collections: std::collections::BTreeSet<&String> = updates
-            .get(&conn_id)
-            .into_iter()
-            .flatten()
-            .map(|(collection, ..)| collection)
-            .collect();
+        for (collection, ..) in updates.get(&conn_id).into_iter().flatten() {
+            if !collections.contains(collection) {
+                collections.insert(collection.clone());
+            }
+        }
+        drop(updates);
+        let deletes = self.inner.pending_tombstones.read();
+        for (collection, ..) in deletes.get(&conn_id).into_iter().flatten() {
+            if !collections.contains(collection) {
+                collections.insert(collection.clone());
+            }
+        }
+        drop(deletes);
         let indexes = self.index_store_ref();
         collections
             .into_iter()
-            .map(|collection| indexes.collection_topology_lock(collection))
+            .map(|collection| indexes.collection_topology_lock(&collection))
             .collect()
     }
 

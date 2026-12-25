@@ -2152,13 +2152,15 @@ impl RedDBRuntime {
                         let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self.db().has_graph_rules();
+                        // A COMMIT that fails undoes its updates while it holds the
+                        // keys and the store lock. Until these locks are taken, a
+                        // new table can refer to the changed ones. It leaves its
+                        // foreign keys for this COMMIT to check.
+                        let changed = self.topologies_of_changes(conn_id);
+                        let changed: Vec<_> = changed.iter().map(|lock| lock.read()).collect();
                         let touched_keys = self
                             .take_touched_keys(conn_id)
                             .filter(|_| self.current_xid().is_some());
-                        // A COMMIT that fails undoes its updates while it holds the
-                        // keys and the store lock.
-                        let updated = self.topologies_of_updates(conn_id);
-                        let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
                         #[cfg(test)]
                         super::foreign_key::reached(super::foreign_key::PausePoint::BeforeFence);
@@ -2279,7 +2281,7 @@ impl RedDBRuntime {
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
-                                drop(updated);
+                                drop(changed);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {
