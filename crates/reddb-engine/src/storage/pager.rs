@@ -570,6 +570,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// An interrupted publication must be recovered before any more writes.
     pub fn fence_interrupted_ownership(&self) {
+        eprintln!("FENCE {}", std::backtrace::Backtrace::force_capture());
         self.writeback_failed
             .store(true, std::sync::atomic::Ordering::Release);
     }

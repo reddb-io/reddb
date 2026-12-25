@@ -218,6 +218,7 @@ fn take_pager_read_fault() -> std::io::Result<()> {
         (_, 0) => {}
         (0, times) => {
             PAGER_READS_FAIL.set((0, times - 1));
+            eprintln!("FAILED READ {}", std::backtrace::Backtrace::force_capture());
             return Err(std::io::Error::other("injected failed read"));
         }
         (before, times) => PAGER_READS_FAIL.set((before - 1, times)),

@@ -169,6 +169,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
             }
             let (result, failed) = with_failed_pager_reads(before, times, || runtime.checkpoint());
             last |= !failed;
+            eprintln!("STEP {step}: failed {failed}, {result:?}");
             if times == 1 || !failed {
                 match result {
                     Ok(()) => survived += usize::from(failed),
