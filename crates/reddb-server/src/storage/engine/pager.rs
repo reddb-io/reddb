@@ -644,6 +644,12 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
     ) -> Result<(), PagerError> {
         Pager::write_page_with_strategy(self, id, page, strategy)
     }
+    fn write_prepared_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
+        self.core.write_prepared_page(id, page)
+    }
+    fn keep_old_image(&self, id: u32) -> Result<(), PagerError> {
+        self.core.keep_old_image(id)
+    }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         Pager::try_read_page(self, id)
     }
