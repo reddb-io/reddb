@@ -2779,11 +2779,13 @@ impl CheckpointGate {
         let mut state = self.state.lock();
         if waits && state.checkpoint {
             let deadline = std::time::Instant::now() + wait;
-            while state.checkpoint {
-                if self.changed.wait_until(&mut state, deadline).timed_out() {
-                    break;
+            crate::transport::execution_admission::lend_place_while(|| {
+                while state.checkpoint {
+                    if self.changed.wait_until(&mut state, deadline).timed_out() {
+                        break;
+                    }
                 }
-            }
+            });
         }
         state.mutations += 1;
         drop(state);

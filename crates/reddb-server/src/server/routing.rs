@@ -475,6 +475,18 @@ impl RedDBServer {
             && super::request_body::is_trivial_scalar_query(&request.body)
     }
 
+    /// Whether the request is a query that changes rows and would only wait
+    /// for the save that holds the writers now.
+    pub(crate) fn request_waits_for_a_save(&self, request: &HttpRequest) -> bool {
+        self.execution_admission().writers_are_held()
+            && request.method == "POST"
+            && Self::route_alias_target(&request.method, &request.path)
+                .as_deref()
+                .unwrap_or(&request.path)
+                == "/query"
+            && super::request_body::query_writes_rows(&request.body)
+    }
+
     /// Issue #807 / 750c — resolve the tenant a `/query/stream` request runs
     /// under so a minted cursor can be scoped to it. A tenant-qualified
     /// credential is authoritative; only platform or anonymous callers may

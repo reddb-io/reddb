@@ -6,6 +6,7 @@ use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
 use crate::crypto::{const_time::constant_time_eq, os_random};
 use crate::runtime::query_budget::RequestCancellation;
 use crate::runtime::{execution_context, RedDBRuntime};
+use crate::transport::execution_admission::ExecutionPermit;
 
 #[derive(Default)]
 pub(super) struct Sessions {
@@ -51,6 +52,7 @@ pub(super) struct Session {
     read_only: AtomicBool,
     pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
+    place: Mutex<std::sync::Weak<ExecutionPermit>>,
 }
 
 tokio::task_local! { pub(super) static SESSION: Session; }
@@ -107,7 +109,17 @@ impl Session {
             read_only: AtomicBool::new(default_transaction_read_only),
             temporary: Default::default(),
             cursors: Mutex::default(),
+            place: Mutex::default(),
         })
+    }
+
+    /// The place its statement runs in, until the answer begins.
+    pub fn place(&self) -> Option<Arc<ExecutionPermit>> {
+        self.place.lock().expect("PG execution place").upgrade()
+    }
+
+    pub fn set_place(&self, permit: &Arc<ExecutionPermit>) {
+        *self.place.lock().expect("PG execution place") = Arc::downgrade(permit);
     }
 
     pub fn status(&self) -> TransactionStatus {

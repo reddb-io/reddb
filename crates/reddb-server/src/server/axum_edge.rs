@@ -583,6 +583,18 @@ impl RedDBServer {
             }
         } else {
             let remaining = self.handler_timeout.saturating_sub(started.elapsed());
+            if self.request_waits_for_a_save(&request) {
+                let saves = self.execution_admission.acquire_work(true, true);
+                match tokio::time::timeout(remaining, saves).await {
+                    Ok(Ok(place)) => drop(place),
+                    Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+                        return self.reject_buffered_queue(transport, false);
+                    }
+                    Ok(Err(ExecutionAdmissionError::Closed)) => return internal_error_response(),
+                    Err(_) => return self.reject_buffered_queue(transport, true),
+                }
+            }
+            let remaining = self.handler_timeout.saturating_sub(started.elapsed());
             let gate = self.execution_admission.transaction_gate();
             match tokio::time::timeout(remaining, gate.acquire_if_enabled()).await {
                 Ok(Ok(p)) => txn_permit = p,

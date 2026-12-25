@@ -371,7 +371,10 @@ impl PublicationFence {
             };
         }
         let barrier_slot = THREAD_BARRIER_SLOT.with(|&slot| slot);
-        let barrier_guard = self.barrier_slots[barrier_slot].0.read();
+        let barrier = &self.barrier_slots[barrier_slot].0;
+        let barrier_guard = barrier.try_read().unwrap_or_else(|| {
+            crate::transport::execution_admission::lend_place_while(|| barrier.read())
+        });
         let stripe_guard = self.collection_stripes[stripe].0.lock();
         self.push_shared(stripe);
         PublicationFenceGuard {
