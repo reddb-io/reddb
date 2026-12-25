@@ -194,22 +194,33 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    static PAGER_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next reads that work, and how many fail after them.
+    static PAGER_READS_FAIL: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Runs `operation`, whose first read of a page on this thread gets no answer
-/// from the disk. Also returns whether there was such a read.
+/// Runs `operation`, in which `times` reads of this thread get no answer from
+/// the disk, after `before` reads that do. Also returns whether one failed.
 #[cfg(test)]
-pub(crate) fn with_one_failed_pager_read<T>(operation: impl FnOnce() -> T) -> (T, bool) {
-    PAGER_READ_FAILS.set(true);
+pub(crate) fn with_failed_pager_reads<T>(
+    before: usize,
+    times: usize,
+    operation: impl FnOnce() -> T,
+) -> (T, bool) {
+    PAGER_READS_FAIL.set((before, times));
     let result = operation();
-    (result, !PAGER_READ_FAILS.take())
+    (result, PAGER_READS_FAIL.take().1 < times)
 }
 
 #[cfg(test)]
 fn take_pager_read_fault() -> std::io::Result<()> {
-    if PAGER_READ_FAILS.take() {
-        return Err(std::io::Error::other("injected failed read"));
+    match PAGER_READS_FAIL.get() {
+        (_, 0) => {}
+        (0, times) => {
+            PAGER_READS_FAIL.set((0, times - 1));
+            return Err(std::io::Error::other("injected failed read"));
+        }
+        (before, times) => PAGER_READS_FAIL.set((before - 1, times)),
     }
     Ok(())
 }
