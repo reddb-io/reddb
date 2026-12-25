@@ -31,9 +31,14 @@ impl AutocommitUpdate {
     }
 
     pub(crate) fn commit(&self) {
-        if !self.finished.swap(true, Ordering::AcqRel) {
-            self.manager.commit(self.xid);
+        if let Some(xid) = self.finish() {
+            self.manager.commit(xid);
         }
+    }
+
+    /// Leaves it to the caller to commit the returned id, together with others.
+    pub(crate) fn finish(&self) -> Option<u64> {
+        (!self.finished.swap(true, Ordering::AcqRel)).then_some(self.xid)
     }
 }
 

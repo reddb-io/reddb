@@ -581,7 +581,7 @@ impl RedDBRuntime {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
-        if let [item] = applied {
+        if let ([item], false) = (applied, super::mvcc_lifecycle::StatementUpdates::active()) {
             if !self.try_publish_grouped_update(item)? {
                 self.persist_applied_entity_mutations(applied)?;
             }

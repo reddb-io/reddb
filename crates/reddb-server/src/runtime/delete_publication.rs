@@ -527,10 +527,12 @@ impl DeletePublicationScope {
     /// Take topology readers only after callbacks finish. Hold them and the
     /// checkpoint fence through validation, WAL append and visibility/index
     /// publication. Any failure drops the rollback owner inside that fence.
+    /// `append` returns the ids of the other writers of the statement, which
+    /// become visible at the same moment as the deletions.
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,
-        append: impl FnOnce() -> RedDBResult<()>,
+        append: impl FnOnce() -> RedDBResult<Vec<u64>>,
     ) -> RedDBResult<()> {
         let topologies = DEFERRED_DELETES.with(|slot| {
             let pending = slot.borrow();
@@ -560,15 +562,32 @@ impl DeletePublicationScope {
                 }
                 Ok::<(), RedDBError>(())
             })?;
-            append()?;
-            self.commit()
+            let written = append()?;
+            self.commit(runtime, written)
         })()
     }
 
-    fn commit(mut self) -> RedDBResult<()> {
+    fn commit(mut self, runtime: &RedDBRuntime, written: Vec<u64>) -> RedDBResult<()> {
         let pending =
             DEFERRED_DELETES.with(|slot| slot.borrow_mut().take().expect("delete WAL scope"));
         self.active = false;
+        // Until each deletion has updated the indexes, readers must not trust them.
+        let mut _indexed_mutations = Vec::new();
+        // One deletion alone commits itself below.
+        if !written.is_empty() || pending.len() > 1 {
+            _indexed_mutations.extend(pending.iter().map(|deletion| {
+                runtime
+                    .index_store_ref()
+                    .begin_indexed_mutation(&deletion.collection)
+            }));
+            runtime.snapshot_manager().commit_all(
+                written.into_iter().chain(
+                    pending
+                        .iter()
+                        .filter_map(|deletion| deletion.autocommit_xid),
+                ),
+            );
+        }
         let mut failure = None;
         for deletion in pending {
             if let Err(error) = deletion.commit() {

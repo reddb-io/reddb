@@ -2230,6 +2230,8 @@ mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
 mod function_validation;
+#[cfg(test)]
+mod whole_change_tests;
 pub(crate) use function_validation::validate_statement as validate_statement_effect;
 mod foreign_key;
 mod function_access;
