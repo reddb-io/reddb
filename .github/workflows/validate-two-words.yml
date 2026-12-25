@@ -1,0 +1,46 @@
+name: Validate two words
+on:
+  push:
+    branches: [validate/two-words, validate/two-words-red]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Format
+        if: github.ref_name == 'validate/two-words'
+        shell: bash
+        run: cargo fmt --all --check
+      - name: Function list
+        if: github.ref_name == 'validate/two-words'
+        shell: bash
+        run: cargo test --locked -p reddb-io-rql --lib known_functions
+      - name: Library
+        shell: bash
+        run: >
+          cargo test --locked -p reddb-io-server --lib --no-fail-fast --
+          b66_ b81a a_dropped_table_is_forgotten ndjson assess_resumability
+          coalesc dashboard statement_frame result_cache volatile live_coordinator
+      - name: Clippy
+        if: github.ref_name == 'validate/two-words'
+        shell: bash
+        run: cargo clippy --locked -p reddb-io-rql -p reddb-io-server --lib --tests -- -D warnings
