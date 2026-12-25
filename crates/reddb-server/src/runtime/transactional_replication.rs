@@ -3425,7 +3425,7 @@ mod receipt_tests {
             assert_eq!(record.entity_kind, "row");
             assert_eq!(record.term, records[2].term);
             assert!(record.entity_bytes.is_some());
-            assert!(record.metadata.is_none());
+            assert_eq!(record.metadata, records[2].metadata);
             assert!(record.old_key.is_none());
             assert!(record.publication.is_none() && record.refresh_records.is_none());
         }
@@ -3599,7 +3599,8 @@ mod receipt_tests {
         assert_eq!(counted(&rt, "id = 1"), [Value::Integer(0)]);
         assert_eq!(rt.primary_logical_head_lsn(), base);
 
-        rt.write_gate().set_lease_state(LeaseGateState::Held);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        rt.write_gate().grant_lease_until(later);
         update().unwrap();
         assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
         assert_eq!(rt.primary_logical_head_lsn(), base + 1);
