@@ -154,8 +154,7 @@ a transaction for every request.
 
 We used the default durability, so each answer came after the write to disk.
 
-How many rows fit in one `INSERT` [depends on the number of columns](./insert.md#multiple-rows):
-100 rows fit in tables with up to 25 columns. For a large import,
+One `INSERT` can have [at most 1 MiB of text](./insert.md#multiple-rows). For a large import,
 [use bulk requests](./insert.md#large-imports).
 
 **A `UNIQUE` column other than the primary key needs a `HASH` index.** Otherwise, inserts into a

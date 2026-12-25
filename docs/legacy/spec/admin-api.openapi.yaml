@@ -185,8 +185,10 @@ components:
       type: object
       required: [status, phase]
       properties:
-        status: { type: string, enum: [alive, ready, starting, stopped] }
-        phase: { type: string, enum: [Starting, Ready, Draining, ShuttingDown, Stopped] }
+        status: { type: string, enum: [alive, ready, starting, unready, shutting_down, stopped] }
+        phase: { type: string, enum: [starting, ready, draining, shutting_down, stopped] }
+        probe: { type: string, enum: [ready, startup] }
+        reason: { type: string }
 
     AdminStatus:
       type: object
@@ -274,7 +276,7 @@ paths:
   /health/live:
     get:
       summary: Liveness probe.
-      description: 200 once the runtime is constructed; 503 only after Stopped. Never touches I/O.
+      description: The dedicated plain HTTP listener can return 200 during recovery. The running handler returns 503 only in the stopped phase.
       security: []
       responses:
         "200":
@@ -283,7 +285,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/HealthReport' }
         "503":
-          description: Process is stopped or shutting down.
+          description: Process is stopped.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/HealthReport' }
@@ -291,7 +293,12 @@ paths:
   /health/ready:
     get:
       summary: Readiness probe.
-      description: 200 once WAL replay and restore-from-remote completed and no timed-out handler remains on the blocking executor; 503 otherwise.
+      description: |
+        During local recovery the request can time out. Once the server answers,
+        HTTP 200 requires a phase that accepts queries. Readiness returns 503
+        if overdue statements occupy every execution slot, replication has
+        halted, initial range copies are pending or the cluster lacks a quorum
+        lease. Later range copies alone do not block readiness.
       security: []
       responses:
         "200": { description: Ready, content: { application/json: { schema: { $ref: '#/components/schemas/HealthReport' } } } }
@@ -300,11 +307,14 @@ paths:
   /health/startup:
     get:
       summary: Startup probe.
-      description: 200 when the process passed the cold-start path. Used for `startupProbe` in Kubernetes to defer liveness/readiness until restore is done.
+      description: |
+        During local recovery the request can time out. The server returns 200
+        once its lifecycle allows queries, even when readiness is still 503.
+        Startup does not wait for range copies or a quorum lease.
       security: []
       responses:
         "200": { description: Startup complete, content: { application/json: { schema: { $ref: '#/components/schemas/HealthReport' } } } }
-        "503": { description: Still starting, content: { application/json: { schema: { $ref: '#/components/schemas/HealthReport' } } } }
+        "503": { description: Current phase does not accept queries, content: { application/json: { schema: { $ref: '#/components/schemas/HealthReport' } } } }
 
   /admin/shutdown:
     post:

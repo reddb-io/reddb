@@ -218,7 +218,7 @@ Put names with characters such as `-` or `.` in quotes: `CREATE BRANCH 'feature-
 
 > [!WARNING]
 > `CHECKOUT` over HTTP or gRPC changes the branch for all HTTP and gRPC clients.
-> Run branch commands only on the primary, never on a replica.
+> Run branch commands on the primary. A replica refuses them, except `CHECKOUT`.
 >
 > Other users of the server can read checkpoint messages, branch names and tag names.
 > Don't write secrets into them.

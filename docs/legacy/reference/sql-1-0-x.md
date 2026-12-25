@@ -144,7 +144,7 @@ that `SELECT` can't be `SELECT *`.
 | `CREATE SCHEMA` / `DROP SCHEMA` | `CREATE SCHEMA tenant_a` | supported |
 | `CREATE SEQUENCE` / `DROP SEQUENCE` | `CREATE SEQUENCE order_ids START WITH 100` | supported |
 | `CREATE SERVER` / `CREATE FOREIGN TABLE` | `CREATE SERVER pg FOREIGN DATA WRAPPER postgres OPTIONS (host 'db')` | partial |
-| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | [don't use it for now](limitations.md#known-issues) |
+| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | [supported](../query/maintenance.md#csv-import--copy) |
 | `VACUUM [FULL] [table]` | `VACUUM FULL users` | supported |
 | `ANALYZE [table]` | `ANALYZE users` | supported |
 
@@ -155,7 +155,7 @@ that `SELECT` can't be `SELECT *`.
 | Arithmetic `+`, `-`, `*`, `/`, `%` | `score * 2` | numeric | supported |
 | Comparison `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=` | `age >= 18` | boolean | supported |
 | Boolean `AND`, `OR`, `NOT` | `active = true AND deleted IS NULL` | boolean | supported |
-| String concat `||` | `first || ' ' || last` | text | supported |
+| [String concat](../query/scalar-functions.md#concatenating-nullable-values) `\|\|` | `SELECT 7 \|\| 'x' AS v` | text (SQL `NULL` if any operand is `NULL`) | supported |
 | `LIKE` | `email LIKE '%@example.com'` | boolean | supported |
 | `IN` | `status IN ('open', 'done')` | boolean | supported |
 | `BETWEEN` | `age BETWEEN 18 AND 65` | boolean | supported |
@@ -175,6 +175,7 @@ error, and the statement changes nothing. See [Scalar Functions](../query/scalar
 | `CURRENT_TENANT()` | no args | `SELECT CURRENT_TENANT()` | text/null | supported |
 | `CURRENT_USER` / `CURRENT_ROLE()` | no args | `SELECT CURRENT_ROLE()` | text/null | supported |
 | `UPPER` / `LOWER` | `UPPER(text)` | `SELECT UPPER(name) FROM users` | text | supported |
+| `CONCAT` | `CONCAT(expr, ...)` | `SELECT CONCAT('x', NULL, 'y') AS v` | text (skips `NULL` arguments) | supported |
 | `COALESCE` | `COALESCE(a, b, ...)` | `SELECT COALESCE(name, 'unknown') FROM users` | first non-null argument type | supported |
 | `COUNT` | `COUNT(*)`, `COUNT(expr)` | `SELECT COUNT(*) FROM users` | integer | supported |
 | `SUM` / `AVG` | numeric expression | `SELECT AVG(score) FROM runs` | numeric | supported |
