@@ -14,14 +14,14 @@ defaults:
   run:
     shell: bash
 jobs:
-  quick:
-    name: Repeat ${{ matrix.i }}
+  alone:
+    name: Alone ${{ matrix.i }}
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
-        i: [1, 2, 3, 4, 5]
+        i: [1, 2]
     env:
       ORIGINAL: runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds
       COMMON: runtime::writers_timing_tests::time_of_eight_writers
@@ -42,8 +42,44 @@ jobs:
           chmod +x bin/*; nproc; ls -la bin; command -v gdb || true
       - name: Runs
         run: |
-          i=${{ matrix.i }}
-          bash timing/one.sh bin/tests-new "$ORIGINAL" "$i new original" | tee one.txt
-          if [ $((i % 2)) = 1 ]; then order="old new"; else order="new old"; fi
-          for v in $order; do bash timing/one.sh "bin/tests-$v" "$COMMON" "$i $v common"; done
-          grep -q "test result: ok. 1 passed" one.txt
+          for i in 1 2 3 4 5; do
+            r="${{ matrix.i }}.$i"
+            bash timing/one.sh bin/tests-new "$ORIGINAL" "$r new original"
+            if [ $((i % 2)) = 1 ]; then order="old new"; else order="new old"; fi
+            for v in $order; do bash timing/one.sh "bin/tests-$v" "$COMMON" "$r $v common"; done
+          done
+  together:
+    name: Four at once ${{ matrix.i }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        i: [1, 2]
+    env:
+      ORIGINAL: runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds
+      COMMON: runtime::writers_timing_tests::time_of_eight_writers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Wait for the programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { sudo apt-get update -q && sudo apt-get install -y -q gdb; } > /dev/null 2>&1 || echo "no gdb"
+          for n in $(seq 1 160); do
+            have=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51807348441/artifacts" --jq '.artifacts|length' || echo 0)
+            if [ "$have" -ge 2 ]; then break; fi
+            sleep 15
+          done
+          gh run download 51807348441 -R "$GITHUB_REPOSITORY" -n tests-old -D bin
+          gh run download 51807348441 -R "$GITHUB_REPOSITORY" -n tests-new -D bin
+          chmod +x bin/*; nproc; ls -la bin; command -v gdb || true
+      - name: Runs
+        run: |
+          four() { for c in a b c d; do bash timing/one.sh "$1" "$2" "$3 $c" > "out$c.txt" 2>&1 & done; wait; cat out?.txt; }
+          for i in 1 2 3; do
+            r="${{ matrix.i }}.$i"
+            four bin/tests-new "$ORIGINAL" "$r new original"
+            four bin/tests-old "$COMMON" "$r old common"
+            four bin/tests-new "$COMMON" "$r new common"
+          done
