@@ -3559,7 +3559,7 @@ mod tests {
         })
     }
 
-    fn assert_later_rows(path: &std::path::Path) {
+    fn assert_later_rows(path: &std::path::Path, stopped: &'static str) {
         let reopened = open_disk_runtime(path);
         let count = |filter: &str| {
             let answer = reopened
@@ -3568,8 +3568,12 @@ mod tests {
             answer.result.records[0].get("c").cloned()
         };
         let rows = LATER_FIRST + LATER_ONE_STATEMENT + LATER_MEANWHILE - 10;
-        for _ in 0..2 {
-            assert_eq!(count(""), Some(Value::Integer(rows)));
+        for look in 0..2 {
+            assert_eq!(
+                count(""),
+                Some(Value::Integer(rows)),
+                "{stopped}, look {look}"
+            );
             assert_eq!(count(" WHERE grp = 99"), Some(Value::Integer(10)));
             assert_eq!(
                 count(" WHERE id >= 20 AND id < 30"),
@@ -3624,7 +3628,7 @@ mod tests {
                 let after = store.paced_primary_telemetry();
                 assert_eq!(after.cut_accepted, before.cut_accepted + 1, "{after:?}");
             }
-            assert_later_rows(&path);
+            assert_later_rows(&path, "not stopped");
         });
     }
 
@@ -4032,7 +4036,7 @@ mod tests {
                 "{stop}: {}",
                 String::from_utf8_lossy(&child.stderr)
             );
-            run_with_server_stack(move || assert_later_rows(&path));
+            run_with_server_stack(move || assert_later_rows(&path, stop));
         }
     }
 
