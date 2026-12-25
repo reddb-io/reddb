@@ -1559,14 +1559,14 @@ impl RedDBRuntime {
             }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || self.execute_update(query, update)),
-            QueryExpr::Update(ref update) => {
-                self.with_active_write_collection(&update.table, || {
+            QueryExpr::Update(ref update) => self
+                .with_active_write_collection(&update.table, || {
                     self.with_deferred_store_wal_for_dml(
                         self.update_may_emit_events(update),
                         || self.execute_update(query, update),
                     )
                 })
-            }
+                .inspect(|done| self.give_memory_back_after_update(done.affected_rows)),
             QueryExpr::Delete(ref delete) => self
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query, delete)
@@ -4504,14 +4504,14 @@ impl RedDBRuntime {
                 .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)
                 }),
-            QueryExpr::Update(ref update) => {
-                self.with_active_write_collection(&update.table, || {
+            QueryExpr::Update(ref update) => self
+                .with_active_write_collection(&update.table, || {
                     self.with_deferred_store_wal_for_dml(
                         self.update_may_emit_events(update),
                         || self.execute_update(query_str, update),
                     )
                 })
-            }
+                .inspect(|done| self.give_memory_back_after_update(done.affected_rows)),
             QueryExpr::Delete(ref delete) => self
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query_str, delete)

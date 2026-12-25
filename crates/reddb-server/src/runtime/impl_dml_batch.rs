@@ -25,7 +25,27 @@ thread_local! {
     /// The next refresh of the index entries of this thread fails.
     pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// An UPDATE of this thread can't store the block after so many others.
+    pub(super) static FAIL_BLOCK_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
+/// The indexed fields of a row before and after an update.
+pub(super) struct IndexChange {
+    old_id: EntityId,
+    new_id: EntityId,
+    xid: u64,
+    old: Vec<(String, reddb_types::Value)>,
+    new: Vec<(String, reddb_types::Value)>,
+}
+
+/// The fields of a row before and after an update, with those that only an
+/// index knows.
+struct IndexedImages {
+    columns: std::collections::HashSet<String>,
+    pre: Vec<(String, reddb_types::Value)>,
+    post: Vec<(String, reddb_types::Value)>,
+}
+
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
@@ -674,7 +694,7 @@ impl RedDBRuntime {
     /// [`Self::persist_update_chunk`] has logged them.
     pub(super) fn flush_update_chunk(
         &self,
-        applied: &[AppliedEntityMutation],
+        applied: &[&AppliedEntityMutation],
         records: Option<StatementRecords<'_>>,
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<Vec<u64>> {
@@ -697,7 +717,7 @@ impl RedDBRuntime {
             );
         }
 
-        self.refresh_indexes_of_updates(applied)?;
+        self.refresh_indexes_of_updates(applied.iter().copied())?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -725,7 +745,7 @@ impl RedDBRuntime {
                 item.metadata.as_ref(),
                 false,
                 None,
-                &item.pre_mutation_fields,
+                &item.pre_mutation_fields(),
             )?;
             lsns.push(lsn);
         }
@@ -738,15 +758,26 @@ impl RedDBRuntime {
     /// The index entries of changed rows. The rows are stored. If one of them
     /// can't get its entries, the others still do, and no query uses these
     /// indexes any more. The check of a UNIQUE key still reads them.
-    pub(crate) fn refresh_indexes_of_updates(
+    pub(crate) fn refresh_indexes_of_updates<'a>(
         &self,
-        applied: &[AppliedEntityMutation],
+        applied: impl IntoIterator<Item = &'a AppliedEntityMutation>,
+    ) -> RedDBResult<()> {
+        self.refresh_each_index_entry(applied.into_iter().map(|item| {
+            let refreshed = self.refresh_update_secondary_indexes(item);
+            (item.collection.as_str(), refreshed)
+        }))
+    }
+
+    /// `rows` refreshes the entries of one row at a time.
+    pub(super) fn refresh_each_index_entry<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, RedDBResult<()>)>,
     ) -> RedDBResult<()> {
         let mut refreshed = Ok(());
-        for item in applied {
-            if let Err(error) = self.refresh_update_secondary_indexes(item) {
+        for (collection, row) in rows {
+            if let Err(error) = row {
                 self.index_store_ref()
-                    .mark_collection_incomplete(&item.collection);
+                    .mark_collection_incomplete(collection);
                 refreshed = refreshed.and(Err(error));
             }
         }
@@ -777,7 +808,7 @@ impl RedDBRuntime {
                         &item.entity,
                         kind(self, &item.collection, &item.entity),
                         item.metadata.as_ref(),
-                        &item.pre_mutation_fields,
+                        &item.pre_mutation_fields(),
                     )
                 })
                 .collect::<RedDBResult<Vec<_>>>()?;
@@ -796,17 +827,26 @@ impl RedDBRuntime {
         applied: &[AppliedEntityMutation],
         records: Option<&mut StatementRecords<'_>>,
     ) -> RedDBResult<()> {
+        #[cfg(test)]
+        if let Some(before) = FAIL_BLOCK_AFTER.get() {
+            FAIL_BLOCK_AFTER.set(before.checked_sub(1));
+            if before == 0 {
+                return Err(RedDBError::Internal("injected block failure".to_string()));
+            }
+        }
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
         if let Some(records) = records {
             self.persist_updates_with_records(applied, update_cdc_item_kind, records)?;
+        } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
+            // The statement logs all its rows at its end, also a last block of
+            // one row.
+            self.persist_applied_entity_mutations(applied)?;
         } else if let [item] = applied {
             if !self.try_publish_grouped_update(item)? {
                 self.persist_applied_entity_mutations(applied)?;
             }
-        } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
-            self.persist_applied_entity_mutations(applied)?;
         } else {
             self.with_deferred_store_wal_for_dml_chunk(&mut 0, || {
                 self.persist_applied_entity_mutations(applied)
@@ -903,12 +943,76 @@ impl RedDBRuntime {
         if FAIL_INDEX_ENTRY.take() {
             return Err(RedDBError::Internal("injected index failure".to_string()));
         }
-        if applied.pre_mutation_fields.is_empty() {
+        if applied.replaced_entity.is_some() {
+            return self.index_change_of(applied).map_or(Ok(()), |change| {
+                self.apply_index_change(&applied.collection, &change)
+            });
+        }
+        let Some(IndexedImages { columns, pre, post }) = self.indexed_images(applied) else {
             return Ok(());
+        };
+        let damage = crate::application::entity::row_damage_vector(&pre, &post);
+        if damage
+            .touched_columns()
+            .into_iter()
+            .any(|col| columns.contains(col))
+        {
+            self.index_store_ref()
+                .index_entity_update(&applied.collection, applied.id, &pre, &post)
+                .map_err(crate::RedDBError::Internal)?;
+        }
+        Ok(())
+    }
+
+    /// What the indexes get for a row whose old version stays.
+    pub(super) fn index_change_of(&self, applied: &AppliedEntityMutation) -> Option<IndexChange> {
+        let old_id = applied.replaced_entity.as_ref()?.id;
+        let IndexedImages { columns, pre, post } = self.indexed_images(applied)?;
+        let indexed = |mut fields: Vec<(String, reddb_types::Value)>| {
+            fields.retain(|(column, _)| columns.contains(column));
+            fields.shrink_to_fit();
+            fields
+        };
+        Some(IndexChange {
+            old_id,
+            new_id: applied.entity.id,
+            xid: applied.entity.xmin,
+            old: indexed(pre),
+            new: indexed(post),
+        })
+    }
+
+    /// The row is committed: an older snapshot needs the old entry until then.
+    pub(super) fn apply_index_change(
+        &self,
+        collection: &str,
+        change: &IndexChange,
+    ) -> RedDBResult<()> {
+        #[cfg(test)]
+        if FAIL_INDEX_ENTRY.take() {
+            return Err(RedDBError::Internal("injected index failure".to_string()));
+        }
+        self.index_store_ref()
+            .index_entity_replace_version(
+                collection,
+                change.old_id,
+                change.new_id,
+                &change.old,
+                &change.new,
+                || self.snapshot_manager().is_active(change.xid),
+            )
+            .map_err(crate::RedDBError::Internal)
+    }
+
+    /// `None` if no index has to learn of the change.
+    fn indexed_images(&self, applied: &AppliedEntityMutation) -> Option<IndexedImages> {
+        let before = applied.pre_mutation_fields();
+        if before.is_empty() {
+            return None;
         }
         let post = entity_row_fields_snapshot(&applied.entity);
         if post.is_empty() {
-            return Ok(());
+            return None;
         }
 
         // Use the parent-expanded set so that dot-path indexes (e.g.
@@ -918,7 +1022,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .indexed_columns_set_with_parents(&applied.collection);
         if indexed_cols.is_empty() {
-            return Ok(());
+            return None;
         }
 
         // Single-source documents keep promoted index columns (`score`) in the
@@ -937,7 +1041,7 @@ impl RedDBRuntime {
             .augment_body_derived_index_fields_for_entity(
                 &applied.collection,
                 pre_logical_id,
-                &applied.pre_mutation_fields,
+                &before,
                 &indexed_cols,
             );
         let post = self
@@ -948,41 +1052,10 @@ impl RedDBRuntime {
                 &post,
                 &indexed_cols,
             );
-
-        if let Some(old_version) = applied.replaced_entity.as_ref() {
-            let old_index_fields: Vec<(String, reddb_types::Value)> = pre
-                .iter()
-                .filter(|(col, _)| indexed_cols.contains(col))
-                .cloned()
-                .collect();
-            let new_index_fields: Vec<(String, reddb_types::Value)> = post
-                .iter()
-                .filter(|(col, _)| indexed_cols.contains(col))
-                .cloned()
-                .collect();
-            self.index_store_ref()
-                .index_entity_replace_version(
-                    &applied.collection,
-                    old_version.id,
-                    applied.entity.id,
-                    &old_index_fields,
-                    &new_index_fields,
-                    || self.snapshot_manager().is_active(applied.entity.xmin),
-                )
-                .map_err(crate::RedDBError::Internal)?;
-            return Ok(());
-        }
-
-        let damage = crate::application::entity::row_damage_vector(&pre, &post);
-        if damage
-            .touched_columns()
-            .into_iter()
-            .any(|col| indexed_cols.contains(col))
-        {
-            self.index_store_ref()
-                .index_entity_update(&applied.collection, applied.id, &pre, &post)
-                .map_err(crate::RedDBError::Internal)?;
-        }
-        Ok(())
+        Some(IndexedImages {
+            columns: indexed_cols,
+            pre,
+            post,
+        })
     }
 }

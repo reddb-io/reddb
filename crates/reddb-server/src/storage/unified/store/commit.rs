@@ -649,11 +649,16 @@ impl WalAppendQueue {
         lane_id: u8,
     ) -> io::Result<(u64, u64, u64, super::checkpoint_wal::CheckpointWalBatch)> {
         use super::checkpoint_wal::CheckpointWalBatch;
+        // The buffer grows once, not again and again while a large batch is
+        // copied into it.
+        let size = encoded_actions.iter().map(|action| action.len() + 4);
+        let size = size.sum::<usize>() + 64;
         let mut state = self.pending.lock();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
         let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
+        state.staging_buf.reserve(size);
         // Frame directly into the contiguous ping-pong staging buffer even when
         // `retain == true` (`M-15` Slice 2), eliminating an intermediate frame
         // allocation + copy and moving checkpoint proof hashing outside the lock.
@@ -1889,14 +1894,25 @@ impl StoreCommitCoordinator {
     }
 
     pub(crate) fn append_actions(&self, actions: &[StoreWalAction]) -> io::Result<()> {
-        self.append_actions_impl(actions, false, false).map(|_| ())
+        self.append_actions_impl(actions, None, false, false)
+            .map(|_| ())
     }
 
     pub(super) fn append_checkpoint_actions(
         &self,
         actions: &[StoreWalAction],
     ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
-        self.append_actions_impl(actions, true, false)
+        self.append_actions_impl(actions, None, true, false)
+    }
+
+    /// [`Self::append_checkpoint_actions`] for actions that
+    /// [`super::log_batch::encode_and_free`] can have encoded already.
+    fn append_checkpoint_batch(
+        &self,
+        actions: &[StoreWalAction],
+        encoded: Option<Vec<Vec<u8>>>,
+    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
+        self.append_actions_impl(actions, encoded, true, false)
     }
 
     /// A publication already gathered callers before taking the store fence.
@@ -1906,15 +1922,11 @@ impl StoreCommitCoordinator {
         actions: &[StoreWalAction],
         retain: bool,
     ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
-        self.append_actions_impl(actions, retain, true)
+        self.append_actions_impl(actions, None, retain, true)
     }
 
-    fn encode_actions_payloads(actions: &[StoreWalAction]) -> (Vec<Vec<u8>>, u64) {
-        let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
-        let wal_bytes = encoded.iter().fold(0u64, |total, action| {
-            total.saturating_add(action.len() as u64)
-        });
-        (encoded, wal_bytes)
+    fn encode_actions_payloads(actions: &[StoreWalAction]) -> Vec<Vec<u8>> {
+        actions.iter().map(StoreWalAction::encode).collect()
     }
 
     /// Enqueue a batch into the selected striped paged WAL lane without
@@ -1936,12 +1948,13 @@ impl StoreCommitCoordinator {
         Option<u64>,
         super::checkpoint_wal::CheckpointWalBatch,
     )> {
-        self.enqueue_paged_actions_on_lane(actions, retain, None, None)
+        self.enqueue_paged_actions_on_lane(actions, None, retain, None, None)
     }
 
     pub(super) fn enqueue_paged_actions_on_lane(
         &self,
         actions: &[StoreWalAction],
+        encoded: Option<Vec<Vec<u8>>>,
         retain: bool,
         forced_lane_id: Option<usize>,
         forced_async_override_ms: Option<u64>,
@@ -1963,7 +1976,7 @@ impl StoreCommitCoordinator {
         let lane = &self.lanes[lane_id];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let (end, wal_bytes, references) = if let [single] = actions {
+        let (end, wal_bytes, references) = if let (None, [single]) = (&encoded, actions) {
             let encoded = [single.encode()];
             let wal_bytes = encoded[0].len() as u64;
             let (_tx_id, _start, end, references) =
@@ -1971,7 +1984,8 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         } else {
-            let (encoded, wal_bytes) = Self::encode_actions_payloads(actions);
+            let encoded = encoded.unwrap_or_else(|| Self::encode_actions_payloads(actions));
+            let wal_bytes: u64 = encoded.iter().map(|action| action.len() as u64).sum();
             let (_tx_id, _start, end, references) =
                 lane.queue
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
@@ -2082,6 +2096,7 @@ impl StoreCommitCoordinator {
     fn append_actions_impl(
         &self,
         actions: &[StoreWalAction],
+        encoded: Option<Vec<Vec<u8>>>,
         retain: bool,
         ready: bool,
     ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
@@ -2100,7 +2115,7 @@ impl StoreCommitCoordinator {
         let lane = &self.lanes[lane_id];
         let _epoch = lane.queue.epoch.read();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let (end, wal_bytes, references) = if let [single] = actions {
+        let (end, wal_bytes, references) = if let (None, [single]) = (&encoded, actions) {
             let encoded = [single.encode()];
             let wal_bytes = encoded[0].len() as u64;
             let (_tx_id, _start, end, references) =
@@ -2108,7 +2123,8 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         } else {
-            let (encoded, wal_bytes) = Self::encode_actions_payloads(actions);
+            let encoded = encoded.unwrap_or_else(|| Self::encode_actions_payloads(actions));
+            let wal_bytes: u64 = encoded.iter().map(|action| action.len() as u64).sum();
             let (_tx_id, _start, end, references) =
                 lane.queue
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
@@ -5230,6 +5246,22 @@ impl UnifiedStore {
         f()
     }
 
+    /// The number of log entries this thread has collected so far.
+    pub(crate) fn deferred_store_wal_len() -> usize {
+        DEFERRED_STORE_WAL_ACTIONS
+            .with(|cell| cell.borrow().as_ref().map_or(0, |all| all.actions.len()))
+    }
+
+    /// Forgets the collected log entries from this one on. Their changes are
+    /// undone in memory.
+    pub(crate) fn truncate_deferred_store_wal(len: usize) {
+        DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
+            if let Some(all) = cell.borrow_mut().as_mut() {
+                all.actions.truncate(len);
+            }
+        });
+    }
+
     pub(crate) fn begin_deferred_store_wal_capture() {
         begin_deferred_store_wal_capture();
     }
@@ -5382,6 +5414,7 @@ impl UnifiedStore {
                 ) = commit
                     .enqueue_paged_actions_on_lane(
                         &actions_vec,
+                        None,
                         true,
                         preferred_lane,
                         owner_async_ms,
@@ -5454,6 +5487,7 @@ impl UnifiedStore {
                 let _publication = self.vault_publication_lock.lock();
                 let mut actions_vec = actions.actions;
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+                let (encoded, freed) = super::log_batch::encode_and_free(&mut actions_vec).unzip();
                 let (
                     epoch,
                     lane_id,
@@ -5463,14 +5497,14 @@ impl UnifiedStore {
                     async_override_ms,
                     references,
                 ) = commit
-                    .enqueue_paged_actions(&actions_vec, true)
+                    .enqueue_paged_actions_on_lane(&actions_vec, encoded, true, None, None)
                     .map_err(StoreError::Io)?;
                 // Record checkpoint WAL proofs immediately under
                 // `vault_publication_lock` in exact enqueue order so neither
                 // concurrent writers nor an overlapping checkpoint (which
                 // always calls `force_sync()` before reading proofs) can see
                 // stale references for an updated row (B-33).
-                self.remember_checkpoint_rows(actions_vec, references);
+                self.remember_logged_batch(actions_vec, references, freed);
                 return Ok(Some((
                     PendingResultCacheAppend {
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
@@ -5529,10 +5563,11 @@ impl UnifiedStore {
         // Deferred transactions need a committed WAL batch even in Strict
         // mode. WAL-only versions have no pager pages to flush yet.
         if let Some(commit) = &self.commit {
+            let (encoded, freed) = super::log_batch::encode_and_free(&mut actions).unzip();
             let references = commit
-                .append_checkpoint_actions(&actions)
+                .append_checkpoint_batch(&actions, encoded)
                 .map_err(StoreError::Io)?;
-            self.remember_checkpoint_rows(actions, references);
+            self.remember_logged_batch(actions, references, freed);
         } else {
             self.flush_paged_state()?;
         }

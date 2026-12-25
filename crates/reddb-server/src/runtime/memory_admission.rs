@@ -434,6 +434,8 @@ pub(super) enum CheckpointBoundary {
 /// How long a statement waits for checkpoints by volume before it goes on.
 const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PRESSURE_TICKS: usize = 64;
+/// An UPDATE of more rows gives its memory back to the system when it ends.
+const MEMORY_GIVEN_BACK_FROM_ROWS: u64 = 16_384;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
 
@@ -501,7 +503,7 @@ impl crate::RedDBRuntime {
     ) -> u64 {
         self.estimate_new_version_growth(
             &applied.collection,
-            &applied.pre_mutation_fields,
+            &applied.pre_mutation_fields(),
             &applied.entity,
             applied.replaced_entity.is_some(),
         )
@@ -747,6 +749,19 @@ impl crate::RedDBRuntime {
     /// instead of bypassing statement-boundary checkpoints (`B-46b`).
     pub(super) fn checkpoint_after_commit_for(&self, scope: WritePaceScope<'_>) -> RedDBResult<()> {
         self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
+    }
+
+    /// After an autocommit UPDATE, with none of its locks held. The rows that a
+    /// large one had in memory are free, but the allocator keeps their pages
+    /// for this thread, and the next save needs memory on another one.
+    pub(super) fn give_memory_back_after_update(&self, rows: u64) {
+        if rows > MEMORY_GIVEN_BACK_FROM_ROWS {
+            let accounting = self.memory_accounting();
+            super::allocator_pressure::release_unused_pages_now(
+                accounting.total_used_bytes(),
+                accounting.budget().resolved_bytes,
+            );
+        }
     }
 
     /// Before `BEGIN READ ONLY`: enforce memory-pressure eviction only (never

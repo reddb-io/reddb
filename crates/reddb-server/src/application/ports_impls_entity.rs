@@ -598,6 +598,7 @@ impl RedDBRuntime {
         mut entity: crate::storage::UnifiedEntity,
         payload: JsonValue,
         operations: Vec<PatchEntityOperation>,
+        statement: &crate::application::entity::StatementUpdate,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
         let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
@@ -1311,13 +1312,8 @@ impl RedDBRuntime {
         } else {
             self.write_xid(&collection)
         };
-        let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = (patch_versions && current_xid.is_none())
+            .then(|| statement.number_for(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid = if patch_versions {
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
         } else {
@@ -1348,7 +1344,7 @@ impl RedDBRuntime {
             context_index_dirty,
             replaced_entity,
             replaced_entity_previous_xmax: previous_xmax,
-            pre_mutation_fields,
+            loaded_fields: pre_mutation_fields,
         })
     }
 
@@ -1363,6 +1359,7 @@ impl RedDBRuntime {
         row_contract_plan: Option<&RowUpdateContractPlan>,
         row_modified_columns_template: &[String],
         row_touches_unique_columns: bool,
+        statement: &crate::application::entity::StatementUpdate,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
         let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
@@ -1561,13 +1558,9 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        let autocommit_update = current_xid.is_none().then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = current_xid
+            .is_none()
+            .then(|| statement.number_for(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid =
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid));
         if let Some(xid) = versioned_update_xid {
@@ -1595,7 +1588,7 @@ impl RedDBRuntime {
             context_index_dirty,
             replaced_entity,
             replaced_entity_previous_xmax: previous_xmax,
-            pre_mutation_fields,
+            loaded_fields: pre_mutation_fields,
         })
     }
 
@@ -1901,13 +1894,11 @@ impl RedDBRuntime {
         if applied.replaced_entity.is_some() {
             self.refresh_indexes_of_updates(std::slice::from_ref(applied))?;
         }
-        if !applied.pre_mutation_fields.is_empty() {
+        let before = applied.pre_mutation_fields();
+        if !before.is_empty() {
             let post = entity_row_fields_snapshot(&applied.entity);
             if !post.is_empty() {
-                let damage = crate::application::entity::row_damage_vector(
-                    &applied.pre_mutation_fields,
-                    &post,
-                );
+                let damage = crate::application::entity::row_damage_vector(&before, &post);
                 if !damage.is_empty() {
                     changed_columns = Some(
                         damage
@@ -1938,7 +1929,7 @@ impl RedDBRuntime {
                 // for ordinary stored columns).
                 let pre_index_fields = self
                     .index_store_ref()
-                    .augment_body_derived_index_fields(&applied.pre_mutation_fields, &indexed_cols);
+                    .augment_body_derived_index_fields(&before, &indexed_cols);
                 let post_index_fields = self
                     .index_store_ref()
                     .augment_body_derived_index_fields(&post, &indexed_cols);
@@ -2001,7 +1992,7 @@ impl RedDBRuntime {
             applied.metadata.as_ref(),
             true,
             changed_columns,
-            &applied.pre_mutation_fields,
+            &before,
         )
     }
 
@@ -2014,8 +2005,13 @@ impl RedDBRuntime {
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         send_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
-        let applied =
-            self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
+        let applied = self.apply_loaded_patch_entity_core(
+            collection,
+            entity,
+            payload,
+            operations,
+            &Default::default(),
+        )?;
         if !crate::runtime::rls_injection::changed_entity_passes_rls(
             self,
             &applied.collection,
@@ -2037,8 +2033,8 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
-        let _publication =
-            self.begin_update_publication(&applied.collection, std::slice::from_ref(&applied));
+        let number = applied.autocommit_update.as_ref().map(|update| update.xid);
+        let _publication = self.begin_update_publication(&applied.collection, number);
         let mut records = self.statement_records(1);
         if let Some(records) = &mut records {
             self.persist_updates_with_records(
@@ -2058,11 +2054,7 @@ impl RedDBRuntime {
         self.note_table_write(&applied.collection);
         // An event names the changed columns. A patch can change none.
         if send_events && !applied.modified_columns.is_empty() {
-            self.emit_update_events_for_collection(
-                &applied.collection,
-                std::slice::from_ref(&applied),
-                &[lsn],
-            )?;
+            self.emit_update_events_for_collection(&applied.collection, &[&applied], &[lsn])?;
         }
         // The reply carries fields the caller did not write.
         let shown = self

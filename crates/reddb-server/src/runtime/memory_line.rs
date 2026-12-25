@@ -33,6 +33,20 @@ const DELETED_VALUE_COPIES: u64 = 3;
 const SMALL_DELETE_BYTES: u64 = 10_000 * DELETED_ROW_BYTES;
 /// So few rows are not looked at.
 const FEW_ROWS: u64 = 100;
+/// Memory of one row of a large UPDATE from its preparation until it is stored,
+/// without its long values. Measured with 400,000 rows of three short columns:
+/// 1,500 bytes.
+const PREPARED_ROW_BYTES: u64 = 1_600;
+/// What storing such a row takes on top until the UPDATE ends: the new version,
+/// the log record, the list for the indexes. Measured with the same rows: 940
+/// bytes.
+const STORED_ROW_BYTES: u64 = 1_000;
+/// Copies of the long values, each time. Measured with 60,000 rows of 4 KB:
+/// 2.2 copies in all.
+const PREPARED_VALUE_COPIES: u64 = 2;
+const STORED_VALUE_COPIES: u64 = 1;
+/// An UPDATE may use memory up to here.
+const UPDATE_PERCENT: u64 = 95;
 /// A DELETE that would fit at the line waits so often and so long for memory.
 const DELETE_TRIES: u32 = 10;
 const DELETE_WAIT: Duration = Duration::from_millis(200);
@@ -283,6 +297,78 @@ impl RedDBRuntime {
             mib(used),
             mib(limit),
             room.max(SMALL_DELETE_BYTES) / row_needs
+        )))
+    }
+
+    /// Ask before a large UPDATE of `table` goes on. `prepared` rows are in
+    /// memory and `left` are not yet, none is stored. `row_bytes` tells how much
+    /// one copy of the prepared ones takes. The budget counts a long value more
+    /// than once, for the indexes and for the smallest and largest of a segment.
+    ///
+    /// A refusal here changes nothing, and it comes before the kernel ends the
+    /// server. The budget can't decide it: it counts one of the copies of a
+    /// row. Others wait for the locks of the UPDATE, so it doesn't wait.
+    pub(super) fn check_memory_for_update(
+        &self,
+        table: &str,
+        prepared: usize,
+        left: usize,
+        row_bytes: impl FnOnce() -> u64,
+    ) -> RedDBResult<()> {
+        // One block is small, and must not pay for this.
+        if prepared + left <= super::impl_dml::UPDATE_APPLY_CHUNK_SIZE
+            || !self.may_refuse_growth()
+            || super::impl_ddl::is_system_schema_name(table)
+        {
+            return Ok(());
+        }
+        let (prepared, left) = (prepared as u64, left as u64);
+        let long_values = (row_bytes() / prepared.max(1)).saturating_sub(SHORT_ROW_BYTES);
+        let to_prepare =
+            PREPARED_ROW_BYTES.saturating_add(long_values.saturating_mul(PREPARED_VALUE_COPIES));
+        let to_store =
+            STORED_ROW_BYTES.saturating_add(long_values.saturating_mul(STORED_VALUE_COPIES));
+        let needs = left
+            .saturating_mul(to_prepare)
+            .saturating_add((prepared + left).saturating_mul(to_store));
+        let line = &self.inner.memory_line;
+        let measure = || {
+            let (used, limit) = line.state.lock().measure(Instant::now())?;
+            let room = percent_of(limit, UPDATE_PERCENT).saturating_sub(used);
+            Some((used, limit, room))
+        };
+        let Some((used, limit, room)) = measure() else {
+            return Ok(());
+        };
+        if needs <= room {
+            return Ok(());
+        }
+        release_unused_pages_now(used, limit);
+        let (mut used, mut limit, mut room) = measure().unwrap_or((used, limit, room));
+        // Only what is missing, and only if that is enough: other clients still
+        // read from the page cache.
+        let missing = needs.saturating_sub(room);
+        let store = self.db().store();
+        if missing > 0 && missing <= store.page_cache_bytes_in_use() {
+            store.shrink_page_cache(missing);
+            release_unused_pages_now(used, limit);
+            (used, limit, room) = measure().unwrap_or((used, limit, room));
+        }
+        if needs <= room {
+            return Ok(());
+        }
+        line.refused.fetch_add(1, Ordering::Relaxed);
+        let fit = room.saturating_add(prepared.saturating_mul(to_prepare))
+            / to_prepare.saturating_add(to_store);
+        Err(RedDBError::InvalidOperation(format!(
+            "{AT_MEMORY_LIMIT} with this UPDATE: its {} rows need about {} MiB more, and {} of {} \
+             MiB are in use. No row was changed. Change at most {} rows in one statement, or raise \
+             the limit",
+            prepared + left,
+            mib(needs),
+            mib(used),
+            mib(limit),
+            fit.max(super::impl_dml::UPDATE_APPLY_CHUNK_SIZE as u64)
         )))
     }
 

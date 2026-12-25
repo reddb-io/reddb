@@ -338,6 +338,29 @@ impl LoggedOutbox {
     }
 }
 
+/// The client learns why the log refused its statement, a full disk for
+/// example. It can't read the text of an internal error.
+fn log_refused(error: crate::storage::StoreError) -> RedDBError {
+    match error {
+        crate::storage::StoreError::Io(error) => {
+            RedDBError::Engine(format!("the change could not be logged: {error}"))
+        }
+        other => RedDBError::Internal(other.to_string()),
+    }
+}
+
+/// The change is taken back, but its log entry can be in the file already: the
+/// next start would then apply it.
+fn log_unconfirmed(error: crate::storage::StoreError) -> RedDBError {
+    match error {
+        crate::storage::StoreError::Io(error) => RedDBError::Engine(format!(
+            "the disk did not confirm the change, so it was taken back; it can be there again \
+             after a restart of the server: {error}"
+        )),
+        other => RedDBError::Internal(other.to_string()),
+    }
+}
+
 /// A large statement gets several outbox rows, so that no single one has to
 /// hold all of its records.
 fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRecord>> {
@@ -379,6 +402,11 @@ pub(crate) struct StatementRecords<'a> {
 }
 
 impl StatementRecords<'_> {
+    /// The rows and records of the statement are logged up to this position.
+    pub(super) fn logged(&mut self, last_lsn: u64) {
+        self.last_lsn = self.last_lsn.max(last_lsn);
+    }
+
     /// The end of a statement that updated only this one entity. Returns the
     /// position of the change in the change log.
     pub(crate) fn announce_update(
@@ -2082,7 +2110,7 @@ impl RedDBRuntime {
         if records.is_empty() {
             store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(log_unconfirmed)?;
             return Ok(LoggedRecords::default());
         }
         let _publication = self.inner.logical_publication.lock();
@@ -2108,9 +2136,10 @@ impl RedDBRuntime {
                 .checked_add(index as u64 + 1)
                 .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
         }
+        // A record is freed once it is encoded: there can be very many.
         let durable_records: Vec<DurableLogicalRecord> = records
-            .iter()
-            .map(DurableLogicalRecord::from_record)
+            .into_iter()
+            .map(|record| DurableLogicalRecord::from_record(&record))
             .collect();
         if outbox_xid != 0
             && durable_records.iter().any(|record| {
@@ -2221,7 +2250,7 @@ impl RedDBRuntime {
                         .apply_replayed_action(&outbox.removal(), true)
                         .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
                 }
-                return Err(RedDBError::Internal(error.to_string()));
+                return Err(log_refused(error));
             }
         };
         self.inner
@@ -2274,7 +2303,7 @@ impl RedDBRuntime {
                 self.forget_pending_outboxes(logged.outboxes.iter().map(|outbox| outbox.last_lsn));
                 // A later writer may have left its durable record to this one.
                 let _ = self.publish_ready_outboxes_fast();
-                return Err(RedDBError::Internal(error.to_string()));
+                return Err(log_unconfirmed(error));
             }
             if !logged.retired_deletes.is_empty() {
                 let _storage = store.vault_publication_lock.lock();
