@@ -7038,7 +7038,7 @@ mod tests {
                     .unwrap()
                     .filter(|entry| {
                         let name = entry.as_ref().unwrap().file_name();
-                        name.to_string_lossy().contains("retain")
+                        name.to_string_lossy().ends_with(".runtime.tmp")
                     })
                     .count();
                 assert_eq!(left, 0, "the copy became the WAL");
