@@ -1284,10 +1284,20 @@ impl crate::RedDBRuntime {
     /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
     pub(super) fn execute_off_lock_volume_delta(
         &self,
-        handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
+        mut handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
         stopped: &std::sync::atomic::AtomicBool,
     ) {
         use std::sync::atomic::Ordering;
+        // Writers of the other tables asked while one was copied. The
+        // checkpoint of that copy has their rows, and one more would hold
+        // them again for nothing.
+        handoffs.retain_mut(|handoff| {
+            let saved = handoff.is_saved();
+            if saved {
+                handoff.mark_completed();
+            }
+            !saved
+        });
         if stopped.load(Ordering::Acquire) || handoffs.is_empty() {
             return;
         }
@@ -4179,6 +4189,44 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
         reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    /// The writers of fifteen tables asked for a checkpoint while the sixteenth
+    /// was copied. The checkpoint of that copy was followed by one more.
+    #[test]
+    fn a_checkpoint_that_another_one_already_did_is_left_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("asked.rdb"))
+            .with_memory_budget(2 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options).expect("open");
+        runtime
+            .execute_query("CREATE TABLE asked (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        let store = runtime.db().store();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let checkpoints = || store.volume_delta_telemetry().checkpoints_total;
+        let insert_and_ask = |id: i64| {
+            runtime
+                .execute_query(&format!("INSERT INTO asked (id, v) VALUES ({id}, 1)"))
+                .expect("row");
+            store
+                .claim_volume_delta_handoff_for_test("asked")
+                .expect("no other checkpoint runs")
+        };
+
+        let handoff = insert_and_ask(1);
+        runtime.checkpoint().expect("the other checkpoint");
+        let before = checkpoints();
+        runtime.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        assert_eq!(checkpoints(), before, "it was already done");
+        assert!(!store.is_volume_delta_in_flight("asked"));
+
+        let handoff = insert_and_ask(2);
+        runtime.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        assert_eq!(checkpoints(), before + 1, "nothing saved the second row");
+        drop(store);
+        runtime.graceful_shutdown(false).expect("shutdown");
     }
 
     #[test]
