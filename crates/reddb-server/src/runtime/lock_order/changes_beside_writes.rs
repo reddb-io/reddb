@@ -569,6 +569,7 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
         // table, one with a filter does.
         let mut counted = Vec::new();
         for column in ["id", "v"] {
+            let waited = runtime.inner.lock_manager.stats().waited;
             let end = std::time::Instant::now() + Duration::from_secs(2);
             let reads = ["p", "q"].map(|name| {
                 scope.spawn(move || {
@@ -581,14 +582,19 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
                     done
                 })
             });
-            counted.push((column, reads.map(|thread| thread.join().expect("reads"))));
+            let reads = reads.map(|thread| thread.join().expect("reads"));
+            let waited = runtime.inner.lock_manager.stats().waited - waited;
+            counted.push((column, reads, waited));
         }
         assert!(!define.is_finished(), "the definition did not wait");
         drop(long_read);
         define.join().expect("definition").expect("definition");
-        for (column, [same, other]) in counted {
-            println!("by {column}: {same} reads of the same table, {other} of another one in 2 s");
-            assert!(same * 100 > other * 80, "{column}: {same} of {other} reads");
+        for (column, [same, other], waited) in counted {
+            println!("by {column}: {same} reads of the same table, {other} of another one in 2 s, {waited} held back");
+            // Two seconds touch three of these moments, and each stops the one
+            // reader once. How many reads fit in between depends on the machine.
+            assert!(waited <= 3, "{column}: {waited} reads were held back");
+            assert!(same * 4 > other, "{column}: {same} of {other} reads");
         }
     });
 }
