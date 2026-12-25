@@ -363,6 +363,31 @@ pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) 
         && changed.saturating_mul(indexes) <= limits.entries
 }
 
+/// Changed rows of one collection a checkpoint by volume is planned for, on a
+/// store with this memory budget.
+///
+/// A checkpoint costs the same few hundred milliseconds however few rows
+/// changed, so on a busy table fewer and larger ones leave more time to the
+/// writers. They also keep more pages and WAL in memory, about 5 KiB for each
+/// row, and hold the writers longer each time. One row per 128 KiB of the
+/// budget keeps that near 4% of it: 16,384 rows up to 2 GiB of memory,
+/// `DELTA_ROWS_MOST` from 8 GiB on.
+fn delta_rows_planned(memory: Option<u64>) -> usize {
+    const MEMORY_PER_ROW: u64 = 128 * 1024;
+    let rows = memory.unwrap_or(0) / MEMORY_PER_ROW;
+    usize::try_from(rows).unwrap_or(usize::MAX).clamp(
+        crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
+        DELTA_ROWS_MOST,
+    )
+}
+
+/// What a planned row may take in the form it is published in, where that is
+/// not the one of its WAL record.
+const PROJECTED_BYTES_PER_ROW: usize = 512;
+/// Half of the journal, because one `UPDATE` changes two rows of it: the new
+/// version and the end of the old one.
+const DELTA_ROWS_MOST: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+
 /// How far the changed rows of a collection may grow, as shares of the rows
 /// its next delta is planned for. Those are fewer when the collection has many
 /// indexes: with fixed numbers a checkpoint then began too late, and copied the
@@ -373,6 +398,9 @@ struct DeltaRoom {
     early: usize,
     /// A checkpoint is due (`DELTA_CHECKPOINT_ROWS`).
     due: usize,
+    /// A checkpoint is due even in the pause after a heavy one. Beginning
+    /// only when writers already wait would make them wait for all of it.
+    pause_ends: usize,
     /// Writers wait for the checkpoint (`DELTA_HANDOFF_HEADROOM_LIMIT`).
     writers_wait: usize,
     rows: usize,
@@ -389,9 +417,11 @@ impl DeltaRoom {
         let reserve = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED
             - DELTA_HANDOFF_HEADROOM_LIMIT;
         let writers_wait = rows.saturating_sub(reserve).max(early);
+        let due = share(DELTA_CHECKPOINT_ROWS).min(writers_wait);
         Self {
             early,
-            due: share(DELTA_CHECKPOINT_ROWS).min(writers_wait),
+            due,
+            pause_ends: (due + reserve).min(writers_wait),
             writers_wait,
             rows,
         }
@@ -455,9 +485,8 @@ const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
 /// references were dropped and the next checkpoint copied the whole table.
 const ROW_REFERENCES_FLOOR_BYTES: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
-/// The part of them a checkpoint by volume is planned for.
-const ROW_REFERENCES_PLANNED_BYTES: usize =
-    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 256;
+/// The part of them a checkpoint by volume is planned for, for each row.
+const ROW_REFERENCES_PLANNED_BYTES_PER_ROW: usize = 256;
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -1572,7 +1601,7 @@ impl UnifiedStore {
         let entry_bytes = self.volume_deltas.entry_bytes(collection);
         DeltaRoom::of(self.posting_limits().rows(trees, entry_bytes).clamp(
             super::impl_pages::CHECKPOINT_BATCH_ROWS,
-            crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
+            delta_rows_planned(self.config.memory_budget_bytes),
         ))
     }
 
@@ -1796,7 +1825,7 @@ impl UnifiedStore {
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
-                && mutations < room.writers_wait as u64
+                && mutations < room.pause_ends as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom {
@@ -2816,7 +2845,10 @@ impl UnifiedStore {
 
     /// Bytes of WAL references from which a checkpoint by volume is due.
     fn row_references_planned(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_PLANNED_BYTES)
+        (self.checkpoint_rows_budget() / 2).max(
+            delta_rows_planned(self.config.memory_budget_bytes)
+                * ROW_REFERENCES_PLANNED_BYTES_PER_ROW,
+        )
     }
 
     /// Bytes of WAL references kept for the next delta.
@@ -3283,6 +3315,9 @@ impl UnifiedStore {
         let has_cached_rows = !retained.rows.is_empty();
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, false);
         let verified_budget = self.checkpoint_rows_budget();
+        // 8 MiB for the smallest plan.
+        let projected_bytes_max =
+            delta_rows_planned(self.config.memory_budget_bytes) * PROJECTED_BYTES_PER_ROW;
         let mut verified_bytes = 0_usize;
         let mut upserts = Vec::with_capacity(ids.len());
         let mut inserts_only = true;
@@ -3469,8 +3504,8 @@ impl UnifiedStore {
                 };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
-                if projected_bytes > 8 * 1024 * 1024 {
-                    return declined("normalized rows exceed 8 MiB");
+                if projected_bytes > projected_bytes_max {
+                    return declined("normalized rows exceed their memory");
                 }
                 SparseCheckpointValue::Projected(projected)
             } else {
@@ -3772,6 +3807,38 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_between_checkpoints_follow_the_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        for (memory, rows) in [
+            (None, 16_384),
+            (Some(0), 16_384),
+            (Some(256 * MIB), 16_384),
+            (Some(2048 * MIB), 16_384),
+            (Some(4096 * MIB), 32_768),
+            (Some(6144 * MIB), 49_152),
+            (Some(8192 * MIB), 65_536),
+            (Some(256 * 1024 * MIB), 65_536),
+            (Some(u64::MAX), 65_536),
+        ] {
+            assert_eq!(delta_rows_planned(memory), rows, "{memory:?}");
+            let room = DeltaRoom::of(rows);
+            assert_eq!(room.early, rows / 2);
+            assert_eq!(room.due, rows * 3 / 4);
+            assert_eq!(room.pause_ends, room.due + 2_048);
+            // Statements running when writers begin to wait have the same
+            // room whatever the distance, and still fit the journal.
+            assert_eq!(rows - room.writers_wait, 2_048);
+            assert!(
+                room.writers_wait * 2 <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+            );
+            // The index entries are limited by the segments' share of the
+            // budget, on a server two fifths of it.
+            let share = memory.map(|bytes| bytes / 5 * 2);
+            assert!(delta_fits(rows, 5, PostingLimits::for_memory(share)));
+        }
+    }
+
+    #[test]
     fn a_delta_takes_fewer_rows_with_more_indexes_and_never_none() {
         const MIB: u64 = 1024 * 1024;
         let full = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
@@ -3780,6 +3847,7 @@ mod tests {
             DeltaRoom {
                 early: OFF_LOCK_DELTA_TRIGGER_ROWS,
                 due: DELTA_CHECKPOINT_ROWS,
+                pause_ends: DELTA_HANDOFF_HEADROOM_LIMIT,
                 writers_wait: DELTA_HANDOFF_HEADROOM_LIMIT,
                 rows: full,
             }
