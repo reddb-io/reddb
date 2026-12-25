@@ -1859,7 +1859,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
       assert.equal(await page.locator('article [data-code-block]:not([data-language]) [data-code-token]').count(), 0, path)
     }
     await page.goto(url + collectionRoot + 'graphs/')
-    const graph = sql.filter({ hasText: 'CREATE GRAPH' })
+    const graph = sql.filter({ hasText: 'CREATE GRAPH routes' })
     const colors = [await graph.evaluate(el => getComputedStyle(el).color)]
     for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'app'"], ['number', '12']]) {
       const span = graph.locator('[data-code-token=' + kind + ']').filter({ hasText: new RegExp('^' + value + '$') }).first()

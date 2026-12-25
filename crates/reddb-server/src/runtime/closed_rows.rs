@@ -34,6 +34,9 @@ thread_local! {
 thread_local! {
     /// How many reads of this thread used the list.
     pub(crate) static LISTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs once, after this thread has read the index and before the list.
+    pub(super) static INDEX_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// While it lives, the lookups of this thread read the list after the index.
@@ -99,6 +102,10 @@ pub(super) fn candidates(
         // The read of the table reports an error, if there is one.
         lookup().ok().flatten()?
     };
+    #[cfg(test)]
+    if let Some(pause) = INDEX_READ.take() {
+        pause();
+    }
     // Each of these costs a separate read of its row.
     let closed = context.manager.closed_since(
         &context.snapshot,

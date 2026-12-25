@@ -14,8 +14,7 @@ RedDB implements an eventual consistency model inspired by the transaction-log-a
 > The counters on this page can only change rows that the embedded Rust API
 > created with `db.row(...)`, and only until a checkpoint moves the row to disk.
 > All other rows are refused with an error, and nothing changes: rows created
-> with SQL or over HTTP, documents, keys, graphs and vectors. A row that was
-> last changed with an HTTP `PATCH` may be accepted until the next checkpoint.
+> with SQL or over HTTP, documents, keys, graphs and vectors.
 >
 > **Up to v1.62.23 there was no error.** The answer was `ok: true`, and
 > `consolidate` reported the amounts as applied, but they never reached the row.

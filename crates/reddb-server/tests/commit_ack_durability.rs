@@ -171,9 +171,12 @@ fn queue_ack_claims_no_replica_while_the_replication_log_fails() {
         runtime.execute_query(sql).expect(sql);
     }
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    runtime
-        .primary_replication()
-        .expect("primary replication")
+    let replication = runtime.primary_replication().expect("primary replication");
+    // Records still on their way would open the file again.
+    replication
+        .sync_durable_projections()
+        .expect("the records reach the files");
+    replication
         .logical_wal_spool
         .as_ref()
         .expect("logical WAL spool")

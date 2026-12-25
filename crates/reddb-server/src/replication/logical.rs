@@ -2396,6 +2396,41 @@ mod tests {
         assert!(owners().is_empty());
     }
 
+    /// A primary publishes a table that it has made already when an earlier
+    /// write was still open, and a replica can receive one again after a restart.
+    #[test]
+    fn a_table_with_a_primary_key_can_arrive_twice() {
+        let primary =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("primary");
+        let replica = RedDB::new();
+        for turn in 0..20 {
+            let name = format!("made{turn}");
+            primary
+                .execute_query(&format!(
+                    "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
+                ))
+                .expect("create");
+            let contract = primary.db().collection_contract(&name).expect("contract");
+            let record = |contract: crate::physical::CollectionContract| {
+                let mut record = record(1, b"");
+                record.operation = ChangeOperation::CreateTable;
+                record.collection = name.clone();
+                record.entity_id = 0;
+                record.entity_bytes =
+                    Some(crate::physical::serialize_collection_contracts(&[contract]));
+                record.metadata = None;
+                record
+            };
+            for _ in 0..2 {
+                apply_catalog_create(&replica, &record(contract.clone())).expect("same table");
+            }
+            let mut other = contract;
+            other.append_only = !other.append_only;
+            let refused = apply_catalog_create(&replica, &record(other)).expect_err("another one");
+            assert!(refused.to_string().contains("conflicts with"), "{refused}");
+        }
+    }
+
     #[test]
     fn transaction_members_become_visible_together() {
         let replica =

@@ -54,14 +54,13 @@ If the application crashes or the connection drops before `COMMIT`,
 in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
 
-**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
-transaction is open, queries on other connections can't use the indexes of the tables that
-it has changed, and read these tables completely. The results stay right.
+**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** If an open
+transaction has changed more than about 8,000 rows of a table, queries on other connections
+read the whole table until it ends. The results stay right.
 
-**Inside `BEGIN ... COMMIT`, queries don't use indexes.** Every `SELECT` and every
-`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
-transaction only where several changes belong together. Check whether your framework or ORM opens
-a transaction for every request.
+**Queries inside `BEGIN ... COMMIT` use the same indexes as outside,** also for rows that
+the transaction itself has changed. With `BEGIN ISOLATION LEVEL SERIALIZABLE` they read the
+whole table.
 
 ## Statements outside a transaction
 

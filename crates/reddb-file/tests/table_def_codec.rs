@@ -97,3 +97,24 @@ fn keystone_table_defs_round_trip() {
         assert_eq!(decode_table_def(&encoded).unwrap(), table);
     }
 }
+
+/// Each map has its own order, so ten copies with six entries never agree by chance.
+#[test]
+fn equal_definitions_have_equal_bytes() {
+    let copy = || {
+        let mut column = ColumnDef::new("id", DataType::Integer);
+        for key in ["primary_key", "ddl_data_type", "a", "b", "c", "d"] {
+            column = column.with_metadata(key, "value");
+        }
+        encode_table_def(&TableDef {
+            created_at: 1,
+            updated_at: 1,
+            columns: vec![column],
+            ..TableDef::new("t")
+        })
+    };
+    let first = copy();
+    for _ in 0..10 {
+        assert_eq!(hex::encode(copy()), hex::encode(&first));
+    }
+}

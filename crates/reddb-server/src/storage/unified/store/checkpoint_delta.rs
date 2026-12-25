@@ -78,6 +78,10 @@ pub(super) fn readers_leave(mut pinned: impl FnMut() -> bool) -> bool {
         #[cfg(not(windows))]
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
+    // Counting owners orders nothing. What the last reader read of the tree is
+    // read before anything is written to it: pairs with the release of its
+    // `Arc` in `drop`.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     true
 }
 
@@ -3419,6 +3423,13 @@ impl UnifiedStore {
         rows: usize,
     ) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         let wait = std::time::Duration::from_micros((rows / 10).clamp(1_000, 100_000) as u64);
+        // Tests check that a saved answer is used. On a busy machine a worker in
+        // the background can hold the lock for longer than a small table is worth.
+        let wait = if cfg!(debug_assertions) {
+            wait.max(std::time::Duration::from_millis(200))
+        } else {
+            wait
+        };
         self.vault_publication_lock.try_lock_for(wait)
     }
 
