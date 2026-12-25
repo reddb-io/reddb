@@ -2691,6 +2691,9 @@ impl RedDBRuntime {
                         .record_refresh_failure(&q.name, msg.clone(), 0, now_ms);
                     return Err(RedDBError::Query(msg));
                 }
+                // `DROP TABLE` removes it, and without its contract the rows
+                // of this refresh would stop the next one.
+                self.ensure_materialized_view_backing(&q.name)?;
                 // Execute the underlying query fresh.
                 match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
