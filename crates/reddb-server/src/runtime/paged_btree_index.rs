@@ -7575,7 +7575,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_btree_null_family_and_numeric_coercion_keep_sql_fallback() {
+    fn a_range_beside_null_keys_uses_the_index_and_coerced_numbers_do_not_change_it() {
         use super::*;
         let (_directory, runtime, options) = fixture();
         runtime
@@ -7589,16 +7589,16 @@ mod tests {
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay mixed family")
-            .is_none());
-        runtime.flush().expect("publish mixed family");
+            .expect("overlay")
+            .is_some());
+        runtime.flush().expect("checkpoint");
         drop(runtime);
         let runtime = open(&options);
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base mixed family")
-            .is_none());
+            .expect("base")
+            .is_some());
         assert_eq!(
             ids(
                 &runtime,

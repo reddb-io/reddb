@@ -369,13 +369,13 @@ fn a_column_added_later_is_found_as_missing() {
     check(&store.open());
 }
 
-/// `gaps` has rows without `n`, `full` has none.
+/// `gaps` has rows without `n`, `whole` has none.
 fn old_store() -> Store {
     let store = Store::new();
     before_the_change(|| {
         let runtime = store.open();
         filled(&runtime);
-        for table in ["gaps", "full"] {
+        for table in ["gaps", "whole"] {
             run(
                 &runtime,
                 &format!("CREATE TABLE {table} (id BIGINT NOT NULL, a INT, n INT)"),
@@ -404,7 +404,7 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     let one = |table: &str| compare(table, "n", CompareOp::Eq, 5);
     let prefix = |table: &str| compare(table, "a", CompareOp::Eq, 1);
     same_answers(&runtime, "older trees");
-    for table in ["gaps", "full"] {
+    for table in ["gaps", "whole"] {
         assert!(is_old(&runtime, table, &format!("{table}_n")));
         // A row that always has the columns can't be missing.
         assert!(!is_old(&runtime, table, &format!("{table}_id")));
@@ -412,40 +412,40 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
         assert_eq!(found(&runtime, table, &is_null(table, "n")), None);
         assert_eq!(found(&runtime, table, &prefix(table)), None);
     }
-    let root = root_page(&runtime, "full", "full_a_n");
+    let root = root_page(&runtime, "whole", "whole_a_n");
 
     check_old_indexes(&runtime);
     assert!(is_old(&runtime, "gaps", "gaps_n"));
-    assert!(!is_old(&runtime, "full", "full_n"));
+    assert!(!is_old(&runtime, "whole", "whole_n"));
     assert_eq!(found(&runtime, "gaps", &prefix("gaps")), None);
-    assert_eq!(found(&runtime, "full", &prefix("full")), Some(2));
-    assert_eq!(found(&runtime, "full", &is_null("full", "n")), Some(1));
+    assert_eq!(found(&runtime, "whole", &prefix("whole")), Some(2));
+    assert_eq!(found(&runtime, "whole", &is_null("whole", "n")), Some(1));
     same_answers(&runtime, "checked");
     // Not built again.
-    assert_eq!(root_page(&runtime, "full", "full_a_n"), root);
+    assert_eq!(root_page(&runtime, "whole", "whole_a_n"), root);
 
     // Rows without the column, now also in the table that had none.
-    for table in ["gaps", "full"] {
+    for table in ["gaps", "whole"] {
         run(
             &runtime,
             &format!("INSERT INTO {table} (id, a) VALUES (9, 1)"),
         );
     }
     let check = |runtime: &RedDBRuntime, when: &str| {
-        for (table, nulls) in [("gaps", vec![2, 3, 9]), ("full", vec![2, 9])] {
+        for (table, nulls) in [("gaps", vec![2, 3, 9]), ("whole", vec![2, 9])] {
             let sql = format!("SELECT id FROM {table} WHERE n IS NULL");
             assert_eq!(ids(runtime, &sql), nulls, "{when}");
             let sql = format!("SELECT id FROM {table} WHERE a = 1");
             assert_eq!(ids(runtime, &sql).len(), nulls.len() + 1, "{when}");
             assert_tree(runtime, table, &format!("{table}_a_n"));
         }
-        assert_eq!(found(runtime, "full", &prefix("full")), Some(3), "{when}");
+        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(3), "{when}");
     };
     runtime.checkpoint().expect("save");
     check(&runtime, "saved");
     drop(runtime);
     let runtime = store.open();
-    assert!(!is_old(&runtime, "full", "full_n"));
+    assert!(!is_old(&runtime, "whole", "whole_n"));
     assert!(is_old(&runtime, "gaps", "gaps_n"));
     check(&runtime, "after a restart");
     same_answers(&runtime, "after a restart");
@@ -486,18 +486,21 @@ fn a_row_saved_during_the_check_is_noticed() {
     let mut check = OldIndexCheck::new(&runtime);
     check
         .collections
-        .retain(|indexes| indexes[0].collection == "full");
+        .retain(|indexes| indexes[0].collection == "whole");
     {
         // A save that copies trees began before the check was done.
         let _copies = runtime.index_store_ref().tree_copies.read();
         assert!(matches!(check.step(&runtime), Progress::SaveRuns));
-        run(&runtime, "INSERT INTO full (id, a) VALUES (9, 1)");
+        run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
         runtime.checkpoint().expect("save");
     }
     while !matches!(check.step(&runtime), Progress::Finished) {}
-    assert!(is_old(&runtime, "full", "full_n"));
-    assert_eq!(ids(&runtime, "SELECT id FROM full WHERE n IS NULL"), [2, 9]);
-    assert_eq!(ids(&runtime, "SELECT id FROM full WHERE a = 1"), [1, 2, 9]);
+    assert!(is_old(&runtime, "whole", "whole_n"));
+    assert_eq!(
+        ids(&runtime, "SELECT id FROM whole WHERE n IS NULL"),
+        [2, 9]
+    );
+    assert_eq!(ids(&runtime, "SELECT id FROM whole WHERE a = 1"), [1, 2, 9]);
 }
 
 #[test]
@@ -505,7 +508,7 @@ fn a_kill_after_the_check_leaves_right_answers() {
     let store = old_store();
     let runtime = store.open();
     check_old_indexes(&runtime);
-    run(&runtime, "INSERT INTO full (id, a) VALUES (9, 1)");
+    run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
     // Without a save: the next start reads what the disk has.
     let copy = tempfile::tempdir().expect("copy");
     let from = store.options.data_path.clone().expect("path");
@@ -523,7 +526,10 @@ fn a_kill_after_the_check_leaves_right_answers() {
         options,
     };
     let runtime = killed.open();
-    assert_eq!(ids(&runtime, "SELECT id FROM full WHERE n IS NULL"), [2, 9]);
-    assert_eq!(ids(&runtime, "SELECT id FROM full WHERE a = 1"), [1, 2, 9]);
+    assert_eq!(
+        ids(&runtime, "SELECT id FROM whole WHERE n IS NULL"),
+        [2, 9]
+    );
+    assert_eq!(ids(&runtime, "SELECT id FROM whole WHERE a = 1"), [1, 2, 9]);
     same_answers(&runtime, "after a kill");
 }
