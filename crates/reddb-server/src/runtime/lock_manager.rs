@@ -450,10 +450,11 @@ impl LockManager {
         txn_id: TxnId,
         resource: &[u8],
         mode: LockMode,
+        timeout: Duration,
     ) -> LockResult {
         let request = LockWaiter {
             passes_queue: true,
-            ..LockWaiter::new(txn_id, mode, self.config.default_timeout)
+            ..LockWaiter::new(txn_id, mode, timeout)
         };
         self.acquire_request(resource, request)
     }

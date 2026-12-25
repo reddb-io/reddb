@@ -2213,6 +2213,7 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod drop_column;
 mod dump;
 pub(crate) mod engine_config_keys;
 pub use dump::{RestoredOwners, RowExpiry};
