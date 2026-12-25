@@ -14,6 +14,11 @@
 //! is locked, it gives up what it holds, waits for the row, and runs again from
 //! the start with the row in hand ([`RedDBRuntime::again_after_locked_rows`]).
 //!
+//! That alone would never end beside many clients that each lock one of its
+//! rows for a moment: some row is always locked. So the wait has two parts
+//! ([`EMPTY_HANDED`]). After the first, the statement keeps the rows it wants.
+//! Who has locked one goes on, and nobody locks one anew.
+//!
 //! A waiting statement also lends its execution slot to others
 //! ([`RowReservations::wait`]). There are only as many as the machine has work
 //! for, and the owner's next statement needs one.
@@ -31,9 +36,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a statement waits for locked rows, all its waits together.
+/// How long a statement waits for locked rows. One that keeps its rows while it
+/// waits starts to count again whenever one of them gets free.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// The same for the server's own cleanup of old rows. It comes again later, and
+/// How long a statement waits for locked rows with nothing in hand, all its
+/// runs together. Whoever has locked one of them can still lock another.
+const EMPTY_HANDED: Duration = Duration::from_secs(1);
+/// After so many runs a statement keeps its rows at once, and also while it
+/// looks for them again.
+const RUNS_EMPTY_HANDED: usize = 3;
+/// [`PATIENCE`] of the server's own cleanup of old rows. It comes again later, and
 /// holds locks of the table meanwhile.
 const CLEANUP_PATIENCE: Duration = Duration::from_millis(100);
 const ROW_LOCKED: &str = "could not obtain row lock";
@@ -143,6 +155,30 @@ impl RowReservationState {
                     (locking_read || *locked) && !owner.same_transaction(*other)
                 })
             })
+            && !(locking_read && self.has_locked(owner, row))
+    }
+
+    /// Whether `owner` has the row with `FOR UPDATE` already. Then it can lock
+    /// it again: the others that have it wait for `owner`.
+    fn has_locked(&self, owner: Owner, row: &(Arc<str>, EntityId)) -> bool {
+        self.owners.get(row).is_some_and(|held| {
+            held.iter()
+                .any(|(other, locked)| *locked && owner.same_transaction(*other))
+        })
+    }
+
+    /// Which of these rows somebody else has with `FOR UPDATE`.
+    fn locked_rows(&self, owner: Owner, rows: &StatementRows<'_>) -> Vec<(Arc<str>, EntityId)> {
+        let in_tables = self
+            .owners
+            .keys()
+            .filter(|(name, _)| rows.transient_tables.contains(name));
+        rows.transient
+            .iter()
+            .chain(in_tables)
+            .filter(|row| self.row_is_busy(owner, row, false))
+            .cloned()
+            .collect()
     }
 
     /// Whether somebody else has any row of `table` with `FOR UPDATE`.
@@ -339,9 +375,9 @@ impl RedDBRuntime {
         {
             return run();
         }
-        let mut left = PATIENCE;
+        let mut left = EMPTY_HANDED;
         let mut wanted = Vec::new();
-        let mut held = None;
+        let mut held: Option<StatementRows<'_>> = None;
         loop {
             ATTEMPT.set(Some(Attempt::default()));
             let running = Running;
@@ -352,16 +388,21 @@ impl RedDBRuntime {
             let Some(more) = more.filter(|_| gave_up) else {
                 return result;
             };
-            // It doesn't keep the rows of the last wait during the next one:
-            // the owner of the next row can be waiting for them.
-            drop(held.take());
             wanted.push(more);
-            held = Some(self.wait_for_rows(&wanted, &mut left)?);
+            if wanted.len() < RUNS_EMPTY_HANDED {
+                // The owner of the next row can be waiting for these.
+                drop(held.take());
+            } else {
+                left = Duration::ZERO;
+            }
+            let rows = self.wait_for_rows(&wanted, &mut left)?;
+            drop(held.replace(rows));
         }
     }
 
     /// Waits until nobody has locked one of the rows and keeps them for the
-    /// running statement. Other writes can still change them.
+    /// running statement. Other writes can still change them. The first part of
+    /// the wait, at most `left`, is without the rows in hand.
     fn wait_for_rows(
         &self,
         wanted: &[WantedRows],
@@ -369,48 +410,75 @@ impl RedDBRuntime {
     ) -> RedDBResult<StatementRows<'_>> {
         super::lock_order::check_first("a row that somebody has locked");
         let asks = self.row_owner();
-        let mut transient = Vec::new();
-        let mut transient_tables = Vec::new();
-        for WantedRows { table, rows } in wanted {
-            match rows {
-                Some(rows) => transient.extend(rows.iter().map(|&id| (table.clone(), id))),
-                None => transient_tables.push(table.clone()),
-            }
-        }
         let locks = &self.inner.row_reservations;
-        let owner = Owner::statement();
+        let mut rows = StatementRows {
+            locks,
+            owner: Owner::statement(),
+            transient: Vec::new(),
+            transient_tables: Vec::new(),
+        };
+        for wanted in wanted {
+            let table = &wanted.table;
+            match &wanted.rows {
+                Some(ids) => rows
+                    .transient
+                    .extend(ids.iter().map(|&id| (table.clone(), id))),
+                None => rows.transient_tables.push(table.clone()),
+            }
+        }
+        rows.transient.sort_unstable();
+        rows.transient.dedup();
         let mut slot = None;
+        // Declared after `rows`, which takes the same lock when it is dropped.
         let mut state = locks.state.lock();
-        let deadline = Instant::now() + *left;
+        let started = Instant::now();
+        let empty_until = started + *left;
+        let mut deadline = started + PATIENCE;
+        // The locked rows, once the statement keeps its own. From then on nobody
+        // locks another one.
+        let mut locked: Option<Vec<(Arc<str>, EntityId)>> = None;
         loop {
-            let rows = transient
-                .iter()
-                .any(|row| state.row_is_busy(asks, row, false));
-            let tables = transient_tables
-                .iter()
-                .any(|table| state.table_is_locked(asks, table));
-            if !rows && !tables {
-                break;
+            let now = Instant::now();
+            if locked.is_none() {
+                *left = empty_until.saturating_duration_since(now);
+                let busy = rows
+                    .transient
+                    .iter()
+                    .any(|row| state.row_is_busy(asks, row, false))
+                    || rows
+                        .transient_tables
+                        .iter()
+                        .any(|table| state.table_is_locked(asks, table));
+                if !busy || left.is_zero() {
+                    locked = Some(state.locked_rows(asks, &rows));
+                    for row in &rows.transient {
+                        state.reserve(rows.owner, row, false);
+                    }
+                    for table in &rows.transient_tables {
+                        let writers = state.table_writers.entry(table.clone()).or_default();
+                        writers.push(rows.owner);
+                    }
+                }
             }
-            if !locks.wait(&mut state, &mut slot, self, deadline) {
-                return Err(row_locked());
+            let mut until = empty_until;
+            if let Some(locked) = &mut locked {
+                let before = locked.len();
+                locked.retain(|row| state.row_is_busy(asks, row, false));
+                if locked.is_empty() {
+                    break;
+                }
+                if locked.len() < before {
+                    deadline = now + PATIENCE;
+                }
+                if now >= deadline {
+                    return Err(row_locked());
+                }
+                until = deadline;
             }
-        }
-        *left = deadline.saturating_duration_since(Instant::now());
-        for row in &transient {
-            state.reserve(owner, row, false);
-        }
-        for table in &transient_tables {
-            let writers = state.table_writers.entry(table.clone()).or_default();
-            writers.push(owner);
+            locks.wait(&mut state, &mut slot, self, until);
         }
         drop(state);
-        Ok(StatementRows {
-            locks,
-            owner,
-            transient,
-            transient_tables,
-        })
+        Ok(rows)
     }
 
     /// Table-level non-locking writer reservation for bulk autocommit deletes
@@ -489,7 +557,8 @@ impl RedDBRuntime {
                 && state
                     .table_writers
                     .get(&table)
-                    .is_some_and(|writers| !writers.is_empty());
+                    .is_some_and(|writers| !writers.is_empty())
+                && !keys.iter().all(|row| state.has_locked(owner, row));
             if !row_busy && !table_busy {
                 break;
             }
