@@ -38,6 +38,10 @@ def hit(k, seed, q):
     q.put(done)
 def run(ps):
     for x in ps: x.start()
+def disk(D):
+    # One entry for each start: class of the disk, first write in microseconds, wait of a group of commits.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read())
+    return [tuple(m[1].strip('"') if (m := re.search(rf"\b{k}=(\S+)", l)) else None for k in ("storage_tier", "baseline_fsync_us", "group_commit_window_us")) for l in text.splitlines() if "baseline_fsync_us=" in l]
 def start(red, extra, D):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(BUDGET << 20), RUST_LOG="info,reddb_server::storage::unified::store::checkpoint_slices=debug,reddb::storage::startup=debug", **extra); log = open(D + "/log", "ab"); t = time.time()
     p = subprocess.Popen(["taskset", "-c", "0,1", red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
@@ -80,7 +84,7 @@ def turn(number, name, red, extra):
             with open(D + "/log", errors="replace") as f: f.seek(killed); found = re.findall(r"phase=\"?(\w+)\"? elapsed=([\d.]+\S*)", re.sub(r"\x1b\[[0-9;]*m", "", f.read()))
             print("   PHASES", " ".join(f"{a}={b}" for a, b in found if not b.endswith("µs")), flush=True)
         after = n if fine else -1; slow = sum(x for x in lat if x > .1) / (CLIENTS * SECONDS); moment = sum(x * x for x in lat) / 2 / (CLIENTS * SECONDS)
-        print("TRIAL", json.dumps(dict(turn=number, kills=under, time_in_waits_over_100_ms_pct=round(slow * 100, 1), mean_wait_at_a_random_moment_ms=round(moment * 1e3, 1), program=name, updates_per_s=round(n / SECONDS), wait_p50_ms=round(lat[statements // 2] * 1e3, 2), wait_p99_ms=round(lat[statements * 99 // 100] * 1e3, 1), wait_p999_ms=round(lat[statements * 999 // 1000] * 1e3, 1), wait_max_ms=round(lat[-1] * 1e3), over_20_ms=sum(x > .02 for x in lat), over_100_ms=sum(x > .1 for x in lat), all_checkpoints=len(late), kb_per_update=round(wrote / n / 1024, 1), cpu_us=round(used * 1e6 / n), checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), late=late[:4], copies=copies, slices=cuts[-6:], slice_max_ms=max((c[3] for c in cuts), default=0), early=len(early), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), restart_s=round(again, 1), right=before == n and after == n)), flush=True)
+        print("TRIAL", json.dumps(dict(turn=number, kills=under, disk=disk(D), time_in_waits_over_100_ms_pct=round(slow * 100, 1), mean_wait_at_a_random_moment_ms=round(moment * 1e3, 1), program=name, updates_per_s=round(n / SECONDS), wait_p50_ms=round(lat[statements // 2] * 1e3, 2), wait_p99_ms=round(lat[statements * 99 // 100] * 1e3, 1), wait_p999_ms=round(lat[statements * 999 // 1000] * 1e3, 1), wait_max_ms=round(lat[-1] * 1e3), over_20_ms=sum(x > .02 for x in lat), over_100_ms=sum(x > .1 for x in lat), all_checkpoints=len(late), kb_per_update=round(wrote / n / 1024, 1), cpu_us=round(used * 1e6 / n), checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), late=late[:4], copies=copies, slices=cuts[-6:], slice_max_ms=max((c[3] for c in cuts), default=0), early=len(early), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), restart_s=round(again, 1), right=before == n and after == n)), flush=True)
         return before == n and after == n
     except Exception as e:
         print("TRIALFAIL", number, name, repr(e)[:700], flush=True); return False

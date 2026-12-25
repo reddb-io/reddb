@@ -101,26 +101,6 @@ jobs:
           cp target/release/red ./red-slices; sha256sum red-slices
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: red-slices, path: red-slices }
-  main:
-    name: The group, build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { ref: 5de034821b364438d269f132b9bc0806796b70fb }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --bin red
-          cp target/release/red ./red-main; sha256sum red-main
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-main, path: red-main }
   kill:
     name: Slices, killed inside a pass
     runs-on: ubuntu-24.04
@@ -139,7 +119,7 @@ jobs:
     name: Slices, updates (${{ matrix.clients }} clients)
     runs-on: ubuntu-24.04
     timeout-minutes: 100
-    needs: [crash, build, main, kill]
+    needs: [crash, build, kill]
     strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -147,20 +127,20 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
         run: |
           set -euo pipefail
-          for n in red-slices red-main; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n $n; chmod +x $n; done; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
+          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
           python3 -u slices_updates.py group=./red-main slices=./red-slices
   long:
     name: Slices, rows of 1 KB, starts after a kill
     runs-on: ubuntu-24.04
     timeout-minutes: 100
-    needs: [crash, build, main, kill]
+    needs: [crash, build, kill]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - shell: bash
         env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "8", ROWS: "400000", NOTE_BYTES: "1024", TURNS: "2", KILLS: "8" }
         run: |
           set -euo pipefail
-          for n in red-slices red-main; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n $n; chmod +x $n; done; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
+          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
           python3 -u slices_updates.py group=./red-main slices=./red-slices
   stall:
     name: Slices, where writers stand still (${{ matrix.clients }} clients)
