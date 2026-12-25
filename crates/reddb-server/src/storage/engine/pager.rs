@@ -370,6 +370,8 @@ pub(crate) trait PageOwnershipRecorder: Send + Sync {
         Ok(())
     }
     fn detach_free_pages(&self, pages: &[u32]) -> std::io::Result<()>;
+    /// Until `generation_published` the records may be queued behind
+    /// `flush_page_ownership`; afterwards they must be durable on return.
     fn retire_pages(&self, pages: &[u32]) -> std::io::Result<()>;
     /// A page freed while reclamation is deferred: until
     /// `generation_published` the record may be queued behind

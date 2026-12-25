@@ -24,6 +24,19 @@ fn page_image(page_id: u32, bytes: &[u8]) -> io::Result<Page> {
     Ok(page)
 }
 
+/// Points right after an epoch has begun, chosen by a test in a process of its
+/// own: `begin` ends the process there, `first page` tears the first page the
+/// epoch writes to the file.
+#[cfg(test)]
+pub(super) fn stop_at_epoch_begin() {
+    match std::env::var("REDDB_TEST_STOP_AT_EPOCH_BEGIN").as_deref() {
+        Ok("begin") => std::process::exit(199),
+        Ok("first page") => crate::storage::engine::pager::test_fail_next_pager_write(None, 17),
+        Ok(other) => panic!("unknown point {other}"),
+        Err(_) => {}
+    }
+}
+
 impl StoreCommitCoordinator {
     pub(crate) fn restore_checkpoint_page_images(&self, store: &UnifiedStore) -> io::Result<()> {
         Self::restore_checkpoint_page_images_from_path(store, &self.wal_path)
@@ -266,6 +279,260 @@ mod tests {
         std::fs::write(&path, pages).expect("copy pages");
         std::fs::write(&wal_path, [wal, records].concat()).expect("copy WAL");
         (directory, path)
+    }
+
+    const QUEUED_CHILD: &str = "REDDB_QUEUED_OWNERSHIP_CHILD";
+    const QUEUED_TEST: &str = "storage::unified::store::commit::checkpoint_undo::tests::a_stop_between_the_queued_records_of_an_epoch_and_its_pages_loses_nothing";
+    const QUEUED_ROWS: u64 = 32;
+
+    fn queued_config(mode: DurabilityMode) -> UnifiedStoreConfig {
+        UnifiedStoreConfig::default()
+            .with_page_cache_slots(64)
+            .with_durability_mode(mode)
+    }
+
+    /// Give every row the content of `generation`, in the log and in memory.
+    fn write_generation(store: &UnifiedStore, generation: u64) {
+        let manager = store.get_collection("rows").expect("rows");
+        let actions: Vec<_> = (1..=QUEUED_ROWS)
+            .map(|id| {
+                manager.update(row(id, generation)).expect("changed row");
+                let entity = manager.get(EntityId::new(id)).expect("post-image");
+                StoreWalAction::upsert_entity("rows", &entity, None, store.format_version())
+            })
+            .collect();
+        let references = store
+            .commit
+            .as_ref()
+            .expect("WAL")
+            .append_checkpoint_actions(&actions)
+            .expect("durable rows");
+        store.remember_checkpoint_rows(actions, references);
+    }
+
+    fn assert_generation(store: &UnifiedStore, generation: u64, when: &str) {
+        let count = store.get_collection("rows").expect("rows").count();
+        assert_eq!(count as u64, QUEUED_ROWS, "{when}");
+        for id in 1..=QUEUED_ROWS {
+            assert!(
+                store
+                    .get("rows", EntityId::new(id))
+                    .expect("row")
+                    .data
+                    .as_row()
+                    .expect("row")
+                    .columns
+                    == row(id, generation)
+                        .data
+                        .as_row()
+                        .expect("expected row")
+                        .columns,
+                "{when}: row {id} is not of generation {generation}"
+            );
+        }
+    }
+
+    /// The ownership records of the last epoch the log names.
+    fn last_epoch(path: &std::path::Path) -> (u64, Vec<PageOwnershipRecord>) {
+        let mut last = (0, Vec::new());
+        for item in WalReader::open(reddb_file::layout::unified_wal_path(path))
+            .expect("WAL")
+            .iter()
+        {
+            let record = match item {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                item => item.expect("record").1,
+            };
+            if let WalRecord::PageOwnership { record } = record {
+                if record.epoch() != last.0 {
+                    last = (record.epoch(), Vec::new());
+                }
+                last.1.push(record);
+            }
+        }
+        last
+    }
+
+    /// `Begin` and the retirements are only queued. A process that ends before
+    /// they are written takes them with it: nothing of the epoch may be in the
+    /// file then. The last round ends a save at its begin, starts again, and
+    /// ends the next one, which may bear the same number, at a later point.
+    #[test]
+    fn a_stop_between_the_queued_records_of_an_epoch_and_its_pages_loses_nothing() {
+        const BEGIN: (&str, &str, i32) = ("REDDB_TEST_STOP_AT_EPOCH_BEGIN", "begin", 199);
+        const FIRST_PAGE: (&str, &str, i32) = ("REDDB_TEST_STOP_AT_EPOCH_BEGIN", "first page", 200);
+        const UNPUBLISHED: (&str, &str, i32) =
+            ("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION", "1", 197);
+        const PUBLISHED: (&str, &str, i32) =
+            ("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION", "1", 198);
+        let mode_of = |name: &str| match name {
+            "strict" => DurabilityMode::Strict,
+            "grouped" => DurabilityMode::WalDurableGrouped,
+            _ => DurabilityMode::Async,
+        };
+        if let Some(path) = std::env::var_os(QUEUED_CHILD) {
+            let variable = |name: &str| std::env::var(name).expect("variable of the child");
+            let mode = mode_of(&variable("REDDB_QUEUED_MODE"));
+            let generation: u64 = variable("REDDB_QUEUED_GENERATION").parse().expect("number");
+            let store =
+                UnifiedStore::open_with_config(path, queued_config(mode)).expect("child open");
+            if generation == 2 {
+                for id in 1..=QUEUED_ROWS {
+                    store.insert_auto("rows", row(id, 1)).expect("seed");
+                }
+            }
+            store.persist().expect("baseline");
+            write_generation(&store, generation);
+            store
+                .commit
+                .as_ref()
+                .expect("WAL")
+                .force_sync()
+                .expect("the rows are confirmed");
+            std::env::set_var(
+                variable("REDDB_QUEUED_HOOK"),
+                variable("REDDB_QUEUED_POINT"),
+            );
+            let error = store.persist().expect_err("the page write is torn");
+            assert!(error.to_string().contains("injected pager"), "{error}");
+            std::process::exit(200);
+        }
+        let rounds: [&[(&str, &str, i32)]; 6] = [
+            &[BEGIN],
+            &[FIRST_PAGE],
+            &[UNPUBLISHED],
+            &[PUBLISHED],
+            &[BEGIN, FIRST_PAGE],
+            &[BEGIN, PUBLISHED],
+        ];
+        for mode in ["strict", "grouped", "async"] {
+            for points in rounds {
+                let directory = tempfile::tempdir().expect("temporary database");
+                let path = directory.path().join("queued.rdb");
+                let mut generation = 1;
+                for &(hook, point, code) in points {
+                    generation += 1;
+                    let when = format!("{mode}, generation {generation}, {hook} {point}");
+                    let output = run_child(
+                        std::process::Command::new(std::env::current_exe().expect("test binary"))
+                            .args(["--exact", QUEUED_TEST, "--nocapture"])
+                            .env(QUEUED_CHILD, &path)
+                            .env("REDDB_QUEUED_MODE", mode)
+                            .env("REDDB_QUEUED_GENERATION", generation.to_string())
+                            .env("REDDB_QUEUED_HOOK", hook)
+                            .env("REDDB_QUEUED_POINT", point),
+                    );
+                    assert_eq!(
+                        output.status.code(),
+                        Some(code),
+                        "{when}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let (epoch, records) = last_epoch(&path);
+                    if code != 199 {
+                        assert_eq!(
+                            records.first(),
+                            Some(&PageOwnershipRecord::Begin { epoch }),
+                            "{when}: a page went ahead of the begin of its epoch"
+                        );
+                        assert!(
+                            !matches!(records.last(), Some(PageOwnershipRecord::Finish { .. })),
+                            "{when}: the save did not end"
+                        );
+                    }
+                    if code == 197 || code == 198 {
+                        assert!(
+                            records
+                                .iter()
+                                .any(|record| matches!(record, PageOwnershipRecord::Retire { .. })),
+                            "{when}: the catalog went ahead of the retirements"
+                        );
+                    }
+                    for start in ["first", "second"] {
+                        let store =
+                            UnifiedStore::open_with_config(&path, queued_config(mode_of(mode)))
+                                .unwrap_or_else(|error| panic!("{when}, {start} start: {error}"));
+                        assert_generation(&store, generation, &format!("{when}, {start} start"));
+                    }
+                }
+                let store = UnifiedStore::open_with_config(&path, queued_config(mode_of(mode)))
+                    .expect("last start");
+                store.persist().expect("a save after the start");
+                drop(store);
+                let report = crate::storage::compact::scrub_paged(&path).expect("scrub");
+                assert!(
+                    report.trees.findings.is_empty() && report.unclassified_pages == 0,
+                    "{mode} {points:?}: {:?}, {} pages belong to nobody",
+                    report.trees.findings,
+                    report.unclassified_pages
+                );
+            }
+        }
+    }
+
+    /// The error of a queued `Begin` comes with the first page, after the epoch
+    /// is active. That save ends there, and no later one gets past it.
+    #[test]
+    fn a_log_that_takes_nothing_stops_the_epoch_that_was_only_queued() {
+        for mode in [
+            DurabilityMode::Strict,
+            DurabilityMode::WalDurableGrouped,
+            DurabilityMode::Async,
+        ] {
+            let directory = tempfile::tempdir().expect("temporary database");
+            let path = directory.path().join("queued.rdb");
+            let store =
+                UnifiedStore::open_with_config(&path, queued_config(mode)).expect("open store");
+            for id in 1..=QUEUED_ROWS {
+                store.insert_auto("rows", row(id, 1)).expect("seed");
+            }
+            store.persist().expect("baseline");
+            write_generation(&store, 2);
+            let coordinator = store.commit.as_ref().expect("WAL");
+            // Nothing is queued any more: the save itself meets the failure, not
+            // the thread that writes the log in `Async`.
+            coordinator.sync_pending().expect("the rows are confirmed");
+            let pages = std::fs::read(&path).expect("the file");
+            let log = std::fs::metadata(&coordinator.wal_path).expect("log").len();
+            let published = store.ownership_catalog_epoch.load(Ordering::Acquire);
+            assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+
+            store.test_fail_wal_flush_after(0);
+            store.persist().expect_err("the log takes nothing");
+            let epoch = store.ownership_active_epoch.load(Ordering::Acquire);
+            assert_ne!(epoch, 0, "{mode:?}: the epoch was awaited, not queued");
+            for attempt in ["the save", "the next save"] {
+                assert!(
+                    std::fs::read(&path).expect("the file") == pages,
+                    "{mode:?}, {attempt}: a page went ahead of the begin of its epoch"
+                );
+                assert_eq!(
+                    store.ownership_catalog_epoch.load(Ordering::Acquire),
+                    published,
+                    "{mode:?}, {attempt}: the catalog was published"
+                );
+                assert_eq!(
+                    store.ownership_active_epoch.load(Ordering::Acquire),
+                    epoch,
+                    "{mode:?}, {attempt}: another epoch began"
+                );
+                coordinator
+                    .finish_page_ownership_epoch(&store, epoch)
+                    .expect_err("an epoch without its begin");
+                coordinator
+                    .truncate()
+                    .expect_err("a cut over a lost record");
+                assert!(
+                    std::fs::metadata(&coordinator.wal_path).expect("log").len() >= log,
+                    "{mode:?}, {attempt}: the log was cut"
+                );
+                store.persist().expect_err("a save behind a lost record");
+            }
+            drop(store);
+            let store = UnifiedStore::open_with_config(&path, queued_config(mode)).expect("start");
+            assert_generation(&store, 2, &format!("{mode:?}, after the start"));
+            store.persist().expect("a save after the start");
+        }
     }
 
     #[test]

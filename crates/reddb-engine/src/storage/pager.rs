@@ -238,7 +238,9 @@ pub trait WalBarrier {
         Ok(false)
     }
 
-    /// Called before retired pages enter the free list.
+    /// Called before retired pages enter the free list. As with
+    /// `retire_deferred_page`, a host may only queue the records until
+    /// `generation_published`.
     fn retire_pages(&self, _pages: &[u32]) -> std::io::Result<()> {
         Ok(())
     }
@@ -2554,6 +2556,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             // writing them straight home + `sync_all()` has zero torn-write
             // hazard and avoids an 8-fsync guarded DWB frame per checkpoint
             // as well as cache eviction of hot data pages.
+            // Like every write to the file, they follow the records of their
+            // ownership epoch, which may only be queued until here.
+            self.record_ownership(|wal| wal.flush_page_ownership())?;
             let write_res = (|| -> Result<(), PagerError> {
                 let mut file = self.file_write()?;
                 for trunk in &trunks {

@@ -1007,9 +1007,17 @@ struct CheckpointPageImages {
 impl StoreOwnershipRecorder {
     #[allow(dead_code)]
     fn begin(coordinator: Arc<StoreCommitCoordinator>, epoch: u64) -> io::Result<Self> {
-        coordinator.append_durable_page_ownership(
+        // Queued, not awaited: writers stand still here, and the record only
+        // has to be durable before the epoch changes the file, which
+        // `flush_page_ownership` precedes. A crash before that leaves no trace
+        // of the epoch, and the next start gives its number to another one.
+        // That is safe only because every record that carries the number
+        // (reservations, page images, retirements, `Finish`) follows `Begin`
+        // in the same lane, in this order: none can be on the disk without it.
+        // Do not move one of them to another lane.
+        coordinator.append_deferred_page_ownership_batch(&[
             reddb_file::page_ownership_journal::PageOwnershipRecord::Begin { epoch },
-        )?;
+        ])?;
         Ok(Self {
             coordinator,
             epoch,
@@ -1018,29 +1026,17 @@ impl StoreOwnershipRecorder {
         })
     }
 
-    fn append_pages(
+    /// One record for each page. They go into the log together: a wait for
+    /// each one, or for each 256 of them, would cost a sync apiece.
+    fn page_records(
         &self,
         pages: &[u32],
         make_record: impl Fn(u64, u32) -> reddb_file::page_ownership_journal::PageOwnershipRecord,
-    ) -> io::Result<()> {
-        if pages.is_empty() {
-            return Ok(());
-        }
-        // Encode all records into one contiguous WAL payload and commit behind
-        // ONE durability barrier across Strict, WalDurableGrouped, and Async
-        // modes, avoiding both O(pages / 256) per-chunk fsyncs and background
-        // async-flusher wakeups between intermediate chunks.
-        let mut bytes = Vec::with_capacity(pages.len().saturating_mul(36));
-        for &id in pages {
-            let record = make_record(self.epoch, id);
-            // Validate before WalRecord::encode, which expects a valid frame.
-            reddb_file::page_ownership_journal::encode(record)?;
-            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
-        }
-        self.coordinator
-            .ownership_last_epoch
-            .fetch_max(self.epoch, Ordering::AcqRel);
-        self.coordinator.append_durable_ownership_bytes(bytes)
+    ) -> Vec<reddb_file::page_ownership_journal::PageOwnershipRecord> {
+        pages
+            .iter()
+            .map(|&id| make_record(self.epoch, id))
+            .collect()
     }
 }
 
@@ -1110,33 +1106,32 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
     }
 
     fn detach_free_pages(&self, pages: &[u32]) -> io::Result<()> {
-        self.append_pages(pages, |epoch, page_id| {
-            reddb_file::page_ownership_journal::PageOwnershipRecord::DetachFree { epoch, page_id }
-        })
+        self.coordinator
+            .append_durable_page_ownership_batch(&self.page_records(pages, |epoch, page_id| {
+                reddb_file::page_ownership_journal::PageOwnershipRecord::DetachFree {
+                    epoch,
+                    page_id,
+                }
+            }))
     }
 
     fn retire_pages(&self, pages: &[u32]) -> io::Result<()> {
-        self.append_pages(pages, |epoch, page_id| {
+        let records = self.page_records(pages, |epoch, page_id| {
             reddb_file::page_ownership_journal::PageOwnershipRecord::Retire { epoch, page_id }
-        })
-    }
-
-    fn retire_deferred_page(&self, page_id: u32) -> io::Result<()> {
+        });
         if self.published.load(Ordering::Acquire) {
             // A crash from here on finds the generation published and frees
             // exactly the retirements it can read.
-            return self.retire_pages(&[page_id]);
+            return self
+                .coordinator
+                .append_durable_page_ownership_batch(&records);
         }
-        // An unpublished generation's retirements are not acted on, and the
-        // manifest is not written before `flush_page_ownership`. A checkpoint
-        // frees a page for every node it replaces; waiting for each record
-        // was 284 of the 407 syncs of one that changed 20 small tables.
-        self.coordinator.append_deferred_page_ownership_batch(&[
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
-                epoch: self.epoch,
-                page_id,
-            },
-        ])
+        // An unpublished generation's retirements are not acted on, and neither
+        // a page nor the manifest is written before `flush_page_ownership`. A
+        // checkpoint frees a page for every node it replaces; waiting for each
+        // record was 284 of the 407 syncs of one that changed 20 small tables.
+        self.coordinator
+            .append_deferred_page_ownership_batch(&records)
     }
 
     fn generation_published(&self) {
@@ -2225,8 +2220,8 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Ownership intents must reach stable storage before the pager consumes
-    /// or changes a page, even when user transactions use async durability.
+    /// Append an ownership record and wait until it is durable, even when user
+    /// transactions use async durability.
     #[allow(dead_code)] // Activated with the pager recovery and format fence.
     pub(super) fn append_durable_page_ownership(
         &self,
@@ -2257,7 +2252,7 @@ impl StoreCommitCoordinator {
         self.append_durable_ownership_bytes(bytes)
     }
 
-    /// Queue reservations behind the same ordered log without waiting for
+    /// Queue ownership records behind the same ordered log without waiting for
     /// them. Anything that is appended durably afterwards, and
     /// `flush_deferred_page_ownership`, makes them durable first.
     pub(super) fn append_deferred_page_ownership_batch(
@@ -2283,10 +2278,8 @@ impl StoreCommitCoordinator {
     fn append_deferred_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
         let lane = self.primary();
-        let _epoch = lane.queue.epoch.read();
-        self.ownership_wal_state.store(2, Ordering::Release);
-        let length = bytes.len() as u64;
-        let target = lane.queue.enqueue_bytes(&bytes, 0);
+        let _epoch = lane.queue.epoch.read_recursive();
+        let (target, length) = self.enqueue_ownership_bytes(lane, &bytes);
         {
             let (state_lock, cond) = &*lane.state;
             let mut state = state_lock.lock();
@@ -2296,7 +2289,6 @@ impl StoreCommitCoordinator {
             state.first_pending_at.get_or_insert_with(Instant::now);
             cond.notify_all();
         }
-        self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
         let generation = self.wal_generation.load(Ordering::Acquire);
         let mut deferred = self.deferred_ownership.lock();
         *deferred = Some(match *deferred {
@@ -2414,17 +2406,17 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
-        self.check_write_error()?;
-        let lane = self.primary();
-        let _epoch = lane.queue.epoch.read_recursive();
+    /// Put ownership bytes into the queue of the primary lane, whose epoch lock
+    /// the caller holds. Returns their end in the log and their length.
+    fn enqueue_ownership_bytes(&self, lane: &WalLane, bytes: &[u8]) -> (u64, u64) {
         // Set before writing: a failed or uncertain append must never allow
         // checkpoint truncation to discard the ownership journal.
         let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
         let length = bytes.len() as u64;
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let target = lane.queue.enqueue_bytes(&bytes, 0);
+        let target = lane.queue.enqueue_bytes(bytes, 0);
         if prev_ownership_state == 1 {
+            // No epoch lies before this one: the next validation starts here.
             let start = target.saturating_sub(length);
             let mut validated = self.ownership_validated.lock();
             if matches!(*validated, Some((g, _, 0)) if g == generation) {
@@ -2432,6 +2424,15 @@ impl StoreCommitCoordinator {
             }
         }
         self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
+        (target, length)
+    }
+
+    fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.check_write_error()?;
+        let lane = self.primary();
+        let _epoch = lane.queue.epoch.read_recursive();
+        let (target, length) = self.enqueue_ownership_bytes(lane, &bytes);
+        let generation = self.wal_generation.load(Ordering::Acquire);
         {
             let (state_lock, _) = &*lane.state;
             let mut state = state_lock.lock();
@@ -3149,6 +3150,8 @@ impl StoreCommitCoordinator {
         let recorder = Arc::new(StoreOwnershipRecorder::begin(coordinator, epoch)?);
         pager.install_ownership_recorder(recorder)?;
         store.ownership_active_epoch.store(epoch, Ordering::Release);
+        #[cfg(test)]
+        checkpoint_undo::stop_at_epoch_begin();
         Ok(())
     }
 
@@ -7446,8 +7449,37 @@ mod tests {
         assert!(coordinator.begin_page_ownership_epoch(&store, 0).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 1).is_err());
         coordinator
+            .append_actions(&[StoreWalAction::CreateCollection {
+                name: "between".into(),
+            }])
+            .expect("a record before the epoch");
+        let validated = *coordinator.ownership_validated.lock();
+        assert!(
+            matches!(validated, Some((_, _, 0))),
+            "the baseline cut the log: {validated:?}"
+        );
+        coordinator
             .begin_page_ownership_epoch(&store, 2)
             .expect("begin epoch");
+        coordinator
+            .flush_deferred_page_ownership()
+            .expect("flush the begin");
+        let (_, start, finished) = coordinator.ownership_validated.lock().expect("validated");
+        assert_eq!(finished, 0);
+        let first = WalReader::open_at(&coordinator.wal_path, start)
+            .expect("reader")
+            .iter()
+            .next()
+            .expect("the begin")
+            .expect("record")
+            .1;
+        assert_eq!(
+            first,
+            WalRecord::PageOwnership {
+                record: reddb_file::page_ownership_journal::PageOwnershipRecord::Begin { epoch: 2 },
+            },
+            "the next validation reads the log before the epoch again"
+        );
         assert!(coordinator.begin_page_ownership_epoch(&store, 3).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 3).is_err());
         assert!(coordinator.finish_page_ownership_epoch(&store, 2).is_err());
@@ -7521,8 +7553,14 @@ mod tests {
             )
             .expect("open WAL"),
         );
+        let opened = coordinator.fsync_count();
         let recorder =
             StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+        assert_eq!(
+            coordinator.fsync_count(),
+            opened,
+            "the begin of an epoch was awaited"
+        );
         // A page reserved for the unpublished generation is nobody's to read:
         // its home write needs no double-write frame.
         recorder.reserve_pages(90, 2).expect("reserve");
@@ -7533,7 +7571,7 @@ mod tests {
         let begun = coordinator.fsync_count();
 
         recorder.retire_deferred_page(70).expect("queue");
-        recorder.retire_deferred_page(71).expect("queue");
+        recorder.retire_pages(&[71]).expect("queue");
         assert_eq!(
             coordinator.fsync_count(),
             begun,
@@ -7555,6 +7593,12 @@ mod tests {
         assert_eq!(
             coordinator.fsync_count(),
             begun + 2,
+            "a retirement of a published generation was not awaited"
+        );
+        recorder.retire_pages(&[73]).expect("durable");
+        assert_eq!(
+            coordinator.fsync_count(),
+            begun + 3,
             "a retirement of a published generation was not awaited"
         );
 
@@ -7580,6 +7624,7 @@ mod tests {
                 retire(70),
                 retire(71),
                 retire(72),
+                retire(73),
             ]
         );
     }
@@ -7615,6 +7660,9 @@ mod tests {
             .record_retirement_intent(&[page])
             .expect("record retirement");
         pager.free_retired_pages(&[page]).expect("retire");
+        coordinator
+            .flush_deferred_page_ownership()
+            .expect("flush the records");
         let records: Vec<_> = WalReader::open(&wal_path)
             .expect("read WAL")
             .iter()
@@ -7647,13 +7695,56 @@ mod tests {
             ]
         );
         assert!(
-            coordinator.fsync_count() >= 3,
+            coordinator.fsync_count() >= 1,
             "async ownership writes must sync"
         );
         assert!(
             coordinator.truncate().is_err(),
             "ownership WAL remains protected"
         );
+    }
+
+    /// The free list writes its pages past the page cache. They follow the
+    /// records of the epoch as well: a log that takes nothing keeps them out.
+    #[test]
+    fn free_list_pages_reach_the_file_only_behind_the_queued_records() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let pager = crate::storage::engine::Pager::open(&path, Default::default())
+            .expect("open native pager");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                &reddb_file::layout::unified_wal_path(&path),
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let pages: Vec<u32> = (0..8)
+            .map(|_| {
+                pager
+                    .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
+                    .expect("allocate")
+                    .page_id()
+            })
+            .collect();
+        pager.sync().expect("publish the pages");
+        pager
+            .install_ownership_recorder(Arc::new(
+                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
+            ))
+            .expect("install recorder");
+        pager
+            .free_retired_pages(&pages[..4])
+            .expect("queue the retirements");
+        let before = std::fs::read(&path).expect("the file");
+        coordinator.primary().wal.lock().test_fail_flush_after(0);
+        pager.flush().expect_err("the log takes nothing");
+        assert!(
+            std::fs::read(&path).expect("the file") == before,
+            "a page of the free list went ahead of the records of its epoch"
+        );
+        pager.flush().expect_err("a pager behind a lost record");
     }
 
     #[test]
@@ -8589,6 +8680,9 @@ mod tests {
             let recorder =
                 StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("begin epoch");
             let pages: Vec<u32> = (100..1124).collect(); // 1,024 pages = 4 x 256-page chunks
+            recorder.flush_page_ownership().expect("flush the begin");
+            // From here on a retirement is awaited.
+            recorder.generation_published();
 
             let before_retire = coordinator.fsync_count();
             recorder.retire_pages(&pages).expect("retire 1024 pages");
