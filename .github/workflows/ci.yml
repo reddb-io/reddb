@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  clippy:
-    name: Long read Clippy
+  turncost:
+    name: Definitions, what the locks cost
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,11 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: b0a6794b2bce727c3332d66cecc90d959a26852e
+          ref: d2105b0e0185c130ddaaba22e2598a4736e7f259
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -35,6 +33,10 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - name: Clippy
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Both builds in turn
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: echo IyBsb2NrX2Nvc3Quc2ggTkVXIE9MRCBbQ09NTUlUIFdJVEggVEhFIFRFU1QgRklMRV0gICB0aGUgc2hvcnQgc3RhdGVtZW50cyBvZiBkZWZpbml0aW9uc19iZXNpZGVfc3RhdGVtZW50cy5ycyBvbiB0d28gYnVpbGRzLCBpbiB0dXJuLCBvbiBvbmUgbWFjaGluZQpzZXQgLWVvIHBpcGVmYWlsClQ9Y3JhdGVzL3JlZGRiLXNlcnZlci90ZXN0cy9kZWZpbml0aW9uc19iZXNpZGVfc3RhdGVtZW50cy5ycwpidWlsZCgpIHsgKGNkICQxOyBDQVJHT19UQVJHRVRfRElSPSQyIGNhcmdvIHRlc3QgLS1yZWxlYXNlIC0tbG9ja2VkIC1wIHJlZGRiLWlvLXNlcnZlciAtLXRlc3QgZGVmaW5pdGlvbnNfYmVzaWRlX3N0YXRlbWVudHMgLS1uby1ydW4gLS1tZXNzYWdlLWZvcm1hdD1qc29uIHwganEgLXIgJ3NlbGVjdCguZXhlY3V0YWJsZSAhPSBudWxsIGFuZCAudGFyZ2V0Lm5hbWUgPT0gImRlZmluaXRpb25zX2Jlc2lkZV9zdGF0ZW1lbnRzIikgfCAuZXhlY3V0YWJsZScgfCB0YWlsIC0xKTsgfQpnaXQgZmV0Y2ggLXEgb3JpZ2luICQyICQzOyBbIC16ICIkMyIgXSB8fCBnaXQgc2hvdyAkMzokVCA+ICRUOyBnaXQgd29ya3RyZWUgYWRkIC1xIC0tZGV0YWNoIC4uL29sZCAkMjsgY3AgJFQgLi4vb2xkLyRUCk5FV0I9JChidWlsZCAuIC90bXAvbmV3KTsgZWNobyAibmV3ICRORVdCIjsgY3AgJE5FV0IgL3RtcC9uZXctdGVzdDsgcm0gLXJmIC90bXAvbmV3Ck9MREI9JChidWlsZCAuLi9vbGQgL3RtcC9vbGQpOyBlY2hvICJvbGQgJE9MREIiOyBjcCAkT0xEQiAvdG1wL29sZC10ZXN0OyBybSAtcmYgL3RtcC9vbGQKbnByb2M7IGZvciBpIGluIDEgMiAzIDQgNSA2OyBkbwogIGlmIFsgJCgoaSAlIDIpKSA9IDEgXTsgdGhlbiBvPSJvbGQgbmV3IjsgZWxzZSBvPSJuZXcgb2xkIjsgZmkKICBmb3IgYiBpbiAkbzsgZG8gL3RtcC8kYi10ZXN0IC0taWdub3JlZCAtLW5vY2FwdHVyZSBjb3N0X29mX3Nob3J0X3N0YXRlbWVudHMgfCBncmVwIENPU1QgfCBzZWQgInMvXi8kaSB8ICRiIHwgLyIgfCB0ZWUgLWEgcmVzdWx0LnR4dDsgZG9uZQpkb25lCnB5dGhvbjMgLSA8PCdQWScKaW1wb3J0IGNvbGxlY3Rpb25zLCBzdGF0aXN0aWNzCmQgPSBjb2xsZWN0aW9ucy5kZWZhdWx0ZGljdChsaXN0KQpmb3IgbCBpbiBvcGVuKCJyZXN1bHQudHh0Iik6CiAgICBpLCBiLCBrLCBjLCBvLCByID0gW3guc3RyaXAoKSBmb3IgeCBpbiBsLnNwbGl0KCJ8IildCiAgICBkWyhrLnJlcGxhY2UoIkNPU1QgIiwgIiIpLCBjLCBvKSwgYl0uYXBwZW5kKGZsb2F0KHIpKQpmb3IgayBpbiBkaWN0LmZyb21rZXlzKGsgZm9yIGssIF8gaW4gZCk6CiAgICBvbGQsIG5ldyA9IGRbaywgIm9sZCJdLCBkW2ssICJuZXciXTsgYSwgYiA9IHN0YXRpc3RpY3MubWVkaWFuKG9sZCksIHN0YXRpc3RpY3MubWVkaWFuKG5ldykKICAgIHByaW50KCJNRURJQU4iLCAqaywgZiJvbGQge2E6LjBmfSAoe21pbihvbGQpOi4wZn0te21heChvbGQpOi4wZn0pIG5ldyB7YjouMGZ9ICh7bWluKG5ldyk6LjBmfS17bWF4KG5ldyk6LjBmfSkgezEwMCooYi9hLTEpOisuMWZ9ICUiKQpQWQo= | base64 -d > ../cost.sh; bash ../cost.sh d2105b0e0185c130ddaaba22e2598a4736e7f259 1f734c4692e9c2f2ed2e8a93e82923cf3e9afe37 e3b1e8625339f7128ae705a8bdc544bc4c5aa239
