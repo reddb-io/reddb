@@ -826,6 +826,7 @@ impl RedDBRuntime {
         self.discard_pending_queue_wakes(connection_id);
         self.discard_pending_store_wal_actions(connection_id);
         self.release_pending_claim_locks(connection_id);
+        self.take_touched_keys(connection_id);
         self.discard_pending_vault_writes(connection_id)?;
         undo?;
         Ok(context)
