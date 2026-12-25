@@ -782,16 +782,14 @@ impl RedDBRuntime {
             }
             true
         })?;
-        for id in old_ids {
-            store.delete(SKETCHES_STATE_COLLECTION, id)?;
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                SKETCHES_STATE_COLLECTION,
-                id.raw(),
-                "probabilistic_state",
-            )?;
-        }
+        self.remove_sketch_rows(SKETCHES_STATE_COLLECTION, &old_ids)?;
         Ok(max_version)
+    }
+
+    fn remove_sketch_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let kind = "probabilistic_state";
+        let (removed, records) = self.remove_rows(collection, kind, ids)?;
+        self.announce_removed_rows(collection, kind, &removed, records)
     }
 
     fn write_sketch_state_row(
@@ -835,15 +833,13 @@ impl RedDBRuntime {
                 schema: None,
             }),
         );
-        let id = store
-            .insert_auto(SKETCHES_STATE_COLLECTION, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            SKETCHES_STATE_COLLECTION,
-            id.raw(),
-            "probabilistic_state",
-        )?;
+        let (collection, kind) = (SKETCHES_STATE_COLLECTION, "probabilistic_state");
+        let (id, records) = self.add_row(collection, kind, false, || {
+            store
+                .insert_auto(collection, entity)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
+        self.announce_new_row(collection, kind, id, records)?;
         Ok(())
     }
 
@@ -1265,16 +1261,7 @@ impl RedDBRuntime {
             }
             true
         })?;
-        for id in ids {
-            store.delete("red.config", id)?;
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                "red.config",
-                id.raw(),
-                "probabilistic_state",
-            )?;
-        }
-        Ok(())
+        self.remove_sketch_rows("red.config", &ids)
     }
 
     pub(crate) fn execute_probabilistic_select(

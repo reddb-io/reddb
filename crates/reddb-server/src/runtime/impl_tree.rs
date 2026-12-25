@@ -1545,33 +1545,18 @@ impl RedDBRuntime {
         collection: &str,
         ids: impl IntoIterator<Item = EntityId>,
     ) -> RedDBResult<()> {
+        let ids: Vec<_> = ids.into_iter().collect();
         if self.current_xid().is_some() {
-            let ids: Vec<_> = ids.into_iter().collect();
             let topology = self.index_store_ref().collection_topology_lock(collection);
             self.delete_entities_batch(collection, &ids, topology.read(), None, false, false)?;
             return Ok(());
         }
-        for id in ids {
-            self.delete_tree_row(collection, id)?;
-        }
-        Ok(())
-    }
-
-    fn delete_tree_row(&self, collection: &str, id: EntityId) -> RedDBResult<()> {
+        let (removed, records) = self.remove_rows(collection, "entity", &ids)?;
         let store = self.inner.db.snapshot().store();
-        let deleted = store
-            .delete(collection, id)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if deleted {
-            store.context_index().remove_entity(id);
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "entity",
-            )?;
+        for id in &removed {
+            store.context_index().remove_entity(*id);
         }
-        Ok(())
+        self.announce_removed_rows(collection, "entity", &removed, records)
     }
 
     fn plan_tree_rebalance(

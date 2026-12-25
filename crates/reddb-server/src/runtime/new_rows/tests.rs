@@ -16,14 +16,23 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> usize {
 
 /// The new rows that replicas get after `from`.
 fn sent_after(runtime: &RedDBRuntime, from: u64) -> Vec<(String, u64)> {
+    let mut rows = changes_after(runtime, from);
+    rows.retain(|record| record.operation == ChangeOperation::Insert);
+    assert!(rows.iter().all(|record| record.entity_bytes.is_some()));
+    let rows = rows.into_iter();
+    rows.map(|record| (record.collection, record.entity_id))
+        .collect()
+}
+
+/// The records of `t` that replicas get after `from`.
+fn changes_after(runtime: &RedDBRuntime, from: u64) -> Vec<ChangeRecord> {
     let primary = runtime.primary_replication().expect("primary");
     primary.sync_durable_projections().expect("sent");
     let spool = primary.logical_wal_spool.as_ref().expect("records");
     let mut rows = Vec::new();
-    let mut add = |record: &ChangeRecord| {
-        if record.operation == ChangeOperation::Insert && record.collection == "t" {
-            assert!(record.entity_bytes.is_some(), "{record:?}");
-            rows.push((record.collection.clone(), record.entity_id));
+    let mut add = |record: ChangeRecord| {
+        if record.collection == "t" {
+            rows.push(record);
         }
     };
     for (_, bytes) in spool.read_since(from, 10_000).expect("records") {
@@ -31,8 +40,8 @@ fn sent_after(runtime: &RedDBRuntime, from: u64) -> Vec<(String, u64)> {
         match &record.refresh_records {
             Some(members) => members
                 .iter()
-                .for_each(|member| add(&ChangeRecord::decode(member).expect("member"))),
-            None => add(&record),
+                .for_each(|member| add(ChangeRecord::decode(member).expect("member"))),
+            None => add(record),
         }
     }
     rows
@@ -235,4 +244,81 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
     assert!(failed.is_err());
     assert_eq!((labelled("d"), labelled("knows")), (0, edges));
     assert_eq!((labelled("c"), edges), (1, 2));
+}
+
+/// Rows that leave for good, by each command that removes them itself.
+#[test]
+fn removed_rows_reach_the_replicas_once() {
+    use crate::application::{DeleteEntityInput, RuntimeEntityPort};
+    use crate::storage::EntityId;
+    let ids = |runtime: &RedDBRuntime| -> std::collections::BTreeSet<u64> {
+        let rows = runtime.db().store().get_collection("t").expect("rows");
+        let rows = rows.query_all(|entity| entity.xmax == 0);
+        rows.iter().map(|entity| entity.id.raw()).collect()
+    };
+    let remove_one = |runtime: &RedDBRuntime| {
+        let id = EntityId::new(*ids(runtime).first().expect("a row"));
+        let input = || DeleteEntityInput {
+            collection: "t".into(),
+            id,
+        };
+        assert!(runtime.delete_entity(input()).expect("delete").deleted);
+        assert!(!runtime.delete_entity(input()).expect("again").deleted);
+    };
+    let drop_tree = |runtime: &RedDBRuntime| {
+        run(runtime, "DROP TREE org IN t");
+    };
+    let change_a_setting = |runtime: &RedDBRuntime| {
+        run(runtime, "PUT CONFIG t k = 100");
+    };
+    let settings: Vec<_> = (0..16).map(|n| format!("PUT CONFIG t k = {n}")).collect();
+    let settings = settings.iter().map(String::as_str);
+    type Command<'a> = &'a dyn Fn(&RedDBRuntime);
+    let cases: [(Vec<&str>, Command, usize); 3] = [
+        (
+            vec![
+                "CREATE TABLE t (id INT, n INT)",
+                "CREATE INDEX t_n ON t (n) USING BTREE",
+                "INSERT INTO t (id, n) VALUES (1, 5), (2, 5), (3, 5)",
+            ],
+            &remove_one,
+            1,
+        ),
+        (
+            vec![
+                "CREATE GRAPH t",
+                "INSERT INTO t NODE (label, n) VALUES ('other', 1)",
+                "CREATE TREE org IN t ROOT LABEL top MAX_CHILDREN 10",
+            ],
+            &drop_tree,
+            1,
+        ),
+        (
+            std::iter::once("CREATE CONFIG t").chain(settings).collect(),
+            &change_a_setting,
+            1,
+        ),
+    ];
+    for (setup, command, count) in cases {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = primary(&directory);
+        for sql in &setup {
+            run(&runtime, sql);
+        }
+        let before = ids(&runtime);
+        let from = runtime
+            .primary_replication()
+            .expect("primary")
+            .current_logical_lsn();
+        command(&runtime);
+        let after = ids(&runtime);
+        let gone: Vec<_> = before.difference(&after).copied().collect();
+        assert_eq!(gone.len(), count, "{setup:?}");
+        let mut sent = changes_after(&runtime, from);
+        sent.retain(|record| record.operation == ChangeOperation::Delete);
+        let sent: Vec<_> = sent.iter().map(|record| record.entity_id).collect();
+        assert_eq!(sent, gone, "{setup:?}");
+        drop(runtime);
+        assert_eq!(ids(&primary(&directory)), after, "{setup:?}");
+    }
 }

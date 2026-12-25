@@ -1,12 +1,12 @@
-//! New rows of one statement on a primary: they and their records for the
-//! replicas go into the log as one batch, so a crash keeps both or neither,
+//! New and removed rows of one statement on a primary: they and their records
+//! for the replicas go into the log as one batch, so a crash keeps both or neither,
 //! and the statement waits for the disk once (B-886).
 
 use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
-use crate::storage::unified::store::{StoreWalAction, StoreWalCaptureGuard};
+use crate::storage::unified::store::{StoreError, StoreWalAction, StoreWalCaptureGuard};
 use crate::storage::{EntityId, UnifiedStore};
 
 /// Rows that are read again at once for their records.
@@ -32,12 +32,7 @@ impl RedDBRuntime {
         fence: Option<PublicationFenceGuard<'_>>,
         add: impl FnOnce() -> RedDBResult<Vec<EntityId>>,
     ) -> RedDBResult<(Vec<EntityId>, Option<StatementRecords<'_>>)> {
-        let statement = if UnifiedStore::deferred_store_wal_capture_active() {
-            None
-        } else {
-            self.statement_records(count)
-        };
-        let Some(mut statement) = statement else {
+        let Some(mut statement) = self.records_of_rows(count) else {
             return Ok((add()?, None));
         };
         let store = self.inner.db.snapshot().store();
@@ -112,6 +107,77 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
         let lsns = self.announce_new_rows(collection, kind, &[id], records)?;
         Ok(lsns[0])
+    }
+
+    /// Removes rows of `collection` for good and returns those that were
+    /// there. The caller passes what it gets to
+    /// [`Self::announce_removed_rows`]. Not for rows that an older snapshot or
+    /// a `ROLLBACK` may still need.
+    pub(crate) fn remove_rows(
+        &self,
+        collection: &str,
+        kind: &str,
+        ids: &[EntityId],
+    ) -> RedDBResult<(Vec<EntityId>, Option<StatementRecords<'_>>)> {
+        let store = self.inner.db.snapshot().store();
+        let failed = |error: StoreError| RedDBError::Internal(error.to_string());
+        let Some(mut statement) = self.records_of_rows(ids.len()) else {
+            let removed = match ids {
+                // Does not keep the store lock while it waits for the disk.
+                [id] => {
+                    let removed = store.delete(collection, *id).map_err(failed)?;
+                    removed.then_some(*id).into_iter().collect()
+                }
+                _ => store.delete_batch(collection, ids).map_err(failed)?,
+            };
+            return Ok((removed, None));
+        };
+        let storage = store.vault_publication_lock.lock();
+        let capture = StoreWalCaptureGuard::begin(None);
+        let removed = store.delete_batch(collection, ids).map_err(failed)?;
+        let rows = capture.finish();
+        let mut records = self.deletion_records(collection, &removed, &HashMap::new());
+        for record in &mut records {
+            record.entity_kind = kind.to_string();
+        }
+        let logged = self.log_rows_and_records(rows, records, 0)?;
+        drop(storage);
+        statement.last_lsn = self.finish_logged_records(logged)?;
+        let _storage = store.vault_publication_lock.lock();
+        store.confirm_removals_logged_elsewhere(collection, &removed);
+        Ok((removed, Some(statement)))
+    }
+
+    /// Change events for rows from [`Self::remove_rows`], in their order, and
+    /// their records unless they are logged already.
+    pub(crate) fn announce_removed_rows(
+        &self,
+        collection: &str,
+        kind: &str,
+        ids: &[EntityId],
+        records: Option<StatementRecords<'_>>,
+    ) -> RedDBResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.invalidate_result_cache_for_table(collection);
+        let operation = ChangeOperation::Delete;
+        let Some(records) = records else {
+            self.cdc_emit_batch_no_cache_invalidate(operation, collection, ids, kind)?;
+            return Ok(());
+        };
+        let ids = ids.iter().map(|id| id.raw());
+        self.log_changes(operation, collection, kind, ids);
+        records.send()
+    }
+
+    /// `None` if the rows log themselves: a statement that logs everything at
+    /// its end is running, or this server sends no records.
+    fn records_of_rows(&self, count: usize) -> Option<StatementRecords<'_>> {
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            return None;
+        }
+        self.statement_records(count)
     }
 
     /// What replicas get for new rows. The caller has held the store lock

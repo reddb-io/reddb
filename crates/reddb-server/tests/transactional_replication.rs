@@ -468,6 +468,11 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         &["CREATE TIMESERIES changed RETENTION 90 d"],
         "INSERT INTO changed (metric, value) VALUES ('m', 1.0)",
     ),
+    (
+        "a setting",
+        &["CREATE CONFIG changed"],
+        "PUT CONFIG changed k7 = 1",
+    ),
 ];
 
 /// A primary that stops at any moment of a statement must not keep a change
@@ -543,6 +548,7 @@ fn a_statement_and_its_records_survive_a_crash_together() {
                     let sql = match kind {
                         "TABLE" => format!("INSERT INTO changed (id, n) VALUES ({id}, 0)"),
                         "KV" => format!("KV PUT changed.k{id} = 0"),
+                        "CONFIG" => format!("PUT CONFIG changed k{id} = 0"),
                         "GRAPH" => {
                             format!("INSERT INTO changed NODE (label, n) VALUES ('k{id}', 0)")
                         }

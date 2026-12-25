@@ -3264,9 +3264,8 @@ impl RedDBRuntime {
         // Store delete first (source of truth). Crash between here and index removal
         // leaves the entity invisible to most queries but recoverable; the reverse
         // (remove index first, then crash) leaves the entity permanently orphaned.
-        let deleted = store
-            .delete(&input.collection, input.id)
-            .map_err(|err| crate::RedDBError::Internal(err.to_string()))?;
+        let (removed, records) = self.remove_rows(&input.collection, "entity", &[input.id])?;
+        let deleted = !removed.is_empty();
         if deleted {
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
@@ -3287,12 +3286,7 @@ impl RedDBRuntime {
                 &input.collection,
                 crate::runtime::MutationTestPhase::BeforeEvents,
             );
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                &input.collection,
-                input.id.raw(),
-                "entity",
-            )?;
+            self.announce_removed_rows(&input.collection, "entity", &removed, records)?;
         }
         Ok(DeleteEntityOutput {
             deleted,
