@@ -650,9 +650,7 @@ fn join_semantics_text_inner() {
 
 #[test]
 fn join_semantics_null_both_sides_inner() {
-    // Both join types treat NULL = NULL as a match via their respective
-    // equality paths (PartialEq for nested loop; identical "NULL" hash key
-    // for hash join). This protects the current semantics.
+    // Two empty keys are no pair, as in standard SQL.
     let left = vec![jrec("k", Value::Null), jrec("k", Value::Integer(1))];
     let right = vec![jrec("k", Value::Null), jrec("k", Value::Integer(1))];
     let tq = left_tq();
@@ -684,8 +682,8 @@ fn join_semantics_null_both_sides_inner() {
         JoinType::Inner,
     )
     .unwrap();
-    // Both must agree: Null=Null matches, Integer(1)=Integer(1) matches → 2 rows
-    assert_eq!(nl.len(), 2, "nested_loop null=null inner");
+    // Both must agree: only Integer(1)=Integer(1) matches.
+    assert_eq!(nl.len(), 1, "nested_loop null=null inner");
     assert_eq!(
         nl.len(),
         hj.len(),

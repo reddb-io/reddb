@@ -3,6 +3,7 @@ use reddb_rql::ast::{CompareOp, Expr, FieldRef};
 use reddb_types::Value;
 use std::cmp::Ordering;
 
+/// Whether a comparison is true. With NULL it is unknown, so not true either.
 pub fn compare_runtime_values(
     left: &Value,
     right: &Value,
@@ -17,6 +18,9 @@ pub fn compare_runtime_values(
             return false;
         };
         return compare_runtime_values(&left, &right, op, secret_input);
+    }
+    if left.is_null() || right.is_null() {
+        return false;
     }
     match op {
         CompareOp::Eq => runtime_values_equal(left, right),

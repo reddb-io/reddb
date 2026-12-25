@@ -938,7 +938,19 @@ enum DocFilterNode {
 enum FilterVerdict {
     True,
     False,
+    /// SQL's third value: a comparison with NULL.
+    Unknown,
     BailSecret,
+}
+
+impl From<bool> for FilterVerdict {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::True
+        } else {
+            Self::False
+        }
+    }
 }
 
 impl DocFilterNode {
@@ -1049,20 +1061,26 @@ impl DocFilterNode {
     ) -> Result<FilterVerdict, DocBodyError> {
         match self {
             Self::And(l, r) => match l.evaluate(doc, offsets, table_name)? {
-                FilterVerdict::False => Ok(FilterVerdict::False),
-                FilterVerdict::BailSecret => Ok(FilterVerdict::BailSecret),
                 FilterVerdict::True => r.evaluate(doc, offsets, table_name),
+                FilterVerdict::Unknown => Ok(match r.evaluate(doc, offsets, table_name)? {
+                    FilterVerdict::True => FilterVerdict::Unknown,
+                    other => other,
+                }),
+                decided => Ok(decided),
             },
             Self::Or(l, r) => match l.evaluate(doc, offsets, table_name)? {
-                FilterVerdict::True => Ok(FilterVerdict::True),
-                FilterVerdict::BailSecret => Ok(FilterVerdict::BailSecret),
                 FilterVerdict::False => r.evaluate(doc, offsets, table_name),
+                FilterVerdict::Unknown => Ok(match r.evaluate(doc, offsets, table_name)? {
+                    FilterVerdict::False => FilterVerdict::Unknown,
+                    other => other,
+                }),
+                decided => Ok(decided),
             },
-            Self::Not(inner) => match inner.evaluate(doc, offsets, table_name)? {
-                FilterVerdict::True => Ok(FilterVerdict::False),
-                FilterVerdict::False => Ok(FilterVerdict::True),
-                FilterVerdict::BailSecret => Ok(FilterVerdict::BailSecret),
-            },
+            Self::Not(inner) => Ok(match inner.evaluate(doc, offsets, table_name)? {
+                FilterVerdict::True => FilterVerdict::False,
+                FilterVerdict::False => FilterVerdict::True,
+                other => other,
+            }),
             Self::Compare { field, op, value } => {
                 if let (
                     DocFieldSource::NestedPath {
@@ -1084,11 +1102,7 @@ impl DocFilterNode {
                             decode_borrowed_value_at_offset(doc.body, off)?
                         {
                             if let Some(equal) = compact_json_text_eq(bytes, key, expected) {
-                                return Ok(if equal {
-                                    FilterVerdict::True
-                                } else {
-                                    FilterVerdict::False
-                                });
+                                return Ok(equal.into());
                             }
                         }
                     }
@@ -1098,130 +1112,54 @@ impl DocFilterNode {
             }
             Self::Between { field, low, high } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match compare_resolved_value(&resolved, doc.body, CompareOp::Ge, low)? {
-                    FilterVerdict::True => {
-                        compare_resolved_value(&resolved, doc.body, CompareOp::Le, high)
-                    }
-                    other => Ok(other),
+                let above = compare_resolved_value(&resolved, doc.body, CompareOp::Ge, low)?;
+                if matches!(above, FilterVerdict::False | FilterVerdict::BailSecret) {
+                    return Ok(above);
                 }
+                let below = compare_resolved_value(&resolved, doc.body, CompareOp::Le, high)?;
+                Ok(match below {
+                    FilterVerdict::True => above,
+                    other => other,
+                })
             }
+            // `NOT IN` of a subquery without rows accepts every row, NULL too.
+            Self::InList { values, .. } if values.is_empty() => Ok(FilterVerdict::False),
             Self::InList { field, values } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                if matches!(resolved, ResolvedDocValue::BailSecret) {
-                    return Ok(FilterVerdict::BailSecret);
-                }
-                if matches!(resolved, ResolvedDocValue::Absent) {
-                    return Ok(FilterVerdict::False);
-                }
+                let mut verdict = FilterVerdict::False;
                 for rhs in values {
                     match compare_resolved_value(&resolved, doc.body, CompareOp::Eq, rhs)? {
-                        FilterVerdict::True => return Ok(FilterVerdict::True),
-                        FilterVerdict::BailSecret => return Ok(FilterVerdict::BailSecret),
                         FilterVerdict::False => {}
+                        FilterVerdict::Unknown => verdict = FilterVerdict::Unknown,
+                        decided => return Ok(decided),
                     }
                 }
-                Ok(FilterVerdict::False)
+                Ok(verdict)
             }
             Self::Like { field, pattern } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if like_matches(s, pattern) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| like_matches(s.as_ref(), pattern));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                }
+                text_verdict(resolved, doc.body, |text| like_matches(text, pattern))
             }
             Self::StartsWith { field, prefix } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.starts_with(prefix.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| s.starts_with(prefix.as_str()));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                }
+                text_verdict(resolved, doc.body, |text| text.starts_with(prefix.as_str()))
             }
             Self::EndsWith { field, suffix } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
-                    ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.ends_with(suffix.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        let matched = runtime_value_text_cow(&v)
-                            .is_some_and(|s| s.ends_with(suffix.as_str()));
-                        Ok(if matched {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
-                }
+                text_verdict(resolved, doc.body, |text| text.ends_with(suffix.as_str()))
             }
             Self::Contains { field, substring } => {
-                let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                match resolved {
+                match resolve_doc_field(field, doc, offsets, table_name)? {
                     ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
-                    ResolvedDocValue::Absent => Ok(FilterVerdict::False),
-                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(s)) => {
-                        Ok(if s.contains(substring.as_str()) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
+                    ResolvedDocValue::Borrowed(BorrowedDocValue::Text(text)) => {
+                        Ok(text.contains(substring.as_str()).into())
                     }
-                    other => {
-                        let Some(v) = other.to_owned_value(doc.body)? else {
-                            return Ok(FilterVerdict::False);
-                        };
-                        Ok(if doc_value_contains(&v, substring) {
-                            FilterVerdict::True
-                        } else {
-                            FilterVerdict::False
-                        })
-                    }
+                    other => Ok(match other.to_owned_value(doc.body)? {
+                        Some(value) if !value.is_null() => {
+                            doc_value_contains(&value, substring).into()
+                        }
+                        _ => FilterVerdict::Unknown,
+                    }),
                 }
             }
             Self::IsNull(field) => match resolve_doc_field(field, doc, offsets, table_name)? {
@@ -1272,6 +1210,25 @@ fn compare_u64_i64(a: u64, b: i64) -> Ordering {
     }
 }
 
+/// Test the text of a value. A field without a value makes it unknown.
+#[inline]
+fn text_verdict(
+    resolved: ResolvedDocValue<'_>,
+    body: &[u8],
+    matches: impl Fn(&str) -> bool,
+) -> Result<FilterVerdict, DocBodyError> {
+    match resolved {
+        ResolvedDocValue::BailSecret => Ok(FilterVerdict::BailSecret),
+        ResolvedDocValue::Borrowed(BorrowedDocValue::Text(text)) => Ok(matches(text).into()),
+        other => Ok(match other.to_owned_value(body)? {
+            Some(value) if !value.is_null() => runtime_value_text_cow(&value)
+                .is_some_and(|text| matches(&text))
+                .into(),
+            _ => FilterVerdict::Unknown,
+        }),
+    }
+}
+
 /// Guarded direct primitive comparison against `rhs` with lazy single-field
 /// borrowed generic fallback (`decode_value_at_offset`) — never falling back to
 /// full entity decoding on unsigned, float, decimal, or mixed types.
@@ -1284,15 +1241,13 @@ fn compare_resolved_value(
 ) -> Result<FilterVerdict, DocBodyError> {
     let matched = match lhs {
         ResolvedDocValue::BailSecret => return Ok(FilterVerdict::BailSecret),
-        ResolvedDocValue::Absent => false,
+        ResolvedDocValue::Absent
+        | ResolvedDocValue::Borrowed(BorrowedDocValue::Null)
+        | ResolvedDocValue::Owned(Value::Null) => return Ok(FilterVerdict::Unknown),
+        _ if rhs.is_null() => return Ok(FilterVerdict::Unknown),
         ResolvedDocValue::Owned(v) => compare_runtime_values(v, rhs, op, &|_| None),
         ResolvedDocValue::Borrowed(b) => match (b, rhs) {
             (BorrowedDocValue::Secret { .. }, _) => return Ok(FilterVerdict::BailSecret),
-            (BorrowedDocValue::Null, _) => match op {
-                CompareOp::Eq => matches!(rhs, Value::Null),
-                CompareOp::Ne => !matches!(rhs, Value::Null),
-                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => false,
-            },
             (
                 BorrowedDocValue::Integer(a) | BorrowedDocValue::BigInt(a),
                 Value::Integer(b) | Value::BigInt(b),
@@ -1329,11 +1284,7 @@ fn compare_resolved_value(
             }
         },
     };
-    Ok(if matched {
-        FilterVerdict::True
-    } else {
-        FilterVerdict::False
-    })
+    Ok(matched.into())
 }
 
 fn doc_value_contains(value: &Value, needle: &str) -> bool {
@@ -1846,7 +1797,7 @@ fn execute_borrowed_document_select_core(
                     return Err(());
                 }
                 match cf.evaluate(doc, &offsets, table_name) {
-                    Ok(FilterVerdict::False) => return Ok(None),
+                    Ok(FilterVerdict::False | FilterVerdict::Unknown) => return Ok(None),
                     Ok(FilterVerdict::True) => {}
                     Ok(FilterVerdict::BailSecret) | Err(_) => return Err(()),
                 }
@@ -2741,7 +2692,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         }
         if let Some(cf) = compiled_filter.as_ref() {
             match cf.evaluate(doc, &offsets, table_name) {
-                Ok(FilterVerdict::False) => return Ok(true),
+                Ok(FilterVerdict::False | FilterVerdict::Unknown) => return Ok(true),
                 Ok(FilterVerdict::True) => {}
                 Ok(FilterVerdict::BailSecret) | Err(_) => return Err(None),
             }

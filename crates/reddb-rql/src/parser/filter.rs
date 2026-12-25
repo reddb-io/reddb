@@ -149,14 +149,14 @@ impl<'a> Parser<'a> {
                 .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
 
-        // Infix `NOT IN` / `NOT LIKE`. A prefix `NOT` is consumed earlier at
-        // `parse_not_expr`, so reaching this point with `NOT` means the user
-        // wrote the infix negated form `lhs NOT IN (...)` / `lhs NOT LIKE '…'`.
-        // Only `IN`, `LIKE` and `ILIKE` follow an infix NOT here; anything else stays an
-        // error so we don't silently swallow malformed input.
+        // Infix `NOT IN` / `NOT LIKE` / `NOT BETWEEN`. A prefix `NOT` is consumed
+        // earlier at `parse_not_expr`, so reaching this point with `NOT` means the
+        // user wrote the infix negated form `lhs NOT IN (...)` / `lhs NOT LIKE '…'`.
+        // Only `IN`, `LIKE`, `ILIKE` and `BETWEEN` follow an infix NOT here; anything
+        // else stays an error so we don't silently swallow malformed input.
         let negated = if self.check(&Token::Not) {
             match self.peek_next()? {
-                Token::In | Token::Like => true,
+                Token::In | Token::Like | Token::Between => true,
                 Token::Ident(name) => name.eq_ignore_ascii_case("ILIKE"),
                 _ => false,
             }
@@ -193,20 +193,27 @@ impl<'a> Parser<'a> {
                         },
                         _ => unreachable!("checked BETWEEN bounds"),
                     };
-                    return Ok(Filter::And(
-                        Box::new(compare(CompareOp::Ge, low)),
-                        Box::new(compare(CompareOp::Le, high)),
+                    return Ok(negate_if(
+                        negated,
+                        Filter::And(
+                            Box::new(compare(CompareOp::Ge, low)),
+                            Box::new(compare(CompareOp::Le, high)),
+                        ),
                     ));
                 }
             }
 
-            return Ok(crate::sql_lowering::expr_to_filter(&Expr::Between {
+            let between = Expr::Between {
                 target: Box::new(lhs),
                 low: Box::new(low),
                 high: Box::new(high),
                 negated: false,
                 span: Span::synthetic(),
-            }));
+            };
+            return Ok(negate_if(
+                negated,
+                crate::sql_lowering::expr_to_filter(&between),
+            ));
         }
 
         // IN
@@ -716,6 +723,22 @@ fn expr_is_boolean_function_call(expr: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_between_is_the_opposite_of_between() {
+        for (negated, plain) in [
+            ("n NOT BETWEEN 1 AND 5", "n BETWEEN 1 AND 5"),
+            ("n NOT BETWEEN -5 AND -1", "n BETWEEN -5 AND -1"),
+            ("n NOT BETWEEN a AND b", "n BETWEEN a AND b"),
+            ("n + 1 NOT BETWEEN 1 AND b * 2", "n + 1 BETWEEN 1 AND b * 2"),
+        ] {
+            assert_eq!(
+                format!("{:?}", parse(negated)),
+                format!("{:?}", Filter::Not(Box::new(parse(plain)))),
+                "{negated}"
+            );
+        }
+    }
 
     #[test]
     fn a_long_chain_keeps_its_order_and_stays_shallow() {

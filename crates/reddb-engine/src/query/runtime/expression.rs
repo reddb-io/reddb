@@ -164,16 +164,17 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let types = (left.data_type(), right.data_type());
             let has_null = left.is_null() || right.is_null();
             let result = match op {
-                BinOp::And | BinOp::Or => match (left, right) {
-                    (Value::Boolean(left), Value::Boolean(right)) => {
-                        Some(Value::Boolean(if *op == BinOp::And {
-                            left && right
-                        } else {
-                            left || right
-                        }))
-                    }
-                    _ => None,
-                },
+                BinOp::And | BinOp::Or => {
+                    let truth = |value: &Value| match value {
+                        Value::Boolean(value) => Some(Some(*value)),
+                        Value::Null => Some(None),
+                        _ => None,
+                    };
+                    truth(&left).zip(truth(&right)).map(|(left, right)| {
+                        super::filter::join_truths(*op == BinOp::Or, left, right)
+                            .map_or(Value::Null, Value::Boolean)
+                    })
+                }
                 _ => apply_binop(host, *op, left, right)?,
             };
             if result.is_some() || has_null {
@@ -306,12 +307,13 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let target = resolved!(evaluate(target)?);
             let low = resolved!(evaluate(low)?);
             let high = resolved!(evaluate(high)?);
-            let in_range = compare_values(host, &target, &low, CompareOp::Ge)?
-                && compare_values(host, &target, &high, CompareOp::Le)?;
-            Ok(Some(Value::Boolean(if *negated {
-                !in_range
-            } else {
-                in_range
+            if target.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let compare = |left: &Value, right: &Value, op| compare_values(host, left, right, op);
+            let in_range = super::filter::is_between(&target, &low, &high, &compare)?;
+            Ok(Some(in_range.map_or(Value::Null, |in_range| {
+                Value::Boolean(in_range != *negated)
             })))
         }
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => host.unevaluated(
@@ -568,6 +570,9 @@ fn apply_binop<H: FallibleRuntimeExpressionHost>(
         _ => None,
     };
     if let Some(comparison) = comparison {
+        if a.is_null() || b.is_null() {
+            return Ok(Some(Value::Null));
+        }
         return Ok(Some(Value::Boolean(
             compare_values(host, &a, &b, comparison)? != distinct,
         )));

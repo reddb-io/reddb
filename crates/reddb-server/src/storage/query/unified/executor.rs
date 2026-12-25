@@ -7,7 +7,7 @@ use super::{
 use crate::storage::engine::graph_store::{GraphStore, Namespace, StoredNode};
 use crate::storage::engine::graph_table_index::GraphTableIndex;
 use crate::storage::query::evaluator;
-use reddb_engine::query::runtime::filter::{evaluate_filter_truth, like_matches};
+use reddb_engine::query::runtime::filter::{evaluate_filter_truth, join_truths, like_matches};
 use reddb_rql::ast::{
     CompareOp, EdgeDirection, EdgePattern, Expr, FieldRef, Filter, GraphPattern, GraphQuery,
     JoinQuery, JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
@@ -832,6 +832,9 @@ impl UnifiedExecutor {
 
     /// Compare two values with an operator
     fn compare_values(&self, left: &Value, op: &CompareOp, right: &Value) -> bool {
+        if left.is_null() || right.is_null() {
+            return false;
+        }
         match op {
             CompareOp::Eq => left == right,
             CompareOp::Ne => left != right,
@@ -877,7 +880,7 @@ impl UnifiedExecutor {
             Filter::CompareExpr { lhs, op, rhs } => {
                 self.eval_expression_filter(leaf, lhs, *op, rhs, matched)
             }
-            _ => Ok(Some(self.eval_filter_leaf(leaf, matched))),
+            _ => Ok(self.eval_filter_leaf(leaf, matched)),
         })
     }
 
@@ -917,52 +920,43 @@ impl UnifiedExecutor {
     }
 
     /// Evaluate a condition on stored values
-    fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> bool {
+    fn eval_filter_leaf(&self, filter: &Filter, matched: &PatternMatch) -> Option<bool> {
+        let known = |field: &FieldRef| {
+            let value = self.get_field_value(field, matched)?;
+            (!value.is_null()).then_some(value)
+        };
+        let text = |field: &FieldRef, matches: &dyn Fn(&str) -> bool| match known(field)? {
+            Value::Text(text) => Some(matches(&text)),
+            _ => Some(false),
+        };
         match filter {
             Filter::Compare { field, op, value } => {
-                let actual = self.get_field_value(field, matched);
-                match actual {
-                    Some(v) => self.compare_values(&v, op, value),
-                    None => false,
-                }
+                let actual = known(field)?;
+                (!value.is_null()).then(|| self.compare_values(&actual, op, value))
             }
             Filter::CompareFields { left, op, right } => {
-                let l = self.get_field_value(left, matched);
-                let r = self.get_field_value(right, matched);
-                match (l, r) {
-                    (Some(lv), Some(rv)) => self.compare_values(&lv, op, &rv),
-                    _ => false,
-                }
+                Some(self.compare_values(&known(left)?, op, &known(right)?))
             }
             Filter::CompareExpr { .. } | Filter::And(..) | Filter::Or(..) | Filter::Not(..) => {
                 unreachable!("handled in eval_filter")
             }
-            Filter::IsNull(field) => self.get_field_value(field, matched).is_none(),
-            Filter::IsNotNull(field) => self.get_field_value(field, matched).is_some(),
-            Filter::In { field, values } => match self.get_field_value(field, matched) {
-                Some(v) => values.contains(&v),
-                None => false,
-            },
-            Filter::Between { field, low, high } => match self.get_field_value(field, matched) {
-                Some(v) => !self.value_lt(&v, low) && !self.value_lt(high, &v),
-                None => false,
-            },
-            Filter::Like { field, pattern } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => like_matches(&s, pattern),
-                _ => false,
-            },
-            Filter::StartsWith { field, prefix } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => s.starts_with(prefix),
-                _ => false,
-            },
-            Filter::EndsWith { field, suffix } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => s.ends_with(suffix),
-                _ => false,
-            },
-            Filter::Contains { field, substring } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => s.contains(substring),
-                _ => false,
-            },
+            Filter::IsNull(field) => Some(known(field).is_none()),
+            Filter::IsNotNull(field) => Some(known(field).is_some()),
+            Filter::In { values, .. } if values.is_empty() => Some(false),
+            Filter::In { field, values } => {
+                let found = values.contains(&known(field)?);
+                (found || !values.iter().any(Value::is_null)).then_some(found)
+            }
+            Filter::Between { field, low, high } => {
+                let value = known(field)?;
+                let above = (!low.is_null()).then(|| !self.value_lt(&value, low));
+                let below = (!high.is_null()).then(|| !self.value_lt(high, &value));
+                join_truths(false, above, below)
+            }
+            Filter::Like { field, pattern } => text(field, &|text| like_matches(text, pattern)),
+            Filter::StartsWith { field, prefix } => text(field, &|text| text.starts_with(prefix)),
+            Filter::EndsWith { field, suffix } => text(field, &|text| text.ends_with(suffix)),
+            Filter::Contains { field, substring } => text(field, &|text| text.contains(substring)),
         }
     }
 

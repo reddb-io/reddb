@@ -7,6 +7,7 @@ use super::values::{
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
 use reddb_types::{json::Value as JsonValue, Value};
+use std::borrow::Cow;
 
 /// Callbacks retain the native typed-evaluator fallback and secret policy.
 /// Records/candidates must already have passed host visibility and authorization.
@@ -71,52 +72,25 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                 let (Some(left), Some(right)) = (left, right) else {
                     return Ok(None);
                 };
-                let is_unknown =
-                    is_null_without_null_input([(lhs, &left), (rhs, &right)], |field| {
-                        resolve_runtime_field(record, field, table_name, table_alias)
-                    });
-                if is_unknown {
-                    return Ok(None);
-                }
                 let left = literal_beside_number(lhs, left, (rhs, &right));
                 let right = literal_beside_number(rhs, right, (lhs, &left));
+                if left.is_null() || right.is_null() {
+                    return Ok(None);
+                }
                 host.try_compare_values(&left, &right, *op).map(Some)
             }
-            _ => evaluate_filter_leaf(host, record, filter, table_name, table_alias).map(Some),
+            _ => evaluate_column_condition(
+                filter,
+                &|field| {
+                    let value = resolve_runtime_field(record, field, table_name, table_alias);
+                    let value = value.map(|value| host.try_secret_query_input(value));
+                    let value = value.transpose();
+                    value.map(|value| value.flatten().map(Cow::Owned))
+                },
+                &|left, right, op| host.try_compare_values(left, right, op),
+            ),
         }
     })
-}
-
-/// Whether a side of a comparison is NULL although the row has a value in every
-/// column that the comparison reads: a function found nothing, or a CASE has no
-/// branch for the row. That makes the comparison unknown.
-pub fn is_null_without_null_input(
-    sides: [(&Expr, &Value); 2],
-    column: impl Fn(&FieldRef) -> Option<Value>,
-) -> bool {
-    if sides.iter().all(|(_, value)| !value.is_null()) {
-        return false;
-    }
-    let mut null_inputs = 0;
-    for (expression, _) in sides {
-        crate::query::parameters::visit_expr(expression, &mut |part| {
-            null_inputs += match part {
-                Expr::Literal { value, .. } => i32::from(value.is_null()),
-                Expr::Column { field, .. } => {
-                    i32::from(column(field).is_none_or(|value| value.is_null()))
-                }
-                // `ARRAY[…]` without a type starts with a NULL in its place.
-                Expr::FunctionCall { name, args, .. }
-                    if name == reddb_types::sql_array::ARRAY_CONSTRUCTOR
-                        && matches!(args.first(), Some(Expr::Literal { value, .. }) if value.is_null()) =>
-                {
-                    -1
-                }
-                _ => 0,
-            };
-        });
-    }
-    null_inputs == 0
 }
 
 /// Whether a row passes the conditions that an outer `AND` joins. They are
@@ -148,116 +122,119 @@ pub fn evaluate_filter_truth<E>(
                 return Ok(left);
             }
             let right = evaluate(right)?;
-            Ok(if right == Some(decisive) {
-                right
-            } else {
-                left.zip(right).map(|_| !decisive)
-            })
+            Ok(join_truths(decisive, left, right))
         }
         Filter::Not(inner) => evaluate(inner).map(|truth| truth.map(|value| !value)),
         _ => evaluate_leaf(filter),
     }
 }
 
-fn evaluate_filter_leaf<H: FilterHost>(
-    host: &H,
-    record: &UnifiedRecord,
+/// Join the truths of two conditions as SQL does: `decisive` is `true` for OR
+/// and `false` for AND.
+pub fn join_truths(decisive: bool, left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    if left == Some(decisive) || right == Some(decisive) {
+        Some(decisive)
+    } else {
+        left.and(right)
+    }
+}
+
+/// Whether a condition on columns holds. It is unknown when the row has no
+/// value in a column, or when the condition compares with NULL. NOT keeps it
+/// unknown, so such a row passes neither the condition nor its opposite.
+///
+/// `compare` never gets NULL.
+pub fn evaluate_column_condition<'a, E>(
     filter: &Filter,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
-) -> Result<bool, H::Error> {
-    let resolve_filter_field = |record: &UnifiedRecord,
-                                field: &FieldRef,
-                                table_name: Option<&str>,
-                                table_alias: Option<&str>| {
-        resolve_runtime_field(record, field, table_name, table_alias)
-            .map(|value| host.try_secret_query_input(value))
-            .transpose()
-            .map(Option::flatten)
+    column: &impl Fn(&FieldRef) -> Result<Option<Cow<'a, Value>>, E>,
+    compare: &impl Fn(&Value, &Value, CompareOp) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let known = |field: &FieldRef| -> Result<Option<Cow<'a, Value>>, E> {
+        Ok(column(field)?.filter(|value| !value.is_null()))
     };
-    let compare_runtime_values =
-        |left: &Value, right: &Value, op: CompareOp| host.try_compare_values(left, right, op);
+    let text = |field: &FieldRef, matches: &dyn Fn(&str) -> bool| -> Result<Option<bool>, E> {
+        Ok(known(field)?
+            .map(|value| runtime_value_text_cow(&value).is_some_and(|value| matches(&value))))
+    };
     match filter {
         Filter::Compare { field, op, value } => {
-            let Some(candidate) = resolve_filter_field(record, field, table_name, table_alias)?
-            else {
-                return Ok(false);
+            let Some(candidate) = known(field)?.filter(|_| !value.is_null()) else {
+                return Ok(None);
             };
             match evaluate_metadata_field_compare(field, &candidate, *op, value) {
-                Some(verdict) => Ok(verdict),
-                None => compare_runtime_values(&candidate, value, *op),
+                Some(verdict) => Ok(Some(verdict)),
+                None => compare(&candidate, value, *op).map(Some),
             }
         }
-        Filter::CompareFields { left, op, right } => {
-            let left_value = resolve_filter_field(record, left, table_name, table_alias)?;
-            let right_value = resolve_filter_field(record, right, table_name, table_alias)?;
-            Ok(match (left_value, right_value) {
-                (Some(l), Some(r)) => compare_runtime_values(&l, &r, *op)?,
-                _ => false,
-            })
+        Filter::CompareFields { left, op, right } => match (known(left)?, known(right)?) {
+            (Some(left), Some(right)) => compare(&left, &right, *op).map(Some),
+            _ => Ok(None),
+        },
+        Filter::IsNull(field) => Ok(Some(known(field)?.is_none())),
+        Filter::IsNotNull(field) => Ok(Some(known(field)?.is_some())),
+        // `NOT IN` of a subquery without rows accepts every row, NULL too.
+        Filter::In { values, .. } if values.is_empty() => Ok(Some(false)),
+        Filter::In { field, values } => {
+            let Some(candidate) = known(field)? else {
+                return Ok(None);
+            };
+            match evaluate_metadata_field_in(field, &candidate, values) {
+                Some(verdict) => Ok(Some(verdict)),
+                None => is_in_list(&candidate, values, compare),
+            }
+        }
+        Filter::Between { field, low, high } => match known(field)? {
+            Some(candidate) => is_between(&candidate, low, high, compare),
+            None => Ok(None),
+        },
+        Filter::Like { field, pattern } => text(field, &|value| like_matches(value, pattern)),
+        Filter::StartsWith { field, prefix } => text(field, &|value| value.starts_with(prefix)),
+        Filter::EndsWith { field, suffix } => text(field, &|value| value.ends_with(suffix)),
+        Filter::Contains { field, substring } => {
+            Ok(known(field)?.map(|value| runtime_value_contains(&value, substring)))
         }
         Filter::And(..) | Filter::Or(..) | Filter::Not(..) | Filter::CompareExpr { .. } => {
-            unreachable!("handled before leaf evaluation")
+            unreachable!("not a condition on columns")
         }
-        Filter::IsNull(field) => Ok(
-            resolve_filter_field(record, field, table_name, table_alias)?
-                .map(|value| value == Value::Null)
-                .unwrap_or(true),
-        ),
-        Filter::IsNotNull(field) => {
-            Ok(
-                resolve_filter_field(record, field, table_name, table_alias)?
-                    .map(|value| value != Value::Null)
-                    .unwrap_or(false),
-            )
-        }
-        Filter::In { field, values } => {
-            let Some(candidate) = resolve_filter_field(record, field, table_name, table_alias)?
-            else {
-                return Ok(false);
-            };
-            if let Some(verdict) = evaluate_metadata_field_in(field, &candidate, values) {
-                return Ok(verdict);
-            }
-            for value in values {
-                if compare_runtime_values(&candidate, value, CompareOp::Eq)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        Filter::Between { field, low, high } => {
-            let Some(candidate) = resolve_filter_field(record, field, table_name, table_alias)?
-            else {
-                return Ok(false);
-            };
-            Ok(compare_runtime_values(&candidate, low, CompareOp::Ge)?
-                && compare_runtime_values(&candidate, high, CompareOp::Le)?)
-        }
-        Filter::Like { field, pattern } => Ok({
-            resolve_filter_field(record, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(runtime_value_text)
-                .is_some_and(|value| like_matches(&value, pattern))
-        }),
-        Filter::StartsWith { field, prefix } => Ok({
-            resolve_filter_field(record, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(runtime_value_text)
-                .is_some_and(|value| value.starts_with(prefix))
-        }),
-        Filter::EndsWith { field, suffix } => Ok({
-            resolve_filter_field(record, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(runtime_value_text)
-                .is_some_and(|value| value.ends_with(suffix))
-        }),
-        Filter::Contains { field, substring } => Ok({
-            resolve_filter_field(record, field, table_name, table_alias)?
-                .as_ref()
-                .is_some_and(|value| runtime_value_contains(value, substring))
-        }),
     }
+}
+
+/// `candidate IN (values)` for a value that is not NULL. NULL in the list could
+/// be the value, so without a match the answer is unknown.
+pub fn is_in_list<E>(
+    candidate: &Value,
+    values: &[Value],
+    compare: &impl Fn(&Value, &Value, CompareOp) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let mut has_null = false;
+    for value in values {
+        if value.is_null() {
+            has_null = true;
+        } else if compare(candidate, value, CompareOp::Eq)? {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!has_null).then_some(false))
+}
+
+/// `candidate BETWEEN low AND high` for a value that is not NULL.
+pub fn is_between<E>(
+    candidate: &Value,
+    low: &Value,
+    high: &Value,
+    compare: &impl Fn(&Value, &Value, CompareOp) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let holds = |bound: &Value, op| {
+        if bound.is_null() {
+            return Ok(None);
+        }
+        compare(candidate, bound, op).map(Some)
+    };
+    let above = holds(low, CompareOp::Ge)?;
+    if above == Some(false) {
+        return Ok(above);
+    }
+    Ok(join_truths(false, above, holds(high, CompareOp::Le)?))
 }
 
 fn runtime_value_contains(value: &Value, needle: &str) -> bool {

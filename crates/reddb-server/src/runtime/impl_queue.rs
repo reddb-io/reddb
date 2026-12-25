@@ -1,5 +1,6 @@
 //! Queue DDL and command execution
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use crate::storage::queue::QueueMode;
 use crate::storage::unified::entity::{QueueMessageData, RowData};
 use crate::storage::unified::{Metadata, MetadataValue, UnifiedStore};
 use crate::telemetry::operator_event::OperatorEvent;
-use reddb_engine::query::runtime::filter::like_matches;
+use reddb_engine::query::runtime::filter::{
+    evaluate_column_condition, evaluate_filter_truth, like_matches,
+};
 
 use super::*;
 
@@ -4725,56 +4728,28 @@ fn queue_is_dead_letter_target(store: &UnifiedStore, queue: &str) -> bool {
 }
 
 fn queue_message_matches_filter(message: &QueueMessageView, dlq: bool, filter: &Filter) -> bool {
-    match filter {
-        Filter::Compare { field, op, value } => queue_filter_field_value(message, dlq, field)
-            .is_some_and(|candidate| queue_compare_values(&candidate, value, *op)),
-        Filter::CompareFields { left, op, right } => {
-            match (
-                queue_filter_field_value(message, dlq, left),
-                queue_filter_field_value(message, dlq, right),
-            ) {
-                (Some(left), Some(right)) => queue_compare_values(&left, &right, *op),
-                _ => false,
-            }
-        }
-        Filter::And(left, right) => {
-            queue_message_matches_filter(message, dlq, left)
-                && queue_message_matches_filter(message, dlq, right)
-        }
-        Filter::Or(left, right) => {
-            queue_message_matches_filter(message, dlq, left)
-                || queue_message_matches_filter(message, dlq, right)
-        }
-        Filter::Not(inner) => !queue_message_matches_filter(message, dlq, inner),
-        Filter::IsNull(field) => queue_filter_field_value(message, dlq, field)
-            .is_none_or(|value| matches!(value, Value::Null)),
-        Filter::IsNotNull(field) => queue_filter_field_value(message, dlq, field)
-            .is_some_and(|value| !matches!(value, Value::Null)),
-        Filter::In { field, values } => {
-            queue_filter_field_value(message, dlq, field).is_some_and(|candidate| {
-                values
-                    .iter()
-                    .any(|value| queue_values_equal(&candidate, value))
-            })
-        }
-        Filter::Between { field, low, high } => queue_filter_field_value(message, dlq, field)
-            .is_some_and(|candidate| {
-                queue_compare_values(&candidate, low, CompareOp::Ge)
-                    && queue_compare_values(&candidate, high, CompareOp::Le)
-            }),
-        Filter::Like { field, pattern } => queue_filter_text(message, dlq, field)
-            .is_some_and(|value| like_matches(&value, pattern)),
-        Filter::StartsWith { field, prefix } => {
-            queue_filter_text(message, dlq, field).is_some_and(|value| value.starts_with(prefix))
-        }
-        Filter::EndsWith { field, suffix } => {
-            queue_filter_text(message, dlq, field).is_some_and(|value| value.ends_with(suffix))
-        }
-        Filter::Contains { field, substring } => {
-            queue_filter_text(message, dlq, field).is_some_and(|value| value.contains(substring))
-        }
-        Filter::CompareExpr { .. } => false,
-    }
+    let text = |field: &FieldRef, matches: &dyn Fn(&str) -> bool| {
+        let value = queue_filter_field_value(message, dlq, field)?;
+        (!value.is_null()).then(|| queue_filter_text(value).is_some_and(|text| matches(&text)))
+    };
+    let Ok(truth) = evaluate_filter_truth(filter, &|leaf| {
+        Ok::<_, std::convert::Infallible>(match leaf {
+            Filter::Like { field, pattern } => text(field, &|text| like_matches(text, pattern)),
+            Filter::StartsWith { field, prefix } => text(field, &|text| text.starts_with(prefix)),
+            Filter::EndsWith { field, suffix } => text(field, &|text| text.ends_with(suffix)),
+            Filter::Contains { field, substring } => text(field, &|text| text.contains(substring)),
+            Filter::CompareExpr { .. } => None,
+            _ => evaluate_column_condition(
+                leaf,
+                &|field| {
+                    let value = queue_filter_field_value(message, dlq, field);
+                    Ok::<_, std::convert::Infallible>(value.map(Cow::Owned))
+                },
+                &|left, right, op| Ok(queue_compare_values(left, right, op)),
+            )?,
+        })
+    });
+    truth == Some(true)
 }
 
 fn queue_filter_field_value(
@@ -4820,8 +4795,8 @@ fn json_value_to_schema_value(value: &crate::json::Value) -> Option<Value> {
     }
 }
 
-fn queue_filter_text(message: &QueueMessageView, dlq: bool, field: &FieldRef) -> Option<String> {
-    queue_filter_field_value(message, dlq, field).and_then(|value| match value {
+fn queue_filter_text(value: Value) -> Option<String> {
+    match value {
         Value::Text(value) => Some(value.to_string()),
         Value::NodeRef(value) | Value::EdgeRef(value) | Value::TableRef(value) => Some(value),
         Value::Integer(value) => Some(value.to_string()),
@@ -4829,7 +4804,7 @@ fn queue_filter_text(message: &QueueMessageView, dlq: bool, field: &FieldRef) ->
         Value::Float(value) => Some(value.to_string()),
         Value::Boolean(value) => Some(value.to_string()),
         _ => None,
-    })
+    }
 }
 
 fn queue_compare_values(left: &Value, right: &Value, op: CompareOp) -> bool {

@@ -3456,7 +3456,6 @@ fn evaluate_join_condition(
     };
     match super::super::expr_eval::evaluate_typed_expr_with_secret_literals(condition, &row) {
         Ok(value) => Ok(value),
-        // The leaf test may know it, but there NOT and `<>` accept a NULL.
         Err(EvalError::UnknownFunction { name, .. }) => Err(RedDBError::Query(format!(
             "NOT_YET_SUPPORTED: {name} in this condition of a JOIN; use it in FROM (SELECT ... WHERE ...) instead"
         ))),
@@ -3506,8 +3505,7 @@ fn try_evaluate_runtime_join_filter_with_db(
         )),
     };
     reddb_engine::query::runtime::filter::evaluate_conditions(filter, &|filter| {
-        // The leaf test has no NULL logic: `(id <> NULL) = TRUE` accepts every
-        // row there.
+        // `where_subquery` marks these conditions for the expression evaluator.
         if let Filter::CompareExpr {
             lhs,
             op: CompareOp::Eq,
@@ -3549,188 +3547,21 @@ fn try_evaluate_runtime_join_filter_with_db(
             let (Some(left), Some(right)) = (side(lhs)?, side(rhs)?) else {
                 return Ok(None);
             };
-            if reddb_engine::query::runtime::filter::is_null_without_null_input(
-                [(lhs, &left), (rhs, &right)],
-                field_value,
-            ) {
-                return Ok(None);
-            }
             let left = literal_beside_number(lhs, left, (rhs, &right));
             let right = literal_beside_number(rhs, right, (lhs, &left));
+            if left.is_null() || right.is_null() {
+                return Ok(None);
+            }
             refuse_unnamed_variant(&left, &right)?;
             return Ok(Some(compare_runtime_values(&left, &right, *op)));
         }
-        evaluate_runtime_join_filter_leaf(
-            record,
+        reddb_engine::query::runtime::filter::evaluate_column_condition(
             filter,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
+            &|field| Ok(field_value(field).map(std::borrow::Cow::Owned)),
+            &|left, right, op| {
+                refuse_unnamed_variant(left, right)
+                    .map(|()| compare_runtime_values(left, right, op))
+            },
         )
-        .map(Some)
-    })
-}
-
-fn evaluate_runtime_join_filter_leaf(
-    record: &UnifiedRecord,
-    filter: &Filter,
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> RedDBResult<bool> {
-    let compare = |left: &Value, right: &Value, op: CompareOp| -> RedDBResult<bool> {
-        refuse_unnamed_variant(left, right)?;
-        Ok(compare_runtime_values(left, right, op))
-    };
-    Ok(match filter {
-        Filter::Compare { field, op, value } => {
-            let candidate = resolve_runtime_join_field(
-                record,
-                field,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            );
-            match candidate {
-                Some(candidate) => {
-                    match evaluate_metadata_field_compare(field, &candidate, *op, value) {
-                        Some(verdict) => verdict,
-                        None => compare(&candidate, value, *op)?,
-                    }
-                }
-                None => false,
-            }
-        }
-        Filter::CompareFields { left, op, right } => {
-            let left_val = resolve_runtime_join_field(
-                record,
-                left,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            );
-            let right_val = resolve_runtime_join_field(
-                record,
-                right,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            );
-            match (left_val, right_val) {
-                (Some(l), Some(r)) => compare(&l, &r, *op)?,
-                _ => false,
-            }
-        }
-        Filter::And(..) | Filter::Or(..) | Filter::Not(..) | Filter::CompareExpr { .. } => {
-            unreachable!("handled before leaf evaluation")
-        }
-        Filter::IsNull(field) => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .map(|value| value == Value::Null)
-        .unwrap_or(true),
-        Filter::IsNotNull(field) => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .map(|value| value != Value::Null)
-        .unwrap_or(false),
-        Filter::In { field, values } => {
-            let candidate = resolve_runtime_join_field(
-                record,
-                field,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            );
-            let Some(candidate) = candidate else {
-                return Ok(false);
-            };
-            if let Some(verdict) = evaluate_metadata_field_in(field, &candidate, values) {
-                return Ok(verdict);
-            }
-            for value in values {
-                if compare(&candidate, value, CompareOp::Eq)? {
-                    return Ok(true);
-                }
-            }
-            false
-        }
-        Filter::Between { field, low, high } => {
-            let candidate = resolve_runtime_join_field(
-                record,
-                field,
-                left_table_name,
-                left_table_alias,
-                right_table_name,
-                right_table_alias,
-            );
-            match candidate {
-                Some(candidate) => {
-                    compare(&candidate, low, CompareOp::Ge)?
-                        && compare(&candidate, high, CompareOp::Le)?
-                }
-                None => false,
-            }
-        }
-        Filter::Like { field, pattern } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(runtime_value_text)
-        .is_some_and(|value| like_matches(&value, pattern)),
-        Filter::StartsWith { field, prefix } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(runtime_value_text)
-        .is_some_and(|value| value.starts_with(prefix)),
-        Filter::EndsWith { field, suffix } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(runtime_value_text)
-        .is_some_and(|value| value.ends_with(suffix)),
-        Filter::Contains { field, substring } => resolve_runtime_join_field(
-            record,
-            field,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        )
-        .as_ref()
-        .and_then(runtime_value_text)
-        .is_some_and(|value| value.contains(substring)),
     })
 }

@@ -325,20 +325,21 @@ fn parse_geo_compare_expr_ordered<'a>(
 
 /// Two-sided conservative bitmask over a 64-row word.
 ///
-/// A row bit may be set in both `yes` and `no` when the index cannot decide
-/// that row (e.g., an unindexed predicate, Bloom collision, or numeric value
-/// outside `0..=255`). Negation swaps `yes` and `no` so an uncertain row
-/// always survives to authoritative RDOC evaluation.
+/// `yes` holds every row for which the condition can be true, `no` every row
+/// for which it can be false. A row bit is set in both when the index cannot
+/// decide that row (e.g., an unindexed predicate, Bloom collision, or numeric
+/// value outside `0..=255`). Negation swaps `yes` and `no` so an uncertain row
+/// always survives to authoritative RDOC evaluation. A comparison with NULL is
+/// neither true nor false, so its row can be left out of both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MaybeMask {
     pub yes: u64,
     pub no: u64,
 }
 
-/// Exact per-field presence and non-null 64-row word masks.
+/// Exact per-field 64-row word mask of the rows with a value.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct FieldBits {
-    pub present: u64,
     pub nonnull: u64,
 }
 
@@ -441,8 +442,6 @@ pub(crate) enum BitmapExpr {
     IsNull(usize),
     /// SQL `field IS NOT NULL` (true when present AND `!= Value::Null`).
     IsNotNull(usize),
-    /// Exact explicit `Value::Null` equality (`field = NULL` under RedDB runtime equality).
-    EqNull(usize),
     /// Integer comparison (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`) against an exact `i64` bound.
     CompareInt {
         field: usize,
@@ -455,12 +454,9 @@ pub(crate) enum BitmapExpr {
         low: i64,
         high: i64,
     },
-    /// Predicate that can only match when `field` exists with a non-null value
-    /// (e.g. non-integer `=`, `<`, `LIKE`, `IN` without `NULL`).
+    /// Predicate that is true or false only when `field` exists with a non-null
+    /// value (e.g. non-integer `=`, `<`, `LIKE`, `IN`).
     RequiresNonNull(usize),
-    /// Predicate that can only match when `field` exists (including explicit `Value::Null`,
-    /// e.g. non-integer `!=` or `IN` containing `NULL`).
-    RequiresPresent(usize),
     /// Spatial predicate (`GEO_WITHIN` / `GEO_DISTANCE` / `HAVERSINE` / `SEARCH SPATIAL`)
     /// pruned conservatively by a 32-byte 8-sided convex `GeoPageEnvelope`.
     GeoWithinRegion {
@@ -473,7 +469,7 @@ pub(crate) enum BitmapExpr {
         field: usize,
         cells: Vec<u64>,
     },
-    /// Provably false predicate (e.g. empty `IN ()`, `x < NULL`).
+    /// Predicate that is never true (e.g. empty `IN ()`, `x < NULL`).
     AlwaysFalse,
     /// Predicate the bitmap cannot constrain; conservatively survives both
     /// positive and negated evaluation (`yes = live, no = live`).
@@ -685,41 +681,7 @@ impl DocBitmapQuery {
                         return BitmapExpr::Uncertain;
                     }
                     if matches!(value, Value::Null) {
-                        return match op {
-                            CompareOp::Eq => match resolve_field_idx(
-                                field,
-                                table_name,
-                                table_alias,
-                                names,
-                                numeric,
-                                geo,
-                                h3,
-                                false,
-                                false,
-                                false,
-                            ) {
-                                Some(idx) => BitmapExpr::EqNull(idx),
-                                None => BitmapExpr::Uncertain,
-                            },
-                            CompareOp::Ne => match resolve_field_idx(
-                                field,
-                                table_name,
-                                table_alias,
-                                names,
-                                numeric,
-                                geo,
-                                h3,
-                                false,
-                                false,
-                                false,
-                            ) {
-                                Some(idx) => BitmapExpr::IsNotNull(idx),
-                                None => BitmapExpr::Uncertain,
-                            },
-                            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-                                BitmapExpr::AlwaysFalse
-                            }
-                        };
+                        return BitmapExpr::AlwaysFalse;
                     }
                     if *op == CompareOp::Eq && geo_envelope_enabled() {
                         if let Some(cell) = value_as_valid_h3_cell(value) {
@@ -776,13 +738,7 @@ impl DocBitmapQuery {
                         false,
                         false,
                     ) {
-                        Some(idx) => {
-                            if *op == CompareOp::Ne {
-                                BitmapExpr::RequiresPresent(idx)
-                            } else {
-                                BitmapExpr::RequiresNonNull(idx)
-                            }
-                        }
+                        Some(idx) => BitmapExpr::RequiresNonNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
                 }
@@ -873,13 +829,7 @@ impl DocBitmapQuery {
                         false,
                         false,
                     ) {
-                        Some(idx) => {
-                            if has_null {
-                                BitmapExpr::RequiresPresent(idx)
-                            } else {
-                                BitmapExpr::RequiresNonNull(idx)
-                            }
-                        }
+                        Some(idx) => BitmapExpr::RequiresNonNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
                 }
@@ -1005,7 +955,6 @@ impl DocBitmapQuery {
             match expr {
                 BitmapExpr::IsNull(i) => BitmapExpr::IsNull(remap[i]),
                 BitmapExpr::IsNotNull(i) => BitmapExpr::IsNotNull(remap[i]),
-                BitmapExpr::EqNull(i) => BitmapExpr::EqNull(remap[i]),
                 BitmapExpr::CompareInt { field, op, bound } => BitmapExpr::CompareInt {
                     field: remap[field],
                     op,
@@ -1017,7 +966,6 @@ impl DocBitmapQuery {
                     high,
                 },
                 BitmapExpr::RequiresNonNull(i) => BitmapExpr::RequiresNonNull(remap[i]),
-                BitmapExpr::RequiresPresent(i) => BitmapExpr::RequiresPresent(remap[i]),
                 BitmapExpr::GeoWithinRegion { field, region } => BitmapExpr::GeoWithinRegion {
                     field: remap[field],
                     region,
@@ -1129,6 +1077,26 @@ impl WordEvalCtx<'_> {
         }
     }
 
+    /// The rows that can have a value in the field. A comparison is unknown for
+    /// all others.
+    #[inline]
+    fn comparable(&self, q_idx: usize) -> u64 {
+        match self.exact_bits(q_idx) {
+            Some(bits) => bits.nonnull & self.live,
+            None => self.possible_field_present(q_idx).yes,
+        }
+    }
+
+    /// A comparison that this index cannot decide.
+    #[inline]
+    fn uncertain_comparison(&self, q_idx: usize) -> MaybeMask {
+        let rows = self.comparable(q_idx);
+        MaybeMask {
+            yes: rows,
+            no: rows,
+        }
+    }
+
     #[inline]
     fn exact_bits(&self, q_idx: usize) -> Option<FieldBits> {
         self.exact_word.map(|word| word[self.field_slots[q_idx]])
@@ -1205,24 +1173,7 @@ impl BitmapExpr {
                 Some(bits) => w.certain(bits.nonnull),
                 None => w.possible_field_present(*i),
             },
-            Self::EqNull(i) => match w.exact_bits(*i) {
-                Some(bits) => w.certain(bits.present & !bits.nonnull),
-                None => w.possible_field_present(*i),
-            },
-            Self::RequiresNonNull(i) => match w.exact_bits(*i) {
-                Some(bits) => MaybeMask {
-                    yes: bits.nonnull & w.live,
-                    no: w.live,
-                },
-                None => w.possible_field_present(*i),
-            },
-            Self::RequiresPresent(i) => match w.exact_bits(*i) {
-                Some(bits) => MaybeMask {
-                    yes: bits.present & w.live,
-                    no: w.live,
-                },
-                None => w.possible_field_present(*i),
-            },
+            Self::RequiresNonNull(i) => w.uncertain_comparison(*i),
             Self::GeoWithinRegion { field, region } => {
                 if geo_envelope_enabled() {
                     if let Some(env) = w.geo_envelope(*field) {
@@ -1233,41 +1184,33 @@ impl BitmapExpr {
                         }
                     }
                 }
-                match w.exact_bits(*field) {
-                    Some(bits) => MaybeMask {
-                        yes: bits.nonnull & w.live,
-                        no: w.live,
-                    },
-                    None => w.possible_field_present(*field),
+                MaybeMask {
+                    yes: w.comparable(*field),
+                    no: w.live,
                 }
             }
             Self::H3CellMatch { field, cells } => {
                 if geo_envelope_enabled() {
                     if let Some(bloom) = w.h3_bloom(*field) {
                         if !bloom.may_contain_any(cells) {
-                            return MaybeMask { yes: 0, no: w.live };
+                            return MaybeMask {
+                                yes: 0,
+                                no: w.comparable(*field),
+                            };
                         }
                     }
                 }
-                match w.exact_bits(*field) {
-                    Some(bits) => MaybeMask {
-                        yes: bits.nonnull & w.live,
-                        no: w.live,
-                    },
-                    None => w.possible_field_present(*field),
-                }
+                w.uncertain_comparison(*field)
             }
             Self::CompareInt { field, op, bound } => {
-                let Some(bits) = w.exact_bits(*field) else {
-                    return w.possible_field_present(*field);
-                };
+                let rows = w.comparable(*field);
                 if let Some(p) = w.numeric_plane(*field) {
                     if *op == CompareOp::Ne {
-                        let eq_valid = p.eq_int(*bound) & w.live;
-                        let uncertain = bits.nonnull & !p.valid & w.live;
-                        let yes = (bits.present & !eq_valid) & w.live;
-                        let no = (!bits.present | eq_valid | uncertain) & w.live;
-                        return MaybeMask { yes, no };
+                        let equal = p.eq_int(*bound) & rows;
+                        return MaybeMask {
+                            yes: rows & !equal,
+                            no: equal | (rows & !p.valid),
+                        };
                     }
                     let mut matched = match op {
                         CompareOp::Eq => p.eq_int(*bound),
@@ -1276,8 +1219,8 @@ impl BitmapExpr {
                         CompareOp::Gt => p.gt(*bound),
                         CompareOp::Ge => p.ge(*bound),
                         CompareOp::Ne => unreachable!(),
-                    } & w.live;
-                    let mut uncertain = bits.nonnull & !p.valid & w.live;
+                    } & rows;
+                    let mut uncertain = rows & !p.valid;
                     // Outside the byte domain, bit 7 proves an integer >= 256.
                     // Resolve both polarities so negation remains conservative.
                     if *bound <= 256 {
@@ -1293,40 +1236,24 @@ impl BitmapExpr {
                     }
                     return MaybeMask {
                         yes: matched | uncertain,
-                        no: !matched & w.live,
+                        no: rows & !matched,
                     };
                 }
-                if *op == CompareOp::Ne {
-                    MaybeMask {
-                        yes: bits.present & w.live,
-                        no: w.live,
-                    }
-                } else {
-                    MaybeMask {
-                        yes: bits.nonnull & w.live,
-                        no: w.live,
-                    }
-                }
+                w.uncertain_comparison(*field)
             }
             Self::BetweenInt { field, low, high } => {
                 if low > high {
                     return w.certain(0);
                 }
-                let Some(bits) = w.exact_bits(*field) else {
-                    return w.possible_field_present(*field);
-                };
+                let rows = w.comparable(*field);
                 if let Some(p) = w.numeric_plane(*field) {
-                    let match_valid = (p.ge(*low) & p.le(*high)) & w.live;
-                    let uncertain = bits.nonnull & !p.valid & w.live;
+                    let matched = (p.ge(*low) & p.le(*high)) & rows;
                     return MaybeMask {
-                        yes: (match_valid | uncertain) & w.live,
-                        no: (!match_valid) & w.live,
+                        yes: matched | (rows & !p.valid),
+                        no: rows & !matched,
                     };
                 }
-                MaybeMask {
-                    yes: bits.nonnull & w.live,
-                    no: w.live,
-                }
+                w.uncertain_comparison(*field)
             }
         }
     }
@@ -1623,7 +1550,6 @@ impl DocBitmapIndex {
         for (i, val_opt) in fields.iter().enumerate() {
             if let Some(val) = val_opt {
                 let mask = &mut self.masks[word * width + i];
-                mask.present |= bit;
                 if *val != Value::Null {
                     mask.nonnull |= bit;
                 }
@@ -3620,10 +3546,7 @@ mod tests {
                     let query = DocBitmapQuery::compile(&filter, "docs", "docs").unwrap();
                     for live_slots in [1usize, 7, 31, 63, 64] {
                         let live = live_word_mask(live_slots);
-                        let exact = [FieldBits {
-                            present: live,
-                            nonnull: live,
-                        }];
+                        let exact = [FieldBits { nonnull: live }];
                         let mut field_slots = [0usize; MAX_BITMAP_FIELDS];
                         field_slots[0] = 0;
                         let mut plane_slots = [None; MAX_BITMAP_FIELDS];

@@ -19,9 +19,9 @@ The table covers the known LIKE case/byte, NULL equality and 3VL, overflow, divi
 
 | family / case | typed-expr | runtime-expr | runtime-filter | legacy-filter | compiled-filter | types-compare | runtime-compare | executor-compare |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| NULL / 3VL / NULL = NULL | `null` | `true` | `true` | `true` | `true` | `true` | `true` | `true` |
-| NULL / 3VL / NULL AND TRUE | `null` | `none` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |
-| NULL / 3VL / NULL OR FALSE | `null` | `none` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |
+| NULL / 3VL / NULL = NULL | `null` | `null` | `false` | `true` | `true` | `true` | `true` | `true` |
+| NULL / 3VL / NULL AND TRUE | `null` | `null` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |
+| NULL / 3VL / NULL OR FALSE | `null` | `null` | `false` | `false` | `false` | `unsupported` | `unsupported` | `unsupported` |
 | NULL / 3VL / missing column = NULL | `error:missing-column` | `none` | `false` | `false` | `compile-error:compiled filter: unknown column 'value'` | `unsupported` | `unsupported` | `unsupported` |
 | NULL / 3VL / missing column IS NULL | `error:missing-column` | `true` | `true` | `true` | `compile-error:compiled filter: unknown column 'value'` | `unsupported` | `unsupported` | `unsupported` |
 | float edge cases / NaN = NaN | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |

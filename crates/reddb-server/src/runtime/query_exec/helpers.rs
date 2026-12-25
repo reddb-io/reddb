@@ -13,6 +13,7 @@
 
 use super::json_writers::timeseries_tags_json_value;
 use super::*;
+use reddb_engine::query::runtime::filter::{evaluate_column_condition, join_truths};
 
 /// A sealed SQL bound describes the physical row column. A runtime field
 /// that resolves to a system field or path can differ.
@@ -1156,6 +1157,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
+    if let Filter::And(left, right) = filter {
+        let evaluate = |filter: &Filter| {
+            evaluate_entity_filter_result_with_db(db, entity, filter, table_name, table_alias)
+        };
+        return Ok(evaluate(left)? && evaluate(right)?);
+    }
     let hydrated = match (&entity.data, db) {
         (_, Some(db)) if needs_vector_metadata(entity, filter, table_name) => {
             // A vector that is not stored yet has none to look up.
@@ -1183,38 +1190,42 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
         }
         _ => std::borrow::Cow::Borrowed(entity),
     };
-    let entity = hydrated.as_ref();
-    Ok(match filter {
-        Filter::Compare { field, op, value } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .map(|candidate| try_compare_runtime_values(candidate.as_ref(), value, *op))
-                .transpose()?
-                .unwrap_or(false)
-        }
-        Filter::CompareFields { left, op, right } => {
-            let left_val = try_resolve_entity_filter_field(entity, left, table_name, table_alias)?;
-            let right_val =
-                try_resolve_entity_filter_field(entity, right, table_name, table_alias)?;
-            match (left_val, right_val) {
-                (Some(l), Some(r)) => try_compare_runtime_values(l.as_ref(), r.as_ref(), *op)?,
-                _ => false,
+    evaluate_entity_condition(db, hydrated.as_ref(), filter, table_name, table_alias)
+        .map(|truth| truth == Some(true))
+}
+
+/// `None` is SQL's unknown.
+fn evaluate_entity_condition(
+    db: Option<&RedDB>,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    filter: &Filter,
+    table_name: &str,
+    table_alias: &str,
+) -> RedDBResult<Option<bool>> {
+    let evaluate =
+        |filter: &Filter| evaluate_entity_condition(db, entity, filter, table_name, table_alias);
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            let decisive = matches!(filter, Filter::Or(..));
+            let left = evaluate(left)?;
+            if left == Some(decisive) {
+                return Ok(left);
             }
+            Ok(join_truths(decisive, left, evaluate(right)?))
         }
-        // An expression can be unknown, and NOT needs to know that: a write would
-        // change every row otherwise. Without a database there is no expression
-        // evaluator to ask.
+        // The expression evaluator reads a whole record, so it gets all of this
+        // NOT at once. Without a database there is none to ask.
         Filter::Not(inner)
             if db.is_none() || !super::table::runtime_filter_contains_compare_expr(inner) =>
         {
-            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
+            Ok(evaluate(inner)?.map(|truth| !truth))
         }
         Filter::CompareExpr { .. } | Filter::Not(_) => {
             let exact = crate::runtime::rule_columns::with_exact_names(filter, |field| {
                 resolve_entity_field(entity, field, table_name, table_alias).is_some()
             });
             if let Some(admitted) = exact {
-                return Ok(admitted);
+                return Ok(Some(admitted));
             }
             // Entity-level evaluator can only resolve FieldRef-based
             // operands. For expression-shaped predicates we return
@@ -1230,128 +1241,30 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
             // the `any` record builder so policy predicates can reach
             // their native fields (node.properties, edge props,
             // message.payload, vector.metadata, timeseries.tags).
-            let Some(db) = db else { return Ok(true) };
+            let Some(db) = db else {
+                return Ok(Some(true));
+            };
             let table_record = runtime_table_record_from_entity(entity.clone());
             let record = match table_record {
                 Some(r) => Some(r),
                 None => super::super::record_search_helpers::any_record_from_entity(entity.clone()),
             };
             let Some(record) = record else {
-                return Ok(false);
+                return Ok(None);
             };
-            return super::super::join_filter::evaluate_runtime_filter_result_with_db(
+            super::super::join_filter::evaluate_runtime_filter_result_with_db(
                 Some(db),
                 &record,
                 filter,
                 Some(table_name),
                 Some(table_alias),
-            );
+            )
+            .map(Some)
         }
-        Filter::And(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                && evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
-        }
-        Filter::Or(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                || evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
-        }
-        Filter::IsNull(field) => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .map(|value| value.as_ref() == &Value::Null)
-                .unwrap_or(true)
-        }
-        Filter::IsNotNull(field) => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .map(|value| value.as_ref() != &Value::Null)
-                .unwrap_or(false)
-        }
-        Filter::In { field, values } => {
-            let Some(candidate) =
-                try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-            else {
-                return Ok(false);
-            };
-            let mut matched = false;
-            for value in values {
-                if try_compare_runtime_values(candidate.as_ref(), value, CompareOp::Eq)? {
-                    matched = true;
-                    break;
-                }
-            }
-            matched
-        }
-        Filter::Between { field, low, high } => {
-            let Some(candidate) =
-                try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-            else {
-                return Ok(false);
-            };
-            try_compare_runtime_values(candidate.as_ref(), low, CompareOp::Ge)?
-                && try_compare_runtime_values(candidate.as_ref(), high, CompareOp::Le)?
-        }
-        Filter::Like { field, pattern } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| like_matches(value.as_ref(), pattern))
-        }
-        Filter::StartsWith { field, prefix } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| value.starts_with(prefix.as_str()))
-        }
-        Filter::EndsWith { field, suffix } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                .is_some_and(|value| value.ends_with(suffix.as_str()))
-        }
-        Filter::Contains { field, substring } => {
-            try_resolve_entity_filter_field(entity, field, table_name, table_alias)?
-                .as_ref()
-                .is_some_and(|value| runtime_value_contains(value.as_ref(), substring))
-        }
-    })
-}
-
-fn runtime_value_contains(value: &Value, needle: &str) -> bool {
-    match value {
-        Value::Array(values) => values
-            .iter()
-            .any(|value| runtime_value_contains(value, needle)),
-        Value::Json(bytes) => {
-            crate::serde_json::from_slice::<crate::serde_json::Value>(bytes)
-                .ok()
-                .is_some_and(|json| json_value_contains(&json, needle))
-                || String::from_utf8_lossy(bytes).contains(needle)
-        }
-        other => runtime_value_text_cow(other).is_some_and(|value| value.contains(needle)),
-    }
-}
-
-fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
-    match value {
-        crate::serde_json::Value::Array(values) => values
-            .iter()
-            .any(|value| json_value_contains(value, needle)),
-        crate::serde_json::Value::String(value) => value == needle,
-        crate::serde_json::Value::Integer(value) => value.to_string() == needle,
-        crate::serde_json::Value::Number(value) => value.to_string() == needle,
-        crate::serde_json::Value::Decimal(value) => value == needle,
-        crate::serde_json::Value::Bool(value) => value.to_string() == needle,
-        crate::serde_json::Value::Null | crate::serde_json::Value::Object(_) => false,
+        _ => evaluate_column_condition(
+            filter,
+            &|field| try_resolve_entity_filter_field(entity, field, table_name, table_alias),
+            &|left, right, op| try_compare_runtime_values(left, right, op),
+        ),
     }
 }

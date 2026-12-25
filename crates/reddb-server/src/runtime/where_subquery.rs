@@ -188,7 +188,7 @@ fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
-/// Conditions that a `Filter` tests wrong when an operand is NULL.
+/// Conditions that are unknown when an operand is NULL.
 pub(super) fn needs_null_logic(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -209,9 +209,9 @@ pub(super) fn needs_null_logic(expr: &Expr) -> bool {
     )
 }
 
-/// Make a condition false where SQL makes it unknown. `Filter` has no third
-/// value, so there `id <> NULL` and `NOT (id = NULL)` accept rows. The
-/// expression evaluator returns NULL for both, and NULL is not TRUE.
+/// Make a condition false where SQL makes it unknown, so that it has two values
+/// for whatever reads it next. The expression evaluator returns NULL for
+/// `id <> NULL` and `NOT (id = NULL)`, and NULL is not TRUE.
 fn only_true(part: Expr) -> Expr {
     let is_value = |expr: &Expr| matches!(expr, Expr::Literal { value, .. } if !value.is_null());
     let exact = match expr_to_filter(&part) {

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use super::helpers::native_filter_value;
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
+use reddb_engine::query::runtime::filter::{is_between, is_in_list};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::{DataType, Value};
 
@@ -482,6 +483,7 @@ pub enum CompiledEntityOp {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
         hashed: Option<DataType>,
+        has_null: bool,
     },
     /// IN-list with > IN_BLOOM_THRESHOLD values: SplitBlockBloom pre-filter + HashSet fallback.
     /// Bloom eliminates ~99% of non-matching rows before touching the HashSet.
@@ -490,6 +492,7 @@ pub enum CompiledEntityOp {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
         hashed: Option<DataType>,
+        has_null: bool,
         bloom: Arc<crate::storage::primitives::split_block_bloom::SplitBlockBloom>,
     },
     Like {
@@ -620,6 +623,7 @@ pub struct CompiledEntityFilter {
     table_name: String,
     table_alias: String,
     has_fallback: bool,
+    has_not: bool,
     /// Bloom bits for user fields that must be present for this filter to
     /// match. 0 means presence cannot be proved from the filter shape.
     ///
@@ -627,6 +631,39 @@ pub struct CompiledEntityFilter {
     /// the entity cannot satisfy the whole filter and is skipped before any
     /// HashMap probe.
     required_bloom: u64,
+}
+
+/// What one condition says about a row, in the order in which AND picks: the
+/// first of the two sides is its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Truth {
+    False,
+    /// This subtree cannot be decided here. It survives NOT: the row has to
+    /// reach the full evaluation.
+    Undecided,
+    /// SQL's third value: a comparison with NULL.
+    Unknown,
+    True,
+}
+
+impl Truth {
+    fn negate(self) -> Self {
+        match self {
+            Self::False => Self::True,
+            Self::True => Self::False,
+            open => open,
+        }
+    }
+}
+
+impl From<bool> for Truth {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::True
+        } else {
+            Self::False
+        }
+    }
 }
 
 /// Result of evaluating one row with a [`CompiledEntityFilter`].
@@ -762,12 +799,14 @@ impl CompiledEntityFilter {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, None, &mut ops);
         let has_fallback = ops.iter().any(CompiledEntityOp::can_be_undecided);
+        let has_not = ops.iter().any(|op| matches!(op, CompiledEntityOp::Not));
         let required_bloom = collect_required_bloom(filter);
         Self {
             ops,
             table_name: table_name.to_string(),
             table_alias: table_alias.to_string(),
             has_fallback,
+            has_not,
             required_bloom,
         }
     }
@@ -788,12 +827,14 @@ impl CompiledEntityFilter {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, Some(schema_cols), &mut ops);
         let has_fallback = ops.iter().any(CompiledEntityOp::can_be_undecided);
+        let has_not = ops.iter().any(|op| matches!(op, CompiledEntityOp::Not));
         let required_bloom = collect_required_bloom(filter);
         Self {
             ops,
             table_name: table_name.to_string(),
             table_alias: table_alias.to_string(),
             has_fallback,
+            has_not,
             required_bloom,
         }
     }
@@ -827,29 +868,26 @@ impl CompiledEntityFilter {
             return Ok(CompiledEntityFilterDecision::Reject);
         }
 
-        // Fixed-size three-valued stack — no heap allocation per row.
-        // 32 slots is enough for any filter tree likely to appear in a real
-        // query (worst case: N binary ops need N+1 operand slots at once).
-        //
-        // The third value is `None`: "this subtree cannot be decided here".
-        // Only `Fallback` produces it, and it must survive negation — a row
-        // the prefilter cannot judge has to reach the runtime recheck, not
-        // be flipped into a definite `false` by an enclosing NOT.
+        // Fixed-size stack, no heap allocation per row. 32 slots is enough for
+        // any filter tree likely to appear in a real query (worst case: N
+        // binary ops need N+1 operand slots at once).
         const STACK_CAP: usize = 32;
-        let mut stack: [Option<bool>; STACK_CAP] = [None; STACK_CAP];
+        let mut stack = [Truth::Undecided; STACK_CAP];
         let mut sp = 0usize; // stack pointer (next free slot)
+                             // Only NOT tells unknown from false. Without one, false decides an AND
+                             // whose other side would need the full evaluation.
+        let unknown = if self.has_not {
+            Truth::Unknown
+        } else {
+            Truth::False
+        };
 
-        macro_rules! push_opt {
+        macro_rules! push {
             ($v:expr) => {
                 if sp < STACK_CAP {
                     stack[sp] = $v;
                     sp += 1;
                 }
-            };
-        }
-        macro_rules! push {
-            ($v:expr) => {
-                push_opt!(Some($v))
             };
         }
         macro_rules! pop {
@@ -862,174 +900,130 @@ impl CompiledEntityFilter {
                 }
             }};
         }
-        // Kleene AND / OR: a definite short-circuit wins over an undecided
-        // operand; otherwise undecided propagates.
-        fn kleene_and(lhs: Option<bool>, rhs: Option<bool>) -> Option<bool> {
-            match (lhs, rhs) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            }
+        // The value of the column, or unknown without one.
+        macro_rules! known {
+            ($kind:expr) => {
+                match resolve_filter_kind($kind, entity)? {
+                    Some(value) if !value.is_null() => value,
+                    _ => {
+                        push!(unknown);
+                        continue;
+                    }
+                }
+            };
         }
-        fn kleene_or(lhs: Option<bool>, rhs: Option<bool>) -> Option<bool> {
-            match (lhs, rhs) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            }
-        }
+        let truth = |truth: Option<bool>| truth.map_or(unknown, Truth::from);
+        let text_matches = |value: &Value, matches: &dyn Fn(&str) -> bool| {
+            Truth::from(runtime_value_text_cow(value).is_some_and(|text| matches(&text)))
+        };
 
         for op in &self.ops {
             match op {
                 CompiledEntityOp::Compare { kind, op, value } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .map(|candidate| try_compare_runtime_values(candidate.as_ref(), value, *op))
-                        .transpose()?
-                        .unwrap_or(false);
-                    push!(result);
+                    let candidate = known!(kind);
+                    push!(if value.is_null() {
+                        unknown
+                    } else {
+                        try_compare_runtime_values(&candidate, value, *op)?.into()
+                    });
                 }
                 CompiledEntityOp::Between { kind, low, high } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .map(|candidate| -> RedDBResult<bool> {
-                            Ok(
-                                try_compare_runtime_values(candidate.as_ref(), low, CompareOp::Ge)?
-                                    && try_compare_runtime_values(
-                                        candidate.as_ref(),
-                                        high,
-                                        CompareOp::Le,
-                                    )?,
-                            )
-                        })
-                        .transpose()?
-                        .unwrap_or(false);
-                    push!(result);
+                    let candidate = known!(kind);
+                    let compare = |a: &Value, b: &Value, op| try_compare_runtime_values(a, b, op);
+                    push!(truth(is_between(&candidate, low, high, &compare)?));
                 }
                 CompiledEntityOp::InList { kind, values } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .map(|candidate| -> RedDBResult<bool> {
-                            for value in values {
-                                if try_compare_runtime_values(
-                                    candidate.as_ref(),
-                                    value,
-                                    CompareOp::Eq,
-                                )? {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        })
-                        .transpose()?
-                        .unwrap_or(false);
-                    push!(result);
+                    let candidate = known!(kind);
+                    let compare = |a: &Value, b: &Value, op| try_compare_runtime_values(a, b, op);
+                    push!(truth(is_in_list(&candidate, values, &compare)?));
                 }
-                CompiledEntityOp::InSet { kind, set, hashed } => {
+                CompiledEntityOp::InSet {
+                    kind,
+                    set,
+                    hashed,
+                    has_null,
+                } => {
                     // O(1) HashSet::contains — built once at compile time
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .map(|candidate| {
-                            set.contains(candidate.as_ref())
-                                || equals_unhashed(candidate.as_ref(), set, *hashed)
-                        })
-                        .unwrap_or(false);
-                    push!(result);
+                    let candidate = known!(kind);
+                    let found =
+                        set.contains(&*candidate) || equals_unhashed(&candidate, set, *hashed);
+                    push!(truth((found || !has_null).then_some(found)));
                 }
                 CompiledEntityOp::InBloom {
                     kind,
                     set,
                     hashed,
+                    has_null,
                     bloom,
                 } => {
                     // Two-stage: bloom pre-filter eliminates ~99% of misses before HashSet probe.
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .map(|candidate| {
-                            let h = crate::storage::primitives::split_block_bloom::hash_value_u32(
-                                candidate.as_ref(),
-                            );
-                            (bloom.probe(h) && set.contains(candidate.as_ref()))
-                                || equals_unhashed(candidate.as_ref(), set, *hashed)
-                        })
-                        .unwrap_or(false);
-                    push!(result);
+                    let candidate = known!(kind);
+                    let hash =
+                        crate::storage::primitives::split_block_bloom::hash_value_u32(&candidate);
+                    let found = (bloom.probe(hash) && set.contains(&*candidate))
+                        || equals_unhashed(&candidate, set, *hashed);
+                    push!(truth((found || !has_null).then_some(found)));
                 }
                 CompiledEntityOp::Like { kind, pattern } => {
-                    // runtime_value_text_cow: borrow for Text/Email/Url, owned for others
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                        .is_some_and(|s| like_matches(s.as_ref(), pattern));
-                    push!(result);
+                    let candidate = known!(kind);
+                    push!(text_matches(&candidate, &|text| like_matches(
+                        text, pattern
+                    )));
                 }
                 CompiledEntityOp::StartsWith { kind, prefix } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                        .is_some_and(|s| s.starts_with(prefix.as_str()));
-                    push!(result);
+                    let candidate = known!(kind);
+                    push!(text_matches(&candidate, &|text| text.starts_with(prefix.as_str())));
                 }
                 CompiledEntityOp::EndsWith { kind, suffix } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .and_then(|v| runtime_value_text_cow(v.as_ref()))
-                        .is_some_and(|s| s.ends_with(suffix.as_str()));
-                    push!(result);
+                    let candidate = known!(kind);
+                    push!(text_matches(&candidate, &|text| text.ends_with(suffix.as_str())));
                 }
                 CompiledEntityOp::Contains { kind, substring } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .as_ref()
-                        .is_some_and(|value| runtime_value_contains(value.as_ref(), substring));
-                    push!(result);
+                    let candidate = known!(kind);
+                    push!(runtime_value_contains(&candidate, substring).into());
                 }
                 CompiledEntityOp::IsNull { kind } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .map(|v| v.as_ref() == &Value::Null)
-                        .unwrap_or(true);
-                    push!(result);
+                    let value = resolve_filter_kind(kind, entity)?;
+                    push!(value.is_none_or(|value| value.is_null()).into());
                 }
                 CompiledEntityOp::IsNotNull { kind } => {
-                    let result = resolve_filter_kind(kind, entity)?
-                        .map(|v| v.as_ref() != &Value::Null)
-                        .unwrap_or(false);
-                    push!(result);
+                    let value = resolve_filter_kind(kind, entity)?;
+                    push!(value.is_some_and(|value| !value.is_null()).into());
                 }
                 CompiledEntityOp::Geo { kind, test } => {
                     let point = resolve_filter_kind(kind, entity)?
                         .and_then(|value| crate::geo::recognize_geo_value(value.as_ref()));
-                    push_opt!(point.map(|point| test.matches(point)).transpose()?);
+                    push!(match point {
+                        Some(point) => test.matches(point)?.into(),
+                        None => Truth::Undecided,
+                    });
                 }
                 CompiledEntityOp::And => {
-                    let r = pop!(Some(true));
-                    let l = pop!(Some(true));
-                    push_opt!(kleene_and(l, r));
+                    let r = pop!(Truth::True);
+                    let l = pop!(Truth::True);
+                    push!(l.min(r));
                 }
                 CompiledEntityOp::Or => {
-                    let r = pop!(Some(false));
-                    let l = pop!(Some(false));
-                    push_opt!(kleene_or(l, r));
+                    let r = pop!(Truth::False);
+                    let l = pop!(Truth::False);
+                    push!(l.negate().min(r.negate()).negate());
                 }
                 CompiledEntityOp::Not => {
-                    let v = pop!(None);
-                    push_opt!(v.map(|decided| !decided));
+                    let v = pop!(Truth::Undecided);
+                    push!(v.negate());
                 }
-                CompiledEntityOp::Fallback(filter) => {
-                    // The compiled entity filter has no DB/runtime
-                    // context, so expression fallbacks such as
-                    // CONFIG(), $secret.* and boolean scalar functions
-                    // cannot be evaluated here. Yield "undecided" and
-                    // let callers that observe has_fallback() run the
-                    // full runtime evaluator after materializing the row.
-                    let _ = filter;
-                    push_opt!(None);
-                }
+                // The compiled entity filter has no DB/runtime context, so
+                // expression fallbacks such as CONFIG(), $secret.* and boolean
+                // scalar functions cannot be evaluated here. Callers that
+                // observe has_fallback() run the full runtime evaluator after
+                // materializing the row.
+                CompiledEntityOp::Fallback(_) => push!(Truth::Undecided),
             }
         }
-        Ok(match pop!(Some(true)) {
-            Some(true) => CompiledEntityFilterDecision::Match,
-            Some(false) => CompiledEntityFilterDecision::Reject,
-            None => CompiledEntityFilterDecision::NeedsFallback,
+        Ok(match pop!(Truth::True) {
+            Truth::True => CompiledEntityFilterDecision::Match,
+            Truth::False | Truth::Unknown => CompiledEntityFilterDecision::Reject,
+            Truth::Undecided => CompiledEntityFilterDecision::NeedsFallback,
         })
     }
 
@@ -1095,8 +1089,8 @@ fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
 /// Compute field-name bloom bits whose presence is necessary for the whole
 /// filter to match. A positive leaf needs its field, `AND` needs both sides,
 /// and `OR` can require only fields common to both alternatives. `IS NULL`
-/// and `NOT` intentionally contribute no bits because missing fields can make
-/// those predicates true under the runtime filter semantics.
+/// and `NOT` contribute no bits: a missing field makes the first true, and what
+/// `NOT` holds can need no field at all.
 fn collect_required_bloom(filter: &Filter) -> u64 {
     const SYSTEM_FIELDS: &[&str] = &[
         "id",
@@ -1229,6 +1223,7 @@ fn compile_into(
                     kind,
                     set: Arc::new(set),
                     hashed: hashed_type(values),
+                    has_null: values.iter().any(Value::is_null),
                 });
             } else {
                 // Build HashSet for exact membership + SplitBlockBloom for pre-filter.
@@ -1244,6 +1239,7 @@ fn compile_into(
                     kind,
                     set: Arc::new(set),
                     hashed: hashed_type(values),
+                    has_null: values.iter().any(Value::is_null),
                     bloom: Arc::new(bloom),
                 });
             }
