@@ -376,6 +376,78 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// Rows written since the last checkpoint, and then replaced or deleted by a
+/// transaction that is open during the next one. Their records in the log do
+/// not have that change yet, and the checkpoint took this for a difference and
+/// copied the whole table.
+#[test]
+fn an_open_transaction_on_new_rows_copies_no_table() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("slices.rdb");
+        let store = open(&path);
+        let mut workload = Workload {
+            store: Some(store.clone()),
+            rows: BTreeMap::new(),
+        };
+        workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+        workload.sql("CREATE INDEX scores_score ON scores (score)");
+        workload.insert(0..20_000);
+        store.checkpoint().expect("first checkpoint");
+        workload.add(0..100, 100);
+        workload.insert(20_000..20_050);
+        set_current_connection_id(921);
+        workload.sql("BEGIN");
+        workload.sql("UPDATE scores SET score = score + 7000 WHERE id >= 50 AND id < 60");
+        workload.sql("UPDATE scores SET score = score + 7000 WHERE id >= 20010 AND id < 20020");
+        workload.sql("DELETE FROM scores WHERE id >= 80 AND id < 85");
+        clear_current_connection_id();
+        take_republished_collections();
+        store.checkpoint().expect("checkpoint beside it");
+        assert_eq!(
+            take_republished_collections(),
+            Vec::<String>::new(),
+            "{end}"
+        );
+        check(&store, &workload.rows, &format!("before {end}"));
+        // Again with nothing new, and with other rows.
+        store.checkpoint().expect("second checkpoint beside it");
+        workload.add(200..210, 100);
+        store.checkpoint().expect("third checkpoint beside it");
+        assert_eq!(
+            take_republished_collections(),
+            Vec::<String>::new(),
+            "{end}"
+        );
+        set_current_connection_id(921);
+        workload.sql(end);
+        clear_current_connection_id();
+        if end == "COMMIT" {
+            for ids in [50..60, 20_010..20_020] {
+                for (_, score) in workload.rows.range_mut(ids) {
+                    *score += 7_000;
+                }
+            }
+            workload.rows.retain(|id, _| !(80..85).contains(id));
+        }
+        check(&store, &workload.rows, &format!("after {end}"));
+        store.checkpoint().expect("checkpoint after it");
+        assert_eq!(
+            take_republished_collections(),
+            Vec::<String>::new(),
+            "{end}"
+        );
+        check(&store, &workload.rows, &format!("{end}, then a checkpoint"));
+        store.graceful_shutdown(false).expect("shutdown");
+        workload.store = None;
+        drop(store);
+        assert_file_is_clean(&path);
+        let store = open(&path);
+        check(&store, &workload.rows, &format!("{end}, then a start"));
+        store.graceful_shutdown(false).expect("shutdown");
+    }
+}
+
 /// The references of all passes together reached their limit, and every writer
 /// waited for the last pass.
 #[test]
