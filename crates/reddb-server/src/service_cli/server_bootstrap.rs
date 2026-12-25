@@ -1434,6 +1434,7 @@ fn keep_owners_for_their_lease(
     if configured_ms > sup_cfg.lease_window_ms {
         return;
     }
+    cluster_cfg.repair_after_ms = Some(configured_ms);
     cluster_cfg.failover_unreachable_ms = failover_after_lease_ms(sup_cfg);
     if std::env::var("REDDB_CLUSTER_FAILOVER_MS").is_ok_and(|v| !v.trim().is_empty()) {
         tracing::warn!(
@@ -1638,6 +1639,8 @@ mod tests {
             keep_owners_for_their_lease(&mut cfg, &sup_cfg);
             assert_eq!(sup_cfg.lease_window_ms, lease_ms);
             assert_eq!(cfg.failover_unreachable_ms, failover_ms);
+            // Copies are repaired as soon as before.
+            assert_eq!(cfg.repair_after_ms, Some(600));
             assert!(sup_cfg.heartbeat_interval_ms * 2 <= sup_cfg.lease_safety_margin_ms);
         }
     }

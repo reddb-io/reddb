@@ -2,4 +2,6 @@
 "@reddb-io/cli": patch
 ---
 
-A cluster without `REDDB_CLUSTER_VOTERS` no longer moves the data of a healthy member because one heartbeat answer came late. The default time was shorter than the pause between two heartbeats; it now follows the lease, as with `REDDB_CLUSTER_VOTERS`. A lower `REDDB_CLUSTER_FAILOVER_MS` is raised, with a line in the server log (B-1105).
+A cluster without `REDDB_CLUSTER_VOTERS` could give the data of a healthy member to another one because one heartbeat answer came late, and writes that were already confirmed could then be missing. The default time for this was shorter than the pause between two heartbeats. It now follows the lease, as with `REDDB_CLUSTER_VOTERS`, and a lower `REDDB_CLUSTER_FAILOVER_MS` is raised with a line in the server log.
+
+After a member dies, its part of the data therefore takes no writes for about 15 seconds instead of 1 to 2. The lease in such a cluster is shorter than before to keep this time low: 10 seconds instead of 30 with the default profile (B-1105).
