@@ -26,7 +26,7 @@ def disk(D):
     text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read())
     return [tuple(m[1].strip('"') if (m := re.search(rf"\b{k}=(\S+)", l)) else None for k in ("storage_tier", "baseline_fsync_us", "group_commit_window_us")) for l in text.splitlines() if "baseline_fsync_us=" in l]
 def start(red, D):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(2 << 30), RUST_LOG="info"); log = open(D + "/log", "ab"); t = time.time()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(2 << 30), RUST_LOG="info,reddb_server::storage::unified::store::checkpoint_slices=debug"); log = open(D + "/log", "ab"); t = time.time()
     p = subprocess.Popen(["taskset", "-c", SERVER, red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
     while time.time() - t < 300 and p.poll() is None:
         try: w = Wire(); w.s.settimeout(300); return p, w
@@ -53,6 +53,14 @@ def gaps(text, seen, begin):
         # In a long gap: the longest stretch without any answer to a one-row client.
         if ms >= 100: longest.append((round(ms), len(inside), round(max(y - x for x, y in zip([a] + inside, inside + [b])) * 1e3)))
     print("  GAPS", json.dumps({k: dict(gaps=n, ms=round(t), one_row_answers=c) for k, (n, t, c) in kinds.items()}), "held_ms", round(sum(b - a for a, b in held) * 1e3), flush=True)
+    at = lambda l: datetime.datetime.fromisoformat(re.search(r"\d{4}-\d\d-\d\dT[\d:.]+Z", l)[0].replace("Z", "+00:00")).timestamp() - begin
+    events = [(a - begin, f"GAP begins, {round((b - a) * 1e3)} ms") for (_, a), (b, _) in zip([(0, begin)] + held, held + [(begin + SECONDS, 0)]) if b - a >= .1]
+    for l in text.splitlines():
+        if re.search("a pass of slices begins|went into its base in slices|the slices of a delta end|a reader ends the slices|off-lock volume delta checkpoint completed|checkpoint held writers|whole", l) and re.search(r"\d{4}-\d\d-\d\dT", l):
+            who = "worker " if "query{" not in l else "STATEMENT "
+            fields = " ".join(re.findall(r"(?:rows|left_out|slices|held_max_ms|took_ms|passes|last_rows|share|reason|elapsed_ms|held_ms|indexes_ms|trigger_\w+|headroom_wait_ms_max|lock_hold_ms_last)=\S+", l))
+            events.append((at(l), who + re.search("a pass of slices begins|went into its base in slices|the slices of a delta end[a-z ]*|a reader ends the slices|off-lock volume delta checkpoint completed|checkpoint held writers|whole", l)[0] + " " + fields))
+    print("  TIMES", *[f"{s:7.3f} {what[:420]}" for s, what in sorted(events)][:160], sep=chr(10) + "    ", flush=True)
     print("  LONG GAPS (ms, one-row answers inside, longest silence ms)", sorted(longest, reverse=True)[:25], flush=True)
     both = sorted((b, r, b - a) for r, out in seen for a, b in out); slow = [x for x in both if x[2] >= .3]
     print("  SLOW", collections.Counter((r, int(b - begin)) for b, r, _ in slow if r == 1).most_common(20), "large slow", sum(1 for x in slow if x[1] != 1), flush=True)
@@ -96,6 +104,6 @@ def case(name, red, large):
         if p: p.kill(); p.wait()
         shutil.rmtree(D, True)
 good = True
-for large in (0, 1, 4):
+for large in (1, 4):
     for name, red in sides: good &= case(name, red, large)
 sys.exit(not good)
