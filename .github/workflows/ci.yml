@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 2487eb5ca90ffa59f295e6fa4ae5e361a2a5fa0c
+          ref: 441d70e3e2251275b76f0ded998eb0372905767f
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,7 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test transactional_replication -E 'test(/audit_of_every_command/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/impl_tree|b92/)'
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
