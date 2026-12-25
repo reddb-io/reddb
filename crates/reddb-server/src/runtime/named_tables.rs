@@ -42,19 +42,21 @@ impl RedDBRuntime {
         let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) else {
             return false;
         };
-        matches!(
+        let holds_rows = matches!(
             contract.declared_model,
             CollectionModel::TABLE | CollectionModel::Document
-        ) && !super::record_search::is_universal_entity_source(name)
-            && !may_be_a_list_of_the_system(name)
-            && !self.inner.foreign_tables.is_foreign_table(name)
-            // A policy, also the one of a table with tenancy, can ask others.
-            && !self.is_rls_enabled(name)
-            && !(self.has_masked_tables()
+        );
+        let is_a_list = super::record_search::is_universal_entity_source(name)
+            || may_be_a_list_of_the_system(name)
+            || self.inner.foreign_tables.is_foreign_table(name);
+        // A policy, also the one of a table with tenancy, can ask others.
+        let has_rules = self.is_rls_enabled(name)
+            || self.has_masked_tables()
                 && contract
                     .declared_columns
                     .iter()
-                    .any(|column| column.masking.is_some()))
+                    .any(|column| column.masking.is_some());
+        holds_rows && !is_a_list && !has_rules
     }
 }
 
