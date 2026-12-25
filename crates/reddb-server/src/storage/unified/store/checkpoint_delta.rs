@@ -639,6 +639,47 @@ struct ListedForSlices {
     behind: Arc<RowsBehindSlices>,
 }
 
+/// The changed rows a checkpoint began with, and how long it took for them.
+#[derive(Clone, Copy, Debug)]
+struct CheckpointTime {
+    rows: usize,
+    took: std::time::Duration,
+}
+
+/// A checkpoint by volume between its request and its end.
+struct RunningCheckpoint {
+    since: std::time::Instant,
+    /// Changed rows when it was asked for. Zero if nobody counted them.
+    rows: usize,
+    /// How long it will take, going by the last one.
+    expected: Option<std::time::Duration>,
+    /// Rows that `INSERT`s have brought since.
+    new_rows: usize,
+}
+
+impl RunningCheckpoint {
+    /// When an `INSERT` of `rows` more rows may begin, if all writers have to
+    /// wait at `writers_wait` changed rows. `None`: now.
+    ///
+    /// Clients that load faster than a checkpoint writes filled the room in a
+    /// moment, and then each of them stood still until its end, up to three
+    /// seconds. They wait as long together in any case. This spreads it: the
+    /// room is given out as evenly as the checkpoint is expected to go on, so
+    /// each statement waits for its part only. Clients that are slower than
+    /// that don't wait at all.
+    fn begin_insert(&mut self, rows: usize, writers_wait: usize) -> Option<std::time::Instant> {
+        let room = writers_wait.saturating_sub(self.rows);
+        let expected = self.expected?;
+        if self.rows == 0 || room == 0 {
+            return None;
+        }
+        // The statement waits for the rows before its own.
+        let used = self.new_rows.min(room);
+        self.new_rows = self.new_rows.saturating_add(rows);
+        (used > 0).then(|| self.since + expected.mul_f64(used as f64 / room as f64))
+    }
+}
+
 /// Counted under a lock of its own: that reads thousands of changes, and the
 /// statements of other collections need the tracker meanwhile.
 struct RowsBehindSlices {
@@ -652,7 +693,9 @@ const COUNT_AGAIN_AFTER: u64 = 512;
 
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
-    in_flight: std::collections::HashSet<String>,
+    in_flight: HashMap<String, RunningCheckpoint>,
+    /// How long the last checkpoint by volume of a collection took.
+    last_checkpoint: HashMap<String, CheckpointTime>,
     /// Rows that running statements will add to a collection and that are not
     /// in its mutation journal yet.
     announced_rows: HashMap<String, usize>,
@@ -743,8 +786,8 @@ impl VolumeDeltaCoordinator {
     fn paced_collections(&self) -> Vec<String> {
         let state = self.state.lock();
         let sliced = state.slices.keys();
-        let others = sliced.filter(|name| !state.in_flight.contains(*name));
-        state.in_flight.iter().chain(others).cloned().collect()
+        let others = sliced.filter(|name| !state.in_flight.contains_key(*name));
+        state.in_flight.keys().chain(others).cloned().collect()
     }
 
     /// The slices take the rows changed before `since`. Writers count from
@@ -811,8 +854,45 @@ impl VolumeDeltaCoordinator {
     /// delta in slices.
     fn wait_for_slices(&self, collection: &str, max_wait: std::time::Duration) {
         self.wait_while(max_wait, |state| {
-            state.in_flight.contains(collection) && !state.slices.contains_key(collection)
+            state.in_flight.contains_key(collection) && !state.slices.contains_key(collection)
         });
+    }
+
+    /// Wait until an `INSERT` of `rows` rows may begin beside the checkpoint
+    /// of its collection: see [`RunningCheckpoint::begin_insert`].
+    fn pace_new_rows(
+        &self,
+        collection: &str,
+        rows: usize,
+        writers_wait: usize,
+        max_wait: std::time::Duration,
+    ) {
+        let mut state = self.state.lock();
+        // Beside slices the writers have a whole delta of room.
+        if state.slices.contains_key(collection) {
+            return;
+        }
+        let Some(running) = state.in_flight.get_mut(collection) else {
+            return;
+        };
+        let checkpoint = running.since;
+        let Some(begin) = running.begin_insert(rows, writers_wait) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let begin = begin.min(started + max_wait);
+        if begin <= started {
+            return;
+        }
+        state.telemetry.handoff_headroom_waits += 1;
+        while !state.slices.contains_key(collection)
+            && state
+                .in_flight
+                .get(collection)
+                .is_some_and(|running| running.since == checkpoint)
+            && !self.changed.wait_until(&mut state, begin).timed_out()
+        {}
+        state.telemetry.note_headroom_wait(started.elapsed());
     }
 
     /// Wait until the slices of `list` are written.
@@ -1035,24 +1115,39 @@ impl VolumeDeltaCoordinator {
     /// collection begins or ends.
     fn wait_for_announced_rows(&self, collection: &str, ended: u64, max_wait: std::time::Duration) {
         let mut state = self.state.lock();
-        let in_flight = state.in_flight.contains(collection);
+        let in_flight = state.in_flight.contains_key(collection);
         state.telemetry.handoff_headroom_waits += 1;
         let started = std::time::Instant::now();
         let deadline = started + max_wait;
         while state.announced_rows_ended == ended
-            && state.in_flight.contains(collection) == in_flight
+            && state.in_flight.contains_key(collection) == in_flight
             && !self.changed.wait_until(&mut state, deadline).timed_out()
         {}
         state.telemetry.note_headroom_wait(started.elapsed());
     }
 
     pub(super) fn try_claim(&self, collection: &str) -> bool {
+        self.try_claim_with(collection, 0)
+    }
+
+    /// Claims the next checkpoint of a collection with `rows` changed rows.
+    fn try_claim_with(&self, collection: &str, rows: usize) -> bool {
         let mut state = self.state.lock();
-        if state.in_flight.contains(collection) {
+        if state.in_flight.contains_key(collection) {
             state.telemetry.handoff_coalesced += 1;
             return false;
         }
-        state.in_flight.insert(collection.to_owned());
+        let expected = state.last_checkpoint.get(collection).map(|last| {
+            let share = rows as f64 / last.rows as f64;
+            last.took.mul_f64(share.min(2.0))
+        });
+        let running = RunningCheckpoint {
+            since: std::time::Instant::now(),
+            rows,
+            expected,
+            new_rows: 0,
+        };
+        state.in_flight.insert(collection.to_owned(), running);
         self.in_flight_count
             .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
         state.telemetry.handoff_enqueued += 1;
@@ -1063,7 +1158,7 @@ impl VolumeDeltaCoordinator {
         if !self.has_in_flight() {
             return false;
         }
-        self.state.lock().in_flight.contains(collection)
+        self.state.lock().in_flight.contains_key(collection)
     }
 
     pub(super) fn note_entry_bytes(&self, collection: &str, entry_bytes: Option<usize>) {
@@ -1340,7 +1435,14 @@ impl VolumeDeltaCoordinator {
 
     pub(super) fn release(&self, collection: &str, completed: bool) {
         let mut state = self.state.lock();
-        state.in_flight.remove(collection);
+        let ended = state.in_flight.remove(collection);
+        if let Some(ended) = ended.filter(|ended| completed && ended.rows > 0) {
+            let time = CheckpointTime {
+                rows: ended.rows,
+                took: ended.since.elapsed(),
+            };
+            state.last_checkpoint.insert(collection.to_owned(), time);
+        }
         self.in_flight_count
             .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
         if completed {
@@ -1353,7 +1455,7 @@ impl VolumeDeltaCoordinator {
     /// flight and pending rows approach `CHECKPOINT_MUTATIONS_MAX`.
     #[cfg(test)]
     pub(crate) fn wait_while_in_flight(&self, collection: &str, max_wait: std::time::Duration) {
-        self.wait_while(max_wait, |state| state.in_flight.contains(collection));
+        self.wait_while(max_wait, |state| state.in_flight.contains_key(collection));
     }
 
     fn wait_while(
@@ -1783,7 +1885,10 @@ impl VolumeCheckpointTrigger<'_> {
         if self.first_publication || self.started || self.handed_off {
             return Err(self);
         }
-        if !store.volume_deltas.try_claim(&self.collection) {
+        if !store
+            .volume_deltas
+            .try_claim_with(&self.collection, self.pending_rows)
+        {
             return Err(self);
         }
         // Nobody else publishes the collection by volume from here on.
@@ -2608,6 +2713,28 @@ impl UnifiedStore {
         })
     }
 
+    /// A checkpoint that begins with `rows` changed rows, after one that took
+    /// `took` for as many.
+    #[cfg(test)]
+    pub(crate) fn claim_checkpoint_like_the_last_for_test(
+        self: &Arc<Self>,
+        collection: &str,
+        rows: usize,
+        took: std::time::Duration,
+    ) -> Option<VolumeDeltaHandoff> {
+        let last = CheckpointTime { rows, took };
+        let mut state = self.volume_deltas.state.lock();
+        state.last_checkpoint.insert(collection.to_owned(), last);
+        drop(state);
+        self.volume_deltas
+            .try_claim_with(collection, rows)
+            .then(|| VolumeDeltaHandoff {
+                store: Arc::clone(self),
+                collection: collection.to_owned(),
+                completed: false,
+            })
+    }
+
     #[cfg(test)]
     pub(crate) fn record_sparse_delta_phases_for_test(
         &self,
@@ -2933,6 +3060,25 @@ impl UnifiedStore {
                 self.first_publications.lock().telemetry.watermark_drains += drained;
             }
         }
+    }
+
+    /// Wait before an `INSERT` of `rows` rows while a checkpoint writes its
+    /// collection, but only for the part of it that these rows stand for.
+    ///
+    /// Call it with no lock held. Statements of a few rows never wait here.
+    pub(crate) fn pace_new_rows(
+        &self,
+        collection: &str,
+        rows: usize,
+        max_wait: std::time::Duration,
+    ) {
+        if !self.volume_deltas.has_in_flight() {
+            return;
+        }
+        let collection = Self::canonical_collection(collection);
+        let writers_wait = self.delta_room(collection).writers_wait;
+        self.volume_deltas
+            .pace_new_rows(collection, rows, writers_wait, max_wait);
     }
 
     /// Wait while the changes of a collection that a checkpoint is writing
@@ -4642,6 +4788,69 @@ mod tests {
             store.checkpoint_mutations("counted", &manager) < 1_000,
             "no checkpoint once the reader had ended"
         );
+    }
+
+    #[test]
+    fn a_checkpoint_gives_out_its_room_evenly() {
+        use std::time::{Duration, Instant};
+        let running = |rows, expected| RunningCheckpoint {
+            since: Instant::now(),
+            rows,
+            expected,
+            new_rows: 0,
+        };
+        let begin = |checkpoint: &mut RunningCheckpoint, rows| {
+            checkpoint
+                .begin_insert(rows, 10_000)
+                .map(|at| (at - checkpoint.since).as_millis())
+        };
+        // 4,000 rows of room and one second.
+        let mut checkpoint = running(6_000, Some(Duration::from_secs(1)));
+        assert_eq!(begin(&mut checkpoint, 1_000), None);
+        assert_eq!(begin(&mut checkpoint, 1_000), Some(250));
+        assert_eq!(begin(&mut checkpoint, 500), Some(500));
+        assert_eq!(begin(&mut checkpoint, 1_000), Some(625));
+        assert_eq!(begin(&mut checkpoint, 20_000), Some(875));
+        // All of it is used: until the expected end, and never past it.
+        assert_eq!(begin(&mut checkpoint, 1), Some(1_000));
+        assert_eq!(begin(&mut checkpoint, usize::MAX), Some(1_000));
+        assert_eq!(begin(&mut checkpoint, 1), Some(1_000));
+        for mut unknown in [
+            running(6_000, None),
+            running(0, Some(Duration::from_secs(1))),
+            running(10_000, Some(Duration::from_secs(1))),
+        ] {
+            for _ in 0..3 {
+                assert_eq!(begin(&mut unknown, 1_000), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_is_expected_to_take_as_long_as_the_last_one() {
+        use std::time::Duration;
+        let tracker = VolumeDeltaCoordinator::default();
+        let expected = || tracker.state.lock().in_flight["t"].expected;
+        assert!(tracker.try_claim_with("t", 1_000));
+        assert_eq!(expected(), None);
+        std::thread::sleep(Duration::from_millis(20));
+        // One that did not get to its end says nothing.
+        tracker.release("t", false);
+        assert!(tracker.try_claim_with("t", 1_000));
+        assert_eq!(expected(), None);
+        std::thread::sleep(Duration::from_millis(20));
+        tracker.release("t", true);
+        let took = tracker.state.lock().last_checkpoint["t"].took;
+        assert!(took >= Duration::from_millis(20));
+        for (rows, times) in [(500, 0.5), (1_000, 1.0), (2_000, 2.0), (9_000, 2.0)] {
+            assert!(tracker.try_claim_with("t", rows));
+            assert_eq!(expected(), Some(took.mul_f64(times)), "{rows} rows");
+            tracker.release("t", false);
+        }
+        // Maintenance does not count its rows, and changes nothing.
+        assert!(tracker.try_claim("t"));
+        tracker.release("t", true);
+        assert_eq!(tracker.state.lock().last_checkpoint["t"].took, took);
     }
 
     #[test]

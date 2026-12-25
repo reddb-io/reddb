@@ -792,6 +792,7 @@ impl crate::RedDBRuntime {
             return Ok(());
         };
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        store.pace_new_rows(&collection, rows, left());
         loop {
             // Before the changed rows are counted: a checkpoint that ends after
             // that has made room, and is not one to go on without.
@@ -4873,6 +4874,57 @@ mod tests {
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 40_200)], false);
+    }
+
+    /// Clients that load beside a checkpoint filled the room in a moment, and
+    /// each then waited until its end. Now each waits for its part.
+    #[test]
+    fn an_insert_waits_for_its_part_of_a_checkpoint_only() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("spread.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        drop(table_with_changes(&rt, 200));
+        let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
+        let before = waits();
+        // 32,768 changed rows, and room for 30,720 more in 20 seconds.
+        let begun = Instant::now();
+        let claim = store
+            .claim_checkpoint_like_the_last_for_test("loaded", 32_768, Duration::from_secs(20))
+            .expect("claim");
+        insert_at_once(&rt, 50_001, 2_000).expect("first insert");
+        assert_eq!(waits(), before, "the first one does not wait");
+        insert_at_once(&rt, 52_001, 2_000).expect("second insert");
+        assert_eq!(waits(), before + 1);
+        // Its part: 2,000 of 30,720 rows, about 1.3 seconds.
+        let took = begun.elapsed();
+        assert!(took >= Duration::from_millis(1_300), "{took:?}");
+        assert!(took < Duration::from_secs(12), "{took:?}");
+        // The changes of a few rows never wait for that.
+        insert_at_once(&rt, 54_001, 8).expect("few rows");
+        for sql in [
+            "UPDATE loaded SET v = 7 WHERE id <= 100",
+            "DELETE FROM loaded WHERE id > 40000 AND id <= 40010",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        assert_eq!(waits(), before + 1);
+        // With all of the room given out an INSERT waits until the expected
+        // end, but not longer than the checkpoint really takes.
+        insert_at_once(&rt, 60_001, 28_000).expect("the rest of the room");
+        assert!(begun.elapsed() < Duration::from_secs(15));
+        std::thread::scope(|scope| {
+            let last = scope.spawn(|| insert_at_once(&rt, 90_001, 100));
+            wait_until("a second wait", || waits() >= before + 3);
+            assert!(!last.is_finished());
+            drop(claim);
+            last.join().expect("client").expect("last insert");
+        });
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        drop(store);
+        let total = 40_200 - 10 + 2_000 + 2_000 + 8 + 28_000 + 100;
+        verify_pacing_reopen(rt, &path, &[("loaded", total)], false);
     }
 
     /// The checkpoint it waits for does not end in time. The statement goes on,
