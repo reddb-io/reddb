@@ -121,6 +121,48 @@ impl Cell<'_> {
     }
 }
 
+fn add_names(page: &mut Page, names: &[u8]) -> BTreeResult<u16> {
+    let used = names.len() + 2;
+    if leaf_free_bytes(page) < used {
+        return Err(corrupt());
+    }
+    let at = leaf_cells_start(page) - used;
+    let prev = page.right_child() as u16;
+    let bytes = page.as_bytes_mut();
+    bytes[at..at + 2].copy_from_slice(&prev.to_le_bytes());
+    bytes[at + 2..at + used].copy_from_slice(names);
+    page.set_free_end(at as u16);
+    page.set_right_child((page.right_child() & 0xffff0000) | at as u32);
+    Ok(at as u16)
+}
+
+/// A stored value of the leaf `from` in the form it takes in `page`, which is
+/// built anew from the same entries. Names come along with their first value;
+/// `moved` remembers where they were and where they are.
+pub(super) fn carry<'a>(
+    page: &mut Page,
+    from: &Page,
+    stored: &'a [u8],
+    moved: &mut Vec<(u16, u16)>,
+) -> BTreeResult<Cell<'a>> {
+    if !shared(stored) {
+        return Ok(Cell::Inline(stored));
+    }
+    let [_, low, high, body @ ..] = stored else {
+        return Err(corrupt());
+    };
+    let old = u16::from_le_bytes([*low, *high]);
+    let at = match moved.iter().find(|(from, _)| *from == old) {
+        Some((_, at)) => *at,
+        None => {
+            let at = add_names(page, entry(from, usize::from(old))?.1)?;
+            moved.push((old, at));
+            at
+        }
+    };
+    Ok(Cell::Reference(at, body))
+}
+
 pub(super) fn pack<'a>(
     page: &mut Page,
     value: &'a [u8],
@@ -136,21 +178,11 @@ pub(super) fn pack<'a>(
     let at = if let Some(at) = found {
         at
     } else {
-        let used = names.len() + 2;
-        if leaf_free_bytes(page) < used {
-            return Err(corrupt());
-        }
-        let at = leaf_cells_start(page) - used;
-        let prev = page.right_child() as u16;
-        let bytes = page.as_bytes_mut();
-        bytes[at..at + 2].copy_from_slice(&prev.to_le_bytes());
-        bytes[at + 2..at + used].copy_from_slice(names);
-        page.set_free_end(at as u16);
-        page.set_right_child((page.right_child() & 0xffff0000) | at as u32);
+        let at = add_names(page, names)?;
         if let Some(cache) = cache {
-            cache.insert(names, at as u16);
+            cache.insert(names, at);
         }
-        at as u16
+        at
     };
     Ok(Cell::Reference(at, body))
 }
