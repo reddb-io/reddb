@@ -4756,6 +4756,7 @@ mod tests {
             let rt = pacing_runtime(&path);
             let store = rt.db().store();
             drop(table_with_changes(&rt, 200));
+            store.limit_delta_rows_for_test("loaded", 16_384);
             let (lost, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
             let first_loss = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|scope| {
@@ -4812,6 +4813,9 @@ mod tests {
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
         drop(table_with_changes(&rt, 200));
+        store.limit_delta_rows_for_test("loaded", 16_384);
+        let half = store.announced_rows_limit("loaded") / 2;
+        assert!((7_600..7_700).contains(&half), "{half}");
         let start = std::sync::Barrier::new(8);
         let started = std::time::Instant::now();
         std::thread::scope(|scope| {
@@ -4821,7 +4825,7 @@ mod tests {
                     for _ in 0..20 {
                         let _write = rt.begin_active_write("loaded", 10_000);
                         rt.checkpoint_before_statement().expect("room");
-                        assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
+                        assert_eq!(store.announced_rows_for_test("loaded"), half);
                     }
                 });
             }
@@ -4836,7 +4840,7 @@ mod tests {
         let inner = rt.begin_active_write("loaded", 10_000);
         rt.checkpoint_before_statement().expect("no wait");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
+        assert_eq!(store.announced_rows_for_test("loaded"), half);
         drop(inner);
         drop(outer);
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
@@ -4854,6 +4858,7 @@ mod tests {
         let store = rt.db().store();
         let claim = table_with_changes(&rt, 14_200);
         insert_pacing_rows(&rt, "loaded", 54_201, 100);
+        store.limit_delta_rows_for_test("loaded", 16_384);
         {
             let _write = rt.begin_active_write("loaded", 2_000);
             let started = std::time::Instant::now();
@@ -4977,6 +4982,7 @@ mod tests {
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
         let claim = table_with_changes(&rt, 14_200);
+        store.limit_delta_rows_for_test("loaded", 16_384);
         let waits = store.volume_delta_telemetry().handoff_headroom_waits;
         rt.execute_query("BEGIN").expect("begin");
         // More than there is room for.
