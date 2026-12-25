@@ -78,6 +78,12 @@ def read(number, begin):
         k += READERS
 
 
+def stolen():
+    """Milliseconds that the host took from core 0, and that this machine used it."""
+    f = [int(x) * 10 for x in open("/proc/stat").readlines()[1].split()[1:]]
+    return f[7], sum(f[:3]) + sum(f[5:7])
+
+
 def get(path):
     return urllib.request.urlopen(f"http://127.0.0.1:{HTTP}{path}", timeout=60).read().decode()
 
@@ -109,13 +115,14 @@ def main():
     begin, waits = time.time() + 2, mp.Queue()
     jobs = [mp.Process(target=write, args=(n, begin, waits)) for n in range(WRITERS)] + [mp.Process(target=read, args=(n, begin)) for n in range(READERS)]
     [j.start() for j in jobs]
-    samples = []
+    samples, before = [], stolen()
     for at in range(10, SECONDS + 1, 10):
         time.sleep(max(0, begin + at - time.time()))
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, names in os.walk(folder) for f in names)
         shed = [line.split()[-1] for line in get("/metrics").splitlines() if line.startswith("reddb_governor_background_shed ")]
         samples.append(dict(at=at, old=stored(w) - ROWS, mb=round(size / 1e6), busy=shed))
         print(NAME, json.dumps(samples[-1]), flush=True)
+    after = stolen()
     mine = [x for _ in range(WRITERS * THREADS) for x in waits.get()]
     [j.join() for j in jobs]
     done = len(mine)
@@ -131,7 +138,7 @@ def main():
     line = dict(name=NAME, rows=ROWS, rate=RATE, cores=CORES, reached=round(done / SECONDS), old_minute_2=mean(part(60, 120)), old_last_minute=mean(part(SECONDS - 60, SECONDS)),
                 old_most=max(s["old"] for s in samples), mb_minute_2=mean([s["mb"] for s in samples if 60 < s["at"] <= 120]), mb_end=samples[-1]["mb"],
                 busy_samples=sum(s["busy"] == ["1"] for s in samples), samples=len(samples),
-                median_ms=ms[done // 2], p99_ms=ms[done * 99 // 100], p999_ms=ms[done * 999 // 1000], longest_ms=ms[-1])
+                stolen_ms=after[0] - before[0], used_ms=after[1] - before[1], median_ms=ms[done // 2], p99_ms=ms[done * 99 // 100], p999_ms=ms[done * 999 // 1000], longest_ms=ms[-1])
     print("RESULT", json.dumps(line), flush=True)
     open("backlog.jsonl", "a").write(json.dumps(line) + "\n")
     p.send_signal(signal.SIGTERM)
