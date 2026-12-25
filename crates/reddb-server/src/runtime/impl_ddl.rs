@@ -378,6 +378,7 @@ impl RedDBRuntime {
         if let Some(column) = &query.tenant_by {
             self.ensure_tenant_index(&query.name, column);
         }
+        self.index_referenced_keys(&query.name);
 
         let ttl_suffix = query
             .default_ttl_ms
@@ -2328,6 +2329,16 @@ impl RedDBRuntime {
         let named = self.name_index_columns(query)?;
         let query = named.as_ref();
         self.check_index_rights(query)?;
+        self.create_admitted_index(raw_query, query, replaces)
+    }
+
+    /// The caller has checked the rights, and the columns have their names.
+    pub(super) fn create_admitted_index(
+        &self,
+        raw_query: &str,
+        query: &CreateIndexQuery,
+        replaces: bool,
+    ) -> RedDBResult<RuntimeQueryResult> {
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }

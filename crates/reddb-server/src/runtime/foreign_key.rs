@@ -414,6 +414,68 @@ impl RedDBRuntime {
 }
 
 impl RedDBRuntime {
+    /// Give each key that the new table `child` refers to an index, unless it
+    /// has one, as a `PRIMARY KEY` does. Without it every new child reads the
+    /// parents. The index isn't UNIQUE: the constraint of the parent already
+    /// refuses duplicates.
+    ///
+    /// The table is there already. So a parent that gets no index is no error,
+    /// and one can still be created by hand. In a transaction none is created.
+    pub(super) fn index_referenced_keys(&self, child: &str) {
+        if self.current_xid().is_some() {
+            return;
+        }
+        let Some(contract) = self.db().collection_contract_arc(child) else {
+            return;
+        };
+        for key in keys(&contract) {
+            let (Some(parent), Some(columns)) = (&key.ref_table, &key.ref_columns) else {
+                continue;
+            };
+            if self.index_of_key(parent, columns).is_some() {
+                continue;
+            }
+            let index = reddb_rql::ast::CreateIndexQuery {
+                concurrently: false,
+                name: format!("__key_idx_{parent}_{}", columns.join("_")),
+                table: parent.clone(),
+                columns: columns.clone(),
+                keyword_columns: Vec::new(),
+                method: reddb_rql::ast::IndexMethod::Hash,
+                unique: false,
+                if_not_exists: true,
+            };
+            if let Err(error) = self.create_admitted_index("", &index, false) {
+                tracing::warn!(
+                    table = %parent,
+                    foreign_key = %key.name,
+                    %error,
+                    "no index for a referenced key: each change reads the table"
+                );
+            }
+        }
+    }
+
+    /// An index that finds rows by the whole key `columns`.
+    fn index_of_key(
+        &self,
+        table: &str,
+        columns: &[String],
+    ) -> Option<super::index_store::RegisteredIndex> {
+        use super::index_store::IndexMethodKind;
+        let indexes = self.index_store_ref().list_indices(table);
+        indexes.into_iter().find(|index| {
+            let has_keys = match index.method {
+                IndexMethodKind::Hash => true,
+                IndexMethodKind::BTree => index.unique,
+                _ => false,
+            };
+            has_keys
+                && index.columns.len() == columns.len()
+                && columns.iter().all(|column| index.columns.contains(column))
+        })
+    }
+
     fn cascades_from(&self, parent: &str) -> bool {
         self.participates_in_foreign_key(parent)
             && self.db().contract_cache_map().values().any(|c| {

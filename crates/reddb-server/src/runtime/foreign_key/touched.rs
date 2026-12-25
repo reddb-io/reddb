@@ -10,7 +10,6 @@
 //! with a fresh view and under the publication fence.
 
 use super::super::execution_context::{current_connection_id, CurrentSnapshotGuard};
-use super::super::index_store::IndexMethodKind;
 use super::super::memory_admission::QueryBufferReservation;
 use super::*;
 use crate::storage::transaction::snapshot::SnapshotRetentionGuard;
@@ -504,17 +503,7 @@ impl RedDBRuntime {
         values: &[Value],
     ) -> RedDBResult<Option<HashCandidates>> {
         let indexes = self.index_store_ref();
-        let exact = indexes.list_indices(table).into_iter().find(|index| {
-            let has_keys = match index.method {
-                IndexMethodKind::Hash => true,
-                IndexMethodKind::BTree => index.unique,
-                _ => false,
-            };
-            has_keys
-                && index.columns.len() == columns.len()
-                && columns.iter().all(|column| index.columns.contains(column))
-        });
-        if let Some(index) = exact {
+        if let Some(index) = self.index_of_key(table, columns) {
             let fields: Vec<_> = columns
                 .iter()
                 .cloned()

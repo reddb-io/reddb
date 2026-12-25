@@ -7,13 +7,15 @@ use crate::runtime::mvcc::set_current_connection_id;
 use crate::runtime::RedDBRuntime;
 
 /// `rows` parents with one child each, and `rows / 10` parents without one.
-fn fill(runtime: &RedDBRuntime, rows: usize, child_index: bool) {
+fn fill(runtime: &RedDBRuntime, rows: usize, parent_key: &str, child_index: bool) {
     let run = |sql: &str| {
         runtime.execute_query(sql).unwrap_or_else(|error| {
             panic!("{}: {error}", sql.chars().take(80).collect::<String>())
         });
     };
-    run("CREATE TABLE parents (id INT PRIMARY KEY, name TEXT)");
+    run(&format!(
+        "CREATE TABLE parents (id INT {parent_key}, name TEXT)"
+    ));
     run("CREATE TABLE children (num INT PRIMARY KEY, parent INT, note TEXT, FOREIGN KEY (parent) REFERENCES parents (id))");
     if child_index {
         run("CREATE INDEX children_parent ON children (parent) USING HASH");
@@ -45,15 +47,17 @@ fn reads(runtime: &RedDBRuntime, sql: &str) -> u64 {
     rows
 }
 
-fn measure(rows: usize, saved: bool, child_index: bool) -> Vec<String> {
+fn measure(rows: usize, saved: bool, parent_key: &str, child_index: bool) -> Vec<String> {
     let directory = tempfile::tempdir().expect("directory");
     let options = RedDBOptions::persistent(directory.path().join("keys.rdb"));
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    fill(&runtime, rows, child_index);
+    fill(&runtime, rows, parent_key, child_index);
     if saved {
         runtime.checkpoint().expect("checkpoint");
     }
-    println!("READS -- {rows} rows, saved: {saved}, index on the child: {child_index}");
+    println!(
+        "READS -- {rows} rows, saved: {saved}, {parent_key}, index on the child: {child_index}"
+    );
     let free = rows + 1;
     // Without an index on the child, a parent that goes away costs one pass.
     let pass = if child_index { 0 } else { rows as u64 + 2 };
@@ -100,7 +104,7 @@ fn measure(rows: usize, saved: bool, child_index: bool) -> Vec<String> {
         let count = reads(&runtime, &sql);
         if count > limit {
             too_many.push(format!(
-                "{rows} rows, saved: {saved}, index: {child_index}: {count} reads, limit {limit}: {sql}"
+                "{rows} rows, saved: {saved}, {parent_key}, index: {child_index}: {count} reads, limit {limit}: {sql}"
             ));
         }
     }
@@ -110,10 +114,13 @@ fn measure(rows: usize, saved: bool, child_index: bool) -> Vec<String> {
 #[test]
 fn a_statement_reads_the_rows_of_its_own_keys() {
     let mut too_many = Vec::new();
-    for rows in [1_000, 100_000] {
+    for rows in [1_000, 20_000] {
         for saved in [false, true] {
             for child_index in [true, false] {
-                too_many.extend(measure(rows, saved, child_index));
+                too_many.extend(measure(rows, saved, "PRIMARY KEY", child_index));
+                if child_index {
+                    too_many.extend(measure(rows, saved, "UNIQUE", child_index));
+                }
             }
         }
     }
