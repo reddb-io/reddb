@@ -46,14 +46,8 @@ jobs:
           def edit(p, a, b):
               t = open(p).read(); assert t.count(a) == 1, p; open(p, "w").write(t.replace(a, b))
           r = "crates/reddb-server/src/"
-          edit(r + "storage/unified/store/mvcc_reclaim.rs", "EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-    )
-}
-",
-               "EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. } | EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
-    )
-}
-")
+          edit(r + "storage/unified/store/mvcc_reclaim.rs", "EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }",
+               "EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. } | EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)")
           edit(r + "runtime/impl_dml_support.rs", "&& runtime.update_keeps_old_version(collection)?", "")
           E
           cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 --no-fail-fast -E 'test(/the_cleanup_keeps_the_node|what_a_transaction_deleted_or_undid/)' >old.txt 2>&1 || true
