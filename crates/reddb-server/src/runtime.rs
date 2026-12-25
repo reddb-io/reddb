@@ -2205,6 +2205,8 @@ pub(crate) mod statement_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
+#[cfg(test)]
+mod entity_events_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
