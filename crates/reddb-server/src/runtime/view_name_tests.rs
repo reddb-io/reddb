@@ -538,3 +538,268 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
         }
     });
 }
+
+/// The rows stored for `name`, whatever its row policies are.
+fn stored(runtime: &RedDBRuntime, name: &str) -> usize {
+    runtime
+        .db()
+        .store()
+        .get_collection(name)
+        .map_or(0, |collection| collection.count())
+}
+
+/// What `ALTER TABLE` did in older versions to the contract of a view.
+fn alter_like_an_older_version(runtime: &RedDBRuntime, name: &str) {
+    let db = runtime.db();
+    let mut contract = db.collection_contract(name).expect("contract");
+    contract
+        .table_def
+        .get_or_insert_with(|| reddb_types::TableDef::new(name.to_string()));
+    contract.version += 1;
+    db.save_collection_contract(contract).expect("altered");
+}
+
+fn rows_of(runtime: &RedDBRuntime, name: &str) -> Vec<crate::storage::UnifiedEntity> {
+    let rows = runtime.db().store().query_all(|_| true);
+    rows.into_iter()
+        .filter(|(collection, _)| collection == name)
+        .map(|(_, row)| row)
+        .collect()
+}
+
+fn refuses_writes(runtime: &RedDBRuntime) {
+    for sql in [
+        "INSERT INTO m (id) VALUES (9)",
+        "UPDATE m SET note = 'x'",
+        "DELETE FROM m",
+    ] {
+        refused(runtime, sql, "takes no writes");
+    }
+}
+
+/// Like a bulk command of the binary protocol: these rows have no transaction,
+/// as the rows of a refresh.
+fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
+    use crate::application::ports::RuntimeEntityPort;
+
+    let inserted = runtime
+        .create_rows_batch_columnar_with_outputs(
+            name.to_string(),
+            Arc::new(vec!["id".to_string()]),
+            vec![
+                vec![reddb_types::Value::Integer(20)],
+                vec![reddb_types::Value::Integer(21)],
+            ],
+        )
+        .expect("bulk insert");
+    assert_eq!(inserted.len(), 2);
+    let rows = rows_of(runtime, name);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.xmin == 0 && row.xmax == 0));
+}
+
+/// Any `ALTER TABLE` on a materialized view used to stop every later refresh.
+#[test]
+fn a_materialized_view_is_refreshed_after_alter_table() {
+    with_large_stack(|| {
+        for operation in [
+            "ENABLE ROW LEVEL SECURITY",
+            "ADD COLUMN extra INTEGER",
+            "ADD COLUMN extra INTEGER DEFAULT 7",
+            "SET DESCRIPTION 'notes'",
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
+            {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
+                ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
+                ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
+                ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+                ok(&runtime, "CREATE POLICY second ON m USING (id = 2)");
+                ok(&runtime, &format!("ALTER TABLE m {operation}"));
+                ok(&runtime, "INSERT INTO t (id, note) VALUES (2, 'b')");
+                ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+                assert_eq!(stored(&runtime, "m"), 2, "{operation}");
+                refuses_writes(&runtime);
+                runtime.checkpoint().expect("checkpoint");
+            }
+
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+            refuses_writes(&runtime);
+            ok(&runtime, "INSERT INTO t (id, note) VALUES (3, 'c')");
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            assert_eq!(stored(&runtime, "m"), 3, "{operation}");
+            // The policy is still there after both refreshes.
+            let visible = if operation.starts_with("ENABLE") {
+                1
+            } else {
+                3
+            };
+            assert_eq!(count(&runtime, "m"), visible, "{operation}");
+            refuses_writes(&runtime);
+            ok(
+                &runtime,
+                "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT * FROM t WHERE id = 3",
+            );
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            assert_eq!(stored(&runtime, "m"), 1, "{operation}");
+            ok(&runtime, "DROP MATERIALIZED VIEW m");
+            refused(&runtime, "SELECT * FROM m", "not found");
+        }
+    });
+}
+
+#[test]
+fn a_view_altered_by_an_older_version_is_refreshed_again() {
+    with_large_stack(|| {
+        for (refreshed, write_first) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let directory = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
+            {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
+                ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
+                ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
+                if refreshed {
+                    ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+                }
+                alter_like_an_older_version(&runtime, "m");
+                refused(
+                    &runtime,
+                    "REFRESH MATERIALIZED VIEW m",
+                    "that existed first",
+                );
+                runtime.checkpoint().expect("checkpoint");
+            }
+
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+            // A large view must not make the start slower, so its rows are
+            // read by the first statement that needs to know, and only once.
+            let is_unread = || runtime.inner.altered_views.lock().contains("m");
+            assert!(is_unread());
+            if write_first {
+                refused(&runtime, "INSERT INTO m (id) VALUES (9)", "takes no writes");
+                assert!(!is_unread());
+            }
+            ok(&runtime, "INSERT INTO t (id, note) VALUES (2, 'b')");
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            assert!(!is_unread());
+            assert_eq!(count(&runtime, "m"), 2);
+            refuses_writes(&runtime);
+            drop(runtime);
+
+            let runtime = RedDBRuntime::with_options(options).expect("open again");
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            ok(&runtime, "DROP MATERIALIZED VIEW m");
+            refused(&runtime, "SELECT * FROM m", "not found");
+        }
+    });
+}
+
+/// The contract of such a table is the same as the one of an altered view.
+#[test]
+fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
+    with_large_stack(|| {
+        for case in [
+            "table before the view",
+            "table without its first rows",
+            "table after DROP TABLE",
+            "view with rows of its own",
+            "table before the view, bulk insert",
+            "table after DROP TABLE, bulk insert",
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
+            let sql = "CREATE MATERIALIZED VIEW m AS SELECT * FROM source";
+            let bulk = case.ends_with("bulk insert");
+            // Times of creation are kept in seconds.
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(2_100));
+            let rows = {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                ok(&runtime, "INSERT INTO source (id) VALUES (1)");
+                if case.starts_with("table before") || case.starts_with("table without") {
+                    ok(&runtime, "INSERT INTO m (id) VALUES (10), (11)");
+                    if bulk {
+                        wait();
+                    }
+                    persist_descriptor(
+                        runtime.db().store().as_ref(),
+                        &MaterializedViewDescriptor {
+                            name: "m".into(),
+                            source_sql: sql.into(),
+                            source_collections: vec!["source".into()],
+                            refresh_every_ms: None,
+                            retention_duration_ms: None,
+                            owner: None,
+                        },
+                    )
+                    .expect("definition");
+                    if case.starts_with("table without") {
+                        ok(&runtime, "DELETE FROM m");
+                        ok(&runtime, "INSERT INTO m (id) VALUES (12)");
+                    }
+                    if bulk {
+                        let old = rows_of(&runtime, "m");
+                        let old = old.iter().map(|row| row.id).collect::<Vec<_>>();
+                        let store = runtime.db().store();
+                        store.delete_batch("m", &old).expect("remove old rows");
+                        bulk_insert(&runtime, "m");
+                    }
+                } else {
+                    ok(&runtime, sql);
+                    ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+                    if case.starts_with("table after") {
+                        ok(&runtime, "DROP TABLE m");
+                    }
+                    // Older versions took a write to a view.
+                    let view = runtime.inner.views.write().remove("m");
+                    assert!(view.is_some());
+                    if bulk {
+                        wait();
+                        bulk_insert(&runtime, "m");
+                    } else {
+                        ok(&runtime, "INSERT INTO m (id) VALUES (10)");
+                    }
+                }
+                alter_like_an_older_version(&runtime, "m");
+                runtime.checkpoint().expect("checkpoint");
+                count(&runtime, "m")
+            };
+            assert!(rows > 0, "{case}");
+
+            for _ in 0..2 {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                refused(
+                    &runtime,
+                    "REFRESH MATERIALIZED VIEW m",
+                    "that existed first",
+                );
+                assert_eq!(count(&runtime, "m"), rows, "{case}");
+            }
+            let runtime = RedDBRuntime::with_options(options).expect("open again");
+            ok(&runtime, "DROP MATERIALIZED VIEW m");
+            assert_eq!(count(&runtime, "m"), rows, "{case}");
+            // The way out that the error names.
+            ok(&runtime, "DROP TABLE m");
+            ok(&runtime, sql);
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+            assert_eq!(count(&runtime, "m"), 1, "{case}");
+        }
+    });
+}
+
+/// The first refresh after `DROP TABLE` worked, and each later one was refused.
+#[test]
+fn a_materialized_view_is_refreshed_after_drop_table() {
+    let runtime = with_table_t();
+    ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
+    ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+    ok(&runtime, "DROP TABLE m");
+    ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+    ok(&runtime, "DELETE FROM t WHERE id = 3");
+    ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+    assert_eq!(count(&runtime, "m"), 2);
+}

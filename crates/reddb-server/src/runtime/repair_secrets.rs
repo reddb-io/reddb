@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use reddb_file::{self as layout, EmbeddedRdbArtifact, EmbeddedRdbWriterLock};
@@ -28,6 +28,7 @@ use crate::storage::unified::store::RowPublication;
 use crate::storage::{EntityData, EntityId, UnifiedEntity};
 
 const BATCH_ROWS: usize = 256;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -367,8 +368,51 @@ fn copy_if_present(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Read `input` to its end or to the first marked value, plain or as hex.
+/// `packed` looks into the compressed data that starts at the given position.
+fn holds_marker(
+    mut input: impl Read,
+    mut packed: impl FnMut(u64) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let plain = PLAINTEXT_SENTINEL.as_bytes();
+    let hex = reddb_types::encoding::hex::encode(plain);
+    let has = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|bytes| bytes == part);
+    let mut buffer = vec![0; 1024 * 1024];
+    let (mut kept, mut start) = (0, 0);
+    loop {
+        let read = input.read(&mut buffer[kept..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let filled = kept + read;
+        if has(&buffer[..filled], plain) || has(&buffer[..filled], hex.as_bytes()) {
+            return Ok(true);
+        }
+        for (at, bytes) in buffer[..filled].windows(ZSTD_MAGIC.len()).enumerate() {
+            // The kept bytes were searched before, except for their end.
+            if bytes == ZSTD_MAGIC && at + ZSTD_MAGIC.len() > kept && packed(start + at as u64)? {
+                return Ok(true);
+            }
+        }
+        let keep = filled.min(hex.len() - 1);
+        buffer.copy_within(filled - keep..filled, 0);
+        start += (filled - keep) as u64;
+        kept = keep;
+    }
+}
+
+/// Also finds a marked value in compressed data, which a text search misses.
+fn file_holds_marker(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    holds_marker(File::open(path)?, |at| {
+        file.seek(SeekFrom::Start(at))?;
+        let packed = zstd::stream::read::Decoder::new(&mut file)?.single_frame();
+        // Other bytes can look like the start of compressed data.
+        Ok(holds_marker(packed, |_| Ok(false)).unwrap_or(false))
+    })
+}
+
 fn files_with_marker(folder: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    let marker = PLAINTEXT_SENTINEL.as_bytes();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
@@ -376,24 +420,8 @@ fn files_with_marker(folder: &Path, found: &mut Vec<PathBuf>) -> std::io::Result
             files_with_marker(&path, found)?;
             continue;
         }
-        let mut file = File::open(&path)?;
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut kept = 0;
-        loop {
-            let read = file.read(&mut buffer[kept..])?;
-            if read == 0 {
-                break;
-            }
-            let filled = kept + read;
-            if buffer[..filled]
-                .windows(marker.len())
-                .any(|bytes| bytes == marker)
-            {
-                found.push(path);
-                break;
-            }
-            kept = filled.min(marker.len() - 1);
-            buffer.copy_within(filled - kept..filled, 0);
+        if file_holds_marker(&path)? {
+            found.push(path);
         }
     }
     Ok(())
@@ -543,4 +571,45 @@ pub fn repair_plaintext_secrets(
     crate::storage::compact::sync_parent_directory(destination)?;
     files_with_marker(destination, &mut report.files)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marked_values_are_found_in_every_form() {
+        let row = b"{\"id\":1,\"pw\":\"@@plain@@old\"}".repeat(20);
+        let hex = reddb_types::encoding::hex::encode(&row);
+        let pack = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).expect("compress");
+        let harmless = pack(&b"nothing to see here".repeat(20));
+        let block = 1024 * 1024;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marked = |name: &str, before: usize, bytes: &[u8]| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(folder.join("inner")).expect("folder");
+            let mut file = vec![b'.'; before];
+            file.extend_from_slice(bytes);
+            file.extend_from_slice(b"the end");
+            std::fs::write(folder.join("inner").join("file"), file).expect("file");
+            let mut found = Vec::new();
+            files_with_marker(&folder, &mut found).expect("search");
+            found.len()
+        };
+        for (name, bytes) in [
+            ("plain", row.clone()),
+            ("hex", hex.clone().into_bytes()),
+            ("packed", pack(&row)),
+            ("packed-hex", pack(hex.as_bytes())),
+            // Not the start of compressed data, but it looks like it.
+            ("after-false-start", [&ZSTD_MAGIC[..], &pack(&row)].concat()),
+        ] {
+            for before in [0, 5, block - 2, block + 7, 2 * block - 9] {
+                assert_eq!(marked(name, before, &bytes), 1, "{name} at {before}");
+            }
+        }
+        for (name, bytes) in [("clean", harmless), ("false-start", ZSTD_MAGIC.to_vec())] {
+            assert_eq!(marked(name, block - 2, &bytes), 0, "{name}");
+        }
+    }
 }

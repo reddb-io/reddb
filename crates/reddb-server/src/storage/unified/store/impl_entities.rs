@@ -1359,6 +1359,7 @@ impl UnifiedStore {
         // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
 
@@ -1605,6 +1606,7 @@ impl UnifiedStore {
             super::secret_guard::ensure_protected(collection, entity)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
@@ -1663,6 +1665,7 @@ impl UnifiedStore {
         }
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
@@ -2223,6 +2226,17 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
+    }
+
+    /// Reads the collection once for the versions of all rows that `wanted`
+    /// accepts.
+    pub(crate) fn try_for_each_version_of_rows(
+        &self,
+        collection: &str,
+        wanted: impl Fn(EntityId) -> bool,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let Some(manager) = self.get_collection(collection) else {
@@ -2242,7 +2256,7 @@ impl UnifiedStore {
             let row = entity.logical_id();
             let live_elsewhere =
                 entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
-            if row != logical_id {
+            if !wanted(row) {
                 if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX {
                     walked.push((row, entity.id));
                 }
@@ -2250,7 +2264,7 @@ impl UnifiedStore {
             }
             // The walk just paid for this; spare the next reader.
             if live_elsewhere {
-                manager.remember_live_row_version(logical_id, entity.id);
+                manager.remember_live_row_version(row, entity.id);
             }
             visit(entity)
         });
@@ -2365,6 +2379,28 @@ impl UnifiedStore {
             }
         }
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
+    }
+
+    /// [`Self::try_live_table_row_head`] for a caller that already knows a
+    /// physical version of the row, usually from an index or a scan. `None`
+    /// when that version was replaced since; it needs no hint otherwise.
+    pub(crate) fn try_live_table_row_at(
+        &self,
+        collection: &str,
+        physical_id: EntityId,
+        logical_id: EntityId,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        if !self.vcs_never_used() {
+            return Ok(None);
+        }
+        Ok(self
+            .try_get(collection, physical_id, usize::MAX)?
+            .filter(|entity| {
+                matches!(entity.kind, EntityKind::TableRow { .. })
+                    && entity.logical_id() == logical_id
+                    && entity.xmax == 0
+                    && entity.branch_version().is_none()
+            }))
     }
 
     pub(crate) fn try_get_table_row_by_logical_id(
@@ -2762,17 +2798,22 @@ impl UnifiedStore {
         if let Some(capture) = capture {
             let _ = capture.finish();
         }
-        let removed = removed?;
-        // Otherwise the next checkpoint writes the whole collection again.
+        self.confirm_removals_logged_elsewhere(collection, &removed?);
+        Ok(())
+    }
+
+    /// `removed` left memory while a caller captured the log records, and that
+    /// caller has written them. Otherwise the next checkpoint writes the whole
+    /// collection again.
+    pub(crate) fn confirm_removals_logged_elsewhere(&self, collection: &str, removed: &[EntityId]) {
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()
             && self.config.embedded_wal_path.is_none()
         {
             if let Some(manager) = self.get_collection(collection) {
-                manager.confirm_logged_removals(&removed);
+                manager.confirm_logged_removals(removed);
             }
         }
-        Ok(())
     }
 
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a

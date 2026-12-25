@@ -176,6 +176,10 @@ pub(in crate::runtime) fn evaluate_runtime_filter_with_exists(
     table_alias: Option<&str>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> crate::RedDBResult<bool> {
+    let record = with_absent_fields(db, record, table_name, table_alias, |visit| {
+        visit_filter_fields(filter, visit)
+    });
+    let record = record.as_ref();
     let host = RuntimeFilterHost {
         db,
         record,
@@ -202,9 +206,16 @@ pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
     regex_cache: &RegexCache,
 ) -> crate::RedDBResult<bool> {
     use reddb_engine::query::runtime::filter::FilterHost;
+    let record = with_absent_fields(
+        Some(db),
+        record,
+        Some(table_name),
+        Some(table_alias),
+        |visit| visit_expr_fields(predicate, visit),
+    );
     let host = RuntimeFilterHost {
         db: Some(db),
-        record,
+        record: record.as_ref(),
         table_name: Some(table_name),
         table_alias: Some(table_alias),
         regex_cache: Some(regex_cache),

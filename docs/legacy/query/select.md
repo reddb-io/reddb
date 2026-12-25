@@ -57,6 +57,26 @@ FROM wallets
 SELECT * FROM users WHERE age > $1 AND active = $2
 ```
 
+### Filtering on a calculated integer
+
+Keep both operands as integers when comparing large identifiers. These
+two values differ by one, but converting them to `FLOAT` can lose that
+difference.
+
+```sql
+CREATE TABLE n (id INT, big BIGINT);
+INSERT INTO n (id, big) VALUES (1, 9007199254740992), (2, 9007199254740993);
+SELECT id AS v FROM n WHERE big + 1 = 9007199254740994;
+```
+
+Only row 2 matches. With integer operands, `+`, `-`, `*` and `%` keep the
+calculation exact in the filter, including for `BIGINT` and `UNSIGNED`.
+The same condition in `UPDATE` or `DELETE` selects the same row.
+
+If you bind large values over HTTP, use the
+[exact integer representation](../api/http.md#exact-numeric-body-representation)
+so the client preserves the digits before the server evaluates the filter.
+
 ### Universal SELECT Without FROM
 
 ```sql
@@ -339,6 +359,6 @@ security receive NULL for physical storage counters.
 > [!NOTE]
 > Row results include the public RedDB ID envelope fields `rid`, `collection`,
 > `kind`, `tenant`, `created_at`, and `updated_at`. For ordinary table rows,
-> `kind` is `row`.
+> `kind` is `row`. On a view, [ask for `rid` by name](views.md#the-rid-of-a-row).
 
 See [SQL quotation rules and migration](sql-quoting.md) for double-quoted identifiers, single-quoted text, and unchanged JSON quoting.

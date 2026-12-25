@@ -23,7 +23,10 @@ create the queue. Omit the trailing `;` in HTTP requests.
 
 ## 2. Create a queue and a consumer group
 
-Jobs that reach the attempt limit go to the dead-letter queue, `failed_tasks`.
+The first delivery counts as 1. With `MAX_ATTEMPTS 3` a worker can try the
+job twice more. If `NACK` succeeds on delivery 3, RedDB moves the job
+to `failed_tasks`. Without `WITH DLQ`, it drops the job. An ACK on the last
+delivery still completes the job normally.
 
 ```sql
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3;
@@ -47,9 +50,9 @@ QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1;
 ```
 
 ```text
- payload | consumer | delivery_id
----------+----------+-------------------
- job-1   | worker1  | <opaque-delivery>
+ payload | consumer | delivery_count | delivery_id
+---------+----------+----------------+-------------------
+ job-1   | worker1  | 1              | <opaque-delivery>
 ```
 
 Acknowledge the message with
@@ -58,8 +61,10 @@ or it will be redelivered. Treat `delivery_id` as opaque and return it unchanged
 
 ## 5. Run an application worker
 
-The worker waits for a job, runs your handler, then acknowledges success or requests a retry
-on failure. Install `@reddb-io/client` with npm and save this example as `worker.mjs`.
+The handler below prints `job-2` and the worker acknowledges it. If the
+handler throws while it holds the lease, the worker sends a NACK. Here
+`retryDelay` sets a five-second wait when another delivery remains. Install
+`@reddb-io/client` with npm and save this example as `worker.mjs`.
 Run `node worker.mjs` to process the remaining job. You should see `Processing job-2`.
 
 ```javascript
@@ -96,7 +101,7 @@ worker its own connection and a distinct consumer name, such as `worker_2` for a
 Handlers must be idempotent because delivery is at
 least once.
 
-A complete example with retries is in
+For a job that fails on each of five deliveries, see
 [Use a RedDB Server from JavaScript](/guides/javascript-server.md#process-jobs).
 
 ## Where to go next

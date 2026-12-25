@@ -437,6 +437,12 @@ pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     out
 }
 
+/// Rows an `INSERT` has in its text. Those of a `SELECT` are not known before
+/// it has run.
+fn rows_written_out(insert: &reddb_rql::ast::InsertQuery) -> usize {
+    insert.values.len().max(insert.value_exprs.len())
+}
+
 impl RedDBRuntime {
     /// Execute a query under a typed scope override without embedding
     /// the tenant / user / role values into the SQL string. Use this
@@ -1545,8 +1551,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || self.execute_update(query, update)),
             QueryExpr::Update(ref update) => {
@@ -1561,6 +1569,9 @@ impl RedDBRuntime {
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query, delete)
                 }),
+            _ if self.removal_in_transaction(&expr).is_some() => Err(self
+                .removal_in_transaction(&expr)
+                .expect("invariant: the guard found the refusal")),
             // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
@@ -1619,9 +1630,13 @@ impl RedDBRuntime {
             ))),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query, cmd),
-            QueryExpr::CreateTree(ref tree) => self.execute_create_tree(query, tree),
-            QueryExpr::DropTree(ref tree) => self.execute_drop_tree(query, tree),
-            QueryExpr::TreeCommand(ref cmd) => self.execute_tree_command(query, cmd),
+            QueryExpr::CreateTree(ref tree) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_create_tree(query, tree)),
+            QueryExpr::DropTree(ref tree) => {
+                self.with_deferred_store_wal_if_transaction(|| self.execute_drop_tree(query, tree))
+            }
+            QueryExpr::TreeCommand(ref cmd) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
             // SET CONFIG key = value
             QueryExpr::SetConfig { ref key, ref value } => {
                 if key.starts_with("red.secret.") {
@@ -2388,7 +2403,9 @@ impl RedDBRuntime {
             QueryExpr::CreateSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                if store.get_config(&key).is_some() {
+                // `DROP SCHEMA` leaves an empty value.
+                let stored = store.try_get_config(&key)?;
+                if stored.is_some_and(|value| value != Value::Null) {
                     if q.if_not_exists {
                         return Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
@@ -2396,7 +2413,7 @@ impl RedDBRuntime {
                             "create_schema",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "schema {} already exists",
                         q.name
                     )));
@@ -2411,9 +2428,10 @@ impl RedDBRuntime {
             QueryExpr::DropSchema(ref q) => {
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
-                let existed = store.get_config(&key).is_some();
+                let stored = store.try_get_config(&key)?;
+                let existed = stored.is_some_and(|value| value != Value::Null);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "schema {} does not exist",
                         q.name
                     )));
@@ -2443,7 +2461,7 @@ impl RedDBRuntime {
                             "create_sequence",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "sequence {} already exists",
                         q.name
                     )));
@@ -2473,7 +2491,7 @@ impl RedDBRuntime {
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "sequence {} does not exist",
                         q.name
                     )));
@@ -2520,10 +2538,7 @@ impl RedDBRuntime {
                             "create_view",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
-                        "view {} already exists",
-                        q.name
-                    )));
+                    return Err(RedDBError::Query(format!("view {} already exists", q.name)));
                 }
                 if !q.materialized && !views.contains_key(&q.name) {
                     self.refuse_taken_view_name(&q.name)?;
@@ -2631,7 +2646,7 @@ impl RedDBRuntime {
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "view {} does not exist",
                         q.name
                     )));
@@ -2650,14 +2665,14 @@ impl RedDBRuntime {
                 let view = match view {
                     Some(v) => v,
                     None => {
-                        return Err(RedDBError::Internal(format!(
+                        return Err(RedDBError::NotFound(format!(
                             "view {} does not exist",
                             q.name
                         )))
                     }
                 };
                 if !view.materialized {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "view {} is not materialized — REFRESH requires \
                          CREATE MATERIALIZED VIEW",
                         q.name
@@ -2676,6 +2691,9 @@ impl RedDBRuntime {
                         .record_refresh_failure(&q.name, msg.clone(), 0, now_ms);
                     return Err(RedDBError::Query(msg));
                 }
+                // `DROP TABLE` removes it, and without its contract the rows
+                // of this refresh would stop the next one.
+                self.restore_backing_of_a_view(&q.name, &view)?;
                 // Execute the underlying query fresh.
                 match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
@@ -2825,7 +2843,7 @@ impl RedDBRuntime {
                 }
                 let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "policy {} on {} does not exist",
                         q.name, q.table
                     )));
@@ -2867,7 +2885,7 @@ impl RedDBRuntime {
                             "create_server",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "server {} already exists",
                         q.name
                     )));
@@ -2878,7 +2896,7 @@ impl RedDBRuntime {
                 }
                 registry
                     .create_server(&q.name, &q.wrapper, opts)
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::from)?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("server {} created (wrapper {})", q.name, q.wrapper),
@@ -2888,7 +2906,7 @@ impl RedDBRuntime {
             QueryExpr::DropServer(ref q) => {
                 let existed = self.inner.foreign_tables.drop_server(&q.name);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "server {} does not exist",
                         q.name
                     )));
@@ -2914,7 +2932,7 @@ impl RedDBRuntime {
                             "create_foreign_table",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "foreign table {} already exists",
                         q.name
                     )));
@@ -2939,7 +2957,7 @@ impl RedDBRuntime {
                         columns,
                         options: opts,
                     })
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::from)?;
                 self.invalidate_plan_cache();
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
@@ -2950,7 +2968,7 @@ impl RedDBRuntime {
             QueryExpr::DropForeignTable(ref q) => {
                 let existed = self.inner.foreign_tables.drop_foreign_table(&q.name);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "foreign table {} does not exist",
                         q.name
                     )));
@@ -3006,6 +3024,8 @@ impl RedDBRuntime {
                         };
                         let mut vacuum_stats =
                             crate::storage::unified::store::MvccVacuumStats::default();
+                        // Segments that a running query reads keep their deleted rows.
+                        let mut segments_left = 0;
                         for t in &targets {
                             let cutoff_xid = self.mvcc_vacuum_cutoff_xid_for(t)?;
                             let stats = if *full && store.pager().is_some() {
@@ -3018,14 +3038,17 @@ impl RedDBRuntime {
                                     "VACUUM MVCC history failed for {t}: {e}"
                                 ))
                             })?;
-                            if stats.reclaimed_versions > 0 {
-                                // Compact tombstones in place (preserving
-                                // checkpoint_dirty for the paged VACUUM FULL
-                                // pass below) so runtime index rebuild and
-                                // planner stats scan only live contiguous rows.
-                                if let Some(mgr) = store.get_collection(t) {
-                                    mgr.compact_resident_tombstones(false);
+                            // Compact tombstones in place (preserving
+                            // checkpoint_dirty for the paged VACUUM FULL
+                            // pass below) so runtime index rebuild and
+                            // planner stats scan only live contiguous rows.
+                            // An earlier VACUUM can have left some behind.
+                            if let Some(mgr) = store.get_collection(t) {
+                                if stats.reclaimed_versions > 0 || mgr.has_deleted_rows() {
+                                    segments_left += mgr.compact_resident_tombstones(false);
                                 }
+                            }
+                            if stats.reclaimed_versions > 0 {
                                 self.rebuild_runtime_indexes_for_table(t)?;
                             }
                             vacuum_stats.add(&stats);
@@ -3047,12 +3070,15 @@ impl RedDBRuntime {
                         // compact RER3 snapshot via `checkpoint()`; in-memory
                         // stores succeed cleanly after reclaiming MVCC versions.
                         let (persisted, reclaimed_pages) = if *full {
+                            // The passes below visit every segment again.
+                            segments_left = 0;
                             if store.pager().is_some() {
                                 match store.vacuum_full_compact(target.as_deref()) {
                                     Ok(pages) => {
                                         for t in &targets {
                                             if let Some(mgr) = store.get_collection(t) {
-                                                mgr.compact_resident_tombstones(true);
+                                                segments_left +=
+                                                    mgr.compact_resident_tombstones(true);
                                             }
                                         }
                                         (true, pages)
@@ -3066,7 +3092,7 @@ impl RedDBRuntime {
                             } else if self.inner.db.snapshot().path().is_some() {
                                 for t in &targets {
                                     if let Some(mgr) = store.get_collection(t) {
-                                        mgr.compact_resident_tombstones(true);
+                                        segments_left += mgr.compact_resident_tombstones(true);
                                     }
                                 }
                                 if !self.inner.db.snapshot().compact_embedded_snapshot()? {
@@ -3076,7 +3102,7 @@ impl RedDBRuntime {
                             } else {
                                 for t in &targets {
                                     if let Some(mgr) = store.get_collection(t) {
-                                        mgr.compact_resident_tombstones(true);
+                                        segments_left += mgr.compact_resident_tombstones(true);
                                     }
                                 }
                                 (false, 0)
@@ -3097,10 +3123,21 @@ impl RedDBRuntime {
                         } else {
                             String::new()
                         };
+                        let left_suffix = if segments_left > 0 {
+                            tracing::warn!(
+                                segments = segments_left,
+                                "VACUUM kept deleted rows because running queries read their segments: run it again after them"
+                            );
+                            format!(
+                                "; {segments_left} segment(s) keep deleted rows because running queries read them, run VACUUM again after them"
+                            )
+                        } else {
+                            String::new()
+                        };
                         (
                             "vacuum",
                             format!(
-                                "VACUUM{} processed {} table(s): scanned_versions={}, retained_versions={}, reclaimed_versions={}, retained_history_versions={}, reclaimed_history_versions={}, retained_tombstones={}, reclaimed_tombstones={}{}",
+                                "VACUUM{} processed {} table(s): scanned_versions={}, retained_versions={}, reclaimed_versions={}, retained_history_versions={}, reclaimed_history_versions={}, retained_tombstones={}, reclaimed_tombstones={}{}{}",
                                 if *full { " FULL" } else { "" },
                                 targets.len(),
                                 vacuum_stats.scanned_versions,
@@ -3110,7 +3147,8 @@ impl RedDBRuntime {
                                 vacuum_stats.reclaimed_history_versions,
                                 vacuum_stats.retained_tombstones,
                                 vacuum_stats.reclaimed_tombstones,
-                                disk_suffix
+                                disk_suffix,
+                                left_suffix
                             ),
                         )
                     }
@@ -3402,7 +3440,11 @@ impl RedDBRuntime {
     /// `tq.table` matches a registered view name with the view's stored
     /// body. Recurses through joins so `SELECT ... FROM t JOIN myview ...`
     /// resolves correctly. Pure operation — no side effects.
+    ///
+    /// Every statement passes here before its rights are checked, so this is
+    /// also where a write gets the declared names of its keyword columns.
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
+        let expr = self.resolve_keyword_columns(expr);
         let views = self.inner.views.read();
         // Fast path: no views registered → return original expression.
         if views.is_empty() {
@@ -3459,6 +3501,19 @@ impl RedDBRuntime {
             return None;
         }
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
+    }
+
+    /// The SELECT of the view `name`, also of a materialized one, with the
+    /// views it reads replaced.
+    pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
+        let views = self.inner.views.read();
+        let Some(view) = views.get(name) else {
+            return Ok(None);
+        };
+        nesting::check_views(&view.query, &views).map_err(RedDBError::Query)?;
+        Ok(Some(
+            self.rewrite_view_refs_inner(&views, (*view.query).clone()),
+        ))
     }
 
     fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
@@ -3624,7 +3679,7 @@ impl RedDBRuntime {
 
     /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
     /// correlated subqueries, virtual columns or `red.*` tables.
-    fn runs_as_statement(&self, query: &QueryExpr) -> bool {
+    pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
         };
@@ -3935,6 +3990,8 @@ impl RedDBRuntime {
                 Ok(QueryExpr::Table(table))
             }
             QueryExpr::Join(mut join) => {
+                self.refuse_outer_names_in_joined_selects(&join)?;
+                super::where_subquery::name_join_sides(&mut join);
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
                 self.resolve_join_subqueries(&mut join, frame)?;
@@ -4436,10 +4493,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || {
-                    self.execute_insert(query_str, insert)
-                }),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query_str, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)
@@ -5144,6 +5201,14 @@ fn starts_with_dml_keyword(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("DELETE")
 }
 
+/// An estimate of a plan, or NULL when it was left out for the caller.
+fn estimate_value(estimate: f64) -> Value {
+    if estimate.is_nan() {
+        return Value::Null;
+    }
+    Value::Float(estimate)
+}
+
 fn walk_plan_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     depth: usize,
@@ -5159,11 +5224,11 @@ fn walk_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(Arc::from("depth"), Value::Integer(depth as i64));
     if vector_details {
@@ -5200,11 +5265,11 @@ fn walk_analyze_plan_node(
     );
     rec.set_arc(
         Arc::from("estimated_rows"),
-        Value::Float(node.estimated_rows),
+        estimate_value(node.estimated_rows),
     );
     rec.set_arc(
         Arc::from("estimated_cost"),
-        Value::Float(node.operator_cost),
+        estimate_value(node.operator_cost),
     );
     rec.set_arc(
         Arc::from("actual_rows"),

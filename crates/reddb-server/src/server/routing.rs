@@ -958,9 +958,12 @@ impl RedDBServer {
         let mut platform_admin_required = false;
         let mut bearer_required = false;
         let mut beyond_a_tenant = false;
-        let mut graph_work = None;
+        let mut checked_command = None;
+        let mut runtime_checks_role = false;
         if let Some(matched) = Self::discovered_route(method, path) {
-            graph_work = route_catalog::changes_graph_work(matched.spec).then_some(matched.spec);
+            checked_command =
+                route_catalog::needs_right_on_command(matched.spec).then_some(matched.spec);
+            runtime_checks_role = OPEN_TO_READERS.contains(&matched.spec.id);
             if matches!(
                 matched.spec.auth,
                 route_catalog::RouteAuth::Public | route_catalog::RouteAuth::OptionalUser
@@ -971,11 +974,7 @@ impl RedDBServer {
             }
             beyond_a_tenant =
                 method != "GET" && route_catalog::reaches_beyond_a_tenant(matched.spec.id);
-            // Repair, retention, backups and the like work on the files of the
-            // server, with the rows of every tenant.
-            if beyond_a_tenant
-                && (matched.spec.id.starts_with("physical.")
-                    || matched.spec.id == "ops.backup.trigger")
+            if beyond_a_tenant && route_catalog::needs_a_login(matched.spec.id)
                 || matches!(
                     matched.spec.auth,
                     route_catalog::RouteAuth::OpsCapability(_)
@@ -1107,6 +1106,7 @@ impl RedDBServer {
                     || is_promql_read_post
                     || path == "/mcp"
                     || path.starts_with("/rest/v1/")
+                    || runtime_checks_role
                 {
                     caller.role.can_read()
                 } else if is_write {
@@ -1123,7 +1123,7 @@ impl RedDBServer {
                             "this reaches beyond one tenant; only a user without a tenant can do it",
                         ))
                     } else if let Some(command) =
-                        graph_work.filter(|command| !self.may_run_command(&caller, command))
+                        checked_command.filter(|command| !self.may_run_command(&caller, command))
                     {
                         Err(json_error(
                             403,
@@ -1184,6 +1184,23 @@ impl RedDBServer {
         )
     }
 }
+
+/// POST requests that a user with the role `read` may send, as over gRPC. A
+/// search only reads. For a statement the engine checks the role and the rights
+/// of the caller, whichever way it came in. A password change asks for the old
+/// password, and for more than this role when it is about another user.
+const OPEN_TO_READERS: &[&str] = &[
+    "query.execute",
+    "query.explain",
+    "query.search",
+    "query.context",
+    "query.text_search",
+    "query.multimodal_search",
+    "query.hybrid_search",
+    "streams.query.output",
+    "streams.query.cancel",
+    "auth.change_password",
+];
 
 enum BearerCallerOutcome {
     Valid(crate::server::handlers_auth::AuthCaller),
@@ -5603,12 +5620,18 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn auth_server(require_auth: bool) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        let auth = std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+        server_with_auth(crate::auth::AuthConfig {
             enabled: true,
             require_auth,
             ..crate::auth::AuthConfig::default()
-        }));
+        })
+    }
+
+    fn server_with_auth(
+        config: crate::auth::AuthConfig,
+    ) -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>) {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let auth = std::sync::Arc::new(crate::auth::AuthStore::new(config));
         let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&auth));
         (server, auth)
     }
@@ -5821,10 +5844,41 @@ mod tests {
     }
 
     #[test]
-    fn auth_tenants_auth_disabled_returns_full_set() {
-        // require_auth = false, no bearer → handler treats it as
-        // platform-admin visibility.
+    fn users_tenants_and_policies_need_a_login_where_it_is_optional() {
         let (server, auth) = auth_server(false);
+        auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
+            .unwrap();
+        for path in [
+            "/auth/users",
+            "/v1/auth/users",
+            "/auth/tenants",
+            "/auth/tenants/acme/users",
+            "/auth/policies",
+        ] {
+            let response = server.route(request(path));
+            let text = String::from_utf8_lossy(&response.body).into_owned();
+            assert_eq!(response.status, 401, "{path}: {text}");
+            assert!(!text.contains("alice"), "{path}: {text}");
+        }
+        let token = issue_token(&auth, None, "root", crate::auth::Role::Admin);
+        let users = server.route(request_with_bearer(
+            "GET",
+            "/auth/users",
+            Vec::new(),
+            &token,
+        ));
+        assert_eq!(users.status, 200);
+        assert!(String::from_utf8_lossy(&users.body).contains("alice"));
+    }
+
+    #[test]
+    fn auth_tenants_auth_disabled_returns_full_set() {
+        // Authentication is off → platform-admin visibility.
+        let (server, auth) = server_with_auth(crate::auth::AuthConfig {
+            enabled: false,
+            require_auth: false,
+            ..crate::auth::AuthConfig::default()
+        });
         auth.create_user_in_tenant(Some("acme"), "alice", "pw", crate::auth::Role::Read)
             .unwrap();
         let response = server.route(request("/auth/tenants"));
@@ -7724,6 +7778,147 @@ mod tests {
         assert_eq!(root_keys, 1, "root must still own exactly its own key");
     }
 
+    /// The role `read` runs queries over HTTP, as it does over gRPC, and still
+    /// changes nothing.
+    #[test]
+    fn b258_a_reader_can_query_over_http_and_changes_nothing() {
+        use crate::auth::enforcement_mode::PolicyEnforcementMode;
+        use crate::auth::{policies::Policy, store::PrincipalRef, Role, UserId};
+
+        for policies in [false, true] {
+            let (server, store, admin_key, _writer_key) = server_with_users();
+            store.create_user("eve", "pw", Role::Read).expect("reader");
+            let reader_key = store
+                .create_api_key("eve", "reader-key", Role::Read)
+                .expect("reader key")
+                .key;
+            let send = |key: &str, path: &str, body: crate::json::Value| {
+                let body = crate::json::to_string(&body).expect("body");
+                let response = server.route(authed_request("POST", path, &body, Some(key)));
+                let text = String::from_utf8_lossy(&response.body).into_owned();
+                (response.status, text)
+            };
+            let query = |key: &str, sql: &str| send(key, "/query", crate::json!({ "query": sql }));
+            for sql in [
+                "CREATE TABLE notes (id INTEGER, note TEXT)",
+                "INSERT INTO notes (id, note) VALUES (700001, 'plain')",
+                "CREATE TABLE hidden (id INTEGER, note TEXT)",
+                "CREATE KV keys",
+                "CREATE QUEUE jobs",
+            ] {
+                let (status, text) = query(&admin_key, sql);
+                assert_eq!(status, 200, "{sql}: {text}");
+            }
+            if policies {
+                store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+                let policy = r#"{"id":"eve","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:notes"]}]}"#;
+                store
+                    .put_policy(Policy::from_json_str(policy).expect("policy"))
+                    .expect("store the policy");
+                let all = r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#;
+                store
+                    .put_policy(Policy::from_json_str(all).expect("policy"))
+                    .expect("store the policy");
+                for (user, policy) in [("eve", "eve"), ("root", "all")] {
+                    store
+                        .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
+                        .expect("attach the policy");
+                }
+            }
+
+            let read = "SELECT id FROM notes";
+            for path in ["/query", "/v1/query"] {
+                let (status, text) = send(&reader_key, path, crate::json!({ "query": read }));
+                assert_eq!(status, 200, "{path}: {text}");
+                assert!(text.contains("700001"), "{path}: {text}");
+            }
+            let (status, text) = send(
+                &reader_key,
+                "/query/explain",
+                crate::json!({ "query": read }),
+            );
+            assert_eq!(status, 200, "explain: {text}");
+            if policies {
+                let (status, text) = query(&reader_key, "SELECT id FROM hidden");
+                assert_eq!(status, 403, "{text}");
+            }
+
+            for sql in [
+                "INSERT INTO notes (id, note) VALUES (2, 'x')",
+                "UPDATE notes SET note = 'x'",
+                "DELETE FROM notes",
+                "TRUNCATE TABLE notes",
+                "DROP TABLE notes",
+                "ALTER TABLE notes ADD COLUMN more TEXT",
+                "CREATE TABLE mine (id INTEGER)",
+                "CREATE INDEX i ON notes (id)",
+                "KV PUT keys.a = 'x'",
+                "QUEUE PUSH jobs 'x'",
+                "SET CONFIG app.mode = 'x'",
+                "CREATE USER mallory WITH PASSWORD 'pw' ROLE admin",
+                "GRANT ALL ON TABLE notes TO eve",
+            ] {
+                let (status, text) = query(&reader_key, sql);
+                assert!(status >= 400, "{sql}: {status} {text}");
+            }
+            // Requests that change data without a statement stay closed.
+            let row = crate::json!({ "fields": crate::json!({ "id": 3, "note": "x" }) });
+            let (status, _) = send(&reader_key, "/collections/notes/rows", row);
+            assert_eq!(status, 401);
+            let (_, text) = query(&admin_key, "SELECT id, note FROM notes");
+            assert!(text.contains("700001") && text.contains("plain"), "{text}");
+            let (_, count) = query(&admin_key, "SELECT COUNT(*) AS n FROM notes WHERE id < 9");
+            assert!(count.contains("\"n\":0"), "{count}");
+        }
+    }
+
+    #[test]
+    fn b285_every_user_changes_their_own_password_over_http() {
+        use crate::auth::Role;
+
+        let (server, store, admin_key, writer_key) = server_with_users();
+        store.create_user("eve", "old", Role::Read).expect("reader");
+        store
+            .create_user("ann", "platform", Role::Read)
+            .expect("same name without a tenant");
+        store
+            .create_user_in_tenant(Some("acme"), "ann", "old", Role::Read)
+            .expect("user of a tenant");
+        let change = |bearer: &str, body: crate::json::Value| {
+            let body = crate::json::to_string(&body).expect("body");
+            let path = "/auth/change-password";
+            server
+                .route(authed_request("POST", path, &body, Some(bearer)))
+                .status
+        };
+        let login = |tenant: Option<&str>, name: &str, password: &str| {
+            store.authenticate_in_tenant(tenant, name, password)
+        };
+        let own = |name: &str, old: &str| crate::json!({ "username": name, "old_password": old, "new_password": "new" });
+
+        let eve = login(None, "eve", "old").expect("login").token;
+        assert_eq!(change(&eve, own("eve", "wrong")), 400);
+        assert_eq!(change(&eve, own("bob", "pw")), 403);
+        assert_eq!(change(&eve, own("eve", "old")), 200);
+        assert!(login(None, "eve", "new").is_ok() && login(None, "eve", "old").is_err());
+
+        // A name means a user of the caller's own tenant.
+        let ann = login(Some("acme"), "ann", "old").expect("login").token;
+        let mut elsewhere = own("ann", "platform");
+        if let crate::json::Value::Object(fields) = &mut elsewhere {
+            fields.insert("tenant_id".into(), crate::json::Value::Null);
+        }
+        assert_eq!(change(&ann, elsewhere), 400);
+        assert_eq!(change(&ann, own("ann", "old")), 200);
+        assert!(login(Some("acme"), "ann", "new").is_ok());
+        assert!(login(None, "ann", "platform").is_ok());
+
+        // As before, others need a policy or the role `admin`.
+        assert_eq!(change(&writer_key, own("ann", "platform")), 403);
+        assert_eq!(change(&admin_key, own("ann", "platform")), 200);
+        assert!(login(None, "ann", "new").is_ok());
+    }
+
     #[test]
     fn a_new_user_gets_no_result_cached_for_a_deleted_one_with_its_name() {
         use crate::auth::{policies::Policy, store::PrincipalRef, Role, UserId};
@@ -8032,13 +8227,11 @@ pub(crate) fn principal_for(headers: &BTreeMap<String, String>) -> String {
         if let Some(token) = auth.strip_prefix("Bearer ") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
-                let digest = crate::crypto::sha256(trimmed.as_bytes());
-                let bearer = crate::utils::to_hex_prefix(&digest, 8);
-                return format!("bearer:{bearer}");
+                return crate::runtime::quota_bucket::token_caller(trimmed);
             }
         }
     }
-    "anon".to_string()
+    crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string()
 }
 
 /// Issue #761 / S2 — build the structured 429 refusal handed back when

@@ -18,8 +18,8 @@
 //!   evaluated on exactly the rows the full scan evaluates them on, with the
 //!   same results and the same errors;
 //! - the expressions are pure: columns, literals, bound parameters,
-//!   operators, CAST, CASE and the deterministic built-ins in
-//!   [`PURE_SCALAR_FUNCTIONS`]. A writer racing the optimistic read repeats
+//!   operators, CAST, CASE, the deterministic built-ins in
+//!   [`PURE_SCALAR_FUNCTIONS`] and the [`SESSION_VALUES`]. A writer racing the optimistic read repeats
 //!   it, so anything with an effect, a cost or a subquery keeps the old path;
 //! - some plain conjunct names a column an index of the table covers.
 
@@ -71,6 +71,75 @@ const PURE_SCALAR_FUNCTIONS: &[&str] = &[
     "UPPER",
 ];
 
+/// Functions without arguments that name the caller. A statement has one caller,
+/// so they give every row the same value. The index never sees that value: each
+/// candidate is tested with the function itself, like a row of a full scan.
+const SESSION_VALUES: &[&str] = &[
+    "CURRENT_ROLE",
+    "CURRENT_TENANT",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "USER",
+];
+
+fn is_session_value(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::FunctionCall { name, args, .. }
+            if args.is_empty()
+                && SESSION_VALUES
+                    .iter()
+                    .any(|value| name.eq_ignore_ascii_case(value))
+    )
+}
+
+/// Whether `filter` compares stored values with a [`SESSION_VALUES`] function
+/// and does nothing else but plain tests, like most row policies.
+fn is_session_test(filter: &Filter) -> bool {
+    fn operand(expr: &Expr) -> bool {
+        matches!(expr, Expr::Column { .. } | Expr::Literal { .. }) || is_session_value(expr)
+    }
+    fn only_plain_and_session(filter: &Filter) -> bool {
+        match filter {
+            Filter::And(left, right) | Filter::Or(left, right) => {
+                only_plain_and_session(left) && only_plain_and_session(right)
+            }
+            Filter::Not(inner) => only_plain_and_session(inner),
+            Filter::CompareExpr { lhs, rhs, .. } => operand(lhs) && operand(rhs),
+            Filter::Compare { .. }
+            | Filter::In { .. }
+            | Filter::Between { .. }
+            | Filter::IsNull(_)
+            | Filter::IsNotNull(_) => true,
+            _ => false,
+        }
+    }
+    super::table::runtime_filter_contains_compare_expr(filter) && only_plain_and_session(filter)
+}
+
+/// The plain conjuncts of `filter`, when nothing but [`is_session_test`]
+/// follows them. An index can name the candidates of these conjuncts; the
+/// caller tests each one with all of `filter`.
+pub(crate) fn before_session_tests(filter: &Filter) -> Option<Filter> {
+    let conjuncts = conjuncts(filter);
+    let plain = conjuncts
+        .iter()
+        .take_while(|conjunct| !super::table::runtime_filter_contains_compare_expr(conjunct))
+        .count();
+    let (plain, tests) = conjuncts.split_at(plain);
+    if tests.is_empty() || !tests.iter().all(|test| is_session_test(test)) {
+        return None;
+    }
+    all_of(plain)
+}
+
+fn all_of(conjuncts: &[&Filter]) -> Option<Filter> {
+    conjuncts
+        .iter()
+        .map(|conjunct| (*conjunct).clone())
+        .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))
+}
+
 /// Whether evaluating `expr` twice for the same row is unobservable.
 pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
     match expr {
@@ -93,6 +162,7 @@ pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
                 .all(|(condition, value)| pure_scalar_expr(condition) && pure_scalar_expr(value))
                 && else_.as_deref().is_none_or(pure_scalar_expr)
         }
+        expr if is_session_value(expr) => true,
         Expr::FunctionCall { name, args, .. } => {
             (name == crate::runtime::rule_columns::FUNCTION
                 || name == crate::runtime::rule_columns::ADMITS
@@ -153,6 +223,7 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
                 }
                 expressions = true;
             }
+            _ if is_session_test(conjunct) => expressions = true,
             // An expression under OR or NOT, or a plain test after an
             // expression, would change which rows evaluate the expression.
             _ if expressions || super::table::runtime_filter_contains_compare_expr(conjunct) => {
@@ -171,10 +242,7 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
     {
         return None;
     }
-    plain
-        .into_iter()
-        .cloned()
-        .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))
+    all_of(&plain)
 }
 
 /// Candidate rows for `lookup`, from the lookups the sorted-index and hash
@@ -714,6 +782,18 @@ mod tests {
             admitted.contains("\"a\"") && admitted.contains("\"c\""),
             "{admitted}"
         );
+        for session in [
+            "a = 'x' AND b = CURRENT_TENANT()",
+            "a = 'x' AND CURRENT_USER() = b AND UPPER(b) = 'Y'",
+            "a = 'x' AND (b = SESSION_USER() OR c = 1)",
+            "a = 'x' AND NOT (b = CURRENT_ROLE())",
+        ] {
+            let admitted = lookup(session).expect(session);
+            assert!(
+                !admitted.contains("CURRENT") && !admitted.contains("SESSION"),
+                "{admitted}"
+            );
+        }
         for rejected in [
             "UPPER(b) = 'Y' AND a = 'x'",
             "a = 'x' AND (UPPER(b) = 'Y' OR c = 1)",
@@ -721,6 +801,8 @@ mod tests {
             "a = 'x' AND UPPER(b) = 'Y' AND c > 1",
             "c > 1 AND UPPER(b) = 'Y'",
             "a = 'x' AND EMBED(b) IS NOT NULL",
+            "a = 'x' AND (b = CURRENT_USER() OR UPPER(b) = 'Y')",
+            "b = CURRENT_TENANT() AND a = 'x'",
             "a = 'x' AND PG_TRY_ADVISORY_LOCK(c) = true",
         ] {
             assert_eq!(lookup(rejected), None, "{rejected}");

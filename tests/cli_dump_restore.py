@@ -59,6 +59,35 @@ class DumpRestore(unittest.TestCase):
         self.assertEqual([r for r in restored if r.get("collection") == "roundtrip"],
                          [r for r in records if r.get("collection") == "roundtrip"])
 
+    def test_named_values_survive_single_and_bulk_export(self):
+        source = self.root / "source.rdb"
+        target = self.root / "restored.rdb"
+        self.cli("query", "--path", source,
+                 "CREATE TABLE batches (id INTEGER, label TEXT, detail TEXT)")
+        self.cli("query", "--path", source,
+                 "INSERT INTO batches (id, label, detail) VALUES (1, 'single', 'one')")
+        self.cli("query", "--path", source,
+                 "INSERT INTO batches (id, label, detail) VALUES "
+                 "(3, 'same', NULL), (2, 'same', 'two'), (4, 'four', '')")
+
+        # Compare each stage to the input, so identical omissions cannot cancel.
+        expected = [
+            {"id": 1, "label": "single", "detail": "one"},
+            {"id": 2, "label": "same", "detail": "two"},
+            {"id": 3, "label": "same", "detail": None},
+            {"id": 4, "label": "four", "detail": ""},
+        ]
+
+        def check_rows(records):
+            rows = [r["fields"] for r in records if r.get("collection") == "batches"]
+            self.assertCountEqual(rows, expected)
+
+        dump, exported = self.dump(source, "source.jsonl")
+        check_rows(exported)
+        self.cli("restore", "--path", target, "-i", dump)
+        _, reopened = self.dump(target, "restored.jsonl")
+        check_rows(reopened)
+
     def test_partial_restore_fails_in_text_and_json_modes(self):
         source = self.root / "invalid.jsonl"
         source.write_text('{"collection":"accepted","fields":{"id":1}}\nnot JSON\n', encoding="utf-8")
@@ -78,6 +107,47 @@ class DumpRestore(unittest.TestCase):
                           success=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsupported collection identifier", result.stderr)
+
+    def test_incomplete_legacy_bulk_export_preserves_the_destination(self):
+        dump = self.root / "legacy.jsonl"
+        rows = [{"id": 1}, {}, {"id": 2}, {}]
+        dump.write_text("".join(json.dumps({"collection": "saved", "fields": row}) + "\n"
+                                for row in rows), encoding="utf-8")
+        for mode, flags in [("text", []), ("json", ["--json"])]:
+            for existing in (False, True):
+                with self.subTest(mode=mode, existing=existing):
+                    dest = self.root / f"{mode}-{existing}.rdb"
+                    if existing:
+                        self.cli("query", "--path", dest, "INSERT INTO saved (id) VALUES (99)")
+                    result = self.cli("restore", "--path", dest, "-i", dump, *flags, success=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    error = result.stderr
+                    if flags:
+                        envelope = json.loads(error.splitlines()[-1])
+                        self.assertFalse(envelope["ok"])
+                        error = envelope["error"]
+                    self.assertIn("2 row(s) without fields, first at line 2", error)
+                    if existing:
+                        _, records = self.dump(dest, f"{mode}-after.jsonl")
+                        self.assertEqual([r["fields"] for r in records
+                                          if r.get("collection") == "saved"], [{"id": 99}])
+                    else:
+                        self.assertFalse(dest.exists())
+
+        # A current export has definitions. There, an empty row must not keep
+        # the others from coming back.
+        source = self.root / "current.rdb"
+        self.cli("query", "--path", source, "INSERT INTO saved (id) VALUES (99)")
+        dump, records = self.dump(source, "current.jsonl")
+        with dump.open("a", encoding="utf-8") as out:
+            out.write(json.dumps({"collection": "saved", "fields": {}}) + "\n")
+        dest = self.root / "current-restored.rdb"
+        result = self.cli("restore", "--path", dest, "-i", dump, success=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"line {len(records) + 1}: invalid fields", result.stderr)
+        _, records = self.dump(dest, "current-after.jsonl")
+        self.assertEqual([r["fields"] for r in records
+                          if r.get("collection") == "saved"], [{"id": 99}])
 
     def test_restore_exact_number_envelopes(self):
         fields = {"signed": {"$int": "9223372036854775807"},

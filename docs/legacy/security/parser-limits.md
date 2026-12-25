@@ -14,6 +14,8 @@ errors instead of process panics or OOM.
 | `max_input_bytes`      | 1 MiB   | `ParserLimits::max_input_bytes` |
 | `max_identifier_chars` | 256     | `ParserLimits::max_identifier_chars` |
 | `max_tokens`           | 8192    | `ParserLimits::max_tokens`  |
+| `max_values_cells`     | 65536   | not configurable            |
+| `max_extra_in_tokens`  | 32768   | not configurable            |
 | `max_chained_joins`    | 256     | not configurable            |
 
 Source: `crates/reddb-rql/src/limits.rs`.
@@ -38,7 +40,12 @@ Source: `crates/reddb-rql/src/limits.rs`.
 - **`max_tokens = 8192`**. Flat adversarial inputs can stay under
   byte, identifier, and recursion-depth limits while still forcing
   long token streams and large expression/projection trees. Capping
-  consumed tokens keeps parser work bounded for those cases.
+  consumed tokens keeps parser work bounded for those cases. The
+  parser counts each row of `VALUES` and each item of an `IN` list
+  on its own, so long lists don't use up this limit.
+- **`max_values_cells = 65536`** and **`max_extra_in_tokens = 32768`**
+  bound those lists over the whole statement. An `IN` list of
+  numbers can have about 16,000 values.
 
 - **`max_chained_joins = 256`**. Each join makes every step that
   walks a query one call deeper. The limit counts the joins that
