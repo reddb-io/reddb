@@ -1171,8 +1171,9 @@ impl RedDBRuntime {
     }
 
     pub fn refresh_due_materialized_views(&self) {
-        // A replica gets the rows of each refresh from its primary.
-        if self.is_replica() {
+        // A replica gets the rows of each refresh from its primary. A server
+        // that takes no writes now refreshes the views later.
+        if self.write_gate().is_read_only() {
             return;
         }
         let due = {
