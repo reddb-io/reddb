@@ -544,6 +544,7 @@ fn writers_of_a_row_that_is_being_written_wait() {
                 rows.map(|sql| ok(runtime, 9, sql)),
             )
         };
+        println!("{}, {sql}, begin: {begin}", table.name);
         let (_directory, runtime) = prepared(table);
         start(&runtime);
         ok(&runtime, 1, table.sql);
