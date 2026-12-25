@@ -193,6 +193,28 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static PAGER_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `operation`, whose first read of a page on this thread gets no answer
+/// from the disk. Also returns whether there was such a read.
+#[cfg(test)]
+pub(crate) fn with_one_failed_pager_read<T>(operation: impl FnOnce() -> T) -> (T, bool) {
+    PAGER_READ_FAILS.set(true);
+    let result = operation();
+    (result, !PAGER_READ_FAILS.take())
+}
+
+#[cfg(test)]
+fn take_pager_read_fault() -> std::io::Result<()> {
+    if PAGER_READ_FAILS.take() {
+        return Err(std::io::Error::other("injected failed read"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn measure_pager_read_bytes<T>(operation: impl FnOnce() -> T) -> (T, u64) {
     PAGER_READ_BYTES.with(|bytes| {
         assert!(bytes.get().is_none(), "pager read measurement cannot nest");
@@ -261,6 +283,8 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(())
     }
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        take_pager_read_fault()?;
         let count = std::io::Read::read(&mut self.0, bytes)?;
         self.1
             .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
@@ -278,6 +302,10 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(count)
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<std::io::Result<()>> {
+        #[cfg(test)]
+        if let Err(error) = take_pager_read_fault() {
+            return Some(Err(error));
+        }
         let result = reddb_file::vfs::file_read_exact_at(&self.0, offset, buf)?;
         #[cfg(test)]
         if result.is_ok() {
