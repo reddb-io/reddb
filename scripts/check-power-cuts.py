@@ -22,9 +22,14 @@ a log that holds nothing but the header.
 With --inside most cuts fall into a checkpoint of a loaded table with thousands of changed rows, from
 its first page to the cut of the log. The log of the server says where that is, see PHASES.
 
+With --epochs the cuts fall around the records and pages of one save, see CLASSES. After each one the
+server starts twice, saves, and `red scrub-paged` looks for a page with two owners or with none. Some
+cuts in front of a lost begin are followed by a second recording from there, whose saves use the same
+number again. With --old a third of the folders are first opened by that older version.
+
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
-import argparse, collections, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
+import argparse, collections, copy, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
 
 spec = importlib.util.spec_from_file_location("crash", pathlib.Path(__file__).with_name("check-crash-safety.py"))
 crash = importlib.util.module_from_spec(spec)
@@ -44,6 +49,12 @@ SETUP = [
 PHASES = {"a pass of slices begins": "slices", "the slices of a delta end": "pages",
           "checkpoint wrote its pages while writers ran": "outside"}
 SLICES_LOG = "RUST_LOG=info,reddb_server::storage::unified::store::checkpoint_slices=debug"
+# Where a cut falls. `begin`: the write of the log with the begin of an epoch, whole, torn or lost.
+# `first pages`: the first pages after it. `retire`: the replaced pages in the log. `slot`: a copy of the
+# superblock; `between slots`: only one of the two is there. `trunk`: a page of the free list.
+CLASSES = ("begin", "first pages", "pages", "retire", "slot", "between slots", "trunk", "finish")
+RECORD, KINDS = b"RDOJ\x01", {1: "begin", 2: "reserve", 3: "retire", 4: "finish", 5: "detach"}
+PAGE, FIRST_PAGE, TRUNK = 16384, 67, 5      # pages below the first one are the header and the double-write zone
 ZEROS = "[" + ", ".join(["0.0"] * 1024) + "]"
 
 
@@ -61,6 +72,8 @@ class Client(threading.Thread):
     """`done` holds what each statement changes; the first `sure` of them have an answer."""
 
     loaded = 0      # rows of each client before it does anything else
+    plain = False   # no vectors: they leave pages that belong to nobody (B-1068)
+    shrink = False  # large deletes, so that VACUUM FULL finds something to cut
 
     def __init__(self, number, seed):
         super().__init__(daemon=True)
@@ -96,6 +109,12 @@ class Client(threading.Thread):
             change = self.fresh(1 if choice < 0.3 else rng.choice(few), ver)
             return "insert" if len(change) == 1 else "insert many", ["INSERT INTO item (id, owner, ver, v, note) VALUES " + ", ".join(
                 f"({key}, {self.c}, {row[0]}, {row[1]}, '{row[2]}')" for key, row in change.items())], change
+        if self.shrink and choice > 0.97 and len(self.rows) > 100:
+            low = rng.randrange(500)
+            gone = {key: None for key, row in self.rows.items() if low <= row[1] < low + 500}
+            return "delete many", [f"DELETE FROM item WHERE owner = {self.c} AND v >= {low} AND v < {low + 500}"], gone
+        if choice < 0.50 and self.plain:
+            choice = 0.6
         if choice < 0.50:
             key = -(self.c * SPAN + self.next + 1)
             self.next += 1
@@ -178,14 +197,18 @@ def fits(done, have, least):
 # --------------------------------------------------------------------------- the recording
 
 class Recording:
-    def __init__(self, work, size):
+    def __init__(self, work, size, image=None):
         self.work, self.size, self.name = work, size, f"cuts{os.getpid()}"
+        self.marks, self.blocks = [[0] * CLIENTS], {}
         self.base, self.data, self.log, self.folder = work / "base.img", work / "data.img", work / "log.img", work / "disk"
         self.folder.mkdir()
-        crash.root("truncate", "-s", "4G", str(self.base))
-        crash.root("chown", str(os.getuid()), str(self.base))
-        # Everything is there from the start, so that the kernel doesn't write tables on its own.
-        crash.root("mkfs.ext4", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard", str(self.base))
+        if image:
+            subprocess.run(["cp", "--sparse=always", image, self.base], check=True)
+        else:
+            crash.root("truncate", "-s", "4G", str(self.base))
+            crash.root("chown", str(os.getuid()), str(self.base))
+            # Everything is there from the start, so that the kernel doesn't write tables on its own.
+            crash.root("mkfs.ext4", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard", str(self.base))
         subprocess.run(["cp", "--sparse=always", self.base, self.data], check=True)
         with open(self.log, "wb") as log:
             log.truncate(size)
@@ -197,6 +220,15 @@ class Recording:
 
     def mark(self, text):
         crash.root("dmsetup", "message", self.name, "0", "mark", text)
+
+    def look(self):
+        """Remember which block of the disk holds which block of the database file."""
+        for line in crash.root("filefrag", "-b4096", "-e", str(self.folder / "db" / "data.rdb")).split("\n"):
+            part = line.replace("..", ":").split(":")
+            if len(part) >= 5 and part[0].strip().isdigit() and "delalloc" not in line:
+                logical, last, physical = (int(p) for p in part[1:4])
+                for i in range(last - logical + 1):
+                    self.blocks[physical + i] = logical + i
 
     def end(self):
         used = crash.root("dmsetup", "status", self.name).split()
@@ -297,7 +329,7 @@ class Player:
         image.seek(sector * SECTOR)
         return any(image.read(SECTOR))
 
-    def cut(self, last_flush, moment, unit, target):
+    def cut(self, last_flush, moment, unit, target, how_all=None):
         with open(self.solid, "r+b") as image:
             for entry in self.entries[self.at:last_flush + 1]:
                 self.write(image, entry)
@@ -308,7 +340,7 @@ class Player:
             for entry in self.entries[last_flush + 1:moment]:
                 if entry.flags & (MARK | DISCARD) or not entry.count:
                     continue
-                how = "whole" if entry.flags & FUA else self.rng.choice(["whole", "nothing", "torn", "torn"])
+                how = "whole" if entry.flags & FUA else how_all or self.rng.choice(["whole", "nothing", "torn", "torn"])
                 if how == "torn" and entry.count * SECTOR <= unit:
                     how = self.rng.choice(["whole", "nothing"])
                 if how != "nothing":
@@ -326,13 +358,13 @@ class Main:
         self.work.mkdir(parents=True)
         self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
         self.bad = ("wrong rows",) if o.damage else ("refuses to start", "wrong rows")
-        self.marks, self.kept, self.where = [[0] * CLIENTS], 0, []
+        self.kept, self.where = 0, []
 
     def marking(self, recording, clients, stop):
         """What has an answer now is on the disk at the mark that follows."""
         while not stop.is_set():
-            self.marks.append([client.sure for client in clients])
-            recording.mark(str(len(self.marks) - 1))
+            recording.marks.append([client.sure for client in clients])
+            recording.mark(str(len(recording.marks) - 1))
             time.sleep(0.002)
 
     @staticmethod
@@ -352,14 +384,43 @@ class Main:
                         if text.encode() in line:
                             recording.mark(f"phase:{phase}")
 
-    def record(self):
-        recording = Recording(self.work, self.o.log_gb << 30)
-        server = crash.Server(self.options, recording.folder / "db", self.work, "recorded")
-        clients = [Client(c, f"{self.o.seed}/{c}") for c in range(CLIENTS)]
-        for part in range(self.o.parts):
+    def save(self, recording, server, number):
+        """An ordinary save, or with --vacuum every second time one that makes the file shorter."""
+        if self.o.epochs:
+            recording.look()
+        if self.o.vacuum and number % 2:
+            line = crash.Pg(server.pg)
+            answer = line.run("VACUUM FULL")
+            print("VACUUM FULL:", str(answer.error or answer.rows)[-160:], flush=True)
+            line.close()
+        else:
+            status, text = crash.Http(server.http).post("/checkpoint", {})
+            if status != 200 and self.o.epochs:
+                raise RuntimeError(f"a save was refused: {status} {str(text)[:300]}")
+        if self.o.epochs:
+            recording.look()
+
+    def record(self, work=None, image=None, before=None):
+        """With an image, go on from that disk: `before` holds the clients as they were at that moment."""
+        work, parts = work or self.work, 1 if image else self.o.parts
+        recording = Recording(work, self.o.log_gb << 30, image)
+        server = crash.Server(self.options, recording.folder / ("other" if image else "db"), work, "recorded")
+        server.folder = recording.folder / "db"
+        clients = before or [Client(c, f"{self.o.seed}/{c}") for c in range(CLIENTS)]
+        saves = 0
+        for part in range(parts):
             server.launch()
             line = server.wait_ready()
-            if part == 0:
+            if image:
+                recording.mark("ready")
+                for client, have in zip(clients, read(line)):
+                    number, why = fits(client.done, have, 0)
+                    if number is None:
+                        raise RuntimeError(f"the second recording, client {client.c}: {why}")
+                    del client.done[number:]
+                    client.rows, client.sure = have, number
+                recording.marks[0] = [0 if self.o.no_floor else client.sure for client in clients]
+            elif part == 0:
                 for sql in SETUP:
                     crash.must(line, sql)
                 recording.mark("ready")
@@ -381,13 +442,14 @@ class Main:
             reader = threading.Thread(target=self.phases, args=(recording, server, stop), daemon=True)
             for thread in [*clients, marker, *([reader] if self.o.inside else [])]:
                 thread.start()
-            end = time.monotonic() + self.o.seconds / self.o.parts
+            end = time.monotonic() + (6 if image else self.o.seconds / self.o.parts)
             while time.monotonic() < end:
-                time.sleep(min(0.7 if self.o.emptied else 4, max(0.1, end - time.monotonic())))
-                if (part % 2 == 0 or self.o.emptied or self.o.inside) and time.monotonic() < end:
+                time.sleep(min(0.7 if self.o.emptied else 1.5 if self.o.epochs else 4, max(0.1, end - time.monotonic())))
+                if (part % 2 == 0 or self.o.emptied or self.o.inside or self.o.epochs) and time.monotonic() < end:
                     if self.o.inside:
                         recording.mark("call:begin")
-                    crash.Http(server.http).post("/checkpoint", {})
+                    self.save(recording, server, saves)
+                    saves += 1
                     if self.o.inside:
                         recording.mark("call:end")
             stop.set()
@@ -395,7 +457,8 @@ class Main:
             for thread in [*clients, marker]:
                 thread.join(30)
             recording.mark(f"killed-{part + 1}")
-            shutil.copytree(server.folder, self.work / f"killed{part + 1}", ignore_dangling_symlinks=True)
+            if not self.o.epochs:
+                shutil.copytree(server.folder, self.work / f"killed{part + 1}", ignore_dangling_symlinks=True)
             faults = [client.fault for client in clients if client.fault and "lost" not in client.fault]
             if faults:
                 raise RuntimeError(f"a client was refused: {faults[:3]}")
@@ -409,6 +472,65 @@ class Main:
         return recording, clients
 
     @staticmethod
+    def content(log, blocks, entry):
+        """What one write holds: records of the log by kind with their epochs, and pages of the file."""
+        log.seek(entry.at)
+        data, found, epochs = log.read(entry.count * SECTOR), set(), {}
+        at = data.find(RECORD)
+        while at >= 0 and at + 32 <= len(data):
+            kind, epoch = KINDS.get(data[at + 5]), int.from_bytes(data[at + 8:at + 16], "little")
+            if kind and data[at + 6:at + 8] == b"\0\0" and data[at + 20:at + 28] == bytes(8):
+                found.add(kind)
+                epochs.setdefault(kind, []).append(epoch)
+            at = data.find(RECORD, at + 5)
+        for at in range(0, len(data), 4096):
+            block = blocks.get(entry.sector // 8 + at // 4096)
+            if block is None:
+                continue
+            if block < 2:
+                found.add(f"slot {block}")
+            elif block // (PAGE // 4096) >= FIRST_PAGE and block % (PAGE // 4096) == 0:
+                found.add("trunk" if data[at] == TRUNK else "page")
+        return found, epochs
+
+    def classes(self, recording, entries, groups):
+        """class -> groups, and the begin of the epoch that each group with a begin holds."""
+        by, begun, state = collections.defaultdict(list), {}, "none"
+        with open(recording.log, "rb") as log:
+            for group in groups:
+                holds = set()
+                for entry in entries[group[0] + 1:group[1]]:
+                    if entry.flags & (MARK | DISCARD) or not entry.count:
+                        continue
+                    found, epochs = self.content(log, recording.blocks, entry)
+                    holds |= found
+                    if "begin" in epochs:
+                        begun[group[0]] = max(epochs["begin"])
+                slots = {h for h in holds if h.startswith("slot")}
+                if state == "slot" and not slots:
+                    by["between slots"].append(group)
+                if "begin" in holds:
+                    by["begin"].append(group)
+                    state = "begun"
+                elif state == "begun" and holds & {"page", "trunk"}:
+                    by["first pages"].append(group)
+                    state = "pages"
+                elif state == "pages" and "page" in holds:
+                    by["pages"].append(group)
+                if "retire" in holds and "begin" not in holds:
+                    by["retire"].append(group)
+                if "trunk" in holds:
+                    by["trunk"].append(group)
+                if slots and state != "none":
+                    # The first of the two copies, then the second.
+                    by["slot"].append(group)
+                    state = "pages" if state == "slot" else "slot"
+                if "finish" in holds:
+                    by["finish"].append(group)
+                    state = "none"
+        return by, begun
+
+    @staticmethod
     def empties(recording, entry):
         """Whether this writes the first page of a log with a header and no record."""
         if entry.flags & (MARK | DISCARD) or not entry.count:
@@ -418,8 +540,9 @@ class Main:
             page = log.read(min(entry.count * SECTOR, 4096))
         return page[:4] == b"RDBW" and not any(page[8:])
 
-    def moments(self, recording, entries):
-        """(last flush, moment): half anywhere, half between the blocks of the larger waves."""
+    @staticmethod
+    def groups(entries):
+        """(last flush, next flush, blocks) of everything written between two flushes."""
         ready = next(i for i, entry in enumerate(entries) if entry.mark == "ready")
         groups, begin = [], None
         for i, entry in enumerate(entries):
@@ -429,6 +552,11 @@ class Main:
                     if writes:
                         groups.append((begin, i, sum(e.count for e in writes)))
                 begin = i
+        return groups
+
+    def moments(self, recording, entries, count=None):
+        """(last flush, moment): half anywhere, half between the blocks of the larger waves."""
+        groups = self.groups(entries)
         large = [group for group in groups if group[2] > 1]
         print("kills and starts:", {e.mark: i for i, e in enumerate(entries) if e.mark and "-" in e.mark}, flush=True)
         print(f"{len(entries)} entries, {len(groups)} groups of writes between two flushes, {len(large)} with more than one block", flush=True)
@@ -442,6 +570,21 @@ class Main:
             if not aimed:
                 raise RuntimeError("no checkpoint emptied a log while the server was recorded")
             large = aimed
+        if self.o.epochs:
+            by, begun = self.classes(recording, entries, groups)
+            print("groups by class:", {name: len(by[name]) for name in CLASSES}, "epochs begun:", sorted(begun.values()), flush=True)
+            aimed = [name for name in CLASSES if by[name]]
+            if "begin" not in aimed or "slot" not in aimed or not {"first pages", "pages"} & set(aimed):
+                raise RuntimeError("the classes of a save were not found in the recording")
+            some = []
+            for n in range(count or self.o.cuts):
+                name = aimed[n % len(aimed)]
+                begin, end, _ = self.rng.choice(by[name])
+                # Nothing of the group, all of it, or a part, also torn.
+                how = ("nothing", "whole", None, None)[n // len(aimed) % 4]
+                moment = begin + 1 if how == "nothing" else end if how == "whole" or self.rng.random() < 0.5 else self.rng.randrange(begin + 2, end + 1)
+                some.append((begin, moment, name, how, begun.get(begin)))
+            return sorted(some, key=lambda cut: cut[:2])
         if self.o.inside:
             now, called = "outside", False
             for i, entry in enumerate(entries):
@@ -472,9 +615,58 @@ class Main:
         if self.kept <= 3:
             shutil.copytree(folder, logs / "db", ignore_dangling_symlinks=True)
 
-    def one(self, number, player, begin, moment, clients, folder, target):
+    def opened(self, options, folder, logs, clients, least, name):
+        """Start a server on this folder and compare all rows. Returns (server, result, why)."""
+        server = crash.Server(options, logs / f"other-{name}", logs, name)
+        server.folder = folder / "db"
+        try:
+            server.launch()
+            line = server.wait_ready()
+        except RuntimeError as error:
+            return server, "refuses to start", f"{name}: {str(error)[-700:]}"
+        wrong = []
+        for client, have in zip(clients, read(line)):
+            m, why = fits(client.done, have, least[client.c])
+            if m is None:
+                wrong.append(f"client {client.c}: {why}")
+        line.close()
+        return server, "wrong rows" if wrong else "ok", f"{name}: " + "; ".join(wrong)[:900]
+
+    def all_of_it(self, number, folder, logs, clients, least, found):
+        """Two starts, with --old a third of them behind the older version, a save and the check of the file."""
+        starts = [("first", self.options), ("second", self.options)]
+        if self.o.old and number % 3 == 0:
+            starts.insert(0, ("old", self.options._replace(binary=str(pathlib.Path(self.o.old).resolve()))))
+        found["starts"] = [name for name, _ in starts]
+        for name, options in starts:
+            server, result, why = self.opened(options, folder, logs, clients, least, name)
+            try:
+                if result != "ok":
+                    self.keep(server.folder, logs)
+                    return found | {"result": result, "why": why}
+                if name == "second":
+                    status, text = crash.Http(server.http).post("/checkpoint", {})
+                    if status != 200:
+                        self.keep(server.folder, logs)
+                        return found | {"result": "no save", "why": str(text)[:700]}
+            finally:
+                server.end()
+        done = subprocess.run([self.options.binary, "scrub-paged", "--source", str(folder / "db" / "data.rdb"), "--json"],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        try:
+            said = json.loads(done.stdout)["data"]
+            findings, nobody = said["findings"], said["unclassified_pages"]
+        except (ValueError, KeyError, TypeError):
+            self.keep(folder / "db", logs)
+            return found | {"result": "scrub refused", "why": (done.stdout + done.stderr)[-700:]}
+        if findings:
+            self.keep(folder / "db", logs)
+            return found | {"result": "damaged file", "why": str(findings)[:900]}
+        return found | {"result": "pages of nobody" if nobody else "ok", "pages of nobody": nobody}
+
+    def one(self, number, player, begin, moment, clients, folder, target, how=None):
         unit = self.rng.choice([512, 4096])
-        parts = player.cut(begin, begin + 1 if self.o.damage else moment, unit, target)
+        parts = player.cut(begin, begin + 1 if self.o.damage else moment, unit, target, how)
         if self.o.damage:
             # debugfs doesn't read the journal of the file system. Mounting it once brings all of it to its place.
             crash.root("mount", "-o", "loop", str(target), str(folder))
@@ -483,14 +675,19 @@ class Main:
             if parts is None:
                 return {"cut": number, "after entry": begin, "result": "nothing damaged"}
         seen = next((int(e.mark) for e in reversed(player.entries[:begin + 1]) if e.mark and e.mark.isdigit()), 0)
-        least = [0] * CLIENTS if self.o.no_floor else self.marks[seen]
+        least = [0] * CLIENTS if self.o.no_floor else player.r.marks[seen]
         found = {"cut": number, "after entry": begin, "to": moment, "pieces of": unit, "writes": parts, "answers before": sum(least)}
-        logs = self.work / f"cut{number}"
+        logs = player.r.work / f"cut{number}"
         logs.mkdir()
         try:
             crash.root("mount", "-o", "loop", str(target), str(folder))
         except RuntimeError as error:
             return found | {"result": "file system", "why": str(error)}
+        if self.o.epochs:
+            try:
+                return self.all_of_it(number, folder, logs, clients, least, found)
+            finally:
+                crash.root("umount", str(folder))
         server = None
         try:
             server = crash.Server(self.options, folder / f"other{number}", logs)
@@ -521,7 +718,68 @@ class Main:
                 server.end()
             crash.root("umount", str(folder))
 
+    def epochs(self, recording, clients, folder, target, again=True):
+        """The aimed cuts of one recording, then those of the recordings that go on behind a lost begin."""
+        player, results, second = Player(recording, recording.entries(), self.rng), [], []
+        cuts = self.moments(recording, player.entries, None if again else self.o.again_cuts)
+        for number, (begin, moment, name, how, epoch) in enumerate(cuts):
+            if time.monotonic() > self.limit or sum(f["result"] in self.bad for f in results) >= self.o.enough:
+                print(f"stopped after {number} of {len(cuts)} cuts", flush=True)
+                break
+            found = self.one(number, player, begin, moment, clients, folder, target, how) | {"class": name, "arrived": how or "a part"}
+            if again and name == "begin" and how == "nothing" and found["result"] == "ok" and len(second) < self.o.again:
+                image = self.work / f"again{len(second)}.img"
+                player.cut(begin, begin + 1, 512, image)
+                second.append((image, epoch))
+            results.append(found)
+            if found["result"] != "ok":
+                print("!!", json.dumps(found)[:1300], flush=True)
+            elif number % 25 == 0:
+                print(json.dumps(found)[:500], flush=True)
+        for path in (recording.base, recording.log):
+            path.unlink(missing_ok=True)
+        for number, (image, epoch) in enumerate(second):
+            if time.monotonic() > self.limit:
+                break
+            work = self.work / f"again{number}"
+            work.mkdir()
+            before = [copy.copy(client) for client in clients]
+            for client in before:
+                client.done, client.rows = list(client.done), dict(client.rows)
+            print(f"-- recording {number + 1} behind the lost begin of epoch {epoch}", flush=True)
+            next_one, before = self.record(work, image, before)
+            image.unlink()
+            entries = next_one.entries()
+            _, begun = self.classes(next_one, entries, self.groups(entries))
+            print(f"   the lost number {epoch} is used again: {epoch in begun.values()}", flush=True)
+            self.used_again += epoch in begun.values()
+            results += [found | {"again": number} for found in self.epochs(next_one, before, folder, target, again=False)]
+        return results
+
+    def run_epochs(self):
+        recording, clients = self.record()
+        folder, target = self.work / "after", self.work / "cut.img"
+        folder.mkdir()
+        self.bad = ("refuses to start", "wrong rows", "no save", "damaged file", "file system")
+        self.limit, self.used_again = time.monotonic() + self.o.minutes * 60, 0
+        results = self.epochs(recording, clients, folder, target)
+        target.unlink(missing_ok=True)
+        (self.work / "result.json").write_text(json.dumps(results, indent=1))
+        by = collections.Counter((f["class"], f["arrived"], "again" if "again" in f else "", f["result"]) for f in results)
+        for key, count in sorted(by.items()):
+            print(f"{count:5} ", " | ".join(key), flush=True)
+        tally = collections.Counter(f["result"] for f in results)
+        print("cuts opened by the older version first:", sum(f.get("starts", [""])[0] == "old" for f in results),
+              "- second recordings with the same number again:", self.used_again)
+        print("RESULT:", dict(tally), f"seed {self.o.seed}", flush=True)
+        bad = sum(tally[b] for b in self.bad)
+        if self.o.must_find:
+            return 0 if bad else 1
+        return 1 if bad or not tally["ok"] else 0
+
     def run(self):
+        if self.o.epochs:
+            return self.run_epochs()
         recording, clients = self.record()
         entries = recording.entries()
         player = Player(recording, entries, self.rng)
@@ -578,7 +836,14 @@ if __name__ == "__main__":
     parser.add_argument("--damage", action="store_true", help="damage the log instead of cutting the power inside a write")
     parser.add_argument("--emptied", action="store_true", help="cut the power where a checkpoint empties a log")
     parser.add_argument("--inside", action="store_true", help="cut the power inside a checkpoint of many changed rows")
+    parser.add_argument("--epochs", action="store_true", help="cut the power around the records and pages of a save")
+    parser.add_argument("--vacuum", action="store_true", help="with --epochs: every second save is a VACUUM FULL")
+    parser.add_argument("--old", default="", help="with --epochs: an older version that opens a third of the folders first")
+    parser.add_argument("--again", type=int, default=3, help="with --epochs: recordings that go on behind a lost begin")
+    parser.add_argument("--again-cuts", type=int, default=32, help="cuts in each of them")
     options = parser.parse_args()
+    if options.epochs:
+        Client.plain, Client.shrink, Client.loaded = True, options.vacuum, 300
     if options.inside:
         options.env.append(SLICES_LOG)
         Client.loaded = 1200

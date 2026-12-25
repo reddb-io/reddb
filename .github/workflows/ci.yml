@@ -107,7 +107,11 @@ jobs:
               sudo modprobe dm-log-writes || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-log-writes; }
               more=()
               case "$CASE" in control-*) more+=(--must-find) ;; esac
-              case "$CASE" in *damage*) more+=(--damage) ;; *emptied*) more+=(--emptied) ;; *inside*) more+=(--inside) ;; esac
+              case "$CASE" in *damage*) more+=(--damage) ;; *emptied*) more+=(--emptied) ;; *inside*) more+=(--inside) ;;
+                *epochs*)     # cuts-epochs1, cuts-epochs-vacuum1, cuts-strict-epochs1, cuts-async-epochs1
+                  gh release download -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-old && chmod +x bin/red-old && bin/red-old --version
+                  more+=(--epochs --old bin/red-old --minutes 75) ;; esac
+              case "$CASE" in *vacuum*) more+=(--vacuum) ;; esac
               case "$CASE" in *strict*) more+=(--env REDDB_DURABILITY=strict) ;; *async*) more+=(--env REDDB_DURABILITY=async --no-floor) ;; esac
               exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
             flush-*)
