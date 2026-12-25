@@ -3619,7 +3619,7 @@ impl RedDBRuntime {
         // coalesce into one `fdatasync` inside `row_publication.rs`, while
         // per-row `lock_row` strictly serializes same-row RMW. Multi-row, scan,
         // unique-column, claim, and explicit-tx updates take the exclusive gate.
-        let mut _table_rmw_guard: Option<super::OwnedRmwUpdateTableGuard> = None;
+        let mut table_rmw_guard: Option<super::OwnedRmwUpdateTableGuard> = None;
         let mut fast_single_pk_ids: Option<Vec<EntityId>> = None;
         if let Some((ref pocket, pk_val)) = single_pk_lookup_spec {
             if let Some(encoded) = super::impl_fast_path::encode_stack_hash_key(pk_val) {
@@ -3638,18 +3638,18 @@ impl RedDBRuntime {
                     if found.len() > 1 {
                         found.sort_unstable();
                     }
-                    _table_rmw_guard = Some(shared_guard);
+                    table_rmw_guard = Some(shared_guard);
                     fast_single_pk_ids = Some(found);
                 }
             }
         }
-        if needs_rmw_lock && _table_rmw_guard.is_none() {
+        if needs_rmw_lock && table_rmw_guard.is_none() {
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &query.table,
                 super::index_store::MutationTestPhase::BeforeUpdateTableLock,
             );
-            _table_rmw_guard = Some(
+            table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
                     .lock_update_table_exclusive(&query.table),
@@ -3807,6 +3807,14 @@ impl RedDBRuntime {
         // secondary-index publication. Target selection above remains indexed.
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
         if needs_rmw_lock {
+            // Another `UPDATE` of several rows needs this lock as well. The rows
+            // of a claim are only noted below.
+            let mut unlock_table = || {
+                if query.claim_limit.is_none() {
+                    drop(table_rmw_guard.take());
+                }
+                unlock_table();
+            };
             let result = self.execute_update_inner_tracked_locked(
                 raw_query,
                 query,
@@ -3814,7 +3822,7 @@ impl RedDBRuntime {
                 &ids_to_update,
                 effective_filter.as_ref(),
                 topology_lock.read(),
-                unlock_table,
+                &mut unlock_table,
             )?;
             if query.claim_limit.is_some() {
                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
