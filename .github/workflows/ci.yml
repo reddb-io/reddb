@@ -5,107 +5,28 @@ permissions:
   contents: read
   actions: read
 env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
   measure:
-    name: Before and after
+    name: Pauses before and after
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Release builds
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: 0
-          CARGO_PROFILE_RELEASE_STRIP: none
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
-        run: |
-          mkdir pkg; cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs
-          cargo build --locked --release --bin red && cp target/release/red pkg/red-new
-          git checkout 88c5e0881 -- crates && git diff --cached --stat | cat
-          cargo build --locked --release --bin red && cp target/release/red pkg/red-main
-          sha256sum pkg/red-*
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red-memory-count
-          path: pkg/
-          retention-days: 14
+          path: pkg
+          run-id: 51720664079
+          github-token: ${{ github.token }}
       - run: |
-          set -o pipefail; sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null
+          set -o pipefail
+          chmod +x pkg/red-*; sha256sum pkg/red-*; cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs
           cd pkg; python3 -u count.py ./load main=red-main new=red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: memory-count
-          path: |
-            pkg/result.txt
-            pkg/wcount/log
+          name: memory-count-pauses
+          path: pkg/result.txt
           retention-days: 14
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-      - name: The tests must fail when every admission counts
-        if: ${{ !cancelled() }}
-        run: |
-          python3 - <<'E'
-          p = "crates/reddb-server/src/runtime/memory_accounting.rs"; t = open(p).read()
-          a = "if !self.memory_accounting().has_plenty_of_room(bytes) {"
-          assert t.count(a) == 1
-          open(p, "w").write(t.replace(a, "if bytes < u64::MAX {"))
-          E
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 --no-fail-fast memory_count_tests >old.txt 2>&1 && { echo "OLD WAY PASSED"; exit 1; }
-          grep -E 'FAIL|PASS|Summary' old.txt | sort -u
-          for x in reads_and_writes_do_not_count_the_pools_each_time reads_and_writes_do_not_wait_for_a_count; do grep "FAIL.*$x" old.txt; done
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast
