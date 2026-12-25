@@ -34,12 +34,13 @@ for (const directory of patterns.flatMap(workspaceDirectories)) {
 const errors = []
 for (const filename of readdirSync(join(root, '.changeset')).filter(name => name.endsWith('.md') && name !== 'README.md')) {
   const source = readFileSync(join(root, '.changeset', filename), 'utf8')
-  const frontmatter = source.match(/^---\s*\n([\s\S]*?)\n---(?:\s*\n|$)/)?.[1]
+  // `pnpm changeset --empty` writes one without entries.
+  const frontmatter = source.match(/^---\s*\n([\s\S]*?\n)??---(?:\s*\n|$)/)
   if (!frontmatter) {
     errors.push(`.changeset/${filename}: missing frontmatter`)
     continue
   }
-  for (const line of frontmatter.split('\n').map(value => value.trim()).filter(Boolean)) {
+  for (const line of (frontmatter[1] ?? '').split('\n').map(value => value.trim()).filter(Boolean)) {
     const entry = line.match(/^["']?([^"':]+)["']?\s*:\s*(patch|minor|major)\s*$/)
     if (!entry) {
       errors.push(`.changeset/${filename}: invalid release entry ${JSON.stringify(line)}`)
