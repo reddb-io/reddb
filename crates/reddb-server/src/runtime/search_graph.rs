@@ -2444,6 +2444,7 @@ mod tests {
     #[test]
     fn what_a_transaction_deleted_or_undid_in_a_graph_is_never_seen() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
         let directory = tempfile::tempdir().expect("temporary database");
         let path = directory.path().join("graph.rdb");
@@ -2529,7 +2530,17 @@ mod tests {
             let rows = shown(runtime, "SELECT label FROM g", "label").len();
             let count = shown(runtime, "SELECT COUNT(*) AS n FROM g", "n");
             assert_eq!(count, [rows.to_string()], "{when}");
-            assert_eq!(expanded(runtime, 20), ["again", "near"], "{when}");
+            let found = {
+                // A search always reads under a snapshot, see `search_context`.
+                let _view = StatementExecutionFrame::build(
+                    runtime,
+                    StatementIdentity::UncachedText("SEARCH CONTEXT"),
+                )
+                .expect("snapshot")
+                .install(runtime);
+                expanded(runtime, 20)
+            };
+            assert_eq!(found, ["again", "near"], "{when}");
             execute(runtime, &edge("step", "again"));
             execute(runtime, &edge("step", "near"));
         };
