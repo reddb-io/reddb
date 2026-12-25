@@ -1557,7 +1557,10 @@ impl<'a> KvAtomicOps<'a> {
         // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        let _creating = super::ddl::polymorphic_resolver::CREATING_KV.lock();
+        // Until the kind of the new collection is saved, others would take it
+        // for a table. A lock only for this would have to come before the store
+        // lock, which a transaction holds here.
+        let _creating = store.vault_publication_lock.lock();
         let db = self.runtime.inner.db.snapshot();
         if !super::ddl::polymorphic_resolver::create_if_missing(&db, collection, model)? {
             return self.ensure_declared_model(model, collection);

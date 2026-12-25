@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use crate::application::entity::{CreateDocumentInput, DeleteEntityInput};
 use crate::application::ports::RuntimeEntityPort;
+use crate::catalog::CollectionModel;
+use crate::runtime::impl_kv::KvAtomicOps;
 use crate::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
 
 const ROUNDS: u64 = 12;
 
@@ -332,6 +335,52 @@ fn keys_nodes_and_vectors() {
             write: vector,
         },
     ]);
+}
+
+/// Both writes create their collection. The transaction already holds the
+/// store lock then, and the other one waits for it.
+#[test]
+fn a_transaction_creates_a_collection_beside_another_write() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("d.rdb"));
+    let runtime = RedDBRuntime::with_options(options).expect("open");
+    let (start, started) = mpsc::channel();
+    let other = {
+        let runtime = runtime.clone();
+        std::thread::spawn(move || {
+            started.recv().expect("start");
+            runtime
+                .execute_query("KV PUT first.k = 1")
+                .expect("first write");
+        })
+    };
+    let (finished, done) = mpsc::channel();
+    let transaction = std::thread::spawn(move || {
+        let locks = runtime.locks_before_keys("second");
+        let _held = locks.lock();
+        let store = runtime.db().store();
+        let _store = store.vault_publication_lock.lock();
+        start.send(()).expect("start");
+        std::thread::sleep(Duration::from_millis(300));
+        KvAtomicOps::new(&runtime)
+            .set_holding_key(
+                CollectionModel::KV,
+                "second",
+                "k",
+                Value::Integer(1),
+                None,
+                &[],
+                false,
+                Vec::new(),
+            )
+            .expect("write of the transaction");
+        finished.send(()).expect("end");
+    });
+    if done.recv_timeout(Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("the server stopped");
+    }
+    transaction.join().expect("transaction");
+    other.join().expect("other write");
 }
 
 #[test]
