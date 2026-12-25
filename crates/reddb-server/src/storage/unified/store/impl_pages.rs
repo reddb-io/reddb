@@ -4550,6 +4550,15 @@ impl UnifiedStore {
         // cut on, what a writer adds belongs to the next checkpoint. Until
         // the catalog is durable the whole WAL is kept, so a crash replays
         // these changes over the previous one.
+        // TRIAL ONLY: the pages after the writers go on are a setting.
+        let release = release.filter(|_| {
+            static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *LATE.get_or_init(|| {
+                let late = std::env::var("REDDB_TRIAL_LATE_PAGES").is_ok_and(|late| late == "1");
+                tracing::warn!(late, "TRIAL late pages");
+                late
+            })
+        });
         let release = release.filter(|_| {
             let wait = super::checkpoint_delta::ReaderWaits::new(false);
             let possible = truncate_wal

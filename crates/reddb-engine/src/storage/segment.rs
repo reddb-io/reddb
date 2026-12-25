@@ -497,7 +497,7 @@ pub const CHECKPOINT_ROWS_PLANNED: usize = 16_384;
 /// Statements that were already running when writers began to wait still add
 /// their rows. Without room for them the next checkpoint does not know what
 /// changed and copies the whole table with every index.
-pub const CHECKPOINT_MUTATIONS_MAX: usize = 8 * CHECKPOINT_ROWS_PLANNED;
+pub const CHECKPOINT_MUTATIONS_MAX: usize = 16 * CHECKPOINT_ROWS_PLANNED;
 
 /// Stable append-only positions, bounded when a scan opens the segment.
 pub struct SegmentScanCursor {

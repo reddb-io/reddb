@@ -340,7 +340,9 @@ impl PostingLimits {
     /// 64 MiB (from 2 GiB on).
     pub(super) fn for_memory(limit: Option<u64>) -> Self {
         const MIB: u64 = 1024 * 1024;
-        let bytes = (limit.unwrap_or(0) / 32).clamp(16 * MIB, 64 * MIB) as usize;
+        // TRIAL ONLY: room for every distance, whatever the memory.
+        let _ = limit;
+        let bytes = (64 * MIB) as usize;
         Self {
             entries: bytes / Self::ENTRY_BYTES,
             bytes,
@@ -371,13 +373,24 @@ pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) 
 /// writers. They also keep more pages and WAL in memory, and hold the writers
 /// longer each time. One row per 64 KiB of the limit: 16,384 rows up to 1 GiB
 /// of memory, `DELTA_ROWS_MOST` from 4 GiB on.
-fn delta_rows_planned(memory: Option<u64>) -> usize {
-    const MEMORY_PER_ROW: u64 = 64 * 1024;
-    let rows = memory.unwrap_or(0) / MEMORY_PER_ROW;
-    usize::try_from(rows).unwrap_or(usize::MAX).clamp(
-        crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
-        DELTA_ROWS_MOST,
-    )
+fn delta_rows_planned(_memory: Option<u64>) -> usize {
+    // TRIAL ONLY, never merged: the distance is a setting, for the comparison.
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        let rows = std::env::var("REDDB_TRIAL_CHECKPOINT_ROWS")
+            .map(|rows| {
+                rows.parse()
+                    .expect("REDDB_TRIAL_CHECKPOINT_ROWS is a number")
+            })
+            .unwrap_or(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED);
+        assert!(
+            (crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED..=DELTA_ROWS_MOST)
+                .contains(&rows),
+            "REDDB_TRIAL_CHECKPOINT_ROWS is outside 16384 to 131072"
+        );
+        tracing::warn!(rows, "TRIAL checkpoint distance");
+        rows
+    })
 }
 
 /// What a planned row may take in the form it is published in, where that is
