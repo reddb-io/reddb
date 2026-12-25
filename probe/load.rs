@@ -90,7 +90,7 @@ fn main() {
             let mut x = 0x9E3779B97F4A7C15u64.wrapping_mul(c as u64 + 1) | 1;
             let sql: Vec<[String; 3]> = (0..tables).map(|t| [format!("SELECT amount, note FROM t{t} WHERE id = $1"), format!("UPDATE t{t} SET amount = amount + 1 WHERE id = $1"), format!("INSERT INTO t{t} (id, grp, amount, note) VALUES ($1, $2, $3, $4)")]).collect();
             let mut took: [Vec<u32>; 3] = Default::default();
-            let mut ends: Vec<u64> = vec![];
+            let mut ends: Vec<(u64, u32)> = vec![];
             let mut refused: Vec<String> = vec![];
             gate.wait();
             while !stop.load(SeqCst) {
@@ -103,7 +103,7 @@ fn main() {
                     1 => if let Err(e) = w.try_ask(&sql[t as usize][1], &[id as i64], None) { assert!(pad > 0, "{e}"); refused.push(e) },
                     _ => { let i = next.fetch_add(1, SeqCst) as i64; if let Err(e) = w.try_ask(&sql[t as usize][2], &[i, i % 100, 0], Some(&note)) { assert!(pad > 0, "{e}"); refused.push(e) } }
                 }
-                if on.load(SeqCst) { let n = started.elapsed().as_nanos() as u32; took[kind].push(n); if kind > 0 && n > 30_000_000 { ends.push(clock() / 1_000_000) } }
+                if on.load(SeqCst) { let n = started.elapsed().as_nanos() as u32; took[kind].push(n); if kind > 0 && n > 30_000_000 { ends.push((clock() / 1_000_000, n / 1_000_000)) } }
             }
             (took, refused, ends)
         }).unwrap()
@@ -120,7 +120,7 @@ fn main() {
     stop.store(true, SeqCst);
     let mut all: [Vec<u32>; 3] = Default::default();
     let mut refused = vec![];
-    let mut ends: Vec<u64> = vec![];
+    let mut ends: Vec<(u64, u32)> = vec![];
     for h in hands { let (took, no, late) = h.join().unwrap(); ends.extend(late); refused.extend(no); for (i, v) in took.into_iter().enumerate() { all[i].extend(v) } }
     if let Some(e) = refused.first() { eprintln!("REFUSED {} {}", refused.len(), &e[..e.len().min(400)]) }
     let mut out = vec![format!("\"per_s\":{:.0},\"next\":{},\"refused\":{}", all.iter().map(|v| v.len()).sum::<usize>() as f64 / took, next.load(SeqCst), refused.len())];
@@ -132,7 +132,7 @@ fn main() {
     }
     // Writes above 30 ms, and the pauses they belong to: a gap of 20 ms between two ends starts a new pause.
     ends.sort_unstable();
-    let pauses = ends.windows(2).filter(|w| w[1] - w[0] > 20).count() + !ends.is_empty() as usize;
-    out.push(format!("\"slow_writes\":{},\"pauses\":{pauses}", ends.len()));
+    let pauses = ends.windows(2).filter(|w| w[1].0 - w[0].0 > 20).count() + !ends.is_empty() as usize;
+    out.push(format!("\"slow_writes\":{},\"pauses\":{pauses},\"late\":[{}]", ends.len(), ends.iter().map(|(e, d)| format!("[{e},{d}]")).collect::<Vec<_>>().join(",")));
     println!("{{{}}}", out.join(","));
 }

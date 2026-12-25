@@ -25,7 +25,7 @@ def run(name, case, seconds=16, during=None):
     if during: during(p.pid)
     c.stdout.readline(); b, cb, took = cpu(p.pid), cpu(c.pid), time.time() - t; peak = status(p.pid, "VmHWM"); text, err = c.communicate(); alive = p.poll() is None; p.kill(); p.wait()
     r = json.loads(text); ops = r["per_s"] * took
-    return dict(per_s=r["per_s"], cpu_us_op=round((b - a) / ops * 1e6, 1), server_cpus=round((b - a) / took, 2), client_cpus=round((cb - ca) / took, 2), peak_mb=peak, refused=r["refused"], alive=alive, said=err[:300], slow_writes=r['slow_writes'], pauses=r['pauses'], **{f'{k}_{q}': r[k][q] for k in ('update', 'insert') for q in ('n', 'mean')},
+    return dict(per_s=r["per_s"], cpu_us_op=round((b - a) / ops * 1e6, 1), server_cpus=round((b - a) / took, 2), client_cpus=round((cb - ca) / took, 2), peak_mb=peak, refused=r["refused"], alive=alive, said=err[:300], slow_writes=r['slow_writes'], pauses=r['pauses'], late=r['late'], **{f'{k}_{q}': r[k][q] for k in ('update', 'insert') for q in ('n', 'mean')},
         **{f"{k}_{q}": r[k][q] for k in ("read", "update", "insert") for q in ("p50", "p99", "max")})
 if __name__ == "__main__":
     print(subprocess.run("lscpu -e; uname -r", shell=True, capture_output=True, text=True).stdout, flush=True); found = {}; names = list(PROGRAMS)

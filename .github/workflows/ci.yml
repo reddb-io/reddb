@@ -7,10 +7,14 @@ permissions:
 env:
   PYTHONIOENCODING: utf8
 jobs:
-  measure:
-    name: Pauses before and after
+  pauses:
+    name: What a pause waits for, machine ${{ matrix.machine }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -21,12 +25,29 @@ jobs:
           github-token: ${{ github.token }}
       - run: |
           set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           chmod +x pkg/red-*; sha256sum pkg/red-*; cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs
-          cd pkg; python3 -u count.py ./load main=red-main new=red-new 2>&1 | tee result.txt
+          cd pkg; python3 -u pauses.py ./load 12 main=./red-main new=./red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+  hours:
+    name: Counters after hours, ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [main, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: memory-count-pauses
-          path: pkg/result.txt
-          retention-days: 14
+          name: red-memory-count
+          path: pkg
+          run-id: 51720664079
+          github-token: ${{ github.token }}
+      - run: |
+          set -o pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          chmod +x pkg/red-*; sha256sum pkg/red-*; cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs
+          cd pkg; python3 -u soak.py ./load ./red-${{ matrix.n }} 150 2>&1 | tee result.txt
+          grep -q '^END' result.txt
