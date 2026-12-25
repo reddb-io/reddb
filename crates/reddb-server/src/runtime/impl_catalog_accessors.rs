@@ -327,6 +327,10 @@ impl RedDBRuntime {
             }
             checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
+            // Writers went on meanwhile.
+            store.publish_deltas_in_slices().map_err(|error| {
+                RedDBError::Engine(format!("checkpoint slices failed: {error}"))
+            })?;
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.

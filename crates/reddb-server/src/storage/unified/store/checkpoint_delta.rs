@@ -638,9 +638,25 @@ enum PrewriteEpochState {
     Failed { epoch: u64 },
 }
 
+/// The delta that a checkpoint writes in slices at the moment. Writers fill
+/// the next one meanwhile, and wait only when that one is full.
+struct ListedForSlices {
+    /// Another number for every pass.
+    list: u64,
+    since: Vec<(u64, u64)>,
+    /// Rows changed since, counted when `counted_at` changes were recorded.
+    counted: usize,
+    counted_at: u64,
+}
+
+/// Changes after which the rows behind the slices are counted again.
+const COUNT_AGAIN_AFTER: u64 = 512;
+
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
     in_flight: std::collections::HashSet<String>,
+    slices: HashMap<String, ListedForSlices>,
+    lists: u64,
     /// Keyed by monotonic unique `staging_id` (NEVER by collection name alone)
     /// so overlapping `prepare_paced_primary` calls on the same collection
     /// (e.g. background first publication + explicit `runtime.checkpoint()`)
@@ -665,6 +681,7 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     in_flight_count: std::sync::atomic::AtomicUsize,
+    slices_count: std::sync::atomic::AtomicUsize,
     staging_in_flight_count: std::sync::atomic::AtomicUsize,
     state: parking_lot::Mutex<VolumeDeltaTracker>,
     changed: parking_lot::Condvar,
@@ -685,8 +702,88 @@ impl VolumeDeltaCoordinator {
             != 0
     }
 
-    pub(super) fn in_flight_collections(&self) -> Vec<String> {
-        self.state.lock().in_flight.iter().cloned().collect()
+    fn has_slices(&self) -> bool {
+        self.slices_count.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    fn is_in_slices(&self, collection: &str) -> bool {
+        self.has_slices() && self.state.lock().slices.contains_key(collection)
+    }
+
+    /// Collections a checkpoint in progress writes: those handed to it, and
+    /// those whose delta goes into the base in slices.
+    fn paced_collections(&self) -> Vec<String> {
+        let state = self.state.lock();
+        let sliced = state.slices.keys();
+        let others = sliced.filter(|name| !state.in_flight.contains(*name));
+        state.in_flight.iter().chain(others).cloned().collect()
+    }
+
+    /// The slices take the rows changed before `since`. Writers count from
+    /// here. Called with the writers stopped.
+    pub(super) fn begin_list(&self, collection: &str, since: Vec<(u64, u64)>) {
+        let mut state = self.state.lock();
+        state.lists += 1;
+        let list = ListedForSlices {
+            list: state.lists,
+            since,
+            counted: 0,
+            counted_at: 0,
+        };
+        state.slices.insert(collection.to_owned(), list);
+        self.slices_count
+            .store(state.slices.len(), std::sync::atomic::Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    pub(super) fn end_slices(&self, collection: &str) {
+        let mut state = self.state.lock();
+        if state.slices.remove(collection).is_some() {
+            self.slices_count
+                .store(state.slices.len(), std::sync::atomic::Ordering::Release);
+            self.changed.notify_all();
+        }
+    }
+
+    /// The list whose slices are being written, and the rows changed since it
+    /// was made: exact enough to tell whether they reach `limit`.
+    pub(super) fn rows_behind_slices(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        limit: usize,
+    ) -> Option<(u64, usize)> {
+        if !self.has_slices() {
+            return None;
+        }
+        let mut state = self.state.lock();
+        let listed = state.slices.get_mut(collection)?;
+        // A statement records two or three changes for a row.
+        let changes = revisions_delta(&manager.checkpoint_revisions(), &listed.since);
+        let behind = |listed: &ListedForSlices| {
+            let later = changes.saturating_sub(listed.counted_at);
+            listed
+                .counted
+                .saturating_add(usize::try_from(later).unwrap_or(usize::MAX))
+        };
+        if behind(listed) >= limit && changes.saturating_sub(listed.counted_at) >= COUNT_AGAIN_AFTER
+        {
+            listed.counted = manager
+                .checkpoint_mutations_since(&listed.since)
+                .map_or(usize::MAX, |rows| rows.len());
+            listed.counted_at = changes;
+        }
+        Some((listed.list, behind(listed)))
+    }
+
+    /// Wait until the slices of `list` are written.
+    fn wait_for_list(&self, collection: &str, list: u64, max_wait: std::time::Duration) {
+        self.wait_while(max_wait, |state| {
+            state
+                .slices
+                .get(collection)
+                .is_some_and(|listed| listed.list == list)
+        });
     }
 
     pub(super) fn register_first_pub_staging(
@@ -1145,14 +1242,22 @@ impl VolumeDeltaCoordinator {
     /// Briefly pace foreground writers when an off-lock volume delta is in
     /// flight and pending rows approach `CHECKPOINT_MUTATIONS_MAX`.
     pub(crate) fn wait_while_in_flight(&self, collection: &str, max_wait: std::time::Duration) {
+        self.wait_while(max_wait, |state| state.in_flight.contains(collection));
+    }
+
+    fn wait_while(
+        &self,
+        max_wait: std::time::Duration,
+        busy: impl Fn(&VolumeDeltaTracker) -> bool,
+    ) {
         let mut state = self.state.lock();
-        if !state.in_flight.contains(collection) {
+        if !busy(&state) {
             return;
         }
         state.telemetry.handoff_headroom_waits += 1;
         let started = std::time::Instant::now();
         let deadline = started + max_wait;
-        while state.in_flight.contains(collection) {
+        while busy(&state) {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
@@ -1806,7 +1911,8 @@ impl UnifiedStore {
             .map(|(name, _)| name.clone())
             .collect();
         let outgrowing = large.into_iter().find_map(|(name, manager)| {
-            if recently_deferred.contains(name.as_str()) {
+            // Writers of a table in slices are paced against the next delta.
+            if recently_deferred.contains(name.as_str()) || self.volume_deltas.is_in_slices(&name) {
                 return None;
             }
             // A table no checkpoint has published has no delta to
@@ -2293,8 +2399,8 @@ impl UnifiedStore {
         touches: impl Fn(&str) -> bool,
         max_wait: std::time::Duration,
     ) {
-        if self.volume_deltas.has_in_flight() {
-            for name in self.volume_deltas.in_flight_collections() {
+        if self.volume_deltas.has_in_flight() || self.volume_deltas.has_slices() {
+            for name in self.volume_deltas.paced_collections() {
                 if !touches(&name) {
                     self.volume_deltas.note_pace_skipped_unrelated();
                     continue;
@@ -2302,20 +2408,7 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                let writers_wait = self.delta_room(&name).writers_wait;
-                if self.checkpoint_mutations(&name, &manager) >= writers_wait as u64
-                    && (self
-                        .checkpoint_durable_rows
-                        .read()
-                        .references
-                        .memory_bytes()
-                        >= (self.row_references_planned() / 4) * 3
-                        || self
-                            .checkpoint_row_bound(&name, &manager)
-                            .is_none_or(|rows| rows >= writers_wait))
-                {
-                    self.volume_deltas.wait_while_in_flight(&name, max_wait);
-                }
+                self.wait_for_delta_room(&name, &manager, max_wait);
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
@@ -2324,6 +2417,63 @@ impl UnifiedStore {
                 self.first_publications.lock().telemetry.watermark_drains += drained;
             }
         }
+    }
+
+    /// Wait while the changes of a collection that a checkpoint is writing
+    /// have no room left.
+    fn wait_for_delta_room(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        max_wait: std::time::Duration,
+    ) {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let writers_wait = self.delta_room(name).writers_wait;
+            let references = || {
+                self.checkpoint_durable_rows
+                    .read()
+                    .references
+                    .memory_bytes()
+            };
+            if let Some((list, rows)) =
+                self.volume_deltas
+                    .rows_behind_slices(name, manager, writers_wait)
+            {
+                // The log references of both deltas are kept until the
+                // checkpoint ends. Past their limit all of them are dropped.
+                if rows < writers_wait && references() < (self.row_references_limit() / 4) * 3 {
+                    return;
+                }
+                self.volume_deltas.wait_for_list(name, list, left);
+                continue;
+            }
+            let full = self.checkpoint_mutations(name, manager) >= writers_wait as u64
+                && (references() >= (self.row_references_planned() / 4) * 3
+                    || self
+                        .checkpoint_row_bound_with(name, manager, |segments| {
+                            manager.checkpoint_row_bound_beside_base(segments)
+                        })
+                        .is_none_or(|rows| rows >= writers_wait));
+            if full {
+                self.volume_deltas.wait_while_in_flight(name, left);
+            }
+            return;
+        }
+    }
+
+    /// Rows changed behind the slices of `name`, as a share of their room.
+    pub(super) fn room_used_behind_slices(&self, name: &str, manager: &SegmentManager) -> f64 {
+        let writers_wait = self.delta_room(name).writers_wait.max(1);
+        self.volume_deltas
+            .rows_behind_slices(name, manager, writers_wait)
+            .map_or(0.0, |(_, rows)| {
+                (rows as f64 / writers_wait as f64).min(1.0)
+            })
     }
 
     pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {
@@ -2335,6 +2485,17 @@ impl UnifiedStore {
     /// An insert and its metadata advance two revisions but need one journal
     /// slot. Release the version lock before sampling the backing and segments.
     fn checkpoint_row_bound(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<usize> {
+        self.checkpoint_row_bound_with(name, manager, |segments| {
+            manager.checkpoint_row_bound(segments)
+        })
+    }
+
+    fn checkpoint_row_bound_with(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        bound: impl Fn(&[(u64, u64)]) -> Option<usize>,
+    ) -> Option<usize> {
         let (segments, deferred) = {
             let versions = self.checkpoint_versions.read();
             let previous = versions.get(name)?;
@@ -2346,15 +2507,15 @@ impl UnifiedStore {
                 previous.deferred_rows.as_ref()?.len(),
             )
         };
-        Some(
-            manager
-                .checkpoint_row_bound(&segments)?
-                .saturating_add(deferred),
-        )
+        Some(bound(&segments)?.saturating_add(deferred))
     }
 
     /// Mutations a collection's segments recorded since its last checkpoint.
-    fn checkpoint_mutations(&self, collection: &str, manager: &Arc<SegmentManager>) -> u64 {
+    pub(super) fn checkpoint_mutations(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+    ) -> u64 {
         let before: HashMap<u64, u64> = {
             let versions = self.checkpoint_versions.read();
             let Some(previous) = versions.get(collection) else {

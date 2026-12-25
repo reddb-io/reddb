@@ -4560,7 +4560,7 @@ impl UnifiedStore {
         let release = release.filter(|_| {
             static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *LATE.get_or_init(|| {
-                let late = std::env::var("REDDB_TRIAL_LATE_PAGES").is_ok_and(|late| late == "1");
+                let late = std::env::var("REDDB_TRIAL_LATE_PAGES").map_or(true, |late| late != "0");
                 tracing::warn!(late, "TRIAL late pages");
                 late
             })

@@ -280,6 +280,60 @@ fn statements_between_the_slices_of_a_checkpoint_see_what_was_committed() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// More rows change than one delta takes, half of them behind the slices.
+/// Nobody waits for the checkpoint: the rows behind it are the next delta.
+#[test]
+fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
+    const ROWS: i64 = 40_000;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..ROWS);
+    store.checkpoint().expect("first checkpoint");
+    let paged = store.db().store();
+    // As a checkpoint by volume that the worker has taken over.
+    let in_flight = paged
+        .claim_volume_delta_handoff_for_test("scores")
+        .expect("no checkpoint in flight");
+    workload.add(0..5_000, 100);
+    let waits = || paged.volume_delta_telemetry().handoff_headroom_waits;
+    assert_eq!(waits(), 0);
+    let workload = Arc::new(Mutex::new(workload));
+    let gaps = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let workload = Arc::clone(&workload);
+        let gaps = Arc::clone(&gaps);
+        move || {
+            let gap = gaps.fetch_add(1, Ordering::AcqRel) as i64;
+            if gap >= 3 {
+                return;
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let first = 10_000 + gap * 2_000;
+                    let mut workload = workload.lock().expect("workload");
+                    workload.add(first..first + 2_000, 100);
+                });
+            });
+        }
+    };
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in slices");
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    assert!(gaps.load(Ordering::Acquire) >= 3);
+    assert_eq!(waits(), 0, "statements that waited for the checkpoint");
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    drop(in_flight);
+    let rows = workload.lock().expect("workload").rows.clone();
+    check(&store, &rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 const KILL: &str = "REDDB_TEST_KILL_IN_SLICES";
 const STORE: &str = "REDDB_TEST_KILL_IN_SLICES_STORE";
 

@@ -2558,6 +2558,11 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    /// Bytes in the queue of the lane that takes the old page contents.
+    pub(super) fn queued_image_bytes(&self) -> u64 {
+        self.primary().queue.queued_bytes()
+    }
+
     /// Control records need a durable boundary even when user DML is async.
     /// Observe each lane's queue end under its epoch lease: syncing only
     /// WalWriter would miss records that have been accepted but not drained yet.

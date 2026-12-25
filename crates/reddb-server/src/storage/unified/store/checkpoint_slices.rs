@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use super::commit::StoreCommitCoordinator;
 use super::*;
 
-/// A delta below this is written by the checkpoint itself.
-const SLICED_FROM_ROWS: usize = 2_048;
+/// A delta below this is written by the checkpoint itself, with the writers
+/// stopped: about 20 milliseconds.
+const SLICED_FROM_ROWS: usize = 512;
 /// How long a slice holds the writers. Its rows follow from what the slice
 /// before it took.
 const SLICE_HOLD: Duration = Duration::from_millis(5);
@@ -30,16 +31,26 @@ const SLICE_ROWS_MAX: usize = 4_096;
 /// A test runs statements between many slices of a short delta.
 #[cfg(test)]
 const SLICE_ROWS_MAX: usize = 256;
-/// Writers run at least as long as a slice held them.
+/// Writers run as long as a slice held them, and shorter when they change rows
+/// faster than the slices write them.
 const PAUSE_MIN: Duration = Duration::from_millis(1);
 const PAUSE_MAX: Duration = Duration::from_millis(25);
-/// Slices in a row that a reader may refuse before the checkpoint has to
-/// deal with it.
-const REFUSED_MAX: usize = 8;
-/// Each pass takes what was written during the one before it. A row that is
-/// changed all the time is written once by every pass, so there are few, and
-/// the checkpoint takes the rest.
-const PASSES_MAX: usize = 3;
+const PAUSE_SHARE_MIN: f64 = 1.0 / 16.0;
+/// Old page contents that wait in memory are written out between two slices.
+/// Left alone they grew long, and one slice wrote them all with the writers
+/// stopped.
+const IMAGES_WRITTEN_FROM: u64 = 1024 * 1024;
+/// How long a slice waits, with the writers stopped, for a reader of the base.
+const READER_WAIT: Duration = Duration::from_millis(2);
+/// How long the slices try again, with the writers running, before the
+/// checkpoint has to deal with a reader.
+const READER_PATIENCE: Duration = Duration::from_secs(3);
+/// Each pass takes what was written during the one before it, until so little
+/// is left that the checkpoint takes it.
+const PASSES_MAX: usize = 16;
+/// The large collections once more: writers filled the first ones while the
+/// others were written.
+const ROUNDS_MAX: usize = 4;
 
 /// The part of a delta that one call writes.
 #[derive(Clone, Copy)]
@@ -97,7 +108,7 @@ impl UnifiedStore {
     /// Write the large deltas of this store into their bases. Whatever is left
     /// out, and everything when the slices stop early, is written by the
     /// checkpoint that follows.
-    pub(super) fn publish_deltas_in_slices(&self) -> Result<(), StoreError> {
+    pub(crate) fn publish_deltas_in_slices(&self) -> Result<(), StoreError> {
         // TRIAL: a setting for comparisons only.
         if std::env::var("REDDB_TRIAL_SLICES").is_ok_and(|slices| slices == "0") {
             return Ok(());
@@ -105,41 +116,64 @@ impl UnifiedStore {
         let (Some(pager), Some(commit)) = (self.pager.as_ref(), self.commit.as_ref()) else {
             return Ok(());
         };
+        if self.is_read_only() || self.config.resident_memory_bytes_max.is_none() {
+            return Ok(());
+        }
         // Writers of a caller that holds them would wait for every slice.
         if self.vault_publication_lock.is_owned_by_current_thread() {
             return Ok(());
         }
         let mut names = self.list_collections();
         names.sort_unstable();
-        for name in names {
-            let Some(manager) = self.get_collection(&name) else {
-                continue;
-            };
-            if !manager.has_backing() {
-                continue;
+        for _ in 0..ROUNDS_MAX {
+            let mut written = false;
+            for name in &names {
+                let Some(manager) = self.get_collection(name) else {
+                    continue;
+                };
+                if manager.has_backing() {
+                    written |= self.publish_passes(pager, commit, name, &manager)? > 0;
+                }
             }
-            let mut before = usize::MAX;
-            let mut passes = 0;
-            let ended = loop {
-                if passes == PASSES_MAX {
-                    break "limit";
-                }
-                match self.publish_delta_in_slices(pager, commit, &name, &manager)? {
-                    Some(rows) => {
-                        passes += 1;
-                        if rows >= before {
-                            break "not shorter";
-                        }
-                        before = rows;
-                    }
-                    None => break "short, or left to the checkpoint",
-                }
-            };
-            if passes > 0 {
-                tracing::info!(collection = %name, passes, last_rows = before, ended, "the slices of a delta end");
+            if !written {
+                break;
             }
         }
         Ok(())
+    }
+
+    fn publish_passes(
+        &self,
+        pager: &Pager,
+        commit: &StoreCommitCoordinator,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+    ) -> Result<usize, StoreError> {
+        struct EndOfSlices<'a>(&'a UnifiedStore, &'a str);
+        impl Drop for EndOfSlices<'_> {
+            fn drop(&mut self) {
+                self.0.volume_deltas.end_slices(self.1);
+            }
+        }
+        let _end = EndOfSlices(self, name);
+        let mut before = usize::MAX;
+        let mut share = 1.0;
+        let mut passes = 0;
+        while passes < PASSES_MAX {
+            let Some(rows) = self.publish_delta_in_slices(pager, commit, name, manager, share)?
+            else {
+                break;
+            };
+            passes += 1;
+            if rows > before / 2 {
+                share = (share / 2.0).max(PAUSE_SHARE_MIN);
+            }
+            before = rows;
+        }
+        if passes > 0 {
+            tracing::info!(collection = %name, passes, last_rows = before, share, "the slices of a delta end");
+        }
+        Ok(passes)
     }
 
     /// One pass. Answers with the rows it listed, or `None` when the
@@ -150,6 +184,7 @@ impl UnifiedStore {
         commit: &StoreCommitCoordinator,
         name: &str,
         manager: &Arc<SegmentManager>,
+        share: f64,
     ) -> Result<Option<usize>, StoreError> {
         let Some(delta) = self.list_delta(name, manager) else {
             return Ok(None);
@@ -166,7 +201,7 @@ impl UnifiedStore {
         let mut deferred = Vec::new();
         let mut next = 0;
         let mut slice_rows = SLICE_ROWS_FIRST;
-        let mut refused = 0;
+        let mut refused: Option<Instant> = None;
         let mut slices = 0_usize;
         let mut held_total = Duration::ZERO;
         let mut held_max = Duration::ZERO;
@@ -189,14 +224,20 @@ impl UnifiedStore {
                 SliceOutcome::Written(rows) => {
                     deferred.extend(rows);
                     next = end;
-                    refused = 0;
+                    refused = None;
                     slices += 1;
                     #[cfg(test)]
                     SLICES_WRITTEN.with(|written| written.set(written.get() + 1));
                 }
-                SliceOutcome::Refused if refused < REFUSED_MAX => refused += 1,
                 SliceOutcome::Refused => {
+                    if refused.get_or_insert_with(Instant::now).elapsed() < READER_PATIENCE {
+                        std::thread::sleep(PAUSE_MAX);
+                        continue;
+                    }
                     tracing::info!(collection = %name, next, "a reader ends the slices of a delta");
+                    // What the slices wrote does not come again.
+                    deferred.extend_from_slice(&delta.rows[next..]);
+                    self.record_sliced_delta(name, manager, &delta, deferred);
                     return Ok(None);
                 }
                 SliceOutcome::Stopped(reason) => {
@@ -213,7 +254,14 @@ impl UnifiedStore {
                     hook();
                 }
             });
-            std::thread::sleep(held.clamp(PAUSE_MIN, PAUSE_MAX));
+            let resumed = Instant::now();
+            if commit.queued_image_bytes() >= IMAGES_WRITTEN_FROM {
+                commit.sync_pending().map_err(StoreError::Io)?;
+            }
+            // The fuller the next delta, the shorter the pause.
+            let share = share * (1.0 - 0.75 * self.room_used_behind_slices(name, manager));
+            let pause = held.mul_f64(share).clamp(PAUSE_MIN, PAUSE_MAX);
+            std::thread::sleep(pause.saturating_sub(resumed.elapsed()));
         }
         if !self.record_sliced_delta(name, manager, &delta, deferred) {
             return Ok(None);
@@ -232,6 +280,19 @@ impl UnifiedStore {
     }
 
     fn list_delta(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<ListedDelta> {
+        // An upper bound but for the removals from the base, without stopping
+        // the writers of a quiet collection.
+        if self.checkpoint_mutations(name, manager) + (manager.backing_removed_count() as u64)
+            < SLICED_FROM_ROWS as u64
+            && self
+                .checkpoint_versions
+                .read()
+                .get(name)
+                .and_then(|version| version.deferred_rows.as_ref())
+                .is_none_or(|rows| rows.len() < SLICED_FROM_ROWS)
+        {
+            return None;
+        }
         let _publication = self.lock_publication_for_pages();
         let (previous_segments, previous_deferred) = {
             let versions = self.checkpoint_versions.read();
@@ -255,10 +316,12 @@ impl UnifiedStore {
         if rows.len() < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
             return None;
         }
+        let revisions = manager.checkpoint_revisions();
+        self.volume_deltas.begin_list(name, revisions.clone());
         Some(ListedDelta {
             previous_segments,
             previous_deferred,
-            revisions: manager.checkpoint_revisions(),
+            revisions,
             rows,
         })
     }
@@ -430,7 +493,7 @@ impl UnifiedStore {
             tree,
             previous,
             &mut current,
-            Some(super::checkpoint_delta::deferrable_backing_wait(false)),
+            Some(READER_WAIT),
             None,
             None,
             Some(DeltaSlice {
