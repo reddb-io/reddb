@@ -1,6 +1,6 @@
 """shapes.py ROWS TURNS SHAPES KINDS NAME=PROGRAM...   SHAPES: clients x rows per INSERT, 8x500,16x1000. KINDS: key (growing key), index (and an index on a small group), random (and an index on random numbers).
-BUDGET in bytes. Loopback, made-up data, one fresh server per load. Server on CPUs 0 and 1, clients on 2 and 3; the statements are ready before the clock starts."""
-import json, multiprocessing as mp, os, re, shutil, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request
+BUDGET in bytes. Loopback, made-up data, one fresh server per load. Server on CPUs 0 and 1, clients on 2 and 3 (SERVER_CPUS, CLIENT_CPUS); the statements are ready before the clock starts."""
+import gzip, json, multiprocessing as mp, os, re, shutil, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request
 rows, turns = int(sys.argv[1]), int(sys.argv[2]); shapes = [tuple(map(int, s.split("x"))) for s in sys.argv[3].split(",")]; kinds = sys.argv[4].split(","); programs = [a.split("=", 1) for a in sys.argv[5:]]; WIRE, HTTP = 45798, 45796
 sys.argv = ["load", "0", str(WIRE), str(HTTP), "none"]
 from load import Wire, frame
@@ -20,14 +20,17 @@ def save():
         except urllib.error.HTTPError as e:
             if e.code != 503 or time.time() - t > 400: raise
 def client(k, clients, per, ready, go, q):
-    os.sched_setaffinity(0, {2, 3}); w = Wire(); w.s.settimeout(300); out = []
+    os.sched_setaffinity(0, eval(os.environ.get("CLIENT_CPUS", "{2, 3}"))); w = Wire(); w.s.settimeout(300); out = []
     todo = [frame("INSERT INTO t (code, grp, amount, note) VALUES " + ",".join(f"({i}, {i % 50}, {i * 7919 % 1000003}, '{NOTE}')" for i in range(s, min(s + per, rows)))) for s in range(k * per, rows, clients * per)]
     ready.release(); go.wait()
     for f in todo: t = time.time(); w.query(f); out.append((time.time(), time.time() - t))
     q.put(out)
+def keep(log, name):
+    # The server's own log of every run, compressed.
+    if os.path.exists(log): os.makedirs("logs", exist_ok=True); gzip.open(f"logs/{name}.gz", "wb").write(open(log, "rb").read())
 def one(turn, clients, per, kind, name, red):
     D = tempfile.mkdtemp(prefix="shape-", dir="/tmp"); log = open(D + "/log", "ab"); env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=os.environ["BUDGET"], RUST_LOG="info"); ps = []
-    p = subprocess.Popen(["taskset", "-c", "0,1", red, "server", "--no-auth", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+    p = subprocess.Popen(["taskset", "-c", os.environ.get("SERVER_CPUS", "0,1"), red, "server", "--no-auth", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
     try:
         for _ in range(240):
             try: w = Wire(); break
@@ -56,7 +59,7 @@ def one(turn, clients, per, kind, name, red):
     except Exception as e:
         print("SHAPEFAIL", name, clients, per, kind, turn, repr(e)[:300], open(D + "/log", errors="replace").read()[-800:], flush=True)
     finally:
-        [x.kill() for x in ps if x.is_alive()]; p.kill(); p.wait(); shutil.rmtree(D, True)
+        [x.kill() for x in ps if x.is_alive()]; p.kill(); p.wait(); keep(D + "/log", f"{clients}x{per}-{kind}-{name}-{turn}"); shutil.rmtree(D, True)
 got, fails = {}, 0
 for turn in range(turns):
     for clients, per in shapes:

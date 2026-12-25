@@ -55,6 +55,33 @@ jobs:
           chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
           lscpu | grep "Model name"; free -m | head -2
           BUDGET=$((${{ matrix.gib }} << 30)) python3 -u shapes.py 1000000 5 8x500,16x1000,48x500 ${{ matrix.kind }} v26=./red-v26 base=./red-base log=./red-log far=./red-far both=./red-both
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-load-${{ matrix.gib }}-${{ matrix.kind }}", path: logs, retention-days: 30, if-no-files-found: ignore }
+  large:
+    name: One million rows, 4 clients, 4 cores, ${{ matrix.gib }} GiB
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        gib: [2, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in v26 base far log both; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
+          lscpu | grep "Model name"; free -m | head -2
+          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py 1000000 5 4x1000,4x10000 key,index v26=./red-v26 base=./red-base log=./red-log far=./red-far both=./red-both
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-large-${{ matrix.gib }}", path: logs, retention-days: 30, if-no-files-found: ignore }
   update:
     name: One-row UPDATEs ${{ matrix.gib }} GiB
     needs: build
@@ -76,6 +103,9 @@ jobs:
           chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
           lscpu | grep "Model name"; free -m | head -2
           python3 -u package_updates.py saved 8 4 v26=./red-v26,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) base=./red-base,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) far=./red-far,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30))
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-update-${{ matrix.gib }}", path: logs, retention-days: 30, if-no-files-found: ignore }
   mixed:
     name: Mixed load ${{ matrix.mib }} MiB
     needs: build
@@ -99,6 +129,9 @@ jobs:
           rustc -O --edition 2021 -o load load.rs
           BUDGET=$((${{ matrix.mib }} << 20)) python3 -u mixed.py ./load 5 40 v26=./red-v26 base=./red-base far=./red-far 2>&1 | tee result.txt
           grep -q '^END' result.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-mixed-${{ matrix.mib }}", path: logs, retention-days: 30, if-no-files-found: ignore }
   lib:
     name: Library tests and Clippy
     runs-on: ubuntu-24.04

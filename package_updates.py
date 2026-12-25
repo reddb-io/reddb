@@ -1,7 +1,7 @@
 """package_updates.py KIND CLIENTS TURNS NAME=PROGRAM[,ENV=VALUE...]...   One-row UPDATEs on 1 million rows, server on 2 CPUs, 8 GiB.
 KIND saved: load, finished checkpoint, UPDATEs, kill, start. loaded: the same without the checkpoint. killed: load, kill, start.
 Loopback, made-up data, one fresh server per turn. Checks count and sum before and after the kill."""
-import bisect, collections, datetime, json, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import bisect, collections, datetime, gzip, json, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 KIND, USERS, TURNS = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); assert KIND in ("saved", "loaded", "killed")
 sides = [(a.split("=", 1)[0], a.split("=", 1)[1].split(",")) for a in sys.argv[4:]]
 ROWS, SECONDS, CLIENTS, WIRE, HTTP = 1000000, 60, 8, 45798, 45796
@@ -69,6 +69,7 @@ def turn(number, name, red, extra):
     finally:
         [x.kill() for x in many if x.is_alive()]
         if p: p.kill(); p.wait()
+        if os.path.exists(D + "/log"): os.makedirs("logs", exist_ok=True); gzip.open(f"logs/{KIND}-{number}-{name}.gz", "wb").write(open(D + "/log", "rb").read())
         shutil.rmtree(D, True)
 good = True
 for number in range(1, TURNS + 1):

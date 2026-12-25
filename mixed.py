@@ -1,6 +1,6 @@
 """mixed.py CLIENT TURNS SECONDS NAME=PROGRAM...   48 clients on 4 saved tables of 250,000 rows: reads, one-row UPDATEs, INSERTs. BUDGET in bytes. Linux; loopback, made-up data.
 Server on CPUs 1-3, client on CPU 0."""
-import json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request
+import gzip, json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request
 client, turns, seconds = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); programs = [a.split("=", 1) for a in sys.argv[4:]]
 P, W, T, ROWS = 17300, os.path.abspath("wmixed"), 4, 250000
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}
@@ -44,7 +44,7 @@ for turn in range(turns):
             for _, l in held[-1:]: print("   ", l[:600], flush=True)
             for l in [l for l in seen.splitlines() if re.search(r"elapsed_ms|waited|room|pressure|close together|inline", l) and "held writers" not in l][:6]: print("     LOG", l[:300], flush=True)
             got.setdefault((mix, name), []).append((r["per_s"], r["update"]["p99"], r["update"]["max"], r["insert"]["max"], b[1]))
-            p.kill(); p.wait()
+            p.kill(); p.wait(); os.makedirs("logs", exist_ok=True); gzip.open(f"logs/{mix.replace(',', '-')}-{name}-{turn}.gz", "wb").write(open(W + "/log", "rb").read())
 print("\n| mix | program | median per s | update p99 ms | longest update ms | longest insert ms | peak MiB |\n|---|---|---|---|---|---|---|")
 for (mix, name), v in sorted(got.items()): print(f"| {mix} | {name} | " + " | ".join(f"{statistics.median(x):.1f}" for x in zip(*v)) + " |")
 print("END")
