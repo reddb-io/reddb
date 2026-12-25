@@ -3,7 +3,8 @@
 lock: how long a large UPDATE outside a transaction takes, and how long a
       BEGIN on another connection waits meanwhile.
 idle: SELECT COUNT(*), SUM(v) when nothing else runs.
-The same work for both programs in alternating order. Loopback, made-up data."""
+The same work for both programs in alternating order. Loopback, made-up data.
+holds: the same as beside, with the holders of the lock."""
 import json, os, shutil, socket, statistics, struct, subprocess, sys, threading, time, urllib.request
 
 PORT = 16100
@@ -163,13 +164,20 @@ def lock(program, turn, name, show):
         process.wait()
 
 
-def beside(program, turn, name, show):
+def holds(program, turn, name, show):
+    beside(program, turn, name, show, quiet=False)
+    beside(program, turn, name, show, only=("begin",))
+
+
+def beside(program, turn, name, show, only=None, quiet=True):
     """How long other statements wait while a large UPDATE runs."""
     rows = 172_800
     process = start(program, "file", 4)
     connection = fill(rows)
     asked = {"sum": "SELECT COUNT(*) AS n, SUM(v) AS s FROM t", "count": "SELECT COUNT(*) AS n FROM t",
              "key": "SELECT v FROM t WHERE id = 77", "other table": "SELECT COUNT(*) AS n FROM u", "begin": "BEGIN"}
+    asked = {what: sql for what, sql in asked.items() if not only or what in only}
+    label = f"only {only[0]}" if only else "beside"
     connection.query("CREATE TABLE u (id INT PRIMARY KEY)")
     connection.query("INSERT INTO u (id) VALUES (1), (2)")
     for k in range(3):
@@ -189,14 +197,21 @@ def beside(program, turn, name, show):
         others = [threading.Thread(target=ask_often, args=(what,)) for what in asked]
         [t.start() for t in others]
         time.sleep(.2)
-        began = time.perf_counter()
+        began, first, used = time.perf_counter(), time.time(), cpu(process)
         connection.query("UPDATE t SET v = v + 1")
-        took = time.perf_counter() - began
+        took, used = time.perf_counter() - began, cpu(process) - used
         stop.set()
         [t.join() for t in others]
-        show("UPDATE", k, dict(statement_ms=took * 1e3))
+        show(f"{label}: UPDATE", k, dict(statement_ms=took * 1e3, cpu_ms=used * 1e3))
+        if not quiet or only:
+            time.sleep(.5)
+            for line in open(WORK + "/log", errors="replace"):
+                if line.startswith(("HOLD", "WAIT")):
+                    end = (int(line.split("ends ")[1].split(":")[0]) / 1e3 - first)
+                    if end > 0:
+                        print(f"LOCK {name} {turn} {label} {k} at {end:.1f} of {took:.1f} s:", line.strip()[:900])
         for what, found in waits.items():
-            show(f"beside: {what}", k, dict(longest_ms=max(found) * 1e3, answers=len(found)))
+            show(f"{label}: {what}", k, dict(longest_ms=max(found) * 1e3, answers=len(found)))
     check(rows, rows * 3)
     process.kill()
     process.wait()
@@ -295,4 +310,4 @@ def main(kind, turns, programs):
     print("END", flush=True)
 
 
-main({"lock": lock, "idle": idle, "profile": profile, "beside": beside}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])
+main({"lock": lock, "idle": idle, "profile": profile, "beside": beside, "holds": holds}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])

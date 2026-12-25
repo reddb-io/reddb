@@ -1,13 +1,15 @@
 name: CI
 on:
   push:
-    branches: [validate/idle-read-time]
+    branches: [validate/lock-holds]
 permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
+  CARGO_PROFILE_RELEASE_FAST_STRIP: none
+  CARGO_PROFILE_RELEASE_FAST_OPT_LEVEL: 3
 jobs:
   speed:
     name: Before and after, ${{ matrix.kind }}
@@ -15,8 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {kind: idle, turns: 12, old: "96f1109d46cf7ebeaaa6802c905cda987d6781f1", new: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
-          - {kind: beside, turns: 4, old: "96f1109d46cf7ebeaaa6802c905cda987d6781f1", new: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
+          - {kind: holds, turns: 2, old: "96f1109d46cf7ebeaaa6802c905cda987d6781f1", new: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -29,9 +30,10 @@ jobs:
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           rustup show active-toolchain || rustup toolchain install
-          mkdir "$RUNNER_TEMP/pkg"; cp .github/large.py "$RUNNER_TEMP/pkg/"
+          mkdir "$RUNNER_TEMP/pkg"; cp .github/large.py .github/holds.py "$RUNNER_TEMP/pkg/"
           for x in old=${{ matrix.old }} new=${{ matrix.new }}; do
-            git checkout -q --detach ${x#*=}
+            git checkout -qf --detach ${x#*=}
+            python3 "$RUNNER_TEMP/pkg/holds.py"
             cargo build --locked --profile release-fast -p reddb-io --bin red
             cp target/release-fast/red "$RUNNER_TEMP/pkg/red-${x%%=*}"; echo "$x" >> "$RUNNER_TEMP/pkg/source.txt"
           done
