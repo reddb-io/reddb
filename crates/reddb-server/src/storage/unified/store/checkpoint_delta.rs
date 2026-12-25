@@ -636,10 +636,15 @@ enum PrewriteEpochState {
 struct ListedForSlices {
     /// Another number for every pass.
     list: u64,
+    behind: Arc<RowsBehindSlices>,
+}
+
+/// Counted under a lock of its own: that reads thousands of changes, and the
+/// statements of other collections need the tracker meanwhile.
+struct RowsBehindSlices {
     since: Vec<(u64, u64)>,
-    /// Rows changed since, counted when `counted_at` changes were recorded.
-    counted: usize,
-    counted_at: u64,
+    /// Rows changed since, and the changes recorded when they were counted.
+    counted: parking_lot::Mutex<(usize, u64)>,
 }
 
 /// Changes after which the rows behind the slices are counted again.
@@ -746,9 +751,10 @@ impl VolumeDeltaCoordinator {
         state.lists += 1;
         let list = ListedForSlices {
             list: state.lists,
-            since,
-            counted: 0,
-            counted_at: 0,
+            behind: Arc::new(RowsBehindSlices {
+                since,
+                counted: parking_lot::Mutex::new((0, 0)),
+            }),
         };
         state.slices.insert(collection.to_owned(), list);
         self.slices_count
@@ -776,24 +782,26 @@ impl VolumeDeltaCoordinator {
         if !self.has_slices() {
             return None;
         }
-        let mut state = self.state.lock();
-        let listed = state.slices.get_mut(collection)?;
+        let (list, listed) = {
+            let state = self.state.lock();
+            let listed = state.slices.get(collection)?;
+            (listed.list, Arc::clone(&listed.behind))
+        };
+        let mut counted = listed.counted.lock();
         // A statement records two or three changes for a row.
         let changes = revisions_delta(&manager.checkpoint_revisions(), &listed.since);
-        let behind = |listed: &ListedForSlices| {
-            let later = changes.saturating_sub(listed.counted_at);
-            listed
-                .counted
-                .saturating_add(usize::try_from(later).unwrap_or(usize::MAX))
-        };
-        if behind(listed) >= limit && changes.saturating_sub(listed.counted_at) >= COUNT_AGAIN_AFTER
-        {
-            listed.counted = manager
-                .checkpoint_mutations_since(&listed.since)
-                .map_or(usize::MAX, |rows| rows.len());
-            listed.counted_at = changes;
+        let later = changes.saturating_sub(counted.1);
+        let behind = counted
+            .0
+            .saturating_add(usize::try_from(later).unwrap_or(usize::MAX));
+        if behind < limit || later < COUNT_AGAIN_AFTER {
+            return Some((list, behind));
         }
-        Some((listed.list, behind(listed)))
+        let rows = manager
+            .checkpoint_mutations_since(&listed.since)
+            .map_or(usize::MAX, |rows| rows.len());
+        *counted = (rows, changes);
+        Some((list, rows))
     }
 
     /// Wait until the checkpoint of a collection ends or begins to write its
@@ -2780,17 +2788,37 @@ impl UnifiedStore {
 
     /// Changed rows the next checkpoint of a collection has to write, or more
     /// than those. `None` if it copies the collection in any case.
-    fn rows_of_next_delta(&self, collection: &str, manager: &Arc<SegmentManager>) -> Option<usize> {
+    pub(super) fn rows_of_next_delta(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+    ) -> Option<usize> {
         if manager.backing_root_page().unwrap_or(0) == 0 {
             return None;
+        }
+        // The slices take the rows of their list. Those behind it are the next
+        // delta. A statement may ask for half of the limit.
+        let exact_from = self.announced_rows_limit(collection) / 2;
+        if let Some((_, rows)) = self
+            .volume_deltas
+            .rows_behind_slices(collection, manager, exact_from)
+        {
+            return Some(rows);
         }
         if let Some(rows) = self.checkpoint_row_bound(collection, manager) {
             return Some(rows);
         }
-        // Not known at the moment, or the journal is past its end.
+        // A checkpoint holds the base at the moment, or the journal is past
+        // its end. More changes than the journal takes say nothing about the
+        // rows, and the journal still may.
         usize::try_from(self.checkpoint_mutations(collection, manager))
             .ok()
             .filter(|&rows| rows <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX)
+            .or_else(|| {
+                self.checkpoint_row_bound_with(collection, manager, |segments| {
+                    manager.checkpoint_row_bound_beside_base(segments)
+                })
+            })
     }
 
     /// Rows of this thread's statement are in the journal now, where the next
