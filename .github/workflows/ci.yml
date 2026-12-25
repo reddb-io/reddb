@@ -39,4 +39,4 @@ jobs:
       - run: rm -rf target/nextest
       - name: Tests
         if: always()
-        run: red=0; for i in $(seq 20); do if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  -E 'test(every_writing_route_waits_for_the_commit_policy) | test(failed_write_tests::) | test(b359_counters_refuse)'; then echo RUN $i ok; else echo RUN $i RED; red=$((red+1)); fi; done; echo "=== of 20: red $red"; [ $red = 0 ]
+        run: red=0; for i in $(seq 20); do if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  -E 'test(every_writing_route_waits_for_the_commit_policy) | test(failed_write_tests::) | test(b359_counters_refuse)'; then echo RUN $i ok; else echo RUN $i RED; red=$((red+1)); fi; done; echo "=== of 20, red $red"; [ $red = 0 ]
