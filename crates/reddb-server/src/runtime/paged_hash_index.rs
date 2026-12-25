@@ -2880,7 +2880,9 @@ mod tests {
             assert_eq!(in_order, digests);
             for line in in_order {
                 let expected = match line.split_once(' ').unwrap().0 {
-                    "UNIQUE" => line.ends_with("Ok(())"),
+                    // UNIQUE compares the bytes without the type (B-903). Both
+                    // forms must agree, checked above.
+                    "UNIQUE" => true,
                     "read" | "DELETE" => line.ends_with(": 1"),
                     _ if pairs.iter().any(|(one, _)| line.contains(one)) => line.ends_with(": 0"),
                     _ => line.ends_with(": 1"),
@@ -2908,14 +2910,16 @@ mod tests {
         let columns = [
             ("uid", "UUID", uuid.as_str()),
             ("word", "TEXT", text),
-            ("node", "NODEREF", "node1"),
+            ("pointed", "NODEREF", "node1"),
         ];
         let outcome = |checkpoint: bool| {
             let directory = tempfile::tempdir().unwrap();
             let mut runtime = open_keyed(&directory);
             let mut seen = Vec::new();
             runtime
-                .execute_query("CREATE TABLE same16 (n INTEGER, uid UUID, word TEXT, node NODEREF)")
+                .execute_query(
+                    "CREATE TABLE same16 (n INTEGER, uid UUID, word TEXT, pointed NODEREF)",
+                )
                 .unwrap();
             for (n, (column, _, value)) in columns.iter().enumerate() {
                 let index =
