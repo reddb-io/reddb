@@ -333,7 +333,7 @@ impl LeaseLifecycle {
         let Some(publication) = &self.snapshot_publication else {
             return;
         };
-        if let Err(err) = publication.note_clean_stop() {
+        if let Err(err) = publication.note_clean_stop(None) {
             // Without the note the files count as changed and are kept.
             tracing::warn!(
                 target: "reddb::serverless::lease",

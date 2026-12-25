@@ -2735,6 +2735,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_statement_asks_once_for_the_embedding_of_a_constant_text() {
+        let (runtime, count) = runtime_with_counting_embeddings();
+        let requests = || count.swap(0, std::sync::atomic::Ordering::SeqCst);
+        for sql in [
+            "CREATE TABLE notes (id INT, body TEXT, e VECTOR(2))",
+            "INSERT INTO notes (id, body) VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        requests();
+        for (sql, expected) in [
+            (
+                "SELECT id FROM notes WHERE EMBED('hello', 'venice') IS NOT NULL",
+                1,
+            ),
+            ("SELECT EMBED('hello', 'venice') AS e FROM notes", 1),
+            ("UPDATE notes SET e = EMBED('hello', 'venice')", 1),
+            (
+                "DELETE FROM notes WHERE EMBED('hello', 'venice') IS NULL",
+                1,
+            ),
+            (
+                "SELECT id FROM notes WHERE EMBED('a', 'venice') = EMBED('b', 'venice')",
+                2,
+            ),
+            ("SELECT EMBED(body, 'venice') AS e FROM notes", 3),
+        ] {
+            runtime.execute_query(sql).expect(sql);
+            assert_eq!(requests(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_slow_provider_does_not_hold_rows() {
+        let (runtime, _) = runtime_with_counting_embeddings();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        for sql in [
+            "CREATE TABLE notes (id INT, body TEXT)".to_string(),
+            "INSERT INTO notes (id, body) VALUES (1, 'x')".to_string(),
+            format!("SET CONFIG ai.providers.venice.base_url = '{base}'"),
+        ] {
+            runtime.execute_query(&sql).expect(&sql);
+        }
+        for sql in [
+            "SELECT id FROM notes WHERE EMBED('hello', 'venice') IS NULL",
+            "DELETE FROM notes WHERE EMBED('hello', 'venice') IS NULL",
+        ] {
+            let reader = runtime.clone();
+            let statement = thread::spawn(move || reader.execute_query(sql).map(|_| ()));
+            let (mut stream, _) = listener.accept().expect("request");
+            parse_http_request(&mut stream);
+            // The provider has the request and has not answered yet.
+            let (finished, wait) = std::sync::mpsc::channel();
+            let writer = runtime.clone();
+            thread::spawn(move || {
+                let write = writer.execute_query("INSERT INTO notes (id, body) VALUES (2, 'y')");
+                finished.send(write.map(|_| ())).expect("send");
+            });
+            let write = wait.recv_timeout(std::time::Duration::from_secs(10));
+            const BODY: &str = r#"{"data":[{"index":0,"embedding":[0.1,0.2]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            )
+            .expect("answer");
+            drop(stream);
+            write
+                .unwrap_or_else(|_| panic!("the write waits for the provider: {sql}"))
+                .expect("write");
+            statement.join().expect("thread").expect(sql);
+        }
+    }
+
+    #[test]
     fn embed_in_where_works_on_a_table_that_is_scanned_in_parallel() {
         use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
         let (runtime, count) = runtime_with_counting_embeddings();

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -283,6 +283,179 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_during_a_slow_first_copy_reach_the_replica() {
     write_during_a_slow_copy(ReplicationConfig::primary(), StorageDeployPreset::Embedded).await;
+}
+
+/// Forwards connections to `target` and counts the bytes that come back.
+fn counting_line(target: SocketAddr) -> (SocketAddr, Arc<AtomicU64>) {
+    fn forward(mut from: TcpStream, mut to: TcpStream, count: Option<Arc<AtomicU64>>) {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read @ 1..) = from.read(&mut buffer) {
+            if let Some(count) = &count {
+                count.fetch_add(read as u64, Ordering::Relaxed);
+            }
+            if to.write_all(&buffer[..read]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    }
+    let received = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&received);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting line");
+    let address = listener.local_addr().expect("counting line address");
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(target) else {
+                continue;
+            };
+            let (client2, server2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let count = Arc::clone(&count);
+            std::thread::spawn(move || forward(client, server, None));
+            std::thread::spawn(move || forward(server2, client2, Some(count)));
+        }
+    });
+    (address, received)
+}
+
+/// Make the primary offer a copy that only a newer release can read.
+fn publish_a_copy_of_a_newer_release(primary: &RedDBRuntime) {
+    let piece = 4 * 1024 * 1024;
+    let plan = primary.primary_replica_file_plan().expect("file plan");
+    let copy = primary
+        .create_primary_replica_basebackup(piece)
+        .expect("make a copy")
+        .expect("the primary has a copy");
+    assert!(copy.chunks.len() > 2, "only {} pieces", copy.chunks.len());
+    let mut bytes = copy
+        .read_snapshot_parts(plan.basebackup_dir())
+        .expect("read the copy");
+    bytes[4..8].copy_from_slice(&1000u32.to_le_bytes());
+    let backup =
+        reddb_file::BaseBackupPlan::new(copy.timeline, copy.start_lsn, copy.checkpoint_lsn);
+    let path = plan.basebackup_path(&backup);
+    // The pieces of a published copy are never replaced.
+    std::fs::remove_file(&path).expect("remove the manifest");
+    plan.write_basebackup_snapshot_parts(backup, &bytes, piece)
+        .expect("write the pieces")
+        .write_to_path(path)
+        .expect("write the manifest");
+}
+
+/// A copy of a newer release can never be opened, so a replica fetches one
+/// piece of it and then waits for an update with the rows that it has (B-845).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_stops_copying_when_it_needs_an_update() {
+    let directory = tempfile::tempdir().expect("test directory");
+    let storage = StorageDeployPreset::PrimaryReplicaDev;
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_storage_profile(storage.selection())
+            .expect("primary storage")
+            .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(20)),
+    )
+    .expect("primary runtime");
+    for sql in [
+        "CREATE TABLE big (id INTEGER, body TEXT)",
+        "CREATE TABLE counters (id INTEGER, n INTEGER)",
+        "INSERT INTO counters (id, n) VALUES (1, 1)",
+    ] {
+        primary.execute_query(sql).expect("prepare the primary");
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
+    let address = listener.local_addr().expect("listener address");
+    let server = RedDBGrpcServer::with_options(
+        primary.clone(),
+        GrpcServerOptions {
+            bind_addr: address.to_string(),
+            tls: None,
+        },
+        Arc::new(AuthStore::new(AuthConfig::default())),
+    );
+    let server = tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
+    let (line, received) = counting_line(address);
+    let replica_path = directory.path().join("replica.rdb");
+    let start = || {
+        let path = replica_path.clone();
+        tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_storage_profile(storage.selection())
+                    .expect("replica storage")
+                    .with_replication(ReplicationConfig::replica(format!("http://{line}"))),
+            )
+            .expect("the replica starts")
+        })
+    };
+    let stop = |replica| tokio::task::spawn_blocking(move || drop::<RedDBRuntime>(replica));
+    let replica = start().await.expect("replica thread");
+    let old = counters(&primary);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !replication_status(&replica).contains("healthy") {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            replication_status(&replica)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(counters(&replica), old);
+    stop(replica).await.expect("stop the replica");
+
+    // While it is away, the primary drops the changes that it needs.
+    let replication = primary.primary_replication().expect("primary");
+    for row in 0..60 {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+                body(row)
+            ))
+            .expect("insert");
+        primary
+            .execute_query(&format!("UPDATE counters SET n = {row} WHERE id = 1"))
+            .expect("update");
+    }
+    replication
+        .prune_retained_wal_through(replication.current_logical_lsn())
+        .expect("prune");
+    publish_a_copy_of_a_newer_release(&primary);
+
+    for start_number in 1..=2 {
+        received.store(0, Ordering::Relaxed);
+        let replica = start().await.expect("replica thread");
+        // The replica stores its state, so the second start shows it at once.
+        // Wait for this start's own copy, and until nothing more arrives.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let before = received.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let total = received.load(Ordering::Relaxed);
+            let status = replication_status(&replica);
+            if total > 1024 * 1024
+                && total - before < 64 * 1024
+                && status.contains("update_required")
+            {
+                assert!(status.contains("needs an update"), "{status}");
+                // One piece of the copy and one of the image, both as hex.
+                assert!(
+                    total < 20 * 1024 * 1024,
+                    "start {start_number}: {total} bytes"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "start {start_number}, {} MB received: {status}",
+                total >> 20
+            );
+        }
+
+        assert_eq!(counters(&replica), old, "start {start_number}");
+        let staging = reddb_file::layout::rebootstrap_staging_root(&replica_path);
+        assert!(!staging.exists(), "the piece is still on the disk");
+        assert!(!reddb_file::layout::rebootstrap_pending_path(&replica_path).exists());
+        stop(replica).await.expect("stop the replica");
+    }
+    server.abort();
 }
 
 /// The primary may drop the changes of a replica that is too far behind. Then

@@ -22,6 +22,10 @@
 #[path = "../../common/mod.rs"]
 mod common;
 
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 use std::sync::Arc;
 
 use common::{jwks_server, jwt_mint};
@@ -36,7 +40,7 @@ use reddb::wire::redwire::{
 use reddb::RedDBRuntime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 const AUDIENCE: &str = "reddb-redwire-test";
 
@@ -65,12 +69,7 @@ async fn start_server() -> ServerHandles {
     let validator = OAuthValidator::with_verifier(config, jwt_mint::build_verifier());
     validator.set_jwks(vec![jwt_mint::build_jwk_for_validator()]);
 
-    // Bind redwire listener on :0; capture addr; let it serve.
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind redwire");
-    let addr = listener.local_addr().expect("local_addr");
-    drop(listener);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
     let cfg = RedWireConfig {
@@ -80,7 +79,9 @@ async fn start_server() -> ServerHandles {
     };
     let issuer = jwks.issuer.clone();
     tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, runtime).await;
+        start_redwire_listener(cfg, runtime)
+            .await
+            .expect("RedWire server");
     });
     // Give the listener a moment to bind.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

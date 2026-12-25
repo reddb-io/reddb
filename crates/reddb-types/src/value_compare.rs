@@ -144,6 +144,7 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
             matches!(value, Value::Float(number) if number.is_finite())
         }),
         DataType::DecimalText => read(target).or_else(|| read(DataType::Decimal)),
+        DataType::Time => read(target).or_else(|| time_beside_a_column(text)),
         DataType::Integer
         | DataType::UnsignedInteger
         | DataType::BigInt
@@ -160,10 +161,7 @@ pub fn text_as_type(text: &str, target: DataType) -> Option<Value> {
 /// currency.
 pub fn is_unreadable(literal: &Value, target: DataType) -> bool {
     match literal {
-        // `10:00:00.5` is no TIME, but its text sorts among the others.
-        Value::Text(text) => {
-            target != DataType::Time && reads_text(target) && text_as_type(text, target).is_none()
-        }
+        Value::Text(text) => reads_text(target) && text_as_type(text, target).is_none(),
         number => {
             let compares_with_numbers = matches!(
                 target,
@@ -245,6 +243,26 @@ pub fn shared_number(value: &Value, target: DataType) -> Option<f64> {
 
 const DAY_MS: i64 = 86_400_000;
 
+/// A time that an INSERT refuses, but that has a place among the others: the
+/// end of the day, and a time with milliseconds.
+fn time_beside_a_column(text: &str) -> Option<Value> {
+    if matches!(text, "24:00" | "24:00:00") {
+        return Some(Value::Time(DAY_MS as u32));
+    }
+    let (seconds, fraction) = text.split_once('.')?;
+    let fraction = fraction.trim_end_matches('0');
+    let is_whole = seconds.matches(':').count() == 2;
+    if !is_whole || fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let Ok(Value::Time(start)) = crate::coerce::coerce(seconds, DataType::Time, None) else {
+        return None;
+    };
+    Some(Value::Time(
+        start + format!("{fraction:0<3}").parse::<u32>().ok()?,
+    ))
+}
+
 fn moment(text: &str, target: DataType) -> Option<Value> {
     if target != DataType::Date {
         // Digits are the number that the column stores.
@@ -286,7 +304,6 @@ fn compare_with_text(typed: &Value, text: &str) -> Option<Option<Ordering>> {
         Some(parsed) => Some(
             compare_typed(typed, &parsed).unwrap_or_else(|| partial_compare_values(typed, &parsed)),
         ),
-        None if target == DataType::Time => None,
         None => Some(None),
     }
 }
@@ -772,6 +789,9 @@ mod tests {
             (Value::Latitude(9_500_000), Value::Float(10.0), Less),
             (Value::Ipv4(0x0900_0001), text("50.0.0.1"), Less),
             (Value::Time(36_000_000), text("9:00"), Greater),
+            (Value::Time(36_000_000), text("10:00:00.5"), Less),
+            (Value::Time(36_000_000), text("10:00:00.000"), Equal),
+            (Value::Time(36_000_000), text("24:00:00"), Less),
         ] {
             let order = compare_by_type(&left, &right);
             assert_eq!(order, Some(Some(expected)), "{left:?} and {right:?}");
@@ -786,6 +806,7 @@ mod tests {
             (Value::Date(day), text("yesterday")),
             (Value::Decimal(1), text("cheap")),
             (Value::Decimal(1), text("")),
+            (Value::Time(1), text("not a time")),
             (Value::money("USD", 1, 0), Value::money("BRL", 1, 0)),
         ] {
             assert_eq!(
@@ -796,7 +817,6 @@ mod tests {
         }
         for (left, right) in [
             (Value::Integer(9), text("50")),
-            (Value::Time(36_000_000), text("10:00:00.5")),
             (text("a"), text("b")),
             (Value::Boolean(true), text("true")),
             (Value::Null, Value::Date(day)),
@@ -894,6 +914,11 @@ mod tests {
             ("many", DataType::Integer),
             ("NaN", DataType::Float),
             ("50", DataType::Money),
+            ("noon", DataType::Time),
+            ("", DataType::Time),
+            ("25:00:00", DataType::Time),
+            ("10:00.5", DataType::Time),
+            ("10:00:00.1234", DataType::Time),
         ] {
             assert!(
                 is_unreadable(&Value::text(text), target),

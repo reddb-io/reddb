@@ -737,8 +737,9 @@ impl RedDBRuntime {
         self.resolved_rls_policies(table, role, PolicyAction::Select, kind, true)
     }
 
-    /// Whether a row policy with a subquery was ever loaded. Its result depends
-    /// on tables that the statement does not name, so results are not cached.
+    /// Whether a row policy with a subquery, a secret or an embedding was ever
+    /// loaded. Its result depends on more than the tables that the statement
+    /// names, so results are not cached.
     pub(crate) fn has_subquery_policies(&self) -> bool {
         self.inner
             .rls_subquery_policies
@@ -746,7 +747,9 @@ impl RedDBRuntime {
     }
 
     pub(super) fn note_subquery_policy(&self, policy: &CreatePolicyQuery) {
-        if filter_has_subquery(&policy.using) {
+        if filter_has_subquery(&policy.using)
+            || any_expr(&policy.using, &super::statement_values::needs_preparation)
+        {
             self.inner
                 .rls_subquery_policies
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -850,7 +853,11 @@ impl RedDBRuntime {
         policy: &Arc<CreatePolicyQuery>,
         binds_exists: bool,
     ) -> RedDBResult<Filter> {
-        if !self.has_subquery_policies() || !filter_has_subquery(&policy.using) {
+        if !self.has_subquery_policies() {
+            return Ok((*policy.using).clone());
+        }
+        super::statement_values::prepare_condition(&policy.using)?;
+        if !filter_has_subquery(&policy.using) {
             return Ok((*policy.using).clone());
         }
         let identity = current_auth_identity();
@@ -1153,16 +1160,9 @@ mod tests {
                     }
                 }
                 // Elsewhere a value that cannot be computed counts as NULL.
-                let refused = ![
-                    "JOIN",
-                    "HAVING MIN",
-                    "SELECT CASE",
-                    "ORDER BY",
-                    "(2,",
-                    "(3,",
-                ]
-                .iter()
-                .any(|part| statement.contains(part));
+                let refused = !["HAVING MIN", "SELECT CASE", "ORDER BY", "(2,", "(3,"]
+                    .iter()
+                    .any(|part| statement.contains(part));
                 if answer("seen").is_err() != refused {
                     wrong.push(format!("{table}: {statement}: {:?}", answer("seen")));
                 }

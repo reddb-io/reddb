@@ -2,6 +2,8 @@
 //!
 //! Utility functions for filtering, similarity calculation, and text extraction.
 
+use std::cmp::Ordering;
+
 use reddb_types::Value;
 
 use super::super::entity::{EntityData, EntityKind, UnifiedEntity};
@@ -32,7 +34,7 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
     match &entity.data {
         EntityData::Node(node) => node.get(field).cloned(),
         EntityData::Edge(edge) => edge.get(field).cloned(),
-        EntityData::Row(row) => row.get_by_name(field).cloned(),
+        EntityData::Row(row) => row.get_field(field).cloned(),
         EntityData::Vector(vec) => {
             if field == "content" {
                 vec.content.as_ref().map(|c| Value::text(c.clone()))
@@ -45,37 +47,68 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
     }
 }
 
-/// Match a filter against a value
-pub fn match_filter(value: &Option<Value>, op: &FilterOp, filter_value: &FilterValue) -> bool {
-    match (value, op, filter_value) {
-        (Some(Value::Text(s)), FilterOp::Equals, FilterValue::String(fs)) => &**s == fs.as_str(),
-        (Some(Value::Integer(i)), FilterOp::Equals, FilterValue::Int(fi)) => *i == *fi,
-        (Some(Value::Float(f)), FilterOp::Equals, FilterValue::Float(ff)) => {
-            (*f - *ff).abs() < 0.0001
-        }
-        (Some(Value::Boolean(b)), FilterOp::Equals, FilterValue::Bool(fb)) => *b == *fb,
-
-        (Some(Value::Text(s)), FilterOp::Contains, FilterValue::String(fs)) => {
-            s.contains(fs.as_str())
-        }
-        (Some(Value::Text(s)), FilterOp::StartsWith, FilterValue::String(fs)) => {
-            s.starts_with(fs.as_str())
-        }
-        (Some(Value::Text(s)), FilterOp::EndsWith, FilterValue::String(fs)) => {
-            s.ends_with(fs.as_str())
-        }
-
-        (Some(Value::Integer(i)), FilterOp::GreaterThan, FilterValue::Int(fi)) => *i > *fi,
-        (Some(Value::Integer(i)), FilterOp::LessThan, FilterValue::Int(fi)) => *i < *fi,
-        (Some(Value::Float(f)), FilterOp::GreaterThan, FilterValue::Float(ff)) => *f > *ff,
-        (Some(Value::Float(f)), FilterOp::LessThan, FilterValue::Float(ff)) => *f < *ff,
-
-        (None, FilterOp::IsNull, _) => true,
-        (Some(_), FilterOp::IsNotNull, _) => true,
-        (None, FilterOp::IsNotNull, _) => false,
-        (Some(_), FilterOp::IsNull, _) => false,
-
+/// Match a filter against a value. As in SQL, a comparison with a value that
+/// is missing or null is never true.
+pub fn match_filter(value: &Option<Value>, op: &FilterOp, expected: &FilterValue) -> bool {
+    let value = value.as_ref().filter(|value| !matches!(value, Value::Null));
+    let Some(value) = value else {
+        return *op == FilterOp::IsNull;
+    };
+    let order = |expected: &FilterValue| compare_with_filter(value, expected);
+    let text = |test: fn(&str, &str) -> bool| match (value, expected) {
+        (Value::Text(text), FilterValue::String(expected)) => test(text, expected),
         _ => false,
+    };
+    match op {
+        FilterOp::IsNull => false,
+        FilterOp::IsNotNull => true,
+        FilterOp::Equals => order(expected) == Some(Ordering::Equal),
+        FilterOp::NotEquals => {
+            !matches!(expected, FilterValue::Null) && order(expected) != Some(Ordering::Equal)
+        }
+        FilterOp::GreaterThan => order(expected) == Some(Ordering::Greater),
+        FilterOp::GreaterThanOrEquals => order(expected).is_some_and(Ordering::is_ge),
+        FilterOp::LessThan => order(expected) == Some(Ordering::Less),
+        FilterOp::LessThanOrEquals => order(expected).is_some_and(Ordering::is_le),
+        FilterOp::Contains => text(|text, part| text.contains(part)),
+        FilterOp::StartsWith => text(|text, part| text.starts_with(part)),
+        FilterOp::EndsWith => text(|text, part| text.ends_with(part)),
+        FilterOp::In => match expected {
+            FilterValue::List(items) => items
+                .iter()
+                .any(|item| order(item) == Some(Ordering::Equal)),
+            _ => false,
+        },
+        FilterOp::Between => match expected {
+            FilterValue::Range(low, high) => {
+                order(low).is_some_and(Ordering::is_ge) && order(high).is_some_and(Ordering::is_le)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// `None` when the two can't be compared.
+fn compare_with_filter(value: &Value, expected: &FilterValue) -> Option<Ordering> {
+    let whole = match value {
+        Value::Integer(number) | Value::BigInt(number) => Some(i128::from(*number)),
+        Value::UnsignedInteger(number) => Some(i128::from(*number)),
+        _ => None,
+    };
+    let number = || match value {
+        Value::Float(number) => Some(*number),
+        Value::Decimal(_) | Value::DecimalText(_) => value.display_string().parse().ok(),
+        _ => whole.map(|number| number as f64),
+    };
+    match (value, expected) {
+        (Value::Text(text), FilterValue::String(expected)) => Some((**text).cmp(expected.as_str())),
+        (Value::Boolean(value), FilterValue::Bool(expected)) => Some(value.cmp(expected)),
+        (_, FilterValue::Int(expected)) => match whole {
+            Some(whole) => Some(whole.cmp(&i128::from(*expected))),
+            None => number()?.partial_cmp(&(*expected as f64)),
+        },
+        (_, FilterValue::Float(expected)) => number()?.partial_cmp(expected),
+        _ => None,
     }
 }
 
@@ -131,6 +164,67 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Add the text in `value`, at any depth. A document keeps its fields in one
+/// JSON value. Names of fields are not text, or a common name would match all.
+fn push_text(value: &Value, parts: &mut Vec<String>) {
+    match value {
+        Value::Text(text) => parts.push(text.to_string()),
+        Value::Array(items) => items.iter().for_each(|item| push_text(item, parts)),
+        Value::Json(bytes) => {
+            let json = crate::document_body::decode_container_to_json(bytes)
+                .or_else(|| crate::json::from_slice(bytes).ok());
+            if let Some(json) = json {
+                push_json_text(&json, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_json_text(json: &crate::json::Value, parts: &mut Vec<String>) {
+    match json {
+        crate::json::Value::String(text) => parts.push(text.clone()),
+        crate::json::Value::Array(items) => {
+            items.iter().for_each(|item| push_json_text(item, parts));
+        }
+        crate::json::Value::Object(fields) => {
+            fields.values().for_each(|item| push_json_text(item, parts));
+        }
+        _ => {}
+    }
+}
+
+/// Extract the text of the named fields only. `columns` names the values of a
+/// row that is stored without names.
+pub fn extract_field_text(
+    entity: &UnifiedEntity,
+    columns: Option<&[String]>,
+    fields: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    for field in fields {
+        if let Some(value) = crate::runtime::search_field_value(entity, columns, field) {
+            push_text(&value, &mut parts);
+        }
+    }
+    parts.join(" ")
+}
+
+/// Is `word` the word `term` with a few wrong letters? One for a term of 4 to
+/// 7 letters, two for a longer one, none for a shorter one.
+pub fn is_similar_word(word: &str, term: &str) -> bool {
+    let term = term.trim_matches(|letter: char| !letter.is_alphanumeric());
+    let length = term.chars().count();
+    let wrong_letters = match length {
+        0..=3 => return false,
+        4..=7 => 1,
+        _ => 2,
+    };
+    // The lengths are cheap to compare, and rule out most words.
+    word.chars().count().abs_diff(length) <= wrong_letters
+        && reddb_types::text::levenshtein(word, term) <= wrong_letters
+}
+
 /// Extract searchable text from an entity
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
@@ -164,17 +258,13 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
         EntityData::Node(node) => {
             for (k, v) in &node.properties {
                 parts.push(k.clone());
-                if let Value::Text(s) = v {
-                    parts.push(s.to_string());
-                }
+                push_text(v, &mut parts);
             }
         }
         EntityData::Edge(edge) => {
             for (k, v) in &edge.properties {
                 parts.push(k.clone());
-                if let Value::Text(s) = v {
-                    parts.push(s.to_string());
-                }
+                push_text(v, &mut parts);
             }
         }
         EntityData::Row(row) => {
@@ -185,16 +275,12 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
             // text search on a freshly-created single row returns no hits.
             if !row.columns.is_empty() {
                 for col in &row.columns {
-                    if let Value::Text(s) = col {
-                        parts.push(s.to_string());
-                    }
+                    push_text(col, &mut parts);
                 }
             } else if let Some(named) = &row.named {
                 for (k, v) in named.iter() {
                     parts.push(k.clone());
-                    if let Value::Text(s) = v {
-                        parts.push(s.to_string());
-                    }
+                    push_text(v, &mut parts);
                 }
             }
         }

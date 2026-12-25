@@ -85,6 +85,38 @@ pub(crate) fn guarding_secret(name: &'static str) -> Option<String> {
     }
 }
 
+/// Variables that earlier versions of the documentation named, but that the
+/// server never read, with what to use instead. A server that was meant to be a
+/// replica started alone, with an empty database, and accepted writes.
+const NEVER_READ: &[(&str, &str)] = &[
+    ("RED_REPLICATION_MODE", "REDDB_NODE_ROLE"),
+    ("RED_PRIMARY_ADDR", "REDDB_PRIMARY_ADDR"),
+    (
+        "RED_PRIMARY_COMMIT_ACK_N",
+        "RED_PRIMARY_COMMIT_POLICY=ack_n=<number>",
+    ),
+    (
+        "RED_PRIMARY_COMMIT_DEADLINE_MS",
+        "RED_REPLICATION_ACK_TIMEOUT_MS",
+    ),
+    ("RED_DATA_DIR", "REDDB_DATA_PATH"),
+    ("RED_HTTP_BIND_ADDR", "REDDB_HTTP_BIND_ADDR"),
+    ("RED_GRPC_BIND_ADDR", "REDDB_GRPC_BIND_ADDR"),
+    ("RED_LOG_DIR", "--log-dir"),
+    ("RED_LOG_LEVEL", "RUST_LOG"),
+    ("RED_LOG_FORMAT", "--log-format"),
+    ("RED_LOG_ROTATION_KEEP_DAYS", "--log-keep-days"),
+];
+
+/// One warning for each variable that is set, but never read.
+pub(crate) fn ignored_variable_warnings() -> Vec<String> {
+    NEVER_READ
+        .iter()
+        .filter(|(name, _)| std::env::var_os(name).is_some())
+        .map(|(name, instead)| format!("{name} is set, but it has no effect; use {instead}"))
+        .collect()
+}
+
 /// `RED_ADMIN_TOKEN` or its `_FILE` setting, when it is set without a value and
 /// there is no token.
 pub(crate) fn empty_admin_token_setting() -> Option<&'static str> {

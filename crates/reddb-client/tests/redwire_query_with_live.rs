@@ -1,10 +1,13 @@
 #![cfg(feature = "redwire")]
 
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use reddb_client::{ErrorCode, Reddb, Value, ValueOut};
+
+#[path = "../../../tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 #[tokio::test]
 async fn red_uri_uses_redwire_transport() {
@@ -37,7 +40,7 @@ async fn redwire_query_with_params_against_live_server() -> Result<(), Box<dyn s
         }
     };
 
-    let port = pick_free_port()?;
+    let port = free_port();
     // Held for the whole test: the TempDir guard removes the scratch DB
     // directory on drop (incl. panic), after the server is stopped below.
     let data_dir = tempfile::Builder::new()
@@ -117,13 +120,6 @@ async fn wait_for_client(port: u16) -> Result<Reddb, Box<dyn std::error::Error>>
         last_error.unwrap_or_else(|| "timed out".into())
     )
     .into())
-}
-
-fn pick_free_port() -> std::io::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 fn stop_server(server: &mut Child) {

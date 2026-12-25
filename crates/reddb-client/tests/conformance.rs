@@ -663,9 +663,13 @@ mod embedded {
 // ============================================================================
 
 #[cfg(feature = "redwire")]
+#[path = "../../../tests/support/free_port.rs"]
+mod free_port;
+
+#[cfg(feature = "redwire")]
 mod redwire {
+    use super::free_port::free_port;
     use super::*;
-    use std::net::TcpListener;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -730,7 +734,7 @@ mod redwire {
                 bin.display()
             );
 
-            let port = pick_free_port().expect("pick port");
+            let port = free_port();
             let data_dir = tempfile::Builder::new()
                 .prefix("reddb-test-rust-conformance-")
                 .tempdir()
@@ -817,12 +821,5 @@ mod redwire {
             last_error.unwrap_or_else(|| "timed out".into())
         )
         .into())
-    }
-
-    fn pick_free_port() -> std::io::Result<u16> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
-        Ok(port)
     }
 }

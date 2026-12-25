@@ -2091,10 +2091,10 @@ fn update_refuses_as_of_in_a_subquery() {
     }
 }
 
-/// A SELECT over a view uses only some of its own clauses (B-350). A LEFT JOIN
-/// that looks for rows without a match then accepts every row.
+/// A SELECT over a view used only some of its own clauses (B-350). A LEFT JOIN
+/// that looks for rows without a match then accepted every row.
 #[test]
-fn update_refuses_a_view_in_a_where_subquery() {
+fn a_write_reads_a_view_in_a_where_subquery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
@@ -2117,34 +2117,30 @@ fn update_refuses_a_view_in_a_where_subquery() {
             "row_no",
         )
     };
-    let statements = |select: &str| {
-        [
-            format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})"),
-            format!("INSERT INTO goal (row_no, hits) VALUES (3, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})"),
-        ]
-    };
-    for select in [
-        "SELECT id FROM big",
-        "SELECT COUNT(*) FROM big",
-        "SELECT id FROM big_again",
-        "SELECT x.id FROM g x LEFT JOIN big y ON y.id = x.id WHERE y.id IS NULL",
-        "SELECT y.id FROM big y JOIN g x ON y.id = x.id",
-        "SELECT q.id FROM (SELECT id FROM big) q",
-        "SELECT id FROM g WHERE id IN (SELECT id FROM big)",
-        "SELECT id FROM g UNION SELECT id FROM big",
+    for (select, chosen) in [
+        ("SELECT id FROM big", &[3i64][..]),
+        ("SELECT COUNT(*) FROM big", &[1]),
+        ("SELECT id FROM big_again", &[3]),
+        (
+            "SELECT x.id FROM g x LEFT JOIN big y ON y.id = x.id WHERE y.id IS NULL",
+            &[1, 2],
+        ),
+        ("SELECT y.id FROM big y JOIN g x ON y.id = x.id", &[3]),
+        ("SELECT q.id FROM (SELECT id FROM big) q", &[3]),
+        ("SELECT id FROM g WHERE id IN (SELECT id FROM big)", &[3]),
+        ("SELECT id FROM g UNION SELECT id FROM big", &[1, 2, 3]),
+        ("SELECT id FROM big_rows", &[3]),
     ] {
-        for sql in statements(select) {
-            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-            assert!(error.contains("read its tables directly"), "{sql}: {error}");
-            assert_eq!(changed(), [0i64; 0], "{sql}");
-        }
-    }
-    for sql in statements("SELECT id FROM big_rows") {
+        let sql = format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})");
         run(&sql);
-        assert_eq!(changed(), [3], "{sql}");
+        assert_eq!(changed(), chosen, "{sql}");
+        run("UPDATE goal SET hits = 0");
+        let sql = format!("INSERT INTO goal (row_no, hits) VALUES (3, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})");
+        run(&sql);
+        let updated: &[i64] = if chosen.contains(&3) { &[3] } else { &[] };
+        assert_eq!(changed(), updated, "{sql}");
         run("UPDATE goal SET hits = 0");
     }
-    // Only a write that runs its subqueries since B-237 is refused.
     run("DELETE FROM goal WHERE row_no IN (SELECT id FROM big)");
     assert_eq!(
         integers(&runtime, "SELECT row_no FROM goal", "row_no"),

@@ -91,7 +91,8 @@ Don't copy the primary's data folder to make a replica: deleted rows can come ba
    ```
 
    Other names, such as `RED_REPLICATION_MODE` or `RED_PRIMARY_ADDR`, are ignored: the
-   server then starts alone, with an empty database, and accepts writes.
+   server then starts alone, with an empty database, and accepts writes. After v1.62.26,
+   the server names these two in a warning when it starts.
 4. Boot with an empty folder. Watch `replica.apply_health` in `/admin/status` until it says `healthy`. If the field is missing, the server isn't a replica.
 5. Add to the read load balancer once it is `healthy` and `lag_seconds < threshold`.
 

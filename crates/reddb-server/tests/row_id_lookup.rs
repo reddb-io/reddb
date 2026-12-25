@@ -179,6 +179,35 @@ fn an_allowed_user_gets_the_row() {
     }
 }
 
+/// The shortcut gave every column under its own name (B-389).
+#[test]
+fn the_lookup_returns_the_selected_columns() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .result
+    };
+    run("CREATE TABLE plain (id INT, note TEXT)");
+    run("INSERT INTO plain (id, note) VALUES (1, 'a'), (2, 'b')");
+    let rid = row_id(&runtime, "plain", 2);
+    for condition in ["_entity_id", "rid"] {
+        let record = |select: &str| {
+            let sql = format!("SELECT {select} FROM plain WHERE {condition} = {rid}");
+            let mut records = run(&sql).records;
+            assert_eq!(records.len(), 1, "{sql}");
+            records.remove(0)
+        };
+        let named = record("note AS x");
+        assert_eq!(named.get("x"), Some(&Value::text("b")), "{condition}");
+        assert_eq!(named.get("id"), None, "{condition}");
+        assert_eq!(record("id + 1 AS x").get("x"), Some(&Value::Integer(3)));
+        assert_eq!(record("*").get("note"), Some(&Value::text("b")));
+        assert_eq!(record("COUNT(*) AS c").get("note"), None);
+    }
+}
+
 #[test]
 fn a_denied_column_is_not_shown() {
     let runtime = runtime();
