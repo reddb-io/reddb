@@ -1616,11 +1616,10 @@ mod observation_tests {
     #[test]
     fn reopened_operational_btree_indexes_remain_queryable() {
         for recovered_state in ["catalog-derived", "registry-loaded"] {
-            let statuses = index_statuses(Some(&CatalogDeclarations {
-                declared_indexes: vec![btree_index("idx_events_id", "ready")],
-                operational_indexes: vec![btree_index("idx_events_id", recovered_state)],
-                ..Default::default()
-            }));
+            let statuses = index_statuses(
+                &[btree_index("idx_events_id", "ready")],
+                &[btree_index("idx_events_id", recovered_state)],
+            );
             let status = statuses.first().expect("index status");
             assert_eq!(status.lifecycle_state, "ready", "{recovered_state}");
             assert!(status.queryable, "{recovered_state}");
