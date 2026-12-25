@@ -2285,8 +2285,8 @@ impl RedDBRuntime {
                         self.refuse_queue_push(queue, this, None, config.max_size, values.len());
                     stored = self.store_queue_rows_unless(rows, false, refuse)?.ok();
                 } else {
-                    let _publication = hold_queue(store.as_ref(), queue, &this)?;
                     for (entity, &position) in entities.into_iter().zip(&positions) {
+                        let _publication = hold_queue(store.as_ref(), queue, &this)?;
                         let id = store
                             .insert_auto(queue, entity)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -3822,10 +3822,12 @@ impl RedDBRuntime {
         let xid = self.write_xid(destination);
         let (positions, _push) =
             self.reserve_queue_positions(store, destination, QueueSide::Right, messages.len())?;
-        let publication = hold_queue(store, destination, this)?;
         let mut inserted = Vec::new();
         for (message, &position) in messages.iter().zip(&positions) {
-            match insert_moved_queue_message(store, destination, position, config, message, xid) {
+            let stored = hold_queue(store, destination, this).and_then(|_publication| {
+                insert_moved_queue_message(store, destination, position, config, message, xid)
+            });
+            match stored {
                 Ok(id) => inserted.push(id),
                 Err(err) => {
                     for id in inserted {
@@ -3835,7 +3837,6 @@ impl RedDBRuntime {
                 }
             }
         }
-        drop(publication);
         // The replicas get the messages before they lose them in the source
         // queue: after an error they can be in both queues, but not in none.
         self.send_stored_messages(destination, &inserted)?;
@@ -4023,9 +4024,10 @@ fn queue_not_found(queue: &str) -> RedDBError {
     RedDBError::NotFound(format!("queue '{queue}' not found"))
 }
 
-/// Keeps `queue` from being dropped until the messages of a transaction or of
-/// a versioned operation are stored. Storing one would make a queue without a
-/// definition if it is gone already.
+/// Keeps `queue` from being dropped until a message of a transaction or of a
+/// versioned operation is stored. Storing it would make a queue without a
+/// definition if it is gone already. All other writers wait for this lock, so
+/// it is taken for each message, as storing one does anyway.
 fn hold_queue<'a>(
     store: &'a UnifiedStore,
     queue: &str,
