@@ -3035,7 +3035,7 @@ fn delete_message_with_state(
     }
     let entity_id = EntityId::new(message_id);
     if let Some(runtime) = runtime {
-        if let Some(xid) = runtime.current_xid() {
+        if let Some(xid) = runtime.write_xid(queue) {
             let _publication = store.vault_publication_lock.lock();
             // A checkpoint can have moved the message to disk. Looked for only in
             // memory, it was deleted at once, and ROLLBACK did not bring it back.
@@ -4183,7 +4183,7 @@ impl QueueStore for PrimaryQueueStore {
         if popped.is_empty() {
             return Ok(0);
         }
-        let xid = self.runtime.current_xid();
+        let xid = self.runtime.write_xid(dest);
         let (positions, _push) = self
             .runtime
             .reserve_queue_positions(&store, dest, reddb_rql::ast::QueueSide::Right, popped.len())

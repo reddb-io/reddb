@@ -1,5 +1,5 @@
 //! Transaction-owned row reservations shared by locking reads, updates and deletes.
-use super::{EntityId, RedDBError, RedDBResult, RedDBRuntime};
+use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -161,7 +161,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<StatementRows<'_>> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let owner = match self.current_xid() {
+        let owner = match self.current_xid().map(OpenXid::for_bookkeeping) {
             Some(xid) => Owner::Transaction {
                 connection: super::execution_context::current_connection_id(),
                 xid,

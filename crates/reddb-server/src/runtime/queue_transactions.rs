@@ -55,9 +55,10 @@ fn runtime(store: &UnifiedStore) -> Option<RedDBRuntime> {
     })
 }
 
-fn open_transaction(store: &UnifiedStore) -> Option<(RedDBRuntime, Xid)> {
+/// The open transaction, which changes `collection` now.
+fn open_transaction(store: &UnifiedStore, collection: &str) -> Option<(RedDBRuntime, Xid)> {
     let runtime = runtime(store)?;
-    let xid = runtime.current_xid()?;
+    let xid = runtime.write_xid(collection)?;
     Some((runtime, xid))
 }
 
@@ -90,22 +91,22 @@ impl Deliveries {
     }
 }
 
-/// Stamp a new row, so that a checkpoint leaves it out until COMMIT.
+/// Stamp a new row of [`META`], so that a checkpoint leaves it out until COMMIT.
 pub(super) fn stamp(store: &UnifiedStore, row: &mut UnifiedEntity) {
-    if let Some((_, xid)) = open_transaction(store) {
+    if let Some((_, xid)) = open_transaction(store, META) {
         row.set_xmin(xid);
     }
 }
 
 pub(super) fn added(store: &UnifiedStore, id: EntityId) {
-    if let Some((runtime, xid)) = open_transaction(store) {
+    if let Some((runtime, xid)) = open_transaction(store, META) {
         runtime.record_queue_change(xid, QueueChange::Added(id));
     }
 }
 
 /// Keep what the retry delay of a message replaces.
 pub(super) fn before_delay(store: &UnifiedStore, queue: &str, id: EntityId) {
-    if let Some((runtime, xid)) = open_transaction(store) {
+    if let Some((runtime, xid)) = open_transaction(store, queue) {
         let change = QueueChange::Metadata {
             queue: queue.to_string(),
             id,
@@ -117,7 +118,7 @@ pub(super) fn before_delay(store: &UnifiedStore, queue: &str, id: EntityId) {
 
 /// Returns false outside a transaction: the caller deletes the row at once.
 pub(super) fn remove(store: &UnifiedStore, id: EntityId) -> RedDBResult<bool> {
-    let Some((runtime, xid)) = open_transaction(store) else {
+    let Some((runtime, xid)) = open_transaction(store, META) else {
         return Ok(false);
     };
     let _publication = store.vault_publication_lock.lock();
