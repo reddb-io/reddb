@@ -213,6 +213,14 @@ shape:
 | LISTEN / NOTIFY | PG asynchronous notification delivery is unimplemented |
 | Logical replication | Persistent logical slots, initial table copy and committed `pgoutput` changes on a RedDB primary |
 
+### Codes of a broken rule
+
+| Code | The write breaks |
+|---|---|
+| `23502` | `NOT NULL`: a value is missing. Also when `ALTER TABLE` makes a column `NOT NULL` and a row has no value in it |
+| `23505` | `PRIMARY KEY`, `UNIQUE` or a unique index: the value is there already |
+| `23514` | `CHECK` |
+
 ## Type mapping
 
 RedDB values are returned in PG text format under the following OIDs:

@@ -40,26 +40,35 @@ Without an index, the server reads the whole table for each query:
   an index, 2.5 seconds with three `HASH` indexes, and 4 seconds with four `BTREE` indexes. The
   database grew from 33 MB to 55 MB and 77 MB.
 
-## Queries that no index makes fast yet
+## The newest rows of a table
 
-Write them in another way.
-
-### The newest rows of a table
-
-`ORDER BY … LIMIT` reads the whole table, also with an index on the column. Add a lower limit
-that you know, for example yesterday:
+With a `BTREE` index on the column, `ORDER BY … LIMIT` reads only the first or the last part of
+the index:
 
 ```sql
 CREATE INDEX i4 ON orders (created);
 
--- 310 ms
 SELECT id, created FROM orders ORDER BY created DESC LIMIT 10;
-
--- 2.4 ms
-SELECT id, created FROM orders WHERE created >= 99900 ORDER BY created DESC LIMIT 10;
+SELECT id, created FROM orders ORDER BY created DESC LIMIT 10 OFFSET 20;
+SELECT id, created FROM orders WHERE status = 'paid' ORDER BY created DESC LIMIT 10;
 ```
 
-If you get fewer than 10 rows, ask again with a lower limit.
+The server still reads the whole table when
+
+- **a row has no value in the column and comes first.** With `DESC`, rows without a value come
+  before all others. If you don't want them there, write `ORDER BY created DESC NULLS LAST`, or
+  make the column `NOT NULL`.
+- **hardly any row meets the `WHERE`.** Create an index for that condition instead.
+- the statement sorts by more than one column or by an expression, or has `DISTINCT`.
+- the collection isn't a plain table: a document collection, a time series, a hypertable, or a
+  table with a retention.
+- the statement runs inside `BEGIN ... COMMIT`.
+
+There, a lower limit that you know helps, for example `WHERE created >= 99900`.
+
+## Queries that no index makes fast yet
+
+Write them in another way.
 
 ### JOIN for a few rows
 

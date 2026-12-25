@@ -75,6 +75,31 @@ default is `false`; a configured inference provider supplies the AI call.
 Generated descriptions never replace manual ones and are marked by
 `description_generated` in `red.collections` and `red.columns`.
 
+## `NOT NULL` on a table with rows
+
+A column can become `NOT NULL` only if every row has a value in it. Otherwise the statement is an
+error and changes nothing. The message says how many rows have none:
+
+```sql
+ALTER TABLE orders ALTER COLUMN status SET NOT NULL;
+-- column 'status' in 'orders' can't be NOT NULL: 2 rows have no value in it. Give them a value first
+
+UPDATE orders SET status = 'new' WHERE status IS NULL;
+ALTER TABLE orders ALTER COLUMN status SET NOT NULL;
+```
+
+A new `NOT NULL` column needs a `DEFAULT` if the table has rows. The existing rows get that value:
+
+```sql
+ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'new';
+```
+
+Over the PostgreSQL protocol, both errors have the code `23502`, as has an `INSERT` or `UPDATE`
+without a value.
+
+If an open transaction has changed a row that has no value in the column, the statement is an
+error too, with `has uncommitted rows`. Run it again when that transaction has ended.
+
 ## Typed vs Polymorphic
 
 Typed DDL validates the catalog model before mutation:

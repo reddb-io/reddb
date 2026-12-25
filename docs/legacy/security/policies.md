@@ -1125,7 +1125,7 @@ A. The gate checks table access first (`table:[schema.]table`). If the table
 decision allows, projected columns inherit that allow unless a matching
 `column:[schema.]table.column` statement explicitly denies them. Explicit
 column allows are recorded, but they do not bypass a missing or denied table
-allow.
+allow, and they do not hide the other columns. To hide a column, deny it.
 
 **Q. Can I version policies?**
 A. Yes — every `policy:put` returns an etag. The previous version is kept in

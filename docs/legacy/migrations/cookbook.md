@@ -107,6 +107,10 @@ AS
   ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'active';
 ```
 
+`SET NOT NULL` is an error while a row has no value in the column, for example one that was
+inserted after step 2. Give these rows a value with the `UPDATE` of step 2, and apply step 3
+again.
+
 **Apply in order:**
 
 ```sql
