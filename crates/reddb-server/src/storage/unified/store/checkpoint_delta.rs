@@ -2474,7 +2474,7 @@ impl UnifiedStore {
     }
 
     /// Changed and announced rows a collection may have together.
-    fn announced_rows_limit(&self, collection: &str) -> usize {
+    pub(crate) fn announced_rows_limit(&self, collection: &str) -> usize {
         let most = self.delta_rows_most(collection);
         most.saturating_sub(STATEMENT_ROWS_RESERVED).max(most / 2)
     }
