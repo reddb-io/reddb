@@ -985,10 +985,10 @@ impl RedDBRuntime {
         ))
     }
 
-    /// The resident versions of the rows a transaction wrote, by collection
-    /// and logical row, from one walk of each collection. A walk for each
-    /// written row made the commit of n rows cost n walks of the collection,
-    /// each copying every row it passed.
+    /// The resident versions of these rows, by collection and logical row,
+    /// from one walk of each collection. A walk for each row made the commit
+    /// of n rows cost n walks of the collection, each copying every row it
+    /// passed.
     fn written_row_versions<'a>(
         &self,
         written: impl Iterator<Item = (&'a str, crate::storage::unified::entity::EntityId)>,
@@ -1083,7 +1083,20 @@ impl RedDBRuntime {
         let mut serializable_write_set = std::collections::HashSet::new();
         let store = self.inner.db.snapshot().store();
         // Resolve what was written first, so that the other versions of every
-        // written row come from one walk of its collection.
+        // contested row come from one walk of its collection.
+        // Not contested: this transaction began after the version was committed,
+        // was the first to mark it, and its mark is still there. A writer that
+        // commits puts its own mark back first, so nobody else has replaced
+        // this version, and the row has no newer one.
+        let only_writer = |version: &UnifiedEntity, xid, previous_xmax, epoch: Option<u64>| {
+            epoch.is_none()
+                && previous_xmax == 0
+                && version.xmax == xid
+                && (own_xids.contains(&version.xmin)
+                    || (version.xmin <= snapshot.xid
+                        && !snapshot.in_progress.contains(&version.xmin)))
+        };
+        let mut contested = Vec::new();
         let versioned_updates = versioned_updates
             .into_iter()
             .filter_map(|(collection, old_id, new_id, xid, previous_xmax)| {
@@ -1093,6 +1106,9 @@ impl RedDBRuntime {
                     .get(new_id)
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
                 let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                if !only_writer(&old, xid, previous_xmax, epoch) {
+                    contested.push((collection.clone(), old.logical_id()));
+                }
                 Some((
                     collection,
                     old.logical_id(),
@@ -1110,6 +1126,9 @@ impl RedDBRuntime {
             .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
                 let entity = store.get_collection(&collection)?.get(id)?;
                 let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
+                if !only_writer(&entity, xid, previous_xmax, epoch) {
+                    contested.push((collection.clone(), entity.logical_id()));
+                }
                 Some((
                     collection,
                     entity.logical_id(),
@@ -1121,16 +1140,8 @@ impl RedDBRuntime {
                 ))
             })
             .collect::<Vec<_>>();
-        let versions = self.written_row_versions(
-            versioned_updates
-                .iter()
-                .map(|update| (update.0.as_str(), update.1))
-                .chain(
-                    tombstones
-                        .iter()
-                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
-                ),
-        );
+        let versions =
+            self.written_row_versions(contested.iter().map(|(name, row)| (name.as_str(), *row)));
         for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
             versioned_updates
         {
