@@ -32,9 +32,9 @@ fn counts(runtime: &RedDBRuntime) -> usize {
 }
 
 /// A segment lists the ids of its rows. The list doubles when it is full, and
-/// no write books that: it has less than 8 bytes for each row more at once.
+/// no write books that. It never has room for more than twice the rows.
 fn doubled_list(rows: u64) -> u64 {
-    rows * 8
+    rows * 16
 }
 
 fn free(runtime: &RedDBRuntime) -> u64 {
@@ -222,7 +222,7 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
 /// booked hides a list that doubles.
 #[test]
 fn a_list_that_doubles_does_not_hide_the_limit() {
-    // 8 bytes for each row are then at most a sixteenth of the rows.
+    // 16 bytes for each row are then at most an eighth of the rows.
     assert!(std::mem::size_of::<crate::storage::UnifiedEntity>() >= 128);
     let runtime = runtime(GIB);
     let rows = || runtime.db().store().segment_memory_bytes();
@@ -239,6 +239,26 @@ fn a_list_that_doubles_does_not_hide_the_limit() {
     }
     // Without such a row the test says nothing.
     assert!(hidden > 0);
+}
+
+/// One count at the beginning, so the list doubles many times without another.
+#[test]
+fn a_list_that_doubles_many_times_does_not_hide_the_limit() {
+    // So much that no write asks for a count, which this thread could not wait
+    // for.
+    let runtime = runtime(8 * GIB);
+    let rows = || runtime.db().store().segment_memory_bytes();
+    let _counting = runtime.hold_the_memory_count_for_test();
+    for first in (2..10_002).step_by(20) {
+        let values: Vec<_> = (first..first + 20).map(|id| format!("({id}, 1)")).collect();
+        let insert = format!("INSERT INTO t (id, n) VALUES {}", values.join(", "));
+        runtime.execute_query(&insert).expect("rows");
+        let real = rows();
+        let known = runtime.segment_bytes_below(GIB, 0);
+        let list = doubled_list(first + 20);
+        assert!(known + list >= real, "row {first}: {known} of {real}");
+        assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {first}");
+    }
 }
 
 #[test]

@@ -84,9 +84,11 @@ impl RedDBRuntime {
     /// is counted exactly.
     ///
     /// The sixteenth also covers the one thing of a write that is not booked:
-    /// a segment lists its row ids, and the list doubles when it is full. That
-    /// is 8 bytes for each row at once, so 0.8 MB with the 100,000 rows that a
-    /// segment takes, against 16 MiB free with a budget of 256 MiB.
+    /// a segment lists its row ids, and the list doubles when it is full. Right
+    /// after that it has room for twice the rows, 16 bytes for each, however
+    /// often it has doubled since the last count. That is 1.6 MB with the
+    /// 100,000 rows that a segment takes, against 16 MiB free with a budget of
+    /// 256 MiB.
     pub(super) fn last_count_will_do(&self, bytes: u64) -> bool {
         const COUNT_AGAIN: Duration = Duration::from_millis(10);
         const TOO_OLD: Duration = Duration::from_millis(100);
@@ -141,9 +143,9 @@ impl RedDBRuntime {
     /// `limit` is reached. Counts every table only when the rows of the last
     /// count and all that is booked since could reach it.
     ///
-    /// The list of row ids isn't booked (see [`Self::last_count_will_do`]). It
-    /// grows by 8 bytes for each row at once, and a row takes more than 128. So
-    /// a sixteenth of the limit covers it.
+    /// The list of row ids isn't booked (see [`Self::last_count_will_do`]): up
+    /// to 16 bytes for each row are missing. A row takes at least 128, so an
+    /// eighth of the limit covers them.
     pub(super) fn segment_bytes_below(&self, limit: u64, growth: u64) -> u64 {
         if self.last_count_will_do(growth) {
             let booked = self.inner.memory_reservations.lock().reserved_bytes;
@@ -151,7 +153,7 @@ impl RedDBRuntime {
                 .memory_accounting()
                 .used_bytes(MemoryPool::SegmentArena)
                 .saturating_add(booked);
-            if most.saturating_add(growth) < limit - limit / 16 {
+            if most.saturating_add(growth) < limit - limit / 8 {
                 return most;
             }
         }
